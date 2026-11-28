@@ -5,7 +5,9 @@
 //! hands out comes with the value it names, in bind order. [`rows`], [`one`] and
 //! [`required_one`] run a statement built that way, and [`get`] reads one column
 //! of a row. A caller that needs a bind of its own takes the number from
-//! [`Binds::bind`] rather than counting `$n` by hand.
+//! [`Binds::bind`] rather than counting `$n` by hand. A nested piece of SQL
+//! arrives as a [`Fragment`], whose own numbering [`Binds::embed`] moves to the
+//! builder's when it embeds, so neither side counts placeholders.
 
 // Rust guideline compliant 2026-07-21
 
@@ -185,6 +187,99 @@ pub fn value_row(start: usize, width: usize) -> String {
     format!("({})", placeholder_list(start, width))
 }
 
+/// Moves every placeholder in `sql` up by `offset`, saturating: an offset of 4
+/// turns `$1` into `$5`.
+///
+/// The move is exact because no statement in this crate dollar-quotes a body
+/// or spells a placeholder inside a single-quoted SQL string, where a dollar
+/// sign is only literal text; the SQL test file of this crate holds every
+/// source file to that rule. A dollar sign that no ASCII digit follows is
+/// copied unchanged, so a tag opening a quoted body never moves.
+#[must_use]
+pub fn renumber(sql: &str, offset: usize) -> String {
+    let mut moved = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            moved.push(ch);
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(&digit) = chars.peek() {
+            if !digit.is_ascii_digit() {
+                break;
+            }
+            digits.push(digit);
+            chars.next();
+        }
+        moved.push('$');
+        if digits.is_empty() {
+            continue;
+        }
+        // A run too long for a placeholder number names nothing: saturate it
+        // rather than overflow in a debug build.
+        let number = digits.parse::<usize>().unwrap_or(usize::MAX);
+        moved.push_str(&number.saturating_add(offset).to_string());
+    }
+    moved
+}
+
+/// A piece of a statement and the values its `$1..$n` name.
+///
+/// The fragment numbers its own binds from one; [`Fragment::embed`] and
+/// [`Binds::embed`] move them to the numbering of the statement that takes the
+/// fragment, so neither side counts placeholders.
+#[derive(Debug, Clone, Default)]
+pub struct Fragment {
+    sql: String,
+    values: Vec<Value>,
+}
+
+impl Fragment {
+    /// A fragment of `sql`, whose own placeholders start at `$1`.
+    #[must_use]
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            values: Vec::new(),
+        }
+    }
+
+    /// Binds `value` and answers the placeholder that names it: `$1` first.
+    pub fn bind(&mut self, value: Value) -> String {
+        let placeholder = format!("${}", self.values.len() + 1);
+        self.values.push(value);
+        placeholder
+    }
+
+    /// The text of the fragment, in the fragment's own numbering.
+    #[must_use]
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// The values bound so far, in bind order.
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The text and the bound values, in bind order.
+    #[must_use]
+    pub fn into_parts(self) -> (String, Vec<Value>) {
+        (self.sql, self.values)
+    }
+
+    /// Appends the values of `inner` and answers its text, moved to the
+    /// numbering this fragment already holds.
+    pub fn embed(&mut self, inner: Self) -> String {
+        let (sql, values) = inner.into_parts();
+        let sql = renumber(&sql, self.values.len());
+        self.values.extend(values);
+        sql
+    }
+}
+
 /// The conditions of one statement, with the binds they need.
 ///
 /// The first bind takes `$start`, so a statement can reserve the placeholders it
@@ -246,6 +341,37 @@ impl Binds {
     /// Adds a condition with no bind of its own.
     pub fn raw(&mut self, condition: impl Into<String>) {
         self.conditions.push(condition.into());
+    }
+
+    /// Appends the values of `fragment` and answers its text, moved to the
+    /// numbering of this builder.
+    ///
+    /// The offset counts the placeholders this builder has spent, reserved
+    /// numbers included, so an embedded fragment never collides with a number
+    /// [`Binds::after`] held back.
+    #[must_use]
+    pub fn embed(&mut self, fragment: Fragment) -> String {
+        let (sql, values) = fragment.into_parts();
+        let sql = renumber(&sql, self.next.saturating_sub(1));
+        self.next += values.len();
+        self.values.extend(values);
+        sql
+    }
+
+    /// Adds the renumbered text of `fragment` as a condition, with its values.
+    pub fn condition(&mut self, fragment: Fragment) {
+        let condition = self.embed(fragment);
+        self.raw(condition);
+    }
+
+    /// The builder as a [`Fragment`], holding its own ` WHERE ...` suffix.
+    #[must_use]
+    pub fn into_fragment(self) -> Fragment {
+        let sql = self.suffix();
+        Fragment {
+            sql,
+            values: self.values,
+        }
     }
 
     /// The values bound so far, in bind order.
