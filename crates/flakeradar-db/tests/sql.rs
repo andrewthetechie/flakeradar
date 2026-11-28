@@ -252,6 +252,136 @@ fn a_builder_becomes_a_fragment_of_its_own_suffix() {
     let fragment = binds.into_fragment();
     assert_eq!(fragment.sql(), expected, "the text is the builder's suffix");
     assert_eq!(fragment.values().len(), 2);
+
+    let mut reserved = Binds::after(5);
+    reserved.eq("r.name", Value::from("acme/app"));
+    let expected = reserved.suffix();
+    let mut reserved = reserved.into_fragment();
+    assert_eq!(
+        reserved.sql(),
+        " WHERE r.name = $5",
+        "the text keeps the number the statement reserved: {expected}"
+    );
+    assert_eq!(reserved.values().len(), 1, "only the bound value travels");
+    let mut inner = Fragment::new("y = $1");
+    inner.bind(Value::from(7_i64));
+    assert_eq!(
+        reserved.embed(inner),
+        "y = $6",
+        "an embed continues after the number the fragment spent, not after its one value"
+    );
+    assert_eq!(
+        reserved.values().len(),
+        2,
+        "both values travel, in the order their placeholders name"
+    );
+}
+
+#[test]
+fn a_reserved_fragment_numbers_an_embed_past_its_own_value() {
+    let mut binds = Binds::after(3);
+    binds.eq("x", Value::from(1_i64));
+    let mut fragment = binds.into_fragment();
+    assert_eq!(fragment.sql(), " WHERE x = $3");
+    assert_eq!(fragment.values().len(), 1);
+
+    let mut inner = Fragment::new("y = $1");
+    inner.bind(Value::from(2_i64));
+    assert_eq!(
+        fragment.embed(inner),
+        "y = $4",
+        "the embed counts the placeholder the fragment spent, so it answers the number after $3 \
+         rather than the $2 a count of values would give"
+    );
+    assert_eq!(
+        fragment.values(),
+        [Value::from(1_i64), Value::from(2_i64)].as_slice(),
+        "the statement that takes the fragment binds the two in this order"
+    );
+    assert_eq!(
+        fragment.bind(Value::from(3_i64)),
+        "$5",
+        "a bind of the fragment continues after what its text has spent, so it does not name a \
+         number the embedded piece already took"
+    );
+    assert_eq!(
+        fragment.values(),
+        [Value::from(1_i64), Value::from(2_i64), Value::from(3_i64)].as_slice(),
+        "and the value lands last, where $5 points"
+    );
+}
+
+#[test]
+fn an_empty_reservation_still_moves_an_embedded_fragment() {
+    let mut builder = Binds::after(5);
+    let mut history = Fragment::new("h.day <= $1::DATE");
+    history.bind(Value::from(day()));
+    let from_builder = builder.embed(history);
+
+    let mut fragment = Binds::after(5).into_fragment();
+    let mut history = Fragment::new("h.day <= $1::DATE");
+    history.bind(Value::from(day()));
+    assert_eq!(
+        fragment.embed(history),
+        "h.day <= $5::DATE",
+        "an embed into the fragment answers what an embed into the builder answers: {from_builder}"
+    );
+    assert_eq!(
+        fragment.values().len(),
+        1,
+        "nothing was bound before, but the reservation of $1..$4 is still spent"
+    );
+}
+
+#[test]
+fn successive_embeds_into_a_reserved_fragment_take_successive_numbers() {
+    let mut binds = Binds::after(3);
+    binds.eq("x", Value::from(1_i64));
+    let mut fragment = binds.into_fragment();
+    let mut first = Fragment::new("y = $1");
+    first.bind(Value::from(2_i64));
+    let mut second = Fragment::new("z = $1");
+    second.bind(Value::from(3_i64));
+    assert_eq!(
+        fragment.embed(first),
+        "y = $4",
+        "the first embed continues after the spent $3"
+    );
+    assert_eq!(
+        fragment.embed(second),
+        "z = $5",
+        "the second continues after what the first spent, so no number is named twice"
+    );
+    assert_eq!(fragment.values().len(), 3);
+}
+
+#[test]
+#[should_panic(expected = "3 spent, 1 held")]
+fn a_builder_refuses_a_fragment_that_belongs_to_another_statement() {
+    let mut binds = Binds::after(3);
+    binds.eq("x", Value::from(1_i64));
+    let reserved = binds.into_fragment();
+    let mut fresh = Binds::new();
+    let answer = fresh.embed(reserved);
+    assert!(
+        answer.is_empty(),
+        "the embed of a reserved fragment answered {answer} instead of refusing it"
+    );
+}
+
+#[test]
+#[should_panic(expected = "3 spent, 1 held")]
+fn a_fragment_refuses_a_fragment_that_belongs_to_another_statement() {
+    let mut binds = Binds::after(3);
+    binds.eq("x", Value::from(1_i64));
+    let reserved = binds.into_fragment();
+    let mut outer = Fragment::new("a = $1");
+    outer.bind(Value::from(9_i64));
+    let answer = outer.embed(reserved);
+    assert!(
+        answer.is_empty(),
+        "the embed of a reserved fragment answered {answer} instead of refusing it"
+    );
 }
 
 /// The directory the renumbering rule is checked over, relative to this crate's root.

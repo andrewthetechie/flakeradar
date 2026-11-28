@@ -7,7 +7,10 @@
 //! of a row. A caller that needs a bind of its own takes the number from
 //! [`Binds::bind`] rather than counting `$n` by hand. A nested piece of SQL
 //! arrives as a [`Fragment`], whose own numbering [`Binds::embed`] moves to the
-//! builder's when it embeds, so neither side counts placeholders.
+//! builder's when it embeds, so neither side counts placeholders. Each embed
+//! offsets by the placeholders the outer has spent, reserved numbers included,
+//! so a fragment that carries a reservation keeps it when something is embedded
+//! into it.
 
 // Rust guideline compliant 2026-07-21
 
@@ -224,15 +227,23 @@ pub fn renumber(sql: &str, offset: usize) -> String {
     moved
 }
 
-/// A piece of a statement and the values its `$1..$n` name.
+/// A piece of a statement, the placeholders its text has spent, and the values
+/// the last of them name.
 ///
-/// The fragment numbers its own binds from one; [`Fragment::embed`] and
-/// [`Binds::embed`] move them to the numbering of the statement that takes the
-/// fragment, so neither side counts placeholders.
+/// A fragment built through [`Fragment::new`] and [`Fragment::bind`] spends the
+/// numbers it holds, so its text starts at `$1`. A fragment from
+/// [`Binds::into_fragment`] also spent the numbers its statement reserved, and
+/// its values are the last of them. [`Fragment::embed`] and [`Binds::embed`]
+/// move an embedded fragment past what the outer has spent, reserved numbers
+/// included, so neither side counts placeholders.
 #[derive(Debug, Clone, Default)]
 pub struct Fragment {
     sql: String,
     values: Vec<Value>,
+    /// The placeholders this text has spent, reserved numbers included: the
+    /// offset an embed gives the inner fragment, and the highest number this
+    /// text can name.
+    spent: usize,
 }
 
 impl Fragment {
@@ -242,13 +253,16 @@ impl Fragment {
         Self {
             sql: sql.into(),
             values: Vec::new(),
+            spent: 0,
         }
     }
 
-    /// Binds `value` and answers the placeholder that names it: `$1` first.
+    /// Binds `value` and answers the placeholder that names it: `$1` first, and
+    /// after the reservation for a fragment that carries one.
     pub fn bind(&mut self, value: Value) -> String {
-        let placeholder = format!("${}", self.values.len() + 1);
+        let placeholder = format!("${}", self.spent.saturating_add(1));
         self.values.push(value);
+        self.spent = self.spent.saturating_add(1);
         placeholder
     }
 
@@ -265,17 +279,47 @@ impl Fragment {
     }
 
     /// The text and the bound values, in bind order.
+    ///
+    /// This is how a fragment that spent reserved numbers joins the statement
+    /// that reserved them: the text keeps the numbering that statement gave it,
+    /// and the values follow the ones that statement holds.
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<Value>) {
         (self.sql, self.values)
     }
 
-    /// Appends the values of `inner` and answers its text, moved to the
-    /// numbering this fragment already holds.
+    /// Refuses a fragment whose text spent a number it holds no value for.
+    ///
+    /// Such a fragment came from [`Binds::into_fragment`] on a builder that
+    /// reserved placeholders, so its text agrees only with the numbering of the
+    /// statement that reserved them. [`renumber`] moves numbers up only, so
+    /// embedding it elsewhere would answer a number that names no value: the
+    /// fragment joins that statement instead, through [`Fragment::sql`] and
+    /// [`Fragment::into_parts`].
+    fn assert_renumerable(&self) {
+        debug_assert!(
+            self.spent == self.values.len(),
+            "a fragment that reserves numbers joins only the statement that reserved them: {} \
+             spent, {} held",
+            self.spent,
+            self.values.len(),
+        );
+    }
+
+    /// Appends the values of `inner` and answers its text, moved past the
+    /// placeholders this fragment has spent.
+    ///
+    /// The offset counts the placeholders this fragment has spent, reserved
+    /// numbers included, so an embedded fragment never collides with a number
+    /// [`Binds::after`] held back; for a plain fragment that is the number of
+    /// values it holds, exactly as before.
     pub fn embed(&mut self, inner: Self) -> String {
+        inner.assert_renumerable();
+        let inner_spent = inner.spent;
         let (sql, values) = inner.into_parts();
-        let sql = renumber(&sql, self.values.len());
+        let sql = renumber(&sql, self.spent);
         self.values.extend(values);
+        self.spent = self.spent.saturating_add(inner_spent);
         sql
     }
 }
@@ -348,12 +392,17 @@ impl Binds {
     ///
     /// The offset counts the placeholders this builder has spent, reserved
     /// numbers included, so an embedded fragment never collides with a number
-    /// [`Binds::after`] held back.
+    /// [`Binds::after`] held back. The rule reads the same for a fragment: it
+    /// may name the numbers it spent, and its values are the last of them, so
+    /// a fragment that spent more numbers than it holds came from a statement
+    /// that reserved the extra ones and joins only that statement.
     #[must_use]
     pub fn embed(&mut self, fragment: Fragment) -> String {
+        fragment.assert_renumerable();
+        let spent = fragment.spent;
         let (sql, values) = fragment.into_parts();
         let sql = renumber(&sql, self.next.saturating_sub(1));
-        self.next += values.len();
+        self.next += spent;
         self.values.extend(values);
         sql
     }
@@ -365,12 +414,18 @@ impl Binds {
     }
 
     /// The builder as a [`Fragment`], holding its own ` WHERE ...` suffix.
+    ///
+    /// The fragment has spent every number the builder spent, reserved included,
+    /// and its values are the last of them: the numbers before the first value
+    /// are the ones the statement spelled out itself, so suffix and values
+    /// answer one numbering, and an embed into this fragment continues after it.
     #[must_use]
     pub fn into_fragment(self) -> Fragment {
         let sql = self.suffix();
         Fragment {
             sql,
             values: self.values,
+            spent: self.next.saturating_sub(1),
         }
     }
 

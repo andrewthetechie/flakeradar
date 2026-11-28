@@ -13,14 +13,15 @@ that carries its own binds used to be told its placeholder as text, and a statem
 nestled another added up the inner binds by hand — `Binds::after(1 + runs.values().len())`
 and `live_condition(alias, placeholder)` are both that arithmetic.
 
-A piece of SQL with its own binds is now a `Fragment`: its text, and the values its own
-`$1..$n` name. Embedding is the operation that joins one to a bigger statement.
-`sql::renumber(sql, offset)` moves every dollar sign that a run of ASCII digits follows
-up by `offset`, saturating, and copies every other dollar sign unchanged; `Fragment::embed`
-and `Binds::embed` call it with the number of placeholders the outer statement already
-holds, append the inner values, and answer the moved text. `Binds::condition` embeds a
-fragment and adds the answered text as a condition, and `Binds::into_fragment` turns a
-builder into a fragment so that a built suffix can itself be embedded. Neither side counts
+A piece of SQL with its own binds is now a `Fragment`: its text, the placeholders that text
+has spent, and the values the last of them name. Embedding is the operation that joins one
+to a bigger statement. `sql::renumber(sql, offset)` moves every dollar sign that a run of
+ASCII digits follows up by `offset`, saturating, and copies every other dollar sign
+unchanged; `Fragment::embed` and `Binds::embed` call it with the number of placeholders the
+outer statement already spent, reserved numbers included, append the inner values, and
+answer the moved text. `Binds::condition` embeds a fragment and adds the answered text as a
+condition, and `Binds::into_fragment` turns a builder into a fragment so that a built
+suffix can itself be embedded, carrying the reservation with it. Neither side counts
 placeholders any more: each numbers from one and the embed fixes the numbering.
 
 Renumbering is exact only because a dollar sign in this crate's statements always means a
@@ -68,6 +69,16 @@ no parser.
   inlined date in `reads.rs` is still inlined. This decision changes no caller; the next
   children of the same Split (`sql-dates`, `sql-fragments`) move them, and each keeps the
   numbering this one defines.
+- The offset counts spent numbers, reserved included, for a `Binds` and a `Fragment` alike:
+  a fragment carries how many placeholders its text spent, which for a fragment that bound
+  its own binds is the number of values it holds. `Binds::into_fragment` carries the
+  builder's reservation into the fragment, so a fragment whose text names `$5` while it
+  holds one value stays correct when something is embedded into it, and an embed past it
+  takes `$6`. Such a fragment joins only the statement that reserved the numbers, because
+  `renumber` moves numbers up only, and both embeds assert it rather than answer text with
+  more placeholders than the statement has values; it joins that statement through `sql` and
+  `into_parts`, which is what the `Binds::after` sites in `reads.rs` will do when the
+  follow-up children move them.
 - A dollar-quoted body is now impossible in a statement this crate builds, and so is a
   placeholder number inside a single-quoted string. The test names the file, the line and
   the line; the fix is to reword the statement — carry the body as a bind, or compare
