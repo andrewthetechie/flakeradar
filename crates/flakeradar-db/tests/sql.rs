@@ -6,6 +6,8 @@
 
 #![expect(clippy::expect_used, reason = "a test fails loudly on a bad fixture")]
 
+use std::path::{Path, PathBuf};
+
 use chrono::NaiveDate;
 use sea_orm::Value;
 
@@ -250,4 +252,199 @@ fn a_builder_becomes_a_fragment_of_its_own_suffix() {
     let fragment = binds.into_fragment();
     assert_eq!(fragment.sql(), expected, "the text is the builder's suffix");
     assert_eq!(fragment.values().len(), 2);
+}
+
+/// The directory the renumbering rule is checked over, relative to this crate's root.
+const DB_SOURCE_DIR: &str = "src";
+
+/// The report entry for a line that doubles the dollar sign or opens a quoted body.
+const KIND_DOLLAR_QUOTE: &str = "a dollar-quoted body";
+
+/// The report entry for a line whose quoted span holds a placeholder number.
+const KIND_QUOTED_PLACEHOLDER: &str = "a placeholder inside a single-quoted string";
+
+/// This crate's root, from its manifest so the walk ignores the test process's directory.
+fn crate_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+/// Every `.rs` file under `crates/flakeradar-db/src/`, subdirectories included, each with
+/// its text and its name relative to this crate's root (`src/sql.rs`).
+fn db_sources() -> Vec<(String, String)> {
+    let root = crate_root();
+    let mut found = Vec::new();
+    let mut pending = vec![root.join(DB_SOURCE_DIR)];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("the source tree is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|kind| kind == "rs") {
+                let text = std::fs::read_to_string(&path).expect("a source file is readable");
+                let name = path
+                    .strip_prefix(&root)
+                    .expect("the file sits under this crate's root")
+                    .to_string_lossy()
+                    .into_owned();
+                found.push((name, text));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Whether the characters at `chars[start..]` open a quoted body: a non-empty run of ASCII
+/// letters, digits and underscores whose first character is not a digit, then a dollar sign.
+fn opens_a_quoted_body(chars: &[char], start: usize) -> bool {
+    let first = chars.get(start).copied();
+    if !first.is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_') {
+        return false;
+    }
+    let mut end = start;
+    while chars
+        .get(end)
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+    {
+        end += 1;
+    }
+    chars.get(end).copied() == Some('$')
+}
+
+/// Why a line cannot be renumbered, if it cannot: either it opens or contains a quoted
+/// body, or a single-quoted span of it holds a placeholder number.
+///
+/// A quoted body is a doubled dollar sign, or a dollar sign, a tag of ASCII letters,
+/// digits and underscores that starts on a letter or an underscore, and another dollar
+/// sign. A single-quoted span is the text strictly between a pair of apostrophes, the
+/// first with the second and the third with the fourth; an unpaired apostrophe opens no
+/// span, so a prose possessive does not report. Inside either shape a dollar sign is
+/// literal text, so moving the digits that follow one would change what the statement says.
+fn quote_offence_kind(line: &str) -> Option<&'static str> {
+    let chars: Vec<char> = line.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '$' {
+            continue;
+        }
+        if chars.get(index + 1).copied() == Some('$') || opens_a_quoted_body(&chars, index + 1) {
+            return Some(KIND_DOLLAR_QUOTE);
+        }
+    }
+    let mut open: Option<usize> = None;
+    let mut spans = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '\'' {
+            continue;
+        }
+        match open.take() {
+            Some(start) => spans.push((start, index)),
+            None => open = Some(index),
+        }
+    }
+    let spells_a_placeholder = spans.iter().any(|(start, end)| {
+        (start + 1..*end).any(|inner| {
+            chars.get(inner).copied() == Some('$')
+                && chars.get(inner + 1).is_some_and(char::is_ascii_digit)
+        })
+    });
+    spells_a_placeholder.then_some(KIND_QUOTED_PLACEHOLDER)
+}
+
+/// Every line of `text` that a placeholder renumbering must not touch, each naming the
+/// file, the line number and the line.
+///
+/// [`quote_offence_kind`] says which two shapes are reported; a line is reported once,
+/// whichever of them it spells first.
+fn dollar_quote_offences(name: &str, text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(number, line)| {
+            quote_offence_kind(line)
+                .map(|kind| format!("{name}:{}: {kind}: {}", number + 1, line.trim()))
+        })
+        .collect()
+}
+
+#[test]
+fn no_statement_dollar_quotes_or_spells_a_placeholder_in_a_string() {
+    let sources = db_sources();
+    let deep = sources
+        .iter()
+        .filter(|(name, _)| name.matches('/').count() >= 2)
+        .count();
+    assert!(
+        !sources.is_empty() && deep > 0,
+        "the walk should read {DB_SOURCE_DIR}/ and its subdirectories, and found {deep} \
+         nested files in {} top-level ones",
+        sources.len()
+    );
+    let offences: Vec<String> = sources
+        .iter()
+        .flat_map(|(name, text)| dollar_quote_offences(name, text))
+        .collect();
+    assert!(
+        offences.is_empty(),
+        "these lines dollar-quote a body or spell a placeholder inside a single-quoted \
+         string, which `renumber` cannot see:\n{}",
+        offences.join("\n")
+    );
+}
+
+#[test]
+fn a_dollar_quoted_body_or_a_quoted_placeholder_is_flagged() {
+    let body = dollar_quote_offences("src/reads.rs", "WHERE body = $$kept $1$$");
+    assert_eq!(
+        body,
+        vec!["src/reads.rs:1: a dollar-quoted body: WHERE body = $$kept $1$$"],
+        "a dollar-quoted body is reported once, with its file and line"
+    );
+    let text = dollar_quote_offences("src/reads.rs", "WHERE name = 'cost $1 each'");
+    assert_eq!(
+        text,
+        vec![
+            "src/reads.rs:1: a placeholder inside a single-quoted string: \
+             WHERE name = 'cost $1 each'"
+        ],
+        "a placeholder spelled inside a quoted string is reported with its file and line"
+    );
+    // A line that spells neither is not reported, so the rule is not a blanket refusal
+    // of dollar signs or of quoted text.
+    for line in [
+        "WHERE t.flaky_since IS NULL AND t.id = $1",
+        "x = $1$",
+        "WHERE note = '$not $x'",
+        "/// the caller's body holds $1 for now",
+    ] {
+        let quiet = dollar_quote_offences("src/reads.rs", line);
+        assert!(quiet.is_empty(), "{line} is reported: {quiet:?}");
+    }
+    // Two prose apostrophes on one line do pair, so a placeholder between them is a
+    // quoted one: the rule reads the text between pairs, and never guesses at SQL.
+    let prose = dollar_quote_offences(
+        "src/sql.rs",
+        "/// the caller's body holds $1 today's number",
+    );
+    assert_eq!(
+        prose.len(),
+        1,
+        "a span between two prose apostrophes counts as quoted text: {prose:?}"
+    );
+    // A non-ASCII character on the line does not throw off the span, whose bounds are
+    // counted in characters rather than bytes.
+    let em_dash = dollar_quote_offences("src/reads.rs", "score — 'now $1 each' — day");
+    assert_eq!(
+        em_dash.len(),
+        1,
+        "a quoted span survives a non-ASCII character: {em_dash:?}"
+    );
+    // A line that spells both shapes is reported once, and its number counts from one.
+    let both = dollar_quote_offences(
+        "src/entity.rs",
+        "SELECT 1;\nWHERE body = $$kept 'cost $1 each'$$\n",
+    );
+    assert_eq!(
+        both,
+        vec!["src/entity.rs:2: a dollar-quoted body: WHERE body = $$kept 'cost $1 each'$$"],
+        "the two shapes make one offence for one line"
+    );
 }
