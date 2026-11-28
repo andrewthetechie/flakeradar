@@ -10,7 +10,10 @@
 //! builder's when it embeds, so neither side counts placeholders. Each embed
 //! offsets by the placeholders the outer has spent, reserved numbers included,
 //! so a fragment that carries a reservation keeps it when something is embedded
-//! into it.
+//! into it. A fragment that spent a number it holds no value for agrees only with
+//! the statement that reserved it, and an embed refuses it in every build profile,
+//! because the alternative is to answer text whose placeholders name values no bind
+//! list holds.
 
 // Rust guideline compliant 2026-07-21
 
@@ -296,7 +299,8 @@ impl Fragment {
         (self.sql, self.values)
     }
 
-    /// Refuses a fragment whose text spent a number it holds no value for.
+    /// Refuses a fragment whose text spent a number it holds no value for, in
+    /// every build profile.
     ///
     /// Such a fragment came from [`Binds::into_fragment`] on a builder that
     /// reserved placeholders, so its text agrees only with the numbering of the
@@ -304,8 +308,20 @@ impl Fragment {
     /// embedding it elsewhere would answer a number that names no value: the
     /// fragment joins that statement instead, through [`Fragment::sql`] and
     /// [`Fragment::into_parts`].
+    ///
+    /// The refusal is an assertion rather than a debug-only one because an
+    /// unrefused embed answers text: a release build would hand that text and its
+    /// short bind list to PostgreSQL, where the mismatch is a query error at best
+    /// and a wrong answer at worst. A caller that hits it wrote a program bug, so
+    /// there is nothing to recover from.
+    ///
+    /// # Panics
+    ///
+    /// Always, when the two counts differ. The message names both of them, and
+    /// `#[track_caller]` reports the embed that asked for the fragment.
+    #[track_caller]
     fn assert_renumerable(&self) {
-        debug_assert!(
+        assert!(
             self.spent == self.values.len(),
             "a fragment that reserves numbers joins only the statement that reserved them: {} \
              spent, {} held",
@@ -321,6 +337,14 @@ impl Fragment {
     /// numbers included, so an embedded fragment never collides with a number
     /// [`Binds::after`] held back; for a plain fragment that is the number of
     /// values it holds, exactly as before.
+    ///
+    /// # Panics
+    ///
+    /// When `inner` spent a number it holds no value for, in every build profile:
+    /// such a fragment belongs to the statement that reserved those numbers, and
+    /// no renumbering can place it here. The message of the refusal names the two
+    /// counts.
+    #[track_caller]
     pub fn embed(&mut self, inner: Self) -> String {
         inner.assert_renumerable();
         let inner_spent = inner.spent;
@@ -404,7 +428,14 @@ impl Binds {
     /// may name the numbers it spent, and its values are the last of them, so
     /// a fragment that spent more numbers than it holds came from a statement
     /// that reserved the extra ones and joins only that statement.
+    ///
+    /// # Panics
+    ///
+    /// When `fragment` spent a number it holds no value for, in every build
+    /// profile: embedding it would answer numbers that name no bound value, so the
+    /// embed refuses it instead. The message names the two counts.
     #[must_use]
+    #[track_caller]
     pub fn embed(&mut self, fragment: Fragment) -> String {
         fragment.assert_renumerable();
         let spent = fragment.spent;
@@ -416,6 +447,13 @@ impl Binds {
     }
 
     /// Adds the renumbered text of `fragment` as a condition, with its values.
+    ///
+    /// # Panics
+    ///
+    /// When `fragment` spent a number it holds no value for, in every build
+    /// profile: nothing is added to the builder in that case. See
+    /// [`Binds::embed`], which this method goes through.
+    #[track_caller]
     pub fn condition(&mut self, fragment: Fragment) {
         let condition = self.embed(fragment);
         self.raw(condition);

@@ -6,7 +6,9 @@
 
 #![expect(clippy::expect_used, reason = "a test fails loudly on a bad fixture")]
 
+use std::panic;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use chrono::NaiveDate;
 use sea_orm::Value;
@@ -405,6 +407,82 @@ fn a_fragment_refuses_a_fragment_that_belongs_to_another_statement() {
     assert!(
         answer.is_empty(),
         "the embed of a reserved fragment answered {answer} instead of refusing it"
+    );
+}
+
+#[test]
+#[should_panic(expected = "0 spent, 1 held")]
+fn a_builder_refuses_a_fragment_holding_more_values_than_it_spent() {
+    let mut binds = Binds::after(0);
+    binds.eq("x", Value::from(1_i64));
+    let skewed = binds.into_fragment();
+    let mut fresh = Binds::new();
+    let answer = fresh.embed(skewed);
+    assert!(
+        answer.is_empty(),
+        "the guard compares the two counts, so a fragment short the other way is refused too: \
+         {answer}"
+    );
+}
+
+/// The file and line a panic inside `panics` was reported at, or nothing when it did
+/// not panic. The default hook is restored before this answers.
+fn panic_site(panics: impl FnOnce() + panic::UnwindSafe) -> Option<(String, u32)> {
+    let site = Arc::new(OnceLock::new());
+    let recorded = Arc::clone(&site);
+    let previous = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if let Some(location) = info.location() {
+            let _ = recorded.set((location.file().to_owned(), location.line()));
+        }
+    }));
+    let _ = panic::catch_unwind(panics);
+    panic::set_hook(previous);
+    site.get().cloned()
+}
+
+#[test]
+fn a_refused_condition_is_reported_at_the_call_that_asked_for_it() {
+    let call = line!();
+    // Everything the refusal needs is built inside the closure, so the closure holds
+    // nothing a panic could leave half-changed.
+    let site = panic_site(|| {
+        let mut binds = Binds::after(3);
+        binds.eq("x", Value::from(1_i64));
+        let reserved = binds.into_fragment();
+        let mut fresh = Binds::new();
+        fresh.condition(reserved);
+    });
+    let reported = site.expect("the condition was refused, so the hook recorded a site");
+    assert_eq!(
+        reported.0,
+        file!(),
+        "a refusal that named another file came from inside the guard, not from the embed"
+    );
+    assert!(
+        (call..line!()).contains(&reported.1),
+        "the refusal named line {}, which is not the `condition` call of this test",
+        reported.1
+    );
+}
+
+#[test]
+fn the_fragment_guard_survives_a_build_without_debug_assertions() {
+    let path = crate_root().join(DB_SOURCE_DIR).join("sql.rs");
+    let text = std::fs::read_to_string(&path).expect("this crate builds from its own sql.rs");
+    assert!(
+        text.contains("assert_renumerable"),
+        "the embeds lost the guard that refuses a fragment of another statement"
+    );
+    let debug_only: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("debug_assert!"))
+        .collect();
+    assert!(
+        debug_only.is_empty(),
+        "a refusal written as a debug assertion is compiled out of a release build, which is \
+         where text naming more placeholders than the values sent to PostgreSQL does the damage: \
+         {debug_only:?}"
     );
 }
 
