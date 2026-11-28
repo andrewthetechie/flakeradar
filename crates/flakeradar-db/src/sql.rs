@@ -193,6 +193,12 @@ pub fn value_row(start: usize, width: usize) -> String {
 /// Moves every placeholder in `sql` up by `offset`, saturating: an offset of 4
 /// turns `$1` into `$5`.
 ///
+/// A run saturates because of the value it spells, never because of its length:
+/// leading zeroes are read as the number they pad, so a padded `$0001` is
+/// placeholder 1 and moves to `$5` like any other. A run spells no placeholder
+/// when its value is past the largest `usize`, and only then does it answer that
+/// largest number.
+///
 /// The move is exact because no statement in this crate dollar-quotes a body
 /// or spells a placeholder inside a single-quoted SQL string, where a dollar
 /// sign is only literal text; the SQL test file of this crate holds every
@@ -219,8 +225,10 @@ pub fn renumber(sql: &str, offset: usize) -> String {
         if digits.is_empty() {
             continue;
         }
-        // A run too long for a placeholder number names nothing: saturate it
-        // rather than overflow in a debug build.
+        // The limit is the value the digits spell, not the length of the run:
+        // leading zeroes are read as the number they pad. A run spelling what
+        // no placeholder holds saturates rather than overflowing in a debug
+        // build.
         let number = digits.parse::<usize>().unwrap_or(usize::MAX);
         moved.push_str(&number.saturating_add(offset).to_string());
     }

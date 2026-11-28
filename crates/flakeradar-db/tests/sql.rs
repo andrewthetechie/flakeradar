@@ -95,6 +95,30 @@ fn renumber_saturates_a_placeholder_too_large_for_usize() {
         format!("x = ${}", usize::MAX),
         "a digit run that cannot fit saturates instead of overflowing"
     );
+    assert_eq!(
+        renumber("$0000000000000000000000000000000000001", 4),
+        "$5",
+        "the parse limit is the value a run spells, not how many digits pad it, so a padded \
+         placeholder renumbers instead of saturating"
+    );
+    assert_eq!(
+        renumber("SELECT $0000000000000000000000000000000000001, $2", 1),
+        "SELECT $2, $3",
+        "a padded run takes its own number plus the offset and the placeholder after it \
+         still moves"
+    );
+    assert_eq!(
+        renumber("$0000", 0),
+        "$0",
+        "a run of nothing but zeroes folds to zero, which is no placeholder's number, and \
+         stays that instead of saturating"
+    );
+    assert_eq!(
+        renumber(&format!("${}{}", "0".repeat(36), "9".repeat(20)), 0),
+        format!("${}", usize::MAX),
+        "padding in front of a value past `usize::MAX` still saturates: the value is what \
+         has to fit"
+    );
 }
 
 #[test]
