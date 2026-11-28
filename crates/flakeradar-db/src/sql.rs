@@ -5,7 +5,15 @@
 //! hands out comes with the value it names, in bind order. [`rows`], [`one`] and
 //! [`required_one`] run a statement built that way, and [`get`] reads one column
 //! of a row. A caller that needs a bind of its own takes the number from
-//! [`Binds::bind`] rather than counting `$n` by hand.
+//! [`Binds::bind`] rather than counting `$n` by hand. A nested piece of SQL
+//! arrives as a [`Fragment`], whose own numbering [`Binds::embed`] moves to the
+//! builder's when it embeds, so neither side counts placeholders. Each embed
+//! offsets by the placeholders the outer has spent, reserved numbers included,
+//! so a fragment that carries a reservation keeps it when something is embedded
+//! into it. A fragment that spent a number it holds no value for agrees only with
+//! the statement that reserved it, and an embed refuses it in every build profile,
+//! because the alternative is to answer text whose placeholders name values no bind
+//! list holds.
 
 // Rust guideline compliant 2026-07-21
 
@@ -185,6 +193,169 @@ pub fn value_row(start: usize, width: usize) -> String {
     format!("({})", placeholder_list(start, width))
 }
 
+/// Moves every placeholder in `sql` up by `offset`, saturating: an offset of 4
+/// turns `$1` into `$5`.
+///
+/// A run saturates because of the value it spells, never because of its length:
+/// leading zeroes are read as the number they pad, so a padded `$0001` is
+/// placeholder 1 and moves to `$5` like any other. A run spells no placeholder
+/// when its value is past the largest `usize`, and only then does it answer that
+/// largest number.
+///
+/// The move is exact because no statement in this crate dollar-quotes a body
+/// or spells a placeholder inside a single-quoted SQL string, where a dollar
+/// sign is only literal text; the SQL test file of this crate holds every
+/// source file to that rule. A dollar sign that no ASCII digit follows is
+/// copied unchanged, so a tag opening a quoted body never moves.
+#[must_use]
+pub fn renumber(sql: &str, offset: usize) -> String {
+    let mut moved = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            moved.push(ch);
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(&digit) = chars.peek() {
+            if !digit.is_ascii_digit() {
+                break;
+            }
+            digits.push(digit);
+            chars.next();
+        }
+        moved.push('$');
+        if digits.is_empty() {
+            continue;
+        }
+        // The limit is the value the digits spell, not the length of the run:
+        // leading zeroes are read as the number they pad. A run spelling what
+        // no placeholder holds saturates rather than overflowing in a debug
+        // build.
+        let number = digits.parse::<usize>().unwrap_or(usize::MAX);
+        moved.push_str(&number.saturating_add(offset).to_string());
+    }
+    moved
+}
+
+/// A piece of a statement, the placeholders its text has spent, and the values
+/// the last of them name.
+///
+/// A fragment built through [`Fragment::new`] and [`Fragment::bind`] spends the
+/// numbers it holds, so its text starts at `$1`. A fragment from
+/// [`Binds::into_fragment`] also spent the numbers its statement reserved, and
+/// its values are the last of them. [`Fragment::embed`] and [`Binds::embed`]
+/// move an embedded fragment past what the outer has spent, reserved numbers
+/// included, so neither side counts placeholders.
+#[derive(Debug, Clone, Default)]
+pub struct Fragment {
+    sql: String,
+    values: Vec<Value>,
+    /// The placeholders this text has spent, reserved numbers included: the
+    /// offset an embed gives the inner fragment, and the highest number this
+    /// text can name.
+    spent: usize,
+}
+
+impl Fragment {
+    /// A fragment of `sql`, whose own placeholders start at `$1`.
+    #[must_use]
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            values: Vec::new(),
+            spent: 0,
+        }
+    }
+
+    /// Binds `value` and answers the placeholder that names it: `$1` first, and
+    /// after the reservation for a fragment that carries one.
+    pub fn bind(&mut self, value: Value) -> String {
+        let placeholder = format!("${}", self.spent.saturating_add(1));
+        self.values.push(value);
+        self.spent = self.spent.saturating_add(1);
+        placeholder
+    }
+
+    /// The text of the fragment, in the fragment's own numbering.
+    #[must_use]
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// The values bound so far, in bind order.
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The text and the bound values, in bind order.
+    ///
+    /// This is how a fragment that spent reserved numbers joins the statement
+    /// that reserved them: the text keeps the numbering that statement gave it,
+    /// and the values follow the ones that statement holds.
+    #[must_use]
+    pub fn into_parts(self) -> (String, Vec<Value>) {
+        (self.sql, self.values)
+    }
+
+    /// Refuses a fragment whose text spent a number it holds no value for, in
+    /// every build profile.
+    ///
+    /// Such a fragment came from [`Binds::into_fragment`] on a builder that
+    /// reserved placeholders, so its text agrees only with the numbering of the
+    /// statement that reserved them. [`renumber`] moves numbers up only, so
+    /// embedding it elsewhere would answer a number that names no value: the
+    /// fragment joins that statement instead, through [`Fragment::sql`] and
+    /// [`Fragment::into_parts`].
+    ///
+    /// The refusal is an assertion rather than a debug-only one because an
+    /// unrefused embed answers text: a release build would hand that text and its
+    /// short bind list to PostgreSQL, where the mismatch is a query error at best
+    /// and a wrong answer at worst. A caller that hits it wrote a program bug, so
+    /// there is nothing to recover from.
+    ///
+    /// # Panics
+    ///
+    /// Always, when the two counts differ. The message names both of them, and
+    /// `#[track_caller]` reports the embed that asked for the fragment.
+    #[track_caller]
+    fn assert_renumerable(&self) {
+        assert!(
+            self.spent == self.values.len(),
+            "a fragment that reserves numbers joins only the statement that reserved them: {} \
+             spent, {} held",
+            self.spent,
+            self.values.len(),
+        );
+    }
+
+    /// Appends the values of `inner` and answers its text, moved past the
+    /// placeholders this fragment has spent.
+    ///
+    /// The offset counts the placeholders this fragment has spent, reserved
+    /// numbers included, so an embedded fragment never collides with a number
+    /// [`Binds::after`] held back; for a plain fragment that is the number of
+    /// values it holds, exactly as before.
+    ///
+    /// # Panics
+    ///
+    /// When `inner` spent a number it holds no value for, in every build profile:
+    /// such a fragment belongs to the statement that reserved those numbers, and
+    /// no renumbering can place it here. The message of the refusal names the two
+    /// counts.
+    #[track_caller]
+    pub fn embed(&mut self, inner: Self) -> String {
+        inner.assert_renumerable();
+        let inner_spent = inner.spent;
+        let (sql, values) = inner.into_parts();
+        let sql = renumber(&sql, self.spent);
+        self.values.extend(values);
+        self.spent = self.spent.saturating_add(inner_spent);
+        sql
+    }
+}
+
 /// The conditions of one statement, with the binds they need.
 ///
 /// The first bind takes `$start`, so a statement can reserve the placeholders it
@@ -246,6 +417,62 @@ impl Binds {
     /// Adds a condition with no bind of its own.
     pub fn raw(&mut self, condition: impl Into<String>) {
         self.conditions.push(condition.into());
+    }
+
+    /// Appends the values of `fragment` and answers its text, moved to the
+    /// numbering of this builder.
+    ///
+    /// The offset counts the placeholders this builder has spent, reserved
+    /// numbers included, so an embedded fragment never collides with a number
+    /// [`Binds::after`] held back. The rule reads the same for a fragment: it
+    /// may name the numbers it spent, and its values are the last of them, so
+    /// a fragment that spent more numbers than it holds came from a statement
+    /// that reserved the extra ones and joins only that statement.
+    ///
+    /// # Panics
+    ///
+    /// When `fragment` spent a number it holds no value for, in every build
+    /// profile: embedding it would answer numbers that name no bound value, so the
+    /// embed refuses it instead. The message names the two counts.
+    #[must_use]
+    #[track_caller]
+    pub fn embed(&mut self, fragment: Fragment) -> String {
+        fragment.assert_renumerable();
+        let spent = fragment.spent;
+        let (sql, values) = fragment.into_parts();
+        let sql = renumber(&sql, self.next.saturating_sub(1));
+        self.next += spent;
+        self.values.extend(values);
+        sql
+    }
+
+    /// Adds the renumbered text of `fragment` as a condition, with its values.
+    ///
+    /// # Panics
+    ///
+    /// When `fragment` spent a number it holds no value for, in every build
+    /// profile: nothing is added to the builder in that case. See
+    /// [`Binds::embed`], which this method goes through.
+    #[track_caller]
+    pub fn condition(&mut self, fragment: Fragment) {
+        let condition = self.embed(fragment);
+        self.raw(condition);
+    }
+
+    /// The builder as a [`Fragment`], holding its own ` WHERE ...` suffix.
+    ///
+    /// The fragment has spent every number the builder spent, reserved included,
+    /// and its values are the last of them: the numbers before the first value
+    /// are the ones the statement spelled out itself, so suffix and values
+    /// answer one numbering, and an embed into this fragment continues after it.
+    #[must_use]
+    pub fn into_fragment(self) -> Fragment {
+        let sql = self.suffix();
+        Fragment {
+            sql,
+            values: self.values,
+            spent: self.next.saturating_sub(1),
+        }
     }
 
     /// The values bound so far, in bind order.
