@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       # Pinned so the cached binary is replaced when this is bumped.
-      CARGO_AUDIT_VERSION: 0.22.2
+      CARGO_AUDIT_VERSION: 0.23.0
       # Pinned to the sea-orm version the workspace depends on.
       SEA_ORM_CLI_VERSION: 2.0.4
       # Nextest starts its own Postgres only when this is unset; CI points the
