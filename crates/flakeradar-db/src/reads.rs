@@ -45,8 +45,8 @@ use crate::entity::{
 use crate::error::DbError;
 use crate::score_history;
 use crate::sql::{
-    Binds, ci_run_id, execution_status, get, id, one, optional_timestamp, required_one, rows,
-    score, timestamp,
+    Binds, Fragment, ci_run_id, execution_status, get, id, one, optional_timestamp, required_one,
+    rows, score, timestamp,
 };
 use crate::tier;
 
@@ -279,11 +279,18 @@ fn scope_conditions(scope: &Scope, repo_column: &str, project_column: &str, filt
     }
 }
 
-/// The SQL a `new_within_days` filter adds: the per-row newest old history point.
-fn newest_history_join(kind: EntityKind, alias: &str, cutoff: NaiveDate) -> String {
-    let lateral = score_history::newest_history_before(kind, alias)
-        .replace("$1::DATE", &format!("DATE '{}'", cutoff.format("%Y-%m-%d")));
-    format!(" LEFT JOIN LATERAL ({lateral}) AS past ON true")
+/// The join a view of "became flaky recently" adds: the per-row newest old
+/// history point, with the cut-off day as its bind.
+///
+/// Shared by the `new_within_days` filter, the new-flaky tile and the digest's
+/// recovered list, so none of them builds the lateral text itself.
+pub(crate) fn newest_history_join(kind: EntityKind, alias: &str, cutoff: NaiveDate) -> Fragment {
+    let (lateral, values) = score_history::newest_history_before(kind, alias, cutoff).into_parts();
+    let mut fragment = Fragment::new(format!(" LEFT JOIN LATERAL ({lateral}) AS past ON true"));
+    for value in values {
+        fragment.bind(value);
+    }
+    fragment
 }
 
 /// What the one leaderboard engine needs to know about an entity to query it.
@@ -508,11 +515,11 @@ impl Board<'_> {
         }
 
         if let Some(days) = self.options.new_within_days {
-            joins = newest_history_join(
+            joins = conditions.embed(newest_history_join(
                 self.entity.kind,
                 self.entity.alias,
                 self.today - Duration::days(days),
-            );
+            ));
             // The window compares a past Score, which has no `flaky_since`:
             // history records the score of its own day, not today's tier state.
             let placeholder = conditions.bind(Value::from(self.threshold));
@@ -999,24 +1006,22 @@ async fn new_flaky_count(
     filter: impl FnOnce(&mut Binds),
 ) -> Result<i64, DbError> {
     let cutoff = today - Duration::days(NEW_FLAKY_DAYS);
-    // The lateral subquery's cut-off is a literal day, so the binds stay simple.
-    let old_point = score_history::newest_history_before(tally.kind, tally.alias)
-        .replace("$1::DATE", &format!("DATE '{}'", cutoff.format("%Y-%m-%d")));
-    let mut new_flaky = Binds::after(2);
-    new_flaky.raw("(past.score IS NULL OR past.score < $1)");
+    let mut new_flaky = Binds::new();
+    let old_point = new_flaky.embed(newest_history_join(tally.kind, tally.alias, cutoff));
+    let below_threshold = new_flaky.bind(Value::from(threshold));
+    new_flaky.raw(format!(
+        "(past.score IS NULL OR past.score < {below_threshold})"
+    ));
     filter(&mut new_flaky);
     let new_sql = format!(
         "SELECT count(*) FILTER (WHERE {}) AS new_flaky \
-           FROM {} \
-           LEFT JOIN LATERAL ({old_point}) AS past ON true{}",
+           FROM {}{old_point}{}",
         tier::flaky_only(tally.alias),
         tally.from,
         new_flaky.suffix()
     );
-    let mut new_binds = vec![Value::from(threshold)];
-    new_binds.extend(new_flaky.into_values());
     let what = format!("{}new-flaky", tally.prefix);
-    let row = required_one(db, new_sql, new_binds, &what).await?;
+    let row = required_one(db, new_sql, new_flaky.into_values(), &what).await?;
     get(&row, "new_flaky")
 }
 
@@ -2231,7 +2236,8 @@ mod tests {
 
     use super::{
         Binds, EntityFilters, EntityKind, Filter, ListOptions, NEW_FLAKY_DAYS, ReadError,
-        ReadSettings, SortKey, TestListFilters, TierFilter, newest_history_join, scope_conditions,
+        ReadSettings, SortKey, TestListFilters, TierFilter, Value, newest_history_join,
+        scope_conditions,
     };
 
     #[test]
@@ -2391,15 +2397,17 @@ mod tests {
     }
 
     #[test]
-    fn the_new_flaky_window_reads_a_literal_day() {
+    fn the_new_flaky_window_binds_its_cut_off_day() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 20).expect("a day");
-        let join = newest_history_join(
-            EntityKind::Test,
-            "t",
-            today - chrono::Duration::days(NEW_FLAKY_DAYS),
+        let cutoff = today - chrono::Duration::days(NEW_FLAKY_DAYS);
+        let join = newest_history_join(EntityKind::Test, "t", cutoff);
+        assert!(join.sql().contains("h.day <= $1::DATE"), "{}", join.sql());
+        assert!(
+            join.sql().contains("h.test_case_id = t.id"),
+            "{}",
+            join.sql()
         );
-        assert!(join.contains("DATE '2026-01-13'"), "{join}");
-        assert!(join.contains("h.test_case_id = t.id"), "{join}");
+        assert_eq!(join.values(), [Value::from(cutoff)].as_slice());
     }
 
     #[test]

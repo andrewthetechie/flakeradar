@@ -13,6 +13,8 @@ use std::sync::{Arc, OnceLock};
 use chrono::NaiveDate;
 use sea_orm::Value;
 
+use flakeradar_core::model::EntityKind;
+use flakeradar_db::score_history;
 use flakeradar_db::sql::{Binds, Fragment, placeholder_list, renumber, value_row};
 
 /// The fixed day a fragment case binds, so the value comparison is exact.
@@ -177,6 +179,21 @@ fn a_fragments_parts_are_its_text_and_its_values() {
     let (sql, values) = fragment.into_parts();
     assert_eq!(sql, "h.day <= $1::DATE");
     assert_eq!(values, vec![Value::from(day())]);
+}
+
+#[test]
+fn the_newest_history_lateral_binds_its_cut_off_day() {
+    let history = score_history::newest_history_before(EntityKind::Test, "t", day());
+    assert!(
+        history.sql().contains("h.day <= $1::DATE"),
+        "{}",
+        history.sql()
+    );
+    assert_eq!(
+        history.values(),
+        [Value::from(day())].as_slice(),
+        "the cut-off day is the lateral's one bind"
+    );
 }
 
 #[test]

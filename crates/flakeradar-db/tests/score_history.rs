@@ -265,26 +265,24 @@ async fn lateral_scores(
     ids: &[i32],
     today: NaiveDate,
 ) -> std::collections::BTreeMap<i32, Option<f64>> {
-    let condition = newest_history_before(kind, "o");
+    let mut history = newest_history_before(kind, "o", today - Duration::days(TREND_DAYS));
+    let ids_placeholder = history.bind(sea_orm::Value::Array(
+        sea_orm::sea_query::ArrayType::Int,
+        Some(Box::new(
+            ids.iter().copied().map(sea_orm::Value::from).collect(),
+        )),
+    ));
     let sql = format!(
-        "SELECT o.id, ({condition}) AS score FROM {table} o \
-          WHERE o.id = ANY($2::INTEGER[]) ORDER BY o.id"
+        "SELECT o.id, ({}) AS score FROM {table} o \
+          WHERE o.id = ANY({ids_placeholder}::INTEGER[]) ORDER BY o.id",
+        history.sql()
     );
-    let values = vec![
-        sea_orm::Value::from(today - Duration::days(TREND_DAYS)),
-        sea_orm::Value::Array(
-            sea_orm::sea_query::ArrayType::Int,
-            Some(Box::new(
-                ids.iter().copied().map(sea_orm::Value::from).collect(),
-            )),
-        ),
-    ];
     let rows = db
         .connection()
         .query_all_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
             sql,
-            values,
+            history.values().to_vec(),
         ))
         .await
         .expect("the lateral scores");

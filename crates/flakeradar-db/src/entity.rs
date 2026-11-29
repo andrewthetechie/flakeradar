@@ -170,9 +170,9 @@ pub(crate) const IMPACT_COLUMNS: &str =
 /// failures are not the Test's cost. The Job arm reuses the attribution rule the
 /// Job score uses, so an explained failure costs the Job nothing.
 ///
-/// The cutoff is inlined as a literal for the reason `newest_history_join`
-/// inlines its own: the board's binds are positional and shared by the count and
-/// the page statement, so an extra bind would shift the filters' placeholders.
+/// The cutoff is inlined as a literal: the board's binds are positional and
+/// shared by the count and the page statement, so an extra bind would shift the
+/// filters' placeholders.
 pub(crate) fn impact_lateral_sql(kind: EntityKind, cutoff: DateTime<Utc>) -> String {
     let since = format!("timestamptz '{}'", cutoff.to_rfc3339());
     let descriptor = entity(kind);
