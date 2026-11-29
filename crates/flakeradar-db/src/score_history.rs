@@ -18,7 +18,7 @@ use crate::attribution::int_array;
 use crate::batching::chunks;
 use crate::entity::entity;
 use crate::error::DbError;
-use crate::sql::{get, rows, score, value_row};
+use crate::sql::{Fragment, get, rows, score, value_row};
 
 /// How many days of Score history the detail responses embed.
 ///
@@ -97,21 +97,25 @@ pub async fn past_scores(
     Ok(found)
 }
 
-/// A per-row lateral subquery: the owner row's newest Score history at least
-/// `days` old, or NULL.
+/// A per-row lateral subquery: the owner row's newest Score history at or before
+/// `cutoff`, or NULL.
 ///
 /// The same lookup [`past_scores`] does, as a SQL condition a list query can
 /// filter with before counting and paginating. `owner` is the table alias the
-/// caller uses for the Test or Job (`t` or `j`), and `$1` is the cut-off day.
+/// caller uses for the Test or Job (`t` or `j`). The fragment holds `cutoff` as
+/// its one bind, which its text names `$1`; [`crate::sql::Binds::embed`] moves
+/// that number into the embedding statement's own.
 #[must_use]
-pub fn newest_history_before(kind: EntityKind, owner: &str) -> String {
+pub fn newest_history_before(kind: EntityKind, owner: &str, cutoff: NaiveDate) -> Fragment {
     let table = entity(kind).history_table;
     let owner_column = entity(kind).owner_column;
-    format!(
+    let mut fragment = Fragment::new(format!(
         "SELECT h.flakiness_score AS score FROM {table} h \
           WHERE h.{owner_column} = {owner}.id AND h.day <= $1::DATE \
           ORDER BY h.day DESC LIMIT 1"
-    )
+    ));
+    fragment.bind(Value::from(cutoff));
+    fragment
 }
 
 /// One owner's history rows inside the detail window, oldest first.

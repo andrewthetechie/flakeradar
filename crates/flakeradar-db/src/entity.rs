@@ -31,7 +31,7 @@ use crate::attribution::job_execution_explained_sql;
 use crate::error::DbError;
 use crate::reads::{IMPACT_DAYS, ReadSettings};
 use crate::sql::{
-    execution_status, fingerprint, get, id, one, optional_timestamp, score, timestamp,
+    Fragment, execution_status, fingerprint, get, id, one, optional_timestamp, score, timestamp,
 };
 
 /// What the read statements need to know about one scored entity.
@@ -170,11 +170,11 @@ pub(crate) const IMPACT_COLUMNS: &str =
 /// failures are not the Test's cost. The Job arm reuses the attribution rule the
 /// Job score uses, so an explained failure costs the Job nothing.
 ///
-/// The cutoff is inlined as a literal for the reason `newest_history_join`
-/// inlines its own: the board's binds are positional and shared by the count and
-/// the page statement, so an extra bind would shift the filters' placeholders.
-pub(crate) fn impact_lateral_sql(kind: EntityKind, cutoff: DateTime<Utc>) -> String {
-    let since = format!("timestamptz '{}'", cutoff.to_rfc3339());
+/// The window's start is the fragment's one bind, so a caller embeds the lateral
+/// into its own statement instead of spelling the instant as text: [`Fragment::bind`]
+/// of the id continues the numbering, and [`crate::sql::Binds::embed`] moves the
+/// cutoff past the filters' placeholders.
+pub(crate) fn impact_lateral_sql(kind: EntityKind, since: DateTime<Utc>) -> Fragment {
     let descriptor = entity(kind);
     let (alias, table) = (descriptor.alias, descriptor.table);
     let aggregate = match kind {
@@ -188,7 +188,7 @@ pub(crate) fn impact_lateral_sql(kind: EntityKind, cutoff: DateTime<Utc>) -> Str
             WHERE e2.test_case_id = {alias}.id \
               AND e2.status IN ('failed', 'error') \
               AND NOT r2.infra_suspect \
-              AND e2.created_at > {since}"
+              AND e2.created_at > $1"
         ),
         // The Job tables appear under their bare names: the outer query aliases
         // them, and [`job_execution_explained_sql`] states its rule for those.
@@ -208,11 +208,15 @@ pub(crate) fn impact_lateral_sql(kind: EntityKind, cutoff: DateTime<Utc>) -> Str
             WHERE job_executions.job_id = {alias}.id \
               AND job_executions.status = 'failed' \
               AND NOT ({}) \
-              AND job_executions.created_at > {since}",
+              AND job_executions.created_at > $1",
             job_execution_explained_sql()
         ),
     };
-    format!(" LEFT JOIN LATERAL ({aggregate}) AS impact ON true")
+    let mut fragment = Fragment::new(format!(
+        " LEFT JOIN LATERAL ({aggregate}) AS impact ON true"
+    ));
+    fragment.bind(Value::from(since));
+    fragment
 }
 
 /// Whether a Test first seen at `first_seen_at` is within the new-test window.
@@ -349,11 +353,13 @@ pub(crate) async fn entity_row(
     let since = impact_since(settings);
     let descriptor = entity(kind);
     let (select, from, alias) = (descriptor.select, descriptor.from, descriptor.alias);
+    let mut impact = impact_lateral_sql(kind, since);
+    let id_placeholder = impact.bind(Value::from(entity_id));
     let sql = format!(
-        "{select}{IMPACT_COLUMNS} {from}{lateral} WHERE {alias}.id = $1",
-        lateral = impact_lateral_sql(kind, since)
+        "{select}{IMPACT_COLUMNS} {from}{} WHERE {alias}.id = {id_placeholder}",
+        impact.sql()
     );
-    one(db, sql, vec![Value::from(entity_id)]).await
+    one(db, sql, impact.into_parts().1).await
 }
 
 /// The locked twin of [`entity_row`]: the same row, `FOR UPDATE`, with the three
@@ -385,12 +391,14 @@ pub(crate) async fn locked_entity_row(
         descriptor.alias,
         descriptor.locked_select,
     );
+    let mut impact = impact_lateral_sql(kind, since);
+    let id_placeholder = impact.bind(Value::from(entity_id));
     let sql = format!(
-        "{select}{IMPACT_COLUMNS}{locked_select}{from}{lateral} WHERE {alias}.id = $1 \
+        "{select}{IMPACT_COLUMNS}{locked_select}{from}{} WHERE {alias}.id = {id_placeholder} \
          FOR UPDATE OF {alias}",
-        lateral = impact_lateral_sql(kind, since)
+        impact.sql()
     );
-    one(db, sql, vec![Value::from(entity_id)]).await
+    one(db, sql, impact.into_parts().1).await
 }
 
 /// Maps one row of [`entity_row`] or [`locked_entity_row`] into the response
@@ -415,7 +423,9 @@ pub(crate) fn entity_out(
 mod tests {
     //! The descriptor's own spellings, without a database.
 
-    use super::{EntityKind, entity};
+    use super::{EntityKind, entity, impact_lateral_sql};
+    use chrono::{DateTime, Utc};
+    use sea_orm::Value;
 
     /// The two `FROM` fields are one join spelled two ways, and the join text
     /// is the single-spaced sentence the statements serve.
@@ -476,5 +486,32 @@ mod tests {
         assert_eq!(entity(EntityKind::Job).lookup_column, "p.name");
         assert!(entity(EntityKind::Job).provider_only);
         assert!(!entity(EntityKind::Test).provider_only);
+    }
+
+    /// The impact lateral carries its window's start as a bind, in both arms, so
+    /// no statement that joins it spells an instant as text.
+    #[test]
+    fn the_impact_lateral_binds_its_cut_off_instant() {
+        let since = DateTime::parse_from_rfc3339("2026-07-21T00:00:00Z")
+            .expect("a fixed instant")
+            .with_timezone(&Utc);
+        let jobs = impact_lateral_sql(EntityKind::Job, since);
+        assert!(
+            jobs.sql().contains("job_executions.created_at > $1"),
+            "{}",
+            jobs.sql()
+        );
+        assert_eq!(
+            jobs.values(),
+            [Value::from(since)].as_slice(),
+            "the cut-off instant is the lateral's one bind"
+        );
+        let tests = impact_lateral_sql(EntityKind::Test, since);
+        assert!(
+            tests.sql().contains("e2.created_at > $1"),
+            "{}",
+            tests.sql()
+        );
+        assert_eq!(tests.values(), [Value::from(since)].as_slice());
     }
 }

@@ -19,8 +19,7 @@ use sea_orm::{ConnectionTrait, QueryResult, Value};
 
 use crate::entity::{IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since};
 use crate::error::DbError;
-use crate::reads::ReadSettings;
-use crate::score_history;
+use crate::reads::{ReadSettings, newest_history_join};
 use crate::sql::{Binds, get, id, one, optional_timestamp, rows};
 
 /// How many days a digest spans: one week, backwards and forwards.
@@ -149,21 +148,16 @@ async fn list_recovered(
     now: DateTime<Utc>,
     settings: &ReadSettings,
 ) -> Result<Vec<DigestTest>, DbError> {
-    // The lateral's cut-off day is a literal, the same way the board inlines its
-    // own, so the positional binds below it keep counting from `$1`.
     let week_ago = now.date_naive() - Duration::days(WEEK_DAYS);
-    let history = score_history::newest_history_before(EntityKind::Test, "t").replace(
-        "$1::DATE",
-        &format!("DATE '{}'", week_ago.format("%Y-%m-%d")),
-    );
     let mut binds = Binds::new();
+    let history = binds.embed(newest_history_join(EntityKind::Test, "t", week_ago));
     binds.eq("r.name", Value::from(repo.to_owned()));
     binds.raw("t.flaky_since IS NULL");
     let threshold = binds.bind(Value::from(settings.flake_threshold));
     binds.raw(format!("past.score >= {threshold}"));
     let tests_from = entity(EntityKind::Test).from;
     let sql = format!(
-        "{DIGEST_COLUMNS} {tests_from} LEFT JOIN LATERAL ({history}) AS past ON true{} \
+        "{DIGEST_COLUMNS} {tests_from}{history}{} \
           ORDER BY t.id",
         binds.suffix()
     );
@@ -180,8 +174,8 @@ async fn list_top_impact(
     repo: &str,
     settings: &ReadSettings,
 ) -> Result<Vec<DigestTest>, DbError> {
-    let impact = impact_lateral_sql(EntityKind::Test, impact_since(settings));
     let mut binds = Binds::new();
+    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
     binds.eq("r.name", Value::from(repo.to_owned()));
     binds.raw("impact.impacted_runs > 0");
     let tests_from = entity(EntityKind::Test).from;
