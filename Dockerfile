@@ -5,7 +5,7 @@
 # in the binary. See docs/adr/0010-rust-rewrite.md.
 
 # Build the dashboard. Cargo never runs npm; this stage is how a build gets one.
-FROM node:22-slim AS frontend
+FROM node:26-slim AS frontend
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -25,7 +25,7 @@ COPY crates ./crates
 COPY --from=frontend /build/dist ./frontend/dist
 RUN cargo build --release --locked -p flakeradar
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:25ac8f0c3b2334a9eb05452266bd4697864a8c8ef0ef71e5e6480d7f92868329
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=builder /src/target/release/flakeradar /flakeradar
 # The image is the one deployment that must answer from outside its container;
 # everything else binds loopback until its operator says otherwise.

@@ -38,7 +38,7 @@ jobs:
       FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -165,7 +165,7 @@ jobs:
       FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -409,7 +409,7 @@ jobs:
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -538,7 +538,7 @@ jobs:
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -674,7 +674,7 @@ jobs:
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -921,7 +921,7 @@ jobs:
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
