@@ -27,7 +27,7 @@ env:
 jobs:
   rust:
     name: Rust (fmt + clippy + test + audit)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       # Pinned so the cached binary is replaced when this is bumped.
       CARGO_AUDIT_VERSION: 0.23.0
@@ -52,7 +52,7 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -90,7 +90,7 @@ jobs:
 
       - name: Cache sea-orm-cli binary
         id: cache-sea-orm-cli
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/sea-orm-cli
           key: sea-orm-cli-${{ runner.os }}-${{ env.SEA_ORM_CLI_VERSION }}
@@ -115,7 +115,7 @@ jobs:
         # if-no-files-found: error turns a missing report into a visible CI
         # failure rather than silently succeeding without an artifact.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-rust
           path: target/nextest/ci/junit.xml
@@ -123,7 +123,7 @@ jobs:
 
       - name: Cache cargo-audit binary
         id: cache-audit
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
@@ -139,7 +139,7 @@ jobs:
       - name: Cache RustSec advisory database
         # Restores the newest clone; `cargo audit` then fetches only the new
         # commits instead of cloning the whole database. Saved once a day.
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/advisory-db
           key: advisory-db-${{ steps.advisory-day.outputs.day }}
@@ -150,7 +150,7 @@ jobs:
 
   coverage:
     name: Rust coverage (lines + branches)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       # Read main's coverage artifact for the PR comparison.
@@ -179,7 +179,7 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install the coverage toolchain
         # Installed by name and invoked as `cargo +$COVERAGE_TOOLCHAIN`, never
@@ -199,9 +199,9 @@ jobs:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Run tests with coverage
         # --no-report: collect once, then export each format from the same data.
@@ -246,7 +246,7 @@ jobs:
 
       - name: Upload coverage reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-rust
           path: |
@@ -257,7 +257,7 @@ jobs:
       # Each push to main stores its coverage; PRs compare against it.
       - name: Upload coverage baseline (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rust-coverage
           path: coverage-summary.json
@@ -268,15 +268,15 @@ jobs:
   # reach a release. Needs only checkout and Node.
   version-consistency:
     name: Release version consistency
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Test the version script
         run: node --test scripts/version.test.mjs
@@ -296,12 +296,12 @@ jobs:
         working-directory: frontend
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -325,7 +325,7 @@ jobs:
       # Each push to main stores its coverage; PRs compare against it.
       - name: Upload coverage baseline (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: frontend-coverage
           path: frontend/test-results/coverage/coverage-summary.json
@@ -381,10 +381,10 @@ jobs:
   # the packaging jobs in `release.yml` are what prove the full binary.
   binary:
     name: Binary (release)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -395,7 +395,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Upload the binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flakeradar-linux-x86_64
           path: target/release/flakeradar
@@ -406,7 +406,7 @@ jobs:
   report-action:
     name: Report action (fixtures)
     needs: binary
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     services:
       postgres:
         image: postgres:17-alpine
@@ -427,10 +427,10 @@ jobs:
       FLAKERADAR_API_TOKEN: flakeradar-test-token
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: flakeradar-linux-x86_64
           path: ${{ runner.temp }}/bin
@@ -535,7 +535,7 @@ jobs:
   summary-action:
     name: Summary action (fixture)
     needs: binary
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     services:
       postgres:
         image: postgres:17-alpine
@@ -556,10 +556,10 @@ jobs:
       FLAKERADAR_API_TOKEN: flakeradar-test-token
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: flakeradar-linux-x86_64
           path: ${{ runner.temp }}/bin
@@ -671,7 +671,7 @@ jobs:
   samples:
     name: Samples (GitLab reporter + demo data)
     needs: binary
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     services:
       postgres:
         image: postgres:17-alpine
@@ -693,21 +693,21 @@ jobs:
       FLAKERADAR_URL: http://127.0.0.1:8000
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           # The GitLab reporter sample is standard library only, and its test
           # needs nothing but pytest; the demo simulator reads its results over
           # httpx.
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Install the sample test's two dependencies
         run: pip install pytest httpx
 
       - name: Download the binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: flakeradar-linux-x86_64
           path: ${{ runner.temp }}/bin
@@ -772,7 +772,7 @@ jobs:
   # matrix). `dorny/paths-filter` is what writers-app uses for the same reason.
   changes:
     name: Changed paths
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
@@ -781,11 +781,11 @@ jobs:
       relevant: ${{ steps.filter.outputs.relevant }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Filter
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           filters: |
             relevant:
@@ -812,18 +812,18 @@ jobs:
     if: >-
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     defaults:
       run:
         working-directory: frontend
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -834,7 +834,7 @@ jobs:
         run: npm run build
 
       - name: Upload dist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
           path: frontend/dist
@@ -854,18 +854,18 @@ jobs:
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true') &&
       needs.frontend-dist.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     defaults:
       run:
         working-directory: frontend
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -873,7 +873,7 @@ jobs:
         run: npm ci
 
       - name: Download the built dashboard
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: frontend-dist
           path: frontend/dist
@@ -885,7 +885,7 @@ jobs:
         run: echo "version=$(node -p 'require("./package.json").devDependencies["@playwright/test"]')" >> "$GITHUB_OUTPUT"
 
       - name: Cache the Chromium download
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
@@ -900,7 +900,7 @@ jobs:
 
       - name: Upload the trace and the report (failures only)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-ui
           path: |
@@ -918,7 +918,7 @@ jobs:
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true') &&
       needs.frontend-dist.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     services:
       postgres:
         image: postgres:17-alpine
@@ -942,20 +942,20 @@ jobs:
         working-directory: frontend
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           # The seeder is the demo simulator, which reads its results over httpx.
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Install the seeder's dependency
         run: pip install httpx
@@ -964,7 +964,7 @@ jobs:
         run: npm ci
 
       - name: Download the built dashboard
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: frontend-dist
           path: frontend/dist
@@ -986,7 +986,7 @@ jobs:
         run: echo "version=$(node -p 'require("./package.json").devDependencies["@playwright/test"]')" >> "$GITHUB_OUTPUT"
 
       - name: Cache the Chromium download
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
@@ -999,7 +999,7 @@ jobs:
 
       - name: Upload the trace and the report (failures only)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-e2e
           path: |
@@ -1050,10 +1050,10 @@ jobs:
       FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the built frontend
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: frontend-dist
           path: frontend/dist
@@ -1107,7 +1107,7 @@ jobs:
           }
 
       - name: Set up PostgreSQL
-        uses: ikalnytskyi/action-setup-postgres@v8
+        uses: ikalnytskyi/action-setup-postgres@v9
         with:
           username: flakeradar
           password: flakeradar
@@ -1122,7 +1122,7 @@ jobs:
             "$FLAKERADAR_TEST_DATABASE_URL"
 
       - name: Upload the binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flakeradar-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}
