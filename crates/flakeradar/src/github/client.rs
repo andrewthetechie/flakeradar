@@ -175,8 +175,7 @@ impl Answer {
         let message = self
             .json_object()
             .and_then(|body| body.get("message"))
-            .map(|message| message.to_string().to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|message| message.to_string().to_lowercase());
         message.contains("rate limit")
     }
 

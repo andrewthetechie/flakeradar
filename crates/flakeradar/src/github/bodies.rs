@@ -102,8 +102,7 @@ pub fn fixed_comment(
 ) -> String {
     let where_clause = default_branch
         .filter(|branch| !branch.is_empty())
-        .map(|branch| format!(" on `{branch}`"))
-        .unwrap_or_default();
+        .map_or_default(|branch| format!(" on `{branch}`"));
     let body = format!(
         "FlakeRadar: {clean_streak} passing runs{where_clause} since the last failure \
          (score now {score:.2}). The fix appears to hold."
@@ -420,9 +419,8 @@ pub fn job_issue_body(
         "timeouts, or a crash before the tests run. If the failures cluster on one runner, that runner",
         "may be the cause. Open the job and fix the failing step, then re-run.",
     ]);
-    let rows: Vec<String> = history
-        .map(|history| history.executions.iter().map(execution_line).collect())
-        .unwrap_or_default();
+    let rows: Vec<String> =
+        history.map_or_default(|history| history.executions.iter().map(execution_line).collect());
     body.executions(
         "| Outcome | Commit | Branch | Attempt | Runner | Job |",
         "|---|---|---|---|---|---|",

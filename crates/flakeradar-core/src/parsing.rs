@@ -853,8 +853,7 @@ fn doctype(text: &str) -> Option<Doctype<'_>> {
     let (length, inside) = declaration_extent(rest);
     let after_name = rest
         .get(OPEN.len()..)
-        .map(|tail| split_name(tail.trim_start()).1)
-        .unwrap_or_default()
+        .map_or_default(|tail| split_name(tail.trim_start()).1)
         .trim_start();
     Some(Doctype {
         subset: inside.and_then(|range| rest.get(range)).unwrap_or_default(),
