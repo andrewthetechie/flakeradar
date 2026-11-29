@@ -358,7 +358,7 @@ impl Replay {
         } else {
             None
         };
-        let endpoint = webhooks.as_ref().map(MockServer::uri).unwrap_or_default();
+        let endpoint = webhooks.as_ref().map_or_default(MockServer::uri);
         let settings = settings_for(scenario, &db, &endpoint);
         let app = build_app(
             AppState::new(db.connection().clone(), Arc::new(settings.clone()))
@@ -1130,17 +1130,15 @@ fn path_item_methods(item: &Map<String, Value>) -> Vec<&str> {
 /// operation takes them beside the ones it declares itself.
 fn parameter_names(item: &Map<String, Value>, method: &str) -> Vec<String> {
     let declared = |list: Option<&Value>| -> Vec<String> {
-        list.and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|parameter| {
-                        let place = parameter.get("in").and_then(Value::as_str)?;
-                        let name = parameter.get("name").and_then(Value::as_str)?;
-                        Some(format!("{place} {name}"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        list.and_then(Value::as_array).map_or_default(|list| {
+            list.iter()
+                .filter_map(|parameter| {
+                    let place = parameter.get("in").and_then(Value::as_str)?;
+                    let name = parameter.get("name").and_then(Value::as_str)?;
+                    Some(format!("{place} {name}"))
+                })
+                .collect()
+        })
     };
     let operation = item.get(method);
     let mut names = declared(item.get("parameters"));
@@ -1157,7 +1155,7 @@ fn parameter_names(item: &Map<String, Value>, method: &str) -> Vec<String> {
 /// method listed, another invented — is still reported. An item with no method at
 /// all documents nothing, and so proves nothing.
 fn added_path(item: &Value, path: &str, additions: &Additions) -> bool {
-    let methods = item.as_object().map(path_item_methods).unwrap_or_default();
+    let methods = item.as_object().map_or_default(path_item_methods);
     !methods.is_empty() && methods.iter().all(|method| additions.path(method, path))
 }
 
@@ -1166,8 +1164,7 @@ fn schema_fields(schema: &Value) -> Vec<String> {
     let mut names: Vec<String> = schema
         .get("properties")
         .and_then(Value::as_object)
-        .map(|properties| properties.keys().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|properties| properties.keys().cloned().collect());
     names.sort();
     names
 }
@@ -1329,14 +1326,13 @@ fn compare_openapi_required(
         schema
             .get("required")
             .and_then(Value::as_array)
-            .map(|names| {
+            .map_or_default(|names| {
                 names
                     .iter()
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect()
             })
-            .unwrap_or_default()
     };
     let (recorded_required, answered_required) = (required(recorded), required(answered));
     for field in &recorded_required {
@@ -1495,7 +1491,7 @@ fn is_scalar(schema: &Value) -> bool {
 
 /// The type names one `type` member holds, as a list.
 fn schema_type_names(kind: Option<&Value>) -> Vec<String> {
-    kind.map(kind_names).unwrap_or_default()
+    kind.map_or_default(kind_names)
 }
 
 /// The type names a `type` member holds, whether it is one name or a list.

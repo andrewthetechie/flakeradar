@@ -1530,15 +1530,12 @@ async fn attach_explaining_siblings(
 /// The `runner_labels` column as the sorted, deduplicated label set.
 fn runner_labels(row: &QueryResult) -> Result<Vec<String>, DbError> {
     let raw: JsonValue = get(row, "runner_labels")?;
-    let mut labels: Vec<String> = raw
-        .as_array()
-        .map(|labels| {
-            labels
-                .iter()
-                .filter_map(|label| label.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut labels: Vec<String> = raw.as_array().map_or_default(|labels| {
+        labels
+            .iter()
+            .filter_map(|label| label.as_str().map(str::to_owned))
+            .collect()
+    });
     labels.sort_unstable();
     labels.dedup();
     Ok(labels)
@@ -1704,8 +1701,7 @@ fn tally_runners(rows: &[QueryResult]) -> Result<Vec<RunnerStat>, DbError> {
         stats.push(RunnerStat {
             labels: name_labels
                 .get(&name)
-                .map(|labels| labels.iter().cloned().collect())
-                .unwrap_or_default(),
+                .map_or_default(|labels| labels.iter().cloned().collect()),
             name: Some(name),
             executions: counts.executions,
             unexplained: counts.unexplained,

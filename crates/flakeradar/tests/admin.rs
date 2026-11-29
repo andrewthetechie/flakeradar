@@ -142,7 +142,7 @@ async fn projects_of(app: &Router, repo: &str) -> Vec<String> {
         .expect("repos is a list")
         .iter()
         .find(|entry| entry["name"] == json!(repo))
-        .map(|entry| {
+        .map_or_default(|entry| {
             entry["projects"]
                 .as_array()
                 .expect("projects is a list")
@@ -150,7 +150,6 @@ async fn projects_of(app: &Router, repo: &str) -> Vec<String> {
                 .map(|project| project["name"].as_str().expect("a name").to_owned())
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 #[tokio::test]

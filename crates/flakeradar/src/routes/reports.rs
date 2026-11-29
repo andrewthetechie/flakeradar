@@ -529,8 +529,7 @@ async fn report_body(request: Request) -> Result<Bytes, ApiError> {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .unwrap_or_default();
+        .map_or_default(str::to_owned);
     let bytes = Bytes::from_request(request, &())
         .await
         .map_err(|rejection| report_body_error(&rejection))?;
