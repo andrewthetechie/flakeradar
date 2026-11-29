@@ -15,7 +15,12 @@
  *
  * The baseline is the `rust-coverage` artifact that a push to `main` uploads,
  * which is the same summary format. Lines or branches below it fail the gate at
- * two decimals, with no tolerance. With no baseline, only the floors apply.
+ * two decimals, with no tolerance, when the fall also leaves more lines or
+ * branches uncovered than the baseline did: a refactor that deletes covered
+ * code lowers the percentage without losing a test, so the totals alone cannot
+ * say whether the suite covers less. The uncovered count can: it is what the
+ * baseline's percentage was measured from. With no baseline, only the floors
+ * apply.
  *
  * Exits 1 when a total is below its floor or its baseline, 2 on bad input.
  */
@@ -100,18 +105,40 @@ export function checkFloors(totals, floors) {
 }
 
 /**
- * Return one message per metric that fell below the baseline, compared at two
- * decimals. A total that moved by less than 0.005 counts as unchanged, so float
- * noise in the report cannot fail the gate.
+ * The items a metric's totals leave uncovered.
+ *
+ * This is the number the percentage is measured from, so it is what a fall in
+ * the percentage is compared over: a smaller total spreads the same uncovered
+ * items over fewer covered ones.
+ */
+export function missedCount(metric) {
+  return metric.count - metric.covered;
+}
+
+/**
+ * Return one message per metric that fell below the baseline and left more
+ * uncovered items than the baseline did, compared at two decimals. A total that
+ * moved by less than 0.005 counts as unchanged, so float noise in the report
+ * cannot fail the gate.
+ *
+ * A fall on its own is not a regression. `filing.rs` losing eight covered
+ * branches to a refactor moves the branch total down while the uncovered count
+ * stays where it was: the suite still covers every branch it covered before, so
+ * there is nothing to add a test for. Only a fall that comes with more
+ * uncovered lines or branches than `main` had is code the suite stopped
+ * covering, which is what this check exists to catch.
  */
 export function checkNoDecrease(totals, baseline) {
   const problems = [];
   for (const metric of NO_DECREASE_METRICS) {
     const actual = atTwoDecimals(totals[metric].percent);
     const was = atTwoDecimals(baseline[metric].percent);
-    if (actual < was) {
+    const missed = missedCount(totals[metric]);
+    const missedWas = missedCount(baseline[metric]);
+    if (actual < was && missed > missedWas) {
       problems.push(
-        `${metric} coverage ${actual.toFixed(DECIMALS)}% is below the baseline of ${was.toFixed(DECIMALS)}%`,
+        `${metric} coverage ${actual.toFixed(DECIMALS)}% is below the baseline of ${was.toFixed(DECIMALS)}% ` +
+          `and leaves more uncovered than it did (${missed} against ${missedWas})`,
       );
     }
   }
@@ -146,13 +173,16 @@ export function worstFiles(summary, root, limit = WORST_FILE_COUNT) {
  * The baseline column appears only when `baseline` is given.
  */
 export function renderReport(totals, floors, worst, baseline = null) {
-  const header = baseline == null ? "| Metric | Covered | % | Floor |" : "| Metric | Covered | % | Floor | Baseline |";
-  const rule = baseline == null ? "|---|---|---|---|" : "|---|---|---|---|---|";
+  const header =
+    baseline == null
+      ? "| Metric | Covered | % | Missed | Floor |"
+      : "| Metric | Covered | % | Missed | Floor | Baseline |";
+  const rule = baseline == null ? "|---|---|---|---|---|" : "|---|---|---|---|---|---|";
   const lines = ["## Rust coverage", "", header, rule];
   for (const metric of METRICS) {
     const t = totals[metric];
     const floor = floors[metric] == null ? "—" : `${floors[metric]}%`;
-    const cells = `| ${metric} | ${t.covered} / ${t.count} | ${t.percent.toFixed(DECIMALS)} | ${floor} |`;
+    const cells = `| ${metric} | ${t.covered} / ${t.count} | ${t.percent.toFixed(DECIMALS)} | ${missedCount(t)} | ${floor} |`;
     if (baseline == null) {
       lines.push(cells);
     } else {

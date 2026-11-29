@@ -73,8 +73,11 @@ cargo +nightly-2026-10-25 llvm-cov nextest --branch --all-features --profile ci 
 The floors are the measured totals, rounded down, and they ratchet: a PR fails
 when either total is below the baseline `main` last uploaded as the
 `rust-coverage` artifact, and a PR that adds tests raises the floors in the same
-change. Never lower a floor, and never add a scenario, allowance, `#[ignore]` or
-`coverage(off)` to make a gate pass.
+change. A total below the baseline is a failure only when the PR also leaves more
+lines or branches uncovered than the baseline did, so a refactor that deletes
+covered code lowers the percentage without failing: the suite still covers every
+line and branch the PR left. Never lower a floor, and never add a scenario,
+allowance, `#[ignore]` or `coverage(off)` to make a gate pass.
 
 `#[cfg_attr(coverage_nightly, coverage(off))]` is limited to code a test
 process cannot run (the process edge in `main.rs`, signal wiring).

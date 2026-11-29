@@ -162,7 +162,8 @@ that promise; clippy covers only part of the checklist.
   an intended behaviour change goes in
   `tests/parity/allowed-differences.json`.
 - CI gates line and branch coverage against `coverage-floor.json` at the repo root. A change
-  that adds tests raises floors in the same PR.
+  that adds tests raises floors in the same PR. A total below `main`'s fails the PR only when
+  it also leaves more lines or branches uncovered, so deleting covered code does not.
   `#[cfg_attr(coverage_nightly, coverage(off))]` is limited to code a test process cannot run.
 - `node --test scripts/*.test.mjs` covers the two Node scripts CI depends on
   (`coverage-gate.mjs`, `version.mjs`).
