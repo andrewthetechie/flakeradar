@@ -59,8 +59,11 @@
   "dependencyDashboard": { "enabled": true },
 
   // Advisory-driven updates (GitHub's dependency graph and OSV, the latter
-  // needing no setup) follow the same policy: if CI passes, they merge.
-  "vulnerabilityAlerts": { "enabled": true },
+  // needing no setup) follow the same policy: if CI passes, they merge. The
+  // `config:recommended` preset parks each advisory PR behind a Dependency
+  // Dashboard checkbox, which would leave a security fix waiting for a human;
+  // CI is the gate here, so the PR opens on its own.
+  "vulnerabilityAlerts": { "enabled": true, "dependencyDashboardApproval": false },
   "osvVulnerabilityAlerts": true,
 
   // Refresh each lockfile once per cycle, so transitive crates and npm
@@ -167,6 +170,11 @@
       "matchManagers": ["npm"],
       "groupName": "javascript dependencies",
       "groupSlug": "javascript"
+    },
+    {
+      "description": "typescript-eslint refuses to load under TypeScript 7 until it supports TS 7.1 and later (typescript-eslint#10940), so a TypeScript 7 bump fails `npm run lint` however the code reads. TypeScript 6 rides in the javascript group; revisit this cap when typescript-eslint ships support.",
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<7"
     },
     {
       "description": "The lockfile-only refreshes for both ecosystems, which the per-ecosystem rules above would otherwise split.",
