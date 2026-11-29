@@ -8,12 +8,11 @@
 //! [`Binds::bind`] rather than counting `$n` by hand. A nested piece of SQL
 //! arrives as a [`Fragment`], whose own numbering [`Binds::embed`] moves to the
 //! builder's when it embeds, so neither side counts placeholders. Each embed
-//! offsets by the placeholders the outer has spent, reserved numbers included,
-//! so a fragment that carries a reservation keeps it when something is embedded
-//! into it. A fragment that spent a number it holds no value for agrees only with
-//! the statement that reserved it, and an embed refuses it in every build profile,
-//! because the alternative is to answer text whose placeholders name values no bind
-//! list holds.
+//! offsets by the placeholders the outer has spent, so an embedded fragment
+//! never collides with a number the outer named. A fragment that spent a number
+//! it holds no value for agrees with no statement at all, and an embed refuses
+//! it in every build profile, because the alternative is to answer text whose
+//! placeholders name values no bind list holds.
 
 // Rust guideline compliant 2026-07-21
 
@@ -239,21 +238,19 @@ pub fn renumber(sql: &str, offset: usize) -> String {
 }
 
 /// A piece of a statement, the placeholders its text has spent, and the values
-/// the last of them name.
+/// they name.
 ///
 /// A fragment built through [`Fragment::new`] and [`Fragment::bind`] spends the
-/// numbers it holds, so its text starts at `$1`. A fragment from
-/// [`Binds::into_fragment`] also spent the numbers its statement reserved, and
-/// its values are the last of them. [`Fragment::embed`] and [`Binds::embed`]
-/// move an embedded fragment past what the outer has spent, reserved numbers
-/// included, so neither side counts placeholders.
+/// numbers it holds, so its text starts at `$1`, and so does the one
+/// [`Binds::into_fragment`] answers from a builder. [`Fragment::embed`] and
+/// [`Binds::embed`] move an embedded fragment past what the outer has spent, so
+/// neither side counts placeholders.
 #[derive(Debug, Clone, Default)]
 pub struct Fragment {
     sql: String,
     values: Vec<Value>,
-    /// The placeholders this text has spent, reserved numbers included: the
-    /// offset an embed gives the inner fragment, and the highest number this
-    /// text can name.
+    /// The placeholders this text has spent: the offset an embed gives the inner
+    /// fragment, and the highest number this text can name.
     spent: usize,
 }
 
@@ -269,7 +266,7 @@ impl Fragment {
     }
 
     /// Binds `value` and answers the placeholder that names it: `$1` first, and
-    /// after the reservation for a fragment that carries one.
+    /// after every number this fragment has already spent.
     pub fn bind(&mut self, value: Value) -> String {
         let placeholder = format!("${}", self.spent.saturating_add(1));
         self.values.push(value);
@@ -291,9 +288,10 @@ impl Fragment {
 
     /// The text and the bound values, in bind order.
     ///
-    /// This is how a fragment that spent reserved numbers joins the statement
-    /// that reserved them: the text keeps the numbering that statement gave it,
-    /// and the values follow the ones that statement holds.
+    /// This is how a fragment joins a statement outside [`Fragment::embed`] or
+    /// [`Binds::embed`]: the text keeps its own numbering, so the caller moves it
+    /// with [`renumber`] and puts these values after the ones that statement
+    /// already holds.
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<Value>) {
         (self.sql, self.values)
@@ -302,12 +300,11 @@ impl Fragment {
     /// Refuses a fragment whose text spent a number it holds no value for, in
     /// every build profile.
     ///
-    /// Such a fragment came from [`Binds::into_fragment`] on a builder that
-    /// reserved placeholders, so its text agrees only with the numbering of the
-    /// statement that reserved them. [`renumber`] moves numbers up only, so
-    /// embedding it elsewhere would answer a number that names no value: the
-    /// fragment joins that statement instead, through [`Fragment::sql`] and
-    /// [`Fragment::into_parts`].
+    /// Such a fragment came from a builder that spent placeholders it never
+    /// bound, so its text agrees only with the numbering of the statement that
+    /// built it. [`renumber`] moves numbers up only, so embedding it elsewhere
+    /// would answer a number that names no value: the fragment joins that
+    /// statement instead, through [`Fragment::sql`] and [`Fragment::into_parts`].
     ///
     /// The refusal is an assertion rather than a debug-only one because an
     /// unrefused embed answers text: a release build would hand that text and its
@@ -333,17 +330,16 @@ impl Fragment {
     /// Appends the values of `inner` and answers its text, moved past the
     /// placeholders this fragment has spent.
     ///
-    /// The offset counts the placeholders this fragment has spent, reserved
-    /// numbers included, so an embedded fragment never collides with a number
-    /// [`Binds::after`] held back; for a plain fragment that is the number of
-    /// values it holds, exactly as before.
+    /// The offset counts the placeholders this fragment has spent, so an embedded
+    /// fragment never collides with a number this one named; for a fragment whose
+    /// every spent number has a value, that is the number of values it holds.
     ///
     /// # Panics
     ///
     /// When `inner` spent a number it holds no value for, in every build profile:
-    /// such a fragment belongs to the statement that reserved those numbers, and
-    /// no renumbering can place it here. The message of the refusal names the two
-    /// counts.
+    /// such a fragment agrees only with the numbering of the statement that built
+    /// it, and no renumbering can place it here. The message of the refusal names
+    /// the two counts.
     #[track_caller]
     pub fn embed(&mut self, inner: Self) -> String {
         inner.assert_renumerable();
@@ -358,8 +354,9 @@ impl Fragment {
 
 /// The conditions of one statement, with the binds they need.
 ///
-/// The first bind takes `$start`, so a statement can reserve the placeholders it
-/// spells out itself and let the builder number the rest.
+/// The first bind takes `$1`. A nested piece of SQL arrives as a [`Fragment`],
+/// whose numbering [`Binds::embed`] moves, so no caller counts the placeholders of
+/// the piece it embeds.
 #[derive(Debug, Clone)]
 pub struct Binds {
     conditions: Vec<String>,
@@ -381,16 +378,6 @@ impl Binds {
             conditions: Vec::new(),
             values: Vec::new(),
             next: 1,
-        }
-    }
-
-    /// A builder whose first placeholder is `$start`.
-    #[must_use]
-    pub fn after(start: usize) -> Self {
-        Self {
-            conditions: Vec::new(),
-            values: Vec::new(),
-            next: start,
         }
     }
 
@@ -422,12 +409,11 @@ impl Binds {
     /// Appends the values of `fragment` and answers its text, moved to the
     /// numbering of this builder.
     ///
-    /// The offset counts the placeholders this builder has spent, reserved
-    /// numbers included, so an embedded fragment never collides with a number
-    /// [`Binds::after`] held back. The rule reads the same for a fragment: it
-    /// may name the numbers it spent, and its values are the last of them, so
-    /// a fragment that spent more numbers than it holds came from a statement
-    /// that reserved the extra ones and joins only that statement.
+    /// The offset counts the placeholders this builder has spent, so an embedded
+    /// fragment never collides with a number this builder named. The rule reads the
+    /// same for a fragment: it may name the numbers it spent, and its values are
+    /// the last of them, so a fragment that spent more numbers than it holds names
+    /// values no bind list has.
     ///
     /// # Panics
     ///
@@ -461,10 +447,9 @@ impl Binds {
 
     /// The builder as a [`Fragment`], holding its own ` WHERE ...` suffix.
     ///
-    /// The fragment has spent every number the builder spent, reserved included,
-    /// and its values are the last of them: the numbers before the first value
-    /// are the ones the statement spelled out itself, so suffix and values
-    /// answer one numbering, and an embed into this fragment continues after it.
+    /// The fragment has spent every number the builder spent and holds the value
+    /// each of them names, so suffix and values answer one numbering, and an embed
+    /// into this fragment continues after it.
     #[must_use]
     pub fn into_fragment(self) -> Fragment {
         let sql = self.suffix();
@@ -495,5 +480,105 @@ impl Binds {
         } else {
             format!(" WHERE {}", self.conditions.join(" AND "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The embed guard, which needs the private counts: a fragment that spent a number it
+    //! holds no value for is unbuildable through the public API, so only this module can
+    //! hand one to an embed.
+
+    use std::panic;
+    use std::sync::{Arc, OnceLock};
+
+    use super::*;
+
+    /// A fragment whose text spent `$1` through `$3` and holds one value: the shape the
+    /// guard refuses, because two of its numbers name no value.
+    fn spent_more_than_it_holds() -> Fragment {
+        Fragment {
+            sql: " WHERE x = $3".to_owned(),
+            values: vec![Value::from(1_i64)],
+            spent: 3,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "3 spent, 1 held")]
+    fn a_builder_refuses_a_fragment_that_belongs_to_another_statement() {
+        let mut fresh = Binds::new();
+        let answer = fresh.embed(spent_more_than_it_holds());
+        assert!(
+            answer.is_empty(),
+            "the embed of a skewed fragment answered {answer} instead of refusing it"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "3 spent, 1 held")]
+    fn a_fragment_refuses_a_fragment_that_belongs_to_another_statement() {
+        let mut outer = Fragment::new("a = $1");
+        outer.bind(Value::from(9_i64));
+        let answer = outer.embed(spent_more_than_it_holds());
+        assert!(
+            answer.is_empty(),
+            "the embed of a skewed fragment answered {answer} instead of refusing it"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "0 spent, 1 held")]
+    fn a_builder_refuses_a_fragment_holding_more_values_than_it_spent() {
+        let skewed = Fragment {
+            sql: " WHERE x = $1".to_owned(),
+            values: vec![Value::from(1_i64)],
+            spent: 0,
+        };
+        let mut fresh = Binds::new();
+        let answer = fresh.embed(skewed);
+        assert!(
+            answer.is_empty(),
+            "the guard compares the two counts, so a fragment short the other way is refused too: \
+             {answer}"
+        );
+    }
+
+    /// The file and line a panic inside `panics` was reported at, or nothing when it did
+    /// not panic. The default hook is restored before this answers.
+    fn panic_site(panics: impl FnOnce() + panic::UnwindSafe) -> Option<(String, u32)> {
+        let site = Arc::new(OnceLock::new());
+        let recorded = Arc::clone(&site);
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if let Some(location) = info.location() {
+                let _ = recorded.set((location.file().to_owned(), location.line()));
+            }
+        }));
+        let _ = panic::catch_unwind(panics);
+        panic::set_hook(previous);
+        site.get().cloned()
+    }
+
+    #[test]
+    fn a_refused_condition_is_reported_at_the_call_that_asked_for_it() {
+        let call = line!();
+        // Everything the refusal needs is built inside the closure, so the closure holds
+        // nothing a panic could leave half-changed.
+        let site = panic_site(|| {
+            let mut fresh = Binds::new();
+            fresh.condition(spent_more_than_it_holds());
+        });
+        let reported = site.expect("the condition was refused, so the hook recorded a site");
+        assert_eq!(
+            reported.0,
+            file!(),
+            "a refusal that named another file came from inside the guard, not from the embed"
+        );
+        assert!(
+            (call..line!()).contains(&reported.1),
+            "the refusal named line {}, which is not the `condition` call of this test",
+            reported.1
+        );
     }
 }
