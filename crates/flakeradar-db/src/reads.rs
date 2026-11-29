@@ -45,8 +45,8 @@ use crate::entity::{
 use crate::error::DbError;
 use crate::score_history;
 use crate::sql::{
-    Binds, Fragment, ci_run_id, execution_status, get, id, one, optional_timestamp, required_one,
-    rows, score, timestamp,
+    Binds, Fragment, ci_run_id, execution_status, get, id, one, optional_timestamp,
+    placeholder_list, required_one, rows, score, timestamp,
 };
 use crate::tier;
 
@@ -303,8 +303,8 @@ struct EntityBoard {
     select: &'static str,
     /// The `FROM` clause, joining the entity to its parents.
     from: &'static str,
-    /// The search condition, given the pattern bind's placeholder.
-    search: fn(&str) -> String,
+    /// The search condition for a caller's search text, holding the pattern bind.
+    search: fn(&str) -> Fragment,
     /// The entity's GitHub issue column.
     issue_column: &'static str,
 }
@@ -357,8 +357,8 @@ impl Filter<'_> {
     /// aliased `alias`.
     ///
     /// A filter is stated once here rather than once per entity: the condition takes
-    /// the entity's alias the way `EntityBoard::search` takes the pattern's
-    /// placeholder, so the Tests and Jobs boards read the same rule and differ only in
+    /// the entity's alias the way `EntityBoard::search` takes the search text, so
+    /// the Tests and Jobs boards read the same rule and differ only in
     /// the column prefix. `Board::run` appends the conditions a listing built before
     /// its own, so a filter's binds come first in both statements it runs.
     fn condition(&self, alias: &str, filter: &mut Binds, settings: &ReadSettings) {
@@ -502,8 +502,7 @@ impl Board<'_> {
         }
 
         if let Some(text) = self.options.q.as_deref().filter(|text| !text.is_empty()) {
-            let placeholder = conditions.bind(Value::from(format!("%{}%", escape_like(text))));
-            conditions.raw((self.entity.search)(&placeholder));
+            conditions.condition((self.entity.search)(text));
         }
 
         if let Some(wanted) = self.options.has_issue {
@@ -1233,10 +1232,7 @@ pub async fn test_job_links(
         return Ok(Vec::new());
     }
     let wanted: Vec<String> = ci_job_ids.iter().cloned().collect();
-    let placeholders = (2..2 + wanted.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = placeholder_list(2, wanted.len());
     let sql = format!(
         "SELECT DISTINCT j.id AS job_id, p.name AS pipeline, j.name AS name \
            FROM job_executions e \
@@ -1298,8 +1294,7 @@ pub async fn search_tests(
 ) -> Result<Vec<TestOut>, DbError> {
     let tests = entity(EntityKind::Test);
     let mut binds = Binds::new();
-    let pattern_placeholder = binds.bind(Value::from(format!("%{}%", escape_like(query))));
-    binds.raw((tests.search)(&pattern_placeholder));
+    binds.condition((tests.search)(query));
     scope_conditions(scope, "r.name", "p.name", &mut binds);
     let limit_placeholder = binds.bind(Value::from(limit));
     let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
@@ -1548,10 +1543,7 @@ async fn explaining_tests(
     failed_ci_to_exec: &BTreeMap<String, i64>,
 ) -> Result<BTreeMap<i64, Vec<ExplainingTestOut>>, DbError> {
     let wanted: Vec<String> = failed_ci_to_exec.keys().cloned().collect();
-    let placeholders = (2..2 + wanted.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = placeholder_list(2, wanted.len());
     let sql = format!(
         "SELECT e.test_case_id, e.status, r.ci_job_id, p.name AS project, \
                 t.classname, t.name \
@@ -1832,8 +1824,7 @@ pub async fn search_jobs(
     let (select, from) = (jobs.select, jobs.from);
     let order = score_order();
     let mut binds = Binds::new();
-    let pattern_placeholder = binds.bind(Value::from(format!("%{}%", escape_like(query))));
-    binds.raw((jobs.search)(&pattern_placeholder));
+    binds.condition((jobs.search)(query));
     binds.eq("r.name", Value::from(repo.to_owned()));
     let limit_placeholder = binds.bind(Value::from(limit));
     let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
