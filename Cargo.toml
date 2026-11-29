@@ -19,7 +19,7 @@ license = "Apache-2.0"
 # on; a 1.85 or 1.90 floor might hold, but it would be a guess. Every member
 # inherits this through `rust-version.workspace = true`, which is what makes it
 # visible in `cargo metadata`.
-rust-version = "1.99"
+rust-version = "1.100"
 
 [workspace.dependencies]
 # Versions live here and nowhere else; each member turns a dependency on with

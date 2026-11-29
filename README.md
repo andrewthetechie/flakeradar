@@ -1,7 +1,7 @@
 # FlakeRadar
 
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
-![Rust](https://img.shields.io/badge/rust-1.99-orange)
+![Rust](https://img.shields.io/badge/rust-1.100-orange)
 ![Self-hosted](https://img.shields.io/badge/self--hosted-yes-green)
 
 FlakeRadar is a self-hosted service that finds flaky tests and flaky CI jobs.

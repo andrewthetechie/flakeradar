@@ -15,7 +15,7 @@ RUN npm run build
 # Build the binary for the architecture the image is built for. Alpine is musl
 # natively, so the result is a fully static binary with no cross toolchain and no
 # QEMU in the way. `mimalloc` is the global allocator on this target.
-FROM rust:1.99-alpine AS builder
+FROM rust:1.100-alpine AS builder
 # build-base carries the C compiler `ring` and `mimalloc` need, and musl-dev the
 # headers they build against.
 RUN apk add --no-cache build-base perl
