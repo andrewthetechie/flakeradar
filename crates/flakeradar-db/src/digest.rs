@@ -174,8 +174,8 @@ async fn list_top_impact(
     repo: &str,
     settings: &ReadSettings,
 ) -> Result<Vec<DigestTest>, DbError> {
-    let impact = impact_lateral_sql(EntityKind::Test, impact_since(settings));
     let mut binds = Binds::new();
+    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
     binds.eq("r.name", Value::from(repo.to_owned()));
     binds.raw("impact.impacted_runs > 0");
     let tests_from = entity(EntityKind::Test).from;

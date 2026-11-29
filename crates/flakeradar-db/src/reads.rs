@@ -528,7 +528,7 @@ impl Board<'_> {
             ));
         }
 
-        joins.push_str(&impact_lateral_sql(self.entity.kind, self.impact_since));
+        joins.push_str(&conditions.embed(impact_lateral_sql(self.entity.kind, self.impact_since)));
 
         let base = format!(
             "{}{} {}{}{}",
@@ -1136,14 +1136,16 @@ pub async fn get_test(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let impact = impact_lateral_sql(EntityKind::Test, impact_since(settings));
+    let mut binds = Binds::new();
+    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
+    let id_placeholder = binds.bind(Value::from(test_id));
     let tests = entity(EntityKind::Test);
     let (select, from) = (tests.select, tests.from);
     let sql = format!(
         "{select}{IMPACT_COLUMNS}, p.root AS project_root \
-         {from}{impact} WHERE t.id = $1"
+         {from}{impact} WHERE t.id = {id_placeholder}"
     );
-    let Some(row) = one(db, sql, vec![Value::from(test_id)]).await? else {
+    let Some(row) = one(db, sql, binds.into_values()).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -1303,7 +1305,7 @@ pub async fn search_tests(
     binds.raw((tests.search)("$1"));
     scope_conditions(scope, "r.name", "p.name", &mut binds);
     let limit_placeholder = binds.bind(Value::from(limit));
-    let impact = impact_lateral_sql(EntityKind::Test, impact_since(settings));
+    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
     let (select, from) = (tests.select, tests.from);
     let order = score_order();
     let sql = format!(
@@ -1380,11 +1382,13 @@ pub async fn get_job(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<JobHistoryOut>, DbError> {
-    let impact = impact_lateral_sql(EntityKind::Job, impact_since(settings));
+    let mut binds = Binds::new();
+    let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
+    let id_placeholder = binds.bind(Value::from(job_id));
     let jobs = entity(EntityKind::Job);
     let (select, from) = (jobs.select, jobs.from);
-    let sql = format!("{select}{IMPACT_COLUMNS} {from}{impact} WHERE j.id = $1");
-    let Some(row) = one(db, sql, vec![Value::from(job_id)]).await? else {
+    let sql = format!("{select}{IMPACT_COLUMNS} {from}{impact} WHERE j.id = {id_placeholder}");
+    let Some(row) = one(db, sql, binds.into_values()).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -1833,7 +1837,6 @@ pub async fn search_jobs(
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<JobOut>, DbError> {
-    let impact = impact_lateral_sql(EntityKind::Job, impact_since(settings));
     let jobs = entity(EntityKind::Job);
     let (select, from) = (jobs.select, jobs.from);
     let order = score_order();
@@ -1841,6 +1844,7 @@ pub async fn search_jobs(
     binds.raw((jobs.search)("$1"));
     binds.eq("r.name", Value::from(repo.to_owned()));
     let limit_placeholder = binds.bind(Value::from(limit));
+    let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
     let sql = format!(
         "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
         binds.suffix()
