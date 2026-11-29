@@ -16,7 +16,7 @@ use sea_orm::{ConnectionTrait, QueryResult, Value};
 
 use crate::batching::chunks;
 use crate::error::DbError;
-use crate::sql::{get, placeholder_list, rows};
+use crate::sql::{Fragment, get, placeholder_list, rows};
 
 use super::rescore::{Planned, Update};
 
@@ -30,8 +30,9 @@ pub(super) fn notices_of(kind: EntityKind) -> &'static Notices {
 
 /// What differs between a Test's and a Job's Tier change.
 pub(super) struct Notices {
-    /// The statement naming the rows an event reports, by id.
-    names_sql: fn(&str) -> String,
+    /// The statement naming the rows an event reports, which writes its own
+    /// `IN` list and binds the ids it names.
+    names_sql: fn(&[i32]) -> Fragment,
     /// Builds the event from one row's name columns.
     change: fn(&Update, &QueryResult) -> Result<TierChange, DbError>,
 }
@@ -48,26 +49,37 @@ const JOB_NOTICES: Notices = Notices {
     change: job_change,
 };
 
-/// The statement naming the Tests an event reports, by id.
-fn test_names_sql(placeholders: &str) -> String {
-    format!(
+/// The statement naming the Tests an event reports: it writes the `IN` list for
+/// `ids` and binds them in slice order, so the numbering belongs to this file.
+fn test_names_sql(ids: &[i32]) -> Fragment {
+    let mut fragment = Fragment::new(format!(
         "SELECT t.id, t.classname, t.name, p.name AS project, r.name AS repo \
            FROM test_cases t \
            JOIN projects p ON p.id = t.project_id \
            JOIN repos r ON r.id = p.repo_id \
-          WHERE t.id IN ({placeholders}) ORDER BY t.id"
-    )
+          WHERE t.id IN ({}) ORDER BY t.id",
+        placeholder_list(1, ids.len())
+    ));
+    for id in ids {
+        fragment.bind(Value::from(*id));
+    }
+    fragment
 }
 
-/// The statement naming the Jobs an event reports, by id.
-fn job_names_sql(placeholders: &str) -> String {
-    format!(
+/// The statement naming the Jobs an event reports, with the same rule for `ids`.
+fn job_names_sql(ids: &[i32]) -> Fragment {
+    let mut fragment = Fragment::new(format!(
         "SELECT j.id, j.name, p.name AS pipeline, r.name AS repo \
            FROM jobs j \
            JOIN pipelines p ON p.id = j.pipeline_id \
            JOIN repos r ON r.id = p.repo_id \
-          WHERE j.id IN ({placeholders}) ORDER BY j.id"
-    )
+          WHERE j.id IN ({}) ORDER BY j.id",
+        placeholder_list(1, ids.len())
+    ));
+    for id in ids {
+        fragment.bind(Value::from(*id));
+    }
+    fragment
 }
 
 /// The Tier change a Test's row names.
@@ -127,9 +139,7 @@ pub(super) async fn tier_changes(
     let ids: Vec<i32> = by_id.keys().copied().collect();
     let mut named: BTreeMap<i32, Vec<TierChange>> = BTreeMap::new();
     for chunk in chunks(&ids) {
-        let placeholders = placeholder_list(1, chunk.len());
-        let sql = (notices.names_sql)(&placeholders);
-        let values = chunk.iter().map(|id| Value::from(*id)).collect();
+        let (sql, values) = (notices.names_sql)(chunk).into_parts();
         for row in rows(db, sql, values).await? {
             let id: i32 = get(&row, "id")?;
             let Some(plan) = by_id.get(&id) else {
@@ -156,4 +166,113 @@ pub(super) async fn tier_changes(
         .flatten()
         .cloned()
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The two statements name their own ids: the `$n` run in the text and the
+    //! bind list are the same ids counted once (ADR 0014), so the agreement of
+    //! the two is checked rather than reasoned about.
+
+    use sea_orm::Value;
+
+    use super::{job_names_sql, test_names_sql};
+    use crate::batching::CHUNK;
+
+    /// The numbers the `IN` list of a fragment's text spells, in order.
+    fn spelled(sql: &str) -> Vec<usize> {
+        sql.split('$')
+            .skip(1)
+            .map(|run| {
+                let digits: String = run.chars().take_while(char::is_ascii_digit).collect();
+                digits
+                    .parse::<usize>()
+                    .expect("a placeholder spells a number")
+            })
+            .collect()
+    }
+
+    /// The Tests' statement, with the ids named as the caller listed them: `$1`
+    /// is the first id of the slice, whatever its value.
+    #[test]
+    fn the_tests_statement_lists_its_ids_and_binds_the_same_ones() {
+        let fragment = test_names_sql(&[7, 3]);
+        assert_eq!(
+            fragment.sql(),
+            "SELECT t.id, t.classname, t.name, p.name AS project, r.name AS repo \
+               FROM test_cases t \
+               JOIN projects p ON p.id = t.project_id \
+               JOIN repos r ON r.id = p.repo_id \
+               WHERE t.id IN ($1, $2) ORDER BY t.id"
+        );
+        assert_eq!(
+            fragment.values(),
+            [Value::from(7_i32), Value::from(3_i32)].as_slice()
+        );
+    }
+
+    /// The Jobs' statement carries the same numbering over its own joins.
+    #[test]
+    fn the_jobs_statement_lists_its_ids_and_binds_the_same_ones() {
+        let fragment = job_names_sql(&[7, 3]);
+        assert_eq!(
+            fragment.sql(),
+            "SELECT j.id, j.name, p.name AS pipeline, r.name AS repo \
+               FROM jobs j \
+               JOIN pipelines p ON p.id = j.pipeline_id \
+               JOIN repos r ON r.id = p.repo_id \
+               WHERE j.id IN ($1, $2) ORDER BY j.id"
+        );
+        assert_eq!(
+            fragment.values(),
+            [Value::from(7_i32), Value::from(3_i32)].as_slice()
+        );
+    }
+
+    /// One full chunk is a statement of its own, so its text spells `$1` to
+    /// `$1000` in order and holds one bind per id, in the order listed.
+    #[test]
+    fn a_full_chunk_spells_every_number_it_binds() {
+        // Ascending ids would pass with a bind list sorted by the builder, so
+        // the slice is descending: the order the caller listed is the order bound.
+        let chunk = i32::try_from(CHUNK).expect("a chunk fits an i32");
+        let ids: Vec<i32> = (0..chunk).map(|n| chunk - n).collect();
+        for fragment in [test_names_sql(&ids), job_names_sql(&ids)] {
+            let numbers = spelled(fragment.sql());
+            assert_eq!(numbers.len(), ids.len(), "one number per id");
+            assert!(
+                numbers.iter().copied().eq(1..=ids.len()),
+                "the run should be $1 to ${}, not {:?} to {:?}",
+                ids.len(),
+                numbers.first(),
+                numbers.last()
+            );
+            assert_eq!(
+                fragment.values(),
+                ids.iter()
+                    .map(|id| Value::from(*id))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                "the binds follow the slice"
+            );
+        }
+    }
+
+    /// The empty slice is the one text `placeholder_list` answers with no
+    /// numbers, and it binds nothing: `tier_changes` never sends it.
+    #[test]
+    fn no_ids_spells_no_numbers_and_binds_nothing() {
+        for fragment in [test_names_sql(&[]), job_names_sql(&[])] {
+            assert!(spelled(fragment.sql()).is_empty(), "{}", fragment.sql());
+            assert!(
+                fragment.values().is_empty(),
+                "a statement that names no ids binds nothing"
+            );
+        }
+        assert!(
+            test_names_sql(&[])
+                .sql()
+                .contains("WHERE t.id IN () ORDER BY t.id")
+        );
+    }
 }
