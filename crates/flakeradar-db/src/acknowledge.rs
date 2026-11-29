@@ -31,7 +31,7 @@ use serde::Serialize;
 use crate::entity::{EntityOut, entity, entity_out, entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
-use crate::sql::{get, one, rows};
+use crate::sql::{Fragment, get, one, rows};
 
 /// A human's acknowledgement decision for one Test or Job.
 ///
@@ -72,21 +72,27 @@ pub enum AcknowledgedOut {
 /// The condition for a live acknowledgement, over the row aliased `alias`.
 ///
 /// This is the one place the rule is stated: an acknowledgement is live while its
-/// expiry is in the future. `placeholder` is the text of the bind that carries the
-/// instant — `$4` or `$5` in the filing statements, whose position depends on
-/// whether the Clean-streak clause is there, and a numbered placeholder in a
-/// listing — because the comparison always takes the same value the caller binds.
+/// expiry is in the future. The fragment carries the instant as its own value, so
+/// no caller has to know where the clause lands: a listing and a filing gate
+/// embed it at different positions and each gets its own placeholder.
 #[must_use]
-pub(crate) fn live_condition(alias: &str, placeholder: &str) -> String {
-    format!("{alias}.acknowledged_until > {placeholder}")
+pub(crate) fn live_condition(alias: &str, now: DateTimeWithTimeZone) -> Fragment {
+    let mut fragment = Fragment::new(format!("{alias}.acknowledged_until > $1"));
+    fragment.bind(Value::from(now));
+    fragment
 }
 
 /// The condition for a lapsed or absent acknowledgement, over the row aliased
 /// `alias`: everything [`live_condition`] rejects, parenthesized so an `OR` in the
-/// surrounding statement cannot read past it.
+/// surrounding statement cannot read past it. Like [`live_condition`] it carries the
+/// instant as its one value, so its caller embeds it instead of naming a position.
 #[must_use]
-pub(crate) fn lapsed_condition(alias: &str, placeholder: &str) -> String {
-    format!("({alias}.acknowledged_until IS NULL OR {alias}.acknowledged_until <= {placeholder})")
+pub(crate) fn lapsed_condition(alias: &str, now: DateTimeWithTimeZone) -> Fragment {
+    let mut fragment = Fragment::new(format!(
+        "({alias}.acknowledged_until IS NULL OR {alias}.acknowledged_until <= $1)"
+    ));
+    fragment.bind(Value::from(now));
+    fragment
 }
 
 /// Turns a request body into the decision it describes.
