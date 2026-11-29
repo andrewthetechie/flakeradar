@@ -487,12 +487,26 @@ impl Binds {
 mod tests {
     //! The embed guard, which needs the private counts: a fragment that spent a number it
     //! holds no value for is unbuildable through the public API, so only this module can
-    //! hand one to an embed.
+    //! hand one to an embed. Each refusal is caught rather than unwound, so a test reads
+    //! the two counts the guard compared and the call `#[track_caller]` blamed for them.
 
     use std::panic;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
     use super::*;
+
+    /// What a refusal reported: the counts it compared, and the source position
+    /// `#[track_caller]` gave the call that asked for the fragment.
+    #[derive(Clone)]
+    struct Refusal {
+        message: String,
+        file: String,
+        line: u32,
+    }
+
+    /// The panic hook belongs to the whole process, so one refusal is caught at a time
+    /// even when the harness runs these tests on several threads.
+    static CAUGHT: Mutex<()> = Mutex::new(());
 
     /// A fragment whose text spent `$1` through `$3` and holds one value: the shape the
     /// guard refuses, because two of its numbers name no value.
@@ -504,81 +518,102 @@ mod tests {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "3 spent, 1 held")]
-    fn a_builder_refuses_a_fragment_that_belongs_to_another_statement() {
-        let mut fresh = Binds::new();
-        let answer = fresh.embed(spent_more_than_it_holds());
-        assert!(
-            answer.is_empty(),
-            "the embed of a skewed fragment answered {answer} instead of refusing it"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "3 spent, 1 held")]
-    fn a_fragment_refuses_a_fragment_that_belongs_to_another_statement() {
-        let mut outer = Fragment::new("a = $1");
-        outer.bind(Value::from(9_i64));
-        let answer = outer.embed(spent_more_than_it_holds());
-        assert!(
-            answer.is_empty(),
-            "the embed of a skewed fragment answered {answer} instead of refusing it"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "0 spent, 1 held")]
-    fn a_builder_refuses_a_fragment_holding_more_values_than_it_spent() {
-        let skewed = Fragment {
+    /// A fragment whose text spent nothing and holds the value its own `$1` names: the
+    /// same disagreement read the other way, which the guard compares just as strictly.
+    fn holds_without_spending() -> Fragment {
+        Fragment {
             sql: " WHERE x = $1".to_owned(),
             values: vec![Value::from(1_i64)],
             spent: 0,
-        };
-        let mut fresh = Binds::new();
-        let answer = fresh.embed(skewed);
+        }
+    }
+
+    /// A fragment that spent one number and holds the value it names: the outer side of
+    /// the embed of a statement that bound its first placeholder.
+    fn spent_one_number() -> Fragment {
+        let mut outer = Fragment::new("a = $1");
+        outer.bind(Value::from(9_i64));
+        outer
+    }
+
+    /// Runs `refuses` with the panic hook replaced, and answers what the refusal it raised
+    /// reported: the message and the position it blamed. The default hook is restored
+    /// before this answers, so a call that answered fails the test that asked for it.
+    fn refusal<T>(refuses: impl FnOnce() -> T + panic::UnwindSafe) -> Refusal {
+        let reported = Arc::new(OnceLock::new());
+        let recorded = Arc::clone(&reported);
+        let _one_at_a_time = CAUGHT.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            let _ = recorded.set(info.location().map(|site| Refusal {
+                message,
+                file: site.file().to_owned(),
+                line: site.line(),
+            }));
+        }));
+        let _ = panic::catch_unwind(refuses);
+        panic::set_hook(previous);
+        reported
+            .get()
+            .cloned()
+            .flatten()
+            .expect("the refusal ran the hook, which recorded what it blamed the call for")
+    }
+
+    #[test]
+    fn a_builder_refuses_a_fragment_that_belongs_to_another_statement() {
+        let refused = refusal(|| Binds::new().embed(spent_more_than_it_holds()));
         assert!(
-            answer.is_empty(),
-            "the guard compares the two counts, so a fragment short the other way is refused too: \
-             {answer}"
+            refused.message.contains("3 spent, 1 held"),
+            "the refusal compared other counts: {}",
+            refused.message
         );
     }
 
-    /// The file and line a panic inside `panics` was reported at, or nothing when it did
-    /// not panic. The default hook is restored before this answers.
-    fn panic_site(panics: impl FnOnce() + panic::UnwindSafe) -> Option<(String, u32)> {
-        let site = Arc::new(OnceLock::new());
-        let recorded = Arc::clone(&site);
-        let previous = panic::take_hook();
-        panic::set_hook(Box::new(move |info| {
-            if let Some(location) = info.location() {
-                let _ = recorded.set((location.file().to_owned(), location.line()));
-            }
-        }));
-        let _ = panic::catch_unwind(panics);
-        panic::set_hook(previous);
-        site.get().cloned()
+    #[test]
+    fn a_fragment_refuses_a_fragment_that_belongs_to_another_statement() {
+        let refused = refusal(|| spent_one_number().embed(spent_more_than_it_holds()));
+        assert!(
+            refused.message.contains("3 spent, 1 held"),
+            "the refusal compared other counts: {}",
+            refused.message
+        );
+    }
+
+    #[test]
+    fn a_builder_refuses_a_fragment_holding_more_values_than_it_spent() {
+        let refused = refusal(|| Binds::new().embed(holds_without_spending()));
+        assert!(
+            refused.message.contains("0 spent, 1 held"),
+            "the guard compares the two counts, so a fragment short the other way is refused \
+             too: {}",
+            refused.message
+        );
     }
 
     #[test]
     fn a_refused_condition_is_reported_at_the_call_that_asked_for_it() {
         let call = line!();
-        // Everything the refusal needs is built inside the closure, so the closure holds
-        // nothing a panic could leave half-changed.
-        let site = panic_site(|| {
-            let mut fresh = Binds::new();
-            fresh.condition(spent_more_than_it_holds());
-        });
-        let reported = site.expect("the condition was refused, so the hook recorded a site");
+        let refused = refusal(|| Binds::new().condition(spent_more_than_it_holds()));
+        assert!(
+            refused.message.contains("3 spent, 1 held"),
+            "the refusal compared other counts: {}",
+            refused.message
+        );
         assert_eq!(
-            reported.0,
+            refused.file,
             file!(),
             "a refusal that named another file came from inside the guard, not from the embed"
         );
         assert!(
-            (call..line!()).contains(&reported.1),
+            (call..line!()).contains(&refused.line),
             "the refusal named line {}, which is not the `condition` call of this test",
-            reported.1
+            refused.line
         );
     }
 }
