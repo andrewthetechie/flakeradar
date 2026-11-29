@@ -13,7 +13,9 @@ on:
   # This trigger lets Renovate merge them as CI reports instead of leaving a
   # green PR sitting until then. It also means a release published mid-cycle
   # can be picked up early; it still lands in the same grouped PR, so it costs
-  # no extra CI run.
+  # no extra CI run. A green run on the default branch counts too: the base
+  # moved, so every open Renovate branch is now stale and has to be rebased
+  # before it may merge.
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -38,14 +40,17 @@ jobs:
   renovate:
     runs-on: ubuntu-26.04
     timeout-minutes: 45
-    # A CI completion only wakes Renovate when it is green, on a Renovate
-    # branch, in this repository. Fork PRs and pushes to `main` are ignored, so
-    # the secret is never spent on a run that has nothing to merge.
+    # A CI completion only wakes Renovate when it is green, in this repository,
+    # and either on a Renovate branch (there is a green PR to merge) or on the
+    # default branch (a merge landed, so open Renovate branches are stale and
+    # need a rebase). Fork PRs and failed runs are ignored, so the secret is
+    # never spent on a run that has nothing to do.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.conclusion == 'success' &&
-      startsWith(github.event.workflow_run.head_branch, 'renovate/'))
+      (startsWith(github.event.workflow_run.head_branch, 'renovate/') ||
+      github.event.workflow_run.head_branch == github.event.repository.default_branch))
     steps:
       - name: Require the Renovate token
         env:
