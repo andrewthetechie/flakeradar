@@ -925,19 +925,16 @@ struct TestCounts {
 
 /// The five dashboard tile counts and the Run count, in one statement.
 async fn test_counts(db: &impl ConnectionTrait, scope: &Scope) -> Result<TestCounts, DbError> {
-    // The Runs subquery and the scope of the counts are the only binds.
-    let mut runs = Binds::after(1);
+    let mut runs = Binds::new();
     scope_conditions(scope, "trr.name", "tp.name", &mut runs);
+    let mut counts = Binds::new();
+    scope_conditions(scope, "r.name", "p.name", &mut counts);
+    let runs_suffix = counts.embed(runs.into_fragment());
     let runs_sql = format!(
         "SELECT count(*) FROM test_runs tr \
            JOIN projects tp ON tp.id = tr.project_id \
-           JOIN repos trr ON trr.id = tp.repo_id{}",
-        runs.suffix()
+           JOIN repos trr ON trr.id = tp.repo_id{runs_suffix}"
     );
-    let mut counts = Binds::after(1 + runs.values().len());
-    scope_conditions(scope, "r.name", "p.name", &mut counts);
-    let mut values = runs.into_values();
-    values.extend(counts.clone().into_values());
     let counts_sql = format!(
         "SELECT count(*) AS total, \
                 count(*) FILTER (WHERE {}) AS flaky, \
@@ -951,7 +948,7 @@ async fn test_counts(db: &impl ConnectionTrait, scope: &Scope) -> Result<TestCou
         tier::suspect("t"),
         counts.suffix()
     );
-    let row = required_one(db, counts_sql, values, "summary").await?;
+    let row = required_one(db, counts_sql, counts.into_values(), "summary").await?;
     Ok(TestCounts {
         total: get(&row, "total")?,
         flaky: get(&row, "flaky")?,
@@ -1042,8 +1039,9 @@ async fn window_sums(
     filter: impl FnOnce(&mut Binds),
 ) -> Result<(i64, i64), DbError> {
     let cutoff = today - Duration::days(SUMMARY_WINDOW_DAYS);
-    let mut sums = Binds::after(2);
-    sums.raw("h.day > $1");
+    let mut sums = Binds::new();
+    let cutoff_placeholder = sums.bind(Value::from(cutoff));
+    sums.raw(format!("h.day > {cutoff_placeholder}"));
     filter(&mut sums);
     let sums_sql = format!(
         "SELECT coalesce(sum(h.executions), 0) AS executions, \
@@ -1052,10 +1050,8 @@ async fn window_sums(
         tally.history_from,
         sums.suffix()
     );
-    let mut sum_binds = vec![Value::from(cutoff)];
-    sum_binds.extend(sums.into_values());
     let what = format!("{}thirty-day sums", tally.prefix);
-    let row = required_one(db, sums_sql, sum_binds, &what).await?;
+    let row = required_one(db, sums_sql, sums.into_values(), &what).await?;
     Ok((get(&row, "executions")?, get(&row, "failures")?))
 }
 
@@ -1064,7 +1060,7 @@ async fn category_counts(
     db: &impl ConnectionTrait,
     scope: &Scope,
 ) -> Result<BTreeMap<FailureCategory, i64>, DbError> {
-    let mut categories = Binds::after(1);
+    let mut categories = Binds::new();
     categories.raw(tier::not_stable("t"));
     categories.raw("t.failure_category IS NOT NULL");
     scope_conditions(scope, "r.name", "p.name", &mut categories);
@@ -1301,8 +1297,9 @@ pub async fn search_tests(
     limit: i64,
 ) -> Result<Vec<TestOut>, DbError> {
     let tests = entity(EntityKind::Test);
-    let mut binds = Binds::after(2);
-    binds.raw((tests.search)("$1"));
+    let mut binds = Binds::new();
+    let pattern_placeholder = binds.bind(Value::from(format!("%{}%", escape_like(query))));
+    binds.raw((tests.search)(&pattern_placeholder));
     scope_conditions(scope, "r.name", "p.name", &mut binds);
     let limit_placeholder = binds.bind(Value::from(limit));
     let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
@@ -1312,9 +1309,7 @@ pub async fn search_tests(
         "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
         binds.suffix()
     );
-    let mut values = vec![Value::from(format!("%{}%", escape_like(query)))];
-    values.extend(binds.into_values());
-    let rows = rows(db, sql, values).await?;
+    let rows = rows(db, sql, binds.into_values()).await?;
     read_items(db, EntityKind::Test, &rows, settings, |row, trend| {
         test_out(row, settings, trend)
     })
@@ -1759,7 +1754,7 @@ pub async fn job_summary(
     settings: &ReadSettings,
 ) -> Result<JobSummaryOut, DbError> {
     let threshold = settings.flake_threshold;
-    let mut counts = Binds::after(1);
+    let mut counts = Binds::new();
     if let Some(repo) = repo {
         counts.eq("r.name", Value::from(repo.to_owned()));
     }
@@ -1797,7 +1792,7 @@ pub async fn job_summary(
     })
     .await?;
 
-    let mut pipelines_in = Binds::after(1);
+    let mut pipelines_in = Binds::new();
     if let Some(repo) = repo {
         pipelines_in.eq("r.name", Value::from(repo.to_owned()));
     }
@@ -1840,8 +1835,9 @@ pub async fn search_jobs(
     let jobs = entity(EntityKind::Job);
     let (select, from) = (jobs.select, jobs.from);
     let order = score_order();
-    let mut binds = Binds::after(2);
-    binds.raw((jobs.search)("$1"));
+    let mut binds = Binds::new();
+    let pattern_placeholder = binds.bind(Value::from(format!("%{}%", escape_like(query))));
+    binds.raw((jobs.search)(&pattern_placeholder));
     binds.eq("r.name", Value::from(repo.to_owned()));
     let limit_placeholder = binds.bind(Value::from(limit));
     let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
@@ -1849,9 +1845,7 @@ pub async fn search_jobs(
         "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
         binds.suffix()
     );
-    let mut values = vec![Value::from(format!("%{}%", escape_like(query)))];
-    values.extend(binds.into_values());
-    let rows = rows(db, sql, values).await?;
+    let rows = rows(db, sql, binds.into_values()).await?;
     read_items(db, EntityKind::Job, &rows, settings, |row, trend| {
         job_out(row, trend)
     })
@@ -2241,7 +2235,6 @@ mod tests {
     use super::{
         Binds, EntityFilters, EntityKind, Filter, ListOptions, NEW_FLAKY_DAYS, ReadError,
         ReadSettings, SortKey, TestListFilters, TierFilter, Value, newest_history_join,
-        scope_conditions,
     };
 
     #[test]
@@ -2252,16 +2245,6 @@ mod tests {
         assert_eq!(SortKey::parse("impact"), Some(SortKey::Impact));
         assert_eq!(SortKey::parse("name"), None);
         assert_eq!(SortKey::default(), SortKey::Score);
-    }
-
-    #[test]
-    fn a_scope_binds_from_the_number_the_statement_reserved() {
-        let scope = super::Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned()))
-            .expect("a scope");
-        let mut binds = Binds::after(3);
-        scope_conditions(&scope, "r.name", "p.name", &mut binds);
-        assert_eq!(binds.suffix(), " WHERE r.name = $3 AND p.name = $4");
-        assert_eq!(binds.values().len(), 2);
     }
 
     /// The Tests filters, in whichever state the tier case asks for.
