@@ -22,8 +22,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::{
-    classify::FailureCategory, dto::JobOut, dto::TestOut, helpers::is_broken, helpers::issue_url,
-    helpers::job_issue_url, helpers::tier_for, model::EntityKind, model::Trend,
+    classify::FailureCategory, dto::JobOut, dto::TestOut, helpers::escape_like, helpers::is_broken,
+    helpers::issue_url, helpers::job_issue_url, helpers::tier_for, model::EntityKind, model::Trend,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
@@ -59,8 +59,8 @@ pub(crate) struct Entity {
     pub(crate) owner_column: &'static str,
     /// The entity's GitHub issue column.
     pub(crate) issue_column: &'static str,
-    /// The search condition, given the pattern bind's placeholder.
-    pub(crate) search: fn(&str) -> String,
+    /// The search condition for a caller's search text, holding the pattern bind.
+    pub(crate) search: fn(&str) -> Fragment,
     /// The column an exact-name lookup narrows by: a Test's classname, a Job's
     /// Pipeline name.
     pub(crate) lookup_column: &'static str,
@@ -73,18 +73,26 @@ pub(crate) struct Entity {
 
 /// The case-insensitive literal substring search over a Test's identity.
 ///
-/// One pattern bind covers every column, so `pattern` is repeated.
-fn test_search(pattern: &str) -> String {
-    format!(
-        "(t.name ILIKE {pattern} ESCAPE '\\' \
-         OR t.classname ILIKE {pattern} ESCAPE '\\' \
-         OR t.file ILIKE {pattern} ESCAPE '\\')"
-    )
+/// One pattern bind covers every column, so the fragment spells `$1` in each arm
+/// and holds the escaped pattern as its only value.
+fn test_search(text: &str) -> Fragment {
+    let mut fragment = Fragment::new(
+        "(t.name ILIKE $1 ESCAPE '\\' \
+         OR t.classname ILIKE $1 ESCAPE '\\' \
+         OR t.file ILIKE $1 ESCAPE '\\')",
+    );
+    fragment.bind(Value::from(format!("%{}%", escape_like(text))));
+    fragment
 }
 
 /// The case-insensitive literal substring search over a Job's name and Pipeline.
-fn job_search(pattern: &str) -> String {
-    format!("(j.name ILIKE {pattern} ESCAPE '\\' OR p.name ILIKE {pattern} ESCAPE '\\')")
+///
+/// The one pattern bind covers both columns, as in [`test_search`].
+fn job_search(text: &str) -> Fragment {
+    let mut fragment =
+        Fragment::new("(j.name ILIKE $1 ESCAPE '\\' OR p.name ILIKE $1 ESCAPE '\\')");
+    fragment.bind(Value::from(format!("%{}%", escape_like(text))));
+    fragment
 }
 
 /// The Tests leaderboard's and headline counts' descriptor.
@@ -423,7 +431,7 @@ pub(crate) fn entity_out(
 mod tests {
     //! The descriptor's own spellings, without a database.
 
-    use super::{EntityKind, entity, impact_lateral_sql};
+    use super::{EntityKind, entity, impact_lateral_sql, job_search, test_search};
     use chrono::{DateTime, Utc};
     use sea_orm::Value;
 
@@ -513,5 +521,35 @@ mod tests {
             tests.sql()
         );
         assert_eq!(tests.values(), [Value::from(since)].as_slice());
+    }
+
+    /// The search condition carries its own pattern bind, repeating it in every arm
+    /// it filters, so a caller embeds the fragment instead of naming a placeholder.
+    #[test]
+    fn the_search_fragments_bind_their_own_pattern() {
+        let tests = test_search("a%b");
+        assert_eq!(
+            tests.sql(),
+            "(t.name ILIKE $1 ESCAPE '\\' \
+             OR t.classname ILIKE $1 ESCAPE '\\' \
+             OR t.file ILIKE $1 ESCAPE '\\')",
+            "the three arms name the one placeholder the fragment holds"
+        );
+        assert_eq!(
+            tests.values(),
+            [Value::from("%a\\%b%")].as_slice(),
+            "the wildcards are escaped and the pattern is wrapped once"
+        );
+        let jobs = job_search("a\\b");
+        assert_eq!(
+            jobs.sql(),
+            "(j.name ILIKE $1 ESCAPE '\\' OR p.name ILIKE $1 ESCAPE '\\')",
+            "the Job arms name the same single placeholder"
+        );
+        assert_eq!(
+            jobs.values(),
+            [Value::from("%a\\\\b%")].as_slice(),
+            "a backslash in the text is escaped too"
+        );
     }
 }

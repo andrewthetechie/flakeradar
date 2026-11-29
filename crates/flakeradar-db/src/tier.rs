@@ -16,6 +16,10 @@
 
 // Rust guideline compliant 2026-07-21
 
+use sea_orm::Value;
+
+use crate::sql::Fragment;
+
 /// The flaky-tier condition over the row aliased `alias`: the stored
 /// `flaky_since` state is set, which is what `tier_for` reads as Flaky.
 #[must_use]
@@ -53,13 +57,47 @@ pub(crate) fn tier_case(alias: &str) -> String {
 }
 
 /// The broken condition over the row aliased `alias`: its Fail streak has
-/// reached the bound the caller binds as `placeholder`. `None` means the
-/// comparison is disabled — the bound is 0, so `is_broken` is false for every
-/// row and nothing matches: `FALSE`.
+/// reached `streak`, which the fragment carries as its own value and spells
+/// `$1`. `None` means the comparison is disabled — the bound is 0, so
+/// `is_broken` is false for every row and nothing matches: the fragment
+/// answers `FALSE` and binds nothing.
 #[must_use]
-pub(crate) fn broken(alias: &str, placeholder: Option<&str>) -> String {
-    match placeholder {
-        Some(placeholder) => format!("{alias}.fail_streak >= {placeholder}"),
-        None => "FALSE".to_owned(),
+pub(crate) fn broken(alias: &str, streak: Option<i64>) -> Fragment {
+    match streak {
+        Some(bound) => {
+            let mut fragment = Fragment::new(format!("{alias}.fail_streak >= $1"));
+            fragment.bind(Value::from(bound));
+            fragment
+        }
+        None => Fragment::new("FALSE"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The two answers of the broken condition, without a database.
+
+    use super::broken;
+    use sea_orm::Value;
+
+    /// The broken condition carries its own bound, and a disabled bound adds no
+    /// value to match against.
+    #[test]
+    fn the_broken_condition_binds_its_own_bound() {
+        let enabled = broken("t", Some(3));
+        assert_eq!(enabled.sql(), "t.fail_streak >= $1");
+        assert_eq!(
+            enabled.values(),
+            [Value::from(3_i64)].as_slice(),
+            "the bound is the fragment's one value"
+        );
+
+        let disabled = broken("t", None);
+        assert_eq!(disabled.sql(), "FALSE", "a disabled bound matches nothing");
+        assert!(
+            disabled.values().is_empty(),
+            "a disabled bound binds nothing: {}",
+            disabled.sql()
+        );
     }
 }

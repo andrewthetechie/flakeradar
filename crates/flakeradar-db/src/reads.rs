@@ -45,8 +45,8 @@ use crate::entity::{
 use crate::error::DbError;
 use crate::score_history;
 use crate::sql::{
-    Binds, Fragment, ci_run_id, execution_status, get, id, one, optional_timestamp, required_one,
-    rows, score, timestamp,
+    Binds, Fragment, ci_run_id, execution_status, get, id, one, optional_timestamp,
+    placeholder_list, required_one, rows, score, timestamp,
 };
 use crate::tier;
 
@@ -303,8 +303,8 @@ struct EntityBoard {
     select: &'static str,
     /// The `FROM` clause, joining the entity to its parents.
     from: &'static str,
-    /// The search condition, given the pattern bind's placeholder.
-    search: fn(&str) -> String,
+    /// The search condition for a caller's search text, holding the pattern bind.
+    search: fn(&str) -> Fragment,
     /// The entity's GitHub issue column.
     issue_column: &'static str,
 }
@@ -357,8 +357,8 @@ impl Filter<'_> {
     /// aliased `alias`.
     ///
     /// A filter is stated once here rather than once per entity: the condition takes
-    /// the entity's alias the way `EntityBoard::search` takes the pattern's
-    /// placeholder, so the Tests and Jobs boards read the same rule and differ only in
+    /// the entity's alias the way `EntityBoard::search` takes the search text, so
+    /// the Tests and Jobs boards read the same rule and differ only in
     /// the column prefix. `Board::run` appends the conditions a listing built before
     /// its own, so a filter's binds come first in both statements it runs.
     fn condition(&self, alias: &str, filter: &mut Binds, settings: &ReadSettings) {
@@ -377,20 +377,19 @@ impl Filter<'_> {
             }
             // The comparison is the one `acknowledge` owns.
             Self::Acknowledged(acknowledged) => {
-                let placeholder = filter.bind(Value::from(settings.clock.now()));
-                if *acknowledged {
-                    filter.raw(live_condition(alias, &placeholder));
+                let now = settings.clock.now();
+                filter.condition(if *acknowledged {
+                    live_condition(alias, now)
                 } else {
-                    filter.raw(lapsed_condition(alias, &placeholder));
-                }
+                    lapsed_condition(alias, now)
+                });
             }
             // Detection disabled (`broken_streak == 0`): `is_broken` is false for every
-            // row, so nothing is broken. The comparison itself lives in `tier`.
-            Self::Broken => {
-                let placeholder = (settings.broken_streak > 0)
-                    .then(|| filter.bind(Value::from(settings.broken_streak)));
-                filter.raw(tier::broken(alias, placeholder.as_deref()));
-            }
+            // row, so nothing is broken. The comparison and its bound live in `tier`.
+            Self::Broken => filter.condition(tier::broken(
+                alias,
+                (settings.broken_streak > 0).then_some(settings.broken_streak),
+            )),
             // The window is the one `is_new` applies per row.
             Self::New => {
                 let placeholder = filter.bind(Value::from(
@@ -502,8 +501,7 @@ impl Board<'_> {
         }
 
         if let Some(text) = self.options.q.as_deref().filter(|text| !text.is_empty()) {
-            let placeholder = conditions.bind(Value::from(format!("%{}%", escape_like(text))));
-            conditions.raw((self.entity.search)(&placeholder));
+            conditions.condition((self.entity.search)(text));
         }
 
         if let Some(wanted) = self.options.has_issue {
@@ -1233,10 +1231,7 @@ pub async fn test_job_links(
         return Ok(Vec::new());
     }
     let wanted: Vec<String> = ci_job_ids.iter().cloned().collect();
-    let placeholders = (2..2 + wanted.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = placeholder_list(2, wanted.len());
     let sql = format!(
         "SELECT DISTINCT j.id AS job_id, p.name AS pipeline, j.name AS name \
            FROM job_executions e \
@@ -1298,8 +1293,7 @@ pub async fn search_tests(
 ) -> Result<Vec<TestOut>, DbError> {
     let tests = entity(EntityKind::Test);
     let mut binds = Binds::new();
-    let pattern_placeholder = binds.bind(Value::from(format!("%{}%", escape_like(query))));
-    binds.raw((tests.search)(&pattern_placeholder));
+    binds.condition((tests.search)(query));
     scope_conditions(scope, "r.name", "p.name", &mut binds);
     let limit_placeholder = binds.bind(Value::from(limit));
     let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
@@ -1548,10 +1542,7 @@ async fn explaining_tests(
     failed_ci_to_exec: &BTreeMap<String, i64>,
 ) -> Result<BTreeMap<i64, Vec<ExplainingTestOut>>, DbError> {
     let wanted: Vec<String> = failed_ci_to_exec.keys().cloned().collect();
-    let placeholders = (2..2 + wanted.len())
-        .map(|index| format!("${index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = placeholder_list(2, wanted.len());
     let sql = format!(
         "SELECT e.test_case_id, e.status, r.ci_job_id, p.name AS project, \
                 t.classname, t.name \
@@ -1832,8 +1823,7 @@ pub async fn search_jobs(
     let (select, from) = (jobs.select, jobs.from);
     let order = score_order();
     let mut binds = Binds::new();
-    let pattern_placeholder = binds.bind(Value::from(format!("%{}%", escape_like(query))));
-    binds.raw((jobs.search)(&pattern_placeholder));
+    binds.condition((jobs.search)(query));
     binds.eq("r.name", Value::from(repo.to_owned()));
     let limit_placeholder = binds.bind(Value::from(limit));
     let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
@@ -2233,6 +2223,34 @@ mod tests {
         ReadSettings, SortKey, TestListFilters, TierFilter, Value, newest_history_join,
     };
 
+    /// A clock that answers one instant, so a test can name what the fragment binds.
+    /// `flakeradar-test-support` owns the same shape, but it reaches this crate as a
+    /// second copy of these types, whose `Clock` a unit test cannot satisfy.
+    #[derive(Debug)]
+    struct StoppedClock {
+        now: chrono::DateTime<chrono::FixedOffset>,
+    }
+
+    impl crate::clock::Clock for StoppedClock {
+        fn now(&self) -> chrono::DateTime<chrono::FixedOffset> {
+            self.now
+        }
+    }
+
+    /// The instant both acknowledgement tests stop their clock at.
+    fn one_instant() -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::DateTime::parse_from_rfc3339("2026-11-29T12:00:00+00:00")
+            .expect("a written instant")
+    }
+
+    /// Settings whose clock answers `one_instant`.
+    fn stopped_settings() -> ReadSettings {
+        ReadSettings {
+            clock: std::sync::Arc::new(StoppedClock { now: one_instant() }),
+            ..ReadSettings::default()
+        }
+    }
+
     #[test]
     fn sort_keys_parse_their_spellings() {
         assert_eq!(SortKey::parse("score"), Some(SortKey::Score));
@@ -2332,23 +2350,117 @@ mod tests {
 
     #[test]
     fn a_filter_states_its_condition_for_whichever_alias_the_entity_has() {
-        let acknowledged = Filter::Acknowledged(true);
-        let condition = |alias: &str| {
+        let now = one_instant();
+        let settings = stopped_settings();
+        let built = |filter: &Filter<'_>, alias: &str| {
             let mut binds = Binds::default();
-            acknowledged.condition(alias, &mut binds, &ReadSettings::default());
-            binds.suffix()
+            filter.condition(alias, &mut binds, &settings);
+            binds
         };
+        let live = Filter::Acknowledged(true);
+        let tests = built(&live, "t");
+        let jobs = built(&live, "j");
         // One row states the acknowledgement comparison for both boards, so the
         // two built strings are asserted against each other: the alias is the
         // only difference, and the condition's text is never spelled per entity.
         assert_eq!(
-            condition("t"),
-            condition("j").replace("j.", "t."),
+            tests.suffix(),
+            jobs.suffix().replace("j.", "t."),
             "the alias is the only difference the row leaves between the two boards"
         );
         assert!(
-            condition("t").ends_with("acknowledged_until > $1"),
-            "the built condition compares the filtered column with the bound clock"
+            tests.suffix().ends_with("acknowledged_until > $1"),
+            "{}",
+            tests.suffix()
+        );
+        assert_eq!(
+            tests.values(),
+            [Value::from(now)].as_slice(),
+            "the fragment carries the clock's instant as its one value"
+        );
+
+        let lapsed = built(&Filter::Acknowledged(false), "t");
+        assert_eq!(
+            lapsed.suffix(),
+            " WHERE (t.acknowledged_until IS NULL OR t.acknowledged_until <= $1)",
+            "the absent-or-lapsed rule keeps its parentheses and its one placeholder"
+        );
+        assert_eq!(
+            lapsed.values(),
+            [Value::from(now)].as_slice(),
+            "the instant is the only value the repeated clause needs"
+        );
+    }
+
+    /// The acknowledgement condition brings its own bound value, so it joins the
+    /// statement where a bind of the builder's would have landed: renumbered to the
+    /// next placeholder the builder has not spent, with its value after the earlier
+    /// filter's.
+    #[test]
+    fn the_acknowledged_filter_binds_its_instant_after_the_earlier_filters() {
+        let now = one_instant();
+        let settings = stopped_settings();
+        let mut binds = Binds::default();
+        Filter::File("a.rs").condition("t", &mut binds, &settings);
+        Filter::Acknowledged(true).condition("t", &mut binds, &settings);
+        assert!(
+            binds.suffix().ends_with("AND t.acknowledged_until > $2"),
+            "{}",
+            binds.suffix()
+        );
+        assert_eq!(
+            binds.values(),
+            [Value::from("%a.rs%"), Value::from(now)].as_slice(),
+            "the instant follows the pattern it was added after"
+        );
+    }
+
+    /// The broken filter brings its own bound, so it joins the statement where a
+    /// bind of the builder's would have landed: renumbered to the next placeholder
+    /// the builder has not spent, with its value after the earlier filter's.
+    #[test]
+    fn the_broken_filter_binds_in_the_order_the_filters_came_in() {
+        let built = |streak: i64| {
+            let settings = ReadSettings {
+                broken_streak: streak,
+                ..ReadSettings::default()
+            };
+            let mut binds = Binds::default();
+            Filter::File("a.rs").condition("t", &mut binds, &settings);
+            Filter::Broken.condition("t", &mut binds, &settings);
+            Filter::Pipeline("ci").condition("t", &mut binds, &settings);
+            binds
+        };
+        // The smallest bound the caller passes is 1: `0` disables detection.
+        let enabled = built(1);
+        assert!(
+            enabled
+                .suffix()
+                .ends_with("t.fail_streak >= $2 AND p.name = $3"),
+            "{}",
+            enabled.suffix()
+        );
+        assert_eq!(
+            enabled.values(),
+            [
+                Value::from("%a.rs%"),
+                Value::from(1_i64),
+                Value::from("ci".to_owned())
+            ]
+            .as_slice(),
+            "the broken streak sits between the pattern and the Pipeline name"
+        );
+
+        let disabled = built(0);
+        assert!(
+            disabled.suffix().ends_with("FALSE AND p.name = $2"),
+            "{}",
+            disabled.suffix()
+        );
+        assert_eq!(
+            disabled.values(),
+            [Value::from("%a.rs%"), Value::from("ci".to_owned())].as_slice(),
+            "a disabled bound adds no value, so the Pipeline keeps the earlier number"
         );
     }
 

@@ -220,7 +220,10 @@ jobs:
         # Writes the totals and the worst files to the job summary, and fails if
         # line or branch coverage is below `coverage-floor.json`. On a PR it also
         # fails when a total fell below the newest coverage that the base branch
-        # uploaded, compared at two decimals with no tolerance.
+        # uploaded, compared at two decimals with no tolerance, and left more
+        # items uncovered than that baseline did. A fall that only follows a
+        # smaller total is a refactor that deleted covered code: the suite still
+        # covers everything the PR left, so the gate passes it.
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}

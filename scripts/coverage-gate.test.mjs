@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   checkFloors,
   checkNoDecrease,
+  missedCount,
   parseArgs,
   parseFloors,
   readTotals,
@@ -53,14 +54,31 @@ const SUMMARY = {
   ],
 };
 
-/** A summary whose totals are the given percentages. */
+/** A summary whose totals are the given percentages of a hundred items. */
 function summaryWith(lines, branches) {
   return {
     data: [
       {
         totals: {
-          lines: { covered: 0, count: 100, percent: lines },
-          branches: { covered: 0, count: 100, percent: branches },
+          lines: metric(lines, 100),
+          branches: metric(branches, 100),
+          functions: metric(1, 1),
+          regions: metric(1, 1),
+        },
+        files: [],
+      },
+    ],
+  };
+}
+
+/** A summary whose totals are the given `[covered, count]` pairs. */
+function summaryOf(lines, branches) {
+  return {
+    data: [
+      {
+        totals: {
+          lines: metric(...lines),
+          branches: metric(...branches),
           functions: metric(1, 1),
           regions: metric(1, 1),
         },
@@ -143,9 +161,41 @@ test("checkFloors ignores metrics without a floor", () => {
   assert.deepEqual(checkFloors(readTotals(SUMMARY), { lines: 50 }), []);
 });
 
+test("missedCount is what the total leaves uncovered", () => {
+  assert.equal(missedCount(readTotals(SUMMARY).lines), 130);
+  assert.equal(missedCount({ covered: 7, count: 7 }), 0, "a fully covered total has none");
+});
+
 test("checkNoDecrease passes when lines and branches hold their baseline", () => {
   const totals = readTotals(SUMMARY);
   assert.deepEqual(checkNoDecrease(totals, readTotals(SUMMARY)), []);
+});
+
+test("checkNoDecrease passes when only the total shrank", () => {
+  // Deleting covered code moves the total, and so the percentage, down while
+  // the uncovered count stays where it was: nothing stopped being tested.
+  const totals = readTotals(summaryOf([940, 970], [50, 50]));
+  const baseline = readTotals(summaryOf([960, 990], [50, 50]));
+  assert.equal(totals.lines.percent < baseline.lines.percent, true, "the total fell");
+  assert.deepEqual(checkNoDecrease(totals, baseline), []);
+});
+
+test("checkNoDecrease passes when the fall leaves fewer uncovered", () => {
+  // The codebase itself shrank: fewer lines and fewer of them uncovered, so the
+  // percentage can fall while the suite covers more than the baseline did.
+  const totals = readTotals(summaryOf([950, 1000], [50, 50]));
+  const baseline = readTotals(summaryOf([4900, 5000], [50, 50]));
+  assert.equal(totals.lines.percent < baseline.lines.percent, true, "the total fell");
+  assert.deepEqual(checkNoDecrease(totals, baseline), []);
+});
+
+test("checkNoDecrease reports a fall that leaves more uncovered than the baseline", () => {
+  const totals = readTotals(summaryOf([940, 1000], [50, 50]));
+  const baseline = readTotals(summaryOf([950, 1000], [50, 50]));
+  const problems = checkNoDecrease(totals, baseline);
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /lines coverage 94\.00% is below the baseline of 95\.00%/);
+  assert.match(problems[0], /leaves more uncovered than it did \(60 against 50\)/);
 });
 
 test("checkNoDecrease compares at two decimals, so a smaller drift is not a fall", () => {
@@ -194,8 +244,8 @@ test("worstFiles respects the limit", () => {
 
 test("renderReport lists every metric with its floor and the worst files", () => {
   const report = renderReport(readTotals(SUMMARY), { lines: 87 }, worstFiles(SUMMARY, ROOT));
-  assert.match(report, /\| lines \| 870 \/ 1000 \| 87\.00 \| 87% \|/);
-  assert.match(report, /\| branches \| 71 \/ 100 \| 71\.00 \| — \|/);
+  assert.match(report, /\| lines \| 870 \/ 1000 \| 87\.00 \| 130 \| 87% \|/);
+  assert.match(report, /\| branches \| 71 \/ 100 \| 71\.00 \| 29 \| — \|/);
   assert.match(report, /\| `crates\/flakeradar-core\/src\/b\.rs` \| 50\.00 \| 50 \| — \| 0 \|/);
 });
 
@@ -206,8 +256,8 @@ test("renderReport adds a baseline column when a baseline is given", () => {
     [],
     readTotals(summaryWith(88.5, 70)),
   );
-  assert.match(report, /\| Metric \| Covered \| % \| Floor \| Baseline \|/);
-  assert.match(report, /\| lines \| 870 \/ 1000 \| 87\.00 \| 87% \| 88\.50% \|/);
+  assert.match(report, /\| Metric \| Covered \| % \| Missed \| Floor \| Baseline \|/);
+  assert.match(report, /\| lines \| 870 \/ 1000 \| 87\.00 \| 130 \| 87% \| 88\.50% \|/);
 });
 
 test("renderReport omits the file table when nothing is missed", () => {
@@ -274,6 +324,22 @@ test("the gate fails when a total falls below the baseline", () => {
   ]);
   assert.equal(run.status, 1);
   assert.match(run.stderr, /below the baseline of 91\.00%/);
+});
+
+test("the gate passes when the fall comes from a smaller total, not from lost tests", () => {
+  const dir = fixtureDir({
+    "summary.json": summaryOf([940, 970], [50, 50]),
+    "floor.json": { lines: 0, branches: 0 },
+    "baseline.json": summaryOf([960, 990], [50, 50]),
+  });
+  const run = runGate([
+    path.join(dir, "summary.json"),
+    "--baseline",
+    path.join(dir, "baseline.json"),
+    path.join(dir, "floor.json"),
+  ]);
+  assert.equal(run.status, 0);
+  assert.match(run.stdout, /Coverage gate passed\./);
 });
 
 test("the gate exits 2 with usage when it is given no summary", () => {

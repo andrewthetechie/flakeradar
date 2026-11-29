@@ -24,7 +24,7 @@ use crate::acknowledge::lapsed_condition;
 use crate::attribution::{int_array, test_window_ids_overall_sql, unexplained_failure_counts};
 use crate::batching::chunks;
 use crate::error::DbError;
-use crate::sql::{execution_status, fingerprint, get, rows, score};
+use crate::sql::{Fragment, execution_status, fingerprint, get, rows, score};
 
 /// The gate every fileable row must pass, as one value.
 ///
@@ -202,32 +202,6 @@ async fn window_failures(
     Ok(counts)
 }
 
-/// The gate's binds, in the order both filing statements place them, and whether
-/// the fourth of them exists.
-///
-/// `$1` is the chunk of ids, `$2` and `$3` the score and Proven-flake minimums, and
-/// `$4` the fixed-note streak — bound only when the gate sets one, which is the third
-/// part of the answer because the statement has to leave its clause out at the same
-/// time. The last bind is the acknowledgement instant, `$4` or `$5` depending on
-/// whether that streak clause is there; the statement always has it, and its clause
-/// comes from [`lapsed_condition`], which is why the placeholder is spelled to it.
-fn gate_binds(chunk: &[i32], gate: &FilingGate, now: DateTime<FixedOffset>) -> (bool, Vec<Value>) {
-    let mut values = vec![
-        int_array(chunk),
-        Value::from(gate.min_score),
-        Value::from(i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX)),
-    ];
-    let streak = match gate.fixed_streak {
-        Some(streak) => {
-            values.push(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
-            true
-        }
-        None => false,
-    };
-    values.push(Value::from(now));
-    (streak, values)
-}
-
 /// One Test that meets the filing gate and still has no open issue.
 #[derive(Debug, Clone)]
 pub struct TestCandidate {
@@ -270,17 +244,23 @@ pub async fn test_candidates(
 ) -> Result<Vec<TestCandidate>, DbError> {
     let mut candidates = Vec::new();
     for chunk in chunks(test_ids) {
-        let (streak, values) = gate_binds(chunk, gate, now);
-        let fixed = if streak {
-            " AND t.clean_streak < $4"
-        } else {
-            ""
+        // One bind holder for the whole gate: each clause takes the next
+        // placeholder it mints, so the acknowledgement instant lands after the
+        // streak clause when there is one and after the minimums when there is not.
+        let mut binds = Fragment::new(String::new());
+        let ids = binds.bind(int_array(chunk));
+        let min_score = binds.bind(Value::from(gate.min_score));
+        let proven = binds.bind(Value::from(
+            i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX),
+        ));
+        let fixed = match gate.fixed_streak {
+            Some(streak) => {
+                let bound = binds.bind(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
+                format!(" AND t.clean_streak < {bound}")
+            }
+            None => String::new(),
         };
-        let ack = if streak {
-            format!(" AND {}", lapsed_condition("t", "$5"))
-        } else {
-            format!(" AND {}", lapsed_condition("t", "$4"))
-        };
+        let ack = format!(" AND {}", binds.embed(lapsed_condition("t", now)));
         // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
         // a score, not a tier. A row whose tier is merely suspect files nothing,
         // so `flaky_since` is not what this query reads.
@@ -288,11 +268,11 @@ pub async fn test_candidates(
             "SELECT t.*, p.name AS project_name, p.root AS root, r.name AS repo_name \
              FROM test_cases t JOIN projects p ON p.id = t.project_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE t.id = ANY($1::INTEGER[]) AND t.flakiness_score >= $2 \
-               AND t.confirmed_flake_count >= $3 AND t.github_issue_number IS NULL{fixed}{ack} \
+             WHERE t.id = ANY({ids}::INTEGER[]) AND t.flakiness_score >= {min_score} \
+               AND t.confirmed_flake_count >= {proven} AND t.github_issue_number IS NULL{fixed}{ack} \
              ORDER BY t.id"
         );
-        for row in rows(db, sql, values).await? {
+        for row in rows(db, sql, binds.values().to_vec()).await? {
             candidates.push(TestCandidate {
                 test: test_row(&row)?,
                 repo: get(&row, "repo_name")?,
@@ -333,17 +313,22 @@ pub async fn job_candidates(
 ) -> Result<Vec<JobCandidate>, DbError> {
     let mut candidates = Vec::new();
     for chunk in chunks(job_ids) {
-        let (streak, values) = gate_binds(chunk, gate, now);
-        let fixed = if streak {
-            " AND j.clean_streak < $4"
-        } else {
-            ""
+        // The same bind holder as the Test gate: the Job's id chunk, the two
+        // minimums, the streak when the gate sets one, then the acknowledgement.
+        let mut binds = Fragment::new(String::new());
+        let ids = binds.bind(int_array(chunk));
+        let min_score = binds.bind(Value::from(gate.min_score));
+        let proven = binds.bind(Value::from(
+            i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX),
+        ));
+        let fixed = match gate.fixed_streak {
+            Some(streak) => {
+                let bound = binds.bind(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
+                format!(" AND j.clean_streak < {bound}")
+            }
+            None => String::new(),
         };
-        let ack = if streak {
-            format!(" AND {}", lapsed_condition("j", "$5"))
-        } else {
-            format!(" AND {}", lapsed_condition("j", "$4"))
-        };
+        let ack = format!(" AND {}", binds.embed(lapsed_condition("j", now)));
         // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
         // a score, not a tier. A Job whose tier is merely suspect files nothing,
         // so `flaky_since` is not what this query reads.
@@ -351,12 +336,12 @@ pub async fn job_candidates(
             "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name \
              FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE j.id = ANY($1::INTEGER[]) AND p.provider = 'github' \
-               AND j.flakiness_score >= $2 AND j.confirmed_flake_count >= $3 \
+             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github' \
+               AND j.flakiness_score >= {min_score} AND j.confirmed_flake_count >= {proven} \
                AND j.github_issue_number IS NULL{fixed}{ack} \
              ORDER BY j.id"
         );
-        for row in rows(db, sql, values).await? {
+        for row in rows(db, sql, binds.values().to_vec()).await? {
             candidates.push(JobCandidate {
                 job: job_row(&row)?,
                 pipeline: get(&row, "pipeline_name")?,
