@@ -1,0 +1,77 @@
+# Dependency updates. What gets updated, how it is grouped, and when a PR may
+# merge all live in `renovate.json5` at the repo root; this file only decides
+# when Renovate runs and how it authenticates.
+name: Renovate
+
+on:
+  schedule:
+    # Every third day of the month at 03:00 UTC: the update cycle. Cron counts
+    # day-of-month, so the gap across a month end is one to three days rather
+    # than exactly 72 hours.
+    - cron: "0 3 */3 * *"
+  # A cycle ends with its PRs open and green, and the next cycle is days away.
+  # This trigger lets Renovate merge them as CI reports instead of leaving a
+  # green PR sitting until then. It also means a release published mid-cycle
+  # can be picked up early; it still lands in the same grouped PR, so it costs
+  # no extra CI run.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      logLevel:
+        description: Renovate log level
+        type: choice
+        options: [info, debug]
+        default: info
+
+permissions:
+  contents: read
+
+# Runs never overlap: a merge pass that finished after the next cycle started
+# would interleave pushes to the same branches.
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # A CI completion only wakes Renovate when it is green, on a Renovate
+    # branch, in this repository. Fork PRs and pushes to `main` are ignored, so
+    # the secret is never spent on a run that has nothing to merge.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'renovate/'))
+    steps:
+      - name: Require the Renovate token
+        env:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        run: |
+          if [ -z "$token" ]; then
+            echo "::error::Add a repository secret named RENOVATE_TOKEN: a classic PAT with the repo and workflow scopes, or a GitHub App token with Contents, Pull requests, Issues and Workflows write. A token is required because PRs opened with the workflow's own GITHUB_TOKEN do not trigger CI, so nothing would ever merge."
+            exit 1
+          fi
+
+      - name: Renovate
+        uses: renovatebot/github-action@v48.0.0
+        with:
+          # Never `secrets.GITHUB_TOKEN`: PRs opened with the workflow's own
+          # token do not fire `pull_request` workflows, so CI would never run on
+          # a Renovate PR. The `workflow` scope is required too, because bumping
+          # a `uses:` line writes to .github/workflows/.
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        env:
+          LOG_LEVEL: ${{ inputs.logLevel || 'info' }}
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          # The repo config is committed, so onboarding has nothing to do; if
+          # it ever went missing this stops Renovate opening an onboarding PR.
+          RENOVATE_ONBOARDING: "false"
+          # Renovate commits as "Renovate Bot <renovate@whitesourcesoftware.com>"
+          # by default, an address Mend owns, so GitHub marks those commits
+          # unverified. Uncomment and use your own name and address to sign them
+          # as yourself instead.
+          # RENOVATE_GIT_AUTHOR: "Renovate Bot <renovate@your-domain.example>"

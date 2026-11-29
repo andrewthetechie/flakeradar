@@ -1,0 +1,178 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+
+  // Dependency policy for the whole repo: Cargo crates, the npm packages in
+  // frontend/, GitHub Actions, container images, and the Rust toolchain.
+  //
+  // The cadence is not in this file. `.github/workflows/renovate.yml` starts a
+  // run every three days and again as soon as CI finishes on a Renovate PR, so
+  // a green PR merges without waiting for the next cycle.
+
+  "extends": ["config:recommended"],
+
+  // `config:recommended` arrives with two curated grouping presets that would
+  // otherwise split a grouped PR: one PR per known monorepo (vite, react,
+  // playwright, ...) and per vendor (github artifact actions, node, ...). This
+  // repo groups by ecosystem instead, so those groupings are dropped; both
+  // presets contain nothing but grouping rules.
+  "ignorePresets": ["group:monorepos", "group:recommended"],
+
+  "timezone": "Etc/UTC",
+
+  ////////////////////////////////////////////////////////////////////////////
+  // Merge policy
+  ////////////////////////////////////////////////////////////////////////////
+  // CI is the only gate. `main` carries a ruleset ("main: CI gate") that
+  // requires every CI check, but the ruleset also gives the repository-admin
+  // role an unconditional bypass, so direct pushes to `main` keep working.
+  // GitHub applies that bypass to an armed platform auto-merge as well, and the
+  // repo has `allow_auto_merge` off, so `platformAutomerge` would merge before
+  // CI finished. Renovate therefore holds the merge itself and fires it only
+  // once every check on the PR head is green. A bump that breaks the build
+  // stays red and waits for a human.
+  "automerge": true,
+  "automergeType": "pr",
+  "platformAutomerge": false,
+  // Squash is the only merge method the repo enables.
+  "automergeStrategy": "squash",
+
+  ////////////////////////////////////////////////////////////////////////////
+  // One PR per package type
+  ////////////////////////////////////////////////////////////////////////////
+  // A major bump rides in the same PR as the minor and patch bumps of its
+  // ecosystem instead of forking into a `-major` branch of its own. The groups
+  // in `packageRules` then make "every Rust bump" one PR, "every npm bump" one
+  // PR, and so on, so a cycle costs one CI run per ecosystem instead of one
+  // per update.
+  "separateMajorMinor": false,
+  "separateMultipleMajor": false,
+  "separateMinorPatch": false,
+
+  // No cap. A grouped setup only ever has a handful of PRs open, and a cap
+  // would let one PR that is permanently red starve every later cycle.
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "branchConcurrentLimit": 0,
+
+  "rebaseWhen": "auto",
+  "labels": ["dependencies"],
+  "dependencyDashboard": { "enabled": true },
+
+  // Advisory-driven updates (GitHub's dependency graph and OSV, the latter
+  // needing no setup) follow the same policy: if CI passes, they merge.
+  "vulnerabilityAlerts": { "enabled": true },
+  "osvVulnerabilityAlerts": true,
+
+  // Refresh each lockfile once per cycle, so transitive crates and npm
+  // packages move even when no direct dependency published a release.
+  "lockFileMaintenance": { "enabled": true },
+
+  ////////////////////////////////////////////////////////////////////////////
+  // Scope
+  ////////////////////////////////////////////////////////////////////////////
+  // The default managers cover everything this repo pins: Cargo.toml and
+  // Cargo.lock, frontend/package.json and package-lock.json, every `uses:` and
+  // every `services:`/`container:` image in .github/workflows, the Dockerfile
+  // stages, docker-compose.yml, and rust-toolchain.toml. The custom managers
+  // below reach the pins the default managers cannot see: the two cargo-install
+  // tools that only exist as workflow env vars, and the two places the Rust
+  // version is restated outside rust-toolchain.toml.
+  "ignorePaths": [
+    // Parser fixtures. Their pins are inputs to the tests, not a choice about
+    // which version runs, so a bump would change what the tests assert.
+    "samples/**",
+    // Build output.
+    "target/**",
+    "frontend/dist/**",
+    "frontend/playwright-report/**",
+    "frontend/test-results/**"
+  ],
+
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "cargo-audit, installed by cargo in the Rust CI job and pinned there so the cached binary is replaced when it changes.",
+      "managerFilePatterns": ["/^\\.github\\/workflows\\/ci\\.yml$/"],
+      "matchStrings": ["CARGO_AUDIT_VERSION:\\s*(?<currentValue>[^\\s]+)"],
+      "depNameTemplate": "cargo-audit",
+      "datasourceTemplate": "crate"
+    },
+    {
+      "customType": "regex",
+      "description": "sea-orm-cli, which has to match the sea-orm version the workspace builds against.",
+      "managerFilePatterns": ["/^\\.github\\/workflows\\/ci\\.yml$/"],
+      "matchStrings": ["SEA_ORM_CLI_VERSION:\\s*(?<currentValue>[^\\s]+)"],
+      "depNameTemplate": "sea-orm-cli",
+      "datasourceTemplate": "crate"
+    },
+    {
+      "customType": "regex",
+      "description": "The workspace MSRV. rustc itself is pinned in rust-toolchain.toml; this is the floor the members promise, written as major.minor.",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>\\d+\\.\\d+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    },
+    {
+      "customType": "regex",
+      "description": "The README badge that advertises the same toolchain.",
+      "managerFilePatterns": ["/^README\\.md$/"],
+      "matchStrings": ["rust-(?<currentValue>\\d+\\.\\d+)-orange"],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+
+  ////////////////////////////////////////////////////////////////////////////
+  // Groups
+  ////////////////////////////////////////////////////////////////////////////
+  // Later rules win, so the generic GitHub Actions rule comes first and the
+  // rules below it reassign the dependencies they claim: the images a workflow
+  // uses are Docker updates, not Action updates, and the Rust image is part of
+  // the toolchain bump rather than the general Docker bump.
+  "packageRules": [
+    {
+      "description": "Every action and reusable workflow reference, in one PR.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions",
+      "groupSlug": "github-actions"
+    },
+    {
+      "description": "Every container image pinned in the Dockerfile, docker-compose.yml or a CI `services:` block, in one PR. node, postgres and distroless move together.",
+      "matchDatasources": ["docker"],
+      "groupName": "docker images",
+      "groupSlug": "docker"
+    },
+    {
+      "description": "Every pin of the Rust compiler (rust-toolchain.toml, the Dockerfile builder image, the workspace MSRV and the README badge), so the channel, the image the binary is built with, and the floor the crates promise never disagree.",
+      "matchPackageNames": ["rust"],
+      "groupName": "rust toolchain",
+      "groupSlug": "rust-toolchain"
+    },
+    {
+      "description": "Every crate bump, major included, in one PR.",
+      "matchManagers": ["cargo"],
+      "groupName": "rust dependencies",
+      "groupSlug": "rust"
+    },
+    {
+      "description": "The cargo-install tool pins in CI are crates too, so they ride in the crate PR.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["cargo-audit", "sea-orm-cli"],
+      "groupName": "rust dependencies",
+      "groupSlug": "rust"
+    },
+    {
+      "description": "Every npm bump in frontend/, major included, in one PR.",
+      "matchManagers": ["npm"],
+      "groupName": "javascript dependencies",
+      "groupSlug": "javascript"
+    },
+    {
+      "description": "The lockfile-only refreshes for both ecosystems, which the per-ecosystem rules above would otherwise split.",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "groupName": "lockfile maintenance",
+      "groupSlug": "lockfile-maintenance"
+    }
+  ]
+}

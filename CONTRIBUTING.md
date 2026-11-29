@@ -154,6 +154,41 @@ sea-orm-cli generate entity \
 Constraint and index names are part of the schema contract: the baseline keeps
 the names the 0.1.x database used, and a new migration keeps that convention.
 
+## Dependency updates
+
+Renovate opens the dependency PRs. `renovate.json5` holds the policy and
+`.github/workflows/renovate.yml` starts a run every three days, plus once more
+each time CI finishes on a Renovate PR, so a green PR merges on its own.
+
+Updates are grouped by package type, so a cycle costs one CI run per type
+rather than one per package:
+
+| PR | Covers |
+| --- | --- |
+| rust dependencies | every crate in `Cargo.toml`/`Cargo.lock`, plus the `cargo-audit` and `sea-orm-cli` pins in `ci.yml` |
+| rust toolchain | `rust-toolchain.toml`, the Dockerfile's `rust:` builder image, `rust-version` in `Cargo.toml`, and the README badge |
+| javascript dependencies | everything in `frontend/package.json` |
+| github actions | every `uses:` reference, and the `node-version`, `python-version` and `runs-on` pins in the workflows |
+| docker images | the Dockerfile stages, `docker-compose.yml`, and the CI `services:` images |
+
+A major bump rides in the same PR as the rest of its group. CI is the only
+gate: nothing merges on a pending or failing run, so a bump that breaks the
+build stays red until someone looks at it. The `main: CI gate` ruleset requires
+every CI check before a merge and bypasses for the repository-admin role, so
+direct pushes to `main` still work; merges are squash-only. An advisory reported
+by OSV or by GitHub's dependency graph still gets its own small PR, so a
+security fix does not wait behind a major. `samples/` is excluded, because those
+pins are test inputs rather than a choice about which version runs.
+
+The workflow needs a `RENOVATE_TOKEN` repository secret: a classic personal
+access token with the `repo` and `workflow` scopes, or a GitHub App token with
+Contents, Pull requests, Issues and Workflows write. A token is required
+because a PR opened with the workflow's own `GITHUB_TOKEN` does not trigger CI,
+which would leave every Renovate PR unmergeable.
+
+To force a cycle, run the `Renovate` workflow from the Actions tab; set its
+`logLevel` input to `debug` when a PR that should have appeared did not.
+
 ## Architecture
 
 ```
