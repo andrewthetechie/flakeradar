@@ -24,17 +24,17 @@ env:
 jobs:
   validate:
     name: Validate the version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Read the tag's version
         id: version
@@ -87,12 +87,12 @@ jobs:
       FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -129,7 +129,7 @@ jobs:
         run: cargo test -p flakeradar-core
 
       - name: Set up PostgreSQL
-        uses: ikalnytskyi/action-setup-postgres@v8
+        uses: ikalnytskyi/action-setup-postgres@v9
         with:
           username: flakeradar
           password: flakeradar
@@ -175,12 +175,12 @@ jobs:
           ls -l "$archive" "$archive.sha256"
 
       - name: Attest the archive's provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: flakeradar-${{ needs.validate.outputs.version }}-${{ matrix.target }}.*
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flakeradar-${{ matrix.target }}
           path: flakeradar-${{ needs.validate.outputs.version }}-${{ matrix.target }}.*
@@ -192,12 +192,12 @@ jobs:
     needs: [validate, build]
     # A manual run rehearses the build and publishes nothing.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
       - name: Download every archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

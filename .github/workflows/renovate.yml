@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   renovate:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     # A CI completion only wakes Renovate when it is green, on a Renovate
     # branch, in this repository. Fork PRs and pushes to `main` are ignored, so
