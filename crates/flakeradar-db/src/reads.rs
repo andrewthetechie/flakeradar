@@ -385,12 +385,11 @@ impl Filter<'_> {
                 }
             }
             // Detection disabled (`broken_streak == 0`): `is_broken` is false for every
-            // row, so nothing is broken. The comparison itself lives in `tier`.
-            Self::Broken => {
-                let placeholder = (settings.broken_streak > 0)
-                    .then(|| filter.bind(Value::from(settings.broken_streak)));
-                filter.raw(tier::broken(alias, placeholder.as_deref()));
-            }
+            // row, so nothing is broken. The comparison and its bound live in `tier`.
+            Self::Broken => filter.condition(tier::broken(
+                alias,
+                (settings.broken_streak > 0).then_some(settings.broken_streak),
+            )),
             // The window is the one `is_new` applies per row.
             Self::New => {
                 let placeholder = filter.bind(Value::from(
@@ -2340,6 +2339,55 @@ mod tests {
         assert!(
             condition("t").ends_with("acknowledged_until > $1"),
             "the built condition compares the filtered column with the bound clock"
+        );
+    }
+
+    /// The broken filter brings its own bound, so it joins the statement where a
+    /// bind of the builder's would have landed: renumbered to the next placeholder
+    /// the builder has not spent, with its value after the earlier filter's.
+    #[test]
+    fn the_broken_filter_binds_in_the_order_the_filters_came_in() {
+        let built = |streak: i64| {
+            let settings = ReadSettings {
+                broken_streak: streak,
+                ..ReadSettings::default()
+            };
+            let mut binds = Binds::default();
+            Filter::File("a.rs").condition("t", &mut binds, &settings);
+            Filter::Broken.condition("t", &mut binds, &settings);
+            Filter::Pipeline("ci").condition("t", &mut binds, &settings);
+            binds
+        };
+        // The smallest bound the caller passes is 1: `0` disables detection.
+        let enabled = built(1);
+        assert!(
+            enabled
+                .suffix()
+                .ends_with("t.fail_streak >= $2 AND p.name = $3"),
+            "{}",
+            enabled.suffix()
+        );
+        assert_eq!(
+            enabled.values(),
+            [
+                Value::from("%a.rs%"),
+                Value::from(1_i64),
+                Value::from("ci".to_owned())
+            ]
+            .as_slice(),
+            "the broken streak sits between the pattern and the Pipeline name"
+        );
+
+        let disabled = built(0);
+        assert!(
+            disabled.suffix().ends_with("FALSE AND p.name = $2"),
+            "{}",
+            disabled.suffix()
+        );
+        assert_eq!(
+            disabled.values(),
+            [Value::from("%a.rs%"), Value::from("ci".to_owned())].as_slice(),
+            "a disabled bound adds no value, so the Pipeline keeps the earlier number"
         );
     }
 
