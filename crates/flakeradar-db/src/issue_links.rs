@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use flakeradar_core::{
-    dto::JobOut, dto::MAX_ISSUE_NUMBER, dto::TestOut, helpers::issue_url, helpers::job_issue_url,
-    model::EntityKind, py::strip_wire_whitespace,
+    dto::JobOut, dto::MAX_ISSUE_NUMBER, dto::TestOut, helpers::issue_url, model::EntityKind,
+    py::strip_wire_whitespace,
 };
 use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionSession, TransactionTrait, Value};
 use serde::Serialize;
@@ -174,27 +174,6 @@ fn out_for(
     }
 }
 
-/// Applies the written link to the response shape the route answers with.
-///
-/// Every field comes from the state this call wrote, so a re-link of the same
-/// number answers the `github_issue_closed` the row still holds.
-fn patched_out(mut out: LinkedOut, repo: &str, state: LinkState) -> LinkedOut {
-    let number = state.number.map(i64::from);
-    match &mut out {
-        LinkedOut::Test(test) => {
-            test.github_issue_number = number;
-            test.github_issue_url = issue_url(repo, number);
-            test.github_issue_closed = state.closed;
-        }
-        LinkedOut::Job(job) => {
-            job.github_issue_number = number;
-            job.github_issue_url = job_issue_url(repo, &job.provider, number);
-            job.github_issue_closed = state.closed;
-        }
-    }
-    out
-}
-
 /// Writes one target's link columns.
 async fn write_link(
     db: &impl ConnectionTrait,
@@ -282,6 +261,13 @@ pub async fn link_issue(
         }
     };
     write_link(&transaction, target, target_id, stored).await?;
+    // The answer is the row as it now stands, read under the lock this
+    // transaction still holds, so it is never a patched copy of the old one.
+    let Some(fresh) = locked_entity_row(&transaction, target, target_id, settings).await? else {
+        transaction.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    };
+    let out = out_for(target, &fresh, settings)?;
     transaction.commit().await?;
     tracing::info!(
         name: "db.issue_link.linked",
@@ -292,7 +278,7 @@ pub async fn link_issue(
         previous = ?current.number,
         "linked a GitHub issue"
     );
-    Ok(patched_out(out_for(target, &row, settings)?, &repo, stored))
+    Ok(out)
 }
 
 /// Removes one Test's or Job's link: the one unlink engine.
@@ -324,6 +310,13 @@ pub async fn unlink_issue(
         fixed_noted_at: None,
     };
     write_link(&transaction, target, target_id, cleared).await?;
+    // The answer is the row as it now stands, read under the lock this
+    // transaction still holds, so it is never a patched copy of the old one.
+    let Some(fresh) = locked_entity_row(&transaction, target, target_id, settings).await? else {
+        transaction.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    };
+    let out = out_for(target, &fresh, settings)?;
     transaction.commit().await?;
     if let Some(previous) = previous {
         tracing::info!(
@@ -335,11 +328,7 @@ pub async fn unlink_issue(
             "unlinked a GitHub issue"
         );
     }
-    Ok(patched_out(
-        out_for(target, &row, settings)?,
-        &repo,
-        cleared,
-    ))
+    Ok(out)
 }
 
 /// A number the `INTEGER` column can hold.

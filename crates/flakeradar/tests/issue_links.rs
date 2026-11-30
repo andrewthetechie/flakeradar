@@ -602,6 +602,66 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
 }
 
 #[tokio::test]
+async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+
+    // The entry for `test_id` in one leaderboard page.
+    let stored_row_of = |page: &Value, test_id: i32| -> Value {
+        page.get("items")
+            .and_then(|value| value.as_array())
+            .expect("items is a list")
+            .iter()
+            .find(|item| item.get("id") == Some(&json!(test_id)))
+            .expect("the written Test still lists")
+            .clone()
+    };
+
+    let linked = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 42}),
+    )
+    .await;
+    assert_eq!(linked.status, StatusCode::OK, "{}", linked.text());
+    assert_eq!(linked.json()["github_issue_number"], json!(42));
+    assert_eq!(
+        linked.json()["github_issue_url"],
+        json!("https://github.com/acme/app/issues/42")
+    );
+    assert_eq!(linked.json()["github_issue_closed"], json!(false));
+
+    // The whole answer, not just the three columns: the leaderboard reads the
+    // same row after the write, and the two must agree field for field. The
+    // factory leaves the score at 0 with no Score history, so `trend` is null
+    // on both sides.
+    let page = get(&app, "/api/tests?repo=acme/app&include_stable=true").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let page = page.json();
+    assert_eq!(
+        linked.json(),
+        stored_row_of(&page, test.id),
+        "the link answers the row the leaderboard then serves"
+    );
+
+    let unlinked = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(unlinked.status, StatusCode::OK, "{}", unlinked.text());
+    assert_eq!(unlinked.json()["github_issue_number"], Value::Null);
+    assert_eq!(unlinked.json()["github_issue_url"], Value::Null);
+    assert_eq!(unlinked.json()["github_issue_closed"], json!(false));
+
+    let page = get(&app, "/api/tests?repo=acme/app&include_stable=true").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let page = page.json();
+    assert_eq!(
+        unlinked.json(),
+        stored_row_of(&page, test.id),
+        "the unlink answers the row the leaderboard then serves"
+    );
+}
+
+#[tokio::test]
 async fn the_link_routes_need_the_token() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
