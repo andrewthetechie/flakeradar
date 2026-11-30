@@ -62,7 +62,7 @@ jobs:
           fi
 
       - name: Renovate
-        uses: renovatebot/github-action@v48.0.0
+        uses: renovatebot/github-action@v48.0.1
         with:
           # Never `secrets.GITHUB_TOKEN`: PRs opened with the workflow's own
           # token do not fire `pull_request` workflows, so CI would never run on
