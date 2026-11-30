@@ -27,7 +27,7 @@ This is an exclusion, not a deletion. Nothing is removed or rewritten: the Run's
 Executions stay stored, stay in the Report's counts and today's Score history counts,
 and are listed by every read, with their Failure messages and details, so a person
 can still see what the outage did. What drops them is the Test scoring window.
-`test_window_ids_sql` leaves the Run's Executions out in both arms, inside the
+`test_window_rows_sql` leaves the Run's Executions out in both arms, inside the
 `LATERAL` and before its `LIMIT`, so the Run neither scores nor consumes a window slot
 that would push real history out. The flip score, the Proven flake count, the Clean
 streak, the Fail streak and the dominant Failure category all read that window, so all

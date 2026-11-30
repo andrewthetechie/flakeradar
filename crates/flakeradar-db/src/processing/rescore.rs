@@ -24,7 +24,7 @@ use super::events::{notices_of, tier_changes};
 use super::history::{self, DayCounts};
 
 use crate::attribution::{
-    int_array, job_execution_explained_sql, job_window_ids_sql, test_window_ids_sql,
+    int_array, job_execution_explained_sql, job_window_ids_sql, test_window_rows_sql,
 };
 use crate::batching::chunks;
 use crate::error::DbError;
@@ -150,17 +150,7 @@ async fn test_windows(
 ) -> Result<BTreeMap<i32, decision::Window>, DbError> {
     let mut windows: BTreeMap<i32, decision::Window> = BTreeMap::new();
     for chunk in chunks(ids) {
-        let sql = format!(
-            "SELECT e.test_case_id, r.commit_sha, r.branch, e.status, e.failure_category, ro.default_branch \
-               FROM test_executions e \
-               JOIN test_runs r ON r.id = e.test_run_id \
-               JOIN projects p ON p.id = r.project_id \
-               JOIN repos ro ON ro.id = p.repo_id \
-              WHERE e.id IN (SELECT w.id FROM ({}) AS w) \
-              ORDER BY e.test_case_id, e.id DESC",
-            test_window_ids_sql()
-        );
-        for row in rows(db, sql, window_binds(chunk, settings)).await? {
+        for row in rows(db, test_window_rows_sql(), window_binds(chunk, settings)).await? {
             let id: i32 = get(&row, "test_case_id")?;
             let status = execution_status(&get::<String>(&row, "status")?)?;
             let window = windows.entry(id).or_default();

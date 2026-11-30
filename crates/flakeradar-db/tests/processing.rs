@@ -978,6 +978,28 @@ async fn the_default_branch_window_keeps_older_default_flips() {
 }
 
 #[tokio::test]
+async fn a_default_branch_pass_both_arms_pick_counts_once() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db, "acme/app", "backend").await;
+    let settings = settings_with(|settings| settings.score_window = 3);
+    for index in 0..5 {
+        queue_with(&db, &project, &make_junit(&[("t", "passed")]), |b| {
+            let builder = b.branch("main").commit_sha(&format!("m{index}"));
+            if index == 0 {
+                builder.default_branch("main")
+            } else {
+                builder
+            }
+        })
+        .await;
+    }
+    drain(&db, &settings).await;
+    // Both arms pick the same newest three Executions, and the streak is not
+    // capped at the window, so a doubled row would show up as a streak of six.
+    assert_eq!(test(&db).await.clean_streak, 3);
+}
+
+#[tokio::test]
 async fn a_rescore_matches_the_branch_scoped_score_over_all_rows() {
     let db = TestDb::new().await.expect("a test database");
     let project = project(&db, "acme/app", "backend").await;

@@ -593,3 +593,61 @@ ANALYZE;
 ```
 
 The plan is read with the 250 ids of one Repo bound as `$1`/`$3` and `50` as `$2`/`$4`.
+
+## One read of each Execution
+
+Measured on 2026-11-29, the window read that returned only the window's ids - after which the
+chunk fetch read every picked Execution again from `test_executions` by primary key - against
+`test_window_rows_sql`, whose arms return the columns the rescore reads, so the second fetch
+is gone and the rows each statement answered were identical.
+
+The machine is PostgreSQL 17 (`postgres:17-alpine`) with 128 MB `shared_buffers` and a warm
+cache, on a 10-core laptop, seeded with 2,284,000 Executions in three Repos whose
+Default-branch shares are 32%, 44% and 0% (the seed is under "Seed" below). One chunk per
+Repo, Test ids 1-1000, 9001-10000 and 15701-16700, with `score_window = 50`. Every chunk was
+planned under both `plan_cache_mode` values, `force_custom_plan` and `force_generic_plan`;
+times are the median of 5 `EXPLAIN (ANALYZE, BUFFERS)` runs, and buffers are the `shared hit`
+of the top plan node.
+
+| Repo shape (Default share), rows | plan | buffers before | buffers after | ms before | ms after |
+| --- | --- | --- | --- | --- | --- |
+| 32%, 84,000 | custom | 570,273 | 234,276 | 579 | 497 |
+| 32%, 84,000 | generic | 1,288,485 | 700,498 | 438 | 304 |
+| 44%, 53,000 | custom | 323,041 | 111,044 | 419 | 387 |
+| 44%, 53,000 | generic | 648,244 | 277,257 | 226 | 150 |
+| 0%, 50,000 | custom | 311,041 | 111,044 | 400 | 364 |
+| 0%, 50,000 | generic | 627,243 | 277,256 | 212 | 136 |
+
+The three measured chunks answered the same rows as the statement they replace: one read
+instead of two, not a different window.
+
+These local timings do not explain the 12-16 s the live instance logged for a chunk of this
+read (the report is in issue #327), so the remaining time is not a property of the query
+shape measured here.
+
+### Seed
+
+Run on a freshly migrated database, before either statement was planned:
+
+```sql
+SELECT setseed(0.42);
+INSERT INTO repos(id,name,created_at,default_branch) VALUES (1,'a/one',now(),'main'),(2,'a/two',now(),'main'),(3,'a/three',now(),'main');
+INSERT INTO projects(id,repo_id,name,created_at) VALUES (1,1,'p0',now()),(2,1,'p1',now()),(3,1,'p2',now()),(4,2,'p0',now()),(5,2,'p1',now()),(6,3,'p0',now()),(7,3,'p1',now());
+-- tests per project: first id, count
+CREATE TEMP TABLE tp(project_id int, first int, n int, runs int, main_share float);
+INSERT INTO tp VALUES (1,1,3000,178,0.32),(2,3001,3000,178,0.32),(3,6001,3000,178,0.32),(4,9001,3350,55,0.44),(5,12351,3350,55,0.44),(6,15701,2850,55,0.0),(7,18551,2850,55,0.0);
+INSERT INTO test_cases(id,project_id,fingerprint,name,last_seen_at,first_seen_at)
+ SELECT g, tp.project_id, md5(g::text), 'test_'||g, now(), now() FROM tp, generate_series(tp.first, tp.first+tp.n-1) g;
+CREATE TEMP TABLE r AS
+ SELECT row_number() OVER (ORDER BY random()) AS id, tp.project_id, tp.first, tp.n,
+        tp.main_share
+   FROM tp, generate_series(1,tp.runs) k;
+INSERT INTO test_runs(id,project_id,commit_sha,branch,created_at)
+ SELECT id, project_id, md5(id::text), CASE WHEN ('x'||substr(md5('b'||id::text),1,6))::bit(24)::int % 100 < round(main_share*100) THEN 'main' ELSE 'feat/'||(id % 50) END, now() FROM r ORDER BY id;
+INSERT INTO test_executions(test_case_id,test_run_id,status,duration,created_at)
+ SELECT g, r.id, CASE WHEN random() < 0.0001 THEN 'failed' ELSE 'passed' END, 0.1, now()
+   FROM r, generate_series(r.first, r.first+r.n-1) g ORDER BY r.id, g;
+VACUUM ANALYZE;
+```
+
+The plan is read with the chunk's Test ids bound as `$1`/`$3` and `50` as `$2`/`$4`.
