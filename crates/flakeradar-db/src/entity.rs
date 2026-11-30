@@ -610,13 +610,20 @@ mod tests {
             let impact_at = sql.find(IMPACT_COLUMNS).expect("the impact columns follow");
             let from_at = sql.find(descriptor.from).expect("then comes the join");
             assert!(
-                extra_at < impact_at && impact_at < from_at,
-                "the caller's columns come before the impact columns, which come before the \
-                 join: {sql}"
+                extra_at < impact_at,
+                "the caller's columns come before the impact columns: {sql}"
             );
             assert!(
-                sql.contains(" LEFT JOIN LATERAL ") && sql.ends_with(" AS impact ON true "),
+                impact_at < from_at,
+                "the impact columns come before the join: {sql}"
+            );
+            assert!(
+                sql.contains(" LEFT JOIN LATERAL "),
                 "the lateral is embedded, not named: {sql}"
+            );
+            assert!(
+                sql.ends_with(" AS impact ON true "),
+                "the prefix ends with the embedded lateral's closing: {sql}"
             );
             assert!(
                 !sql.ends_with("  "),
