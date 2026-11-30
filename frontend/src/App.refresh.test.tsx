@@ -1,59 +1,38 @@
 // Refresh lifecycle of the App dashboard (issue #81): the 30 s poll, the API
 // error banner and the "only the newest refresh may write state" guards.
-// The helpers below are copies of the ones in src/App.test.tsx — tests never
-// import from each other.
+// A complete row comes from ./test/fixtures, the builder module both App test
+// files share; tests still never import from each other.
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { History, JobHistory, TestCase, TestPage } from "./api";
+import type { History, Job, JobHistory, TestCase, TestPage } from "./api";
+import { aJob, aTest } from "./test/fixtures";
 import App from "./App";
 
-function page(name: string): TestPage {
-  const test: TestCase = {
-    id: name.length,
+/** A Tests list row with an explicit id and name, so assertions stay independent. */
+function testRow(id: number, name: string): TestCase {
+  return aTest({
+    id,
     repo: "x/y",
     project: "default",
     fingerprint: name,
-    suite: "",
     classname: "c",
     name,
-    file: null,
-    line: null,
     flakiness_score: 0.5,
     tier: "flaky",
-    confirmed_flake_count: 0,
-    failure_category: null,
-    clean_streak: 0,
-    fail_streak: 0,
-    broken: false,
-    trend: null,
     last_status: "failed",
     last_seen_at: "2026-09-25T00:00:00Z",
-    quarantined: false,
-    quarantined_at: null,
-    quarantine_reason: null,
-    quarantine_expires_at: null,
-    acknowledged_until: null,
-    acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
-    impacted_runs: 0,
-    impacted_branches: 0,
-    time_lost_seconds: 0,
-  };
-  return { items: [test], total: 1, page: 1, page_size: 50 };
+  });
+}
+
+function page(name: string): TestPage {
+  return { items: [testRow(name.length, name)], total: 1, page: 1, page_size: 50 };
 }
 
 const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body)));
 
-/** A Tests list row with an explicit id and name, so assertions stay independent. */
-function row(id: number, name: string): TestCase {
-  return { ...page(name).items[0], id, name };
-}
-
 /** A Jobs leaderboard row with an explicit id and name. */
-function jobRow(id: number, name: string) {
-  return {
+function jobListRow(id: number, name: string): Job {
+  return aJob({
     id,
     repo: "x/y",
     provider: "github",
@@ -61,22 +40,14 @@ function jobRow(id: number, name: string) {
     name,
     flakiness_score: 0.31,
     tier: "flaky",
-    confirmed_flake_count: 0,
-    clean_streak: 0,
-    fail_streak: 0,
-    broken: false,
-    trend: null,
     last_status: "failed",
     last_seen_at: "2026-09-25T00:00:00Z",
     summary: false,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
-  };
+  });
 }
 
 const jobPageFixture = (id: number, name: string) => ({
-  items: [jobRow(id, name)],
+  items: [jobListRow(id, name)],
   total: 1,
   page: 1,
   page_size: 50,
@@ -96,7 +67,7 @@ const jobSummaryFixture = {
 /** A Test drawer's history for the row id, spare but enough for the drawer to paint. */
 function testHistoryFixture(id: number, name: string): History {
   return {
-    test: row(id, name),
+    test: testRow(id, name),
     location: null,
     last_failing_sha: null,
     last_failing_branch: null,
@@ -109,29 +80,7 @@ function testHistoryFixture(id: number, name: string): History {
 /** A Job drawer's history for the row id, spare but enough for the drawer to paint. */
 function jobHistoryFixture(id: number, name: string): JobHistory {
   return {
-    job: {
-      id,
-      repo: "x/y",
-      provider: "github",
-      pipeline: ".github/workflows/ci.yml",
-      name,
-      flakiness_score: 0.31,
-      tier: "flaky",
-      confirmed_flake_count: 0,
-      clean_streak: 0,
-      trend: null,
-      last_status: "failed",
-      last_seen_at: "2026-09-25T00:00:00Z",
-      summary: false,
-      acknowledged_until: null,
-      acknowledge_reason: null,
-      github_issue_number: null,
-      github_issue_url: null,
-      github_issue_closed: false,
-      impacted_runs: 0,
-      impacted_branches: 0,
-      time_lost_seconds: 0,
-    },
+    job: jobListRow(id, name),
     unexplained_failures: 0,
     explained_failures: 0,
     executions: [],
@@ -209,7 +158,7 @@ describe("App refresh", () => {
         // /api/tests/5/history must be matched before the /api/tests list.
         if (url.startsWith("/api/tests/5/history")) return json(testHistoryFixture(5, "login"));
         if (url.startsWith("/api/tests"))
-          return json({ ...page("login"), items: [row(5, "login")] });
+          return json({ ...page("login"), items: [testRow(5, "login")] });
         if (url.startsWith("/api/repos")) return json([]);
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json(summary);
@@ -445,7 +394,7 @@ describe("App refresh", () => {
           });
         }
         if (url.startsWith("/api/tests"))
-          return json({ ...page("login"), items: [row(5, "login")] });
+          return json({ ...page("login"), items: [testRow(5, "login")] });
         if (url.startsWith("/api/repos")) return json([]);
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json(summary);
@@ -512,7 +461,7 @@ describe("App refresh", () => {
           });
         }
         if (url.startsWith("/api/tests"))
-          return json({ ...page("login"), items: [row(5, "login")] });
+          return json({ ...page("login"), items: [testRow(5, "login")] });
         if (url.startsWith("/api/repos")) return json([]);
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json(summary);
@@ -547,7 +496,7 @@ describe("App refresh", () => {
   /** The Tests list with one row whose id is 5, and a quarantine POST that fails. */
   function stubFailingQuarantinePost(quarantined: boolean) {
     const test = {
-      ...row(5, "login"),
+      ...testRow(5, "login"),
       quarantined,
       quarantined_at: quarantined ? "2026-09-25T00:00:00Z" : null,
     };

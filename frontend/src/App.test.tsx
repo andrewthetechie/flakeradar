@@ -2,43 +2,27 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { History, Job, JobHistory, TestCase, TestPage } from "./api";
+import { aJob, aTest } from "./test/fixtures";
 import App from "./App";
 
-function page(name: string): TestPage {
-  const test: TestCase = {
-    id: name.length,
+/** A Tests leaderboard row with an explicit id and name, so assertions stay independent. */
+function testRow(id: number, name: string): TestCase {
+  return aTest({
+    id,
     repo: "x/y",
     project: "default",
     fingerprint: name,
-    suite: "",
     classname: "c",
     name,
-    file: null,
-    line: null,
     flakiness_score: 0.5,
     tier: "flaky",
-    confirmed_flake_count: 0,
-    failure_category: null,
-    clean_streak: 0,
-    fail_streak: 0,
-    broken: false,
-    trend: null,
     last_status: "failed",
     last_seen_at: "2026-09-25T00:00:00Z",
-    quarantined: false,
-    quarantined_at: null,
-    quarantine_reason: null,
-    quarantine_expires_at: null,
-    acknowledged_until: null,
-    acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
-    impacted_runs: 0,
-    impacted_branches: 0,
-    time_lost_seconds: 0,
-  };
-  return { items: [test], total: 1, page: 1, page_size: 50 };
+  });
+}
+
+function page(name: string): TestPage {
+  return { items: [testRow(name.length, name)], total: 1, page: 1, page_size: 50 };
 }
 
 const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body)));
@@ -75,7 +59,7 @@ function stubOrdered(
 /** A Test drawer's history for the requested test id (name "renders"), from TestDrawer.test.tsx. */
 function testHistory(id: number, overrides: Partial<History> = {}): History {
   return {
-    test: {
+    test: aTest({
       id,
       repo: "andrewthetechie/writers-app",
       project: "frontend",
@@ -90,24 +74,10 @@ function testHistory(id: number, overrides: Partial<History> = {}): History {
       confirmed_flake_count: 1,
       failure_category: "assertion",
       clean_streak: 3,
-      fail_streak: 0,
-      broken: false,
       trend: "steady",
       last_status: "passed",
       last_seen_at: "2026-09-25T00:00:00Z",
-      quarantined: false,
-      quarantined_at: null,
-      quarantine_reason: null,
-      quarantine_expires_at: null,
-      acknowledged_until: null,
-      acknowledge_reason: null,
-      github_issue_number: null,
-      github_issue_url: null,
-      github_issue_closed: false,
-      impacted_runs: 0,
-      impacted_branches: 0,
-      time_lost_seconds: 0,
-    },
+    }),
     location: {
       path: "frontend/src/app.test.ts",
       line: 12,
@@ -122,28 +92,23 @@ function testHistory(id: number, overrides: Partial<History> = {}): History {
   };
 }
 
+/** A Jobs leaderboard row with an explicit id and name. */
+function jobListRow(id: number, name: string): Job {
+  return aJob({
+    id,
+    repo: "x/y",
+    provider: "github",
+    pipeline: ".github/workflows/ci.yml",
+    name,
+    flakiness_score: 0.31,
+    tier: "flaky",
+    last_status: "failed",
+    last_seen_at: "2026-09-25T00:00:00Z",
+  });
+}
+
 const jobPageFixture = {
-  items: [
-    {
-      id: 3,
-      repo: "x/y",
-      provider: "github",
-      pipeline: ".github/workflows/ci.yml",
-      name: "e2e",
-      flakiness_score: 0.31,
-      tier: "flaky",
-      confirmed_flake_count: 0,
-      clean_streak: 0,
-      fail_streak: 0,
-      broken: false,
-      trend: null,
-      last_status: "failed",
-      last_seen_at: "2026-09-25T00:00:00Z",
-      github_issue_number: null,
-      github_issue_url: null,
-      github_issue_closed: false,
-    },
-  ],
+  items: [jobListRow(3, "e2e")],
   total: 1,
   page: 1,
   page_size: 50,
@@ -164,7 +129,7 @@ const jobSummaryFixture = {
 /** A Job drawer's history, from JobDrawer.test.tsx (its Job is id 3, explaining Test id 9). */
 function jobHistory(overrides: Partial<JobHistory> = {}): JobHistory {
   return {
-    job: {
+    job: aJob({
       id: 3,
       repo: "acme/app",
       provider: "github",
@@ -172,21 +137,10 @@ function jobHistory(overrides: Partial<JobHistory> = {}): JobHistory {
       name: "e2e (ubuntu-latest)",
       flakiness_score: 0.31,
       tier: "flaky",
-      confirmed_flake_count: 0,
       clean_streak: 4,
-      trend: null,
       last_status: "failed",
       last_seen_at: "2026-09-25T00:00:00Z",
-      summary: false,
-      acknowledged_until: null,
-      acknowledge_reason: null,
-      github_issue_number: null,
-      github_issue_url: null,
-      github_issue_closed: false,
-      impacted_runs: 0,
-      impacted_branches: 0,
-      time_lost_seconds: 0,
-    },
+    }),
     unexplained_failures: 1,
     explained_failures: 1,
     executions: [
@@ -336,27 +290,7 @@ describe("App", () => {
 
   it("loads the Jobs view when ?view=jobs is set", async () => {
     const jobPage = {
-      items: [
-        {
-          id: 3,
-          repo: "x/y",
-          provider: "github",
-          pipeline: ".github/workflows/ci.yml",
-          name: "e2e",
-          flakiness_score: 0.31,
-          tier: "flaky",
-          confirmed_flake_count: 0,
-          clean_streak: 0,
-          fail_streak: 0,
-          broken: false,
-          trend: null,
-          last_status: "failed",
-          last_seen_at: "2026-09-25T00:00:00Z",
-          github_issue_number: null,
-          github_issue_url: null,
-          github_issue_closed: false,
-        },
-      ],
+      items: [jobListRow(3, "e2e")],
       total: 1,
       page: 1,
       page_size: 50,
@@ -531,26 +465,7 @@ describe("App", () => {
 
   it("opens the CI run view from a Job drawer row, attempt included in the URL", async () => {
     const jobHistory = {
-      job: {
-        id: 3,
-        repo: "x/y",
-        provider: "github",
-        pipeline: ".github/workflows/ci.yml",
-        name: "e2e",
-        flakiness_score: 0.31,
-        tier: "flaky",
-        confirmed_flake_count: 0,
-        clean_streak: 0,
-        fail_streak: 0,
-        broken: false,
-        trend: null,
-        last_status: "failed",
-        last_seen_at: "2026-09-25T00:00:00Z",
-        summary: false,
-        github_issue_number: null,
-        github_issue_url: null,
-        github_issue_closed: false,
-      },
+      job: jobListRow(3, "e2e"),
       unexplained_failures: 1,
       explained_failures: 0,
       executions: [
@@ -624,27 +539,7 @@ describe("App", () => {
   it("shows a failed Job drawer fetch's own message in the error banner", async () => {
     let finishHistory: (r: Response) => void = () => {};
     const jobPage = {
-      items: [
-        {
-          id: 3,
-          repo: "x/y",
-          provider: "github",
-          pipeline: ".github/workflows/ci.yml",
-          name: "e2e",
-          flakiness_score: 0.31,
-          tier: "flaky",
-          confirmed_flake_count: 0,
-          clean_streak: 0,
-          fail_streak: 0,
-          broken: false,
-          trend: null,
-          last_status: "failed",
-          last_seen_at: "2026-09-25T00:00:00Z",
-          github_issue_number: null,
-          github_issue_url: null,
-          github_issue_closed: false,
-        },
-      ],
+      items: [jobListRow(3, "e2e")],
       total: 1,
       page: 1,
       page_size: 50,
@@ -1084,7 +979,7 @@ describe("App", () => {
       acknowledged_until: acknowledgedUntil,
       acknowledge_reason: acknowledgedUntil == null ? null : "known flake",
     };
-    const rowNow = (): TestCase => ({ ...page("login").items[0], ...mutated });
+    const rowNow = (): TestCase => aTest({ ...testRow(5, "login"), ...mutated });
     // The expiry the api would record for a quarantine of N days, measured from
     // now so the drawer's "expires in N days" line reads the same N.
     const expiresAt = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
@@ -1490,7 +1385,7 @@ describe("App", () => {
   ) {
     const calls: { url: string; body: Record<string, unknown> | null }[] = [];
     let ack = initial;
-    const job = (): Job => ({ ...jobHistory().job, ...ack });
+    const job = (): Job => aJob({ ...jobHistory().job, ...ack });
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
