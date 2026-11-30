@@ -1739,6 +1739,89 @@ async fn a_quarantined_test_is_answered_as_it_is_stored() {
     );
 }
 
+/// Makes every Test row an `UPDATE` touches vanish at the end of that statement:
+/// the delete an admin commits between a write and the row it reads back, landed
+/// at the exact instant the write answers. The cascade clears the Test's Executions.
+async fn vanish_each_updated_test(db: &TestDb) {
+    for statement in [
+        "CREATE FUNCTION drop_updated_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM test_cases WHERE id = NEW.id; RETURN NULL; END; $$",
+        "CREATE TRIGGER drop_updated_test AFTER UPDATE ON test_cases \
+         FOR EACH ROW EXECUTE FUNCTION drop_updated_test()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanish trigger installs");
+    }
+}
+
+/// A row that vanishes after the write is the same answer as a row that was never
+/// there: 404, and no shape served for a Test the database no longer holds. The
+/// write is the first `UPDATE` the app runs, so the trigger goes in after the
+/// fixture and before the request.
+#[tokio::test]
+async fn a_test_vanished_after_the_acknowledge_write_is_a_404() {
+    let db = TestDb::new().await.expect("a test database");
+    let test_id = seed_answered_repo(&db).await;
+    let app = app_at(
+        &db,
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00+00:00").expect("a fixed instant"),
+    );
+    vanish_each_updated_test(&db).await;
+
+    let answer = post(
+        &app,
+        &format!("/api/tests/{test_id}/acknowledge"),
+        &[],
+        json!({"acknowledged": true, "days": 7, "reason": "owned"}).to_string(),
+    )
+    .await;
+    assert_eq!(answer.status, 404, "{}", answer.text());
+    assert_eq!(answer.json(), json!({"detail": "Test not found"}));
+    // The write itself stands: the delete it raced is committed, so the Test is
+    // gone from the leaderboard rather than answered from a row nobody can read.
+    let page = get(
+        &app,
+        "/api/tests?repo=andrewthetechie/writers-app&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(
+        item_names(&page),
+        ["loads"],
+        "only the Test no write touched lists"
+    );
+}
+
+#[tokio::test]
+async fn a_test_vanished_after_the_quarantine_write_is_a_404() {
+    let db = TestDb::new().await.expect("a test database");
+    let test_id = seed_answered_repo(&db).await;
+    let app = app_at(
+        &db,
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00+00:00").expect("a fixed instant"),
+    );
+    vanish_each_updated_test(&db).await;
+
+    let answer = post(
+        &app,
+        &format!("/api/tests/{test_id}/quarantine"),
+        &[],
+        json!({"quarantined": true, "reason": "flaky network"}).to_string(),
+    )
+    .await;
+    assert_eq!(answer.status, 404, "{}", answer.text());
+    assert_eq!(answer.json(), json!({"detail": "Test not found"}));
+    let page = get(
+        &app,
+        "/api/tests?repo=andrewthetechie/writers-app&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(item_names(&page), ["loads"], "the quarantined Test is gone");
+}
+
 #[tokio::test]
 async fn a_quarantine_body_that_fails_while_it_is_read_answers_the_500() {
     // A client that goes away mid-body is not a size problem, so the extractor's

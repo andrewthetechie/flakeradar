@@ -661,6 +661,69 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     );
 }
 
+/// Makes every Test row an `UPDATE` touches vanish at the end of that statement:
+/// the delete that commits between a write and the row that write reads back. The
+/// link engines' re-read is then the read that finds nothing.
+async fn vanish_each_updated_test(db: &TestDb) {
+    for statement in [
+        "CREATE FUNCTION drop_updated_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM test_cases WHERE id = NEW.id; RETURN NULL; END; $$",
+        "CREATE TRIGGER drop_updated_test AFTER UPDATE ON test_cases \
+         FOR EACH ROW EXECUTE FUNCTION drop_updated_test()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanish trigger installs");
+    }
+}
+
+/// The link write's re-read answering no row is the same 404 the first read gives,
+/// and its transaction rolls back: nothing is stored and nothing is deleted.
+#[tokio::test]
+async fn a_link_whose_row_vanishes_before_the_read_back_is_a_404_that_stores_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    vanish_each_updated_test(&db).await;
+
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 42}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], json!("Test not found"));
+    // The re-read found no row, so the engine rolled its transaction back: the row
+    // the trigger deleted is back, and it holds no link.
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test.id).await.number,
+        None,
+        "the rolled-back link stores no number, and the Test is still there to say so"
+    );
+}
+
+#[tokio::test]
+async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_standing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    // Stamped before the trigger, so the staged link is what the rolled-back
+    // unlink must leave behind.
+    stamp_link(&db, EntityKind::Test, test.id, stamp().number(42)).await;
+    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    vanish_each_updated_test(&db).await;
+
+    let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], json!("Test not found"));
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test.id).await.number,
+        Some(42),
+        "the rolled-back unlink clears nothing"
+    );
+}
+
 #[tokio::test]
 async fn the_link_routes_need_the_token() {
     let db = TestDb::new().await.expect("a test database");
