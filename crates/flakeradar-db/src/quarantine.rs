@@ -12,7 +12,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use flakeradar_core::{
     dto::{QuarantineIn, QuarantineItem, TestOut},
     model::EntityKind,
@@ -62,7 +62,10 @@ pub fn decision(body: QuarantineIn) -> QuarantineDecision {
 /// Stores a human's quarantine decision for one Test.
 ///
 /// Every write stores the decision's values, so re-quarantining without a reason
-/// or an expiry clears the old ones instead of keeping a stale decision.
+/// or an expiry clears the old ones instead of keeping a stale decision. The
+/// answer is the stored row as the leaderboard serves it, read again after the
+/// write; it is `None` when the Test is gone, whether before the write or between
+/// the write and the re-read.
 ///
 /// # Errors
 ///
@@ -73,10 +76,10 @@ pub async fn set_quarantine(
     decision: QuarantineDecision,
     settings: &ReadSettings,
 ) -> Result<Option<TestOut>, DbError> {
-    let Some(row) = entity_row(db, EntityKind::Test, test_id, settings).await? else {
+    let Some(before) = entity_row(db, EntityKind::Test, test_id, settings).await? else {
         return Ok(None);
     };
-    let stored_id: i32 = get(&row, "id")?;
+    let stored_id: i32 = get(&before, "id")?;
     let now = settings.clock.now();
     let (quarantined, quarantined_at, reason, expires_at) = match decision {
         QuarantineDecision::Quarantine {
@@ -98,20 +101,18 @@ pub async fn set_quarantine(
             Value::from(stored_id),
             Value::from(quarantined),
             Value::from(quarantined_at),
-            Value::from(reason.clone()),
+            Value::from(reason),
             Value::from(expires_at),
         ],
     );
     db.execute_raw(statement).await?;
     // Quarantine is a Test-only write, so this call states the Test shape
-    // directly: `entity_row` read a Test row, and there is no Job shape it could
-    // answer instead.
-    let mut test = test_out(&row, settings, None)?;
-    test.quarantined = quarantined;
-    test.quarantined_at = quarantined_at.map(|at| at.with_timezone(&Utc));
-    test.quarantine_reason = reason;
-    test.quarantine_expires_at = expires_at.map(|at| at.with_timezone(&Utc));
-    Ok(Some(test))
+    // directly: the row `entity_row` read after the write is a Test row, and there
+    // is no Job shape it could answer instead.
+    let Some(row) = entity_row(db, EntityKind::Test, test_id, settings).await? else {
+        return Ok(None);
+    };
+    Ok(Some(test_out(&row, settings, None)?))
 }
 
 /// For test runners: the quarantined Tests to skip in one Repo and Project.

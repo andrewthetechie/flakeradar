@@ -602,6 +602,129 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
 }
 
 #[tokio::test]
+async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+
+    // The entry for `test_id` in one leaderboard page.
+    let stored_row_of = |page: &Value, test_id: i32| -> Value {
+        page.get("items")
+            .and_then(|value| value.as_array())
+            .expect("items is a list")
+            .iter()
+            .find(|item| item.get("id") == Some(&json!(test_id)))
+            .expect("the written Test still lists")
+            .clone()
+    };
+
+    let linked = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 42}),
+    )
+    .await;
+    assert_eq!(linked.status, StatusCode::OK, "{}", linked.text());
+    assert_eq!(linked.json()["github_issue_number"], json!(42));
+    assert_eq!(
+        linked.json()["github_issue_url"],
+        json!("https://github.com/acme/app/issues/42")
+    );
+    assert_eq!(linked.json()["github_issue_closed"], json!(false));
+
+    // The whole answer, not just the three columns: the leaderboard reads the
+    // same row after the write, and the two must agree field for field. The
+    // factory leaves the score at 0 with no Score history, so `trend` is null
+    // on both sides.
+    let page = get(&app, "/api/tests?repo=acme/app&include_stable=true").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let page = page.json();
+    assert_eq!(
+        linked.json(),
+        stored_row_of(&page, test.id),
+        "the link answers the row the leaderboard then serves"
+    );
+
+    let unlinked = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(unlinked.status, StatusCode::OK, "{}", unlinked.text());
+    assert_eq!(unlinked.json()["github_issue_number"], Value::Null);
+    assert_eq!(unlinked.json()["github_issue_url"], Value::Null);
+    assert_eq!(unlinked.json()["github_issue_closed"], json!(false));
+
+    let page = get(&app, "/api/tests?repo=acme/app&include_stable=true").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let page = page.json();
+    assert_eq!(
+        unlinked.json(),
+        stored_row_of(&page, test.id),
+        "the unlink answers the row the leaderboard then serves"
+    );
+}
+
+/// Makes every Test row an `UPDATE` touches vanish at the end of that statement:
+/// the delete that commits between a write and the row that write reads back. The
+/// link engines' re-read is then the read that finds nothing.
+async fn vanish_each_updated_test(db: &TestDb) {
+    for statement in [
+        "CREATE FUNCTION drop_updated_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM test_cases WHERE id = NEW.id; RETURN NULL; END; $$",
+        "CREATE TRIGGER drop_updated_test AFTER UPDATE ON test_cases \
+         FOR EACH ROW EXECUTE FUNCTION drop_updated_test()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanish trigger installs");
+    }
+}
+
+/// The link write's re-read answering no row is the same 404 the first read gives,
+/// and its transaction rolls back: nothing is stored and nothing is deleted.
+#[tokio::test]
+async fn a_link_whose_row_vanishes_before_the_read_back_is_a_404_that_stores_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    vanish_each_updated_test(&db).await;
+
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 42}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], json!("Test not found"));
+    // The re-read found no row, so the engine rolled its transaction back: the row
+    // the trigger deleted is back, and it holds no link.
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test.id).await.number,
+        None,
+        "the rolled-back link stores no number, and the Test is still there to say so"
+    );
+}
+
+#[tokio::test]
+async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_standing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    // Stamped before the trigger, so the staged link is what the rolled-back
+    // unlink must leave behind.
+    stamp_link(&db, EntityKind::Test, test.id, stamp().number(42)).await;
+    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    vanish_each_updated_test(&db).await;
+
+    let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], json!("Test not found"));
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test.id).await.number,
+        Some(42),
+        "the rolled-back unlink clears nothing"
+    );
+}
+
+#[tokio::test]
 async fn the_link_routes_need_the_token() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;

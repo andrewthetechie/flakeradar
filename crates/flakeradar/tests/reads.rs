@@ -1524,6 +1524,114 @@ async fn acknowledge_sets_and_clears_one_test() {
     );
 }
 
+/// The Repo both "answered as it is stored" tests drive.
+///
+/// The written Test has one failing Execution that ran inside the impact window, so
+/// the impact columns are non-zero on both sides of the comparison, and no Score
+/// history, so the listing's `trend` is null exactly as a write's answer is. The
+/// second Test carries a higher score, so the leaderboard sorts that one first and
+/// an answer compared against the page's head would fail. Answers the written
+/// Test's id.
+async fn seed_answered_repo(db: &TestDb) -> i32 {
+    let project = make_project()
+        .repo("andrewthetechie/writers-app")
+        .project("frontend")
+        .create(db)
+        .await;
+    let written = make_test_case(&project)
+        .name("renders")
+        .classname("src/app.test.ts")
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .failure_category("assertion")
+        .create(db)
+        .await;
+    let failing = make_run(&project)
+        .commit_sha("aaa111")
+        .ci_run_id("1")
+        .create(db)
+        .await;
+    make_execution(&written, &failing)
+        .status("failed")
+        .message("expected 3")
+        .duration(4.0)
+        .created_at(
+            DateTime::parse_from_rfc3339("2026-10-19T12:00:00+00:00")
+                .expect("an instant inside the impact window"),
+        )
+        .create(db)
+        .await;
+    make_test_case(&project)
+        .name("loads")
+        .classname("src/app.test.ts")
+        .flakiness_score(0.9)
+        .confirmed_flake_count(1)
+        .create(db)
+        .await;
+    written.id
+}
+
+/// The page's entry for `test_id`, looked up by id because the fixture sorts
+/// another Test ahead of it.
+fn listed_test(page: &Value, test_id: i32) -> Value {
+    let items = page
+        .get("items")
+        .and_then(|value| value.as_array())
+        .expect("items is a list");
+    assert_eq!(items.len(), 2, "the Repo lists both seeded Tests");
+    let position = items
+        .iter()
+        .position(|item| item.get("id") == Some(&json!(test_id)))
+        .expect("the written Test keeps listing after the write");
+    assert_ne!(
+        position, 0,
+        "another Test sorts first, so the entry is not the page's head"
+    );
+    items
+        .get(position)
+        .expect("the position the lookup named")
+        .clone()
+}
+
+#[tokio::test]
+async fn an_acknowledged_test_is_answered_as_it_is_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    let test_id = seed_answered_repo(&db).await;
+    let app = app_at(
+        &db,
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00+00:00").expect("a fixed instant"),
+    );
+
+    let answer = post(
+        &app,
+        &format!("/api/tests/{test_id}/acknowledge"),
+        &[],
+        json!({"acknowledged": true, "days": 7, "reason": "owned"}).to_string(),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    assert_eq!(answer.json()["acknowledge_reason"], "owned");
+    // The fixture's teeth: the impact columns are non-zero and the listing's
+    // `trend` is null, because the Test has no Score history — the one shape
+    // difference a write's answer and a leaderboard row could have.
+    assert_eq!(answer.json()["impacted_runs"], 1);
+    assert_eq!(answer.json()["time_lost_seconds"], 4.0);
+    assert_eq!(answer.json()["trend"], Value::Null);
+
+    let reply = get(
+        &app,
+        "/api/tests?repo=andrewthetechie/writers-app&include_stable=true",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let page = reply.json();
+    assert_eq!(
+        answer.json(),
+        listed_test(&page, test_id),
+        "the write answers the row the leaderboard then serves"
+    );
+}
+
 #[tokio::test]
 async fn quarantine_takes_the_lax_boolean_and_404s_a_missing_test() {
     let db = TestDb::new().await.expect("a test database");
@@ -1591,6 +1699,127 @@ async fn quarantine_takes_the_lax_boolean_and_404s_a_missing_test() {
     let empty = post(&app, "/api/tests/9999/quarantine", &[], "").await;
     assert_eq!(empty.status, 422);
     assert_eq!(empty.json()["detail"][0]["type"], "missing");
+}
+
+#[tokio::test]
+async fn a_quarantined_test_is_answered_as_it_is_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    let test_id = seed_answered_repo(&db).await;
+    let app = app_at(
+        &db,
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00+00:00").expect("a fixed instant"),
+    );
+
+    let answer = post(
+        &app,
+        &format!("/api/tests/{test_id}/quarantine"),
+        &[],
+        json!({"quarantined": true, "reason": "flaky network"}).to_string(),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    assert_eq!(answer.json()["quarantined"], true);
+    assert_eq!(answer.json()["quarantine_reason"], "flaky network");
+    // The same fixture teeth as the acknowledge test: non-zero impact columns and a
+    // null `trend` on both sides of the comparison.
+    assert_eq!(answer.json()["impacted_runs"], 1);
+    assert_eq!(answer.json()["trend"], Value::Null);
+
+    let reply = get(
+        &app,
+        "/api/tests?repo=andrewthetechie/writers-app&include_stable=true",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let page = reply.json();
+    assert_eq!(
+        answer.json(),
+        listed_test(&page, test_id),
+        "the write answers the row the leaderboard then serves"
+    );
+}
+
+/// Makes every Test row an `UPDATE` touches vanish at the end of that statement:
+/// the delete an admin commits between a write and the row it reads back, landed
+/// at the exact instant the write answers. The cascade clears the Test's Executions.
+async fn vanish_each_updated_test(db: &TestDb) {
+    for statement in [
+        "CREATE FUNCTION drop_updated_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN DELETE FROM test_cases WHERE id = NEW.id; RETURN NULL; END; $$",
+        "CREATE TRIGGER drop_updated_test AFTER UPDATE ON test_cases \
+         FOR EACH ROW EXECUTE FUNCTION drop_updated_test()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanish trigger installs");
+    }
+}
+
+/// A row that vanishes after the write is the same answer as a row that was never
+/// there: 404, and no shape served for a Test the database no longer holds. The
+/// write is the first `UPDATE` the app runs, so the trigger goes in after the
+/// fixture and before the request.
+#[tokio::test]
+async fn a_test_vanished_after_the_acknowledge_write_is_a_404() {
+    let db = TestDb::new().await.expect("a test database");
+    let test_id = seed_answered_repo(&db).await;
+    let app = app_at(
+        &db,
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00+00:00").expect("a fixed instant"),
+    );
+    vanish_each_updated_test(&db).await;
+
+    let answer = post(
+        &app,
+        &format!("/api/tests/{test_id}/acknowledge"),
+        &[],
+        json!({"acknowledged": true, "days": 7, "reason": "owned"}).to_string(),
+    )
+    .await;
+    assert_eq!(answer.status, 404, "{}", answer.text());
+    assert_eq!(answer.json(), json!({"detail": "Test not found"}));
+    // The write itself stands: the delete it raced is committed, so the Test is
+    // gone from the leaderboard rather than answered from a row nobody can read.
+    let page = get(
+        &app,
+        "/api/tests?repo=andrewthetechie/writers-app&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(
+        item_names(&page),
+        ["loads"],
+        "only the Test no write touched lists"
+    );
+}
+
+#[tokio::test]
+async fn a_test_vanished_after_the_quarantine_write_is_a_404() {
+    let db = TestDb::new().await.expect("a test database");
+    let test_id = seed_answered_repo(&db).await;
+    let app = app_at(
+        &db,
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00+00:00").expect("a fixed instant"),
+    );
+    vanish_each_updated_test(&db).await;
+
+    let answer = post(
+        &app,
+        &format!("/api/tests/{test_id}/quarantine"),
+        &[],
+        json!({"quarantined": true, "reason": "flaky network"}).to_string(),
+    )
+    .await;
+    assert_eq!(answer.status, 404, "{}", answer.text());
+    assert_eq!(answer.json(), json!({"detail": "Test not found"}));
+    let page = get(
+        &app,
+        "/api/tests?repo=andrewthetechie/writers-app&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(item_names(&page), ["loads"], "the quarantined Test is gone");
 }
 
 #[tokio::test]

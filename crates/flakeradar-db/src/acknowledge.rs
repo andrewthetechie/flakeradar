@@ -22,7 +22,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use flakeradar_core::{dto::AcknowledgeIn, dto::JobOut, dto::TestOut, model::EntityKind};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
@@ -126,8 +126,10 @@ pub fn decision(body: AcknowledgeIn) -> AcknowledgeDecision {
 /// Writes one target's acknowledge columns and answers the refreshed row.
 ///
 /// Selects the row, computes the expiry from the decision and the clock, stores
-/// both values in one statement, and patches the mapped output with exactly what
-/// this call wrote. Answers `None` when the Test or Job is gone.
+/// both values in one statement, then reads the row again and answers that
+/// mapping, so the answer is the stored row rather than a patched copy of it.
+/// Answers `None` when the Test or Job is gone, whether before the write or
+/// between the write and the re-read.
 ///
 /// # Errors
 ///
@@ -139,10 +141,10 @@ pub async fn set_acknowledge(
     decision: AcknowledgeDecision,
     settings: &ReadSettings,
 ) -> Result<Option<AcknowledgedOut>, DbError> {
-    let Some(row) = entity_row(db, kind, id, settings).await? else {
+    let Some(before) = entity_row(db, kind, id, settings).await? else {
         return Ok(None);
     };
-    let stored_id: i32 = get(&row, "id")?;
+    let stored_id: i32 = get(&before, "id")?;
     let now = settings.clock.now();
     let (reason, until) = match decision {
         AcknowledgeDecision::Acknowledge { reason, days } => {
@@ -160,21 +162,16 @@ pub async fn set_acknowledge(
         [
             Value::from(stored_id),
             Value::from(until),
-            Value::from(reason.clone()),
+            Value::from(reason),
         ],
     );
     db.execute_raw(statement).await?;
+    let Some(row) = entity_row(db, kind, id, settings).await? else {
+        return Ok(None);
+    };
     let out = match entity_out(&row, kind, settings)? {
-        EntityOut::Test(mut test) => {
-            test.acknowledged_until = until.map(|at| at.with_timezone(&Utc));
-            test.acknowledge_reason = reason;
-            AcknowledgedOut::Test(test)
-        }
-        EntityOut::Job(mut job) => {
-            job.acknowledged_until = until.map(|at| at.with_timezone(&Utc));
-            job.acknowledge_reason = reason;
-            AcknowledgedOut::Job(job)
-        }
+        EntityOut::Test(test) => AcknowledgedOut::Test(test),
+        EntityOut::Job(job) => AcknowledgedOut::Job(job),
     };
     Ok(Some(out))
 }
