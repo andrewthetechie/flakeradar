@@ -23,10 +23,10 @@ use flakeradar_core::{
     dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut, dto::JobPage, dto::JobSummaryOut,
     dto::LocationOut, dto::RepoOut, dto::ReportCountsOut, dto::RunnerStatOut, dto::ScorePointOut,
     dto::SummaryOut, dto::TestJobLinkOut, dto::TestOut, dto::TestPage, helpers::LocationRef,
-    helpers::escape_like, helpers::is_broken, helpers::issue_url, helpers::job_issue_url,
-    helpers::permalink, helpers::repo_path, helpers::tier_for, helpers::trend_for,
-    model::EntityKind, model::ExecutionStatus, model::FailedJobOutcome, model::JobOutcome,
-    model::JobStatus, model::ReportStatus, model::Trend, types::CiRunAttempt, types::CiRunId,
+    helpers::escape_like, helpers::job_issue_url, helpers::permalink, helpers::repo_path,
+    helpers::tier_for, helpers::trend_for, model::EntityKind, model::ExecutionStatus,
+    model::FailedJobOutcome, model::JobOutcome, model::JobStatus, model::ReportStatus,
+    model::Trend, types::CiRunAttempt, types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde::Serialize;
@@ -39,8 +39,8 @@ use crate::attribution::{
 };
 use crate::clock::SharedClock;
 use crate::entity::{
-    IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since, is_new, job_out, stored_category,
-    test_out,
+    Entity, IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since, job_out, row_prefix,
+    stored_category, test_flags, test_out,
 };
 use crate::error::DbError;
 use crate::score_history;
@@ -293,42 +293,6 @@ pub(crate) fn newest_history_join(kind: EntityKind, alias: &str, cutoff: NaiveDa
     fragment
 }
 
-/// What the one leaderboard engine needs to know about an entity to query it.
-struct EntityBoard {
-    /// The Score-history table the past-score lookups use.
-    kind: EntityKind,
-    /// The entity's table alias in `select`.
-    alias: &'static str,
-    /// The `SELECT` list, ending with the entity's own columns.
-    select: &'static str,
-    /// The `FROM` clause, joining the entity to its parents.
-    from: &'static str,
-    /// The search condition for a caller's search text, holding the pattern bind.
-    search: fn(&str) -> Fragment,
-    /// The entity's GitHub issue column.
-    issue_column: &'static str,
-}
-
-/// The Tests leaderboard's descriptor.
-const TESTS_BOARD: EntityBoard = EntityBoard {
-    kind: entity(EntityKind::Test).kind,
-    alias: entity(EntityKind::Test).alias,
-    select: entity(EntityKind::Test).select,
-    from: entity(EntityKind::Test).from,
-    search: entity(EntityKind::Test).search,
-    issue_column: entity(EntityKind::Test).issue_column,
-};
-
-/// The Jobs leaderboard's descriptor.
-const JOBS_BOARD: EntityBoard = EntityBoard {
-    kind: entity(EntityKind::Job).kind,
-    alias: entity(EntityKind::Job).alias,
-    select: entity(EntityKind::Job).select,
-    from: entity(EntityKind::Job).from,
-    search: entity(EntityKind::Job).search,
-    issue_column: entity(EntityKind::Job).issue_column,
-};
-
 /// A leaderboard filter the caller selected, with the value it was selected with.
 ///
 /// The variants cover both entities: the arm of [`EntityFilters`] decides which of
@@ -357,7 +321,7 @@ impl Filter<'_> {
     /// aliased `alias`.
     ///
     /// A filter is stated once here rather than once per entity: the condition takes
-    /// the entity's alias the way `EntityBoard::search` takes the search text, so
+    /// the entity's alias the way `Entity`'s `search` takes the search text, so
     /// the Tests and Jobs boards read the same rule and differ only in
     /// the column prefix. `Board::run` appends the conditions a listing built before
     /// its own, so a filter's binds come first in both statements it runs.
@@ -460,7 +424,7 @@ impl TierFilter {
 /// One leaderboard request: the entity, the caller's options and the extra filters.
 struct Board<'a> {
     /// The entity being listed.
-    entity: &'a EntityBoard,
+    entity: &'static Entity,
     /// The sort, paging, search and filter options.
     options: &'a ListOptions,
     /// The conditions the wrapper scoped and filtered with.
@@ -822,9 +786,9 @@ pub async fn list(
     listing: &Listing,
     settings: &ReadSettings,
 ) -> Result<ListingPage, DbError> {
-    let board = match (kind, &listing.filters) {
-        (EntityKind::Test, EntityFilters::Test(_)) => &TESTS_BOARD,
-        (EntityKind::Job, EntityFilters::Job(_)) => &JOBS_BOARD,
+    let descriptor = match (kind, &listing.filters) {
+        (EntityKind::Test, EntityFilters::Test(_)) => entity(EntityKind::Test),
+        (EntityKind::Job, EntityFilters::Job(_)) => entity(EntityKind::Job),
         (kind, filters) => {
             return Err(DbError::ListingEntityMismatch {
                 asked: kind,
@@ -835,11 +799,11 @@ pub async fn list(
     let mut filter = Binds::default();
     scope_conditions(&listing.scope, "r.name", "p.name", &mut filter);
     for selected in listing.filters.selected() {
-        selected.condition(board.alias, &mut filter, settings);
+        selected.condition(descriptor.alias, &mut filter, settings);
     }
     let options = &listing.options;
     let page = Board {
-        entity: board,
+        entity: descriptor,
         options,
         filter,
         tier: TierFilter::of(options, &listing.filters),
@@ -849,7 +813,7 @@ pub async fn list(
     }
     .run(db)
     .await?;
-    Ok(match board.kind {
+    Ok(match descriptor.kind {
         EntityKind::Test => ListingPage::Test(TestPage {
             items: read_items(db, EntityKind::Test, &page.rows, settings, |row, trend| {
                 test_out(row, settings, trend)
@@ -884,14 +848,15 @@ pub async fn summary(
     let threshold = settings.flake_threshold;
     let today = settings.today();
     let counts = test_counts(db, scope).await?;
-    let new_flaky = new_flaky_count(db, &TEST_TALLY, threshold, today, |binds| {
+    let new_flaky = new_flaky_count(db, entity(EntityKind::Test), threshold, today, |binds| {
         scope_conditions(scope, "r.name", "p.name", binds);
     })
     .await?;
-    let (executions_30d, failures_30d) = window_sums(db, &TEST_TALLY, today, |binds| {
-        scope_conditions(scope, "r.name", "p.name", binds);
-    })
-    .await?;
+    let (executions_30d, failures_30d) =
+        window_sums(db, entity(EntityKind::Test), today, |binds| {
+            scope_conditions(scope, "r.name", "p.name", binds);
+        })
+        .await?;
     Ok(SummaryOut {
         total_tests: counts.total,
         flaky_tests: counts.flaky,
@@ -903,6 +868,53 @@ pub async fn summary(
         failures_30d,
         flake_threshold: threshold,
         category_counts: category_counts(db, scope).await?,
+    })
+}
+
+/// The four headline counts of one entity, in scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeadlineCounts {
+    /// Every row in scope.
+    total: i64,
+    /// Rows whose stored flaky state is set.
+    flaky: i64,
+    /// Rows above zero that are not flaky.
+    suspect: i64,
+    /// Rows with at least one Proven flake.
+    proven: i64,
+}
+
+/// The four headline counts of `entity`, over the rows its `scope` leaves.
+///
+/// The scope binds into a fresh [`Binds`], so its first placeholder is `$1` and
+/// the statement needs no renumbering. `what` names the query in the error a
+/// statement that answered nothing gives.
+async fn headline_counts(
+    db: &impl ConnectionTrait,
+    entity: &'static Entity,
+    what: &str,
+    scope: impl FnOnce(&mut Binds),
+) -> Result<HeadlineCounts, DbError> {
+    let mut counts = Binds::new();
+    scope(&mut counts);
+    let counts_sql = format!(
+        "SELECT count(*) AS total, \
+                count(*) FILTER (WHERE {}) AS flaky, \
+                count(*) FILTER (WHERE {}) AS suspect, \
+                count(*) FILTER (WHERE {}.confirmed_flake_count > 0) AS confirmed \
+           FROM {}{}",
+        tier::flaky_only(entity.alias),
+        tier::suspect(entity.alias),
+        entity.alias,
+        entity.tally_from,
+        counts.suffix()
+    );
+    let row = required_one(db, counts_sql, counts.into_values(), what).await?;
+    Ok(HeadlineCounts {
+        total: get(&row, "total")?,
+        flaky: get(&row, "flaky")?,
+        suspect: get(&row, "suspect")?,
+        proven: get(&row, "confirmed")?,
     })
 }
 
@@ -921,73 +933,32 @@ struct TestCounts {
     total_runs: i64,
 }
 
-/// The five dashboard tile counts and the Run count, in one statement.
+/// The four dashboard tile counts and the Run count.
+///
+/// The Run count reads the Runs a scope holds, not the Tests, so it is its own
+/// statement rather than a column of the shared one.
 async fn test_counts(db: &impl ConnectionTrait, scope: &Scope) -> Result<TestCounts, DbError> {
+    let counts = headline_counts(db, entity(EntityKind::Test), "summary", |binds| {
+        scope_conditions(scope, "r.name", "p.name", binds);
+    })
+    .await?;
     let mut runs = Binds::new();
     scope_conditions(scope, "trr.name", "tp.name", &mut runs);
-    let mut counts = Binds::new();
-    scope_conditions(scope, "r.name", "p.name", &mut counts);
-    let runs_suffix = counts.embed(runs.into_fragment());
     let runs_sql = format!(
-        "SELECT count(*) FROM test_runs tr \
+        "SELECT count(*) AS total FROM test_runs tr \
            JOIN projects tp ON tp.id = tr.project_id \
-           JOIN repos trr ON trr.id = tp.repo_id{runs_suffix}"
+           JOIN repos trr ON trr.id = tp.repo_id{}",
+        runs.suffix()
     );
-    let counts_sql = format!(
-        "SELECT count(*) AS total, \
-                count(*) FILTER (WHERE {}) AS flaky, \
-                count(*) FILTER (WHERE {}) AS suspect, \
-                count(*) FILTER (WHERE t.confirmed_flake_count > 0) AS confirmed, \
-                ({runs_sql}) AS total_runs \
-           FROM test_cases t \
-           JOIN projects p ON p.id = t.project_id \
-           JOIN repos r ON r.id = p.repo_id{}",
-        tier::flaky_only("t"),
-        tier::suspect("t"),
-        counts.suffix()
-    );
-    let row = required_one(db, counts_sql, counts.into_values(), "summary").await?;
+    let row = required_one(db, runs_sql, runs.into_values(), "run count").await?;
     Ok(TestCounts {
-        total: get(&row, "total")?,
-        flaky: get(&row, "flaky")?,
-        suspect: get(&row, "suspect")?,
-        proven: get(&row, "confirmed")?,
-        total_runs: get(&row, "total_runs")?,
+        total: counts.total,
+        flaky: counts.flaky,
+        suspect: counts.suspect,
+        proven: counts.proven,
+        total_runs: get(&row, "total")?,
     })
 }
-
-/// The scored table and its Score history, as a headline count reads them.
-struct Tally {
-    /// The entity the counts are about.
-    kind: EntityKind,
-    /// The table alias the conditions name.
-    alias: &'static str,
-    /// The scored table joined to its Repo.
-    from: &'static str,
-    /// The Score history joined to the scored table and its Repo.
-    history_from: &'static str,
-    /// How the entity's queries are named in the error a statement that
-    /// answered nothing gives: nothing for a Test, `job ` for a Job.
-    prefix: &'static str,
-}
-
-/// The Tests' headline counts.
-const TEST_TALLY: Tally = Tally {
-    kind: entity(EntityKind::Test).kind,
-    alias: entity(EntityKind::Test).alias,
-    from: entity(EntityKind::Test).tally_from,
-    history_from: entity(EntityKind::Test).history_from,
-    prefix: entity(EntityKind::Test).prefix,
-};
-
-/// The Jobs' headline counts.
-const JOB_TALLY: Tally = Tally {
-    kind: entity(EntityKind::Job).kind,
-    alias: entity(EntityKind::Job).alias,
-    from: entity(EntityKind::Job).tally_from,
-    history_from: entity(EntityKind::Job).history_from,
-    prefix: entity(EntityKind::Job).prefix,
-};
 
 /// How many rows became flaky inside [`NEW_FLAKY_DAYS`].
 ///
@@ -995,14 +966,14 @@ const JOB_TALLY: Tally = Tally {
 /// Project, and the Job side by Repo alone.
 async fn new_flaky_count(
     db: &impl ConnectionTrait,
-    tally: &Tally,
+    entity: &'static Entity,
     threshold: f64,
     today: NaiveDate,
     filter: impl FnOnce(&mut Binds),
 ) -> Result<i64, DbError> {
     let cutoff = today - Duration::days(NEW_FLAKY_DAYS);
     let mut new_flaky = Binds::new();
-    let old_point = new_flaky.embed(newest_history_join(tally.kind, tally.alias, cutoff));
+    let old_point = new_flaky.embed(newest_history_join(entity.kind, entity.alias, cutoff));
     let below_threshold = new_flaky.bind(Value::from(threshold));
     new_flaky.raw(format!(
         "(past.score IS NULL OR past.score < {below_threshold})"
@@ -1011,11 +982,11 @@ async fn new_flaky_count(
     let new_sql = format!(
         "SELECT count(*) FILTER (WHERE {}) AS new_flaky \
            FROM {}{old_point}{}",
-        tier::flaky_only(tally.alias),
-        tally.from,
+        tier::flaky_only(entity.alias),
+        entity.tally_from,
         new_flaky.suffix()
     );
-    let what = format!("{}new-flaky", tally.prefix);
+    let what = format!("{}new-flaky", entity.prefix);
     let row = required_one(db, new_sql, new_flaky.into_values(), &what).await?;
     get(&row, "new_flaky")
 }
@@ -1032,7 +1003,7 @@ struct RunnerCounts {
 /// The Executions and failures of the last [`SUMMARY_WINDOW_DAYS`].
 async fn window_sums(
     db: &impl ConnectionTrait,
-    tally: &Tally,
+    entity: &'static Entity,
     today: NaiveDate,
     filter: impl FnOnce(&mut Binds),
 ) -> Result<(i64, i64), DbError> {
@@ -1045,10 +1016,10 @@ async fn window_sums(
         "SELECT coalesce(sum(h.executions), 0) AS executions, \
                 coalesce(sum(h.failures), 0) AS failures \
            FROM {}{}",
-        tally.history_from,
+        entity.history_from,
         sums.suffix()
     );
-    let what = format!("{}thirty-day sums", tally.prefix);
+    let what = format!("{}thirty-day sums", entity.prefix);
     let row = required_one(db, sums_sql, sums.into_values(), &what).await?;
     Ok((get(&row, "executions")?, get(&row, "failures")?))
 }
@@ -1130,16 +1101,14 @@ pub async fn get_test(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let mut binds = Binds::new();
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
-    let id_placeholder = binds.bind(Value::from(test_id));
-    let tests = entity(EntityKind::Test);
-    let (select, from) = (tests.select, tests.from);
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS}, p.root AS project_root \
-         {from}{impact} WHERE t.id = {id_placeholder}"
+    let mut prefix = row_prefix(
+        EntityKind::Test,
+        impact_since(settings),
+        ", p.root AS project_root",
     );
-    let Some(row) = one(db, sql, binds.into_values()).await? else {
+    let id_placeholder = prefix.bind(Value::from(test_id));
+    let (sql, values) = prefix.into_parts();
+    let Some(row) = one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -1256,8 +1225,8 @@ pub async fn test_job_links(
 
 /// The newest failing Execution of one Test, in the Execution shape.
 ///
-/// This read is not built from the descriptor: neither `EntityBoard` nor
-/// `Entity` carries a join to `job_executions`, so the statement keeps the
+/// This read is not built from the descriptor: `Entity` carries no join to
+/// `job_executions`, so the statement keeps the
 /// hand-written `EXECUTION_WITH_RUN` that brings the Execution and its Run in
 /// one row.
 ///
@@ -1279,6 +1248,44 @@ pub async fn latest_failure(
     Ok(Some(execution_out(&row)?))
 }
 
+/// One search, stated for whichever entity the caller names: the literal substring
+/// condition, the scope, the limit and the worst-first order.
+///
+/// A `None` scope component narrows nothing, so a search with no Repo lists every
+/// Repo and one with no Project lists the whole Repo — the rule [`scope_conditions`]
+/// applies to a [`Scope`]. The prefix arrives last, so the impact window's bind lands
+/// after the filters' and [`Binds::suffix`] keeps its own numbering.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+async fn search(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    repo: Option<&str>,
+    project: Option<&str>,
+    query: &str,
+    settings: &ReadSettings,
+    limit: i64,
+) -> Result<Vec<QueryResult>, DbError> {
+    let mut binds = Binds::new();
+    binds.condition((entity(kind).search)(query));
+    if let Some(repo) = repo {
+        binds.eq("r.name", Value::from(repo.to_owned()));
+    }
+    if let Some(project) = project {
+        binds.eq("p.name", Value::from(project.to_owned()));
+    }
+    let limit_placeholder = binds.bind(Value::from(limit));
+    let prefix = binds.embed(row_prefix(kind, impact_since(settings), ""));
+    let order = score_order();
+    let sql = format!(
+        "{prefix}{} ORDER BY {order} LIMIT {limit_placeholder}",
+        binds.suffix().trim_start()
+    );
+    rows(db, sql, binds.into_values()).await
+}
+
 /// Case-insensitive literal substring over a Test's name, classname and file; worst first.
 ///
 /// # Errors
@@ -1291,19 +1298,16 @@ pub async fn search_tests(
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<TestOut>, DbError> {
-    let tests = entity(EntityKind::Test);
-    let mut binds = Binds::new();
-    binds.condition((tests.search)(query));
-    scope_conditions(scope, "r.name", "p.name", &mut binds);
-    let limit_placeholder = binds.bind(Value::from(limit));
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
-    let (select, from) = (tests.select, tests.from);
-    let order = score_order();
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
-        binds.suffix()
-    );
-    let rows = rows(db, sql, binds.into_values()).await?;
+    let rows = search(
+        db,
+        EntityKind::Test,
+        scope.repo(),
+        scope.project(),
+        query,
+        settings,
+        limit,
+    )
+    .await?;
     read_items(db, EntityKind::Test, &rows, settings, |row, trend| {
         test_out(row, settings, trend)
     })
@@ -1371,13 +1375,10 @@ pub async fn get_job(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<JobHistoryOut>, DbError> {
-    let mut binds = Binds::new();
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
-    let id_placeholder = binds.bind(Value::from(job_id));
-    let jobs = entity(EntityKind::Job);
-    let (select, from) = (jobs.select, jobs.from);
-    let sql = format!("{select}{IMPACT_COLUMNS} {from}{impact} WHERE j.id = {id_placeholder}");
-    let Some(row) = one(db, sql, binds.into_values()).await? else {
+    let mut prefix = row_prefix(EntityKind::Job, impact_since(settings), "");
+    let id_placeholder = prefix.bind(Value::from(job_id));
+    let (sql, values) = prefix.into_parts();
+    let Some(row) = one(db, format!("{sql}WHERE j.id = {id_placeholder}"), values).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -1741,38 +1742,22 @@ pub async fn job_summary(
     settings: &ReadSettings,
 ) -> Result<JobSummaryOut, DbError> {
     let threshold = settings.flake_threshold;
-    let mut counts = Binds::new();
-    if let Some(repo) = repo {
-        counts.eq("r.name", Value::from(repo.to_owned()));
-    }
-    let counts_sql = format!(
-        "SELECT count(*) AS total, \
-                count(*) FILTER (WHERE {}) AS flaky, \
-                count(*) FILTER (WHERE {}) AS suspect, \
-                count(*) FILTER (WHERE j.confirmed_flake_count > 0) AS confirmed \
-           FROM jobs j \
-           JOIN pipelines p ON p.id = j.pipeline_id \
-           JOIN repos r ON r.id = p.repo_id{}",
-        tier::flaky_only("j"),
-        tier::suspect("j"),
-        counts.suffix()
-    );
-    let values = counts.into_values();
-    let row = required_one(db, counts_sql, values, "job summary").await?;
-    let total: i64 = get(&row, "total")?;
-    let flaky: i64 = get(&row, "flaky")?;
-    let suspect: i64 = get(&row, "suspect")?;
-    let confirmed: i64 = get(&row, "confirmed")?;
-
-    let today = settings.today();
-    let new_flaky = new_flaky_count(db, &JOB_TALLY, threshold, today, |binds| {
+    let counts = headline_counts(db, entity(EntityKind::Job), "job summary", |binds| {
         if let Some(repo) = repo {
             binds.eq("r.name", Value::from(repo.to_owned()));
         }
     })
     .await?;
 
-    let (executions_30d, failures_30d) = window_sums(db, &JOB_TALLY, today, |binds| {
+    let today = settings.today();
+    let new_flaky = new_flaky_count(db, entity(EntityKind::Job), threshold, today, |binds| {
+        if let Some(repo) = repo {
+            binds.eq("r.name", Value::from(repo.to_owned()));
+        }
+    })
+    .await?;
+
+    let (executions_30d, failures_30d) = window_sums(db, entity(EntityKind::Job), today, |binds| {
         if let Some(repo) = repo {
             binds.eq("r.name", Value::from(repo.to_owned()));
         }
@@ -1795,10 +1780,10 @@ pub async fn job_summary(
     }
 
     Ok(JobSummaryOut {
-        total_jobs: total,
-        flaky_jobs: flaky,
-        suspect_jobs: suspect,
-        confirmed_flaky_jobs: confirmed,
+        total_jobs: counts.total,
+        flaky_jobs: counts.flaky,
+        suspect_jobs: counts.suspect,
+        confirmed_flaky_jobs: counts.proven,
         new_flaky_7d: new_flaky,
         job_executions_30d: executions_30d,
         job_failures_30d: failures_30d,
@@ -1819,19 +1804,16 @@ pub async fn search_jobs(
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<JobOut>, DbError> {
-    let jobs = entity(EntityKind::Job);
-    let (select, from) = (jobs.select, jobs.from);
-    let order = score_order();
-    let mut binds = Binds::new();
-    binds.condition((jobs.search)(query));
-    binds.eq("r.name", Value::from(repo.to_owned()));
-    let limit_placeholder = binds.bind(Value::from(limit));
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
-        binds.suffix()
-    );
-    let rows = rows(db, sql, binds.into_values()).await?;
+    let rows = search(
+        db,
+        EntityKind::Job,
+        Some(repo),
+        None,
+        query,
+        settings,
+        limit,
+    )
+    .await?;
     read_items(db, EntityKind::Job, &rows, settings, |row, trend| {
         job_out(row, trend)
     })
@@ -2110,11 +2092,9 @@ fn ci_run_failure_item(
     let Some(last_failing) = failing.last() else {
         return Ok(None);
     };
-    let score = score(get(row, "flakiness_score")?, "flakiness_score")?;
-    let flaky = optional_timestamp(row, "flaky_since")?.is_some();
-    let issue_number: Option<i32> = get(row, "github_issue_number")?;
-    let issue_number = issue_number.map(id);
-    let fail_streak = i64::from(get::<i32>(row, "fail_streak")?);
+    // The row comes from the pair query, which has no `repo_name` column, so the
+    // caller's Repo name is what the issue url needs.
+    let flags = test_flags(row, repo_name, settings)?;
     Ok(Some(CiRunTestFailureOut {
         test_id: id(test_id),
         project: get(row, "project_name")?,
@@ -2132,17 +2112,17 @@ fn ci_run_failure_item(
             .chars()
             .take(CI_RUN_MESSAGE_MAX)
             .collect(),
-        tier: tier_for(score, flaky),
-        flakiness_score: score,
+        tier: flags.tier,
+        flakiness_score: flags.score,
         confirmed_flake_count: i64::from(get::<i32>(row, "confirmed_flake_count")?),
         clean_streak: i64::from(get::<i32>(row, "clean_streak")?),
-        fail_streak,
-        broken: is_broken(fail_streak, settings.broken_streak),
+        fail_streak: flags.fail_streak,
+        broken: flags.broken,
         quarantined: get(row, "quarantined")?,
-        github_issue_number: issue_number,
-        github_issue_url: issue_url(repo_name, issue_number),
+        github_issue_number: flags.github_issue_number,
+        github_issue_url: flags.github_issue_url,
         github_issue_closed: get(row, "github_issue_closed")?,
-        new: is_new(timestamp(row, "first_seen_at")?, settings),
+        new: flags.new,
     }))
 }
 

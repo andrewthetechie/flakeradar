@@ -177,6 +177,48 @@ async fn search_tests_is_a_scoped_literal_substring_worst_first() {
 }
 
 #[tokio::test]
+async fn a_test_search_scopes_a_project_within_its_repo() {
+    // A Project name is unique only inside its Repo, so the two Projects here hold
+    // one Test each with the same name: the Project narrows to its own, and a scope
+    // that names no Project lists the whole Repo.
+    let db = TestDb::new().await.expect("a test database");
+    let api = make_project()
+        .repo("acme/app")
+        .project("api")
+        .create(&db)
+        .await;
+    let web = make_project()
+        .repo("acme/app")
+        .project("web")
+        .create(&db)
+        .await;
+    let in_web = make_test_case(&web).name("test_login").create(&db).await;
+    make_test_case(&api).name("test_login").create(&db).await;
+    let project = search_tests(
+        db.connection(),
+        &Scope::new(Some("acme/app".to_owned()), Some("web".to_owned())).expect("a scope"),
+        "login",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the project-scoped search");
+    assert_eq!(project.len(), 1);
+    assert_eq!(project[0].id, i64::from(in_web.id));
+    assert_eq!(project[0].project, "web");
+    let repo = search_tests(
+        db.connection(),
+        &Scope::new(Some("acme/app".to_owned()), None).expect("a scope"),
+        "login",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the repo-scoped search");
+    assert_eq!(repo.len(), 2);
+}
+
+#[tokio::test]
 async fn a_search_and_the_listing_answer_the_same_order() {
     // Two Tests with one score, so only the ordering past the score can tell them
     // apart. The newer one is inserted second and therefore holds the higher id:
@@ -1431,5 +1473,56 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
         (jobs.flaky_jobs, jobs.suspect_jobs),
         (1, 1),
         "a Job counts by its stored flaky state, exactly as a Test does"
+    );
+}
+
+/// The Tests summary counts one Repo tier by tier: two Flaky, three Suspect
+/// of which one holds a Proven flake, over four Runs.
+#[tokio::test]
+async fn the_summary_counts_each_tier_from_the_stored_state() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().repo("acme/app").create(&db).await;
+    for name in ["flaky_a", "flaky_b"] {
+        make_test_case(&project)
+            .name(name)
+            .flakiness_score(0.25)
+            .flaky_since(Some(FIXTURE_INSTANT.fixed_offset()))
+            .create(&db)
+            .await;
+    }
+    // A score above zero with nothing stored is Suspect, and a Proven flake
+    // still counts as Suspect until the state is set.
+    for name in ["suspect_a", "suspect_b"] {
+        make_test_case(&project)
+            .name(name)
+            .flakiness_score(0.6)
+            .flaky_since(None)
+            .create(&db)
+            .await;
+    }
+    make_test_case(&project)
+        .name("proven")
+        .flakiness_score(0.6)
+        .flaky_since(None)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    for ci_run_id in ["1", "2", "3", "4"] {
+        make_run(&project).ci_run_id(ci_run_id).create(&db).await;
+    }
+
+    let counted = summary(db.connection(), &Scope::default(), &settings())
+        .await
+        .expect("the summary");
+    assert_eq!(
+        (
+            counted.total_tests,
+            counted.flaky_tests,
+            counted.suspect_tests,
+            counted.confirmed_flaky_tests,
+            counted.total_runs,
+        ),
+        (5, 2, 3, 1, 4),
+        "each tier counts its own Tests and the Runs count the whole scope"
     );
 }
