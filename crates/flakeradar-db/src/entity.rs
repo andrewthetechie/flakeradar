@@ -414,7 +414,8 @@ pub(crate) enum EntityOut {
 /// [`row_prefix`] and the id filter is stated here, so a caller gives only the
 /// kind and the id. [`locked_entity_row`] is its twin for a write that locks the
 /// row first. It answers the raw row — [`entity_out`] maps it — because a write
-/// patches the columns it stored onto the mapped shape before it answers.
+/// reads the row again after its statement and answers that mapping, so the
+/// answer is the stored row and not a copy of it with the new columns applied.
 ///
 /// # Errors
 ///
@@ -445,9 +446,10 @@ pub(crate) async fn entity_row(
 /// state by name from the row this answer maps, so it is part of this row and
 /// never a second read.
 ///
-/// It carries the impact columns because the row feeds the leaderboard's own
-/// mapper: without the lateral the answer names unknown columns. Locking stays
-/// legal because the lateral is on the target's non-null side.
+/// It carries the impact columns because the answer a write gives is the
+/// leaderboard shape, read after the write: without the lateral the mapped row
+/// names unknown columns. Locking stays legal because the lateral is on the
+/// target's non-null side.
 ///
 /// # Errors
 ///
