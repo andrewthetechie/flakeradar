@@ -41,49 +41,59 @@ pub(crate) fn int_array(ids: &[i32]) -> Value {
     )
 }
 
-/// The newest `window` Test-execution ids per Test: `unnest` plus per-Test
-/// `LATERAL ... LIMIT`, unioned with the newest `window` on the Default branch.
+/// The newest `window` Test Executions per Test, with the columns the rescore
+/// reads: `unnest` plus per-Test `LATERAL ... LIMIT`, unioned with the newest
+/// `window` on the Default branch.
 ///
-/// The statement is the one measured in `docs/perf/20-test-rescore-explain.md`:
-/// each arm stops at the window on `ix_exec_case_id`, so its cost follows the
-/// window rather than the Test's retained history (a Repo whose Default branch
-/// rarely runs CI is the accepted worst case). Both arms leave out the Executions
-/// of a Run flagged `infra_suspect`, and they do it before the `LIMIT`, so a mass
-/// failure neither scores nor takes up a window slot. Binds: `$1` ids, `$2` window,
-/// `$3` ids, `$4` window.
+/// The statement is the one measured in `docs/perf/20-test-rescore-explain.md`,
+/// in its section "One read of each Execution": each arm stops at the window on
+/// `ix_exec_case_id`, so its cost follows the window rather than the Test's
+/// retained history (a Repo whose Default branch rarely runs CI is the accepted
+/// worst case). Both arms leave out the Executions of a Run flagged
+/// `infra_suspect`, and they do it before the `LIMIT`, so a mass failure neither
+/// scores nor takes up a window slot. Each arm returns the columns the caller
+/// reads, so a picked row is never fetched a second time. Binds: `$1` ids,
+/// `$2` window, `$3` ids, `$4` window.
 #[must_use]
-pub(crate) fn test_window_ids_sql() -> &'static str {
-    "SELECT w.test_case_id, w.id FROM (\
-       SELECT u.test_case_id, l.id \
-         FROM unnest($1::INTEGER[]) AS u(test_case_id) \
-         JOIN LATERAL ( \
-           SELECT e.id FROM test_executions e \
-            WHERE e.test_case_id = u.test_case_id \
-              AND NOT EXISTS ( \
-                SELECT 1 FROM test_runs s \
-                 WHERE s.id = e.test_run_id AND s.infra_suspect) \
-            ORDER BY e.id DESC LIMIT $2::INTEGER \
-         ) AS l ON true \
-       UNION \
-       SELECT u.test_case_id, l.id \
-         FROM unnest($3::INTEGER[]) AS u(test_case_id) \
-         JOIN LATERAL ( \
-           SELECT e.id FROM test_executions e \
-             JOIN test_runs r ON r.id = e.test_run_id \
-             JOIN projects p ON p.id = r.project_id \
-             JOIN repos ro ON ro.id = p.repo_id \
-            WHERE e.test_case_id = u.test_case_id \
-              AND NOT r.infra_suspect \
-              AND (ro.default_branch IS NULL OR r.branch = ro.default_branch) \
-            ORDER BY e.id DESC LIMIT $4::INTEGER \
-         ) AS l ON true \
-     ) AS w"
+pub(crate) fn test_window_rows_sql() -> &'static str {
+    "SELECT w.test_case_id, r.commit_sha, r.branch, w.status, w.failure_category, ro.default_branch \
+         FROM (\
+           SELECT l.id, l.test_case_id, l.test_run_id, l.status, l.failure_category \
+             FROM unnest($1::INTEGER[]) AS u(test_case_id) \
+             JOIN LATERAL ( \
+               SELECT e.id, e.test_case_id, e.test_run_id, e.status, e.failure_category \
+                 FROM test_executions e \
+                WHERE e.test_case_id = u.test_case_id \
+                  AND NOT EXISTS ( \
+                    SELECT 1 FROM test_runs s \
+                     WHERE s.id = e.test_run_id AND s.infra_suspect) \
+                ORDER BY e.id DESC LIMIT $2::INTEGER \
+             ) AS l ON true \
+           UNION \
+           SELECT l.id, l.test_case_id, l.test_run_id, l.status, l.failure_category \
+             FROM unnest($3::INTEGER[]) AS u(test_case_id) \
+             JOIN LATERAL ( \
+               SELECT e.id, e.test_case_id, e.test_run_id, e.status, e.failure_category \
+                 FROM test_executions e \
+                 JOIN test_runs r ON r.id = e.test_run_id \
+                 JOIN projects p ON p.id = r.project_id \
+                 JOIN repos ro ON ro.id = p.repo_id \
+                WHERE e.test_case_id = u.test_case_id \
+                  AND NOT r.infra_suspect \
+                  AND (ro.default_branch IS NULL OR r.branch = ro.default_branch) \
+                ORDER BY e.id DESC LIMIT $4::INTEGER \
+             ) AS l ON true \
+         ) AS w \
+         JOIN test_runs r ON r.id = w.test_run_id \
+         JOIN projects p ON p.id = r.project_id \
+         JOIN repos ro ON ro.id = p.repo_id \
+        ORDER BY w.test_case_id, w.id DESC"
 }
 
 /// The newest `window` Test-execution ids per Test, any branch: the first arm of
-/// [`test_window_ids_sql`] without its suspected-infrastructure exclusion, because
-/// the filing gate counts a suspected Run's failures like anyone else's. Binds
-/// `$1` ids and `$2` window.
+/// [`test_window_rows_sql`], the window read, without its
+/// suspected-infrastructure exclusion, because the filing gate counts a suspected
+/// Run's failures like anyone else's. Binds `$1` ids and `$2` window.
 #[must_use]
 pub(crate) fn test_window_ids_overall_sql() -> &'static str {
     "SELECT u.test_case_id, l.id \
@@ -96,7 +106,7 @@ pub(crate) fn test_window_ids_overall_sql() -> &'static str {
 }
 
 /// The newest `window` Job-execution ids per Job, the Job twin of
-/// [`test_window_ids_sql`] and the statement measured in
+/// [`test_window_rows_sql`], the window read, and the statement measured in
 /// `docs/perf/21-job-rescore-explain.md`. Binds are the same four.
 #[must_use]
 pub(crate) fn job_window_ids_sql() -> &'static str {
@@ -348,4 +358,23 @@ pub async fn unexplained_failure_counts(
         }
     }
     Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The window statements, checked as text and without a database.
+
+    use super::test_window_rows_sql;
+
+    /// Each arm of the window read names `test_executions` once, so the outer
+    /// query takes the picked rows from the arms rather than the table again.
+    #[test]
+    fn the_window_statement_reads_each_execution_once() {
+        let sql = test_window_rows_sql();
+        assert_eq!(
+            sql.matches("test_executions").count(),
+            2,
+            "each arm reads the table once: {sql}"
+        );
+    }
 }

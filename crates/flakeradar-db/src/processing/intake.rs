@@ -577,7 +577,7 @@ async fn store_executions(
 /// `infra_min_tests` distinct Tests, and at least `infra_fail_share` of them must
 /// have failed or errored on their last attempt, so a Test that recovered on retry
 /// does not count against it. The flag alone changes nothing the caller can see:
-/// `test_window_ids_sql` leaves the Run's Executions out of the Test scoring
+/// `test_window_rows_sql` leaves the Run's Executions out of the Test scoring
 /// window, which is what keeps the flip score, the Proven flake count and the
 /// streaks off a bad runner. The Executions stay stored, counted and
 /// listed. A Run under the floor is never judged, because a small suite that fails
