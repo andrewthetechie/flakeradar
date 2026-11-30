@@ -19,6 +19,7 @@ use chrono::{DateTime, FixedOffset};
 use crate::classify::FailureCategory;
 use crate::classify::dominant_category;
 use crate::helpers::{is_broken, next_flaky_since, tier_for};
+use crate::issue_link::clears_fixed_note;
 use crate::model::{EntityKind, Tier};
 use crate::scoring::branch_scoped_streak;
 use crate::scoring::{ScoredExecution, branch_scoped_fail_streak, branch_scoped_score};
@@ -246,7 +247,7 @@ fn values_of(
         flakiness_score: score,
         confirmed_flake_count: window_count(proven),
         clean_streak: window_count(streak),
-        clear_fixed_note: streak == 0,
+        clear_fixed_note: clears_fixed_note(window_count(streak)),
         fail_streak: window_count(branch_scoped_fail_streak(&window.executions, branch)),
         failure_category: dominant_category(&categories),
         flaky_since: next_flaky_since(

@@ -25,6 +25,7 @@ pub(crate) mod encodings;
 pub mod execution;
 pub mod helpers;
 pub mod identity;
+pub mod issue_link;
 pub mod lax;
 pub mod limits;
 pub mod model;

@@ -1,12 +1,20 @@
 //! Issue links: the GitHub issue a Test or Job points at.
 //!
-//! This module owns the `(github_issue_number, github_issue_checked_at)` pair
-//! for both linkable entities. The REST routes and the MCP tools link and unlink
-//! it, the GitHub filer stores a number it just filed, and the issue-state sync
-//! takes its rotation list from [`linked_for_check`]. A linked entity is treated
-//! exactly like a filed one: the filer skips it, and the sync clears the link
-//! when the issue closes as completed — remembering the number it cleared and
-//! when it saw the close — or is gone, which it never remembers.
+//! This module owns the seven `github_issue_*` columns of both linkable tables:
+//! `github_issue_number`, `github_issue_filed`, `github_issue_checked_at`,
+//! `github_issue_closed`, `github_issue_fixed_noted_at`,
+//! `github_issue_last_closed_number` and `github_issue_last_closed_at`. The REST
+//! routes and the MCP tools link and unlink the pair, the GitHub filer stores a
+//! number it just filed, and the issue-state sync takes its rotation list from
+//! [`linked_for_check`]. A linked entity is treated exactly like a filed one:
+//! the filer skips it, and the sync clears the link when the issue closes as
+//! completed — remembering the number it cleared and when it saw the close — or
+//! is gone, which it never remembers.
+//!
+//! The rescore owns the streaks, but one of their effects lands on a column this
+//! module owns: a batch carries the fixed-note reset as a flag, and applies it
+//! through the `SET` item this module hands it, [`fixed_note_reset`]. That keeps
+//! the statement for the reset with the columns it writes.
 //!
 //! The rules live in the engines, once for both targets; only an intended
 //! per-target difference is `github_provider_only` (a Job may link an issue only
@@ -29,7 +37,7 @@ use serde::Serialize;
 use crate::entity::{EntityOut, entity, entity_out, locked_entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
-use crate::sql::{get, one, optional_timestamp, placeholder_list, rows};
+use crate::sql::{Fragment, get, one, optional_timestamp, placeholder_list, rows};
 
 /// Whether only a GitHub Pipeline's Job can hold a link (ADR 0008).
 const fn github_provider_only(kind: EntityKind) -> bool {
@@ -445,28 +453,36 @@ pub async fn record_check(
     check: Check,
     at: DateTime<Utc>,
 ) -> Result<bool, DbError> {
-    let mut set = vec!["github_issue_checked_at = $3"];
+    // One bind holder for the whole statement: the id, the checked number and
+    // the instant, each bound once in that order, and every line that names one
+    // of them reads the placeholder `bind` answered instead of a hand-numbered
+    // `$n` that a reordering would silently misalign.
+    let mut binds = Fragment::new(String::new());
+    let id = binds.bind(Value::from(target_id));
+    let number = binds.bind(Value::from(number));
+    let checked_at = binds.bind(Value::from(at));
+    let mut set = vec![format!("github_issue_checked_at = {checked_at}")];
     match check {
         Check::Kept => {}
         Check::Rearmed => set.extend([
-            "github_issue_number = NULL",
-            "github_issue_filed = NULL",
-            "github_issue_closed = FALSE",
-            "github_issue_fixed_noted_at = NULL",
-            "github_issue_last_closed_number = $2",
-            "github_issue_last_closed_at = $3",
+            "github_issue_number = NULL".to_owned(),
+            "github_issue_filed = NULL".to_owned(),
+            "github_issue_closed = FALSE".to_owned(),
+            "github_issue_fixed_noted_at = NULL".to_owned(),
+            format!("github_issue_last_closed_number = {number}"),
+            format!("github_issue_last_closed_at = {checked_at}"),
         ]),
         Check::Gone => set.extend([
-            "github_issue_number = NULL",
-            "github_issue_filed = NULL",
-            "github_issue_closed = FALSE",
-            "github_issue_fixed_noted_at = NULL",
+            "github_issue_number = NULL".to_owned(),
+            "github_issue_filed = NULL".to_owned(),
+            "github_issue_closed = FALSE".to_owned(),
+            "github_issue_fixed_noted_at = NULL".to_owned(),
         ]),
-        Check::Declined => set.push("github_issue_closed = TRUE"),
-        Check::Reopened => set.push("github_issue_closed = FALSE"),
+        Check::Declined => set.push("github_issue_closed = TRUE".to_owned()),
+        Check::Reopened => set.push("github_issue_closed = FALSE".to_owned()),
     }
     let sql = format!(
-        "UPDATE {} SET {} WHERE id = $1 AND github_issue_number = $2",
+        "UPDATE {} SET {} WHERE id = {id} AND github_issue_number = {number}",
         entity(target).table,
         set.join(", ")
     );
@@ -474,10 +490,25 @@ pub async fn record_check(
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             sql,
-            [Value::from(target_id), Value::from(number), Value::from(at)],
+            binds.values().to_vec(),
         ))
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// The rescore's fixed-note reset, as one `SET` item for `alias`'s table.
+///
+/// The batch carries the decision (`v.reset_note`, from
+/// [`flakeradar_core::issue_link::clears_fixed_note`]): a Clean streak of 0
+/// clears the stamp and any other streak leaves it alone. The target column is
+/// unqualified because a `SET` item names only the column; the alias marks the
+/// row the `CASE` reads.
+#[must_use]
+pub fn fixed_note_reset(alias: &str) -> String {
+    format!(
+        "github_issue_fixed_noted_at = CASE WHEN v.reset_note THEN NULL \
+         ELSE {alias}.github_issue_fixed_noted_at END"
+    )
 }
 
 /// Reads the close a [`Check::Rearmed`] answer stored, for the ids that have one.

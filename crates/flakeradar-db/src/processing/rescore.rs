@@ -11,6 +11,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use flakeradar_core::{
     classify::FailureCategory, decision, model::EntityKind, model::ExecutionStatus,
@@ -28,6 +29,7 @@ use crate::attribution::{
 };
 use crate::batching::chunks;
 use crate::error::DbError;
+use crate::issue_links::fixed_note_reset;
 use crate::sql::{execution_status, get, placeholder_list, rows, value_row};
 
 /// The score window as a bind parameter: a setting far past `i32` is capped,
@@ -315,8 +317,10 @@ async fn old_states(
 /// numbers the next row's placeholders, so the two statements cannot drift from
 /// their binds.
 struct BulkUpdate {
-    /// The `UPDATE ... FROM (VALUES` the rows follow.
-    head: &'static str,
+    /// The `UPDATE ... FROM (VALUES` the rows follow, assembled once at first use
+    /// from [`crate::issue_links::fixed_note_reset`], where the reset `CASE` the
+    /// head carries lives.
+    head: String,
     /// The `) AS v(...) WHERE ...` the rows precede.
     tail: &'static str,
     /// The values one update binds, in the order `tail` names its columns.
@@ -324,13 +328,14 @@ struct BulkUpdate {
 }
 
 /// The Tests' rescore write, which also stores the Failure category and Fail streak.
-const TEST_UPDATES: BulkUpdate = BulkUpdate {
-    head: "UPDATE test_cases AS t SET flakiness_score = v.flakiness_score, \
+static TEST_UPDATES: LazyLock<BulkUpdate> = LazyLock::new(|| BulkUpdate {
+    head: format!(
+        "UPDATE test_cases AS t SET flakiness_score = v.flakiness_score, \
              confirmed_flake_count = v.confirmed_flake_count, \
              failure_category = v.failure_category, clean_streak = v.clean_streak, \
-             fail_streak = v.fail_streak, flaky_since = v.flaky_since, \
-             github_issue_fixed_noted_at = CASE WHEN v.reset_note THEN NULL ELSE t.github_issue_fixed_noted_at END \
-           FROM (VALUES ",
+             fail_streak = v.fail_streak, flaky_since = v.flaky_since, {} FROM (VALUES ",
+        fixed_note_reset("t"),
+    ),
     tail: ") AS v(id, flakiness_score, confirmed_flake_count, failure_category, clean_streak, \
              fail_streak, flaky_since, reset_note) WHERE t.id = v.id",
     row: |update| {
@@ -351,15 +356,16 @@ const TEST_UPDATES: BulkUpdate = BulkUpdate {
             Value::from(update.clear_fixed_note),
         ]
     },
-};
+});
 
 /// The Jobs' rescore write: no Failure category is scored and no Fail streak kept.
-const JOB_UPDATES: BulkUpdate = BulkUpdate {
-    head: "UPDATE jobs AS j SET flakiness_score = v.flakiness_score, \
+static JOB_UPDATES: LazyLock<BulkUpdate> = LazyLock::new(|| BulkUpdate {
+    head: format!(
+        "UPDATE jobs AS j SET flakiness_score = v.flakiness_score, \
              confirmed_flake_count = v.confirmed_flake_count, clean_streak = v.clean_streak, \
-             flaky_since = v.flaky_since, \
-             github_issue_fixed_noted_at = CASE WHEN v.reset_note THEN NULL ELSE j.github_issue_fixed_noted_at END \
-           FROM (VALUES ",
+             flaky_since = v.flaky_since, {} FROM (VALUES ",
+        fixed_note_reset("j"),
+    ),
     tail: ") AS v(id, flakiness_score, confirmed_flake_count, clean_streak, flaky_since, \
              reset_note) WHERE j.id = v.id",
     row: |update| {
@@ -374,10 +380,10 @@ const JOB_UPDATES: BulkUpdate = BulkUpdate {
             Value::from(update.clear_fixed_note),
         ]
     },
-};
+});
 
 /// The rescore write for `kind`'s rows.
-const fn updates_of(kind: EntityKind) -> &'static BulkUpdate {
+fn updates_of(kind: EntityKind) -> &'static BulkUpdate {
     match kind {
         EntityKind::Test => &TEST_UPDATES,
         EntityKind::Job => &JOB_UPDATES,
@@ -386,8 +392,8 @@ const fn updates_of(kind: EntityKind) -> &'static BulkUpdate {
 
 /// Writes one chunk-set of rescores, one statement per chunk.
 ///
-/// The fixed-note reset is the same `CASE` in both statements: a Clean streak of 0
-/// clears the note and any other streak leaves it alone.
+/// The fixed-note reset both heads carry is [`crate::issue_links::fixed_note_reset`],
+/// the Issue-link module's one statement for that transition.
 async fn write_updates(
     db: &impl ConnectionTrait,
     updates: &BulkUpdate,
