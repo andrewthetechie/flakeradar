@@ -1,40 +1,26 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { Job } from "../api";
+import { aJob } from "../test/fixtures";
 import { JobLeaderboard } from "./JobLeaderboard";
-
-function job(overrides: Partial<Job> = {}): Job {
-  return {
-    id: 1,
-    repo: "acme/app",
-    provider: "github",
-    pipeline: ".github/workflows/ci.yml",
-    name: "test (ubuntu, 3.12)",
-    flakiness_score: 0.6,
-    tier: "flaky",
-    confirmed_flake_count: 2,
-    clean_streak: 0,
-    trend: null,
-    last_status: "failed",
-    last_seen_at: "2026-09-25T00:00:00Z",
-    summary: false,
-    acknowledged_until: null,
-    acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
-    impacted_runs: 0,
-    impacted_branches: 0,
-    time_lost_seconds: 0,
-    ...overrides,
-  };
-}
 
 describe("JobLeaderboard", () => {
   it("renders jobs with pipeline, score, tier, proof and status", () => {
     render(
       <JobLeaderboard
-        jobs={[job()]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -51,7 +37,22 @@ describe("JobLeaderboard", () => {
   it("shows the impact column with runs and CI time lost", () => {
     render(
       <JobLeaderboard
-        jobs={[job({ impacted_runs: 2, impacted_branches: 0, time_lost_seconds: 5400 })]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+            impacted_runs: 2,
+            time_lost_seconds: 5400,
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -66,7 +67,21 @@ describe("JobLeaderboard", () => {
   it("shows a dash in the impact column when no run was impacted", () => {
     render(
       <JobLeaderboard
-        jobs={[job({ impacted_runs: 0 })]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+            impacted_runs: 0,
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -80,7 +95,21 @@ describe("JobLeaderboard", () => {
   it("shows the acknowledged pill only while the acknowledgement is live", () => {
     const { unmount } = render(
       <JobLeaderboard
-        jobs={[job({ acknowledged_until: "2999-01-01T00:00:00Z" })]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+            acknowledged_until: "2999-01-01T00:00:00Z",
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -95,7 +124,21 @@ describe("JobLeaderboard", () => {
     for (const acknowledged_until of ["2000-01-01T00:00:00Z", null]) {
       render(
         <JobLeaderboard
-          jobs={[job({ acknowledged_until })]}
+          jobs={[
+            aJob({
+              id: 1,
+              repo: "acme/app",
+              provider: "github",
+              pipeline: ".github/workflows/ci.yml",
+              name: "test (ubuntu, 3.12)",
+              flakiness_score: 0.6,
+              tier: "flaky",
+              confirmed_flake_count: 2,
+              last_status: "failed",
+              last_seen_at: "2026-09-25T00:00:00Z",
+              acknowledged_until,
+            }),
+          ]}
           repo="acme/app"
           showStable={false}
           selectedId={null}
@@ -110,7 +153,20 @@ describe("JobLeaderboard", () => {
   it("shows the repo when no repo is selected", () => {
     render(
       <JobLeaderboard
-        jobs={[job()]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }),
+        ]}
         repo={null}
         showStable={false}
         selectedId={null}
@@ -124,7 +180,20 @@ describe("JobLeaderboard", () => {
     const onSelect = vi.fn();
     render(
       <JobLeaderboard
-        jobs={[job()]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -174,10 +243,36 @@ describe("JobLeaderboard", () => {
   it("marks the selected row", () => {
     const { unmount } = render(
       <JobLeaderboard
-        jobs={[job()]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
-        selectedId={job().id}
+        selectedId={
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }).id
+        }
         onSelect={vi.fn()}
       />,
     );
@@ -186,7 +281,20 @@ describe("JobLeaderboard", () => {
     unmount();
     render(
       <JobLeaderboard
-        jobs={[job()]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -199,7 +307,21 @@ describe("JobLeaderboard", () => {
   it("badges a summary job", () => {
     render(
       <JobLeaderboard
-        jobs={[job({ summary: true })]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+            summary: true,
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -212,7 +334,20 @@ describe("JobLeaderboard", () => {
   it("renders a job that has never flipped", () => {
     render(
       <JobLeaderboard
-        jobs={[job({ flakiness_score: 0 })]}
+        jobs={[
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
+          }),
+        ]}
         repo="acme/app"
         showStable={false}
         selectedId={null}
@@ -227,7 +362,17 @@ describe("JobLeaderboard", () => {
     render(
       <JobLeaderboard
         jobs={[
-          job({
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
             github_issue_number: 4,
             github_issue_url: "https://github.com/acme/app/issues/4",
           }),
@@ -246,7 +391,17 @@ describe("JobLeaderboard", () => {
     render(
       <JobLeaderboard
         jobs={[
-          job({
+          aJob({
+            id: 1,
+            repo: "acme/app",
+            provider: "github",
+            pipeline: ".github/workflows/ci.yml",
+            name: "test (ubuntu, 3.12)",
+            flakiness_score: 0.6,
+            tier: "flaky",
+            confirmed_flake_count: 2,
+            last_status: "failed",
+            last_seen_at: "2026-09-25T00:00:00Z",
             github_issue_number: 4,
             github_issue_url: "https://github.com/acme/app/issues/4",
             github_issue_closed: true,
