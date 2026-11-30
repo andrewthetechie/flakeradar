@@ -2,10 +2,11 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { JobHistory } from "../api";
+import { aJob } from "../test/fixtures";
 import { JobDrawer } from "./JobDrawer";
 
 const history: JobHistory = {
-  job: {
+  job: aJob({
     id: 3,
     repo: "acme/app",
     provider: "github",
@@ -13,21 +14,10 @@ const history: JobHistory = {
     name: "e2e (ubuntu-latest)",
     flakiness_score: 0.31,
     tier: "flaky",
-    confirmed_flake_count: 0,
     clean_streak: 4,
-    trend: null,
     last_status: "failed",
     last_seen_at: "2026-09-25T00:00:00Z",
-    summary: false,
-    acknowledged_until: null,
-    acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
-    impacted_runs: 0,
-    impacted_branches: 0,
-    time_lost_seconds: 0,
-  },
+  }),
   unexplained_failures: 1,
   explained_failures: 1,
   executions: [

@@ -2,11 +2,12 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { History } from "../api";
+import { aTest } from "../test/fixtures";
 import { TestDetail } from "./TestDetail";
 
 // Executions are newest first, as the API returns them.
 const history: History = {
-  test: {
+  test: aTest({
     id: 7,
     repo: "andrewthetechie/writers-app",
     project: "frontend",
@@ -21,24 +22,10 @@ const history: History = {
     confirmed_flake_count: 1,
     failure_category: "assertion",
     clean_streak: 3,
-    fail_streak: 0,
-    broken: false,
     trend: "steady",
     last_status: "passed",
     last_seen_at: "2026-09-25T00:00:00Z",
-    quarantined: false,
-    quarantined_at: null,
-    quarantine_reason: null,
-    quarantine_expires_at: null,
-    acknowledged_until: null,
-    acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
-    impacted_runs: 0,
-    impacted_branches: 0,
-    time_lost_seconds: 0,
-  },
+  }),
   location: null,
   last_failing_sha: "aaa1110000",
   last_failing_branch: "main",

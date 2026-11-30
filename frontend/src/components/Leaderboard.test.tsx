@@ -1,9 +1,9 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { TestCase } from "../api";
+import { aTest } from "../test/fixtures";
 import { Leaderboard, scopeLabel } from "./Leaderboard";
 
-const test: TestCase = {
+const test = aTest({
   id: 1,
   repo: "andrewthetechie/writers-app",
   project: "backend",
@@ -11,31 +11,14 @@ const test: TestCase = {
   suite: "unit",
   classname: "tests.test_views",
   name: "test_login",
-  file: null,
-  line: null,
   flakiness_score: 0.7,
   tier: "flaky",
   confirmed_flake_count: 2,
   failure_category: "timing",
-  clean_streak: 0,
-  fail_streak: 0,
-  broken: false,
   trend: "worsening",
   last_status: "failed",
   last_seen_at: "2026-09-25T00:00:00Z",
-  quarantined: false,
-  quarantined_at: null,
-  quarantine_reason: null,
-  quarantine_expires_at: null,
-  acknowledged_until: null,
-  acknowledge_reason: null,
-  github_issue_number: null,
-  github_issue_url: null,
-  github_issue_closed: false,
-  impacted_runs: 0,
-  impacted_branches: 0,
-  time_lost_seconds: 0,
-};
+});
 
 describe("Leaderboard", () => {
   it("labels rows with repo · project when viewing all repos", () => {
@@ -67,7 +50,7 @@ describe("Leaderboard", () => {
   it("shows the impact column with runs and CI time lost", () => {
     render(
       <Leaderboard
-        tests={[{ ...test, impacted_runs: 3, impacted_branches: 1, time_lost_seconds: 90 }]}
+        tests={[{ ...test, impacted_runs: 3, time_lost_seconds: 90 }]}
         scope={{ repo: null, project: null }}
         showStable={false}
         selectedId={null}
