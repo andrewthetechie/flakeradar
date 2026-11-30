@@ -177,6 +177,48 @@ async fn search_tests_is_a_scoped_literal_substring_worst_first() {
 }
 
 #[tokio::test]
+async fn a_test_search_scopes_a_project_within_its_repo() {
+    // A Project name is unique only inside its Repo, so the two Projects here hold
+    // one Test each with the same name: the Project narrows to its own, and a scope
+    // that names no Project lists the whole Repo.
+    let db = TestDb::new().await.expect("a test database");
+    let api = make_project()
+        .repo("acme/app")
+        .project("api")
+        .create(&db)
+        .await;
+    let web = make_project()
+        .repo("acme/app")
+        .project("web")
+        .create(&db)
+        .await;
+    let in_web = make_test_case(&web).name("test_login").create(&db).await;
+    make_test_case(&api).name("test_login").create(&db).await;
+    let project = search_tests(
+        db.connection(),
+        &Scope::new(Some("acme/app".to_owned()), Some("web".to_owned())).expect("a scope"),
+        "login",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the project-scoped search");
+    assert_eq!(project.len(), 1);
+    assert_eq!(project[0].id, i64::from(in_web.id));
+    assert_eq!(project[0].project, "web");
+    let repo = search_tests(
+        db.connection(),
+        &Scope::new(Some("acme/app".to_owned()), None).expect("a scope"),
+        "login",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the repo-scoped search");
+    assert_eq!(repo.len(), 2);
+}
+
+#[tokio::test]
 async fn a_search_and_the_listing_answer_the_same_order() {
     // Two Tests with one score, so only the ordering past the score can tell them
     // apart. The newer one is inserted second and therefore holds the higher id:

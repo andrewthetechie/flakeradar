@@ -23,10 +23,10 @@ use flakeradar_core::{
     dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut, dto::JobPage, dto::JobSummaryOut,
     dto::LocationOut, dto::RepoOut, dto::ReportCountsOut, dto::RunnerStatOut, dto::ScorePointOut,
     dto::SummaryOut, dto::TestJobLinkOut, dto::TestOut, dto::TestPage, helpers::LocationRef,
-    helpers::escape_like, helpers::is_broken, helpers::issue_url, helpers::job_issue_url,
-    helpers::permalink, helpers::repo_path, helpers::tier_for, helpers::trend_for,
-    model::EntityKind, model::ExecutionStatus, model::FailedJobOutcome, model::JobOutcome,
-    model::JobStatus, model::ReportStatus, model::Trend, types::CiRunAttempt, types::CiRunId,
+    helpers::escape_like, helpers::job_issue_url, helpers::permalink, helpers::repo_path,
+    helpers::tier_for, helpers::trend_for, model::EntityKind, model::ExecutionStatus,
+    model::FailedJobOutcome, model::JobOutcome, model::JobStatus, model::ReportStatus,
+    model::Trend, types::CiRunAttempt, types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde::Serialize;
@@ -39,8 +39,8 @@ use crate::attribution::{
 };
 use crate::clock::SharedClock;
 use crate::entity::{
-    IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since, is_new, job_out, stored_category,
-    test_out,
+    IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since, job_out, row_prefix, stored_category,
+    test_flags, test_out,
 };
 use crate::error::DbError;
 use crate::score_history;
@@ -1130,16 +1130,14 @@ pub async fn get_test(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let mut binds = Binds::new();
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
-    let id_placeholder = binds.bind(Value::from(test_id));
-    let tests = entity(EntityKind::Test);
-    let (select, from) = (tests.select, tests.from);
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS}, p.root AS project_root \
-         {from}{impact} WHERE t.id = {id_placeholder}"
+    let mut prefix = row_prefix(
+        EntityKind::Test,
+        impact_since(settings),
+        ", p.root AS project_root",
     );
-    let Some(row) = one(db, sql, binds.into_values()).await? else {
+    let id_placeholder = prefix.bind(Value::from(test_id));
+    let (sql, values) = prefix.into_parts();
+    let Some(row) = one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -1279,6 +1277,44 @@ pub async fn latest_failure(
     Ok(Some(execution_out(&row)?))
 }
 
+/// One search, stated for whichever entity the caller names: the literal substring
+/// condition, the scope, the limit and the worst-first order.
+///
+/// A `None` scope component narrows nothing, so a search with no Repo lists every
+/// Repo and one with no Project lists the whole Repo — the rule [`scope_conditions`]
+/// applies to a [`Scope`]. The prefix arrives last, so the impact window's bind lands
+/// after the filters' and [`Binds::suffix`] keeps its own numbering.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+async fn search(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    repo: Option<&str>,
+    project: Option<&str>,
+    query: &str,
+    settings: &ReadSettings,
+    limit: i64,
+) -> Result<Vec<QueryResult>, DbError> {
+    let mut binds = Binds::new();
+    binds.condition((entity(kind).search)(query));
+    if let Some(repo) = repo {
+        binds.eq("r.name", Value::from(repo.to_owned()));
+    }
+    if let Some(project) = project {
+        binds.eq("p.name", Value::from(project.to_owned()));
+    }
+    let limit_placeholder = binds.bind(Value::from(limit));
+    let prefix = binds.embed(row_prefix(kind, impact_since(settings), ""));
+    let order = score_order();
+    let sql = format!(
+        "{prefix}{} ORDER BY {order} LIMIT {limit_placeholder}",
+        binds.suffix().trim_start()
+    );
+    rows(db, sql, binds.into_values()).await
+}
+
 /// Case-insensitive literal substring over a Test's name, classname and file; worst first.
 ///
 /// # Errors
@@ -1291,19 +1327,16 @@ pub async fn search_tests(
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<TestOut>, DbError> {
-    let tests = entity(EntityKind::Test);
-    let mut binds = Binds::new();
-    binds.condition((tests.search)(query));
-    scope_conditions(scope, "r.name", "p.name", &mut binds);
-    let limit_placeholder = binds.bind(Value::from(limit));
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Test, impact_since(settings)));
-    let (select, from) = (tests.select, tests.from);
-    let order = score_order();
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
-        binds.suffix()
-    );
-    let rows = rows(db, sql, binds.into_values()).await?;
+    let rows = search(
+        db,
+        EntityKind::Test,
+        scope.repo(),
+        scope.project(),
+        query,
+        settings,
+        limit,
+    )
+    .await?;
     read_items(db, EntityKind::Test, &rows, settings, |row, trend| {
         test_out(row, settings, trend)
     })
@@ -1371,13 +1404,10 @@ pub async fn get_job(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<JobHistoryOut>, DbError> {
-    let mut binds = Binds::new();
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
-    let id_placeholder = binds.bind(Value::from(job_id));
-    let jobs = entity(EntityKind::Job);
-    let (select, from) = (jobs.select, jobs.from);
-    let sql = format!("{select}{IMPACT_COLUMNS} {from}{impact} WHERE j.id = {id_placeholder}");
-    let Some(row) = one(db, sql, binds.into_values()).await? else {
+    let mut prefix = row_prefix(EntityKind::Job, impact_since(settings), "");
+    let id_placeholder = prefix.bind(Value::from(job_id));
+    let (sql, values) = prefix.into_parts();
+    let Some(row) = one(db, format!("{sql}WHERE j.id = {id_placeholder}"), values).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -1819,19 +1849,16 @@ pub async fn search_jobs(
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<JobOut>, DbError> {
-    let jobs = entity(EntityKind::Job);
-    let (select, from) = (jobs.select, jobs.from);
-    let order = score_order();
-    let mut binds = Binds::new();
-    binds.condition((jobs.search)(query));
-    binds.eq("r.name", Value::from(repo.to_owned()));
-    let limit_placeholder = binds.bind(Value::from(limit));
-    let impact = binds.embed(impact_lateral_sql(EntityKind::Job, impact_since(settings)));
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS} {from}{impact}{} ORDER BY {order} LIMIT {limit_placeholder}",
-        binds.suffix()
-    );
-    let rows = rows(db, sql, binds.into_values()).await?;
+    let rows = search(
+        db,
+        EntityKind::Job,
+        Some(repo),
+        None,
+        query,
+        settings,
+        limit,
+    )
+    .await?;
     read_items(db, EntityKind::Job, &rows, settings, |row, trend| {
         job_out(row, trend)
     })
@@ -2110,11 +2137,9 @@ fn ci_run_failure_item(
     let Some(last_failing) = failing.last() else {
         return Ok(None);
     };
-    let score = score(get(row, "flakiness_score")?, "flakiness_score")?;
-    let flaky = optional_timestamp(row, "flaky_since")?.is_some();
-    let issue_number: Option<i32> = get(row, "github_issue_number")?;
-    let issue_number = issue_number.map(id);
-    let fail_streak = i64::from(get::<i32>(row, "fail_streak")?);
+    // The row comes from the pair query, which has no `repo_name` column, so the
+    // caller's Repo name is what the issue url needs.
+    let flags = test_flags(row, repo_name, settings)?;
     Ok(Some(CiRunTestFailureOut {
         test_id: id(test_id),
         project: get(row, "project_name")?,
@@ -2132,17 +2157,17 @@ fn ci_run_failure_item(
             .chars()
             .take(CI_RUN_MESSAGE_MAX)
             .collect(),
-        tier: tier_for(score, flaky),
-        flakiness_score: score,
+        tier: flags.tier,
+        flakiness_score: flags.score,
         confirmed_flake_count: i64::from(get::<i32>(row, "confirmed_flake_count")?),
         clean_streak: i64::from(get::<i32>(row, "clean_streak")?),
-        fail_streak,
-        broken: is_broken(fail_streak, settings.broken_streak),
+        fail_streak: flags.fail_streak,
+        broken: flags.broken,
         quarantined: get(row, "quarantined")?,
-        github_issue_number: issue_number,
-        github_issue_url: issue_url(repo_name, issue_number),
+        github_issue_number: flags.github_issue_number,
+        github_issue_url: flags.github_issue_url,
         github_issue_closed: get(row, "github_issue_closed")?,
-        new: is_new(timestamp(row, "first_seen_at")?, settings),
+        new: flags.new,
     }))
 }
 
