@@ -23,7 +23,8 @@
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::{
     classify::FailureCategory, dto::JobOut, dto::TestOut, helpers::escape_like, helpers::is_broken,
-    helpers::issue_url, helpers::job_issue_url, helpers::tier_for, model::EntityKind, model::Trend,
+    helpers::issue_url, helpers::job_issue_url, helpers::tier_for, model::EntityKind, model::Tier,
+    model::Trend, types::Score,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
@@ -48,8 +49,9 @@ pub(crate) struct Entity {
     pub(crate) from: &'static str,
     /// The same join without the `FROM` keyword, for the headline counts.
     pub(crate) tally_from: &'static str,
-    /// The Issue-link columns `locked_entity_row` adds, with their leading
-    /// comma and the space that precedes the `FROM` that follows them.
+    /// The Issue-link columns the link engines read, with their leading comma:
+    /// [`row_prefix`] places them between the entity's own columns and the
+    /// impact columns, which it supplies.
     pub(crate) locked_select: &'static str,
     /// The Score history joined to the scored table and its parents.
     pub(crate) history_from: &'static str,
@@ -109,7 +111,7 @@ const TEST: Entity = Entity {
         JOIN repos r ON r.id = p.repo_id",
     locked_select: ", t.github_issue_checked_at AS checked_at, \
         t.github_issue_closed AS closed, \
-        t.github_issue_fixed_noted_at AS fixed_noted_at ",
+        t.github_issue_fixed_noted_at AS fixed_noted_at",
     history_from: "test_score_history h \
         JOIN test_cases t ON t.id = h.test_case_id \
         JOIN projects p ON p.id = t.project_id \
@@ -138,7 +140,7 @@ const JOB: Entity = Entity {
         JOIN repos r ON r.id = p.repo_id",
     locked_select: ", j.github_issue_checked_at AS checked_at, \
         j.github_issue_closed AS closed, \
-        j.github_issue_fixed_noted_at AS fixed_noted_at ",
+        j.github_issue_fixed_noted_at AS fixed_noted_at",
     history_from: "job_score_history h \
         JOIN jobs j ON j.id = h.job_id \
         JOIN pipelines p ON p.id = j.pipeline_id \
@@ -170,6 +172,26 @@ pub(crate) fn impact_since(settings: &ReadSettings) -> DateTime<Utc> {
 /// [`impact_lateral_sql`].
 pub(crate) const IMPACT_COLUMNS: &str =
     ", impact.impacted_runs, impact.impacted_branches, impact.time_lost_seconds";
+
+/// The one home of the statement prefix that reads a scored entity's row: the
+/// descriptor's `SELECT` list, the caller's `extra_select` columns, the impact
+/// columns, the join, and the impact lateral for `since`.
+///
+/// The text ends with exactly one space, so a caller appends `WHERE …`. It owns
+/// the lateral's window bind, so the caller's first [`Fragment::bind`] continues
+/// the numbering. The row itself comes from [`entity_row`].
+pub(crate) fn row_prefix(kind: EntityKind, since: DateTime<Utc>, extra_select: &str) -> Fragment {
+    let descriptor = entity(kind);
+    let (lateral, values) = impact_lateral_sql(kind, since).into_parts();
+    let mut prefix = Fragment::new(format!(
+        "{}{}{} {}{} ",
+        descriptor.select, extra_select, IMPACT_COLUMNS, descriptor.from, lateral
+    ));
+    for value in values {
+        prefix.bind(value);
+    }
+    prefix
+}
 
 /// The SQL the impact fields add: one aggregate over the entity's failures in the
 /// window, joined per row so a page reads it in the statement that fetches it.
@@ -242,22 +264,67 @@ pub(crate) fn stored_category(text: Option<&str>) -> Option<FailureCategory> {
     text.and_then(FailureCategory::from_wire)
 }
 
+/// The derived fields of one Test row: four read from it, four computed from
+/// those, so a read states the rules once.
+#[derive(Debug)]
+pub(crate) struct TestFlags {
+    /// The Flakiness score, validated as it is read.
+    pub(crate) score: Score,
+    /// Consecutive failures, newest first.
+    pub(crate) fail_streak: i64,
+    /// The GitHub issue the Test is linked to.
+    pub(crate) github_issue_number: Option<i64>,
+    /// When the Test was first seen.
+    pub(crate) first_seen_at: DateTime<Utc>,
+    /// The tier the score falls in.
+    pub(crate) tier: Tier,
+    /// Whether the Fail streak reached the broken threshold.
+    pub(crate) broken: bool,
+    /// The linked issue's url, built from the caller's Repo name.
+    pub(crate) github_issue_url: Option<String>,
+    /// Whether the Test was first seen within the new-test window.
+    pub(crate) new: bool,
+}
+
+/// Reads the derived fields of one Test row, computing the ones the row does not
+/// store from the values it does.
+///
+/// `repo` names the Repo whose Issue the link points at: a row that carries its
+/// own `repo_name` column passes that, a caller whose statement does not select
+/// it passes the name it already holds.
+pub(crate) fn test_flags(
+    row: &QueryResult,
+    repo: &str,
+    settings: &ReadSettings,
+) -> Result<TestFlags, DbError> {
+    let score = score(get(row, "flakiness_score")?, "flakiness_score")?;
+    // The tier reads the row's stored flaky state, so a score that drifted back
+    // under the Flake threshold still lists as flaky until the state clears.
+    let flaky = optional_timestamp(row, "flaky_since")?.is_some();
+    let issue_number: Option<i32> = get(row, "github_issue_number")?;
+    let issue_number = issue_number.map(id);
+    let fail_streak = i64::from(get::<i32>(row, "fail_streak")?);
+    let first_seen_at = timestamp(row, "first_seen_at")?;
+    Ok(TestFlags {
+        tier: tier_for(score, flaky),
+        broken: is_broken(fail_streak, settings.broken_streak),
+        github_issue_url: issue_url(repo, issue_number),
+        new: is_new(first_seen_at, settings),
+        score,
+        fail_streak,
+        github_issue_number: issue_number,
+        first_seen_at,
+    })
+}
+
 /// Reads one Test row into its response shape.
 pub(crate) fn test_out(
     row: &QueryResult,
     settings: &ReadSettings,
     trend: Option<Trend>,
 ) -> Result<TestOut, DbError> {
-    let score = score(get(row, "flakiness_score")?, "flakiness_score")?;
-    // The tier reads the row's stored flaky state, so a score that drifted back
-    // under the Flake threshold still lists as flaky until the state clears.
-    let flaky = optional_timestamp(row, "flaky_since")?.is_some();
     let repo: String = get(row, "repo_name")?;
-    let issue_number: Option<i32> = get(row, "github_issue_number")?;
-    let issue_number = issue_number.map(id);
-    let fail_streak = i64::from(get::<i32>(row, "fail_streak")?);
-    let source_url = issue_url(&repo, issue_number);
-    let first_seen_at = timestamp(row, "first_seen_at")?;
+    let flags = test_flags(row, &repo, settings)?;
     Ok(TestOut {
         id: id(get(row, "id")?),
         repo,
@@ -268,15 +335,15 @@ pub(crate) fn test_out(
         name: get(row, "name")?,
         file: get(row, "file")?,
         line: get::<Option<i32>>(row, "line")?.map(id),
-        flakiness_score: score,
-        tier: tier_for(score, flaky),
+        flakiness_score: flags.score,
+        tier: flags.tier,
         confirmed_flake_count: i64::from(get::<i32>(row, "confirmed_flake_count")?),
         failure_category: stored_category(
             get::<Option<String>>(row, "failure_category")?.as_deref(),
         ),
         clean_streak: i64::from(get::<i32>(row, "clean_streak")?),
-        fail_streak,
-        broken: is_broken(fail_streak, settings.broken_streak),
+        fail_streak: flags.fail_streak,
+        broken: flags.broken,
         trend,
         last_status: execution_status(&get::<String>(row, "last_status")?)?,
         last_seen_at: timestamp(row, "last_seen_at")?,
@@ -286,11 +353,11 @@ pub(crate) fn test_out(
         quarantine_expires_at: optional_timestamp(row, "quarantine_expires_at")?,
         acknowledged_until: optional_timestamp(row, "acknowledged_until")?,
         acknowledge_reason: get(row, "acknowledge_reason")?,
-        github_issue_number: issue_number,
-        github_issue_url: source_url,
+        github_issue_number: flags.github_issue_number,
+        github_issue_url: flags.github_issue_url,
         github_issue_closed: get(row, "github_issue_closed")?,
-        first_seen_at,
-        new: is_new(first_seen_at, settings),
+        first_seen_at: flags.first_seen_at,
+        new: flags.new,
         impacted_runs: get(row, "impacted_runs")?,
         impacted_branches: get(row, "impacted_branches")?,
         time_lost_seconds: get(row, "time_lost_seconds")?,
@@ -343,11 +410,11 @@ pub(crate) enum EntityOut {
 
 /// Reads one Test or Job row in the leaderboard shape, impact columns included.
 ///
-/// This is the one home of the one-row statement: the row shape, the impact
-/// pieces and the id filter live here, so a caller states only the kind and the
-/// id. [`locked_entity_row`] is its twin for a write that locks the row first.
-/// It answers the raw row — [`entity_out`] maps it — because a write patches
-/// the columns it stored onto the mapped shape before it answers.
+/// This is the one home of the one-row statement: the prefix comes from
+/// [`row_prefix`] and the id filter is stated here, so a caller gives only the
+/// kind and the id. [`locked_entity_row`] is its twin for a write that locks the
+/// row first. It answers the raw row — [`entity_out`] maps it — because a write
+/// patches the columns it stored onto the mapped shape before it answers.
 ///
 /// # Errors
 ///
@@ -358,16 +425,16 @@ pub(crate) async fn entity_row(
     entity_id: i64,
     settings: &ReadSettings,
 ) -> Result<Option<QueryResult>, DbError> {
-    let since = impact_since(settings);
-    let descriptor = entity(kind);
-    let (select, from, alias) = (descriptor.select, descriptor.from, descriptor.alias);
-    let mut impact = impact_lateral_sql(kind, since);
-    let id_placeholder = impact.bind(Value::from(entity_id));
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS} {from}{} WHERE {alias}.id = {id_placeholder}",
-        impact.sql()
-    );
-    one(db, sql, impact.into_parts().1).await
+    let alias = entity(kind).alias;
+    let mut prefix = row_prefix(kind, impact_since(settings), "");
+    let id_placeholder = prefix.bind(Value::from(entity_id));
+    let (sql, values) = prefix.into_parts();
+    one(
+        db,
+        format!("{sql}WHERE {alias}.id = {id_placeholder}"),
+        values,
+    )
+    .await
 }
 
 /// The locked twin of [`entity_row`]: the same row, `FOR UPDATE`, with the three
@@ -391,22 +458,17 @@ pub(crate) async fn locked_entity_row(
     entity_id: i64,
     settings: &ReadSettings,
 ) -> Result<Option<QueryResult>, DbError> {
-    let since = impact_since(settings);
     let descriptor = entity(kind);
-    let (select, from, alias, locked_select) = (
-        descriptor.select,
-        descriptor.from,
-        descriptor.alias,
-        descriptor.locked_select,
-    );
-    let mut impact = impact_lateral_sql(kind, since);
-    let id_placeholder = impact.bind(Value::from(entity_id));
-    let sql = format!(
-        "{select}{IMPACT_COLUMNS}{locked_select}{from}{} WHERE {alias}.id = {id_placeholder} \
-         FOR UPDATE OF {alias}",
-        impact.sql()
-    );
-    one(db, sql, impact.into_parts().1).await
+    let alias = descriptor.alias;
+    let mut prefix = row_prefix(kind, impact_since(settings), descriptor.locked_select);
+    let id_placeholder = prefix.bind(Value::from(entity_id));
+    let (sql, values) = prefix.into_parts();
+    one(
+        db,
+        format!("{sql}WHERE {alias}.id = {id_placeholder} FOR UPDATE OF {alias}"),
+        values,
+    )
+    .await
 }
 
 /// Maps one row of [`entity_row`] or [`locked_entity_row`] into the response
@@ -431,7 +493,9 @@ pub(crate) fn entity_out(
 mod tests {
     //! The descriptor's own spellings, without a database.
 
-    use super::{EntityKind, entity, impact_lateral_sql, job_search, test_search};
+    use super::{
+        EntityKind, IMPACT_COLUMNS, entity, impact_lateral_sql, job_search, row_prefix, test_search,
+    };
     use chrono::{DateTime, Utc};
     use sea_orm::Value;
 
@@ -521,6 +585,73 @@ mod tests {
             tests.sql()
         );
         assert_eq!(tests.values(), [Value::from(since)].as_slice());
+    }
+
+    /// The row prefix is the descriptor's own parts in order — its `SELECT` list,
+    /// the caller's extra columns, the impact columns, the join, the lateral — and
+    /// ends in one space so a caller appends `WHERE …`.
+    #[test]
+    fn the_row_prefix_joins_the_descriptor_parts_and_ends_in_one_space() {
+        let since = DateTime::parse_from_rfc3339("2026-07-21T00:00:00Z")
+            .expect("a fixed instant")
+            .with_timezone(&Utc);
+        for kind in [EntityKind::Test, EntityKind::Job] {
+            let descriptor = entity(kind);
+            let extra = ", p.root AS project_root";
+            let prefix = row_prefix(kind, since, extra);
+            let sql = prefix.sql();
+            assert!(
+                sql.starts_with(descriptor.select),
+                "the prefix starts with the descriptor's select: {sql}"
+            );
+            let extra_at = sql
+                .find(extra)
+                .expect("the extra columns are in the select list");
+            let impact_at = sql.find(IMPACT_COLUMNS).expect("the impact columns follow");
+            let from_at = sql.find(descriptor.from).expect("then comes the join");
+            assert!(
+                extra_at < impact_at && impact_at < from_at,
+                "the caller's columns come before the impact columns, which come before the \
+                 join: {sql}"
+            );
+            assert!(
+                sql.contains(" LEFT JOIN LATERAL ") && sql.ends_with(" AS impact ON true "),
+                "the lateral is embedded, not named: {sql}"
+            );
+            assert!(
+                !sql.ends_with("  "),
+                "the prefix ends with exactly one space: {sql}"
+            );
+            assert_eq!(
+                prefix.values(),
+                [Value::from(since)].as_slice(),
+                "the window start is the prefix's only bind"
+            );
+        }
+    }
+
+    /// A caller that binds its id into the prefix continues the numbering, and the
+    /// values come back in placeholder order: the window instant, then the id.
+    #[test]
+    fn a_caller_binding_the_id_continues_the_prefix_numbering() {
+        let since = DateTime::parse_from_rfc3339("2026-07-21T00:00:00Z")
+            .expect("a fixed instant")
+            .with_timezone(&Utc);
+        let mut prefix = row_prefix(EntityKind::Test, since, "");
+        let id_placeholder = prefix.bind(Value::from(7_i64));
+        assert_eq!(id_placeholder, "$2");
+        let (sql, values) = prefix.into_parts();
+        let statement = format!("{sql}WHERE t.id = {id_placeholder}");
+        assert!(
+            statement.ends_with("WHERE t.id = $2"),
+            "the id filter the caller appends names the placeholder the bind answered: \
+            {statement}"
+        );
+        assert_eq!(
+            values,
+            [Value::from(since), Value::from(7_i64)].as_slice(),
+            "the window instant comes first, the id second"
+        );
     }
 
     /// The search condition carries its own pattern bind, repeating it in every arm
