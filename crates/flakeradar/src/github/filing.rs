@@ -46,8 +46,8 @@ pub fn filing_gate(settings: &Settings) -> FilingGate {
 /// quotes its own Executions, a Job quotes its history, which the read settings
 /// build from `clock`. Both gates read `clock` for the acknowledgement instant, so
 /// an acknowledged row files nothing. One entry point states the gate, the emptiness
-/// and the finished log once; `test_requests` and `job_requests` keep the two
-/// candidate selections.
+/// and the finished log once; `requests` states the batch once for both entities,
+/// with its two `match` arms holding the candidate selection and what a body reads.
 ///
 /// The report names the entity ids it linked, so the caller can keep the fixed-note
 /// step off a link this same Report created.
@@ -63,10 +63,7 @@ pub async fn file_for(
     if !api.configured() || ids.is_empty() {
         return BatchReport::default();
     }
-    let batch = match kind {
-        EntityKind::Test => Box::pin(test_requests(db, ids, settings, clock)).await,
-        EntityKind::Job => Box::pin(job_requests(db, ids, settings, clock)).await,
-    };
+    let batch = requests(db, kind, ids, settings, clock).await;
     if batch.is_empty() {
         return BatchReport::default();
     }
@@ -75,143 +72,132 @@ pub async fn file_for(
     report
 }
 
-/// The Tests that pass the gate, each with the body its Executions make.
+/// One filing candidate, whichever entity it describes.
 ///
-/// An Execution read that fails costs the body its table, not the filing: the
-/// gate already decided this Test is worth an issue.
-async fn test_requests(
-    db: &(impl ConnectionTrait + TransactionTrait),
-    ids: &[i32],
-    settings: &Settings,
-    clock: &SharedClock,
-) -> Vec<FileRequest> {
-    let candidates = match filing::test_candidates(
-        db,
-        ids,
-        &filing_gate(settings),
-        settings.score_window,
-        clock.now(),
-    )
-    .await
-    {
-        Ok(candidates) => candidates,
-        Err(error) => {
-            tracing::warn!(
-                name: "github.filing.test_candidates_unreadable",
-                error = %error,
-                "GitHub issue filing could not read its Test candidates",
-            );
-            return Vec::new();
-        }
-    };
-    let ids: Vec<i32> = candidates
-        .iter()
-        .map(|candidate| candidate.test.id)
-        .collect();
-    let reopen = reopen_map(db, EntityKind::Test, &ids, settings, clock).await;
-    let mut batch = Vec::new();
-    for candidate in candidates {
-        let recent = match filing::recent_executions(db, candidate.test.id, BODY_EXECUTIONS).await {
-            Ok(recent) => recent,
-            Err(error) => {
-                tracing::warn!(
-                    name: "github.filing.test_executions_unreadable",
-                    error = %error,
-                    "GitHub issue filing could not read a Test's Executions",
-                );
-                Vec::new()
-            }
-        };
-        let title = test_title(&candidate.test.classname, &candidate.test.name);
-        let body = test_issue_body(
-            &candidate.test,
-            &recent,
-            &candidate.repo,
-            &candidate.project,
-            &candidate.root,
-            settings,
-        );
-        batch.push(FileRequest {
-            reopen: reopen.get(&candidate.test.id).copied(),
-            ..FileRequest::new(
-                EntityKind::Test,
-                candidate.test.id,
-                candidate.repo,
-                title,
-                body,
-            )
-        });
-    }
-    batch
+/// `TestCandidate` and `JobCandidate` share only the `repo` field, so this is what
+/// the shared pipeline iterates and the two `match` sites of [`requests`] hold the
+/// rest.
+enum Candidate {
+    Test(filing::TestCandidate),
+    Job(filing::JobCandidate),
 }
 
-/// The github-provider Jobs that pass the gate, each with the body its history makes.
-async fn job_requests(
+impl Candidate {
+    /// The id of the Test or Job the candidate read returned.
+    fn id(&self) -> i32 {
+        match self {
+            Self::Test(candidate) => candidate.test.id,
+            Self::Job(candidate) => candidate.job.id,
+        }
+    }
+
+    /// The Repo's `owner/name` the candidate belongs to.
+    fn repo(&self) -> &str {
+        match self {
+            Self::Test(candidate) => &candidate.repo,
+            Self::Job(candidate) => &candidate.repo,
+        }
+    }
+}
+
+/// The requests one filing batch files, whichever entity it describes.
+///
+/// The steps are stated once: the candidate read, an empty answer when that read
+/// fails, the reopens through [`reopen_map`], then per candidate a history read, a
+/// title, a body and the push. Two `match` sites keep what differs per entity: the
+/// candidate read, and the history a body quotes. A history read that fails costs
+/// the body its table, not the filing: the gate already decided this row is worth
+/// an issue.
+async fn requests(
     db: &(impl ConnectionTrait + TransactionTrait),
+    kind: EntityKind,
     ids: &[i32],
     settings: &Settings,
     clock: &SharedClock,
 ) -> Vec<FileRequest> {
-    let candidates = match filing::job_candidates(
-        db,
-        ids,
-        &filing_gate(settings),
-        settings.score_window,
-        clock.now(),
-    )
-    .await
-    {
-        Ok(candidates) => candidates,
-        Err(error) => {
-            tracing::warn!(
-                name: "github.filing.job_candidates_unreadable",
-                error = %error,
-                "GitHub issue filing could not read its Job candidates",
-            );
-            return Vec::new();
-        }
-    };
-    let ids: Vec<i32> = candidates
-        .iter()
-        .map(|candidate| candidate.job.id)
-        .collect();
-    let reopen = reopen_map(db, EntityKind::Job, &ids, settings, clock).await;
-    let mut batch = Vec::new();
-    for candidate in candidates {
-        let history = match get_job(
-            db,
-            i64::from(candidate.job.id),
-            &settings.reads(std::sync::Arc::clone(clock)),
-            BODY_EXECUTIONS,
-        )
-        .await
-        {
-            Ok(history) => history,
+    let gate = filing_gate(settings);
+    let window = settings.score_window;
+    let now = clock.now();
+    let candidates: Vec<Candidate> = match kind {
+        EntityKind::Test => match filing::test_candidates(db, ids, &gate, window, now).await {
+            Ok(candidates) => candidates.into_iter().map(Candidate::Test).collect(),
             Err(error) => {
                 tracing::warn!(
-                    name: "github.filing.job_executions_unreadable",
+                    name: "github.filing.test_candidates_unreadable",
                     error = %error,
-                    repo = %candidate.repo,
-                    entity_id = candidate.job.id,
-                    "GitHub issue filing could not read a Job's Executions"
+                    "GitHub issue filing could not read its Test candidates",
                 );
-                None
+                return Vec::new();
+            }
+        },
+        EntityKind::Job => match filing::job_candidates(db, ids, &gate, window, now).await {
+            Ok(candidates) => candidates.into_iter().map(Candidate::Job).collect(),
+            Err(error) => {
+                tracing::warn!(
+                    name: "github.filing.job_candidates_unreadable",
+                    error = %error,
+                    "GitHub issue filing could not read its Job candidates",
+                );
+                return Vec::new();
+            }
+        },
+    };
+    let ids: Vec<i32> = candidates.iter().map(Candidate::id).collect();
+    let reopen = reopen_map(db, kind, &ids, settings, clock).await;
+    let mut batch = Vec::new();
+    for candidate in candidates {
+        let (title, body) = match &candidate {
+            Candidate::Test(c) => {
+                let read = filing::recent_executions(db, c.test.id, BODY_EXECUTIONS).await;
+                let recent = match read {
+                    Ok(recent) => recent,
+                    Err(error) => {
+                        tracing::warn!(
+                            name: "github.filing.test_executions_unreadable",
+                            error = %error,
+                            "GitHub issue filing could not read a Test's Executions",
+                        );
+                        Vec::new()
+                    }
+                };
+                (
+                    test_title(&c.test.classname, &c.test.name),
+                    test_issue_body(&c.test, &recent, &c.repo, &c.project, &c.root, settings),
+                )
+            }
+            Candidate::Job(c) => {
+                let read = get_job(
+                    db,
+                    i64::from(c.job.id),
+                    &settings.reads(std::sync::Arc::clone(clock)),
+                    BODY_EXECUTIONS,
+                )
+                .await;
+                let history = match read {
+                    Ok(history) => history,
+                    Err(error) => {
+                        tracing::warn!(
+                            name: "github.filing.job_executions_unreadable",
+                            error = %error,
+                            repo = %c.repo,
+                            entity_id = c.job.id,
+                            "GitHub issue filing could not read a Job's Executions"
+                        );
+                        None
+                    }
+                };
+                (
+                    job_title(&c.pipeline, &c.job.name),
+                    job_issue_body(&c.job, &c.pipeline, &c.repo, history.as_ref(), settings),
+                )
             }
         };
-        let title = job_title(&candidate.pipeline, &candidate.job.name);
-        let body = job_issue_body(
-            &candidate.job,
-            &candidate.pipeline,
-            &candidate.repo,
-            history.as_ref(),
-            settings,
-        );
         batch.push(FileRequest {
-            reopen: reopen.get(&candidate.job.id).copied(),
+            reopen: reopen.get(&candidate.id()).copied(),
             ..FileRequest::new(
-                EntityKind::Job,
-                candidate.job.id,
-                candidate.repo,
+                kind,
+                candidate.id(),
+                candidate.repo().to_owned(),
                 title,
                 body,
             )
