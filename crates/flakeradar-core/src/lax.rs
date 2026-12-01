@@ -14,7 +14,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::dto::lax_bool::{self, Refusal};
 use crate::dto::{LocSegment, ValidationIssue};
-use crate::py::strip_wire_whitespace;
+use crate::text::strip_wire_whitespace;
 
 /// `2^63`, the first whole number above `i64::MAX`.
 ///

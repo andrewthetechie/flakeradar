@@ -7,8 +7,7 @@
 //! Every write is `flakeradar_db`'s — the two accepts, the manual retry and the
 //! dismiss in `report_intake` — and this module validates, normalizes and maps
 //! the answers.
-//! The bodies, status codes and `detail` texts are the wire contract `tests/parity`
-//! replays.
+//! The bodies, status codes and `detail` texts are the wire contract.
 
 // Rust guideline compliant 2026-07-21
 
@@ -26,7 +25,7 @@ use flakeradar_core::{
     dto::ReportOut, dto::ReportSummaryOut, dto::ValidationIssue, dto::ci_run_attempt_too_large,
     dto::pipeline_body, dto::read_ci_run_attempt, identity::normalize_project,
     identity::normalize_repo, identity::normalize_root, lax, model::ReportStatus,
-    parsing::ParseError, parsing::classify_report, py::strip_wire_whitespace,
+    parsing::ParseError, parsing::classify_report, text::strip_wire_whitespace,
 };
 use flakeradar_db::list_reports as report_queue;
 use flakeradar_db::{
@@ -76,8 +75,8 @@ const DEFAULT_REPORT_LIMIT: i64 = 50;
 
 /// The most Reports one list request returns.
 ///
-/// A request above it is refused with the recorded 422 rather than answered with
-/// a body of unbounded size, and a Report row carries its whole JUnit payload, so
+/// A request above it is refused with a 422 rather than answered with a body of
+/// unbounded size, and a Report row carries its whole JUnit payload, so
 /// a page of 200 is already a large answer. Raising it multiplies the largest
 /// response the database builds; lowering it refuses a page the frontend can ask
 /// for.

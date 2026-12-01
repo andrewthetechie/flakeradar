@@ -1,0 +1,3 @@
+{
+  "error": "Not a valid JUnit XML report: testcase time 'abc' is not a number"
+}

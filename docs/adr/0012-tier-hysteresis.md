@@ -74,6 +74,14 @@ difference `tier-hysteresis` (`tests/parity/allowed-differences.json`). Moving e
 SQL comparison to the column is the follow-up, and until it lands the dashboards
 read the tier honestly but filter it approximately.
 
+**Update (2026-12-01):** The gap is closed. The leaderboard's tier filter, the
+summary counts, the new-flaky count, the category counts and the `/metrics`
+gauges each read the flaky state from `flaky_since` instead of comparing the
+score with the Flake threshold. `crates/flakeradar-db/src/tier.rs` states those
+comparisons once, so a filtered list and the `tier` field of a row cannot
+disagree inside the band. The parity replay and its allowed differences are
+removed.
+
 ## Considered Options
 
 - **Deriving the state from Score history**: rejected. The history is daily and

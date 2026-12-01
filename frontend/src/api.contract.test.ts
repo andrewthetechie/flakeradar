@@ -1,7 +1,7 @@
 // The contract between the Rust answers and the hand-written TypeScript wire shapes:
 // for every answer interface of `api.ts`, the property names must equal the `properties`
 // keys of its schema in the recorded document (`openapi.json`, written by
-// `crates/flakeradar/tests/wire.rs`). Names only: property types are not compared, and
+// `crates/flakeradar/tests/contract.rs`). Names only: property types are not compared, and
 // the TypeScript stays hand-written.
 import { describe, expect, it } from "vitest";
 import * as ts from "typescript";

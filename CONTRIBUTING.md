@@ -76,11 +76,30 @@ when either total is below the baseline `main` last uploaded as the
 change. A total below the baseline is a failure only when the PR also leaves more
 lines or branches uncovered than the baseline did, so a refactor that deletes
 covered code lowers the percentage without failing: the suite still covers every
-line and branch the PR left. Never lower a floor, and never add a scenario,
-allowance, `#[ignore]` or `coverage(off)` to make a gate pass.
+line and branch the PR left. Never lower a floor, and never add an `#[ignore]`
+or a `coverage(off)` to make a gate pass.
 
 `#[cfg_attr(coverage_nightly, coverage(off))]` is limited to code a test
 process cannot run (the process edge in `main.rs`, signal wiring).
+
+### Snapshots
+
+Some tests compare a whole answer with a committed file, so that a change to a
+published contract shows up in review:
+
+| Test | Files |
+| --- | --- |
+| `crates/flakeradar/tests/contract.rs` | the OpenAPI document in `frontend/openapi.json`, which `frontend/src/api.contract.test.ts` checks the dashboard's wire shapes against, and the MCP `initialize` and `tools/list` answers under `crates/flakeradar/tests/fixtures/` |
+| `crates/flakeradar-core/tests/junit_corpus.rs` | what the parser answers for each report in `crates/flakeradar-core/tests/fixtures/junit/`, with each Test fingerprint and Failure category |
+
+After an intended change, rewrite the files and review the diff:
+
+```bash
+FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(junit_corpus)'
+```
+
+To add a parser case, put the report under `fixtures/junit/` and run the same
+command.
 
 ### Frontend coverage
 
@@ -154,8 +173,8 @@ sea-orm-cli generate entity \
    regenerates the entities from a migrated database and fails on a diff, so a
    schema change that the entities do not reflect cannot land.
 
-Constraint and index names are part of the schema contract: the baseline keeps
-the names the 0.1.x database used, and a new migration keeps that convention.
+Constraint and index names are part of the schema: a new migration keeps the
+naming convention of the baseline.
 
 ## Dependency updates
 
@@ -198,14 +217,14 @@ To force a cycle, run the `Renovate` workflow from the Actions tab; set its
 crates/
   flakeradar-core/        pure logic and DTOs: no database, no network
     parsing.rs            JUnit parsing: identity, Location, Failure details, retries
-    identity.rs           the Test fingerprint (byte-identical to 0.1.x)
-    scoring.rs            flip score and same-SHA proof
+    identity.rs           the Test fingerprint, which must stay stable
+    scoring.rs            flip score, same-SHA proof and score rounding
     classify.rs           Failure category rules
     notify.rs             render a Notification from a Tier change
     dto.rs                every request and response body, with utoipa schemas
-    py.rs, helpers.rs     the Python string/cap/round rules behaviour depends on
+    text.rs, helpers.rs   the string and cap rules behaviour depends on
   flakeradar-db/          baseline migration, entities, queries, processing
-    migration.rs          the baseline SQL and the old-database refusal
+    migration.rs          the migration set and the foreign-database refusal
     report_intake.rs      queue a Report, duplicate detection, the queue reads
     processing.rs         one Report -> one Run (or Job executions), rescoring
     attribution.rs        explained vs unexplained Job failures
@@ -231,20 +250,8 @@ crates/
     assets.rs             the embedded dashboard (rust-embed)
     settings.rs, cli.rs   every FLAKERADAR_* setting, and the command line
 frontend/   React 18 + Vite + TypeScript, Vitest; embedded at build time
-tests/parity/  the recorded Python corpus: scenarios, goldens, the JUnit corpus
 samples/    CI snippets and a demo-data simulator
 ```
-
-How the 0.1.x modules map onto it: `app/routers/*` became
-`crates/flakeradar/src/routes/*` with the queries in `flakeradar-db`'s `reads.rs`;
-`app/queries.py` (the read services REST and MCP shared) became `reads.rs`, and
-`mcp/` calls it rather than the routes; `app/processing.py`, `attribution.py`,
-`score_history.py`, `retention.py` and `issue_links.py` moved to the same-named
-`flakeradar-db` modules; `app/parsing.py`, `classify.py`, `scoring.py` and
-`notify.py` became `flakeradar-core` modules; `app/worker.py`,
-`github_integration.py` and `notify.py`'s delivery became `worker.rs`,
-`github/` and `github_worker.rs`, and `webhooks.rs`; `app/config.py` became
-`settings.rs`.
 
 ## Building with the embedded frontend
 

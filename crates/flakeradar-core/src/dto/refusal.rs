@@ -14,7 +14,7 @@ use utoipa::ToSchema;
 
 use crate::identity::IdentityError;
 use crate::lax;
-use crate::py::strip_wire_whitespace;
+use crate::text::strip_wire_whitespace;
 
 use super::request::ATTEMPT_MAX;
 

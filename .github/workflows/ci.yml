@@ -71,8 +71,7 @@ jobs:
 
       - name: Run tests (cargo nextest)
         # --profile ci activates [profile.ci] (retries, flaky handling) and writes
-        # the JUnit report to target/nextest/ci/junit.xml. The workspace has tests
-        # from task 03 on, so an empty run is a failure, not a pass.
+        # the JUnit report to target/nextest/ci/junit.xml.
         run: cargo nextest run --all-features --profile ci
 
       - name: Run doctests (cargo test --doc)
@@ -771,8 +770,7 @@ jobs:
 
   # Paths the five-target matrix depends on. The matrix is the slowest thing CI
   # runs, so a PR that touches none of these does not pay for it; every push to
-  # the rewrite branch and to main builds it regardless (see the `if` on the
-  # matrix). `dorny/paths-filter` is what writers-app uses for the same reason.
+  # main builds it regardless (see the `if` on the matrix).
   changes:
     name: Changed paths
     runs-on: ubuntu-26.04
@@ -801,7 +799,6 @@ jobs:
               - '.config/**'
               - 'frontend/**'
               - 'scripts/**'
-              - 'tests/parity/**'
               - 'actions/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
@@ -844,8 +841,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The dashboard in a browser. Nothing else in CI ever opened one, so tasks 09,
-  # 12, 22 and 25 each recorded the browser check as unverified; these two jobs
+  # The dashboard in a browser. Nothing else in CI opens one, so these two jobs
   # are what keeps it working, and both are required for the PR. They reuse the
   # `frontend-dist` artifact rather than building Vite twice, and they run under
   # the same `changes` filter that already names `crates/**` and `frontend/**`,

@@ -24,7 +24,7 @@ use flakeradar_core::{
 
 /// Every corpus file, sorted so a failure names a stable file.
 fn corpus() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/junit");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/junit");
     let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
         .unwrap_or_else(|error| panic!("cannot list {}: {error}", dir.display()))
         .map(|entry| entry.expect("the directory is readable").path())

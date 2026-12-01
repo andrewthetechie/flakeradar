@@ -4,8 +4,7 @@ version = 1
 # only when FLAKERADAR_TEST_DATABASE_URL is unset. The sandbox has no Docker, so
 # the suite is pointed at a server on localhost instead: the image's own
 # PostgreSQL where it carries one, and the server .fabro/setup.sh installs
-# otherwise. SQLx reads a plain `postgresql://` URL; the driver suffix Python
-# needed is not part of it.
+# otherwise.
 [env]
 FLAKERADAR_TEST_DATABASE_URL = "postgresql://test:test@localhost:5432/test"
 

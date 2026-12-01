@@ -37,7 +37,7 @@ use sha1::{Digest as _, Sha1};
 use crate::classify::{FailureCategory, classify_failure};
 use crate::encodings::{Rule, Utf16Order, rule_for};
 use crate::model::ExecutionStatus;
-use crate::py::{cap, py_splitlines, strip_wire_whitespace};
+use crate::text::{cap, split_wire_lines, strip_wire_whitespace};
 use crate::types::Fingerprint;
 
 /// The longest Failure message kept, in code points.
@@ -1464,7 +1464,7 @@ fn first_line(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    py_splitlines(text)
+    split_wire_lines(text)
         .first()
         .map_or_else(String::new, |line| strip_wire_whitespace(line).to_owned())
 }

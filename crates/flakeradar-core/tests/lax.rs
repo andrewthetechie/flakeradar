@@ -1,6 +1,6 @@
 //! The lax readings a request body's values get, one value at a time.
 //!
-//! Every expected `type`, `loc` and accepted spelling is a recorded answer:
+//! Every expected `type`, `loc` and accepted spelling is part of the wire:
 //! `"1_0"` is 10, `1e300` is `int_parsing_size`, `false` as a boolean is `false`,
 //! and a date alone is that day's midnight.
 
@@ -9,7 +9,7 @@
 #![expect(
     clippy::expect_used,
     clippy::panic,
-    reason = "a test fails loudly when a reading is not the recorded one"
+    reason = "a test fails loudly when a reading is not the expected one"
 )]
 
 use chrono::{DateTime, TimeZone as _, Utc};

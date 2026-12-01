@@ -7,15 +7,15 @@ use flakeradar_core::model::EntityKind;
 /// Everything the database layer can fail with.
 ///
 /// Callers branch on the kind: the binary refuses to start on
-/// [`DbError::LegacyDatabase`], and a bad setting is reported before any
+/// [`DbError::ForeignDatabase`], and a bad setting is reported before any
 /// connection is opened.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DbError {
     /// The configured database URL is not a PostgreSQL URL.
     #[error(
-        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL \
-         (postgresql+asyncpg://user:pass@host:5432/db)"
+        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL starting postgresql:// or \
+         postgres:// (postgresql://user:pass@host:5432/db)"
     )]
     NotPostgres,
     /// The configured database URL is not a URL the driver can parse.
@@ -35,14 +35,13 @@ pub enum DbError {
         /// The rejected value, printed as it was given.
         value: String,
     },
-    /// The database holds tables from an older FlakeRadar.
+    /// The database holds `FlakeRadar` table names that this server did not create.
     #[error(
-        "this database was not created by FlakeRadar 0.2 or later: {detail}. \
-         FlakeRadar 0.2 needs a fresh database; see the cutover notes in the README"
+        "this database was not created by FlakeRadar: {detail}. \
+         Point FLAKERADAR_DATABASE_URL at an empty database"
     )]
-    LegacyDatabase {
-        /// What was found: an Alembic version table, or app tables with no
-        /// `seaql_migrations` table next to them.
+    ForeignDatabase {
+        /// The table that was found with no `seaql_migrations` table beside it.
         detail: String,
     },
     /// A leaderboard page whose `OFFSET` would not fit an `i64`.

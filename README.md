@@ -125,7 +125,7 @@ has the full guide:
 
 | Guide | Contents |
 |---|---|
-| [Deploy FlakeRadar](docs/deployment.md) | Docker Compose, the release binary, building from source, replicas, upgrading from 0.1.x. |
+| [Deploy FlakeRadar](docs/deployment.md) | Docker Compose, the release binary, building from source, replicas. |
 | [Configuration](docs/configuration.md) | Each `FLAKERADAR_` setting and its default, and logging. |
 | [Monitoring](docs/monitoring.md) | Health checks and Prometheus metrics. |
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
@@ -134,12 +134,6 @@ has the full guide:
 | [Notifications](docs/notifications.md) | Slack and webhook messages when a test or job becomes flaky or recovers. |
 | [MCP server for agents](docs/mcp.md) | Connecting an AI agent, and the tools it can use. |
 | [API reference](docs/api.md) | Each HTTP endpoint. |
-
-## Upgrading from 0.1.x
-
-FlakeRadar 0.1.x was a Python server. 0.2 is a fresh install with no data
-migration, and it does not start on a database that 0.1.x created. Read
-[Upgrading from 0.1.x](docs/deployment.md#upgrading-from-01x) for more info.
 
 ## Development
 

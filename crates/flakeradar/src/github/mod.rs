@@ -143,8 +143,7 @@ pub struct GithubSettings {
 /// selects.
 ///
 /// A store that failed ends the whole outcome: the issue it created stays open,
-/// and neither the Job filing nor a note batch runs after it, which is what the
-/// reference's propagating exception does.
+/// and neither the Job filing nor a note batch runs after it.
 pub async fn on_report_processed(
     db: &(impl ConnectionTrait + TransactionTrait),
     outcome: &ProcessOutcome,

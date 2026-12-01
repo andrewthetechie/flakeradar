@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::py::strip_wire_whitespace;
+use crate::text::strip_wire_whitespace;
 
 /// The Project name used when a Report names none.
 pub const DEFAULT_PROJECT: &str = "default";

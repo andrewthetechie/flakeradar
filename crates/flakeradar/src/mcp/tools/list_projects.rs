@@ -1,7 +1,8 @@
 //! The `list_projects` tool: the Projects of one Repo.
 //!
 //! The name, title, description, argument schema and annotations are the wire
-//! contract `tests/parity` replays, so they stay literals here.
+//! contract that the `tools/list` snapshot of `tests/contract.rs` pins, so they stay
+//! literals here.
 
 // Rust guideline compliant 2026-07-21
 
