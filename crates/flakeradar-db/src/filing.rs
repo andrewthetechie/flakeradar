@@ -24,6 +24,7 @@ use crate::acknowledge::lapsed_condition;
 use crate::attribution::{int_array, test_window_ids_overall_sql, unexplained_failure_counts};
 use crate::batching::chunks;
 use crate::error::DbError;
+use crate::issue_links::{fix_unnoted, unlinked};
 use crate::sql::{Fragment, execution_status, fingerprint, get, rows, score};
 
 /// The gate every fileable row must pass, as one value.
@@ -261,6 +262,7 @@ pub async fn test_candidates(
             None => String::new(),
         };
         let ack = format!(" AND {}", binds.embed(lapsed_condition("t", now)));
+        let unlinked = unlinked("t");
         // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
         // a score, not a tier. A row whose tier is merely suspect files nothing,
         // so `flaky_since` is not what this query reads.
@@ -269,7 +271,7 @@ pub async fn test_candidates(
              FROM test_cases t JOIN projects p ON p.id = t.project_id \
              JOIN repos r ON r.id = p.repo_id \
              WHERE t.id = ANY({ids}::INTEGER[]) AND t.flakiness_score >= {min_score} \
-               AND t.confirmed_flake_count >= {proven} AND t.github_issue_number IS NULL{fixed}{ack} \
+               AND t.confirmed_flake_count >= {proven} AND {unlinked}{fixed}{ack} \
              ORDER BY t.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
@@ -329,6 +331,7 @@ pub async fn job_candidates(
             None => String::new(),
         };
         let ack = format!(" AND {}", binds.embed(lapsed_condition("j", now)));
+        let unlinked = unlinked("j");
         // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
         // a score, not a tier. A Job whose tier is merely suspect files nothing,
         // so `flaky_since` is not what this query reads.
@@ -338,7 +341,7 @@ pub async fn job_candidates(
              JOIN repos r ON r.id = p.repo_id \
              WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github' \
                AND j.flakiness_score >= {min_score} AND j.confirmed_flake_count >= {proven} \
-               AND j.github_issue_number IS NULL{fixed}{ack} \
+               AND {unlinked}{fixed}{ack} \
              ORDER BY j.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
@@ -383,35 +386,38 @@ pub struct NoteCandidate {
     pub number: i32,
 }
 
-/// The fixed-note selection, per entity: both statements name their columns the
-/// same way (`id`, `number`, `clean_streak`, `flakiness_score`, `repo_name`,
+/// The fixed-note selection for one entity: both statements name their columns
+/// the same way (`id`, `number`, `clean_streak`, `flakiness_score`, `repo_name`,
 /// `default_branch`), so [`note_candidates`] reads either with one mapper.
 ///
 /// A Job is selected only from a github-provider Pipeline, because a Job of
 /// another provider has no issue to note.
-const NOTE_CANDIDATES: [(EntityKind, &str); 2] = [
-    (
-        EntityKind::Test,
-        "SELECT t.id AS id, t.github_issue_number AS number, t.clean_streak, \
-                t.flakiness_score, r.name AS repo_name, r.default_branch \
-           FROM test_cases t JOIN projects p ON p.id = t.project_id \
-           JOIN repos r ON r.id = p.repo_id \
-          WHERE t.id = ANY($1::INTEGER[]) AND t.github_issue_number IS NOT NULL \
-            AND t.github_issue_fixed_noted_at IS NULL AND t.github_issue_closed IS FALSE \
-            AND t.clean_streak >= $2 ORDER BY t.id",
-    ),
-    (
-        EntityKind::Job,
-        "SELECT j.id AS id, j.github_issue_number AS number, j.clean_streak, \
-                j.flakiness_score, r.name AS repo_name, r.default_branch \
-           FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
-           JOIN repos r ON r.id = p.repo_id \
-          WHERE j.id = ANY($1::INTEGER[]) AND p.provider = 'github' \
-            AND j.github_issue_number IS NOT NULL \
-            AND j.github_issue_fixed_noted_at IS NULL AND j.github_issue_closed IS FALSE \
-            AND j.clean_streak >= $2 ORDER BY j.id",
-    ),
-];
+fn note_statement(kind: EntityKind) -> String {
+    match kind {
+        EntityKind::Test => {
+            let fix = fix_unnoted("t");
+            format!(
+                "SELECT t.id AS id, t.github_issue_number AS number, t.clean_streak, \
+                 t.flakiness_score, r.name AS repo_name, r.default_branch \
+                 FROM test_cases t JOIN projects p ON p.id = t.project_id \
+                 JOIN repos r ON r.id = p.repo_id \
+                 WHERE t.id = ANY($1::INTEGER[]) AND {fix} \
+                 AND t.clean_streak >= $2 ORDER BY t.id"
+            )
+        }
+        EntityKind::Job => {
+            let fix = fix_unnoted("j");
+            format!(
+                "SELECT j.id AS id, j.github_issue_number AS number, j.clean_streak, \
+                 j.flakiness_score, r.name AS repo_name, r.default_branch \
+                 FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
+                 JOIN repos r ON r.id = p.repo_id \
+                 WHERE j.id = ANY($1::INTEGER[]) AND p.provider = 'github' AND {fix} \
+                 AND j.clean_streak >= $2 ORDER BY j.id"
+            )
+        }
+    }
+}
 
 /// The linked rows of `kind` at the note threshold whose fix has not been noted yet.
 ///
@@ -428,14 +434,12 @@ pub async fn note_candidates(
     ids: &[i32],
     fixed_streak: i64,
 ) -> Result<Vec<NoteCandidate>, DbError> {
-    let (_, sql) = NOTE_CANDIDATES
-        .into_iter()
-        .find(|(entity, _)| *entity == kind)
-        .unwrap_or(NOTE_CANDIDATES[0]);
+    let sql = note_statement(kind);
     let threshold = i32::try_from(fixed_streak).unwrap_or(i32::MAX);
     let mut candidates = Vec::new();
     for chunk in chunks(ids) {
-        for row in rows(db, sql, vec![int_array(chunk), Value::from(threshold)]).await? {
+        let values = vec![int_array(chunk), Value::from(threshold)];
+        for row in rows(db, sql.as_str(), values).await? {
             candidates.push(NoteCandidate {
                 target: kind,
                 entity_id: get(&row, "id")?,

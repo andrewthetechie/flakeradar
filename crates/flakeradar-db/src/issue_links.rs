@@ -14,7 +14,9 @@
 //! The rescore owns the streaks, but one of their effects lands on a column this
 //! module owns: a batch carries the fixed-note reset as a flag, and applies it
 //! through the `SET` item this module hands it, [`fixed_note_reset`]. That keeps
-//! the statement for the reset with the columns it writes.
+//! the statement for the reset with the columns it writes. The module likewise
+//! answers the filing gate's [`unlinked`] and the fixed-note gate's
+//! [`fix_unnoted`], so no caller spells either condition over its own alias.
 //!
 //! The rules live in the engines, once for both targets; only an intended
 //! per-target difference is `github_provider_only` (a Job may link an issue only
@@ -508,6 +510,31 @@ pub fn fixed_note_reset(alias: &str) -> String {
     format!(
         "github_issue_fixed_noted_at = CASE WHEN v.reset_note THEN NULL \
          ELSE {alias}.github_issue_fixed_noted_at END"
+    )
+}
+
+/// The filing gate's link condition, as one `WHERE` clause for `alias`'s table.
+///
+/// The filing gate asks it for `t` and for `j`: a row that already carries a
+/// link files nothing, because the number it would file is the one stored here.
+/// The alias qualifies the columns because the statement joins the linkable
+/// table to its Pipeline or Project.
+#[must_use]
+pub(crate) fn unlinked(alias: &str) -> String {
+    format!("{alias}.github_issue_number IS NULL")
+}
+
+/// The fixed-note gate's link condition, as one `WHERE` clause for `alias`'s table.
+///
+/// The fixed-note gate asks it for `t` and for `j`: only a row that is linked,
+/// whose fix has not been noted yet, and whose issue is still open has a note to
+/// write. The alias qualifies the columns for the same reason as [`unlinked`].
+#[must_use]
+pub(crate) fn fix_unnoted(alias: &str) -> String {
+    format!(
+        "{alias}.github_issue_number IS NOT NULL AND \
+         {alias}.github_issue_fixed_noted_at IS NULL AND \
+         {alias}.github_issue_closed IS FALSE"
     )
 }
 
