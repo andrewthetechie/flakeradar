@@ -1,11 +1,11 @@
 // The row builders' own test: it pins that each answers every property of its
-// interface (31 for TestCase, 21 for Job) and that an override wins.
+// interface (33 for TestCase, 21 for Job) and that an override wins.
 import { describe, expect, it } from "vitest";
 import { aJob, aTest } from "./fixtures";
 
 describe("row fixtures", () => {
-  it("aTest answers all 31 properties of TestCase", () => {
-    expect(Object.keys(aTest()).length).toBe(31);
+  it("aTest answers all 33 properties of TestCase", () => {
+    expect(Object.keys(aTest()).length).toBe(33);
   });
 
   it("aTest applies an override over the neutral value", () => {
