@@ -211,9 +211,7 @@ mod tests {
 
     use sea_orm::ConnectOptions;
 
-    use super::{
-        ACQUIRE_TIMEOUT, DbError, DbSettings, apply_shared, is_postgres_url, redact, shared_options,
-    };
+    use super::{ACQUIRE_TIMEOUT, DbError, DbSettings, apply_shared, redact, shared_options};
 
     #[test]
     fn a_pool_waits_five_seconds_for_a_connection_and_no_longer() {
@@ -236,23 +234,6 @@ mod tests {
             log::LevelFilter::Debug,
             "statement logging sits at debug so the default log stays readable"
         );
-    }
-
-    #[test]
-    fn accepts_every_documented_postgres_url() {
-        assert!(is_postgres_url("postgresql://u:p@h:5432/d"));
-        assert!(is_postgres_url("postgres://u:p@h:5432/d"));
-    }
-
-    #[test]
-    fn refuses_other_schemes() {
-        assert!(!is_postgres_url("sqlite:///./x.db"));
-        assert!(!is_postgres_url("postgresql+psycopg://u:p@h:5432/d"));
-        assert!(!is_postgres_url(""));
-        assert!(matches!(
-            shared_options("sqlite:///./x.db", DbSettings::default()),
-            Err(DbError::NotPostgres)
-        ));
     }
 
     #[test]

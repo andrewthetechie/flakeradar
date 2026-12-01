@@ -1,0 +1,63 @@
+//! Settings read from `FLAKERADAR_*` variables, through the public reader.
+//!
+//! Rules that need the private parsing helpers stay in the module's own tests.
+//! What a deployment can observe from its variables alone is checked here.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when the settings answer something else"
+)]
+
+use std::collections::BTreeMap;
+
+use flakeradar::settings::{Settings, SettingsError};
+use flakeradar_core::notify::WebhookFormat;
+
+/// The settings `pairs` give, or why they are refused.
+fn read(pairs: &[(&str, &str)]) -> Result<Settings, SettingsError> {
+    let values: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    Settings::from_map(&values)
+}
+
+#[test]
+fn each_webhook_format_name_selects_its_format() {
+    for (name, format) in [
+        ("json", WebhookFormat::Json),
+        ("slack", WebhookFormat::Slack),
+    ] {
+        let settings = read(&[("FLAKERADAR_WEBHOOK_FORMAT", name)]).expect(name);
+        assert_eq!(settings.webhook_format, format, "{name}");
+    }
+}
+
+#[test]
+fn a_postgres_url_is_accepted_with_either_scheme() {
+    for url in ["postgresql://u:p@h:5432/d", "postgres://u:p@h:5432/d"] {
+        let settings = read(&[("FLAKERADAR_DATABASE_URL", url)]).expect(url);
+        assert_eq!(settings.database_url.expose(), url);
+    }
+}
+
+#[test]
+fn any_other_database_url_is_refused_with_the_documented_text() {
+    for url in [
+        "sqlite:///x.db",
+        "postgresql+asyncpg://u:p@h:5432/d",
+        "postgresql+psycopg://u:p@h:5432/d",
+        "",
+    ] {
+        let error = read(&[("FLAKERADAR_DATABASE_URL", url)]).expect_err(url);
+        assert!(matches!(error, SettingsError::NotPostgres), "{url:?}");
+        assert_eq!(
+            error.to_string(),
+            "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL starting postgresql:// or \
+             postgres:// (postgresql://user:pass@host:5432/db)",
+            "{url:?}"
+        );
+    }
+}

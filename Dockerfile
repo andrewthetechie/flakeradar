@@ -31,8 +31,8 @@ COPY --from=builder /src/target/release/flakeradar /flakeradar
 # everything else binds loopback until its operator says otherwise.
 ENV FLAKERADAR_HOST=0.0.0.0
 EXPOSE 8000
-# The probe is the binary itself, which the image has and the reference's slim
-# image did not have a client for. The start period covers the migration.
+# The probe is the binary itself, so the image needs no HTTP client. The start
+# period covers the migration.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
   CMD ["/flakeradar", "healthcheck"]
 ENTRYPOINT ["/flakeradar"]

@@ -27,6 +27,10 @@ use flakeradar_core::{
 use serde_json::{Value, json};
 
 /// Set to exactly `1`, the test writes the expected files instead of reading them.
+///
+/// The same variable as `flakeradar_test_support::RECORD_VARIABLE`. This crate
+/// does not depend on the test-support crate, which would build the whole server
+/// for its tests, so it repeats the variable and the compare-or-record step.
 const RECORD_VARIABLE: &str = "FLAKERADAR_RECORD_SNAPSHOTS";
 
 /// Both values the upload's `line_base` takes, so a parser that ignored it fails.
@@ -117,7 +121,8 @@ fn every_corpus_report_parses_to_its_expected_answer() {
             assert_eq!(
                 actual,
                 expected,
-                "{}: the parser's answer changed",
+                "{}: the parser's answer changed. Rewrite it with {RECORD_VARIABLE}=1 and \
+                 review the diff.",
                 path.display()
             );
         }

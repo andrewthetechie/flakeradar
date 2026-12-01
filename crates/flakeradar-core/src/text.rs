@@ -1,11 +1,10 @@
-//! The string, truncation and rounding rules the rest of the workspace shares.
+//! The string and truncation rules the rest of the workspace shares.
 //!
 //! Trimming, splitting and capping text looks obvious until a report carries a
 //! NEL, an information separator or a combining mark: the wire rules are not
-//! `char::is_whitespace` and not `str::lines`, and a score rounds to four
-//! decimals half to even. Each rule lives here once rather than being spelled
-//! again at each call site, so a Failure message reads the same wherever it is
-//! capped.
+//! `char::is_whitespace` and not `str::lines`. Each rule lives here once rather
+//! than being spelled again at each call site, so a Failure message reads the
+//! same wherever it is capped.
 
 // Rust guideline compliant 2026-07-21
 
@@ -108,26 +107,4 @@ pub fn cap(text: &str, limit: usize) -> String {
     let mut capped: String = text.chars().take(keep).collect();
     capped.push_str(TRUNCATION_MARKER);
     capped
-}
-
-/// Rounds a score to four decimals, half to even.
-///
-/// A double's exact binary value is what rounds, and a true tie goes to the even
-/// digit, so `0.12345` is `0.1235` and `0.29995` is `0.2999`. Multiplying by
-/// 10 000 and rounding would answer differently on those ties. Fixed-precision
-/// formatting uses the same exact, ties-to-even conversion, so formatting to
-/// four decimals and parsing back is the rule.
-///
-/// # Examples
-///
-/// ```
-/// assert_eq!(flakeradar_core::text::round4(0.03125), 0.0312);
-/// assert_eq!(flakeradar_core::text::round4(0.09375), 0.0938);
-/// ```
-#[must_use]
-pub fn round4(value: f64) -> f64 {
-    if !value.is_finite() {
-        return value;
-    }
-    format!("{value:.4}").parse::<f64>().unwrap_or(value)
 }

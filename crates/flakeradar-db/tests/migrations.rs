@@ -445,15 +445,14 @@ async fn concurrent_migration_runs_apply_the_baseline_once() {
 
 #[tokio::test]
 async fn app_tables_without_a_migration_table_are_refused() {
-    let db = TestDb::empty().await.expect("an empty test database");
-    db.connection()
-        .execute_unprepared("CREATE TABLE repos (id integer NOT NULL)")
-        .await
-        .expect("an app table is created");
+    let db = TestDb::foreign().await.expect("a foreign test database");
 
     let error = run_migrations(db.connection())
         .await
         .expect_err("a database with app tables and no migration table is refused");
+    let message = error.to_string();
+    assert!(message.contains("not created by FlakeRadar"), "{message}");
+    assert!(message.contains("an empty database"), "{message}");
     assert!(
         the_refusal_message(error).contains("repos"),
         "the detail names the table"
@@ -481,22 +480,6 @@ async fn unrelated_tables_do_not_make_a_database_foreign() {
         .await
         .expect("a database with no app table is migrated");
     assert_eq!(app_tables(db.connection()).await, APP_TABLES);
-}
-
-#[tokio::test]
-async fn the_refusal_says_to_use_an_empty_database() {
-    let db = TestDb::empty().await.expect("an empty test database");
-    db.connection()
-        .execute_unprepared("CREATE TABLE repos (id integer NOT NULL)")
-        .await
-        .expect("an app table is created");
-
-    let message = run_migrations(db.connection())
-        .await
-        .expect_err("a foreign database is refused")
-        .to_string();
-    assert!(message.contains("not created by FlakeRadar"), "{message}");
-    assert!(message.contains("an empty database"), "{message}");
 }
 
 // Statement splitting is not reachable through a database test alone, so its

@@ -101,9 +101,10 @@ pub enum SettingsError {
         expected: String,
     },
     /// The database URL is not a PostgreSQL URL.
-    #[error(
-        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL (postgresql://user:pass@host:5432/db)"
-    )]
+    ///
+    /// The text is [`flakeradar_db::DbError::NotPostgres`]'s, so the start-up
+    /// check and the pool refuse a URL in the same words.
+    #[error("{}", flakeradar_db::DbError::NotPostgres)]
     NotPostgres,
     /// The `.env` file exists but cannot be read.
     #[error("reading {path}: {source}")]
@@ -1630,29 +1631,6 @@ mod tests {
         let error = Settings::from_map(&map(&[("FLAKERADAR_SCORE_WINDOW", "")]))
             .expect_err("an empty integer is invalid");
         assert!(matches!(error, SettingsError::InvalidValue { .. }));
-    }
-
-    #[test]
-    fn the_webhook_format_can_be_set_back_to_json_by_name() {
-        let settings = Settings::from_map(&map(&[("FLAKERADAR_WEBHOOK_FORMAT", "json")]))
-            .expect("`json` is a Webhook format");
-        assert_eq!(settings.webhook_format, WebhookFormat::Json);
-    }
-
-    #[test]
-    fn a_non_postgres_url_is_refused_with_the_documented_text() {
-        let error = Settings::from_map(&map(&[("FLAKERADAR_DATABASE_URL", "sqlite:///x.db")]))
-            .expect_err("sqlite is not PostgreSQL");
-        assert_eq!(
-            error.to_string(),
-            "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL \
-             (postgresql://user:pass@host:5432/db)"
-        );
-        for url in ["postgresql://u:p@h:5432/d", "postgres://u:p@h:5432/d"] {
-            let settings = Settings::from_map(&map(&[("FLAKERADAR_DATABASE_URL", url)]))
-                .expect("a PostgreSQL URL is accepted");
-            assert_eq!(settings.database_url.expose(), url);
-        }
     }
 
     #[test]

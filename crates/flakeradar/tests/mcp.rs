@@ -16,70 +16,23 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::Utc;
 use flakeradar_test_support::{
-    Reply, TestDb, app, make_execution, make_job, make_job_execution, make_job_score,
-    make_pipeline, make_project, make_run, make_test_case, make_test_score, post, send,
+    MCP_PROTOCOL, Reply, TestDb, app, make_execution, make_job, make_job_execution, make_job_score,
+    make_pipeline, make_project, make_run, make_test_case, make_test_score, mcp_call, mcp_meta,
+    mcp_post, post, send,
 };
 use serde_json::{Value, json};
 
 /// The token every request in this file presents.
 const TOKEN: &str = "mcp-test-token";
 
-/// The protocol version every request in this file declares.
-const VERSION: &str = "2026-07-28";
-
 /// The app with the token these tests present.
 fn mcp_app(db: &TestDb) -> Router {
     app(db, &[("FLAKERADAR_API_TOKEN", TOKEN)])
 }
 
-/// The `_meta` a request that declares [`VERSION`] must carry.
-fn per_request_meta() -> Value {
-    json!({
-        "io.modelcontextprotocol/protocolVersion": VERSION,
-        "io.modelcontextprotocol/clientCapabilities": {},
-    })
-}
-
-/// Sends one JSON-RPC request to the transport with `headers`.
-async fn rpc_with(app: &Router, body: &Value, headers: &[(&str, &str)]) -> Reply {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri("/mcp/")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
-        .header("mcp-protocol-version", VERSION);
-    for (name, value) in headers {
-        builder = builder.header(*name, *value);
-    }
-    send(
-        app,
-        builder
-            .body(Body::from(body.to_string()))
-            .expect("the request builds"),
-    )
-    .await
-}
-
 /// Sends one JSON-RPC request as a client holding the token.
 async fn rpc(app: &Router, method: &str, name: Option<&str>, params: Value) -> Reply {
-    let mut params = params;
-    if let Some(fields) = params.as_object_mut() {
-        let _ = fields.insert("_meta".to_owned(), per_request_meta());
-    }
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let mut headers = vec![
-        ("authorization", format!("Bearer {TOKEN}")),
-        ("mcp-method", method.to_owned()),
-    ];
-    if let Some(name) = name {
-        headers.push(("mcp-name", name.to_owned()));
-    }
-    let borrowed: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
-    rpc_with(app, &body, &borrowed).await
+    mcp_call(app, TOKEN, method, name, params).await
 }
 
 /// Calls one tool and answers its JSON-RPC `result`.
@@ -613,9 +566,9 @@ async fn a_request_without_a_token_is_refused_with_a_challenge() {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
-        "params": {"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}},
+        "params": {"protocolVersion": MCP_PROTOCOL, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}},
     });
-    let reply = rpc_with(&app, &body, &[]).await;
+    let reply = mcp_post(&app, &body, &[]).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert_eq!(reply.header("www-authenticate").as_deref(), Some("Bearer"));
     assert_eq!(reply.body, Vec::<u8>::new(), "the 401 body is empty");
@@ -633,7 +586,7 @@ async fn a_wrong_token_and_a_wrong_scheme_are_refused() {
         TOKEN.to_owned(),
         "Bearer ".to_owned(),
     ] {
-        let reply = rpc_with(&app, &body, &[("authorization", &authorization)]).await;
+        let reply = mcp_post(&app, &body, &[("authorization", &authorization)]).await;
         assert_eq!(
             reply.status,
             StatusCode::UNAUTHORIZED,
@@ -2014,7 +1967,7 @@ fn raw_post(body: Body) -> Request<Body> {
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
         .header("authorization", format!("Bearer {TOKEN}"))
-        .header("mcp-protocol-version", VERSION)
+        .header("mcp-protocol-version", MCP_PROTOCOL)
         .body(body)
         .expect("the request builds")
 }
@@ -2138,14 +2091,14 @@ async fn the_transport_answers_over_a_real_socket() {
         "params": {
             "name": "list_repos",
             "arguments": {},
-            "_meta": per_request_meta(),
+            "_meta": mcp_meta(),
         },
     });
     for attempt in 0..2 {
         let response = client
             .post(&url)
             .header("authorization", format!("Bearer {TOKEN}"))
-            .header("mcp-protocol-version", VERSION)
+            .header("mcp-protocol-version", MCP_PROTOCOL)
             .header("mcp-method", "tools/call")
             .header("mcp-name", "list_repos")
             .header("accept", "application/json, text/event-stream")
@@ -2180,7 +2133,7 @@ async fn a_request_that_is_not_a_post_reaches_the_transport_unchanged() {
             .header("host", "localhost")
             .header("accept", "text/event-stream")
             .header("authorization", format!("Bearer {TOKEN}"))
-            .header("mcp-protocol-version", VERSION)
+            .header("mcp-protocol-version", MCP_PROTOCOL)
             .body(Body::empty())
             .expect("the request builds"),
     )

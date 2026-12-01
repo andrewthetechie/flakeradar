@@ -27,8 +27,10 @@ mod error;
 mod factories;
 mod junit;
 mod links;
+mod mcp;
 mod monotonic;
 mod postgres;
+mod snapshot;
 mod wait;
 
 #[doc(inline)]
@@ -61,8 +63,12 @@ pub use junit::make_junit;
 #[doc(inline)]
 pub use links::{IssueLink, Stamp, clear_note, link_of, link_table, stamp, stamp_link, stamp_note};
 #[doc(inline)]
+pub use mcp::{MCP_PROTOCOL, mcp_call, mcp_meta, mcp_post};
+#[doc(inline)]
 pub use monotonic::ScriptedMonotonic;
 #[doc(inline)]
 pub use postgres::ensure_postgres;
+#[doc(inline)]
+pub use snapshot::{RECORD_VARIABLE, assert_snapshot};
 #[doc(inline)]
 pub use wait::{WAIT_DEADLINE, WAIT_INTERVAL, dropped, queued, until_finished, wait_until, within};

@@ -89,13 +89,13 @@ published contract shows up in review:
 
 | Test | Files |
 | --- | --- |
-| `crates/flakeradar/tests/contract.rs` | the OpenAPI document and the MCP `initialize` and `tools/list` answers, under `crates/flakeradar/tests/fixtures/` |
-| `crates/flakeradar-core/tests/golden_junit.rs` | what the parser answers for each report in `crates/flakeradar-core/tests/fixtures/junit/`, with each Test fingerprint and Failure category |
+| `crates/flakeradar/tests/contract.rs` | the OpenAPI document in `frontend/openapi.json`, which `frontend/src/api.contract.test.ts` checks the dashboard's wire shapes against, and the MCP `initialize` and `tools/list` answers under `crates/flakeradar/tests/fixtures/` |
+| `crates/flakeradar-core/tests/junit_corpus.rs` | what the parser answers for each report in `crates/flakeradar-core/tests/fixtures/junit/`, with each Test fingerprint and Failure category |
 
 After an intended change, rewrite the files and review the diff:
 
 ```bash
-FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(golden_junit)'
+FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(junit_corpus)'
 ```
 
 To add a parser case, put the report under `fixtures/junit/` and run the same
@@ -218,11 +218,11 @@ crates/
   flakeradar-core/        pure logic and DTOs: no database, no network
     parsing.rs            JUnit parsing: identity, Location, Failure details, retries
     identity.rs           the Test fingerprint, which must stay stable
-    scoring.rs            flip score and same-SHA proof
+    scoring.rs            flip score, same-SHA proof and score rounding
     classify.rs           Failure category rules
     notify.rs             render a Notification from a Tier change
     dto.rs                every request and response body, with utoipa schemas
-    text.rs, helpers.rs   the string, cap and round rules behaviour depends on
+    text.rs, helpers.rs   the string and cap rules behaviour depends on
   flakeradar-db/          baseline migration, entities, queries, processing
     migration.rs          the migration set and the foreign-database refusal
     report_intake.rs      queue a Report, duplicate detection, the queue reads

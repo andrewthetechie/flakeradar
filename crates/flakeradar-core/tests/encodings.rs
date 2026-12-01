@@ -1,9 +1,9 @@
 //! Every encoding label and byte decodes as the generated table says it must.
 //!
 //! `tests/fixtures/encodings.tsv` holds one row per label and byte, generated
-//! from `CPython`'s codecs.
-//! Each row runs through the parser with its answer as the expectation, which is what keeps a fingerprint from drifting: the label decides
-//! the bytes of a Test's name, and the name decides its fingerprint.
+//! from `CPython`'s codecs. Each row runs through the parser with its answer as
+//! the expectation, which is what keeps a fingerprint from drifting: the label
+//! decides the bytes of a Test's name, and the name decides its fingerprint.
 
 // Rust guideline compliant 2026-07-21
 

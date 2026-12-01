@@ -109,11 +109,9 @@ async fn a_fresh_database_is_migrated_and_the_shell_answers() {
 async fn a_database_flakeradar_did_not_create_stops_the_start_up() {
     // The database is refused and not changed, and the refusal happens before the
     // socket is bound.
-    let db = TestDb::empty().await.expect("a test database is available");
-    db.connection()
-        .execute_unprepared("CREATE TABLE repos (id integer NOT NULL)")
+    let db = TestDb::foreign()
         .await
-        .expect("an app table is created");
+        .expect("a test database is available");
     let error = Server::start(settings_for(&db))
         .await
         .expect_err("a foreign database is an error");

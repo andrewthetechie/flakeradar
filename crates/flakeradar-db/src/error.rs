@@ -14,8 +14,8 @@ use flakeradar_core::model::EntityKind;
 pub enum DbError {
     /// The configured database URL is not a PostgreSQL URL.
     #[error(
-        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL \
-         (postgresql://user:pass@host:5432/db)"
+        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL starting postgresql:// or \
+         postgres:// (postgresql://user:pass@host:5432/db)"
     )]
     NotPostgres,
     /// The configured database URL is not a URL the driver can parse.

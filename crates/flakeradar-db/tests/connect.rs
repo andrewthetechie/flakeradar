@@ -8,7 +8,7 @@
     reason = "a test fails loudly when the connection it just opened misbehaves"
 )]
 
-use flakeradar_db::{DbError, DbSettings, connect};
+use flakeradar_db::{DbError, DbSettings, connect, connect_session, is_postgres_url};
 use flakeradar_test_support::{CapturedLog, TestDb};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
@@ -51,12 +51,33 @@ async fn connect_accepts_every_documented_postgres_url() {
     }
 }
 
+/// URLs that name another database, or a driver suffix on the PostgreSQL scheme.
+const REFUSED_URLS: [&str; 4] = [
+    "sqlite:///./flakeradar.db",
+    "postgresql+asyncpg://u:p@h:5432/d",
+    "postgresql+psycopg://u:p@h:5432/d",
+    "",
+];
+
+#[test]
+fn only_the_postgresql_and_postgres_schemes_are_postgres_urls() {
+    assert!(is_postgres_url("postgresql://u:p@h:5432/d"));
+    assert!(is_postgres_url("postgres://u:p@h:5432/d"));
+    for url in REFUSED_URLS {
+        assert!(!is_postgres_url(url), "{url:?}");
+    }
+}
+
 #[tokio::test]
 async fn connect_refuses_a_url_that_is_not_postgres() {
-    let error = connect("sqlite:///./flakeradar.db", DbSettings::default())
-        .await
-        .expect_err("SQLite is not supported");
-    assert!(matches!(error, DbError::NotPostgres));
+    for url in REFUSED_URLS {
+        let error = connect(url, DbSettings::default()).await.expect_err(url);
+        assert!(matches!(error, DbError::NotPostgres), "{url:?}");
+        let error = connect_session(url, DbSettings::default())
+            .await
+            .expect_err(url);
+        assert!(matches!(error, DbError::NotPostgres), "{url:?}");
+    }
 }
 
 #[tokio::test]
