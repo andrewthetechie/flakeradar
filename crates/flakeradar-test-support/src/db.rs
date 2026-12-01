@@ -84,8 +84,8 @@ impl TestDb {
 
     /// Creates a database with no schema at all.
     ///
-    /// For a test that compares the migrated schema against a schema script it
-    /// applies itself.
+    /// For a test of the migrations themselves, or of a start-up that has to
+    /// migrate first.
     ///
     /// # Errors
     ///
@@ -106,6 +106,23 @@ impl TestDb {
             url,
             maintenance_url,
         })
+    }
+
+    /// Creates a database holding a `repos` table and no migration table.
+    ///
+    /// `FlakeRadar` did not create such a database, so the migrations refuse such a database rather than adopt it, so a test of
+    /// that refusal starts here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestError`] when no server is available or the database cannot
+    /// be created, opened or given its table.
+    pub async fn foreign() -> Result<Self, TestError> {
+        let db = Self::empty().await?;
+        db.connection
+            .execute_unprepared("CREATE TABLE repos (id integer NOT NULL)")
+            .await?;
+        Ok(db)
     }
 
     /// The pool for this test's database.
@@ -228,19 +245,13 @@ where
 
 /// Opens a pool of at most `max_connections` connections to `url`.
 async fn connect(url: &str, max_connections: u32) -> Result<DatabaseConnection, TestError> {
-    let mut options = ConnectOptions::new(postgres_url(url));
+    let mut options = ConnectOptions::new(url.to_owned());
     options.max_connections(max_connections);
     options.test_before_acquire(true);
     // The same statement timeout the server applies, so a test cannot hold a
     // connection through a statement the server would have cancelled.
     options.statement_timeout(DbSettings::default().command_timeout());
     Ok(Database::connect(options).await?)
-}
-
-/// Rewrites the PostgreSQL URL spellings the server accepts for `SQLx`.
-fn postgres_url(url: &str) -> String {
-    url.strip_prefix("postgresql+asyncpg://")
-        .map_or_else(|| url.to_owned(), |rest| format!("postgresql://{rest}"))
 }
 
 /// Whether a database named `name` exists on the server.

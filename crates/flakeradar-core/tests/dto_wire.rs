@@ -39,7 +39,7 @@ fn read(value: &Value) -> Result<bool, serde_json::Error> {
 
 #[test]
 fn a_lax_boolean_takes_exactly_the_documented_values() {
-    // Every row is a recorded answer for a `bool` field: `1.0` and `0.0` are
+    // Every row is the wire's answer for a `bool` field: `1.0` and `0.0` are
     // booleans, and a value of another JSON type is `bool_type` where a number or
     // string of the right type that spells no boolean is `bool_parsing`.
     let accepted: [(&str, Value, bool); 8] = [

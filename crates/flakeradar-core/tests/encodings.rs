@@ -1,10 +1,9 @@
 //! Every encoding label and byte decodes as the generated table says it must.
 //!
 //! `tests/fixtures/encodings.tsv` holds one row per label and byte, generated
-//! from `CPython`'s codecs.
-//! Each row is replayed through the parser with the recorded answer as the
-//! expectation, which is what keeps a fingerprint from drifting: the label decides
-//! the bytes of a Test's name, and the name decides its fingerprint.
+//! from `CPython`'s codecs. Each row runs through the parser with its answer as
+//! the expectation, which is what keeps a fingerprint from drifting: the label
+//! decides the bytes of a Test's name, and the name decides its fingerprint.
 
 // Rust guideline compliant 2026-07-21
 
@@ -84,7 +83,7 @@ fn rows() -> Vec<Row> {
     rows
 }
 
-/// The document a row replays: the label in a declaration, the byte in a case name.
+/// The document a row describes: the label in a declaration, the byte in a case name.
 fn document(row: &Row) -> Vec<u8> {
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"{}\"?><testsuite name=\"s\"><testcase classname=\"c\" name=\"n",
@@ -213,7 +212,7 @@ fn three_code_pages_keep_the_fingerprints_their_tables_give() {
             "cb0ac818afbfe66855742dd391f8a4354ac90181",
         ),
     ];
-    for (label, byte, name, recorded) in cases {
+    for (label, byte, name, pinned) in cases {
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"{label}\"?><testsuite name=\"s\"><testcase classname=\"c\" name=\"na"
         )
@@ -224,7 +223,7 @@ fn three_code_pages_keep_the_fingerprints_their_tables_give() {
         assert_eq!(case.name, name, "{label}");
         assert_eq!(
             fingerprint(&case.suite, &case.classname, &case.name).as_str(),
-            recorded,
+            pinned,
             "{label}"
         );
     }

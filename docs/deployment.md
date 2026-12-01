@@ -158,27 +158,8 @@ You can run more than one replica against one database. Only the process that
 holds the advisory lock of the report processor processes reports. The MCP
 server is stateless, so no sticky routing is necessary.
 
-## Upgrading from 0.1.x
+## Use an empty database
 
-FlakeRadar 0.1.x was the Python server. 0.2 is a fresh install. There is no
-import tool and no data migration.
-
-The 0.2 binary does not start on a database that the Python server created,
-because that database has an `alembic_version` table. It also does not start
-on a database with FlakeRadar tables and no `seaql_migrations` row. It never
-drops or changes anything. Thus it is safe to point it at an old database.
-Then create an empty database beside the old one.
-
-Scores, tiers, proven flake counts and score history start empty. They rebuild
-from new reports, which takes approximately one week of CI runs on the default
-branch. Test and job ids change, so a stored id no longer identifies the same
-test.
-
-[cutover-rust.md](cutover-rust.md) is the step-by-step runbook. In summary:
-
-1. Tag the last Python commit.
-2. Stop the old deployment.
-3. Close the open `flakeradar` issues.
-4. Create the database.
-5. Deploy with the GitHub token unset.
-6. Set the token again after the scores rebuild.
+Give FlakeRadar a database of its own. It creates its schema on the first start.
+It does not start on a database that holds FlakeRadar table names and no
+`seaql_migrations` table, and it changes nothing there.

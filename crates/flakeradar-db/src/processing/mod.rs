@@ -4,7 +4,6 @@
 //! Scoring depends on the order Executions ran in, so one Report is processed at
 //! a time, and every bulk statement keeps a shape whose row order is the report's
 //! own: a rewritten statement that reordered rows would move served scores.
-//! `tests/parity` replays the recorded answers.
 
 // Rust guideline compliant 2026-07-21
 

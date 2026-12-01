@@ -49,7 +49,7 @@ fn classify_names_every_answer_as_one_verdict() {
     assert_eq!(classified(302, &[], Success::Created), Verdict::Other);
 }
 
-/// The expected pair is the recorded policy, one row per operation. The cells
+/// The expected pair is the pinned policy, one row per operation. The cells
 /// that differ between operations are the ones that always did: a 404 in a sync
 /// re-arms the link, a 401 on the note paths costs only its item, the
 /// post-delete close has no Repo skip at all, and a gone issue on a reopen

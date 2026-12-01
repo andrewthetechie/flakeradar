@@ -15,9 +15,9 @@
 //! template, not a query.
 //!
 //! The tool names, titles, descriptions, argument schemas and annotations are a
-//! wire contract: a client reads them, and `tests/parity` pins every one against
-//! the recorded replay. They are therefore written out as literals in the tool
-//! files rather than derived, so no schema crate can arrange them differently.
+//! wire contract: a client reads them, and a snapshot in `tests/contract.rs` pins
+//! the whole `tools/list` answer. They are therefore written out as literals in the
+//! tool files rather than derived, so no schema crate can arrange them differently.
 //! Each tool's argument schema and its argument struct are two such literals over
 //! the same arguments, and a named case in the `tools` module asserts they agree.
 
@@ -28,8 +28,8 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use flakeradar_core::{
     classify::FailureCategory, dto::ScorePointOut, identity::DEFAULT_PROJECT,
-    identity::IdentityError, lax, model::EntityKind, py::TRUNCATION_MARKER,
-    py::strip_wire_whitespace,
+    identity::IdentityError, lax, model::EntityKind, text::TRUNCATION_MARKER,
+    text::strip_wire_whitespace,
 };
 use flakeradar_db::issue_links::LinkError;
 use flakeradar_db::reads::{ReadError, ReadSettings, Scope, SortKey};
@@ -94,7 +94,7 @@ const SCORE_HISTORY_MAX: usize = 30;
 /// 20 rows is a list a reader can act on, and both arguments accept up to the
 /// bound [`crate::args::listing_limit`] enforces for a caller that asks for more.
 /// Every tool's published `inputSchema` states this default, so changing it
-/// changes the wire `tests/parity` replays.
+/// changes the `tools/list` answer a client reads.
 pub(crate) const DEFAULT_LIMIT: i64 = 20;
 
 /// The version this server reports in `serverInfo`.
@@ -102,8 +102,8 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The `instructions` text every client receives, byte for byte.
 ///
-/// `tests/parity` replays the whole `initialize` answer, so one changed character
-/// here fails the replay.
+/// A snapshot in `tests/contract.rs` holds the whole `initialize` answer, so a
+/// change here shows up in review as a change to that file.
 pub const INSTRUCTIONS: &str = "FlakeRadar tracks flaky tests from CI JUnit reports.
 Vocabulary: a Repo is 'owner/name'; a Project is a test suite inside a Repo
 (e.g. frontend, backend, e2e; 'default' when a repo has one suite). Tier:
@@ -405,7 +405,9 @@ fn capabilities() -> ServerCapabilities {
 ///
 /// A list keeps the wrap clients read: the array under `{"result": …}`, the
 /// wrap announced in `_meta`, and no content block at all when the array is
-/// empty. An object is its own structured content and carries no `_meta`.
+/// empty. An object is its own structured content and carries no `_meta`. A client
+/// that knows the `fastmcp.wrap_result` and `x-fastmcp-wrap-result` markers
+/// unwraps the array for its caller, so both names are part of the wire.
 fn success(answer: ToolAnswer) -> CallToolResult {
     match answer {
         ToolAnswer::List { text, items } => {
@@ -691,15 +693,6 @@ fn wrapped_output_schema() -> Value {
 /// The output schema every object-returning tool declares.
 fn object_output_schema() -> Value {
     json!({"additionalProperties": true, "type": "object"})
-}
-
-/// The `_meta` every tool definition carries.
-fn tool_meta() -> MetaObject {
-    let mut fastmcp = JsonObject::new();
-    let _ = fastmcp.insert("tags".to_owned(), Value::Array(Vec::new()));
-    let mut meta = JsonObject::new();
-    let _ = meta.insert("fastmcp".to_owned(), Value::Object(fastmcp));
-    MetaObject(meta)
 }
 
 /// An optional argument's schema: the type or `null`, defaulting to `null`.

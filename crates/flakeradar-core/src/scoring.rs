@@ -5,15 +5,36 @@
 //! weighted so recent flips matter more. A fail and a pass on the same commit
 //! SHA prove nondeterminism, and that proof puts a floor under the score. Every
 //! served score, and so every tier and every Notification, comes from these
-//! rules; `tests/parity` replays the recorded answers.
+//! rules, and is rounded to four decimals by [`round4`].
 
 // Rust guideline compliant 2026-07-21
 
 use std::collections::BTreeMap;
 
 use crate::model::ExecutionStatus;
-use crate::py::round4;
 use crate::types::Score;
+
+/// Rounds a score to four decimals, half to even.
+///
+/// A double's exact binary value is what rounds, and a true tie goes to the even
+/// digit, so `0.12345` is `0.1235` and `0.29995` is `0.2999`. Multiplying by
+/// 10 000 and rounding would answer differently on those ties. Fixed-precision
+/// formatting uses the same exact, ties-to-even conversion, so formatting to
+/// four decimals and parsing back is the rule.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(flakeradar_core::scoring::round4(0.03125), 0.0312);
+/// assert_eq!(flakeradar_core::scoring::round4(0.09375), 0.0938);
+/// ```
+#[must_use]
+pub fn round4(value: f64) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    format!("{value:.4}").parse::<f64>().unwrap_or(value)
+}
 
 /// One Execution as the branch-scoped rules read it.
 ///

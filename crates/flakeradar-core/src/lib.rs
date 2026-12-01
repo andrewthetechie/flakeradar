@@ -31,6 +31,6 @@ pub mod limits;
 pub mod model;
 pub mod notify;
 pub mod parsing;
-pub mod py;
 pub mod scoring;
+pub mod text;
 pub mod types;

@@ -5,7 +5,7 @@ services:
       POSTGRES_USER: flakeradar
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flakeradar}
       # The image creates this database only with a new volume; the URL below
-      # and the healthcheck read it on every start. See docs/cutover-rust.md.
+      # and the healthcheck read it on every start.
       POSTGRES_DB: ${POSTGRES_DB:-flakeradar}
     volumes:
       - flakeradar-pg:/var/lib/postgresql/data
@@ -24,7 +24,6 @@ services:
       - "127.0.0.1:8000:8000"
     env_file: .env
     environment:
-      # A `postgresql://` URL: the driver prefix is not part of the contract.
       # Built here, so it overrides any FLAKERADAR_DATABASE_URL in `.env`; set
       # POSTGRES_DB there to choose the database.
       FLAKERADAR_DATABASE_URL: postgresql://flakeradar:${POSTGRES_PASSWORD:-flakeradar}@db:5432/${POSTGRES_DB:-flakeradar}

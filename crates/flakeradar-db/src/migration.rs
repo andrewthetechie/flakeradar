@@ -1,9 +1,8 @@
-//! The migration set and the old-database check that runs before it.
+//! The migration set and the foreign-database check that runs before it.
 //!
-//! A FlakeRadar 0.2 database is created by [`run_migrations`]: it takes the
-//! advisory lock, refuses a database an older FlakeRadar created, then applies
-//! [`MIGRATIONS`] in order. [`BASELINE_SQL`] is the first of them, so a fresh
-//! install starts from today's schema.
+//! A `FlakeRadar` database is created by [`run_migrations`]: it takes the
+//! advisory lock, refuses a database whose tables it did not create, then applies
+//! [`MIGRATIONS`] in order. [`BASELINE_SQL`] is the first of them.
 
 // Rust guideline compliant 2026-07-21
 
@@ -14,9 +13,8 @@ use crate::{MIGRATION_LOCK_KEY, error::DbError};
 
 /// The baseline schema, as one applyable SQL script.
 ///
-/// It holds today's tables, columns, types, defaults, constraint names and
-/// index names, and it is the first migration in [`MIGRATIONS`]: a fresh install
-/// starts here, and every later migration is listed after it.
+/// It is the first migration in [`MIGRATIONS`]: a fresh install starts here, and
+/// every later migration is listed after it.
 pub const BASELINE_SQL: &str = include_str!("../migrations/0001_baseline.sql");
 
 /// Every migration, as `(name, SQL)`, in the order [`run_migrations`] applies them.
@@ -75,7 +73,7 @@ const APP_TABLES: [&str; 11] = [
     "test_score_history",
 ];
 
-/// The migration set of a FlakeRadar 0.2 database.
+/// The migration set of a `FlakeRadar` database.
 #[derive(Debug)]
 pub struct Migrator;
 
@@ -123,14 +121,14 @@ impl MigrationTrait for SqlMigration {
 ///
 /// The whole run is one transaction behind the advisory lock
 /// [`MIGRATION_LOCK_KEY`], so replicas that start together migrate once: the
-/// first takes the lock, and the rest find nothing to do. A database an older
-/// FlakeRadar created is refused before anything is written.
+/// first takes the lock, and the rest find nothing to do. A database that holds
+/// application tables this server did not create is refused before anything is
+/// written.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::LegacyDatabase`] when the database was not created by
-/// FlakeRadar 0.2 or later, and [`DbError::Database`] when the server rejects the
-/// migration.
+/// Returns [`DbError::ForeignDatabase`] when the database holds such tables, and
+/// [`DbError::Database`] when the server rejects the migration.
 pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbError> {
     let transaction = db.begin().await?;
     let lock = Statement::from_sql_and_values(
@@ -145,23 +143,16 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Refuses a database that an older FlakeRadar, or a foreign schema, created.
+/// Refuses a database whose application tables this server did not create.
 ///
-/// Alembic left a `alembic_version` table, so its presence identifies an older
-/// FlakeRadar; app tables without a `seaql_migrations` table beside them are the
-/// same case with the version table gone. Either way FlakeRadar 0.2 changes
-/// nothing and stops.
+/// An application table with no `seaql_migrations` table beside it belongs to a
+/// schema `FlakeRadar` has no record of, so it changes nothing and stops.
 async fn ensure_created_by_us(db: &impl ConnectionTrait) -> Result<(), DbError> {
-    if table_exists(db, "alembic_version").await? {
-        return Err(DbError::LegacyDatabase {
-            detail: "it holds an alembic_version table".to_owned(),
-        });
-    }
     if table_exists(db, "seaql_migrations").await? {
         return Ok(());
     }
     if let Some(table) = first_app_table(db).await? {
-        return Err(DbError::LegacyDatabase {
+        return Err(DbError::ForeignDatabase {
             detail: format!("it holds a {table} table but no seaql_migrations table"),
         });
     }

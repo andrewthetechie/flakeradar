@@ -1,8 +1,8 @@
 //! Builds the PostgreSQL connection pool.
 //!
-//! The URL is accepted in the three spellings FlakeRadar has ever documented,
-//! and the pool sets a statement timeout on every connection and pings a
-//! connection before handing it out.
+//! The URL is accepted with the `postgresql` or the `postgres` scheme, and the
+//! pool sets a statement timeout on every connection and pings a connection
+//! before handing it out.
 
 // Rust guideline compliant 2026-07-21
 
@@ -73,10 +73,6 @@ impl Default for DbSettings {
 
 /// Opens a PostgreSQL pool with `url`, using `settings`.
 ///
-/// A `postgresql+asyncpg://` URL is accepted and rewritten for `SQLx`, so a
-/// configuration written for FlakeRadar 0.1 keeps working. Other schemes are
-/// refused with the message FlakeRadar 0.1 gave.
-///
 /// # Errors
 ///
 /// Returns [`DbError::NotPostgres`] for any URL that is not PostgreSQL, and
@@ -102,11 +98,13 @@ pub async fn connect(url: &str, settings: DbSettings) -> Result<DatabaseConnecti
 /// the whole connection string when it cannot parse it, and that string holds the
 /// database password.
 fn shared_options(url: &str, settings: DbSettings) -> Result<ConnectOptions, DbError> {
-    let url = postgres_url(url)?;
-    if url::Url::parse(&url).is_err() {
-        return Err(DbError::UnusableUrl { url: redact(&url) });
+    if !is_postgres_url(url) {
+        return Err(DbError::NotPostgres);
     }
-    Ok(apply_shared(ConnectOptions::new(url), settings))
+    if url::Url::parse(url).is_err() {
+        return Err(DbError::UnusableUrl { url: redact(url) });
+    }
+    Ok(apply_shared(ConnectOptions::new(url.to_owned()), settings))
 }
 
 /// The URL with its password replaced, so it can name itself in an error.
@@ -197,25 +195,14 @@ pub async fn connect_session(
     Ok(Database::connect(options).await?)
 }
 
-/// Rewrites the accepted PostgreSQL spellings to the one `SQLx` parses.
-fn postgres_url(url: &str) -> Result<String, DbError> {
-    if let Some(rest) = url.strip_prefix("postgresql+asyncpg://") {
-        return Ok(format!("postgresql://{rest}"));
-    }
-    if url.starts_with("postgresql://") || url.starts_with("postgres://") {
-        return Ok(url.to_owned());
-    }
-    Err(DbError::NotPostgres)
-}
-
-/// Whether `url` is one of the PostgreSQL spellings FlakeRadar accepts.
+/// Whether `url` carries a scheme `FlakeRadar` accepts: `postgresql` or `postgres`.
 ///
-/// This is the rule `postgres_url` applies before opening a pool, stated as a
-/// judgement rather than a rewrite, so a caller that only has to refuse — the
-/// start-up settings check — asks instead of restating the list.
+/// [`connect`] applies this rule before it opens a pool. It is public so that a
+/// caller that only has to refuse, such as the start-up settings check, asks
+/// instead of restating the list.
 #[must_use]
 pub fn is_postgres_url(url: &str) -> bool {
-    postgres_url(url).is_ok()
+    url.starts_with("postgresql://") || url.starts_with("postgres://")
 }
 
 #[cfg(test)]
@@ -224,10 +211,7 @@ mod tests {
 
     use sea_orm::ConnectOptions;
 
-    use super::{
-        ACQUIRE_TIMEOUT, DbError, DbSettings, apply_shared, is_postgres_url, postgres_url, redact,
-        shared_options,
-    };
+    use super::{ACQUIRE_TIMEOUT, DbError, DbSettings, apply_shared, redact, shared_options};
 
     #[test]
     fn a_pool_waits_five_seconds_for_a_connection_and_no_longer() {
@@ -250,36 +234,6 @@ mod tests {
             log::LevelFilter::Debug,
             "statement logging sits at debug so the default log stays readable"
         );
-    }
-
-    #[test]
-    fn accepts_every_documented_postgres_url() {
-        assert_eq!(
-            postgres_url("postgresql://u:p@h:5432/d").ok(),
-            Some("postgresql://u:p@h:5432/d".to_owned())
-        );
-        assert_eq!(
-            postgres_url("postgres://u:p@h:5432/d").ok(),
-            Some("postgres://u:p@h:5432/d".to_owned())
-        );
-        assert_eq!(
-            postgres_url("postgresql+asyncpg://u:p@h:5432/d").ok(),
-            Some("postgresql://u:p@h:5432/d".to_owned())
-        );
-        assert!(is_postgres_url("postgresql://u:p@h:5432/d"));
-        assert!(is_postgres_url("postgres://u:p@h:5432/d"));
-        assert!(is_postgres_url("postgresql+asyncpg://u:p@h:5432/d"));
-    }
-
-    #[test]
-    fn refuses_other_schemes() {
-        assert!(matches!(
-            postgres_url("sqlite:///./x.db"),
-            Err(DbError::NotPostgres)
-        ));
-        assert!(matches!(postgres_url(""), Err(DbError::NotPostgres)));
-        assert!(!is_postgres_url("sqlite:///./x.db"));
-        assert!(!is_postgres_url(""));
     }
 
     #[test]

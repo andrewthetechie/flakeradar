@@ -1,5 +1,5 @@
 //! The three extractors' rejections: status, and the `type` and `loc` of every
-//! issue, which is what the parity replay compares.
+//! issue, which are what a client branches on.
 //!
 //! A body is read with the lax rules this API applies: the extractor hands the
 //! parsed JSON object to the model, and the model's own readers decide what each

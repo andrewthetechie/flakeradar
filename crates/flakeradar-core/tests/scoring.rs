@@ -10,7 +10,7 @@ use flakeradar_core::model::ExecutionStatus::{self, Error, Failed, Passed, Skipp
 use flakeradar_core::scoring::{
     FULL_CONFIDENCE_SAMPLES, PROVEN_FLAKE_FLOOR, ScoredExecution, branch_scoped_fail_streak,
     branch_scoped_score, branch_scoped_streak, clean_streak, combined_score, count_proven_flakes,
-    fail_streak, flip_score,
+    fail_streak, flip_score, round4,
 };
 use flakeradar_core::types::Score;
 
@@ -300,4 +300,31 @@ fn a_commit_and_a_branch_are_named_apart() {
     };
     assert_eq!(row.commit_sha, "abc");
     assert_eq!(row.branch, "main");
+}
+
+#[test]
+fn round4_rounds_half_to_even() {
+    // Every row is a whole number the rounding rule has to answer exactly.
+    let table = [
+        (0.03125, 0.0312),
+        (0.09375, 0.0938),
+        (0.15625, 0.1562),
+        (0.00005, 0.0001),
+        (0.12345, 0.1235),
+        (0.29995, 0.2999),
+        (0.30005, 0.3),
+        (1.0 / 3.0, 0.3333),
+        (2.0 / 3.0, 0.6667),
+    ];
+    for (input, want) in table {
+        assert_eq!(round4(input), want, "round4({input})");
+    }
+    assert_eq!(round4(1.0), 1.0);
+    assert_eq!(round4(0.0), 0.0);
+}
+
+#[test]
+fn round4_passes_non_finite_values_through() {
+    assert!(round4(f64::NAN).is_nan());
+    assert_eq!(round4(f64::INFINITY), f64::INFINITY);
 }

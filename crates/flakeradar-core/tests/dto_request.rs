@@ -315,9 +315,8 @@ fn a_job_validation_is_usable_on_its_own() {
 
 #[test]
 fn a_quarantine_body_may_omit_the_reason_and_expiry() {
-    // `tests/parity/scenarios/quarantine.json` step 10 POSTs exactly this body,
-    // and both optional fields have defaults, so serde must
-    // accept the body and read the documented defaults.
+    // Both optional fields have defaults, so serde must accept the body and read
+    // the documented defaults.
     let body: QuarantineIn = serde_json::from_value(json!({"quarantined": false}))
         .expect("a body with only `quarantined` deserializes");
     assert!(!body.quarantined);
@@ -461,8 +460,7 @@ fn an_acknowledge_body_ignores_the_reason_and_days_when_not_acknowledging() {
 
 #[test]
 fn an_issue_link_body_may_omit_the_url() {
-    // `tests/parity/scenarios/issue-links.json` step 8 PUTs exactly this body,
-    // and `url` defaults to `None`.
+    // `url` defaults to `None`.
     let body: IssueLinkIn = serde_json::from_value(json!({"number": 12}))
         .expect("a body with only `number` deserializes");
     assert_eq!((body.number, body.url), (12, None));

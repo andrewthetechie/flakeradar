@@ -1,7 +1,7 @@
 //! The Report processor: Runs, Executions, Tests, Locations, scoring and Jobs.
 //!
 //! Both Report kinds, the retry budget and the answers each one leaves behind:
-//! every case below is an end-state rule, and `tests/parity` replays the rest.
+//! every case below is an end-state rule.
 
 // Rust guideline compliant 2026-07-21
 
@@ -2379,9 +2379,7 @@ async fn a_default_branch_change_silences_the_pipeline_reports_own_crossings() {
 
 /// A `cargo-nextest` run whose flaky try failed and whose re-run passed.
 ///
-/// Inlined next to the parser's own copy, because the recorded corpus is what the
-/// parser is checked against and it is not read at run time.
-/// cutover.
+/// The parser's own tests read the same fixture.
 const NEXTEST_FLAKY_FAIL_XML: &str =
     include_str!("../../flakeradar-core/tests/fixtures/nextest_flaky_fail.xml");
 
