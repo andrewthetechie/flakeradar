@@ -28,7 +28,7 @@ pub const DEFAULT_INSECURE_TOKEN: &str = "changeme";
 
 /// The database a fresh install expects.
 pub const DEFAULT_DATABASE_URL: &str =
-    "postgresql+asyncpg://flakeradar:flakeradar@localhost:5432/flakeradar";
+    "postgresql://flakeradar:flakeradar@localhost:5432/flakeradar";
 
 /// The address the server binds when nothing says otherwise.
 ///
@@ -98,7 +98,7 @@ pub enum SettingsError {
     },
     /// The database URL is not a PostgreSQL URL.
     #[error(
-        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL (postgresql+asyncpg://user:pass@host:5432/db)"
+        "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL (postgresql://user:pass@host:5432/db)"
     )]
     NotPostgres,
     /// The `.env` file exists but cannot be read.
@@ -1442,14 +1442,9 @@ mod tests {
             .expect_err("sqlite is not PostgreSQL");
         assert_eq!(
             error.to_string(),
-            "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL \
-             (postgresql+asyncpg://user:pass@host:5432/db)"
+            "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL (postgresql://user:pass@host:5432/db)"
         );
-        for url in [
-            "postgresql://u:p@h:5432/d",
-            "postgres://u:p@h:5432/d",
-            "postgresql+asyncpg://u:p@h:5432/d",
-        ] {
+        for url in ["postgresql://u:p@h:5432/d", "postgres://u:p@h:5432/d"] {
             let settings = Settings::from_map(&map(&[("FLAKERADAR_DATABASE_URL", url)]))
                 .expect("a PostgreSQL URL is accepted");
             assert_eq!(settings.database_url.expose(), url);

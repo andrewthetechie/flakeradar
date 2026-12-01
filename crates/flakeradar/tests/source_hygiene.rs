@@ -125,11 +125,6 @@ const ALLOWED: &[(&str, &[&str], &str)] = &[
         "the helper rewrites the accepted scheme, as the pool does",
     ),
     (
-        "crates/flakeradar/src/settings.rs",
-        &["asyncpg"],
-        "the default URL and the refusal's text both name the accepted scheme",
-    ),
-    (
         "crates/flakeradar-core/src/encodings.rs",
         &["python"],
         "the tables are derived from CPython's own codecs",
