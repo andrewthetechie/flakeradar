@@ -14,7 +14,10 @@
 //! The rescore owns the streaks, but one of their effects lands on a column this
 //! module owns: a batch carries the fixed-note reset as a flag, and applies it
 //! through the `SET` item this module hands it, [`fixed_note_reset`]. That keeps
-//! the statement for the reset with the columns it writes.
+//! the statement for the reset with the columns it writes. The module likewise
+//! answers the filing gate's `unlinked` and the fixed-note gate's
+//! `fix_unnoted`, so no caller spells either condition over its own alias, and
+//! it answers the reopen window itself through [`reopenable`].
 //!
 //! The rules live in the engines, once for both targets; only an intended
 //! per-target difference is `github_provider_only` (a Job may link an issue only
@@ -26,7 +29,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use flakeradar_core::{
     dto::JobOut, dto::MAX_ISSUE_NUMBER, dto::TestOut, helpers::issue_url, model::EntityKind,
     py::strip_wire_whitespace,
@@ -511,15 +514,50 @@ pub fn fixed_note_reset(alias: &str) -> String {
     )
 }
 
+/// The filing gate's link condition, as one `WHERE` clause for `alias`'s table.
+///
+/// The filing gate asks it for `t` and for `j`: a row that already carries a
+/// link files nothing, because the number it would file is the one stored here.
+/// The alias qualifies the columns because the statement joins the linkable
+/// table to its Pipeline or Project.
+#[must_use]
+pub(crate) fn unlinked(alias: &str) -> String {
+    format!("{alias}.github_issue_number IS NULL")
+}
+
+/// The fixed-note gate's link condition, as one `WHERE` clause for `alias`'s table.
+///
+/// The fixed-note gate asks it for `t` and for `j`: only a row that is linked,
+/// whose fix has not been noted yet, and whose issue is still open has a note to
+/// write. The alias qualifies the columns for the same reason as [`unlinked`].
+#[must_use]
+pub(crate) fn fix_unnoted(alias: &str) -> String {
+    format!(
+        "{alias}.github_issue_number IS NOT NULL AND \
+         {alias}.github_issue_fixed_noted_at IS NULL AND \
+         {alias}.github_issue_closed IS FALSE"
+    )
+}
+
+/// The largest reopen window `TimeDelta` can represent, in days.
+///
+/// The window is `now - last_closed <= days`; `chrono` cannot represent a
+/// duration wider than `i64::MAX` milliseconds, so a larger setting is clamped
+/// rather than panicking. A window this wide keeps every remembered close,
+/// which is what a setting that large meant anyway.
+const MAX_REOPEN_DAYS: i64 = 100_000;
+
 /// Reads the close a [`Check::Rearmed`] answer stored, for the ids that have one.
 ///
-/// The filer uses the pair to reopen the issue a completed close cleared, so an
-/// id without a stored close is simply missing from the answer.
+/// This is the read behind [`reopenable`], the module's answer to which of those
+/// closes are still reopenable; an id without a stored close is simply missing
+/// from the answer, and an empty `ids` answers empty without a query, because an
+/// `IN` list with no id in it is not SQL.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
-pub async fn last_closed(
+async fn last_closed(
     db: &impl ConnectionTrait,
     kind: EntityKind,
     ids: &[i32],
@@ -542,6 +580,36 @@ pub async fn last_closed(
         map.insert(id, (number, at));
     }
     Ok(map)
+}
+
+/// The issue numbers a reopen may revive, keyed by the entity id that remembers them.
+///
+/// A row whose remembered close is at most `reopen_days` before `now` answers its
+/// close's number; a close older than the window does not, and neither does a
+/// window of 0 or a negative one, which files fresh instead. `reopen_days` is
+/// clamped to what `chrono` can represent. A window that asks nothing issues no
+/// query, and an empty `ids` is answered by the read without one.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the read of the remembered closes fails.
+pub async fn reopenable(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    ids: &[i32],
+    reopen_days: i64,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<i32, i32>, DbError> {
+    if reopen_days <= 0 {
+        return Ok(BTreeMap::new());
+    }
+    let window = TimeDelta::days(reopen_days.clamp(0, MAX_REOPEN_DAYS));
+    Ok(last_closed(db, kind, ids)
+        .await?
+        .into_iter()
+        .filter(|(_, (_, at))| now.signed_duration_since(*at) <= window)
+        .map(|(id, (number, _))| (id, number))
+        .collect())
 }
 
 /// What a conditional fixed-note stamp found.
