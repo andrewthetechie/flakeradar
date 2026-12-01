@@ -102,7 +102,7 @@ async fn reopenable_answers_an_empty_map_for_a_disabled_window_or_no_ids() {
 }
 
 #[tokio::test]
-async fn a_disabled_window_asks_the_database_nothing_at_all() {
+async fn a_window_or_ids_nobody_asked_about_asks_the_database_nothing_at_all() {
     use sea_orm::ConnectionTrait as _;
 
     let db = TestDb::new().await.expect("a test database");
@@ -129,6 +129,13 @@ async fn a_disabled_window_asks_the_database_nothing_at_all() {
     .await
     .expect("a disabled window reads nothing");
     assert!(off.is_empty(), "a disabled window reopens nothing");
+
+    // An empty id list is answered without a query, for the same reason: the
+    // read lists no row to look up, so the unreadable schema stays unread too.
+    let no_ids = reopenable(db.connection(), EntityKind::Test, &[], 7, FIXTURE_INSTANT)
+        .await
+        .expect("no ids read nothing");
+    assert!(no_ids.is_empty(), "no ids reopens nothing");
 
     let unreadable = reopenable(
         db.connection(),

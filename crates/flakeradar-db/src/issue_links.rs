@@ -551,7 +551,8 @@ const MAX_REOPEN_DAYS: i64 = 100_000;
 ///
 /// This is the read behind [`reopenable`], the module's answer to which of those
 /// closes are still reopenable; an id without a stored close is simply missing
-/// from the answer.
+/// from the answer, and an empty `ids` answers empty without a query, because an
+/// `IN` list with no id in it is not SQL.
 ///
 /// # Errors
 ///
@@ -587,7 +588,7 @@ async fn last_closed(
 /// close's number; a close older than the window does not, and neither does a
 /// window of 0 or a negative one, which files fresh instead. `reopen_days` is
 /// clamped to what `chrono` can represent. A window that asks nothing issues no
-/// query.
+/// query, and an empty `ids` is answered by the read without one.
 ///
 /// # Errors
 ///
@@ -599,7 +600,7 @@ pub async fn reopenable(
     reopen_days: i64,
     now: DateTime<Utc>,
 ) -> Result<BTreeMap<i32, i32>, DbError> {
-    if reopen_days <= 0 || ids.is_empty() {
+    if reopen_days <= 0 {
         return Ok(BTreeMap::new());
     }
     let window = TimeDelta::days(reopen_days.clamp(0, MAX_REOPEN_DAYS));
