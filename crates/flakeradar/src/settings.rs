@@ -1,9 +1,13 @@
 //! The server's configuration, read from `FLAKERADAR_*` environment variables.
 //!
-//! One field per variable, each with the name, default and accepted values this
-//! API documents in `.env.example`. Values are read once at start-up and then
-//! shared immutably, so no handler can observe a half-applied change and no test
-//! needs a process-wide environment variable.
+//! One field per variable, each documented with what it changes, and the literals
+//! of `every_setting_defaults_to_the_documented_value` are the requirement the
+//! shipped defaults must meet. `.env.example` and `docs/configuration.md` name
+//! every variable; `every_setting_is_documented` checks that, never comparing a
+//! documented default with the code's, and no other test reads either file.
+//! Values are read once at start-up and then shared immutably, so no handler can
+//! observe a half-applied change and no test needs a process-wide environment
+//! variable.
 
 // Rust guideline compliant 2026-07-21
 
@@ -1100,6 +1104,66 @@ mod tests {
         environment_values, is_default_token,
     };
 
+    /// Every variable `Settings::from_map` reads, without the `FLAKERADAR_`
+    /// prefix and in alphabetical order: the one list the fixture and the
+    /// documentation tests compare themselves against.
+    const VARIABLES: &[&str] = &[
+        "API_TOKEN",
+        "BROKEN_STREAK",
+        "CORS_ORIGINS",
+        "DATABASE_URL",
+        "DB_COMMAND_TIMEOUT_SECONDS",
+        "DIGEST",
+        "EXECUTION_RETENTION_DAYS",
+        "FAILED_REPORT_RETENTION_DAYS",
+        "FLAKE_THRESHOLD",
+        "GITHUB_CLOSE_FIXED",
+        "GITHUB_FIXED_STREAK",
+        "GITHUB_ISSUE_LABEL",
+        "GITHUB_ISSUE_MIN_FAILURES",
+        "GITHUB_ISSUE_MIN_PROVEN_FLAKES",
+        "GITHUB_ISSUE_MIN_SCORE",
+        "GITHUB_REOPEN_DAYS",
+        "GITHUB_SYNC_BATCH",
+        "GITHUB_TOKEN",
+        "HOST",
+        "INFRA_FAIL_SHARE",
+        "INFRA_MIN_TESTS",
+        "MAX_REPORT_RETRIES",
+        "NEW_TEST_DAYS",
+        "PORT",
+        "PRUNE_BATCH",
+        "PRUNE_INTERVAL_SECONDS",
+        "PRUNE_TIME_BUDGET_SECONDS",
+        "PUBLIC_URL",
+        "RECOVER_THRESHOLD",
+        "REPORT_RETENTION_DAYS",
+        "SCORE_DECAY",
+        "SCORE_HISTORY_RETENTION_DAYS",
+        "SCORE_WINDOW",
+        "WEBHOOK_FORMAT",
+        "WEBHOOK_URLS",
+        "WORKER_POLL_SECONDS",
+    ];
+
+    /// The `FLAKERADAR_`-prefixed keys `values` holds, in map order.
+    fn flakeradar_keys(values: &BTreeMap<String, String>) -> Vec<String> {
+        values
+            .keys()
+            .filter(|key| key.starts_with("FLAKERADAR_"))
+            .cloned()
+            .collect()
+    }
+
+    /// Every name in [`VARIABLES`] with the `FLAKERADAR_` prefix the environment
+    /// adds: the keys a fixture must hold to cover every setting.
+    fn documented_variables() -> Vec<String> {
+        VARIABLES
+            .iter()
+            .map(|name| format!("FLAKERADAR_{name}"))
+            .collect()
+    }
+
     /// A settings map holding `pairs`.
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -1144,10 +1208,12 @@ mod tests {
 
     #[test]
     fn every_setting_defaults_to_the_documented_value() {
-        // The expected values are what `.env.example` and `docs/configuration.md` state, not a
-        // second copy of `Settings::default`: this test is the contract with the
-        // deployment, so a literal here is the requirement and not a restatement
-        // of the code under it.
+        // A literal here is the requirement, not a restatement of the code under
+        // it: this test is the contract with the deployment. It is not a copy of
+        // what `.env.example` and `docs/configuration.md` state, and no test
+        // compares a documented default with these values:
+        // `every_setting_is_documented` only checks that both documents name every
+        // variable, and it is the only test that reads either file.
         let settings = Settings::default();
         assert_eq!(settings.api_token.expose(), DEFAULT_INSECURE_TOKEN);
         assert_eq!(settings.database_url.expose(), DEFAULT_DATABASE_URL);
@@ -1235,6 +1301,13 @@ mod tests {
             ("FLAKERADAR_PORT", "9000"),
             ("SOME_OTHER_VARIABLE", "ignored"),
         ]);
+        // `SOME_OTHER_VARIABLE` stays so "anything else is ignored" is still
+        // tested; every other key must be one of the documented variables.
+        assert_eq!(
+            flakeradar_keys(&values),
+            documented_variables(),
+            "the fixture sets every documented variable and nothing else"
+        );
         let settings = Settings::from_map(&values).expect("the fixture is valid");
         // A `str` field keeps the spaces the environment held: the token is a
         // credential, so nothing rewrites it.
@@ -1291,6 +1364,125 @@ mod tests {
         assert_eq!(settings.prune_time_budget_seconds, 8.0);
         assert_eq!(settings.host, "0.0.0.0");
         assert_eq!(settings.port, 9000);
+    }
+
+    /// The names in [`VARIABLES`] that one of the two configuration documents
+    /// fails to name, each as a message that says which document and which
+    /// variable. `.env.example` needs a line holding `FLAKERADAR_<NAME>=`;
+    /// `docs/configuration.md` needs a table row whose first cell holds
+    /// `` `<NAME>` ``, because some rows name two or three variables.
+    fn undocumented(env_text: &str, docs_text: &str) -> Vec<String> {
+        let mut missing = Vec::new();
+        for name in VARIABLES {
+            let needle = format!("FLAKERADAR_{name}=");
+            if !env_text.lines().any(|line| line.contains(&needle)) {
+                missing.push(format!(".env.example names no {needle}"));
+            }
+            let cell = format!("`{name}`");
+            let has_row = docs_text
+                .lines()
+                .filter(|line| line.starts_with('|'))
+                .any(|line| {
+                    line.split('|')
+                        .nth(1)
+                        .is_some_and(|first| first.contains(&cell))
+                });
+            if !has_row {
+                missing.push(format!(
+                    "docs/configuration.md has no table row whose first cell holds {cell}"
+                ));
+            }
+        }
+        missing
+    }
+
+    /// The two configuration documents, read from the workspace root.
+    fn configuration_documents() -> (String, String) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|directory| {
+                directory.join("Cargo.toml").is_file() && directory.join("crates").is_dir()
+            })
+            .expect("the workspace root holds Cargo.toml and crates/");
+        let env_path = root.join(".env.example");
+        let docs_path = root.join("docs/configuration.md");
+        let read = |path: &std::path::Path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{} should be readable: {error}", path.display()))
+        };
+        (read(&env_path), read(&docs_path))
+    }
+
+    /// A fixture `.env.example` and a fixture `docs/configuration.md` that name
+    /// every variable in [`VARIABLES`], except that `skip_env` is missing from the
+    /// first and `skip_docs` from the second.
+    fn fixture_documents(skip_env: Option<&str>, skip_docs: Option<&str>) -> (String, String) {
+        use std::fmt::Write as _;
+
+        let mut env = String::new();
+        let mut docs = String::new();
+        for name in VARIABLES {
+            if Some(*name) != skip_env {
+                // Writing into a `String` never fails.
+                writeln!(env, "# FLAKERADAR_{name}=1").expect("the fixture is a `String`");
+            }
+            if Some(*name) != skip_docs {
+                writeln!(docs, "| `{name}` | x | y |").expect("the fixture is a `String`");
+            }
+        }
+        (env, docs)
+    }
+
+    #[test]
+    fn every_setting_is_documented() {
+        // The only test that reads either document, and it checks only that each
+        // variable is named there: no test compares a documented default with the
+        // code's, which `every_setting_defaults_to_the_documented_value` pins with
+        // its own literals.
+        let (env, docs) = configuration_documents();
+        assert_eq!(
+            undocumented(&env, &docs),
+            Vec::<String>::new(),
+            "both documents must name every variable `Settings::from_map` reads"
+        );
+    }
+
+    #[test]
+    fn a_document_that_omits_a_variable_names_it_and_the_file() {
+        // A fixture rather than the real documents, so the report itself is what
+        // this test proves and neither file is edited to watch it fail.
+        let (env, docs) = fixture_documents(None, None);
+        assert_eq!(
+            undocumented(&env, &docs),
+            Vec::<String>::new(),
+            "a fixture that names every variable passes"
+        );
+
+        let (env_missing, _) = fixture_documents(Some("PRUNE_BATCH"), None);
+        let missing = undocumented(&env_missing, &docs);
+        assert_eq!(
+            missing.len(),
+            1,
+            "one omitted name is one message: {missing:?}"
+        );
+        let report = missing.first().expect("the check reported one message");
+        assert!(
+            report.contains("PRUNE_BATCH") && report.contains(".env.example"),
+            "the report names the variable and the file: {report}"
+        );
+
+        let (_, docs_missing) = fixture_documents(None, Some("PRUNE_BATCH"));
+        let missing = undocumented(&env, &docs_missing);
+        assert_eq!(
+            missing.len(),
+            1,
+            "one omitted name is one message: {missing:?}"
+        );
+        let report = missing.first().expect("the check reported one message");
+        assert!(
+            report.contains("PRUNE_BATCH") && report.contains("docs/configuration.md"),
+            "the report names the variable and the file: {report}"
+        );
     }
 
     #[test]
