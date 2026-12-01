@@ -28,6 +28,8 @@ function failure(over: Partial<CiRunTestFailure> = {}): CiRunTestFailure {
     github_issue_number: 12,
     github_issue_url: "https://github.com/a/b/issues/12",
     github_issue_closed: false,
+    /** Whether the Test was first seen within the new-test window. */
+    new: false,
     ...over,
   };
 }

@@ -20,6 +20,8 @@ const failedReport: ReportInfo = {
   error: "ParseError: Not a valid JUnit XML report: syntax error",
   counts: null,
   run_id: null,
+  /** Automatic retries spent, capped by the maximum report retries. */
+  retry_count: 0,
   created_at: "2026-09-25T00:00:00Z",
   processed_at: null,
 };

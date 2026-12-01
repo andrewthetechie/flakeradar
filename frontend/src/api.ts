@@ -1,4 +1,5 @@
-// Typed contract with the FastAPI backend (mirrors backend/app/schemas.py).
+// Typed contract with the Rust schemas of crates/flakeradar-core/src/dto/answers.rs, checked by src/api.contract.test.ts
+// against the served OpenAPI document.
 
 // The list-filter table (urlState.ts) declares each filter's wire name and value
 // spelling; fetchTests/fetchJobs below build their filter params from it. The
@@ -56,6 +57,10 @@ export interface TestCase {
   github_issue_number: number | null;
   github_issue_url: string | null;
   github_issue_closed: boolean;
+  /** When the Test was first seen (RFC 3339). */
+  first_seen_at: string;
+  /** Whether the Test was first seen within the new-test window. */
+  new: boolean;
   /** How many CI runs the Test failed in within the impact window. */
   impacted_runs: number;
   /** How many non-default branches the Test's failures broke within the impact window. */
@@ -451,6 +456,8 @@ export interface ReportInfo {
   error: string | null;
   counts: Record<string, number> | null;
   run_id: number | null;
+  /** Automatic retries spent, capped by the maximum report retries. */
+  retry_count: number;
   created_at: string;
   processed_at: string | null;
 }
@@ -501,6 +508,8 @@ export interface CiRunTestFailure {
   github_issue_number: number | null;
   github_issue_url: string | null;
   github_issue_closed: boolean;
+  /** Whether the Test was first seen within the new-test window. */
+  new: boolean;
 }
 
 export interface CiRunFailedJob {
