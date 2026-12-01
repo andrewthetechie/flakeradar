@@ -199,21 +199,28 @@ fn a_tier_literal_outside_the_tier_module_is_flagged() {
 }
 
 /// The prefix of a flat GitHub setting read: `Settings`' `github_*` fields, named
-/// through any receiver variable.
+/// through any receiver variable. The files it is enforced in are the GitHub
+/// modules and the settings tool, `crates/flakeradar/src/mcp/tools/get_settings.rs`.
 const GITHUB_FLAT_FIELD: &str = "settings.github_";
 
 /// The directory whose modules must read the `Settings::github` projection instead
-/// of the flat fields, and which this scan alone covers.
+/// of the flat fields, and which this scan covers alongside the settings tool
+/// `crates/flakeradar/src/mcp/tools/get_settings.rs`.
 const GITHUB_SCAN_DIR: &str = "crates/flakeradar/src/github/";
 
-/// Every line of a file under `crates/flakeradar/src/github/` that names a flat
-/// GitHub setting field, each naming the file, the line and the line itself.
+/// The settings tool the scan covers as well as the directory: it answers the same
+/// GitHub gates, so it reads the projection too.
+const GITHUB_TOOL_FILE: &str = "crates/flakeradar/src/mcp/tools/get_settings.rs";
+
+/// Every line of a file under `crates/flakeradar/src/github/`, or of the settings
+/// tool `crates/flakeradar/src/mcp/tools/get_settings.rs`, that names a flat GitHub
+/// setting field, each naming the file, the line and the line itself.
 ///
-/// No file in the directory is exempt: every GitHub module reads the projection.
-/// The match is case-sensitive, like `rg`'s default, and files outside the scanned
-/// directory answer nothing at all.
+/// No scanned file is exempt: every GitHub module and the settings tool reads the
+/// projection. The match is case-sensitive, like `rg`'s default, and files outside
+/// the directory and the tool answer nothing at all.
 fn github_flat_read_offences(name: &str, text: &str) -> Vec<String> {
-    if !name.starts_with(GITHUB_SCAN_DIR) {
+    if !name.starts_with(GITHUB_SCAN_DIR) && name != GITHUB_TOOL_FILE {
         return Vec::new();
     }
     let mut offences = Vec::new();
@@ -225,11 +232,12 @@ fn github_flat_read_offences(name: &str, text: &str) -> Vec<String> {
     offences
 }
 
-/// The GitHub modules read their configuration through the `github()` projection:
-/// no source file under `crates/flakeradar/src/github/` names a flat `github_*`
+/// The GitHub modules and the settings tool read their configuration through the
+/// `github()` projection: no source file under `crates/flakeradar/src/github/`, and
+/// not `crates/flakeradar/src/mcp/tools/get_settings.rs`, names a flat `github_*`
 /// field of `Settings`.
 #[test]
-fn the_github_modules_read_the_projection_not_the_flat_fields() {
+fn the_github_modules_and_the_settings_tool_read_the_projection_not_the_flat_fields() {
     let offences: Vec<String> = sources()
         .iter()
         .flat_map(|(name, text)| github_flat_read_offences(name, text))
@@ -257,6 +265,18 @@ fn a_flat_github_read_inside_the_github_modules_is_flagged() {
               let score = settings.github_issue_min_score;"
         ],
         "the flat read is reported with its file and line"
+    );
+    // The settings tool is covered by the same rule.
+    assert_eq!(
+        github_flat_read_offences(
+            "crates/flakeradar/src/mcp/tools/get_settings.rs",
+            "    let score = settings.github_issue_min_score;\n",
+        ),
+        vec![
+            "crates/flakeradar/src/mcp/tools/get_settings.rs:1: \
+              let score = settings.github_issue_min_score;"
+        ],
+        "the flat read is reported in the settings tool as well"
     );
     // The projection call spells no flat field, so it never reads as an offence,
     // and neither does a line that names no GitHub setting at all.
