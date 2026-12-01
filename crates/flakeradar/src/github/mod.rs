@@ -171,20 +171,18 @@ pub async fn on_report_processed(
         }
         filed.insert(kind, report);
     }
-    for kind in EntityKind::ALL {
-        // A kind reaches this loop only by being filed and inserted above, so the
-        // lookup cannot miss; each kind filters against its own `linked` set.
-        let Some(report) = filed.get(&kind) else {
-            continue;
-        };
-        let linked = &report.linked;
+    // A filing that stopped the store returned above, so this map holds one report
+    // per entity, and it walks its keys in `EntityKind`'s declared order — the
+    // order `EntityKind::ALL` lists. Each entity filters its own note batch
+    // against the ids its own filing linked.
+    for (kind, report) in filed {
         let ids: Vec<i32> = match kind {
             EntityKind::Test => &outcome.touched_test_ids,
             EntityKind::Job => &outcome.touched_job_ids,
         }
         .iter()
         .copied()
-        .filter(|id| !linked.contains(id))
+        .filter(|id| !report.linked.contains(id))
         .collect();
         note_fixed_for(db, kind, &ids, settings, api, clock, stop).await;
     }
