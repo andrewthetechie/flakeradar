@@ -502,7 +502,7 @@ fn time_values_the_record_accepts_keep_their_meaning() {
 }
 
 #[test]
-fn a_testcase_time_with_thousands_commas_is_read_as_junitparser_reads_it() {
+fn a_testcase_time_with_thousands_commas_is_read_as_one_number() {
     // Every comma goes before the testcase's own `time` is parsed, so a
     // thousands separator is part of a number here.
     let case =
@@ -650,9 +650,8 @@ fn an_external_entity_is_never_fetched() {
     );
 }
 
-// The review of PR #135 found the recorded parser and this one disagreeing on the
-// inputs below. Each expected value was recorded by running the recorded parser
-// over the same bytes.
+// Comments and processing instructions inside captured text, and the Latin-1
+// label.
 
 /// A failing case's details, read the way this parser joins them.
 fn details(xml: &str) -> String {
@@ -717,8 +716,7 @@ fn a_comment_before_a_stack_trace_keeps_the_message_and_details() {
 #[test]
 fn iso_8859_1_is_true_latin_1() {
     // The label names true Latin-1, so 0x80 is U+0080 rather than the euro sign
-    // WHATWG's alias for the label would give it. The fingerprint is the recorded
-    // one.
+    // WHATWG's alias for the label would give it, and the fingerprint follows.
     let xml = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><testsuite name=\"s\"><testcase classname=\"c\" name=\"na\x80me\"/></testsuite>";
     let case = &parse_junit_xml(xml, 1).unwrap()[0];
     assert_eq!(case.name.as_str(), "na\u{80}me");

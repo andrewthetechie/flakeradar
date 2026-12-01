@@ -1100,8 +1100,8 @@ mod tests {
     use super::LineCounted;
     use super::{
         DEFAULT_DATABASE_URL, DEFAULT_HOST, DEFAULT_INSECURE_TOKEN, DEFAULT_PORT, DigestSchedule,
-        Secret, Settings, SettingsError, assert_secure_token, check_api_token, dotenv_values,
-        environment_values, is_default_token,
+        Secret, Settings, SettingsError, WebhookFormat, assert_secure_token, check_api_token,
+        dotenv_values, environment_values, is_default_token,
     };
 
     /// Every variable `Settings::from_map` reads, without the `FLAKERADAR_`
@@ -1236,10 +1236,7 @@ mod tests {
         assert_eq!(settings.infra_fail_share, 0.8);
         assert_eq!(settings.infra_min_tests, 20);
         assert_eq!(settings.webhook_urls.expose(), "");
-        assert_eq!(
-            settings.webhook_format,
-            flakeradar_core::notify::WebhookFormat::Json
-        );
+        assert_eq!(settings.webhook_format, WebhookFormat::Json);
         assert_eq!(settings.digest, None);
         assert_eq!(settings.cors_origins, "http://localhost:5173");
         assert_eq!(settings.worker_poll, Duration::from_secs(1));
@@ -1334,10 +1331,7 @@ mod tests {
             settings.webhook_urls.expose(),
             "https://hooks.example.com/a"
         );
-        assert_eq!(
-            settings.webhook_format,
-            flakeradar_core::notify::WebhookFormat::Slack
-        );
+        assert_eq!(settings.webhook_format, WebhookFormat::Slack);
         assert_eq!(
             settings.digest,
             Some(DigestSchedule {
@@ -1639,12 +1633,20 @@ mod tests {
     }
 
     #[test]
+    fn the_webhook_format_can_be_set_back_to_json_by_name() {
+        let settings = Settings::from_map(&map(&[("FLAKERADAR_WEBHOOK_FORMAT", "json")]))
+            .expect("`json` is a Webhook format");
+        assert_eq!(settings.webhook_format, WebhookFormat::Json);
+    }
+
+    #[test]
     fn a_non_postgres_url_is_refused_with_the_documented_text() {
         let error = Settings::from_map(&map(&[("FLAKERADAR_DATABASE_URL", "sqlite:///x.db")]))
             .expect_err("sqlite is not PostgreSQL");
         assert_eq!(
             error.to_string(),
-            "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL (postgresql://user:pass@host:5432/db)"
+            "FLAKERADAR_DATABASE_URL must be a PostgreSQL URL \
+             (postgresql://user:pass@host:5432/db)"
         );
         for url in ["postgresql://u:p@h:5432/d", "postgres://u:p@h:5432/d"] {
             let settings = Settings::from_map(&map(&[("FLAKERADAR_DATABASE_URL", url)]))

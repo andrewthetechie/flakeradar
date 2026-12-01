@@ -15,7 +15,7 @@
 /// the score, the tier and the trend, and a page is read once per request. Both
 /// surfaces enforce it, so the same question about one database cannot be answered
 /// a hundred rows differently; the bound is in the published 422 and in the MCP
-/// tools' refusal, and `tests/parity` replays both. Raising it grows the largest
+/// tools' refusal. Raising it grows the largest
 /// answer either surface builds; lowering it refuses a page the frontend or an agent
 /// already asks for. `routes/reads.rs` bounds `page_size` and the `page` offset with
 /// it, `mcp` refuses a larger `limit` with it, and `defaults::DEFAULT_PAGE_SIZE`

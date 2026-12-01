@@ -52,8 +52,7 @@ async fn a_trailing_slash_redirects_to_the_path_without_it() {
     let reply = get(&app, "/api/health/").await;
     assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(reply.header("location").as_deref(), Some("/api/health"));
-    // The redirect carries no body and no content type, and the recorded goldens
-    // are compared on both.
+    // The redirect carries no body and no content type.
     assert_eq!(reply.body, Vec::<u8>::new());
     assert_eq!(reply.header("content-type"), None);
 

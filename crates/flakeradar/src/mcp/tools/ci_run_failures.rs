@@ -1,7 +1,8 @@
 //! The `ci_run_failures` tool: the failing Tests and failed Jobs of one CI run attempt.
 //!
 //! The name, title, description, argument schema and annotations are the wire
-//! contract `tests/parity` replays, so they stay literals here.
+//! contract that the `tools/list` snapshot of `tests/contract.rs` pins, so they stay
+//! literals here.
 
 // Rust guideline compliant 2026-07-21
 
@@ -9,7 +10,7 @@ use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use flakeradar_core::{identity::normalize_repo, py::strip_wire_whitespace, types::CiRunId};
+use flakeradar_core::{identity::normalize_repo, text::strip_wire_whitespace, types::CiRunId};
 use flakeradar_db::reads::{self, FAILURES_LIMIT};
 
 use crate::mcp::{

@@ -17,7 +17,7 @@
 //!
 //! The one construction question the tasks share lives here too: [`target`]
 //! answers which settings make a Webhook target, so the parse-and-gate rule is
-//! stated once for the Notification, the digest and the parity harness.
+//! stated once for the Notification and the digest.
 
 // Rust guideline compliant 2026-07-21
 

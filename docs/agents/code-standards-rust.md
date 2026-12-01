@@ -143,13 +143,12 @@ that promise; clippy covers only part of the checklist.
     the batches it finished (`flakeradar_test_support::until_finished`), a stub records a call,
     a `Notify` marks the moment. A negative assertion waits for that signal first, so
     "nothing was sent" is a claim about a task that ran.
-  - Three facts have no signal, and each is one documented helper in
+  - Two facts have no signal, and each is one documented helper in
     `flakeradar-test-support` rather than a sleep at the call site:
     `wait_until` polls a row, a counter or a socket answer and fails on a 30-second deadline
-    (a bound on a failure, never on a duration); `within` asserts that a cancellation did not
-    sit through the seconds the cancelled work asked for, which is the only observable a
-    cancel has; and `tests/parity.rs` bounds its own waits so a stuck replay reports a
-    mismatch in its answer instead of panicking. Every other sleeping wait is a bug.
+    (a bound on a failure, never on a duration); and `within` asserts that a cancellation did
+    not sit through the seconds the cancelled work asked for, which is the only observable a
+    cancel has. Every other sleeping wait is a bug.
   - Two more reads of the real clock are listed here because the clock is the subject.
     A retention window and a "new within N days" filter are about the present day, so the
     tests that age rows and the `days_ago` helpers count back from `Utc::now()`; and
@@ -158,9 +157,9 @@ that promise; clippy covers only part of the checklist.
 - Test-only helpers — test databases, factories, mocks — live in `flakeradar-test-support`, which
   only a `[dev-dependencies]` entry can name, so no test helper reaches a release binary
   (M-TEST-UTIL).
-- Golden fixtures for the JUnit corpus live in `tests/parity/golden/`. A test never edits one;
-  an intended behaviour change goes in
-  `tests/parity/allowed-differences.json`.
+- Snapshot files (`CONTRIBUTING.md`, *Snapshots*) are written only when
+  `FLAKERADAR_RECORD_SNAPSHOTS=1` is set, never by hand. An intended behaviour change rewrites
+  them in the same PR.
 - CI gates line and branch coverage against `coverage-floor.json` at the repo root. A change
   that adds tests raises floors in the same PR. A total below `main`'s fails the PR only when
   it also leaves more lines or branches uncovered, so deleting covered code does not.
@@ -178,5 +177,5 @@ that promise; clippy covers only part of the checklist.
 - [ ] No secrets or Failure details in logs; no `println!`/`dbg!`.
 - [ ] New I/O reached through an injected seam, not a real clock or a hard-coded URL.
 - [ ] New invariant-bearing newtypes have a fallible constructor and no infallible `From`.
-- [ ] Glossary vocabulary in identifiers; scores, fingerprints and categories match Python.
+- [ ] Glossary vocabulary in identifiers; fingerprints stay stable.
 - [ ] Lint set unchanged; any override is `#[expect(..., reason = "...")]`.

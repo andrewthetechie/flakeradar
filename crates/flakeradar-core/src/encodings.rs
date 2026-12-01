@@ -530,7 +530,7 @@ static TABLES: &[(&str, SingleByte)] = &[
     ),
 ];
 
-/// The rule each label decodes by, keyed by Python's normalized spelling.
+/// The rule each label decodes by, keyed by its normalized spelling.
 static RULES: LazyLock<HashMap<&'static str, Rule>> = LazyLock::new(|| {
     let mut rules = HashMap::new();
     rules.insert("037", Rule::Refused);
@@ -978,7 +978,7 @@ fn table(name: &str) -> SingleByte {
         .unwrap_or_else(|| panic!("the {name} code page has no table"))
 }
 
-/// Python's label normalization: lowercase, and every run of non-alphanumeric
+/// The label normalization: lowercase, and every run of non-alphanumeric
 /// characters becomes one `_`.
 fn normalized(label: &str) -> String {
     let mut out = String::with_capacity(label.len());

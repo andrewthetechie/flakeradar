@@ -63,16 +63,13 @@ a score inside the band is still evidence worth filing. Moving it onto
 `flaky_since` would stop filing for Tests whose score had dropped to 0.25 while
 their issue is still open, which is the opposite of what the gate is for.
 
-## The SQL tier filters are the known gap
+## The SQL tier filters read the stored state
 
-The leaderboard's tier filter, the summary counts, the new-flaky count and the
-`/metrics` gauges are SQL over the cached score (`reads.rs` and `metrics.rs`), and
-they still compare `flakiness_score` with the Flake threshold. A list filtered by
-score and a `tier` field read from `flaky_since` can therefore disagree for a row
-inside the band; the parity replay reports exactly those goldens as the allowed
-difference `tier-hysteresis` (`tests/parity/allowed-differences.json`). Moving each
-SQL comparison to the column is the follow-up, and until it lands the dashboards
-read the tier honestly but filter it approximately.
+The leaderboard's tier filter, the summary counts, the new-flaky count, the category
+counts and the `/metrics` gauges are SQL, and each reads the flaky state from
+`flaky_since` instead of comparing the score with the Flake threshold.
+`crates/flakeradar-db/src/tier.rs` states those comparisons once, so a filtered list and
+the `tier` field of a row cannot disagree inside the band.
 
 ## Considered Options
 

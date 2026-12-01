@@ -3,8 +3,7 @@
 //!
 //! Every handler validates its query the way this API answers a bad one, calls
 //! one function in `flakeradar_db::reads`, and serializes the DTO from
-//! `flakeradar-core`. The 422 shapes are part of the wire, so `tests/parity`
-//! replays each one.
+//! `flakeradar-core`. The 422 shapes are part of the wire.
 
 // Rust guideline compliant 2026-07-21
 
@@ -91,7 +90,7 @@ fn detail_error(message: impl Into<String>) -> ApiError {
 /// `q` is matched as a substring of a name, a classname or a file, and 200 keeps
 /// the pattern short enough for the index to help while admitting a full
 /// `file::test` path. The bound is published on both leaderboards, which share
-/// the filter, and `tests/parity` replays the 422 for a longer one.
+/// the filter.
 const QUERY_MAX: usize = 200;
 
 /// Records a string with a NUL in it, and one longer than its limit.

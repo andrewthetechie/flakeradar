@@ -1,5 +1,5 @@
 //! The baseline migration: what it creates, that it runs once, and that it
-//! refuses a database an older FlakeRadar created.
+//! refuses a database whose tables it did not create.
 
 // Rust guideline compliant 2026-07-21
 
@@ -67,10 +67,10 @@ async fn migration_table_exists(db: &impl ConnectionTrait) -> bool {
         .unwrap_or(false)
 }
 
-/// The detail of a legacy-database refusal, or a panic naming the other error.
+/// The detail of a foreign-database refusal, or a panic naming the other error.
 fn the_refusal_message(error: DbError) -> String {
-    let DbError::LegacyDatabase { detail } = error else {
-        panic!("expected a legacy-database refusal, got {error:?}");
+    let DbError::ForeignDatabase { detail } = error else {
+        panic!("expected a foreign-database refusal, got {error:?}");
     };
     detail
 }
@@ -444,32 +444,6 @@ async fn concurrent_migration_runs_apply_the_baseline_once() {
 }
 
 #[tokio::test]
-async fn an_alembic_database_is_refused_and_left_alone() {
-    let db = TestDb::empty().await.expect("an empty test database");
-    db.connection()
-        .execute_unprepared("CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)")
-        .await
-        .expect("the marker table is created");
-
-    let error = run_migrations(db.connection())
-        .await
-        .expect_err("an Alembic database is refused");
-    assert!(
-        the_refusal_message(error).contains("alembic_version"),
-        "the detail names the table"
-    );
-    assert_eq!(
-        app_tables(db.connection()).await,
-        Vec::<String>::new(),
-        "the baseline tables were not created"
-    );
-    assert!(
-        !migration_table_exists(db.connection()).await,
-        "nothing was recorded as migrated"
-    );
-}
-
-#[tokio::test]
 async fn app_tables_without_a_migration_table_are_refused() {
     let db = TestDb::empty().await.expect("an empty test database");
     db.connection()
@@ -510,23 +484,19 @@ async fn unrelated_tables_do_not_make_a_database_foreign() {
 }
 
 #[tokio::test]
-async fn the_refusal_names_the_cutover_notes() {
+async fn the_refusal_says_to_use_an_empty_database() {
     let db = TestDb::empty().await.expect("an empty test database");
     db.connection()
-        .execute_unprepared("CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)")
+        .execute_unprepared("CREATE TABLE repos (id integer NOT NULL)")
         .await
-        .expect("the marker table is created");
+        .expect("an app table is created");
 
     let message = run_migrations(db.connection())
         .await
-        .expect_err("an Alembic database is refused")
+        .expect_err("a foreign database is refused")
         .to_string();
-    assert!(
-        message.contains("not created by FlakeRadar 0.2 or later"),
-        "{message}"
-    );
-    assert!(message.contains("needs a fresh database"), "{message}");
-    assert!(message.contains("cutover notes in the README"), "{message}");
+    assert!(message.contains("not created by FlakeRadar"), "{message}");
+    assert!(message.contains("an empty database"), "{message}");
 }
 
 // Statement splitting is not reachable through a database test alone, so its

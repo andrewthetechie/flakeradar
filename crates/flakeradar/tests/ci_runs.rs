@@ -1042,6 +1042,18 @@ async fn an_empty_ci_run_id_answers_the_404_body() {
 }
 
 #[tokio::test]
+async fn an_attempt_below_one_is_a_422_naming_the_bound() {
+    let db = TestDb::new().await.expect("a test database");
+    let reply = get(&app(&db, &[]), &url("100", "acme/app", "&ci_run_attempt=0")).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.json()["detail"][0]["type"], "greater_than_equal");
+    assert_eq!(
+        reply.json()["detail"][0]["loc"],
+        json!(["query", "ci_run_attempt"])
+    );
+}
+
+#[tokio::test]
 async fn a_ci_run_id_over_two_hundred_and_fifty_five_characters_is_a_422() {
     let db = TestDb::new().await.expect("a test database");
     let long = "r".repeat(256);

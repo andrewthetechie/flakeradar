@@ -58,7 +58,7 @@ fn item_names(page: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The writers-app / fantasy fixture the recorded scenarios seed.
+/// The writers-app / fantasy fixture the read tests are asserted over.
 async fn seed(db: &TestDb) {
     let connection = db.connection();
     let wb = make_project()
@@ -896,7 +896,7 @@ async fn q_rejects_a_query_over_two_hundred_characters() {
     assert_eq!(reply.json()["detail"][0]["loc"], json!(["query", "q"]));
 }
 
-/// The quarantine fixture the recorded scenarios seed.
+/// The fixture the quarantine tests are asserted over.
 async fn seed_quarantine(db: &TestDb) {
     let project = make_project()
         .repo("acme/app")

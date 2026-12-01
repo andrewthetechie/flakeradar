@@ -3,7 +3,7 @@
 //! A JSON body is validated in one pass with the lax rules and every field it
 //! refuses is reported; `serde` alone stops at the first failure and accepts no
 //! other spelling of a value, so the readers are this crate's own. Each test
-//! pins one recorded answer, so the server answers what CI already sends, and
+//! pins one answer of the wire, so a body CI already sends keeps its answer, and
 //! states it through [`assert_refused`] or [`assert_accepted`]: a table of cases
 //! reads as the table, with the assertions out of the way.
 
@@ -34,7 +34,7 @@ fn test_app(db: &TestDb) -> axum::Router {
 }
 
 /// The `(type, loc)` of every issue a 422 carries, which is what the `detail`
-/// list names and what the parity replay compares.
+/// list names.
 fn issues(reply: &Reply) -> Vec<(String, Value)> {
     reply.json()["detail"]
         .as_array()
@@ -375,9 +375,7 @@ async fn refused_timestamp(app: &axum::Router, field: &str, value: &Value) -> Re
 async fn the_pipeline_body_reads_a_timestamp_the_way_the_wire_does() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = test_app(&db);
-    // Every spelling this reader takes, and the instant it means, with the
-    // reference's own answer for each. The epoch rows are measured from it
-    // rather than inferred.
+    // Every spelling this reader takes, and the instant it means.
     for (value, instant) in [
         (json!("2026-01-01T00:00:00Z"), "2026-01-01T00:00:00.000000Z"),
         (

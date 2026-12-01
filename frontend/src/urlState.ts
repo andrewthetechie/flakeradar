@@ -67,7 +67,7 @@ export const DEFAULT_VIEW: ViewState = {
 const SORTS: readonly SortKey[] = ["score", "last_seen", "proven", "impact"];
 const ISSUE_FILTERS: readonly IssueFilter[] = ["linked", "none"];
 
-/** The backend's failure taxonomy (mirrors backend/app/schemas.py). Lives here
+/** The backend's failure taxonomy (mirrors crates/flakeradar-core/src/classify.rs). Lives here
  *  rather than in `api.ts` because the `cause` descriptor reads it at table
  *  init, and `api.ts` imports that table at runtime. `api.ts` re-exports both
  *  names, so importers keep spelling them as before. */

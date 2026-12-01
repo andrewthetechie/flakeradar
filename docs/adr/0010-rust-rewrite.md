@@ -4,6 +4,8 @@ status: accepted
 
 # Replace the Python backend with one Rust binary, cut over by fresh install
 
+**Update (2026-11-30):** The cutover is complete. The suite that replayed the Python server's recorded answers, the check of the schema against that server's dump, and the support for its `postgresql+asyncpg://` URL are removed. The binary still refuses a database that holds FlakeRadar table names and no `seaql_migrations` table, which covers a database the Python server created. The answers that outside readers depend on are now pinned by snapshots of this server's own output.
+
 FlakeRadar should run from a single binary plus a PostgreSQL database, on Linux, macOS and Windows, so we replace the FastAPI backend with Rust: Axum for HTTP, SeaORM 2 for SQL, `rmcp` for MCP, and the React frontend embedded in the binary at compile time. The frontend stays a separate app in `frontend/`. The Python server is deleted in the same PR that adds the Rust one, so `main` never has two backends.
 
 The goal is functional parity, not identical bytes. A response may change only if the frontend, the actions, the samples, MCP clients, Fabro and other CI reporters keep working, and each change is recorded. Test fingerprints stay byte-identical because Fabro's issue keys depend on them.

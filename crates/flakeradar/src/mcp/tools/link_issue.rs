@@ -1,7 +1,8 @@
 //! The `link_issue` tool: records that a GitHub issue tracks a Test or Job.
 //!
 //! The name, title, description, argument schema and annotations are the wire
-//! contract `tests/parity` replays, so they stay literals here.
+//! contract that the `tools/list` snapshot of `tests/contract.rs` pins, so they stay
+//! literals here.
 
 // Rust guideline compliant 2026-07-21
 

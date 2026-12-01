@@ -26,7 +26,7 @@ use crate::dto::{lax_bool, optional_timestamp, timestamp};
 use crate::identity::{IdentityError, normalize_provider, normalize_repo};
 use crate::lax;
 use crate::model::JobStatus;
-use crate::py::strip_wire_whitespace;
+use crate::text::strip_wire_whitespace;
 use crate::types::CiRunId;
 
 use super::refusal::{
@@ -67,19 +67,17 @@ pub struct JobResultIn {
 /// `ci_job_id`, a `ci_run_id` or a runner label, in code points.
 ///
 /// This is the bound this API publishes: a longer value is refused with the 422
-/// `string_too_long` naming the field, which `tests/parity` replays against the
-/// recorded answer. Raising it would accept a Report no consumer has ever sent
-/// and store a name in a `text` column that the published contract says is too
-/// long; lowering it would refuse an `owner/repo` or a matrix Job name a CI
-/// provider really reports.
+/// `string_too_long` naming the field. Raising it would accept a Report no consumer
+/// has ever sent and store a name in a `text` column that the published contract
+/// says is too long; lowering it would refuse an `owner/repo` or a matrix Job name
+/// a CI provider really reports.
 pub const NAME_MAX: usize = 255;
 
 /// The longest name a Pipeline's Job may carry, in code points.
 ///
 /// A matrix Job's name spells its whole matrix in one string, such as
 /// `test (ubuntu-24.04, 3.12)`, and several of those run long, so a Job name gets
-/// twice the room an identity does. The bound is part of the published 422 and
-/// `tests/parity` replays it.
+/// twice the room an identity does. The bound is part of the published 422.
 pub const JOB_NAME_MAX: usize = 512;
 
 /// The longest Report `pipeline`, in code points.
@@ -107,8 +105,8 @@ pub const PROVIDER_MAX: usize = 32;
 ///
 /// A Project is a test suite's name (`frontend`, `backend`, `e2e`), so a short
 /// word is normal and 100 is generous. The bound is published on both the ingest
-/// query and the read filters, and `tests/parity` replays the 422 for a longer
-/// one. The column is `text`, so nothing in the database enforces it.
+/// query and the read filters. The column is `text`, so nothing in the database
+/// enforces it.
 pub const PROJECT_MAX: usize = 100;
 
 /// The longest path a Report or a query may name, in code points.
@@ -123,15 +121,15 @@ pub const PATH_MAX: usize = 1024;
 ///
 /// A GitHub issue URL with a long Repo name and a query string fits well inside
 /// 2048, which is the bound browsers and GitHub's own API work to. The column is
-/// `text`; the bound is the contract's, and `tests/parity` replays the 422.
+/// `text`; the bound is the contract's.
 pub const URL_MAX: usize = 2048;
 
 /// The longest `runner_labels` list a Job may carry.
 ///
 /// A GitHub Actions matrix leg reports one label per dimension plus its own
 /// (`ubuntu-24.04`, `3.12`, `gpu` and so on), so a handful is normal and 50 is
-/// far past any real matrix. A longer list is refused with the recorded 422
-/// rather than stored; the list is stored as one row's text, so no index or
+/// far past any real matrix. A longer list is refused with a 422 rather than
+/// stored; the list is stored as one row's text, so no index or
 /// column width bounds it.
 const RUNNER_LABELS_MAX: usize = 50;
 
@@ -666,7 +664,7 @@ impl QuarantineIn {
 /// A reason is a sentence or two, such as "fails on CI's Windows runner, see
 /// issue 42"; 500 characters holds that with room to spare. The value travels to
 /// the frontend's quarantine form, which publishes the same bound, and a longer
-/// one is refused with the recorded 422.
+/// one is refused with a 422.
 const QUARANTINE_REASON_MAX: usize = 500;
 
 /// The most days a quarantine may last.
@@ -674,7 +672,7 @@ const QUARANTINE_REASON_MAX: usize = 500;
 /// A quarantine expires by itself when its day count runs out, so this bound is
 /// how far ahead one person can switch a Test off without coming back to it. A
 /// year is the longest a fix could plausibly take; a longer one would be a way to
-/// forget a Test forever, so it is refused with the recorded 422.
+/// forget a Test forever, so it is refused with a 422.
 const QUARANTINE_DAYS_MAX: i64 = 365;
 
 /// A human's acknowledgement decision.
@@ -766,7 +764,7 @@ impl AcknowledgeIn {
 /// A reason is a sentence or two, such as "fails on CI's Windows runner, see
 /// issue 42"; 500 characters holds that with room to spare. The bound is the
 /// quarantine reason's, so the two decisions a human files read the same, and a
-/// longer one is refused with the recorded 422.
+/// longer one is refused with a 422.
 const ACKNOWLEDGE_REASON_MAX: usize = 500;
 
 /// The most days an acknowledgement may last.
@@ -774,8 +772,7 @@ const ACKNOWLEDGE_REASON_MAX: usize = 500;
 /// An acknowledgement is one person saying they own a Test for now, unlike a
 /// quarantine, which parks it for as long as a fix may take. It expires unless
 /// its owner renews it, so 30 days is the longest claim the API takes: anything
-/// longer would be a way to stop looking at a Test, so it is refused with the
-/// recorded 422.
+/// longer would be a way to stop looking at a Test, so it is refused with a 422.
 const ACKNOWLEDGE_DAYS_MAX: i64 = 30;
 
 /// The largest GitHub issue number a link can hold.

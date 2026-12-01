@@ -96,8 +96,8 @@ async fn call_result(app: &Router, tool: &str, arguments: Value) -> Value {
 
 /// Asserts the status a tool whose statement failed answers.
 ///
-/// A tool's failure is carried inside the JSON-RPC answer with HTTP 200, recorded
-/// from a real client, so a failed statement must never become an HTTP 500.
+/// A tool's failure is carried inside the JSON-RPC answer with HTTP 200, so a
+/// failed statement must never become an HTTP 500.
 fn assert_answered_ok(reply: &Reply) {
     assert_eq!(
         reply.status,
@@ -113,7 +113,7 @@ fn assert_answered_ok(reply: &Reply) {
 /// answer HTTP 200 with a JSON-RPC *result* — never a JSON-RPC `error`, because
 /// the request itself was well formed — whose only content is one text block,
 /// whose `isError` is true, and which carries no structured content field at all.
-/// (A refusal does the same but with an explicit `null`, golden `mcp/09`.)
+/// (A refusal does the same but with an explicit `null`.)
 fn error_result_text(reply: &Reply) -> String {
     assert_answered_ok(reply);
     let body = reply.json();
@@ -606,36 +606,6 @@ async fn a_test_id_that_is_no_positive_integer_is_invalid_params() {
 }
 
 #[tokio::test]
-async fn the_instructions_are_the_recorded_text() {
-    // The instructions are the contract every client reads first, so they are
-    // compared against the recorded golden rather than a copy in this file.
-    let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
-    let reply = rpc(
-        &app,
-        "initialize",
-        None,
-        json!({
-            "protocolVersion": VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0"},
-        }),
-    )
-    .await;
-    let result = reply.json()["result"].clone();
-    assert_eq!(result["serverInfo"]["name"], "FlakeRadar");
-    let golden: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/parity/golden/mcp/05.json"),
-        )
-        .expect("the recorded initialize answer is readable"),
-    )
-    .expect("the golden is JSON");
-    assert_eq!(result["instructions"], golden["result"]["instructions"]);
-}
-
-#[tokio::test]
 async fn a_request_without_a_token_is_refused_with_a_challenge() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = mcp_app(&db);
@@ -946,6 +916,29 @@ async fn seed_new_within_days(db: &TestDb) {
     ] {
         make_job_score(entity, day(days), score).create(db).await;
     }
+}
+
+#[tokio::test]
+async fn get_test_answers_the_score_history_oldest_first() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db);
+    let project = make_project().repo("acme/app").create(&db).await;
+    let test = make_test_case(&project)
+        .name("flaps")
+        .flakiness_score(0.6)
+        .create(&db)
+        .await;
+    for (days, score) in [(1, 0.6), (3, 0.2)] {
+        make_test_score(&test, day(days), score).create(&db).await;
+    }
+    let found = call(&app, "get_test", json!({"test_id": test.id})).await;
+    assert_eq!(
+        found["score_history"],
+        json!([
+            {"day": day(3), "flakiness_score": 0.2},
+            {"day": day(1), "flakiness_score": 0.6},
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1320,8 +1313,8 @@ async fn get_job_by_id_and_by_name_with_explained_failures() {
             "url",
         ]
     );
-    // The recorded timestamps write `+00:00`; this server writes the six-digit `Z`
-    // spelling, so the assertion is on that contract.
+    // This server writes the six-digit `Z` spelling, so the assertion is on that
+    // contract.
     let created_at = explained["created_at"]
         .as_str()
         .expect("created_at is text");
@@ -1899,11 +1892,11 @@ async fn an_unknown_tool_and_an_unreadable_argument_are_error_results() {
         text.starts_with("1 validation error for call[top_flaky_tests]\nlimit\n  "),
         "the text opens with the header and the field: {text:?}"
     );
-    // The diagnosis is the recorded sentence, without the type, value and
-    // documentation-URL tail that went with it.
+    // The diagnosis is one sentence, with no type, value or documentation-URL
+    // tail.
     assert!(
         text.ends_with("Input should be a valid integer, unable to parse string as an integer"),
-        "the diagnosis is the recorded one: {text:?}"
+        "the diagnosis is that sentence: {text:?}"
     );
     let missing = rpc(
         &app,
@@ -1913,8 +1906,7 @@ async fn an_unknown_tool_and_an_unreadable_argument_are_error_results() {
     )
     .await;
     let text = error_result_text(&missing);
-    // The field is named; only the diagnosis's own wording (`Missing required
-    // argument`) is a recorded difference.
+    // The field is named.
     assert!(
         text.starts_with("1 validation error for call[top_flaky_tests]\nrepo\n  "),
         "a missing field is named: {text:?}"

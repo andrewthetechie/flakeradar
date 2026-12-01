@@ -1,9 +1,7 @@
--- FlakeRadar 0.2 baseline schema.
+-- FlakeRadar baseline schema: the tables, columns, types, defaults, constraint
+-- names and index names a fresh install starts with.
 --
--- This is the recorded baseline schema (tests/parity/schema.sql) as
--- one applyable script: same tables, columns, types, defaults, constraint names
--- and index names. The migration in src/migration.rs runs it statement by
--- statement. Do not restate a semicolon inside a string literal: the splitter
+-- The migration in src/migration.rs runs it statement by statement. Do not restate a semicolon inside a string literal: the splitter
 -- splits on semicolons.
 
 CREATE TABLE public.job_executions (

@@ -54,8 +54,8 @@ use crate::tier;
 ///
 /// The tiles answer "what needs attention this week", so a day short of one week
 /// is the window a reviewer of a CI dashboard reads. The same number is the
-/// default `new_within_days` filter, which `tests/parity` records in the
-/// scenario answers: changing it changes every served tile without an error.
+/// default `new_within_days` filter: changing it changes every served tile without
+/// an error.
 pub const NEW_FLAKY_DAYS: i64 = 7;
 
 /// The Score-history window the dashboard tiles sum over, in days.
@@ -117,13 +117,13 @@ pub const CI_RUN_MESSAGE_MAX: usize = 1024;
 /// The detail view plots a Test's recent Executions and the frontend reads this
 /// default when it sends no `limit`. 60 is enough points to see a flake pattern
 /// on a chart; the route accepts up to [`MAX_EXECUTIONS_LIMIT`] for a caller that
-/// wants a longer run, and `tests/parity` records the default in the answers.
+/// wants a longer run.
 pub const DEFAULT_EXECUTIONS_LIMIT: i64 = 60;
 
 /// The largest `limit` a detail response accepts.
 ///
-/// A request above it is refused with the recorded 422 rather than answered with
-/// a body of unbounded size, because every row carries a message and details.
+/// A request above it is refused with a 422 rather than answered with a body of
+/// unbounded size, because every row carries a message and details.
 /// 500 is a full page of a well-tested suite's history; raising it multiplies
 /// the largest response the database has to build, and lowering it refuses a
 /// request the frontend can make.

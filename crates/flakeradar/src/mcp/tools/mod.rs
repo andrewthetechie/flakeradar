@@ -28,8 +28,7 @@ use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::Value;
 
 use crate::mcp::{
-    BoxFuture, McpServer, ToolResult, object, object_output_schema, tool_meta,
-    wrapped_output_schema,
+    BoxFuture, McpServer, ToolResult, object, object_output_schema, wrapped_output_schema,
 };
 
 /// What one tool's handler is, as the table stores it.
@@ -98,7 +97,6 @@ pub(crate) fn definition(spec: &ToolSpec) -> Tool {
         .with_title(spec.title)
         .with_raw_output_schema(Arc::new(object(output_schema(spec.lists))))
         .with_annotations((spec.annotations)())
-        .with_meta(tool_meta())
 }
 
 /// The output schema a tool's declared shape carries.

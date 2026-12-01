@@ -34,7 +34,7 @@ async fn statement_timeout(db: &impl ConnectionTrait) -> String {
 #[tokio::test]
 async fn connect_accepts_every_documented_postgres_url() {
     let db = TestDb::new().await.expect("a migrated test database");
-    for scheme in ["postgresql", "postgres", "postgresql+asyncpg"] {
+    for scheme in ["postgresql", "postgres"] {
         let url = with_scheme(db.url(), scheme);
         let server = connect(&url, DbSettings::default())
             .await

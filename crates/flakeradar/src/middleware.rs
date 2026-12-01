@@ -161,10 +161,10 @@ mod tests {
 
     #[test]
     fn the_token_comparison_is_an_exact_match() {
-        assert!(constant_time_eq(b"parity-token", b"parity-token"));
-        assert!(!constant_time_eq(b"parity-token", b"parity-tokeN"));
-        assert!(!constant_time_eq(b"parity-token ", b"parity-token"));
-        assert!(!constant_time_eq(b"", b"parity-token"));
+        assert!(constant_time_eq(b"api-token", b"api-token"));
+        assert!(!constant_time_eq(b"api-token", b"api-tokeN"));
+        assert!(!constant_time_eq(b"api-token ", b"api-token"));
+        assert!(!constant_time_eq(b"", b"api-token"));
         assert!(constant_time_eq(b"", b""));
     }
 

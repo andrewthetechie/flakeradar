@@ -5,14 +5,14 @@
 //! weighted so recent flips matter more. A fail and a pass on the same commit
 //! SHA prove nondeterminism, and that proof puts a floor under the score. Every
 //! served score, and so every tier and every Notification, comes from these
-//! rules; `tests/parity` replays the recorded answers.
+//! rules.
 
 // Rust guideline compliant 2026-07-21
 
 use std::collections::BTreeMap;
 
 use crate::model::ExecutionStatus;
-use crate::py::round4;
+use crate::text::round4;
 use crate::types::Score;
 
 /// One Execution as the branch-scoped rules read it.

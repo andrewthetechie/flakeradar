@@ -85,10 +85,9 @@ pub const INFRA_MIN_TESTS: i64 = 20;
 /// It ships at [`FLAKE_THRESHOLD`]'s value on purpose: an Issue is the record of a
 /// flake the leaderboard already calls flaky, so the two start as one question. It
 /// is a separate setting because an operator who wants fewer Issues can raise the
-/// filing gate without moving the tier boundary; the shipped `github` parity
-/// scenario files at 0.5 for that reason. Lowering it files Issues for Suspect
-/// rows; raising it leaves Flaky tests untracked. The filing gate reads it, and
-/// `FLAKERADAR_GITHUB_ISSUE_MIN_SCORE` sets it.
+/// filing gate without moving the tier boundary. Lowering it files Issues for
+/// Suspect rows; raising it leaves Flaky tests untracked. The filing gate reads it,
+/// and `FLAKERADAR_GITHUB_ISSUE_MIN_SCORE` sets it.
 pub const GITHUB_ISSUE_MIN_SCORE: f64 = 0.30;
 
 /// How many linked Tests, and separately linked Jobs, one maintenance sync asks
@@ -142,7 +141,7 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 /// largest a request may ask for, and the MCP listing tools have their own smaller
 /// `DEFAULT_LIMIT` because a model reads those answers. Raising it grows every
 /// answer that names no page; lowering it buries the rows past the fold. Both route
-/// groups read it, and `tests/parity` replays the paging fields it decides.
+/// groups read it.
 pub const DEFAULT_PAGE_SIZE: i64 = 50;
 
 /// How many times a Report may be re-processed after a transient failure.

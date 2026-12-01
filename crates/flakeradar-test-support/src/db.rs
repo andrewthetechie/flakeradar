@@ -228,19 +228,13 @@ where
 
 /// Opens a pool of at most `max_connections` connections to `url`.
 async fn connect(url: &str, max_connections: u32) -> Result<DatabaseConnection, TestError> {
-    let mut options = ConnectOptions::new(postgres_url(url));
+    let mut options = ConnectOptions::new(url.to_owned());
     options.max_connections(max_connections);
     options.test_before_acquire(true);
     // The same statement timeout the server applies, so a test cannot hold a
     // connection through a statement the server would have cancelled.
     options.statement_timeout(DbSettings::default().command_timeout());
     Ok(Database::connect(options).await?)
-}
-
-/// Rewrites the PostgreSQL URL spellings the server accepts for `SQLx`.
-fn postgres_url(url: &str) -> String {
-    url.strip_prefix("postgresql+asyncpg://")
-        .map_or_else(|| url.to_owned(), |rest| format!("postgresql://{rest}"))
 }
 
 /// Whether a database named `name` exists on the server.

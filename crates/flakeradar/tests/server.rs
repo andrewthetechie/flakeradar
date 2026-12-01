@@ -106,20 +106,20 @@ async fn a_fresh_database_is_migrated_and_the_shell_answers() {
 }
 
 #[tokio::test]
-async fn a_database_an_older_flakeradar_created_stops_the_start_up() {
-    // A 0.1.x database is refused and not changed; FlakeRadar 0.2 has no Alembic
-    // adoption path, and that refusal happens before the socket is bound.
+async fn a_database_flakeradar_did_not_create_stops_the_start_up() {
+    // The database is refused and not changed, and the refusal happens before the
+    // socket is bound.
     let db = TestDb::empty().await.expect("a test database is available");
     db.connection()
-        .execute_unprepared("CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)")
+        .execute_unprepared("CREATE TABLE repos (id integer NOT NULL)")
         .await
-        .expect("the older migration table exists");
+        .expect("an app table is created");
     let error = Server::start(settings_for(&db))
         .await
-        .expect_err("an Alembic database is an error");
+        .expect_err("a foreign database is an error");
     let message = format!("{error:#}");
     assert!(message.contains("migrating the database"), "{message}");
-    assert!(message.contains("alembic_version"), "{message}");
+    assert!(message.contains("it holds a repos table"), "{message}");
 }
 
 #[tokio::test]
