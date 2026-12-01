@@ -214,8 +214,8 @@ async fn job_windows(
 /// the Executions the row scores, the stored states read what the row holds
 /// before the write, the bulk write stores the values the decision came to, and
 /// today's Score history gains the day's counts. What differs between a Test and
-/// a Job is a window statement, chosen in [`windows`], and the stored-state read,
-/// bulk write and Notices the [`Writes`] record holds.
+/// a Job is a window statement, chosen in `windows`, and the stored-state read,
+/// bulk write and Notices the `Writes` record holds.
 ///
 /// Flip scoring looks only at Executions on the Repo's Default branch, while
 /// Proven flakes still count on every branch. `day_counts` adds each row's
