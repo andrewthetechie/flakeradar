@@ -6,6 +6,8 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::sync::Arc;
+
 use rmcp::model::ToolAnnotations;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -96,24 +98,27 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
     Box::pin(async move {
         no_arguments(&arguments)?;
         let settings = server.settings();
+        let reads = server.read_settings();
+        let processing = settings.processing(Arc::clone(&reads.clock));
+        let github = settings.github();
         ToolAnswer::shaped(
             LISTS,
             &SettingsOut {
-                flake_threshold: settings.flake_threshold,
-                recover_threshold: settings.recover_threshold,
-                score_window: settings.score_window,
-                score_decay: settings.score_decay,
-                broken_streak: settings.broken_streak,
-                new_test_days: settings.new_test_days,
-                infra_fail_share: settings.infra_fail_share,
-                infra_min_tests: settings.infra_min_tests,
+                flake_threshold: processing.flake_threshold,
+                recover_threshold: processing.recover_threshold,
+                score_window: processing.score_window,
+                score_decay: processing.score_decay,
+                broken_streak: processing.broken_streak,
+                new_test_days: reads.new_test_days,
+                infra_fail_share: processing.infra_fail_share,
+                infra_min_tests: processing.infra_min_tests,
                 github: GithubOut {
-                    min_score: settings.github_issue_min_score,
-                    min_proven_flakes: settings.github_issue_min_proven_flakes,
-                    min_failures: settings.github_issue_min_failures,
-                    fixed_streak: settings.github_fixed_streak,
-                    close_fixed: settings.github_close_fixed,
-                    reopen_days: settings.github_reopen_days,
+                    min_score: github.issue_min_score,
+                    min_proven_flakes: github.issue_min_proven_flakes,
+                    min_failures: github.issue_min_failures,
+                    fixed_streak: github.fixed_streak,
+                    close_fixed: github.close_fixed,
+                    reopen_days: github.reopen_days,
                 },
                 digest: settings.digest.map(|schedule| schedule.to_string()),
             },
