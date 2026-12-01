@@ -57,9 +57,9 @@ const served: { components: { schemas: Record<string, Component> } } = JSON.pars
 
 /**
  * The exported interfaces of a TypeScript source, each with the names of its
- * declared properties. No interface of the table extends another (`TestQuery extends
- * Scope` is the only `extends` in the file, and it is not an answer), so a member walk
- * without a heritage clause is enough.
+ * declared properties, quoted (`"wire_name": string`) as well as plain. No interface of
+ * the table extends another (`TestQuery extends Scope` is the only `extends` in the file,
+ * and it is not an answer), so a member walk without a heritage clause is enough.
  */
 function interfaces(text: string): Map<string, string[]> {
   const sourceFile = ts.createSourceFile(
@@ -78,8 +78,12 @@ function interfaces(text: string): Map<string, string[]> {
     if (!exported) continue;
     const props: string[] = [];
     for (const member of statement.members) {
-      if (ts.isPropertySignature(member) && member.name && ts.isIdentifier(member.name)) {
-        props.push(member.name.text);
+      const name = ts.isPropertySignature(member) ? member.name : undefined;
+      if (
+        name &&
+        (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name))
+      ) {
+        props.push(name.text);
       }
     }
     declared.set(statement.name.text, props);
@@ -138,6 +142,28 @@ describe("the api.ts interfaces match the recorded OpenAPI document", () => {
       unknown,
       `names in the table or the non-answer list without an exported interface: [${unknown.join(", ")}]`,
     ).toEqual([]);
+  });
+
+  it("a quoted property name is the name it quotes", () => {
+    const real = interfaceProperties(apiInterfaces, "TestCase");
+    const [quotedReal, quotedExtra] = ["first_seen_at", "not_in_the_document"];
+    // The real interface, declared entirely with quoted names, plus one property the
+    // document never serves: the quoted extra must be seen as a mismatch, and the quoted
+    // real one must still be seen as its name.
+    const text = `export interface TestCase {\n${[
+      ...real.filter((prop) => prop !== quotedReal),
+      quotedReal,
+      quotedExtra,
+    ]
+      .map((prop) => `  "${prop}": unknown;`)
+      .join("\n")}\n}\n`;
+    const declared = interfaceProperties(interfaces(text), "TestCase");
+    expect(declared).toContain(quotedReal);
+    expect(declared).toContain(quotedExtra);
+    const servedNames = schemaProperties("TestOut");
+    const run = () => compare("TestCase", declared, servedNames);
+    expect(run).toThrow(quotedExtra);
+    expect(run).not.toThrow(quotedReal);
   });
 
   it("a synthetic interface without one property fails the comparison", () => {
