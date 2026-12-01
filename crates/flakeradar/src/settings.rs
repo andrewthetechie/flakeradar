@@ -1406,11 +1406,13 @@ mod tests {
             .expect("the workspace root holds Cargo.toml and crates/");
         let env_path = root.join(".env.example");
         let docs_path = root.join("docs/configuration.md");
-        let read = |path: &std::path::Path| {
-            std::fs::read_to_string(path)
-                .unwrap_or_else(|error| panic!("{} should be readable: {error}", path.display()))
-        };
-        (read(&env_path), read(&docs_path))
+        // Each message names its own file, because a missing document is the
+        // failure an operator has to fix, and `expect` adds the `io::Error`.
+        let env =
+            std::fs::read_to_string(env_path).expect("the checkout's .env.example should be there");
+        let docs = std::fs::read_to_string(docs_path)
+            .expect("the checkout's docs/configuration.md should be there");
+        (env, docs)
     }
 
     /// A fixture `.env.example` and a fixture `docs/configuration.md` that name
@@ -1467,8 +1469,12 @@ mod tests {
         );
         let report = missing.first().expect("the check reported one message");
         assert!(
-            report.contains("PRUNE_BATCH") && report.contains(".env.example"),
-            "the report names the variable and the file: {report}"
+            report.contains("PRUNE_BATCH"),
+            "the report names the variable: {report}"
+        );
+        assert!(
+            report.contains(".env.example"),
+            "the report names the file: {report}"
         );
 
         let (_, docs_missing) = fixture_documents(None, Some("PRUNE_BATCH"));
@@ -1480,8 +1486,12 @@ mod tests {
         );
         let report = missing.first().expect("the check reported one message");
         assert!(
-            report.contains("PRUNE_BATCH") && report.contains("docs/configuration.md"),
-            "the report names the variable and the file: {report}"
+            report.contains("PRUNE_BATCH"),
+            "the report names the variable: {report}"
+        );
+        assert!(
+            report.contains("docs/configuration.md"),
+            "the report names the file: {report}"
         );
     }
 
