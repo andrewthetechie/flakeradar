@@ -21,7 +21,7 @@ use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, DbBackend, QueryResult, Statement, Value};
 
 use super::ProcessingSettings;
-use super::events::{notices_of, tier_changes};
+use super::events::{JOB_NOTICES, Notices, TEST_NOTICES, tier_changes};
 use super::history::{self, DayCounts};
 
 use crate::attribution::{
@@ -132,6 +132,9 @@ impl From<&ProcessingSettings> for decision::Settings {
 }
 
 /// The windows of every id, newest first.
+///
+/// This is the one `kind` lookup [`Writes`] does not answer: the two arms are
+/// whole async functions, not data.
 async fn windows(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -211,8 +214,8 @@ async fn job_windows(
 /// the Executions the row scores, the stored states read what the row holds
 /// before the write, the bulk write stores the values the decision came to, and
 /// today's Score history gains the day's counts. What differs between a Test and
-/// a Job is a window statement, a stored-state statement, a write statement and
-/// a set of Notices.
+/// a Job is a window statement, chosen in `windows`, and the stored-state read,
+/// bulk write and Notices the `Writes` record holds.
 ///
 /// Flip scoring looks only at Executions on the Repo's Default branch, while
 /// Proven flakes still count on every branch. `day_counts` adds each row's
@@ -233,11 +236,12 @@ pub async fn rescore(
     day_counts: Option<&BTreeMap<i32, DayCounts>>,
     settings: &ProcessingSettings,
 ) -> Result<Vec<TierChange>, DbError> {
+    let writes = writes(kind);
     let windows = windows(db, kind, ids, settings).await?;
     // The stored state is read before the write, because `flaky_since` moves at
     // the thresholds relative to what the row holds now, and because the decision
     // suppresses an event with the row's own acknowledgement.
-    let stored = old_states(db, kind, ids).await?;
+    let stored = old_states(db, &writes.stored, ids).await?;
     let answers = decision::decide(
         kind,
         ids,
@@ -258,8 +262,8 @@ pub async fn rescore(
             broken_change: answer.broken_change,
         })
         .collect();
-    let changes = tier_changes(db, notices_of(kind), &planned).await?;
-    write_updates(db, updates_of(kind), &updates).await?;
+    let changes = tier_changes(db, writes.notices, &planned).await?;
+    write_updates(db, writes.update, &updates).await?;
     history::write_day_counts(db, kind, &updates, day_counts, settings).await?;
     Ok(changes)
 }
@@ -271,30 +275,19 @@ pub async fn rescore(
 /// it counts as not flaky, with no acknowledgement.
 async fn old_states(
     db: &impl ConnectionTrait,
-    kind: EntityKind,
+    stored: &StoredRead,
     ids: &[i32],
 ) -> Result<BTreeMap<i32, decision::Stored>, DbError> {
-    // Only a Test stores a Fail streak, so a Job's row reads none.
-    let (from, stores_streak) = match kind {
-        EntityKind::Test => (
-            "SELECT id, flaky_since, fail_streak, acknowledged_until FROM test_cases WHERE id IN ",
-            true,
-        ),
-        EntityKind::Job => (
-            "SELECT id, flaky_since, acknowledged_until FROM jobs WHERE id IN ",
-            false,
-        ),
-    };
     let mut states = BTreeMap::new();
     for chunk in chunks(ids) {
-        let sql = format!("{}({})", from, placeholder_list(1, chunk.len()));
+        let sql = format!("{}({})", stored.prefix, placeholder_list(1, chunk.len()));
         let values = chunk.iter().map(|id| Value::from(*id)).collect();
         for row in rows(db, sql, values).await? {
             states.insert(
                 get(&row, "id")?,
                 decision::Stored {
                     flaky_since: get::<Option<DateTimeWithTimeZone>>(&row, "flaky_since")?,
-                    fail_streak: if stores_streak {
+                    fail_streak: if stored.stores_streak {
                         Some(get::<i32>(&row, "fail_streak")?)
                     } else {
                         None
@@ -382,11 +375,50 @@ static JOB_UPDATES: LazyLock<BulkUpdate> = LazyLock::new(|| BulkUpdate {
     },
 });
 
-/// The rescore write for `kind`'s rows.
-fn updates_of(kind: EntityKind) -> &'static BulkUpdate {
+/// What differs between a Test's and a Job's stored-state read.
+struct StoredRead {
+    /// The statement up to the `IN` list, which the read completes.
+    prefix: &'static str,
+    /// Whether the row stores a Fail streak, which only a Test scores.
+    stores_streak: bool,
+}
+
+/// What differs between a Test's and a Job's rescore, once per entity: the
+/// stored-state read, the bulk write and the Notices.
+struct Writes {
+    /// The stored state the decision reads before the write.
+    stored: StoredRead,
+    /// The bulk write the new values go through.
+    update: &'static LazyLock<BulkUpdate>,
+    /// The `Notices` that report this entity's Tier changes.
+    notices: &'static Notices,
+}
+
+/// The Tests' stored-state read, bulk write and Notices.
+static TEST_WRITES: LazyLock<Writes> = LazyLock::new(|| Writes {
+    stored: StoredRead {
+        prefix: "SELECT id, flaky_since, fail_streak, acknowledged_until FROM test_cases WHERE id IN ",
+        stores_streak: true,
+    },
+    update: &TEST_UPDATES,
+    notices: &TEST_NOTICES,
+});
+
+/// The Jobs' stored-state read, bulk write and Notices.
+static JOB_WRITES: LazyLock<Writes> = LazyLock::new(|| Writes {
+    stored: StoredRead {
+        prefix: "SELECT id, flaky_since, acknowledged_until FROM jobs WHERE id IN ",
+        stores_streak: false,
+    },
+    update: &JOB_UPDATES,
+    notices: &JOB_NOTICES,
+});
+
+/// What differs between a Test's and a Job's rescore, once per entity.
+fn writes(kind: EntityKind) -> &'static Writes {
     match kind {
-        EntityKind::Test => &TEST_UPDATES,
-        EntityKind::Job => &JOB_UPDATES,
+        EntityKind::Test => &TEST_WRITES,
+        EntityKind::Job => &JOB_WRITES,
     }
 }
 

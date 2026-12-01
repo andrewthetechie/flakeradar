@@ -20,14 +20,6 @@ use crate::sql::{Fragment, get, placeholder_list, rows};
 
 use super::rescore::{Planned, Update};
 
-/// The `Notices` that report `kind`'s Tier changes.
-pub(super) fn notices_of(kind: EntityKind) -> &'static Notices {
-    match kind {
-        EntityKind::Test => &TEST_NOTICES,
-        EntityKind::Job => &JOB_NOTICES,
-    }
-}
-
 /// What differs between a Test's and a Job's Tier change.
 pub(super) struct Notices {
     /// The statement naming the rows an event reports, which writes its own
@@ -38,13 +30,13 @@ pub(super) struct Notices {
 }
 
 /// The Tests' Tier changes.
-const TEST_NOTICES: Notices = Notices {
+pub(super) const TEST_NOTICES: Notices = Notices {
     names_sql: test_names_sql,
     change: test_change,
 };
 
 /// The Jobs' Tier changes.
-const JOB_NOTICES: Notices = Notices {
+pub(super) const JOB_NOTICES: Notices = Notices {
     names_sql: job_names_sql,
     change: job_change,
 };
