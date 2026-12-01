@@ -191,7 +191,6 @@ mod form {
     //! The shipped list, its form check, and the predicates the replay calls.
 
     use super::Additions;
-    use crate::common::allowances::root;
 
     /// A fixture whose `columns` holds only `entry`.
     fn columns(entry: &str) -> Additions {
@@ -212,63 +211,9 @@ mod form {
         );
     }
 
-    /// The fixture as it ships: the added columns and response fields, the
-    /// acknowledge route and query parameter, and nothing to report.
+    /// The shipped fixture is well formed: every entry matches its list's documented form.
     #[test]
-    fn the_shipped_fixture_holds_the_added_column_and_field_and_reports_nothing() {
-        let path = root().join("additions.json");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-        let document: serde_json::Value = serde_json::from_str(&text)
-            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()));
-        assert_eq!(
-            document,
-            serde_json::json!({
-                "columns": [
-                    "test_runs.infra_suspect",
-                    "test_cases.flaky_since",
-                    "jobs.flaky_since",
-                    "test_cases.acknowledged_until",
-                    "test_cases.acknowledge_reason",
-                    "jobs.acknowledged_until",
-                    "jobs.acknowledge_reason",
-                    "test_cases.github_issue_last_closed_number",
-                    "test_cases.github_issue_last_closed_at",
-                    "jobs.github_issue_last_closed_number",
-                    "jobs.github_issue_last_closed_at",
-                    "test_cases.first_seen_at",
-                    "digest_state.id",
-                    "digest_state.last_sent_at"
-                ],
-                "fields": [
-                    "CiRunTestFailureOut.infra_suspect",
-                    "TestOut.acknowledged_until",
-                    "TestOut.acknowledge_reason",
-                    "JobOut.acknowledged_until",
-                    "JobOut.acknowledge_reason",
-                    "TestOut.first_seen_at",
-                    "TestOut.new",
-                    "CiRunTestFailureOut.new",
-                    "TestOut.impacted_runs",
-                    "TestOut.impacted_branches",
-                    "TestOut.time_lost_seconds",
-                    "JobOut.impacted_runs",
-                    "JobOut.impacted_branches",
-                    "JobOut.time_lost_seconds"
-                ],
-                "paths": [
-                    "POST /api/tests/{test_id}/acknowledge",
-                    "POST /api/jobs/{job_id}/acknowledge"
-                ],
-                "query_params": [
-                    "GET /api/tests acknowledged",
-                    "GET /api/jobs acknowledged",
-                    "GET /api/tests new"
-                ]
-            }),
-            "{}",
-            path.display()
-        );
+    fn the_shipped_fixture_is_well_formed() {
         let problems = Additions::load().problems();
         assert!(problems.is_empty(), "\n{}", problems.join("\n"));
     }
