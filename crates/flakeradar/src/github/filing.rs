@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::TimeDelta;
+use chrono::Utc;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::filing::{self, FilingGate};
 use flakeradar_db::issue_links;
@@ -108,7 +108,7 @@ async fn test_requests(
         .iter()
         .map(|candidate| candidate.test.id)
         .collect();
-    let reopen = reopen_numbers(db, EntityKind::Test, &ids, settings, clock).await;
+    let reopen = reopen_map(db, EntityKind::Test, &ids, settings, clock).await;
     let mut batch = Vec::new();
     for candidate in candidates {
         let recent = match filing::recent_executions(db, candidate.test.id, BODY_EXECUTIONS).await {
@@ -175,7 +175,7 @@ async fn job_requests(
         .iter()
         .map(|candidate| candidate.job.id)
         .collect();
-    let reopen = reopen_numbers(db, EntityKind::Job, &ids, settings, clock).await;
+    let reopen = reopen_map(db, EntityKind::Job, &ids, settings, clock).await;
     let mut batch = Vec::new();
     for candidate in candidates {
         let history = match get_job(
@@ -220,34 +220,24 @@ async fn job_requests(
     batch
 }
 
-/// The largest reopen window `TimeDelta` can represent, in days.
-///
-/// The window is `clock now - last_closed <= days`; `chrono` cannot represent a
-/// duration wider than `i64::MAX` milliseconds, so a larger setting is clamped
-/// rather than panicking. A window this wide keeps every remembered close,
-/// which is what a setting that large meant anyway.
-const MAX_REOPEN_DAYS: i64 = 100_000;
-
 /// The issue numbers a reopen may revive, keyed by the entity id that remembers them.
 ///
 /// A row whose completed close the issue-state sync stored within
 /// `github_reopen_days` before `clock` now reopens that issue instead of filing
 /// a fresh one; a close older than the window, or the setting at 0, files fresh.
-/// A read that fails costs the reopen, not the filing: the row still files a new
-/// issue.
-async fn reopen_numbers(
+/// The window itself is [`issue_links::reopenable`]'s answer; this reads the
+/// clock once and costs one `warn` when the read fails, so a failed read loses
+/// the reopen but not the filing.
+async fn reopen_map(
     db: &(impl ConnectionTrait + TransactionTrait),
     kind: EntityKind,
     ids: &[i32],
     settings: &Settings,
     clock: &SharedClock,
 ) -> BTreeMap<i32, i32> {
-    let github = settings.github();
-    if github.reopen_days == 0 || ids.is_empty() {
-        return BTreeMap::new();
-    }
-    let closed = match issue_links::last_closed(db, kind, ids).await {
-        Ok(closed) => closed,
+    let now = clock.now().with_timezone(&Utc);
+    match issue_links::reopenable(db, kind, ids, settings.github().reopen_days, now).await {
+        Ok(reopen) => reopen,
         Err(error) => {
             tracing::warn!(
                 name: "github.filing.last_closed_unreadable",
@@ -255,15 +245,9 @@ async fn reopen_numbers(
                 entity = kind.as_str(),
                 "GitHub issue filing could not read the closes a re-arm remembered",
             );
-            return BTreeMap::new();
+            BTreeMap::new()
         }
-    };
-    let window = TimeDelta::days(github.reopen_days.clamp(0, MAX_REOPEN_DAYS));
-    closed
-        .into_iter()
-        .filter(|(_, (_, at))| clock.now().signed_duration_since(*at) <= window)
-        .map(|(id, (number, _))| (id, number))
-        .collect()
+    }
 }
 
 /// One rendered issue to file.

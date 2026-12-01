@@ -15,8 +15,9 @@
 //! module owns: a batch carries the fixed-note reset as a flag, and applies it
 //! through the `SET` item this module hands it, [`fixed_note_reset`]. That keeps
 //! the statement for the reset with the columns it writes. The module likewise
-//! answers the filing gate's [`unlinked`] and the fixed-note gate's
-//! [`fix_unnoted`], so no caller spells either condition over its own alias.
+//! answers the filing gate's `unlinked` and the fixed-note gate's
+//! `fix_unnoted`, so no caller spells either condition over its own alias, and
+//! it answers the reopen window itself through [`reopenable`].
 //!
 //! The rules live in the engines, once for both targets; only an intended
 //! per-target difference is `github_provider_only` (a Job may link an issue only
@@ -28,7 +29,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use flakeradar_core::{
     dto::JobOut, dto::MAX_ISSUE_NUMBER, dto::TestOut, helpers::issue_url, model::EntityKind,
     py::strip_wire_whitespace,
@@ -538,15 +539,24 @@ pub(crate) fn fix_unnoted(alias: &str) -> String {
     )
 }
 
+/// The largest reopen window `TimeDelta` can represent, in days.
+///
+/// The window is `now - last_closed <= days`; `chrono` cannot represent a
+/// duration wider than `i64::MAX` milliseconds, so a larger setting is clamped
+/// rather than panicking. A window this wide keeps every remembered close,
+/// which is what a setting that large meant anyway.
+const MAX_REOPEN_DAYS: i64 = 100_000;
+
 /// Reads the close a [`Check::Rearmed`] answer stored, for the ids that have one.
 ///
-/// The filer uses the pair to reopen the issue a completed close cleared, so an
-/// id without a stored close is simply missing from the answer.
+/// This is the read behind [`reopenable`], the module's answer to which of those
+/// closes are still reopenable; an id without a stored close is simply missing
+/// from the answer.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
-pub async fn last_closed(
+async fn last_closed(
     db: &impl ConnectionTrait,
     kind: EntityKind,
     ids: &[i32],
@@ -569,6 +579,36 @@ pub async fn last_closed(
         map.insert(id, (number, at));
     }
     Ok(map)
+}
+
+/// The issue numbers a reopen may revive, keyed by the entity id that remembers them.
+///
+/// A row whose remembered close is at most `reopen_days` before `now` answers its
+/// close's number; a close older than the window does not, and neither does a
+/// window of 0 or a negative one, which files fresh instead. `reopen_days` is
+/// clamped to what `chrono` can represent. A window that asks nothing issues no
+/// query.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the read of the remembered closes fails.
+pub async fn reopenable(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    ids: &[i32],
+    reopen_days: i64,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<i32, i32>, DbError> {
+    if reopen_days <= 0 || ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let window = TimeDelta::days(reopen_days.clamp(0, MAX_REOPEN_DAYS));
+    Ok(last_closed(db, kind, ids)
+        .await?
+        .into_iter()
+        .filter(|(_, (_, at))| now.signed_duration_since(*at) <= window)
+        .map(|(id, (number, _))| (id, number))
+        .collect())
 }
 
 /// What a conditional fixed-note stamp found.

@@ -1123,14 +1123,14 @@ async fn a_link_body_that_fails_while_it_is_read_is_a_500() {
     );
 }
 
-/// A stored close survives until a new link clears it, and `last_closed` reads
+/// A stored close survives until a new link clears it, and `reopenable` answers
 /// only the rows that still hold one.
 #[tokio::test]
-async fn a_new_link_clears_a_stored_close_and_last_closed_reads_what_remains() {
+async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
     use std::collections::BTreeMap;
 
     use chrono::{TimeZone as _, Utc};
-    use flakeradar_db::issue_links::{last_closed, store_filed_link};
+    use flakeradar_db::issue_links::{reopenable, store_filed_link};
 
     let db = TestDb::new().await.expect("a test database");
     let mut rows = Vec::new();
@@ -1193,16 +1193,18 @@ async fn a_new_link_clears_a_stored_close_and_last_closed_reads_what_remains() {
         "a row nobody re-links keeps its stored close"
     );
 
-    let found = last_closed(
+    let found = reopenable(
         db.connection(),
         EntityKind::Test,
         &[kept, refiled, relinked],
+        7,
+        instant,
     )
     .await
     .expect("the read answers");
-    assert_eq!(found, BTreeMap::from([(kept, (12, instant))]));
+    assert_eq!(found, BTreeMap::from([(kept, 12)]));
 
-    let empty = last_closed(db.connection(), EntityKind::Test, &[])
+    let empty = reopenable(db.connection(), EntityKind::Test, &[], 7, instant)
         .await
         .expect("the empty read answers");
     assert!(empty.is_empty());
