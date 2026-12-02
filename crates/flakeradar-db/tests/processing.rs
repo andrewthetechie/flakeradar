@@ -24,14 +24,14 @@ use flakeradar_db::entities::{
     test_executions, test_runs, test_score_history,
 };
 use flakeradar_db::{
-    get_or_create_project, processing::ProcessingSettings, processing::claim_next_report,
+    DbError, get_or_create_project, processing::ProcessingSettings, processing::claim_next_report,
     processing::process_next, processing::rescore,
 };
 use flakeradar_test_support::{
     FixedClock, TestDb, make_job, make_job_execution, make_junit, make_pipeline, make_report,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait as _, QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait as _, QueryFilter, QueryOrder,
     TransactionTrait as _,
 };
 
@@ -1905,6 +1905,30 @@ async fn rescore_repo_drops_crossings() {
     let rows = tests(&db).await;
     assert!(rows.iter().all(|row| row.flakiness_score == 0.0));
     assert_eq!(outcome.tier_changes, Vec::new());
+}
+
+#[tokio::test]
+async fn a_stored_state_the_rescore_did_not_read_is_an_error() {
+    let db = TestDb::new().await.expect("a test database");
+    project(&db, "acme/app", "backend").await;
+    let error = rescore(
+        db.connection(),
+        EntityKind::Test,
+        &[i32::MAX],
+        None,
+        &ProcessingSettings::default(),
+    )
+    .await
+    .expect_err("a row no read returns is a failure, not a default");
+    assert!(
+        matches!(&error, DbError::Database(DbErr::RecordNotFound(_))),
+        "{error}"
+    );
+    // The Database error is transparent, so its text is the read's own, and that
+    // text is what a person reads on the failed Report.
+    let text = error.to_string();
+    assert!(text.contains("test"), "{text}");
+    assert!(text.contains(&i32::MAX.to_string()), "{text}");
 }
 
 // --- Pipeline Reports ---------------------------------------------------
