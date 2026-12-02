@@ -237,16 +237,24 @@ pub async fn rescore(
     settings: &ProcessingSettings,
 ) -> Result<Vec<TierChange>, DbError> {
     let writes = writes(kind);
-    let windows = windows(db, kind, ids, settings).await?;
+    let mut windows = windows(db, kind, ids, settings).await?;
     // The stored state is read before the write, because `flaky_since` moves at
     // the thresholds relative to what the row holds now, and because the decision
     // suppresses an event with the row's own acknowledgement.
-    let stored = old_states(db, kind, &writes.stored, ids).await?;
+    let mut stored = old_states(db, kind, &writes.stored, ids).await?;
+    let rows: Vec<decision::RowInput> = ids
+        .iter()
+        .map(|id| decision::RowInput {
+            id: *id,
+            // No row from the window read means no Executions in the window.
+            window: windows.remove(id).unwrap_or_default(),
+            // `old_states` answered a state for every listed id or failed.
+            stored: stored.remove(id).unwrap_or_default(),
+        })
+        .collect();
     let answers = decision::decide(
         kind,
-        ids,
-        &windows,
-        &stored,
+        &rows,
         &decision::Settings::from(settings),
         settings.clock.now(),
     );
