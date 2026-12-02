@@ -83,6 +83,8 @@ mod notes;
 mod policy;
 mod sync;
 
+use std::collections::BTreeMap;
+
 use flakeradar_core::model::{EntityKind, ReportStatus};
 use flakeradar_db::{clock::SharedClock, processing::ProcessOutcome};
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -155,53 +157,33 @@ pub async fn on_report_processed(
     if outcome.status != ReportStatus::Processed || !api.configured() {
         return;
     }
-    let filed = file_for(
-        db,
-        EntityKind::Test,
-        &outcome.touched_test_ids,
-        settings,
-        api,
-        clock,
-        stop,
-    )
-    .await;
-    if filed.stopped == Some(BatchStop::StoreFailed) {
-        return;
+    // `EntityKind::ALL` lists Tests first, so the four batches run in the order
+    // this hook has always used: Test filing, Job filing, Test notes, Job notes.
+    let mut filed: BTreeMap<EntityKind, BatchReport> = BTreeMap::new();
+    for kind in EntityKind::ALL {
+        let ids = match kind {
+            EntityKind::Test => &outcome.touched_test_ids,
+            EntityKind::Job => &outcome.touched_job_ids,
+        };
+        let report = file_for(db, kind, ids, settings, api, clock, stop).await;
+        if report.stopped == Some(BatchStop::StoreFailed) {
+            return;
+        }
+        filed.insert(kind, report);
     }
-    let filed_jobs = file_for(
-        db,
-        EntityKind::Job,
-        &outcome.touched_job_ids,
-        settings,
-        api,
-        clock,
-        stop,
-    )
-    .await;
-    if filed_jobs.stopped == Some(BatchStop::StoreFailed) {
-        return;
-    }
-    let note_ids: Vec<i32> = outcome
-        .touched_test_ids
+    // A filing that stopped the store returned above, so this map holds one report
+    // per entity, and it walks its keys in `EntityKind`'s declared order — the
+    // order `EntityKind::ALL` lists. Each entity filters its own note batch
+    // against the ids its own filing linked.
+    for (kind, report) in filed {
+        let ids: Vec<i32> = match kind {
+            EntityKind::Test => &outcome.touched_test_ids,
+            EntityKind::Job => &outcome.touched_job_ids,
+        }
         .iter()
         .copied()
-        .filter(|id| !filed.linked.contains(id))
+        .filter(|id| !report.linked.contains(id))
         .collect();
-    let note_job_ids: Vec<i32> = outcome
-        .touched_job_ids
-        .iter()
-        .copied()
-        .filter(|id| !filed_jobs.linked.contains(id))
-        .collect();
-    note_fixed_for(db, EntityKind::Test, &note_ids, settings, api, clock, stop).await;
-    note_fixed_for(
-        db,
-        EntityKind::Job,
-        &note_job_ids,
-        settings,
-        api,
-        clock,
-        stop,
-    )
-    .await;
+        note_fixed_for(db, kind, &ids, settings, api, clock, stop).await;
+    }
 }

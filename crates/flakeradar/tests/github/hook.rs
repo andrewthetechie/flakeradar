@@ -276,3 +276,50 @@ async fn a_job_store_failure_also_ends_the_outcome() {
         "the Job's issue stays open and unlinked"
     );
 }
+
+#[tokio::test]
+async fn the_test_note_batch_runs_before_the_job_note_batch() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = note_row(&db, EntityKind::Test, "acme/app", "noted-test", Some(11), 3).await;
+    let job = note_row(&db, EntityKind::Job, "acme/app", "noted-job", Some(12), 3).await;
+    let server = MockServer::start().await;
+    mount_comment(
+        &server,
+        "acme/app",
+        11,
+        ResponseTemplate::new(201).set_body_json(json!({})),
+    )
+    .await;
+    mount_comment(
+        &server,
+        "acme/app",
+        12,
+        ResponseTemplate::new(201).set_body_json(json!({})),
+    )
+    .await;
+
+    github::on_report_processed(
+        db.connection(),
+        &processed(&[test], &[job]),
+        &fixed_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![
+            (
+                "POST".to_owned(),
+                "/repos/acme/app/issues/11/comments".to_owned()
+            ),
+            (
+                "POST".to_owned(),
+                "/repos/acme/app/issues/12/comments".to_owned()
+            ),
+        ],
+        "the Test note batch runs before the Job's, and nothing is filed or closed"
+    );
+}
