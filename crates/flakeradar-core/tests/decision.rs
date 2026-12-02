@@ -14,10 +14,8 @@
     reason = "a test fails loudly when the decision, or an instant it states, is wrong"
 )]
 
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, FixedOffset};
-use flakeradar_core::decision::{Answer, Settings, Stored, Window, decide};
+use flakeradar_core::decision::{Answer, RowInput, Settings, Stored, Window, decide};
 use flakeradar_core::defaults::{SCORE_DECAY, SCORE_WINDOW};
 use flakeradar_core::helpers::tier_for;
 use flakeradar_core::model::ExecutionStatus::{self, Failed, Passed};
@@ -87,23 +85,20 @@ fn window(rows: &[(&str, ExecutionStatus)]) -> Window {
     }
 }
 
-/// The one answer `ID` gets, from a window and a stored state the caller may not
-/// have read at all.
+/// The one answer `ID` gets, from the row its window and stored state build, a
+/// `None` of either standing as the default one.
 fn one(
     kind: EntityKind,
     window: Option<Window>,
     state: Option<Stored>,
     settings: &Settings,
 ) -> Answer {
-    let windows = match window {
-        Some(window) => BTreeMap::from([(ID, window)]),
-        None => BTreeMap::new(),
+    let row = RowInput {
+        id: ID,
+        window: window.unwrap_or_default(),
+        stored: state.unwrap_or_default(),
     };
-    let stored = match state {
-        Some(state) => BTreeMap::from([(ID, state)]),
-        None => BTreeMap::new(),
-    };
-    let answers = decide(kind, &[ID], &windows, &stored, settings, now());
+    let answers = decide(kind, &[row], settings, now());
     assert_eq!(answers.len(), 1, "one id in, one answer out");
     *answers.first().expect("the answer for the id it was given")
 }
@@ -233,20 +228,20 @@ fn a_live_acknowledgement_answers_the_values_and_no_event() {
     // and the event only for the unacknowledged one.
     let settings = thresholds(0.4, 0.3, 2);
     let proven_flake = window(&[("g", Failed), ("g", Passed)]);
-    let answers = decide(
-        EntityKind::Test,
-        &[ID, 2],
-        &BTreeMap::from([(ID, proven_flake.clone()), (2, proven_flake)]),
-        &BTreeMap::from([(
-            2,
-            Stored {
-                acknowledged_until: Some(unexpired()),
-                ..Stored::default()
-            },
-        )]),
-        &settings,
-        now(),
-    );
+    let plain = RowInput {
+        id: ID,
+        window: proven_flake.clone(),
+        stored: Stored::default(),
+    };
+    let acknowledged = RowInput {
+        id: 2,
+        window: proven_flake,
+        stored: Stored {
+            acknowledged_until: Some(unexpired()),
+            ..Stored::default()
+        },
+    };
+    let answers = decide(EntityKind::Test, &[plain, acknowledged], &settings, now());
     let plain = answers.first().expect("one answer per id");
     let acknowledged = answers.get(1).expect("one answer per id");
 

@@ -1,8 +1,8 @@
 //! The transition a rescore decides: the values a row moves to, and the events
 //! that the move sends.
 //!
-//! [`decide`] takes one rescore's window data, the row's stored state, the
-//! settings it decides against and a `now` instant, and answers the new stored
+//! [`decide`] takes one rescore's rows, each with its window and stored state,
+//! the settings it decides against and a `now` instant, and answers the new stored
 //! values plus whether a Tier crossing and whether a broken change fire (ADR
 //! 0009). The flaky state follows the hysteresis (ADR 0012) and the Clean streak
 //! its own rule (ADR 0007); a live acknowledgement answers no event at all. What
@@ -11,8 +11,6 @@
 //! clock, so a caller can ask what a rescore would do before it writes anything.
 
 // Rust guideline compliant 2026-07-21
-
-use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset};
 
@@ -68,6 +66,17 @@ pub struct Stored {
     pub fail_streak: Option<i32>,
     /// The instant a human acknowledged the row until, or `None`.
     pub acknowledged_until: Option<DateTime<FixedOffset>>,
+}
+
+/// One row's rescore input: what it scores and what it already stores.
+#[derive(Debug, Clone, Default)]
+pub struct RowInput {
+    /// The Test's or Job's id, answered back on the [`Answer`].
+    pub id: i32,
+    /// The window to score. An empty one means the row has no Executions.
+    pub window: Window,
+    /// The state the row holds, which the read answers for every listed id.
+    pub stored: Stored,
 }
 
 /// The per-entity rules the decision reads instead of calling.
@@ -136,34 +145,39 @@ pub struct Answer {
     pub broken_change: bool,
 }
 
-/// The transition of each of `ids`, in the order they were given.
+/// The transition of each of `rows`, in the order they were given.
 ///
-/// A row with no window scores as an empty one, and a row with no stored state
-/// counts as not flaky, with no Fail streak and no acknowledgement. The score
-/// maths, the hysteresis and the tier of [`Values`] all come from the pure
-/// helpers this calls, so an answer cannot disagree with a served row.
+/// Every row arrives with the window the rescore read and the stored state the
+/// read guarantees, so nothing here stands in for a row it did not get: a row
+/// absent from the window read simply scores an empty window, because it has no
+/// Executions. The score maths, the hysteresis and the tier of [`Values`] all come
+/// from the pure helpers this calls, so an answer cannot disagree with a served
+/// row.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::collections::BTreeMap;
-///
 /// use flakeradar_core::defaults::{BROKEN_STREAK, FLAKE_THRESHOLD, RECOVER_THRESHOLD, SCORE_DECAY, SCORE_WINDOW};
-/// use flakeradar_core::decision::{Settings, Window, decide};
+/// use flakeradar_core::decision::{RowInput, Settings, Stored, Window, decide};
 /// use flakeradar_core::model::{EntityKind, ExecutionStatus};
 /// use flakeradar_core::scoring::ScoredExecution;
 ///
 /// let now = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
-/// let row = |sha: &str, status: ExecutionStatus| ScoredExecution {
+/// let exec = |sha: &str, status: ExecutionStatus| ScoredExecution {
 ///     commit_sha: sha.to_owned(),
 ///     branch: "main".to_owned(),
 ///     status,
 /// };
 /// let window = Window {
 ///     // One commit SHA that both failed and passed: a Proven flake.
-///     executions: vec![row("g", ExecutionStatus::Failed), row("g", ExecutionStatus::Passed)],
+///     executions: vec![exec("g", ExecutionStatus::Failed), exec("g", ExecutionStatus::Passed)],
+///     categories: Vec::new(),
 ///     default_branch: Some("main".to_owned()),
-///     ..Window::default()
+/// };
+/// let stored = Stored {
+///     flaky_since: None,
+///     fail_streak: None,
+///     acknowledged_until: None,
 /// };
 /// let settings = Settings {
 ///     score_window: SCORE_WINDOW,
@@ -172,8 +186,12 @@ pub struct Answer {
 ///     flake_threshold: FLAKE_THRESHOLD,
 ///     recover_threshold: RECOVER_THRESHOLD,
 /// };
-/// let windows = BTreeMap::from([(1, window)]);
-/// let answers = decide(EntityKind::Test, &[1], &windows, &BTreeMap::new(), &settings, now);
+/// let row = RowInput {
+///     id: 1,
+///     window,
+///     stored,
+/// };
+/// let answers = decide(EntityKind::Test, &[row], &settings, now);
 /// let answer = answers.first().expect("one answer for one id");
 /// assert_eq!(answer.values.flaky_since, Some(now));
 /// assert!(answer.crossing, "the row reached the flaky tier");
@@ -182,43 +200,32 @@ pub struct Answer {
 #[must_use]
 pub fn decide(
     kind: EntityKind,
-    ids: &[i32],
-    windows: &BTreeMap<i32, Window>,
-    stored: &BTreeMap<i32, Stored>,
+    rows: &[RowInput],
     settings: &Settings,
     now: DateTime<FixedOffset>,
 ) -> Vec<Answer> {
     let rules = Rules::for_kind(kind);
-    ids.iter()
-        .map(|id| answer(*id, windows.get(id), stored.get(id), rules, settings, now))
+    rows.iter()
+        .map(|row| answer(row, rules, settings, now))
         .collect()
 }
 
-/// One row's answer, from its window and its stored state, either of which a
-/// caller may not have read.
-fn answer(
-    id: i32,
-    window: Option<&Window>,
-    old: Option<&Stored>,
-    rules: Rules,
-    settings: &Settings,
-    now: DateTime<FixedOffset>,
-) -> Answer {
-    let no_window = Window::default();
-    let window = window.unwrap_or(&no_window);
-    let no_state = Stored::default();
-    let old = old.unwrap_or(&no_state);
-
-    let values = values_of(window, old.flaky_since, settings, now);
+/// One row's answer, from the window it brings and the stored state the read
+/// guaranteed for it.
+fn answer(row: &RowInput, rules: Rules, settings: &Settings, now: DateTime<FixedOffset>) -> Answer {
+    let values = values_of(&row.window, row.stored.flaky_since, settings, now);
     // A row under a live acknowledgement is dropped like a deleted one, so it
     // sends no event; its values are still the ones to write, so nothing arrives
     // when the acknowledgement ends.
-    let sends = old.acknowledged_until.is_none_or(|until| until <= now);
+    let sends = row
+        .stored
+        .acknowledged_until
+        .is_none_or(|until| until <= now);
     Answer {
-        id,
+        id: row.id,
         values,
-        crossing: sends && tier_change(old, &values, rules, settings),
-        broken_change: sends && broken_change(old, &values, rules, settings),
+        crossing: sends && tier_change(&row.stored, &values, rules, settings),
+        broken_change: sends && broken_change(&row.stored, &values, rules, settings),
     }
 }
 

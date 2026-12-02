@@ -18,7 +18,7 @@ use flakeradar_core::{
     notify::TierChange, scoring::ScoredExecution, types::Score,
 };
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
-use sea_orm::{ConnectionTrait, DbBackend, QueryResult, Statement, Value};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, QueryResult, Statement, Value};
 
 use super::ProcessingSettings;
 use super::events::{JOB_NOTICES, Notices, TEST_NOTICES, tier_changes};
@@ -228,7 +228,7 @@ async fn job_windows(
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Database`] when a read or write fails.
+/// Returns [`DbError::Database`] when a read or write fails, including a stored state with no row.
 pub async fn rescore(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -237,16 +237,24 @@ pub async fn rescore(
     settings: &ProcessingSettings,
 ) -> Result<Vec<TierChange>, DbError> {
     let writes = writes(kind);
-    let windows = windows(db, kind, ids, settings).await?;
+    let mut windows = windows(db, kind, ids, settings).await?;
     // The stored state is read before the write, because `flaky_since` moves at
     // the thresholds relative to what the row holds now, and because the decision
     // suppresses an event with the row's own acknowledgement.
-    let stored = old_states(db, &writes.stored, ids).await?;
+    let mut stored = old_states(db, kind, &writes.stored, ids).await?;
+    let rows: Vec<decision::RowInput> = ids
+        .iter()
+        .map(|id| decision::RowInput {
+            id: *id,
+            // No row from the window read means no Executions in the window.
+            window: windows.remove(id).unwrap_or_default(),
+            // `old_states` answered a state for every listed id or failed.
+            stored: stored.remove(id).unwrap_or_default(),
+        })
+        .collect();
     let answers = decision::decide(
         kind,
-        ids,
-        &windows,
-        &stored,
+        &rows,
         &decision::Settings::from(settings),
         settings.clock.now(),
     );
@@ -271,10 +279,12 @@ pub async fn rescore(
 /// The flaky state a row holds before a rescore replaces it, as the decision
 /// reads it. A Job stores no Fail streak, so its row reads none.
 ///
-/// A row the caller lists that this read does not return has no stored state, so
-/// it counts as not flaky, with no acknowledgement.
+/// The read answers every id the caller lists. A listed id with no row is a
+/// [`DbErr::RecordNotFound`] failure naming the kind and those ids, which keeps
+/// the Report failed with that text rather than retrying it.
 async fn old_states(
     db: &impl ConnectionTrait,
+    kind: EntityKind,
     stored: &StoredRead,
     ids: &[i32],
 ) -> Result<BTreeMap<i32, decision::Stored>, DbError> {
@@ -299,6 +309,17 @@ async fn old_states(
                 },
             );
         }
+    }
+    let missing: Vec<i32> = ids
+        .iter()
+        .copied()
+        .filter(|id| !states.contains_key(id))
+        .collect();
+    if !missing.is_empty() {
+        return Err(DbError::Database(DbErr::RecordNotFound(format!(
+            "the {} stored-state read returned no row for ids {missing:?}",
+            kind.as_str(),
+        ))));
     }
     Ok(states)
 }
