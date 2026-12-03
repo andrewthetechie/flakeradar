@@ -633,6 +633,57 @@ async fn two_requests_with_no_session_header_both_succeed() {
 }
 
 #[tokio::test]
+async fn a_subscription_is_acknowledged_empty_and_ends_at_once() {
+    // The server accepts a subscription with no notification types and ends the
+    // stream at once, so the answer is a completed event stream of two messages:
+    // the acknowledgement and the result. No client cancellation is involved.
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db);
+    let reply = rpc(
+        &app,
+        "subscriptions/listen",
+        None,
+        json!({"notifications": {"toolsListChanged": true, "promptsListChanged": true}}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(
+        reply
+            .header("content-type")
+            .is_some_and(|kind| kind.starts_with("text/event-stream")),
+        "the answer is an event stream: {:?}",
+        reply.header("content-type")
+    );
+    let events: Vec<Value> = reply
+        .text()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).expect("every event carries a JSON message"))
+        .collect();
+    assert_eq!(
+        events.len(),
+        2,
+        "the stream holds its two messages: {events:?}"
+    );
+    assert_eq!(
+        events[0]["method"],
+        "notifications/subscriptions/acknowledged"
+    );
+    assert_eq!(
+        events[0]["params"]["notifications"],
+        json!({}),
+        "the acknowledgement names no notification type"
+    );
+    assert_eq!(events[1]["id"], json!(1));
+    assert!(
+        events[1].get("error").is_none(),
+        "the subscription is answered, not refused: {}",
+        reply.text()
+    );
+    assert_eq!(events[1]["result"]["resultType"], "complete");
+}
+
+#[tokio::test]
 async fn list_repos_and_projects() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = mcp_app(&db);
