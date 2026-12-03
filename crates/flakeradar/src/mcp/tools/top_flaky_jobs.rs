@@ -99,9 +99,11 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
         // scope, and the tool offers no filter at all.
         let scope = scope(&args.repo, None)?;
-        let filters = EntityFilters::Job(JobListFilters::default());
-        let options =
-            ListOptions::top_flaky(args.limit, args.include_suspect, args.new_within_days, sort);
+        let filters = EntityFilters::Job(JobListFilters {
+            new_within_days: args.new_within_days,
+            ..Default::default()
+        });
+        let options = ListOptions::top_flaky(args.limit, args.include_suspect, sort);
         let listing = reads::Listing {
             scope,
             options,

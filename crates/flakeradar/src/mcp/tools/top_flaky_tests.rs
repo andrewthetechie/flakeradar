@@ -121,10 +121,10 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let filters = EntityFilters::Test(TestListFilters {
             file: args.file,
             category,
+            new_within_days: args.new_within_days,
             ..Default::default()
         });
-        let options =
-            ListOptions::top_flaky(args.limit, args.include_suspect, args.new_within_days, sort);
+        let options = ListOptions::top_flaky(args.limit, args.include_suspect, sort);
         let listing = reads::Listing {
             scope,
             options,

@@ -10,7 +10,7 @@
 //! window are stated once, and only an intended per-entity difference is
 //! descriptor data. Both boards answer the one [`list`] entry point with a
 //! [`Listing`] of their own [`EntityFilters`], and each filter states its
-//! condition once too, as a method of its own that takes the entity's alias.
+//! condition once too, as a method of its own that takes the entity.
 
 // Rust guideline compliant 2026-07-21
 
@@ -297,8 +297,8 @@ pub(crate) fn newest_history_join(kind: EntityKind, alias: &str, cutoff: NaiveDa
 ///
 /// The variants cover both entities: the arm of [`EntityFilters`] decides which of
 /// them a listing can reach, so a Job listing never carries a Tests-only filter.
-/// Each variant states its own condition once, for whichever entity's alias it is
-/// asked for, and its own effect on the tiers a listing returns.
+/// Each variant states its own condition once, for whichever entity it is asked
+/// about, and its own effect on the tiers a listing returns.
 enum Filter<'a> {
     /// A literal substring of the Test's file.
     File(&'a str),
@@ -314,18 +314,24 @@ enum Filter<'a> {
     New,
     /// The exact Pipeline name to list.
     Pipeline(&'a str),
+    /// The search text, matched against the entity's own columns.
+    Search(&'a str),
+    /// Whether the entity has a linked issue.
+    HasIssue(bool),
+    /// The window, in days, of the "became flaky recently" filter.
+    NewWithinDays(i64),
 }
 
 impl Filter<'_> {
-    /// Adds this filter's condition to `filter`, binding its value, for the entity
-    /// aliased `alias`.
+    /// Adds this filter's condition to `filter`, binding its value, for `entity`.
     ///
     /// A filter is stated once here rather than once per entity: the condition takes
-    /// the entity's alias the way `Entity`'s `search` takes the search text, so
+    /// the entity the way `Entity`'s `search` takes the search text, so
     /// the Tests and Jobs boards read the same rule and differ only in
     /// the column prefix. `Board::run` appends the conditions a listing built before
     /// its own, so a filter's binds come first in both statements it runs.
-    fn condition(&self, alias: &str, filter: &mut Binds, settings: &ReadSettings) {
+    fn condition(&self, entity: &'static Entity, filter: &mut Binds, settings: &ReadSettings) {
+        let alias = entity.alias;
         match self {
             // A literal substring, matched case-insensitively.
             Self::File(file) => {
@@ -367,6 +373,22 @@ impl Filter<'_> {
             Self::Pipeline(pipeline) => {
                 filter.eq("p.name", Value::from(pipeline.to_owned()));
             }
+            Self::Search(text) => filter.condition((entity.search)(text)),
+            Self::HasIssue(wanted) => {
+                filter.raw(if *wanted {
+                    format!("{} IS NOT NULL", entity.issue_column)
+                } else {
+                    format!("{} IS NULL", entity.issue_column)
+                });
+            }
+            // The window compares a past Score, which has no `flaky_since`:
+            // history records the score of its own day, not today's tier state.
+            Self::NewWithinDays(_) => {
+                let placeholder = filter.bind(Value::from(settings.flake_threshold));
+                filter.raw(format!(
+                    "(past.score IS NULL OR past.score < {placeholder})"
+                ));
+            }
         }
     }
 
@@ -374,8 +396,9 @@ impl Filter<'_> {
     ///
     /// A quarantined Test is listed while its flag is set, an acknowledged row while
     /// its acknowledgement is live, and a broken or new Test whatever it scores:
-    /// whoever asked for those wants to see the ones that score zero. The filters this
-    /// method does not name narrow by name or kind, so they hide no stable row.
+    /// whoever asked for those wants to see the ones that score zero. The filters
+    /// this method does not name narrow by name, by kind or by the row's own Issue
+    /// link or history, so none of them asks for a stable row to be shown.
     /// ADR 0004: Jobs have no Quarantine, so the arm a Job listing carries reaches
     /// only the acknowledged case.
     fn keeps_stable_rows(&self) -> bool {
@@ -383,6 +406,37 @@ impl Filter<'_> {
             self,
             Self::Quarantined(true) | Self::Acknowledged(true) | Self::Broken | Self::New
         )
+    }
+
+    /// Whether selecting this filter leaves the listing only flaky rows.
+    ///
+    /// The "became flaky recently" window compares a past Score, so a stable row
+    /// that went flaky inside the window is the answer a caller wants; every other
+    /// filter either keeps the stable rows it selected or hides none.
+    fn forces_flaky_only(&self) -> bool {
+        matches!(self, Self::NewWithinDays(_))
+    }
+
+    /// The join this filter's condition needs, appended to `filter` with its binds,
+    /// for `entity`; `None` when the filter needs none.
+    ///
+    /// The window is the one filter whose condition names a column no other part of
+    /// the statement joins, so it states its own lateral rather than having the
+    /// board write it. `Board::run` appends the answer before the condition.
+    fn join(
+        &self,
+        entity: &'static Entity,
+        today: NaiveDate,
+        filter: &mut Binds,
+    ) -> Option<String> {
+        match self {
+            Self::NewWithinDays(days) => Some(filter.embed(newest_history_join(
+                entity.kind,
+                entity.alias,
+                today - Duration::days(*days),
+            ))),
+            _ => None,
+        }
     }
 }
 
@@ -403,15 +457,19 @@ enum TierFilter {
 }
 
 impl TierFilter {
-    /// The tier a listing returns, from the options and the entity's own filters.
+    /// The tier a listing returns, from the options' two flags and the entity's
+    /// selected filters.
     ///
     /// Each selected filter contributes its own `keeps_stable_rows`, so the tier
     /// rule asks the filter instead of reading a flag the caller derives from its
     /// own filter struct.
     fn of(options: &ListOptions, filters: &EntityFilters) -> Self {
-        let searching = options.q.as_deref().is_some_and(|text| !text.is_empty());
-        let keeps_stable_rows = filters.selected().iter().any(Filter::keeps_stable_rows);
-        if options.flaky_only || options.new_within_days.is_some() {
+        let selected = filters.selected();
+        let searching = selected
+            .iter()
+            .any(|filter| matches!(filter, Filter::Search(_)));
+        let keeps_stable_rows = selected.iter().any(Filter::keeps_stable_rows);
+        if options.flaky_only || selected.iter().any(Filter::forces_flaky_only) {
             Self::FlakyOnly
         } else if !options.include_stable && !searching && !keeps_stable_rows {
             Self::AboveZero
@@ -425,14 +483,16 @@ impl TierFilter {
 struct Board<'a> {
     /// The entity being listed.
     entity: &'static Entity,
-    /// The sort, paging, search and filter options.
+    /// The sort and paging options.
     options: &'a ListOptions,
     /// The conditions the wrapper scoped and filtered with.
     filter: Binds,
+    /// The listing's filters, whose selected ones state their own join and condition.
+    filters: &'a EntityFilters,
+    /// The read settings, whose Flake threshold the window's condition compares.
+    settings: &'a ReadSettings,
     /// The tier the listing returns, decided by the caller.
     tier: TierFilter,
-    /// The Flake threshold.
-    threshold: f64,
     /// The UTC day the history cut-offs are relative to.
     today: NaiveDate,
     /// The instant the impact window starts, from the settings' clock.
@@ -464,30 +524,11 @@ impl Board<'_> {
             TierFilter::All => {}
         }
 
-        if let Some(text) = self.options.q.as_deref().filter(|text| !text.is_empty()) {
-            conditions.condition((self.entity.search)(text));
-        }
-
-        if let Some(wanted) = self.options.has_issue {
-            conditions.raw(if wanted {
-                format!("{} IS NOT NULL", self.entity.issue_column)
-            } else {
-                format!("{} IS NULL", self.entity.issue_column)
-            });
-        }
-
-        if let Some(days) = self.options.new_within_days {
-            joins = conditions.embed(newest_history_join(
-                self.entity.kind,
-                self.entity.alias,
-                self.today - Duration::days(days),
-            ));
-            // The window compares a past Score, which has no `flaky_since`:
-            // history records the score of its own day, not today's tier state.
-            let placeholder = conditions.bind(Value::from(self.threshold));
-            conditions.raw(format!(
-                "(past.score IS NULL OR past.score < {placeholder})"
-            ));
+        for selected in self.filters.selected() {
+            if let Some(join) = selected.join(self.entity, self.today, &mut conditions) {
+                joins.push_str(&join);
+            }
+            selected.condition(self.entity, &mut conditions, self.settings);
         }
 
         joins.push_str(&conditions.embed(impact_lateral_sql(self.entity.kind, self.impact_since)));
@@ -563,21 +604,13 @@ impl ListOptions {
     /// The MCP "top flaky" listing: one page, and flaky-only unless the caller
     /// asked for suspect rows too. `sort` is `None` for the tool's default order.
     #[must_use]
-    pub fn top_flaky(
-        page_size: i64,
-        include_suspect: bool,
-        new_within_days: Option<i64>,
-        sort: Option<SortKey>,
-    ) -> Self {
+    pub fn top_flaky(page_size: i64, include_suspect: bool, sort: Option<SortKey>) -> Self {
         Self {
             include_stable: false,
             flaky_only: !include_suspect,
             sort: sort.unwrap_or(SortKey::Score),
             page: 1,
             page_size,
-            q: None,
-            has_issue: None,
-            new_within_days,
         }
     }
 }
@@ -598,6 +631,12 @@ pub struct TestListFilters {
     /// Whether to list only Tests first seen within the new-test window of
     /// `new_test_days` days.
     pub new: bool,
+    /// The search text; an empty string behaves as none.
+    pub q: Option<String>,
+    /// Whether the entity has a linked issue; `None` lists both.
+    pub has_issue: Option<bool>,
+    /// The window, in days, of the "became flaky recently" filter.
+    pub new_within_days: Option<i64>,
 }
 
 /// The Jobs-only listing filters the engine must not know about.
@@ -607,9 +646,15 @@ pub struct JobListFilters {
     pub pipeline: Option<String>,
     /// The acknowledgement state to list; `None` lists both.
     pub acknowledged: Option<bool>,
+    /// The search text; an empty string behaves as none.
+    pub q: Option<String>,
+    /// Whether the entity has a linked issue; `None` lists both.
+    pub has_issue: Option<bool>,
+    /// The window, in days, of the "became flaky recently" filter.
+    pub new_within_days: Option<i64>,
 }
 
-/// The paging, sorting and searching a leaderboard request asks for.
+/// The paging and sorting a leaderboard request asks for.
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
     /// Whether to include rows with a zero score.
@@ -622,12 +667,6 @@ pub struct ListOptions {
     pub page: i64,
     /// How many rows a page holds.
     pub page_size: i64,
-    /// The search text; an empty string behaves as none.
-    pub q: Option<String>,
-    /// Whether the entity has a linked issue.
-    pub has_issue: Option<bool>,
-    /// The window, in days, of the "became flaky recently" filter.
-    pub new_within_days: Option<i64>,
 }
 
 /// The listing filters of one entity, in that entity's own shape.
@@ -686,6 +725,27 @@ impl EntityFilters {
                     selected.push(Filter::Acknowledged(acknowledged));
                 }
             }
+        }
+        let (q, has_issue, new_within_days) = match self {
+            Self::Test(filters) => (
+                filters.q.as_deref(),
+                filters.has_issue,
+                filters.new_within_days,
+            ),
+            Self::Job(filters) => (
+                filters.q.as_deref(),
+                filters.has_issue,
+                filters.new_within_days,
+            ),
+        };
+        if let Some(text) = q.filter(|text| !text.is_empty()) {
+            selected.push(Filter::Search(text));
+        }
+        if let Some(wanted) = has_issue {
+            selected.push(Filter::HasIssue(wanted));
+        }
+        if let Some(days) = new_within_days {
+            selected.push(Filter::NewWithinDays(days));
         }
         selected
     }
@@ -768,46 +828,32 @@ async fn read_items<T>(
     Ok(items)
 }
 
-/// The leaderboard, for whichever entity the listing is for.
+/// The leaderboard, for whichever entity the listing names in its filters.
 ///
-/// This is the one entry point both boards answer: it scopes the query, asks each
-/// selected filter for its condition against the entity's alias, and runs the
-/// shared engine — so a filter's rule is written once, in `Filter::condition`, and
-/// never here.
+/// This is the one entry point both boards answer: it scopes the query, hands the
+/// listing's filters to the shared engine — which asks each selected filter for its
+/// join and its condition — so a filter's rule is written once, in
+/// `Filter::condition`, and never here.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Database`] when a statement fails, and
-/// [`DbError::ListingEntityMismatch`] when `kind` names the other entity than the
-/// listing's filters.
-pub async fn list(
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn list_for(
     db: &impl ConnectionTrait,
-    kind: EntityKind,
     listing: &Listing,
     settings: &ReadSettings,
 ) -> Result<ListingPage, DbError> {
-    let descriptor = match (kind, &listing.filters) {
-        (EntityKind::Test, EntityFilters::Test(_)) => entity(EntityKind::Test),
-        (EntityKind::Job, EntityFilters::Job(_)) => entity(EntityKind::Job),
-        (kind, filters) => {
-            return Err(DbError::ListingEntityMismatch {
-                asked: kind,
-                answered: filters.kind(),
-            });
-        }
-    };
+    let descriptor = entity(listing.filters.kind());
     let mut filter = Binds::default();
     scope_conditions(&listing.scope, "r.name", "p.name", &mut filter);
-    for selected in listing.filters.selected() {
-        selected.condition(descriptor.alias, &mut filter, settings);
-    }
     let options = &listing.options;
     let page = Board {
         entity: descriptor,
         options,
         filter,
+        filters: &listing.filters,
+        settings,
         tier: TierFilter::of(options, &listing.filters),
-        threshold: settings.flake_threshold,
         today: settings.today(),
         impact_since: impact_since(settings),
     }
@@ -833,6 +879,34 @@ pub async fn list(
             page_size: options.page_size,
         }),
     })
+}
+
+/// The leaderboard, asked for as one particular entity.
+///
+/// This is the door that refuses a mismatch: it compares `kind` with the entity the
+/// listing's filters name and otherwise answers what [`list_for`] answers, so a caller
+/// that carries the entity separately is told rather than answered another board's rows.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails, and
+/// [`DbError::ListingEntityMismatch`] when `kind` names the other entity than the
+/// listing's filters.
+pub async fn list(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    listing: &Listing,
+    settings: &ReadSettings,
+) -> Result<ListingPage, DbError> {
+    match (kind, &listing.filters) {
+        (EntityKind::Test, EntityFilters::Test(_)) | (EntityKind::Job, EntityFilters::Job(_)) => {
+            list_for(db, listing, settings).await
+        }
+        (_, filters) => Err(DbError::ListingEntityMismatch {
+            asked: kind,
+            answered: filters.kind(),
+        }),
+    }
 }
 
 /// The dashboard's headline counts for the Tests in scope.
@@ -2199,8 +2273,8 @@ mod tests {
     //! The small helpers' own rules, without a database.
 
     use super::{
-        Binds, EntityFilters, EntityKind, Filter, ListOptions, NEW_FLAKY_DAYS, ReadError,
-        ReadSettings, SortKey, TestListFilters, TierFilter, Value, newest_history_join,
+        Binds, Entity, EntityFilters, EntityKind, Filter, ListOptions, NEW_FLAKY_DAYS, ReadError,
+        ReadSettings, SortKey, TestListFilters, TierFilter, Value, entity, newest_history_join,
     };
 
     /// A clock that answers one instant, so a test can name what the fragment binds.
@@ -2272,16 +2346,16 @@ mod tests {
         // A search shows everything, because the caller narrowed it already.
         assert_eq!(
             TierFilter::of(
-                &options(|options| options.q = Some("checkout".to_owned())),
-                &no_filters
+                &options(|_| {}),
+                &tests(|filters| filters.q = Some("checkout".to_owned()))
             ),
             TierFilter::All
         );
         // An empty search is no search: the default still hides stable rows.
         assert_eq!(
             TierFilter::of(
-                &options(|options| options.q = Some(String::new())),
-                &no_filters
+                &options(|_| {}),
+                &tests(|filters| filters.q = Some(String::new()))
             ),
             TierFilter::AboveZero
         );
@@ -2315,14 +2389,14 @@ mod tests {
             ),
             TierFilter::FlakyOnly
         );
-        // The "became flaky recently" window is flaky-only too.
+        // The "became flaky recently" window is flaky-only too, whether or not
+        // the caller's options asked for stable rows: this is the state of the
+        // `top_flaky` tool with `include_suspect` set, where the window alone
+        // decides the tier.
         assert_eq!(
             TierFilter::of(
-                &options(|options| {
-                    options.new_within_days = Some(NEW_FLAKY_DAYS);
-                    options.include_stable = true;
-                }),
-                &no_filters
+                &options(|_| {}),
+                &tests(|filters| filters.new_within_days = Some(NEW_FLAKY_DAYS))
             ),
             TierFilter::FlakyOnly
         );
@@ -2332,14 +2406,14 @@ mod tests {
     fn a_filter_states_its_condition_for_whichever_alias_the_entity_has() {
         let now = one_instant();
         let settings = stopped_settings();
-        let built = |filter: &Filter<'_>, alias: &str| {
+        let built = |filter: &Filter<'_>, entity: &'static Entity| {
             let mut binds = Binds::default();
-            filter.condition(alias, &mut binds, &settings);
+            filter.condition(entity, &mut binds, &settings);
             binds
         };
         let live = Filter::Acknowledged(true);
-        let tests = built(&live, "t");
-        let jobs = built(&live, "j");
+        let tests = built(&live, entity(EntityKind::Test));
+        let jobs = built(&live, entity(EntityKind::Job));
         // One row states the acknowledgement comparison for both boards, so the
         // two built strings are asserted against each other: the alias is the
         // only difference, and the condition's text is never spelled per entity.
@@ -2359,7 +2433,7 @@ mod tests {
             "the fragment carries the clock's instant as its one value"
         );
 
-        let lapsed = built(&Filter::Acknowledged(false), "t");
+        let lapsed = built(&Filter::Acknowledged(false), entity(EntityKind::Test));
         assert_eq!(
             lapsed.suffix(),
             " WHERE (t.acknowledged_until IS NULL OR t.acknowledged_until <= $1)",
@@ -2381,8 +2455,8 @@ mod tests {
         let now = one_instant();
         let settings = stopped_settings();
         let mut binds = Binds::default();
-        Filter::File("a.rs").condition("t", &mut binds, &settings);
-        Filter::Acknowledged(true).condition("t", &mut binds, &settings);
+        Filter::File("a.rs").condition(entity(EntityKind::Test), &mut binds, &settings);
+        Filter::Acknowledged(true).condition(entity(EntityKind::Test), &mut binds, &settings);
         assert!(
             binds.suffix().ends_with("AND t.acknowledged_until > $2"),
             "{}",
@@ -2406,9 +2480,9 @@ mod tests {
                 ..ReadSettings::default()
             };
             let mut binds = Binds::default();
-            Filter::File("a.rs").condition("t", &mut binds, &settings);
-            Filter::Broken.condition("t", &mut binds, &settings);
-            Filter::Pipeline("ci").condition("t", &mut binds, &settings);
+            Filter::File("a.rs").condition(entity(EntityKind::Test), &mut binds, &settings);
+            Filter::Broken.condition(entity(EntityKind::Test), &mut binds, &settings);
+            Filter::Pipeline("ci").condition(entity(EntityKind::Test), &mut binds, &settings);
             binds
         };
         // The smallest bound the caller passes is 1: `0` disables detection.
@@ -2483,6 +2557,170 @@ mod tests {
             join.sql()
         );
         assert_eq!(join.values(), [Value::from(cutoff)].as_slice());
+    }
+
+    /// The three filters both leaderboards share state their own condition, and the
+    /// window states its own join: the texts `Board::run` used to write itself.
+    #[test]
+    fn the_shared_filters_state_their_own_condition_and_join() {
+        let settings = ReadSettings {
+            flake_threshold: 0.5,
+            ..ReadSettings::default()
+        };
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 20).expect("a day");
+        // One round of what `Board::run` asks of a filter: its join, then its
+        // condition, both through the same builder.
+        let built = |filter: &Filter<'_>, kind: EntityKind| {
+            let mut binds = Binds::default();
+            let join = filter.join(entity(kind), today, &mut binds);
+            filter.condition(entity(kind), &mut binds, &settings);
+            (join.unwrap_or_default(), binds)
+        };
+
+        // The window answers the lateral the board's own tile builds, at the day
+        // `NEW_FLAKY_DAYS` back from today, and the past-score comparison.
+        let window = Filter::NewWithinDays(NEW_FLAKY_DAYS);
+        let (join, binds) = built(&window, EntityKind::Test);
+        let cutoff = today - chrono::Duration::days(NEW_FLAKY_DAYS);
+        assert!(join.contains("h.day <= $1::DATE"), "{join}");
+        assert!(join.contains("h.test_case_id = t.id"), "{join}");
+        assert!(
+            binds
+                .suffix()
+                .ends_with("(past.score IS NULL OR past.score < $2)"),
+            "{}",
+            binds.suffix()
+        );
+        assert_eq!(
+            binds.values(),
+            [Value::from(cutoff), Value::from(0.5_f64)].as_slice(),
+            "the cut-off day comes with the join and the threshold with the condition"
+        );
+        // Every other variant needs no join of its own.
+        assert!(
+            Filter::Search("ci")
+                .join(entity(EntityKind::Test), today, &mut Binds::default())
+                .is_none(),
+            "the search joins nothing"
+        );
+        assert!(
+            Filter::HasIssue(true)
+                .join(entity(EntityKind::Job), today, &mut Binds::default())
+                .is_none(),
+            "the issue filter joins nothing"
+        );
+
+        // The search is the entity's own fragment, and the issue filter names the
+        // entity's own column: neither text is spelled here.
+        for kind in [EntityKind::Test, EntityKind::Job] {
+            let (join, binds) = built(&Filter::Search("ci"), kind);
+            let fragment = (entity(kind).search)("ci");
+            assert!(join.is_empty(), "the search joins nothing");
+            assert_eq!(binds.suffix(), format!(" WHERE {}", fragment.sql()));
+            assert_eq!(binds.values(), fragment.values());
+
+            let (_, live) = built(&Filter::HasIssue(true), kind);
+            assert_eq!(
+                live.suffix(),
+                format!(" WHERE {} IS NOT NULL", entity(kind).issue_column)
+            );
+            let (_, absent) = built(&Filter::HasIssue(false), kind);
+            assert_eq!(
+                absent.suffix(),
+                format!(" WHERE {} IS NULL", entity(kind).issue_column)
+            );
+        }
+        assert!(
+            built(&Filter::Search("ci"), EntityKind::Test)
+                .1
+                .suffix()
+                .contains("t.classname ILIKE"),
+            "the Tests search reads the Test's columns"
+        );
+        assert!(
+            built(&Filter::HasIssue(true), EntityKind::Test)
+                .1
+                .suffix()
+                .contains("t.github_issue_number"),
+            "the Tests issue filter names the Test's own column"
+        );
+    }
+
+    /// The shared filters follow the entity's own in `selected`, and an empty
+    /// search is no filter at all.
+    #[test]
+    fn the_shared_filters_follow_their_entitys_own() {
+        // None of the three hides a stable row it did not select, and only the
+        // window forces the flaky-only tier.
+        for filter in [
+            Filter::Search("ci"),
+            Filter::HasIssue(true),
+            Filter::NewWithinDays(NEW_FLAKY_DAYS),
+        ] {
+            assert!(
+                !filter.keeps_stable_rows(),
+                "a shared filter hides no stable row it did not select"
+            );
+            assert_eq!(
+                filter.forces_flaky_only(),
+                matches!(filter, Filter::NewWithinDays(_)),
+                "only the window is flaky-only"
+            );
+        }
+        let settings = ReadSettings {
+            flake_threshold: 0.5,
+            ..ReadSettings::default()
+        };
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 20).expect("a day");
+        let conditions = |q: &str| {
+            let filters = EntityFilters::Test(TestListFilters {
+                file: Some("a.rs".to_owned()),
+                q: Some(q.to_owned()),
+                has_issue: Some(true),
+                new_within_days: Some(NEW_FLAKY_DAYS),
+                ..TestListFilters::default()
+            });
+            let mut binds = Binds::default();
+            let mut joins = String::new();
+            for selected in filters.selected() {
+                if let Some(join) = selected.join(entity(EntityKind::Test), today, &mut binds) {
+                    joins.push_str(&join);
+                }
+                selected.condition(entity(EntityKind::Test), &mut binds, &settings);
+            }
+            assert!(!joins.is_empty(), "the window brings its join");
+            binds
+                .suffix()
+                .trim_start_matches(" WHERE ")
+                .split(" AND ")
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        };
+        let selected = conditions("checkout");
+        assert_eq!(selected.len(), 4, "{}", selected.join(" | "));
+        assert!(selected[0].starts_with("t.file ILIKE"), "{}", selected[0]);
+        assert!(selected[1].starts_with("(t.name ILIKE"), "{}", selected[1]);
+        assert_eq!(
+            selected[2], "t.github_issue_number IS NOT NULL",
+            "the issue filter follows the search"
+        );
+        assert!(
+            selected[3].starts_with("(past.score IS NULL"),
+            "{}",
+            selected[3]
+        );
+        let empty = conditions("");
+        assert_eq!(
+            empty.len(),
+            3,
+            "an empty search adds no condition: {}",
+            empty.join(" | ")
+        );
+        assert!(
+            !empty.iter().any(|text| text.contains("t.classname")),
+            "{}",
+            empty.join(" | ")
+        );
     }
 
     #[test]
