@@ -125,6 +125,11 @@ export function formatLostDuration(seconds: number): string {
   return `${(seconds / 3600).toFixed(1)}h`;
 }
 
+/** A count with its noun: only a count of one is singular (`1 run`, `2 runs`, `0 runs`). */
+function plural(count: number, one: string, other: string): string {
+  return `${count} ${count === 1 ? one : other}`;
+}
+
 /** Impact cell: the runs a flake broke in the last 30 days and the CI time it cost.
  * `col-impact` is the phone rule in styles.css, the same mechanism as Proof: Tailwind's
  * max-sm:hidden is `width < 40rem`, so it leaves the column visible at exactly 640px. */
@@ -137,13 +142,12 @@ export function ImpactCell({
   branches: number;
   seconds: number;
 }) {
+  const branchCount = plural(branches, "non-default branch", "non-default branches");
   return (
     <td className="col-impact px-4 py-2.5 align-top text-xs whitespace-nowrap">
       {runs > 0 ? (
-        <span
-          title={`CI runs with a failure in the last 30 days, on ${branches} non-default branches`}
-        >
-          {runs} runs
+        <span title={`CI runs with a failure in the last 30 days, on ${branchCount}`}>
+          {plural(runs, "run", "runs")}
           <span className="block text-muted">{formatLostDuration(seconds)} lost</span>
         </span>
       ) : (

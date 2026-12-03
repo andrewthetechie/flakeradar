@@ -88,10 +88,36 @@ describe("ImpactCell", () => {
     const runs = screen.getByText("3 runs");
     expect(runs).toHaveAttribute(
       "title",
-      "CI runs with a failure in the last 30 days, on 1 non-default branches",
+      "CI runs with a failure in the last 30 days, on 1 non-default branch",
     );
     expect(screen.getByText("2m lost")).toBeInTheDocument();
     expect(runs.closest("td")).toHaveClass("col-impact");
+  });
+
+  it("reads 1 run and 1 non-default branch for a count of one", () => {
+    render(inRow(<ImpactCell runs={1} branches={1} seconds={90} />));
+    const runs = screen.getByText("1 run");
+    expect(runs).toHaveAttribute(
+      "title",
+      "CI runs with a failure in the last 30 days, on 1 non-default branch",
+    );
+    expect(runs.closest("td")).toHaveClass("col-impact");
+  });
+
+  it("keeps the plural for other run counts, including zero branches", () => {
+    render(inRow(<ImpactCell runs={3} branches={0} seconds={90} />));
+    expect(screen.getByText("3 runs")).toHaveAttribute(
+      "title",
+      "CI runs with a failure in the last 30 days, on 0 non-default branches",
+    );
+  });
+
+  it("keeps the plural for both counts above one", () => {
+    render(inRow(<ImpactCell runs={2} branches={2} seconds={90} />));
+    expect(screen.getByText("2 runs")).toHaveAttribute(
+      "title",
+      "CI runs with a failure in the last 30 days, on 2 non-default branches",
+    );
   });
 
   it("hides the impact cell with the phone rule, not a Tailwind breakpoint", () => {
