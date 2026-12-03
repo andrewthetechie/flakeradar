@@ -43,8 +43,11 @@ export function QuarantineDialog({
   return (
     <Overlay variant="modal" label={`Quarantine ${test.name}`} onClose={onClose}>
       <h2 className="mb-1 text-base font-semibold leading-snug [overflow-wrap:anywhere]">
-        Quarantine {breakable(test.name)}
+        Quarantine test
       </h2>
+      <div className="mb-1 text-sm font-medium [overflow-wrap:anywhere]">
+        {breakable(test.name)}
+      </div>
       <div className="mb-3 text-xs text-muted [overflow-wrap:anywhere]">
         {breakable(`${test.repo} / ${test.project}`)}
       </div>

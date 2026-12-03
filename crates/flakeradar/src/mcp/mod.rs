@@ -382,6 +382,31 @@ impl ServerHandler for McpServer {
         });
         std::future::ready(answer)
     }
+
+    /// Accepts every subscription with an empty filter, which names no notification.
+    ///
+    /// The tool, prompt and resource lists do not change while a process runs, so
+    /// there is nothing to notify about. Answering at all is what a `2026-07-28`
+    /// client expects; the default `None` leaves the method not-found, which the
+    /// client logs as a warning on every connection.
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(rmcp::model::SubscriptionFilter::new())
+    }
+
+    /// Ends the subscription the moment it is acknowledged.
+    ///
+    /// Returning at once is what completes the response: the default waits for the
+    /// client to cancel, which would hold the stream open, and a held stream would
+    /// delay a redeploy.
+    fn listen(
+        &self,
+        _context: rmcp::service::SubscriptionContext,
+    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+        std::future::ready(Ok(()))
+    }
 }
 
 /// What this server can do: Tools, the one Prompt, and the empty Resource list it

@@ -101,3 +101,12 @@ The prompt is a fixed template: the server builds it from the arguments only,
 so it reads no database row and calls no model. An unknown prompt name, a
 missing `test_id`, or a `test_id` that is not a positive integer answers a
 JSON-RPC error with code `-32602` (invalid params).
+
+## Subscriptions
+
+`subscriptions/listen` — the subscription request of MCP protocol revision
+`2026-07-28` — is acknowledged with no notification types and completes at
+once, because the tool, prompt and resource lists do not change while a server
+runs. The server therefore sends no list-changed or resource notification, and
+holds no connection open. Reconnect to see the lists of a new release.
+
