@@ -1,4 +1,11 @@
 import { describe, expect, it } from "vitest";
+import jobDrawer from "./components/JobDrawer.tsx?raw";
+import jobLeaderboard from "./components/JobLeaderboard.tsx?raw";
+import queueIndicator from "./components/QueueIndicator.tsx?raw";
+import resultCells from "./components/resultCells.tsx?raw";
+import testDetail from "./components/TestDetail.tsx?raw";
+import testDrawer from "./components/TestDrawer.tsx?raw";
+import format from "./format.ts?raw";
 import { daysUntil, formatDay, formatScore, formatWhen, isAcknowledged, reportAge } from "./format";
 
 describe("formatScore", () => {
@@ -66,5 +73,35 @@ describe("formatDay", () => {
 
   it("falls back to the runtime locale", () => {
     expect(formatDay("2026-01-05T09:07:00Z")).toContain("5");
+  });
+});
+
+/** The #112 guard, extended to the clock: what the surfaces used to spell by
+ *  hand may not be spelled by hand again. StatTiles and Sparkline are absent on
+ *  purpose: they format a number and slice day strings, not the clock. */
+describe("no hand copies remain", () => {
+  const hosts = { jobDrawer, jobLeaderboard, queueIndicator, resultCells, testDetail, testDrawer };
+  const forbidden = [
+    "toLocaleString",
+    "toLocaleDateString",
+    "3_600_000",
+    "86_400_000",
+    "Date.parse(until) > Date.now()",
+  ];
+  // The module owns each spelling; the comparison is against its `now` parameter.
+  const shared = [...forbidden.slice(0, 4), "Date.parse(until) > now"];
+
+  it("keeps every clock spelling in the format module", () => {
+    for (const s of shared) {
+      expect(format).toContain(s);
+    }
+  });
+
+  it("leaves no copy in any host component", () => {
+    for (const [name, source] of Object.entries(hosts)) {
+      for (const s of forbidden) {
+        expect(source, `${name} still contains ${s}`).not.toContain(s);
+      }
+    }
   });
 });
