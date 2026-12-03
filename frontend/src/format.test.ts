@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import jobDrawer from "./components/JobDrawer.tsx?raw";
 import jobLeaderboard from "./components/JobLeaderboard.tsx?raw";
 import queueIndicator from "./components/QueueIndicator.tsx?raw";
@@ -20,6 +20,13 @@ describe("formatScore", () => {
 
 /** One frozen reference instant for the whole clock-reading table. */
 const NOW = Date.parse("2026-01-05T00:00:00Z");
+
+/** `formatWhen` and `formatDay` render in the runtime zone, so every literal
+ *  time below is written as it reads in UTC. Say so rather than inheriting the
+ *  zone of whoever started Vitest: production passes no zone and keeps reading
+ *  the browser's, but the suite must agree with itself anywhere. */
+beforeEach(() => vi.stubEnv("TZ", "UTC"));
+afterEach(() => vi.unstubAllEnvs());
 
 describe("reportAge", () => {
   it("keeps the hour/day thresholds at the boundaries", () => {
