@@ -1,21 +1,12 @@
 import type { Job, JobExecution, JobHistory } from "../api";
 import { breakable } from "../breakable";
+import { formatWhen } from "../format";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
 import { isAcknowledged } from "./resultCells";
 import { Sparkline } from "./Sparkline";
 import { StatusMark } from "./StatusMark";
 import { SummaryBadge } from "./SummaryBadge";
-
-function fmtWhen(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 /** Outcome pill: explained failures get their own look and list their Tests. */
 function OutcomeCell({ e }: { e: JobExecution }) {
@@ -212,10 +203,10 @@ export function JobDrawer({
                         target="_blank"
                         rel="noreferrer"
                       >
-                        {fmtWhen(e.created_at)}
+                        {formatWhen(e.created_at)}
                       </a>
                     ) : (
-                      fmtWhen(e.created_at)
+                      formatWhen(e.created_at)
                     )}
                   </td>
                 </tr>

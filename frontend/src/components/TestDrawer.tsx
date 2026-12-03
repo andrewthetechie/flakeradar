@@ -1,14 +1,10 @@
 import type { History, TestCase } from "../api";
 import { breakable } from "../breakable";
+import { daysUntil } from "../format";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
 import { BrokenPill, isAcknowledged } from "./resultCells";
 import { TestDetail } from "./TestDetail";
-
-/** Whole days from now until an ISO timestamp, rounding a partial day up. */
-function daysUntil(iso: string): number {
-  return Math.ceil((Date.parse(iso) - Date.now()) / 86_400_000);
-}
 
 /** Slide-over panel for one Test. The leaderboard keeps the full width. */
 export function TestDrawer({

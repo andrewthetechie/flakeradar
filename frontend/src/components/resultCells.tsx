@@ -3,7 +3,7 @@
 // surface (leaderboards, CI run view) renders identical markup from one module.
 import type { MouseEvent } from "react";
 import type { FailureCategory, Tier, Trend } from "../api";
-import { formatScore } from "../format";
+import { formatScore, isAcknowledged } from "../format";
 import { IssueLink } from "./IssueLink";
 import { scoreColor, TIER_CLASS } from "./scoreStyle";
 import { StatusMark } from "./StatusMark";
@@ -45,10 +45,10 @@ export function BrokenPill() {
   );
 }
 
-/** True while an acknowledgement is live: a set end date still in the future. */
-export function isAcknowledged(until: string | null): boolean {
-  return until != null && Date.parse(until) > Date.now();
-}
+/** True while an acknowledgement is live: a set end date still in the future.
+ *  The rule lives in the format module; re-exported here so the cell consumers
+ *  keep the import they already pay. */
+export { isAcknowledged };
 
 /** Shown next to a test name while a person owns its flakiness (issue #161). */
 export function AcknowledgedPill({ until }: { until: string | null }) {

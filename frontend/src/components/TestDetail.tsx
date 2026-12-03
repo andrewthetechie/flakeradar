@@ -1,22 +1,12 @@
 import { useState } from "react";
 import type { Execution, History } from "../api";
-import { formatScore } from "../format";
+import { formatScore, formatWhen } from "../format";
 import { Sparkline } from "./Sparkline";
 import { MarkShape, StatusMark, statusColor } from "./StatusMark";
 
 const CELL = 18; // horizontal step per execution
 const R = 5; // mark radius
 const H = 46; // strip height
-
-function fmtWhen(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 /** " · retry 2" for a retry, "" for a first try. */
 export function retryLabel(attempt: number): string {
@@ -84,7 +74,7 @@ function ExecutionStrip({ executions }: { executions: Execution[] }) {
           </div>
           <div className="text-text-2">
             <span className="font-mono">{hover.e.commit_sha.slice(0, 10)}</span> on {hover.e.branch}{" "}
-            · {fmtWhen(hover.e.created_at)}
+            · {formatWhen(hover.e.created_at)}
           </div>
           {hover.e.message && <div className="text-text-2">{hover.e.message.slice(0, 140)}</div>}
         </div>
@@ -226,7 +216,7 @@ export function TestDetail({
               <td className="text-text-2">{e.failure_category ?? "—"}</td>
               <td className="font-mono">{e.commit_sha.slice(0, 10)}</td>
               <td>{e.branch}</td>
-              <td>{fmtWhen(e.created_at)}</td>
+              <td>{formatWhen(e.created_at)}</td>
               <td>
                 <button
                   type="button"

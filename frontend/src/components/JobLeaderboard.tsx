@@ -1,5 +1,6 @@
 import type { Job } from "../api";
 import { breakable } from "../breakable";
+import { formatDay } from "../format";
 import {
   AcknowledgedPill,
   FlakinessCell,
@@ -99,10 +100,7 @@ export function JobLeaderboard({
                 issueClosed={j.github_issue_closed}
               />
               <td className="px-4 py-2.5 align-top text-xs whitespace-nowrap text-text-2">
-                {new Date(j.last_seen_at).toLocaleDateString(undefined, {
-                  month: "short",
-                  day: "numeric",
-                })}
+                {formatDay(j.last_seen_at)}
               </td>
             </tr>
           );
