@@ -6,20 +6,38 @@ import { AcknowledgeDialog } from "./AcknowledgeDialog";
 const name = "renders";
 const scope = "andrewthetechie/writers-app / frontend";
 
-function renderDialog(onClose = vi.fn(), onConfirm = vi.fn()) {
-  render(<AcknowledgeDialog name={name} scope={scope} onClose={onClose} onConfirm={onConfirm} />);
+function renderDialog(kind: "test" | "job" = "test", onClose = vi.fn(), onConfirm = vi.fn()) {
+  render(
+    <AcknowledgeDialog
+      kind={kind}
+      name={name}
+      scope={scope}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    />,
+  );
   return { onClose, onConfirm };
 }
 
 describe("AcknowledgeDialog", () => {
   it("names the Test it is acknowledging", () => {
     renderDialog();
-    expect(screen.getByRole("dialog", { name: /Acknowledge renders/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /Acknowledge renders/ })).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: /Acknowledge renders/ });
+    expect(dialog).toBeInTheDocument();
+    const heading = screen.getByRole("heading", { name: "Acknowledge test" });
+    // The name sits outside the heading, on a line of its own.
+    expect(heading.textContent).not.toContain(name);
     // The scope line goes through `breakable`, so match the dialog's whole text.
-    expect(screen.getByRole("dialog", { name: /Acknowledge renders/ }).textContent).toContain(
-      scope,
-    );
+    expect(dialog.textContent).toContain(scope);
+  });
+
+  it("names the heading Acknowledge job for a Job", () => {
+    renderDialog("job");
+    const dialog = screen.getByRole("dialog", { name: /Acknowledge renders/ });
+    expect(dialog).toBeInTheDocument();
+    const heading = screen.getByRole("heading", { name: "Acknowledge job" });
+    expect(heading.textContent).not.toContain(name);
+    expect(dialog.textContent).toContain(name);
   });
 
   it("offers an optional reason capped at 500 characters", () => {

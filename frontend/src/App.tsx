@@ -392,6 +392,7 @@ export default function App() {
       )}
       {testAcknowledge.pending != null && (
         <AcknowledgeDialog
+          kind="test"
           name={testAcknowledge.pending.name}
           scope={`${testAcknowledge.pending.repo} / ${testAcknowledge.pending.project}`}
           onClose={testAcknowledge.cancel}
@@ -400,6 +401,7 @@ export default function App() {
       )}
       {jobAcknowledge.pending != null && (
         <AcknowledgeDialog
+          kind="job"
           name={jobAcknowledge.pending.name}
           scope={`${jobAcknowledge.pending.repo} · ${jobAcknowledge.pending.pipeline}`}
           onClose={jobAcknowledge.cancel}

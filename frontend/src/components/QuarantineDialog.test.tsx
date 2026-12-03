@@ -32,8 +32,12 @@ function renderDialog(onClose = vi.fn(), onConfirm = vi.fn()) {
 describe("QuarantineDialog", () => {
   it("names the Test it is quarantining", () => {
     renderDialog();
-    expect(screen.getByRole("dialog", { name: /Quarantine renders/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /Quarantine renders/ })).toBeInTheDocument();
+    const heading = screen.getByRole("heading", { name: "Quarantine test" });
+    // The name sits outside the heading, on a line of its own.
+    expect(heading.textContent).not.toContain(test.name);
+    const dialog = screen.getByRole("dialog", { name: /Quarantine renders/ });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog.textContent).toContain(test.name);
   });
 
   it("offers an optional reason capped at 500 characters", () => {
