@@ -209,6 +209,23 @@ describe("Leaderboard", () => {
     expect(screen.getByText(/No test data yet/)).toBeInTheDocument();
   });
 
+  it("says no tests match when a filter empties the list", () => {
+    render(
+      <Leaderboard
+        tests={[]}
+        scope={{ repo: null, project: null }}
+        showStable
+        narrowed
+        selectedId={null}
+        onSelect={() => {}}
+        onToggleQuarantine={() => {}}
+      />,
+    );
+    expect(screen.getByText("No tests match.")).toBeInTheDocument();
+    expect(screen.queryByText(/No test data yet/)).toBeNull();
+    expect(screen.queryByText(/Tick “Show stable tests”/)).toBeNull();
+  });
+
   it("marks the selected row and no other", () => {
     const { unmount } = render(
       <Leaderboard

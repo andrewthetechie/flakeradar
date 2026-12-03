@@ -240,6 +240,22 @@ describe("JobLeaderboard", () => {
     expect(screen.getByText(/No job data yet/)).toBeInTheDocument();
   });
 
+  it("says no jobs match when a filter empties the list", () => {
+    render(
+      <JobLeaderboard
+        jobs={[]}
+        repo="acme/app"
+        showStable
+        narrowed
+        selectedId={null}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("No jobs match.")).toBeInTheDocument();
+    expect(screen.queryByText(/No job data yet/)).toBeNull();
+    expect(screen.queryByText(/Tick “Show stable jobs”/)).toBeNull();
+  });
+
   it("marks the selected row", () => {
     const { unmount } = render(
       <JobLeaderboard

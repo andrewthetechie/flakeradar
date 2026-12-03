@@ -20,6 +20,7 @@ export function JobLeaderboard({
   repo,
   showStable,
   search = "",
+  narrowed = false,
   selectedId,
   onSelect,
 }: {
@@ -27,13 +28,15 @@ export function JobLeaderboard({
   repo: string | null;
   showStable: boolean;
   search?: string;
+  /** True when a URL filter other than the search box emptied the list. */
+  narrowed?: boolean;
   selectedId: number | null;
   onSelect: (id: number) => void;
 }) {
   if (jobs.length === 0) {
     return (
       <div className="px-4 py-10 text-center text-text-2">
-        {search ? (
+        {search || narrowed ? (
           <>No jobs match.</>
         ) : showStable ? (
           <>
