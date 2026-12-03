@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { History, Job, JobHistory, TestCase, TestPage } from "./api";
 import { aJob, aTest } from "./test/fixtures";
+import { version } from "../package.json";
 import App from "./App";
 
 /** A Tests leaderboard row with an explicit id and name, so assertions stay independent. */
@@ -1886,6 +1887,26 @@ describe("App", () => {
     expect(link).toHaveAttribute(
       "href",
       "https://github.com/andrewthetechie/flakeradar/blob/main/README.md#ci-integration",
+    );
+  });
+
+  it("links the footer to the release page for the version in package.json", async () => {
+    stubOrdered([
+      ["/api/repos", () => json([{ name: "a/b", projects: [{ name: "backend", root: "" }] }])],
+      ["/api/tests", () => json(page("login"))],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+      ["/api/summary", () => json(testsSummary)],
+    ]);
+    render(<App />);
+    expect(await screen.findByText("login")).toBeInTheDocument();
+
+    // The version comes from package.json, not a literal: a release bump must
+    // not break this test.
+    const footer = screen.getByRole("contentinfo");
+    const link = within(footer).getByRole("link", { name: "v" + version });
+    expect(link).toHaveAttribute(
+      "href",
+      `https://github.com/andrewthetechie/flakeradar/releases/tag/v${version}`,
     );
   });
 });
