@@ -37,7 +37,13 @@ import {
   useRowHistoryLoad,
   type GuardedLoader,
 } from "./guardedLoad";
-import { LIST_FILTERS, listFilterSlice, useViewState, type ViewState } from "./urlState";
+import {
+  isNarrowed,
+  LIST_FILTERS,
+  listFilterSlice,
+  useViewState,
+  type ViewState,
+} from "./urlState";
 import { loadJobHistory, loadTestHistory, loadViewBundle, type ViewBundle } from "./viewData";
 
 const REFRESH_MS = 30_000;
@@ -338,6 +344,7 @@ export default function App() {
                 repo={repo}
                 showStable={filters.showStable}
                 search={filters.q}
+                narrowed={isNarrowed(view)}
                 selectedId={view.job}
                 onSelect={(id) => setView({ job: id })}
               />
@@ -347,6 +354,7 @@ export default function App() {
                 scope={{ repo, project: filters.project }}
                 showStable={filters.showStable}
                 search={filters.q}
+                narrowed={isNarrowed(view)}
                 selectedId={view.test}
                 onSelect={(id) => setView({ test: id })}
                 onToggleQuarantine={(t) => void quarantine.toggle(t)}

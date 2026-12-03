@@ -385,6 +385,25 @@ export function listFilterSlice(view: ViewState): ListFilters {
   return sliceCache.slice;
 }
 
+/** Repo, Project, the sort and the stable toggle never empty a list on their own. */
+const NEVER_NARROWS: readonly (keyof ViewState)[] = ["repo", "project", "sort", "showStable"];
+
+/** True when the URL narrows the leaderboard: a page past the first, or any
+ *  filter this view offers at a value other than its default. Derived from the
+ *  table like `listFilterSlice`, so a filter added to `LIST_FILTERS` counts with
+ *  no further edit. A filter the current view does not offer stays inactive after
+ *  a view switch — `cause` does not filter `?view=jobs&cause=timing` — so it is
+ *  not narrowing either. */
+export function isNarrowed(view: ViewState): boolean {
+  if (view.page > 1) return true;
+  return LIST_FILTERS.some(
+    (d) =>
+      d.views.includes(view.view) &&
+      !NEVER_NARROWS.includes(d.field) &&
+      view[d.field] !== DEFAULT_VIEW[d.field],
+  );
+}
+
 export function parseViewState(search: string): ViewState {
   const p = new URLSearchParams(search);
   const out: ViewState = { ...DEFAULT_VIEW };

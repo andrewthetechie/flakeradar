@@ -678,7 +678,7 @@ describe("App", () => {
     window.history.replaceState(null, "", "/?view=jobs&pipeline=nightly.yml&issue=none");
     render(<App />);
 
-    expect(await screen.findByText(/No flaky or suspect jobs in this view/)).toBeInTheDocument();
+    expect(await screen.findByText("No jobs match.")).toBeInTheDocument();
     const jobsUrl = urls.filter((u) => u.startsWith("/api/jobs?")).at(-1);
     expect(jobsUrl).toContain("pipeline=nightly.yml");
     expect(jobsUrl).toContain("has_issue=false");
@@ -729,6 +729,22 @@ describe("App", () => {
     expect(await screen.findByText("No jobs match.")).toBeInTheDocument();
     expect(urls.filter((u) => u.startsWith("/api/jobs?")).at(-1)).toContain("q=e2e");
     expect(screen.getByPlaceholderText("Job or pipeline")).toHaveValue("e2e");
+  });
+
+  it("says no tests match when a filter empties the Tests leaderboard", async () => {
+    stubOrdered([
+      ["/api/repos", () => json([])],
+      ["/api/tests", () => json({ items: [], total: 0, page: 1, page_size: 50 })],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+      ["/api/summary", () => json(testsSummary)],
+    ]);
+    // Only `acknowledged` narrows here: `stable=1` is the excluded Show stable
+    // toggle, so the empty state must come from the filter, not the stable value.
+    window.history.replaceState(null, "", "/?stable=1&acknowledged=1");
+    render(<App />);
+
+    expect(await screen.findByText("No tests match.")).toBeInTheDocument();
+    expect(screen.queryByText(/No test data yet/)).toBeNull();
   });
 
   it("sends the debounced search term as q and keeps the URL in sync", async () => {

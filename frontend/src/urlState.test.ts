@@ -4,6 +4,7 @@ import {
   DEFAULT_VIEW,
   LIST_FILTERS,
   applyPatch,
+  isNarrowed,
   listFilterSlice,
   parseViewState,
   serializeViewState,
@@ -521,6 +522,51 @@ describe("LIST_FILTERS", () => {
     } finally {
       LIST_FILTERS.pop();
     }
+  });
+});
+
+/**
+ * The empty-state question: does this URL narrow the leaderboard, or is an empty
+ * list really a lack of data? Scope (repo, project), the sort and the stable
+ * toggle never empty a list; a filter the *other* view offers stays in the URL
+ * after a view switch without being sent, so it does not narrow either.
+ */
+describe("isNarrowed", () => {
+  it("answers false for the default view", () => {
+    expect(isNarrowed(DEFAULT_VIEW)).toBe(false);
+  });
+
+  it("answers false for a view narrowed only by scope, sort or stable", () => {
+    expect(isNarrowed({ ...DEFAULT_VIEW, repo: "a/b" })).toBe(false);
+    // Project rides along with a repo: without one, serialize would drop it.
+    expect(isNarrowed({ ...DEFAULT_VIEW, repo: "a/b", project: "backend" })).toBe(false);
+    expect(isNarrowed({ ...DEFAULT_VIEW, sort: "impact" })).toBe(false);
+    expect(isNarrowed({ ...DEFAULT_VIEW, showStable: true })).toBe(false);
+  });
+
+  it("answers false for a Jobs view carrying only Tests-only filters", () => {
+    // cause, quarantined and broken declare `views: ["tests"]`.
+    expect(isNarrowed({ ...DEFAULT_VIEW, view: "jobs", cause: "timing" })).toBe(false);
+    expect(isNarrowed({ ...DEFAULT_VIEW, view: "jobs", quarantined: true })).toBe(false);
+    expect(isNarrowed({ ...DEFAULT_VIEW, view: "jobs", broken: true })).toBe(false);
+  });
+
+  it("answers true for a Tests view with any one narrowing filter", () => {
+    expect(isNarrowed({ ...DEFAULT_VIEW, q: "login" })).toBe(true);
+    expect(isNarrowed({ ...DEFAULT_VIEW, cause: "timing" })).toBe(true);
+    expect(isNarrowed({ ...DEFAULT_VIEW, quarantined: true })).toBe(true);
+    expect(isNarrowed({ ...DEFAULT_VIEW, broken: true })).toBe(true);
+    expect(isNarrowed({ ...DEFAULT_VIEW, acknowledged: true })).toBe(true);
+    expect(isNarrowed({ ...DEFAULT_VIEW, issue: "linked" })).toBe(true);
+    // The `?stable=1&new=7` case: new alone narrows, stable does not.
+    expect(isNarrowed({ ...DEFAULT_VIEW, newDays: 7 })).toBe(true);
+  });
+
+  it("answers true for a Jobs pipeline and for a page past the first", () => {
+    expect(
+      isNarrowed({ ...DEFAULT_VIEW, view: "jobs", pipeline: ".github/workflows/nightly.yml" }),
+    ).toBe(true);
+    expect(isNarrowed({ ...DEFAULT_VIEW, page: 2 })).toBe(true);
   });
 });
 

@@ -22,6 +22,7 @@ export function Leaderboard({
   scope,
   showStable,
   search = "",
+  narrowed = false,
   selectedId,
   onSelect,
   onToggleQuarantine,
@@ -30,6 +31,8 @@ export function Leaderboard({
   scope: Scope;
   showStable: boolean;
   search?: string;
+  /** True when a URL filter other than the search box emptied the list. */
+  narrowed?: boolean;
   selectedId: number | null;
   onSelect: (id: number) => void;
   onToggleQuarantine: (t: TestCase) => void;
@@ -37,7 +40,7 @@ export function Leaderboard({
   if (tests.length === 0) {
     return (
       <div className="px-4 py-10 text-center text-text-2">
-        {search ? (
+        {search || narrowed ? (
           <>No tests match.</>
         ) : showStable ? (
           <>
