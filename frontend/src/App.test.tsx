@@ -1474,7 +1474,9 @@ describe("App", () => {
     const drawer = await openJobDrawer();
 
     await userEvent.click(await within(drawer).findByRole("button", { name: "Acknowledge" }));
-    expect(await screen.findByRole("dialog", { name: /Acknowledge e2e/ })).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: /Acknowledge e2e/ });
+    expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByRole("heading", { name: "Acknowledge job" })).toBeInTheDocument();
   });
 
   it("clears a Job's acknowledgement with one click, posting the api's reset body", async () => {

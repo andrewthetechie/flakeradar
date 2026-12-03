@@ -24,11 +24,13 @@ const REASON_MAX_LENGTH = 500;
  * the scrim record nothing.
  */
 export function AcknowledgeDialog({
+  kind,
   name,
   scope,
   onClose,
   onConfirm,
 }: {
+  kind: "test" | "job";
   name: string;
   scope: string;
   onClose: () => void;
@@ -45,8 +47,9 @@ export function AcknowledgeDialog({
   return (
     <Overlay variant="modal" label={`Acknowledge ${name}`} onClose={onClose}>
       <h2 className="mb-1 text-base font-semibold leading-snug [overflow-wrap:anywhere]">
-        Acknowledge {breakable(name)}
+        Acknowledge {kind}
       </h2>
+      <div className="mb-1 text-sm font-medium [overflow-wrap:anywhere]">{breakable(name)}</div>
       <div className="mb-3 text-xs text-muted [overflow-wrap:anywhere]">{breakable(scope)}</div>
       <label className="mb-3 block text-xs text-text-2">
         Reason (optional)
