@@ -457,19 +457,19 @@ enum TierFilter {
 }
 
 impl TierFilter {
-    /// The tier a listing returns, from the options and the entity's own filters.
+    /// The tier a listing returns, from the options' two flags and the entity's
+    /// selected filters.
     ///
     /// Each selected filter contributes its own `keeps_stable_rows`, so the tier
     /// rule asks the filter instead of reading a flag the caller derives from its
     /// own filter struct.
     fn of(options: &ListOptions, filters: &EntityFilters) -> Self {
         let selected = filters.selected();
-        let searching = options.q.as_deref().is_some_and(|text| !text.is_empty());
+        let searching = selected
+            .iter()
+            .any(|filter| matches!(filter, Filter::Search(_)));
         let keeps_stable_rows = selected.iter().any(Filter::keeps_stable_rows);
-        if options.flaky_only
-            || options.new_within_days.is_some()
-            || selected.iter().any(Filter::forces_flaky_only)
-        {
+        if options.flaky_only || selected.iter().any(Filter::forces_flaky_only) {
             Self::FlakyOnly
         } else if !options.include_stable && !searching && !keeps_stable_rows {
             Self::AboveZero
@@ -483,7 +483,7 @@ impl TierFilter {
 struct Board<'a> {
     /// The entity being listed.
     entity: &'static Entity,
-    /// The sort, paging, search and filter options.
+    /// The sort and paging options.
     options: &'a ListOptions,
     /// The conditions the wrapper scoped and filtered with.
     filter: Binds,
@@ -493,8 +493,6 @@ struct Board<'a> {
     settings: &'a ReadSettings,
     /// The tier the listing returns, decided by the caller.
     tier: TierFilter,
-    /// The Flake threshold.
-    threshold: f64,
     /// The UTC day the history cut-offs are relative to.
     today: NaiveDate,
     /// The instant the impact window starts, from the settings' clock.
@@ -531,32 +529,6 @@ impl Board<'_> {
                 joins.push_str(&join);
             }
             selected.condition(self.entity, &mut conditions, self.settings);
-        }
-
-        if let Some(text) = self.options.q.as_deref().filter(|text| !text.is_empty()) {
-            conditions.condition((self.entity.search)(text));
-        }
-
-        if let Some(wanted) = self.options.has_issue {
-            conditions.raw(if wanted {
-                format!("{} IS NOT NULL", self.entity.issue_column)
-            } else {
-                format!("{} IS NULL", self.entity.issue_column)
-            });
-        }
-
-        if let Some(days) = self.options.new_within_days {
-            joins.push_str(&conditions.embed(newest_history_join(
-                self.entity.kind,
-                self.entity.alias,
-                self.today - Duration::days(days),
-            )));
-            // The window compares a past Score, which has no `flaky_since`:
-            // history records the score of its own day, not today's tier state.
-            let placeholder = conditions.bind(Value::from(self.threshold));
-            conditions.raw(format!(
-                "(past.score IS NULL OR past.score < {placeholder})"
-            ));
         }
 
         joins.push_str(&conditions.embed(impact_lateral_sql(self.entity.kind, self.impact_since)));
@@ -632,21 +604,13 @@ impl ListOptions {
     /// The MCP "top flaky" listing: one page, and flaky-only unless the caller
     /// asked for suspect rows too. `sort` is `None` for the tool's default order.
     #[must_use]
-    pub fn top_flaky(
-        page_size: i64,
-        include_suspect: bool,
-        new_within_days: Option<i64>,
-        sort: Option<SortKey>,
-    ) -> Self {
+    pub fn top_flaky(page_size: i64, include_suspect: bool, sort: Option<SortKey>) -> Self {
         Self {
             include_stable: false,
             flaky_only: !include_suspect,
             sort: sort.unwrap_or(SortKey::Score),
             page: 1,
             page_size,
-            q: None,
-            has_issue: None,
-            new_within_days,
         }
     }
 }
@@ -690,7 +654,7 @@ pub struct JobListFilters {
     pub new_within_days: Option<i64>,
 }
 
-/// The paging, sorting and searching a leaderboard request asks for.
+/// The paging and sorting a leaderboard request asks for.
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
     /// Whether to include rows with a zero score.
@@ -703,12 +667,6 @@ pub struct ListOptions {
     pub page: i64,
     /// How many rows a page holds.
     pub page_size: i64,
-    /// The search text; an empty string behaves as none.
-    pub q: Option<String>,
-    /// Whether the entity has a linked issue.
-    pub has_issue: Option<bool>,
-    /// The window, in days, of the "became flaky recently" filter.
-    pub new_within_days: Option<i64>,
 }
 
 /// The listing filters of one entity, in that entity's own shape.
@@ -908,7 +866,6 @@ pub async fn list(
         filters: &listing.filters,
         settings,
         tier: TierFilter::of(options, &listing.filters),
-        threshold: settings.flake_threshold,
         today: settings.today(),
         impact_since: impact_since(settings),
     }
@@ -2373,16 +2330,16 @@ mod tests {
         // A search shows everything, because the caller narrowed it already.
         assert_eq!(
             TierFilter::of(
-                &options(|options| options.q = Some("checkout".to_owned())),
-                &no_filters
+                &options(|_| {}),
+                &tests(|filters| filters.q = Some("checkout".to_owned()))
             ),
             TierFilter::All
         );
         // An empty search is no search: the default still hides stable rows.
         assert_eq!(
             TierFilter::of(
-                &options(|options| options.q = Some(String::new())),
-                &no_filters
+                &options(|_| {}),
+                &tests(|filters| filters.q = Some(String::new()))
             ),
             TierFilter::AboveZero
         );
@@ -2416,22 +2373,13 @@ mod tests {
             ),
             TierFilter::FlakyOnly
         );
-        // The "became flaky recently" window is flaky-only too.
+        // The "became flaky recently" window is flaky-only too, whether or not
+        // the caller's options asked for stable rows: this is the state of the
+        // `top_flaky` tool with `include_suspect` set, where the window alone
+        // decides the tier.
         assert_eq!(
             TierFilter::of(
-                &options(|options| {
-                    options.new_within_days = Some(NEW_FLAKY_DAYS);
-                    options.include_stable = true;
-                }),
-                &no_filters
-            ),
-            TierFilter::FlakyOnly
-        );
-        // The same window carried as a filter rather than as an option folds into
-        // the flaky-only case the same way.
-        assert_eq!(
-            TierFilter::of(
-                &options(|options| options.include_stable = true),
+                &options(|_| {}),
                 &tests(|filters| filters.new_within_days = Some(NEW_FLAKY_DAYS))
             ),
             TierFilter::FlakyOnly

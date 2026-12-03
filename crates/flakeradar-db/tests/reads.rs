@@ -246,8 +246,11 @@ async fn a_search_and_the_listing_answer_the_same_order() {
     let page = list_tests(
         db.connection(),
         &Scope::default(),
-        TestListFilters::default(),
-        options(|options| options.q = Some("cron".to_owned())),
+        TestListFilters {
+            q: Some("cron".to_owned()),
+            ..Default::default()
+        },
+        options(|_| {}),
         &settings(),
     )
     .await

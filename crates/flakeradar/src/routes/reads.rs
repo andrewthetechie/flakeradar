@@ -294,9 +294,9 @@ impl TestsQuery {
             acknowledged: self.acknowledged,
             broken: self.broken.unwrap_or(false),
             new: self.new.unwrap_or(false),
-            // The search and the two entity-neutral filters still ride on the
-            // options: the next slice moves them here.
-            ..TestListFilters::default()
+            q: self.q.clone(),
+            has_issue: self.has_issue,
+            new_within_days: self.new_within_days,
         });
         let options = ListOptions {
             include_stable: self.include_stable.unwrap_or(false),
@@ -308,9 +308,6 @@ impl TestsQuery {
                 .unwrap_or(SortKey::Score),
             page: self.page.unwrap_or(1),
             page_size: self.page_size.unwrap_or(defaults::DEFAULT_PAGE_SIZE),
-            q: self.q.clone(),
-            has_issue: self.has_issue,
-            new_within_days: self.new_within_days,
         };
         (filters, options)
     }
@@ -724,15 +721,13 @@ pub async fn jobs(
             .unwrap_or(SortKey::Score),
         page: query.page.unwrap_or(1),
         page_size: query.page_size.unwrap_or(defaults::DEFAULT_PAGE_SIZE),
-        q: query.q.clone(),
-        has_issue: query.has_issue,
-        new_within_days: query.new_within_days,
     };
     let filters = EntityFilters::Job(JobListFilters {
         pipeline: query.pipeline.clone(),
         acknowledged: query.acknowledged,
-        // As in the Tests mapper: the shared filters still ride on the options.
-        ..JobListFilters::default()
+        q: query.q.clone(),
+        has_issue: query.has_issue,
+        new_within_days: query.new_within_days,
     });
     // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
     // scope: with no Project named, the constructor has nothing to refuse.
