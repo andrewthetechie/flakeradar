@@ -828,7 +828,7 @@ async fn read_items<T>(
     Ok(items)
 }
 
-/// The leaderboard, for whichever entity the listing is for.
+/// The leaderboard, for whichever entity the listing names in its filters.
 ///
 /// This is the one entry point both boards answer: it scopes the query, hands the
 /// listing's filters to the shared engine — which asks each selected filter for its
@@ -837,25 +837,13 @@ async fn read_items<T>(
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Database`] when a statement fails, and
-/// [`DbError::ListingEntityMismatch`] when `kind` names the other entity than the
-/// listing's filters.
-pub async fn list(
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn list_for(
     db: &impl ConnectionTrait,
-    kind: EntityKind,
     listing: &Listing,
     settings: &ReadSettings,
 ) -> Result<ListingPage, DbError> {
-    let descriptor = match (kind, &listing.filters) {
-        (EntityKind::Test, EntityFilters::Test(_)) => entity(EntityKind::Test),
-        (EntityKind::Job, EntityFilters::Job(_)) => entity(EntityKind::Job),
-        (kind, filters) => {
-            return Err(DbError::ListingEntityMismatch {
-                asked: kind,
-                answered: filters.kind(),
-            });
-        }
-    };
+    let descriptor = entity(listing.filters.kind());
     let mut filter = Binds::default();
     scope_conditions(&listing.scope, "r.name", "p.name", &mut filter);
     let options = &listing.options;
@@ -891,6 +879,34 @@ pub async fn list(
             page_size: options.page_size,
         }),
     })
+}
+
+/// The leaderboard, asked for as one particular entity.
+///
+/// This is the door that refuses a mismatch: it compares `kind` with the entity the
+/// listing's filters name and otherwise answers what [`list_for`] answers, so a caller
+/// that carries the entity separately is told rather than answered another board's rows.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails, and
+/// [`DbError::ListingEntityMismatch`] when `kind` names the other entity than the
+/// listing's filters.
+pub async fn list(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    listing: &Listing,
+    settings: &ReadSettings,
+) -> Result<ListingPage, DbError> {
+    match (kind, &listing.filters) {
+        (EntityKind::Test, EntityFilters::Test(_)) | (EntityKind::Job, EntityFilters::Job(_)) => {
+            list_for(db, listing, settings).await
+        }
+        (_, filters) => Err(DbError::ListingEntityMismatch {
+            asked: kind,
+            answered: filters.kind(),
+        }),
+    }
 }
 
 /// The dashboard's headline counts for the Tests in scope.

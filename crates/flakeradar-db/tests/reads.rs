@@ -23,8 +23,8 @@ use flakeradar_db::{
     processing::process_next, reads::EntityFilters, reads::JobListFilters, reads::ListOptions,
     reads::Listing, reads::ListingPage, reads::ReadSettings, reads::Scope, reads::SortKey,
     reads::TestListFilters, reads::ci_run_failures, reads::find_job_ids, reads::find_test_ids,
-    reads::get_test, reads::job_summary, reads::latest_failure, reads::list, reads::search_jobs,
-    reads::search_tests, reads::summary,
+    reads::get_test, reads::job_summary, reads::latest_failure, reads::list, reads::list_for,
+    reads::search_jobs, reads::search_tests, reads::summary,
 };
 use flakeradar_test_support::{
     FIXTURE_INSTANT, FixedClock, TestDb, make_execution, make_job, make_job_execution,
@@ -479,6 +479,97 @@ async fn a_listing_asked_for_as_the_other_entity_is_refused() {
         "{error:?}"
     );
     assert_eq!(error.to_string(), "a Test listing cannot answer Job rows");
+}
+
+/// The engine answers the same page whether the caller names the entity or the
+/// listing does: one Tests listing and one Jobs listing, each with all three shared
+/// filters selected, compared as JSON so a page need not implement equality.
+#[tokio::test]
+async fn list_for_answers_what_list_answers_for_either_entity() {
+    let db = TestDb::new().await.expect("a test database");
+    // `test_login` of `acme/app` is the flaky row the search keeps; the other rows
+    // have no issue and no score history, so `HasIssue(false)` and the window let
+    // them through all the same.
+    let _ = seed_search(&db).await;
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    make_job(&pipeline)
+        .name("unit")
+        .flakiness_score(0.6)
+        .create(&db)
+        .await;
+
+    let tests = Listing {
+        scope: Scope::default(),
+        options: options(|_| {}),
+        filters: EntityFilters::Test(TestListFilters {
+            q: Some("login".to_owned()),
+            has_issue: Some(false),
+            new_within_days: Some(7),
+            ..Default::default()
+        }),
+    };
+    let through = list_for(db.connection(), &tests, &settings())
+        .await
+        .expect("a page");
+    let asked = list(db.connection(), EntityKind::Test, &tests, &settings())
+        .await
+        .expect("the same page through the door");
+    assert!(matches!(through, ListingPage::Test(_)), "{through:?}");
+    assert_eq!(
+        serde_json::to_value(&through).expect("a page serializes"),
+        serde_json::to_value(&asked).expect("a page serializes")
+    );
+    assert!(
+        !serde_json::to_value(through).expect("a page serializes")["items"]
+            .as_array()
+            .expect("an items array")
+            .is_empty(),
+        "the Tests listing answered no row, so the equality proves nothing"
+    );
+    // The door still refuses this very listing — shared filters and all — asked for
+    // as the other entity.
+    let error = list(db.connection(), EntityKind::Job, &tests, &settings())
+        .await
+        .expect_err("a Tests listing asked for as Jobs is refused");
+    assert!(
+        matches!(
+            &error,
+            DbError::ListingEntityMismatch {
+                asked: EntityKind::Job,
+                answered: EntityKind::Test
+            }
+        ),
+        "{error:?}"
+    );
+
+    let jobs = Listing {
+        scope: Scope::new(Some("acme/app".to_owned()), None).unwrap_or_default(),
+        options: options(|_| {}),
+        filters: EntityFilters::Job(JobListFilters {
+            q: Some("unit".to_owned()),
+            has_issue: Some(false),
+            new_within_days: Some(7),
+            ..Default::default()
+        }),
+    };
+    let through = list_for(db.connection(), &jobs, &settings())
+        .await
+        .expect("a page");
+    let asked = list(db.connection(), EntityKind::Job, &jobs, &settings())
+        .await
+        .expect("the same page through the door");
+    assert!(matches!(through, ListingPage::Job(_)), "{through:?}");
+    assert_eq!(
+        serde_json::to_value(&through).expect("a page serializes"),
+        serde_json::to_value(&asked).expect("a page serializes")
+    );
+    assert!(
+        !serde_json::to_value(through).expect("a page serializes")["items"]
+            .as_array()
+            .expect("an items array")
+            .is_empty(),
+        "the Jobs listing answered no row, so the equality proves nothing"
+    );
 }
 
 #[tokio::test]
