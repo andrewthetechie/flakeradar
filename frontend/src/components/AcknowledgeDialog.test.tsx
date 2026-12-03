@@ -27,6 +27,7 @@ describe("AcknowledgeDialog", () => {
     const heading = screen.getByRole("heading", { name: "Acknowledge test" });
     // The name sits outside the heading, on a line of its own.
     expect(heading.textContent).not.toContain(name);
+    expect(dialog.textContent).toContain(name);
     // The scope line goes through `breakable`, so match the dialog's whole text.
     expect(dialog.textContent).toContain(scope);
   });
