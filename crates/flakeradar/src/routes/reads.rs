@@ -294,6 +294,9 @@ impl TestsQuery {
             acknowledged: self.acknowledged,
             broken: self.broken.unwrap_or(false),
             new: self.new.unwrap_or(false),
+            // The search and the two entity-neutral filters still ride on the
+            // options: the next slice moves them here.
+            ..TestListFilters::default()
         });
         let options = ListOptions {
             include_stable: self.include_stable.unwrap_or(false),
@@ -728,6 +731,8 @@ pub async fn jobs(
     let filters = EntityFilters::Job(JobListFilters {
         pipeline: query.pipeline.clone(),
         acknowledged: query.acknowledged,
+        // As in the Tests mapper: the shared filters still ride on the options.
+        ..JobListFilters::default()
     });
     // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
     // scope: with no Project named, the constructor has nothing to refuse.
