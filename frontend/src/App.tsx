@@ -45,6 +45,7 @@ import {
   type ViewState,
 } from "./urlState";
 import { loadJobHistory, loadTestHistory, loadViewBundle, type ViewBundle } from "./viewData";
+import { APP_VERSION } from "./version";
 
 const REFRESH_MS = 30_000;
 
@@ -436,6 +437,16 @@ export default function App() {
           samples/flakeradar-jobs.yml
         </code>{" "}
         to your repo — see the README.
+        <br />
+        FlakeRadar{" "}
+        <a
+          href={`https://github.com/andrewthetechie/flakeradar/releases/tag/v${APP_VERSION}`}
+          target="_blank"
+          rel="noreferrer"
+          className="text-link underline-offset-2 hover:underline"
+        >
+          v{APP_VERSION}
+        </a>
       </footer>
     </div>
   );
