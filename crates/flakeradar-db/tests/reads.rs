@@ -16,15 +16,15 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar_core::{
     defaults, dto::JobPage, dto::PipelineReportIn, dto::TestPage, dto::pipeline_body,
-    model::EntityKind, model::ExecutionStatus, model::Tier, types::CiRunId,
+    model::ExecutionStatus, model::Tier, types::CiRunId,
 };
 use flakeradar_db::{
     DbError, entities::projects, entities::test_cases, processing::ProcessingSettings,
     processing::process_next, reads::EntityFilters, reads::JobListFilters, reads::ListOptions,
     reads::Listing, reads::ListingPage, reads::ReadSettings, reads::Scope, reads::SortKey,
     reads::TestListFilters, reads::ci_run_failures, reads::find_job_ids, reads::find_test_ids,
-    reads::get_test, reads::job_summary, reads::latest_failure, reads::list, reads::list_for,
-    reads::search_jobs, reads::search_tests, reads::summary,
+    reads::get_test, reads::job_summary, reads::latest_failure, reads::list, reads::search_jobs,
+    reads::search_tests, reads::summary,
 };
 use flakeradar_test_support::{
     FIXTURE_INSTANT, FixedClock, TestDb, make_execution, make_job, make_job_execution,
@@ -81,12 +81,11 @@ async fn list_tests(
         options,
         filters: EntityFilters::Test(filters),
     };
-    match list(db, EntityKind::Test, &listing, settings).await? {
+    match list(db, &listing, settings).await? {
         ListingPage::Test(page) => Ok(page),
-        ListingPage::Job(_) => Err(DbError::ListingEntityMismatch {
-            asked: EntityKind::Test,
-            answered: EntityKind::Job,
-        }),
+        ListingPage::Job(_) => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
+            "a Test listing answered Job rows".to_owned(),
+        ))),
     }
 }
 
@@ -104,12 +103,11 @@ async fn list_jobs(
         options,
         filters: EntityFilters::Job(filters),
     };
-    match list(db, EntityKind::Job, &listing, settings).await? {
+    match list(db, &listing, settings).await? {
         ListingPage::Job(page) => Ok(page),
-        ListingPage::Test(_) => Err(DbError::ListingEntityMismatch {
-            asked: EntityKind::Job,
-            answered: EntityKind::Test,
-        }),
+        ListingPage::Test(_) => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
+            "a Job listing answered Test rows".to_owned(),
+        ))),
     }
 }
 
@@ -433,57 +431,9 @@ async fn a_page_whose_offset_overflows_is_an_error() {
     );
 }
 
-/// A caller that names one entity beside the other entity's listing is refused
-/// with the mismatch, in both directions, rather than answered the other board's
-/// rows. No door can build the disagreeing pair, so only a caller that passes the
-/// kind itself ever sees this error.
-#[tokio::test]
-async fn a_listing_asked_for_as_the_other_entity_is_refused() {
-    let db = TestDb::new().await.expect("a test database");
-    let tests = Listing {
-        scope: Scope::default(),
-        options: options(|_| {}),
-        filters: EntityFilters::Test(TestListFilters::default()),
-    };
-    let error = list(db.connection(), EntityKind::Job, &tests, &settings())
-        .await
-        .expect_err("a Tests listing asked for as Jobs is refused");
-    assert!(
-        matches!(
-            &error,
-            DbError::ListingEntityMismatch {
-                asked: EntityKind::Job,
-                answered: EntityKind::Test
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(error.to_string(), "a Job listing cannot answer Test rows");
-
-    let jobs = Listing {
-        scope: Scope::default(),
-        options: options(|_| {}),
-        filters: EntityFilters::Job(JobListFilters::default()),
-    };
-    let error = list(db.connection(), EntityKind::Test, &jobs, &settings())
-        .await
-        .expect_err("a Jobs listing asked for as Tests is refused");
-    assert!(
-        matches!(
-            &error,
-            DbError::ListingEntityMismatch {
-                asked: EntityKind::Test,
-                answered: EntityKind::Job
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(error.to_string(), "a Test listing cannot answer Job rows");
-}
-
-/// The engine answers the same page whether the caller names the entity or the
-/// listing does: one Tests listing and one Jobs listing, each with all three shared
-/// filters selected, compared as JSON so a page need not implement equality.
+/// The single listing entry point and this file's helper answer the same page: one
+/// Tests listing and one Jobs listing, each with all three shared filters selected,
+/// compared as JSON so a page need not implement equality.
 #[tokio::test]
 async fn list_for_answers_what_list_answers_for_either_entity() {
     let db = TestDb::new().await.expect("a test database");
@@ -498,26 +448,34 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         .create(&db)
         .await;
 
+    let filters = TestListFilters {
+        q: Some("login".to_owned()),
+        has_issue: Some(false),
+        new_within_days: Some(7),
+        ..Default::default()
+    };
+    let opts = options(|_| {});
     let tests = Listing {
         scope: Scope::default(),
-        options: options(|_| {}),
-        filters: EntityFilters::Test(TestListFilters {
-            q: Some("login".to_owned()),
-            has_issue: Some(false),
-            new_within_days: Some(7),
-            ..Default::default()
-        }),
+        options: opts.clone(),
+        filters: EntityFilters::Test(filters.clone()),
     };
-    let through = list_for(db.connection(), &tests, &settings())
+    let through = list(db.connection(), &tests, &settings())
         .await
         .expect("a page");
-    let asked = list(db.connection(), EntityKind::Test, &tests, &settings())
-        .await
-        .expect("the same page through the door");
+    let helper = list_tests(
+        db.connection(),
+        &Scope::default(),
+        filters,
+        opts,
+        &settings(),
+    )
+    .await
+    .expect("the same page through this file's helper");
     assert!(matches!(through, ListingPage::Test(_)), "{through:?}");
     assert_eq!(
         serde_json::to_value(&through).expect("a page serializes"),
-        serde_json::to_value(&asked).expect("a page serializes")
+        serde_json::to_value(&helper).expect("a page serializes")
     );
     assert!(
         !serde_json::to_value(through).expect("a page serializes")["items"]
@@ -526,42 +484,35 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
             .is_empty(),
         "the Tests listing answered no row, so the equality proves nothing"
     );
-    // The door still refuses this very listing — shared filters and all — asked for
-    // as the other entity.
-    let error = list(db.connection(), EntityKind::Job, &tests, &settings())
-        .await
-        .expect_err("a Tests listing asked for as Jobs is refused");
-    assert!(
-        matches!(
-            &error,
-            DbError::ListingEntityMismatch {
-                asked: EntityKind::Job,
-                answered: EntityKind::Test
-            }
-        ),
-        "{error:?}"
-    );
 
+    let filters = JobListFilters {
+        q: Some("unit".to_owned()),
+        has_issue: Some(false),
+        new_within_days: Some(7),
+        ..Default::default()
+    };
+    let opts = options(|_| {});
     let jobs = Listing {
         scope: Scope::new(Some("acme/app".to_owned()), None).unwrap_or_default(),
-        options: options(|_| {}),
-        filters: EntityFilters::Job(JobListFilters {
-            q: Some("unit".to_owned()),
-            has_issue: Some(false),
-            new_within_days: Some(7),
-            ..Default::default()
-        }),
+        options: opts.clone(),
+        filters: EntityFilters::Job(filters.clone()),
     };
-    let through = list_for(db.connection(), &jobs, &settings())
+    let through = list(db.connection(), &jobs, &settings())
         .await
         .expect("a page");
-    let asked = list(db.connection(), EntityKind::Job, &jobs, &settings())
-        .await
-        .expect("the same page through the door");
+    let helper = list_jobs(
+        db.connection(),
+        Some("acme/app"),
+        filters,
+        opts,
+        &settings(),
+    )
+    .await
+    .expect("the same page through this file's helper");
     assert!(matches!(through, ListingPage::Job(_)), "{through:?}");
     assert_eq!(
         serde_json::to_value(&through).expect("a page serializes"),
-        serde_json::to_value(&asked).expect("a page serializes")
+        serde_json::to_value(&helper).expect("a page serializes")
     );
     assert!(
         !serde_json::to_value(through).expect("a page serializes")["items"]

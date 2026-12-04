@@ -698,8 +698,7 @@ pub struct ListOptions {
 ///
 /// The two arms are the whole difference between the leaderboards' filters: a Job
 /// listing cannot carry `quarantined`, `broken` or `new`, and a Test listing cannot
-/// carry `pipeline`, because the arm's struct does not hold them. `list` pairs the
-/// arm with the [`EntityKind`] it names.
+/// carry `pipeline`, because the arm's struct does not hold them.
 #[derive(Debug, Clone)]
 pub enum EntityFilters {
     /// The Tests leaderboard's filters.
@@ -866,7 +865,7 @@ async fn read_items<T>(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
-pub async fn list_for(
+pub async fn list(
     db: &impl ConnectionTrait,
     listing: &Listing,
     settings: &ReadSettings,
@@ -907,34 +906,6 @@ pub async fn list_for(
             page_size: page.page_size,
         }),
     })
-}
-
-/// The leaderboard, asked for as one particular entity.
-///
-/// This is the door that refuses a mismatch: it compares `kind` with the entity the
-/// listing's filters name and otherwise answers what [`list_for`] answers, so a caller
-/// that carries the entity separately is told rather than answered another board's rows.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when a statement fails, and
-/// [`DbError::ListingEntityMismatch`] when `kind` names the other entity than the
-/// listing's filters.
-pub async fn list(
-    db: &impl ConnectionTrait,
-    kind: EntityKind,
-    listing: &Listing,
-    settings: &ReadSettings,
-) -> Result<ListingPage, DbError> {
-    match (kind, &listing.filters) {
-        (EntityKind::Test, EntityFilters::Test(_)) | (EntityKind::Job, EntityFilters::Job(_)) => {
-            list_for(db, listing, settings).await
-        }
-        (_, filters) => Err(DbError::ListingEntityMismatch {
-            asked: kind,
-            answered: filters.kind(),
-        }),
-    }
 }
 
 /// The dashboard's headline counts for the Tests in scope.

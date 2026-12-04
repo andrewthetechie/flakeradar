@@ -19,7 +19,6 @@ use chrono::{DateTime, FixedOffset};
 use flakeradar_core::{
     dto::TestPage,
     helpers::{is_broken, tier_for},
-    model::EntityKind,
     model::Tier,
     types::Score,
 };
@@ -69,12 +68,11 @@ async fn list_tests(
         options: options.clone(),
         filters: EntityFilters::Test(filters.clone()),
     };
-    match list(db, EntityKind::Test, &listing, settings).await? {
+    match list(db, &listing, settings).await? {
         ListingPage::Test(page) => Ok(page),
-        ListingPage::Job(_) => Err(DbError::ListingEntityMismatch {
-            asked: EntityKind::Test,
-            answered: EntityKind::Job,
-        }),
+        ListingPage::Job(_) => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
+            "a Test listing answered Job rows".to_owned(),
+        ))),
     }
 }
 

@@ -38,7 +38,7 @@ use flakeradar_db::{
     reads::get_job,
     reads::get_test,
     reads::job_summary,
-    reads::list_for,
+    reads::list,
     reads::list_repos,
     reads::summary,
 };
@@ -503,7 +503,7 @@ pub async fn tests(
         filters,
     };
     Ok(Json(
-        list_for(state.pool(), &listing, &read_settings(&state)).await?,
+        list(state.pool(), &listing, &read_settings(&state)).await?,
     ))
 }
 
@@ -744,7 +744,7 @@ pub async fn jobs(
         filters,
     };
     Ok(Json(
-        list_for(state.pool(), &listing, &read_settings(&state)).await?,
+        list(state.pool(), &listing, &read_settings(&state)).await?,
     ))
 }
 
