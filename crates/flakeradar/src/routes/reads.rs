@@ -12,7 +12,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Router, middleware};
-use flakeradar_core::defaults;
 use flakeradar_core::{
     classify::FailureCategory, dto::AcknowledgeIn, dto::CiRunFailuresOut, dto::FinishIssues,
     dto::HistoryOut, dto::Issues, dto::JobHistoryOut, dto::JobOut, dto::JobPage,
@@ -39,7 +38,7 @@ use flakeradar_db::{
     reads::get_job,
     reads::get_test,
     reads::job_summary,
-    reads::list,
+    reads::list_for,
     reads::list_repos,
     reads::summary,
 };
@@ -282,6 +281,17 @@ impl Validate for TestsQuery {
 }
 
 impl TestsQuery {
+    /// The options the query names, spelling no default: the engine applies those.
+    fn options(&self) -> ListOptions {
+        ListOptions {
+            include_stable: self.include_stable.unwrap_or(false),
+            flaky_only: false,
+            sort: self.sort.as_deref().and_then(SortKey::parse),
+            page: self.page,
+            page_size: self.page_size,
+        }
+    }
+
     /// The filters and options the query names, as a Tests listing.
     fn parts(&self) -> (EntityFilters, ListOptions) {
         let filters = EntityFilters::Test(TestListFilters {
@@ -298,18 +308,7 @@ impl TestsQuery {
             has_issue: self.has_issue,
             new_within_days: self.new_within_days,
         });
-        let options = ListOptions {
-            include_stable: self.include_stable.unwrap_or(false),
-            flaky_only: false,
-            sort: self
-                .sort
-                .as_deref()
-                .and_then(SortKey::parse)
-                .unwrap_or(SortKey::Score),
-            page: self.page.unwrap_or(1),
-            page_size: self.page_size.unwrap_or(defaults::DEFAULT_PAGE_SIZE),
-        };
-        (filters, options)
+        (filters, self.options())
     }
 }
 
@@ -353,6 +352,31 @@ impl Validate for JobsQuery {
         );
         validate_new_within_days(self.new_within_days, &mut issues);
         issues.finish().map_err(ApiError::unprocessable)
+    }
+}
+
+impl JobsQuery {
+    /// The options the query names, spelling no default: the engine applies those.
+    fn options(&self) -> ListOptions {
+        ListOptions {
+            include_stable: self.include_stable.unwrap_or(false),
+            flaky_only: false,
+            sort: self.sort.as_deref().and_then(SortKey::parse),
+            page: self.page,
+            page_size: self.page_size,
+        }
+    }
+
+    /// The filters and options the query names, as a Jobs listing.
+    fn parts(&self) -> (EntityFilters, ListOptions) {
+        let filters = EntityFilters::Job(JobListFilters {
+            pipeline: self.pipeline.clone(),
+            acknowledged: self.acknowledged,
+            q: self.q.clone(),
+            has_issue: self.has_issue,
+            new_within_days: self.new_within_days,
+        });
+        (filters, self.options())
     }
 }
 
@@ -479,13 +503,7 @@ pub async fn tests(
         filters,
     };
     Ok(Json(
-        list(
-            state.pool(),
-            EntityKind::Test,
-            &listing,
-            &read_settings(&state),
-        )
-        .await?,
+        list_for(state.pool(), &listing, &read_settings(&state)).await?,
     ))
 }
 
@@ -711,24 +729,7 @@ pub async fn jobs(
         Some(raw) => Some(normalize_repo(raw).map_err(|error| identity_error(&error))?),
         None => None,
     };
-    let options = ListOptions {
-        include_stable: query.include_stable.unwrap_or(false),
-        flaky_only: false,
-        sort: query
-            .sort
-            .as_deref()
-            .and_then(SortKey::parse)
-            .unwrap_or(SortKey::Score),
-        page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(defaults::DEFAULT_PAGE_SIZE),
-    };
-    let filters = EntityFilters::Job(JobListFilters {
-        pipeline: query.pipeline.clone(),
-        acknowledged: query.acknowledged,
-        q: query.q.clone(),
-        has_issue: query.has_issue,
-        new_within_days: query.new_within_days,
-    });
+    let (filters, options) = query.parts();
     // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
     // scope: with no Project named, the constructor has nothing to refuse.
     #[expect(
@@ -743,13 +744,7 @@ pub async fn jobs(
         filters,
     };
     Ok(Json(
-        list(
-            state.pool(),
-            EntityKind::Job,
-            &listing,
-            &read_settings(&state),
-        )
-        .await?,
+        list_for(state.pool(), &listing, &read_settings(&state)).await?,
     ))
 }
 

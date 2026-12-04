@@ -8,9 +8,10 @@
 //! The leaderboard is one engine with a descriptor per entity: the threshold
 //! rule, the stable-hiding default, search, the issue filter and the new-flaky
 //! window are stated once, and only an intended per-entity difference is
-//! descriptor data. Both boards answer the one [`list`] entry point with a
-//! [`Listing`] of their own [`EntityFilters`], and each filter states its
-//! condition once too, as a method of its own that takes the entity.
+//! descriptor data. Both boards answer the one listing entry point with a
+//! [`Listing`] of their own [`EntityFilters`], whose paging and sorting the engine
+//! defaults, and each filter states its condition once too, as a method of its
+//! own that takes the entity.
 
 // Rust guideline compliant 2026-07-21
 
@@ -128,6 +129,14 @@ pub const DEFAULT_EXECUTIONS_LIMIT: i64 = 60;
 /// the largest response the database has to build, and lowering it refuses a
 /// request the frontend can make.
 pub const MAX_EXECUTIONS_LIMIT: i64 = 500;
+
+/// The page a listing answers when its options name none.
+///
+/// Pages count from 1, so a caller that names no paging is shown the top of the
+/// board rather than an empty one. The route validates a named page against the
+/// same lower bound, so this constant only ever answers a caller that builds its
+/// own options, such as an MCP tool.
+const DEFAULT_PAGE: i64 = 1;
 
 /// The values a read needs that the configuration owns.
 #[derive(Clone)]
@@ -503,6 +512,10 @@ struct Board<'a> {
 struct BoardPage {
     rows: Vec<QueryResult>,
     total: i64,
+    /// The page the engine answered, after its default.
+    page: i64,
+    /// The page size the engine answered, after its default.
+    page_size: i64,
 }
 
 impl Board<'_> {
@@ -548,15 +561,19 @@ impl Board<'_> {
             None => 0,
         };
 
-        let order = match self.options.sort {
+        let sort = self.options.sort.unwrap_or(SortKey::Score);
+        let page = self.options.page.unwrap_or(DEFAULT_PAGE);
+        let page_size = self
+            .options
+            .page_size
+            .unwrap_or(defaults::DEFAULT_PAGE_SIZE);
+        let order = match sort {
             SortKey::Score => score_order(),
             SortKey::LastSeen => "last_seen_at DESC, id DESC",
             SortKey::Proven => "confirmed_flake_count DESC, flakiness_score DESC, id",
             // The lateral's own output column, so the page orders it bare.
             SortKey::Impact => "impacted_runs DESC, flakiness_score DESC, id",
         };
-        let page = self.options.page;
-        let page_size = self.options.page_size;
         let limit = conditions.bind(Value::from(page_size));
         // A page whose offset does not fit is an error rather than a wrapped
         // offset: the route refuses such a page, and a caller building the
@@ -568,8 +585,13 @@ impl Board<'_> {
         let offset = conditions.bind(Value::from(offset_rows));
         let values = conditions.into_values();
         let page_sql = format!("{base} ORDER BY {order} LIMIT {limit} OFFSET {offset}");
-        let page = rows(db, page_sql, values).await?;
-        Ok(BoardPage { rows: page, total })
+        let rows = rows(db, page_sql, values).await?;
+        Ok(BoardPage {
+            rows,
+            total,
+            page,
+            page_size,
+        })
     }
 }
 
@@ -602,15 +624,15 @@ pub async fn list_repos(db: &impl ConnectionTrait) -> Result<Vec<RepoOut>, DbErr
 
 impl ListOptions {
     /// The MCP "top flaky" listing: one page, and flaky-only unless the caller
-    /// asked for suspect rows too. `sort` is `None` for the tool's default order.
+    /// asked for suspect rows too. `sort` is `None` for the engine's default order.
     #[must_use]
     pub fn top_flaky(page_size: i64, include_suspect: bool, sort: Option<SortKey>) -> Self {
         Self {
             include_stable: false,
             flaky_only: !include_suspect,
-            sort: sort.unwrap_or(SortKey::Score),
-            page: 1,
-            page_size,
+            sort,
+            page: Some(1),
+            page_size: Some(page_size),
         }
     }
 }
@@ -655,18 +677,21 @@ pub struct JobListFilters {
 }
 
 /// The paging and sorting a leaderboard request asks for.
+///
+/// The three optional fields hold what the caller named; `None` leaves the choice
+/// to the engine, which applies each default once in `Board::run`.
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
     /// Whether to include rows with a zero score.
     pub include_stable: bool,
     /// Whether only flaky rows may be returned.
     pub flaky_only: bool,
-    /// The sort order.
-    pub sort: SortKey,
-    /// The page number, from 1.
-    pub page: i64,
-    /// How many rows a page holds.
-    pub page_size: i64,
+    /// The sort order; `None` asks for the engine's default order.
+    pub sort: Option<SortKey>,
+    /// The page number, from 1; `None` asks for the engine's first page.
+    pub page: Option<i64>,
+    /// How many rows a page holds; `None` asks for the engine's default page.
+    pub page_size: Option<i64>,
 }
 
 /// The listing filters of one entity, in that entity's own shape.
@@ -835,6 +860,9 @@ async fn read_items<T>(
 /// join and its condition — so a filter's rule is written once, in
 /// `Filter::condition`, and never here.
 ///
+/// The page it answers names the paging and the order the engine applied, which is
+/// what an option left `None` resolved to, not what the listing carried.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
@@ -866,8 +894,8 @@ pub async fn list_for(
             })
             .await?,
             total: page.total,
-            page: options.page,
-            page_size: options.page_size,
+            page: page.page,
+            page_size: page.page_size,
         }),
         EntityKind::Job => ListingPage::Job(JobPage {
             items: read_items(db, EntityKind::Job, &page.rows, settings, |row, trend| {
@@ -875,8 +903,8 @@ pub async fn list_for(
             })
             .await?,
             total: page.total,
-            page: options.page,
-            page_size: options.page_size,
+            page: page.page,
+            page_size: page.page_size,
         }),
     })
 }

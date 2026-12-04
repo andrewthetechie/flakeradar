@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar_core::{
-    dto::JobPage, dto::PipelineReportIn, dto::TestPage, dto::pipeline_body, model::EntityKind,
-    model::ExecutionStatus, model::Tier, types::CiRunId,
+    defaults, dto::JobPage, dto::PipelineReportIn, dto::TestPage, dto::pipeline_body,
+    model::EntityKind, model::ExecutionStatus, model::Tier, types::CiRunId,
 };
 use flakeradar_db::{
     DbError, entities::projects, entities::test_cases, processing::ProcessingSettings,
@@ -60,8 +60,8 @@ const NEXTEST_FLAKY_FAIL: &str =
 /// A page request with every default and the given options.
 fn options(change: impl FnOnce(&mut ListOptions)) -> ListOptions {
     let mut options = ListOptions {
-        page: 1,
-        page_size: 50,
+        page: Some(1),
+        page_size: Some(50),
         ..ListOptions::default()
     };
     change(&mut options);
@@ -420,8 +420,8 @@ async fn a_page_whose_offset_overflows_is_an_error() {
         &Scope::default(),
         TestListFilters::default(),
         options(|options| {
-            options.page = i64::MAX;
-            options.page_size = 100;
+            options.page = Some(i64::MAX);
+            options.page_size = Some(100);
         }),
         &settings(),
     )
@@ -591,7 +591,7 @@ async fn list_tests_sorts_by_proven_flakes_and_by_last_seen() {
         db.connection(),
         &Scope::default(),
         TestListFilters::default(),
-        options(|options| options.sort = SortKey::Proven),
+        options(|options| options.sort = Some(SortKey::Proven)),
         &settings(),
     )
     .await
@@ -601,12 +601,44 @@ async fn list_tests_sorts_by_proven_flakes_and_by_last_seen() {
         db.connection(),
         &Scope::default(),
         TestListFilters::default(),
-        options(|options| options.sort = SortKey::LastSeen),
+        options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
     )
     .await
     .expect("the page");
     assert_eq!(by_seen.items.len(), 2);
+}
+
+/// Options that name no sort, page or page size get the engine's defaults: the
+/// first page of `DEFAULT_PAGE_SIZE` rows, in the score order.
+#[tokio::test]
+async fn list_tests_applies_the_engine_defaults_when_options_name_none() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    make_test_case(&project)
+        .name("steady")
+        .flakiness_score(0.4)
+        .create(&db)
+        .await;
+    make_test_case(&project)
+        .name("worst")
+        .flakiness_score(0.8)
+        .create(&db)
+        .await;
+    let page = list_tests(
+        db.connection(),
+        &Scope::default(),
+        TestListFilters::default(),
+        ListOptions::default(),
+        &settings(),
+    )
+    .await
+    .expect("the page");
+    assert_eq!(page.page, 1, "the engine answers the first page");
+    assert_eq!(page.page_size, defaults::DEFAULT_PAGE_SIZE);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].name, "worst", "the engine's order is score");
 }
 
 /// The impact order lists the Test that broke the most CI runs first, whatever its
@@ -661,7 +693,7 @@ async fn list_tests_sorts_by_impacted_runs() {
         db.connection(),
         &Scope::default(),
         TestListFilters::default(),
-        options(|options| options.sort = SortKey::Impact),
+        options(|options| options.sort = Some(SortKey::Impact)),
         &settings(),
     )
     .await
@@ -963,7 +995,7 @@ async fn the_listing_reports_a_first_seen_timestamp_and_whether_the_test_is_new(
         db.connection(),
         &Scope::default(),
         TestListFilters::default(),
-        options(|options| options.sort = SortKey::LastSeen),
+        options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
     )
     .await
@@ -1019,7 +1051,7 @@ async fn the_new_filter_lists_only_tests_first_seen_in_the_window() {
             new: true,
             ..TestListFilters::default()
         },
-        options(|options| options.sort = SortKey::LastSeen),
+        options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
     )
     .await
@@ -1031,7 +1063,7 @@ async fn the_new_filter_lists_only_tests_first_seen_in_the_window() {
         db.connection(),
         &Scope::default(),
         TestListFilters::default(),
-        options(|options| options.sort = SortKey::LastSeen),
+        options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
     )
     .await
@@ -1044,7 +1076,7 @@ async fn the_new_filter_lists_only_tests_first_seen_in_the_window() {
         &Scope::default(),
         TestListFilters::default(),
         options(|options| {
-            options.sort = SortKey::LastSeen;
+            options.sort = Some(SortKey::LastSeen);
             options.include_stable = true;
         }),
         &settings(),
