@@ -431,22 +431,48 @@ async fn a_page_whose_offset_overflows_is_an_error() {
     );
 }
 
-/// The single listing entry point and this file's helper answer the same page: one
-/// Tests listing and one Jobs listing, each with all three shared filters selected,
-/// compared as JSON so a page need not implement equality.
-#[tokio::test]
-async fn list_for_answers_what_list_answers_for_either_entity() {
-    let db = TestDb::new().await.expect("a test database");
-    // `test_login` of `acme/app` is the flaky row the search keeps; the other rows
-    // have no issue and no score history, so `HasIssue(false)` and the window let
-    // them through all the same.
-    let _ = seed_search(&db).await;
-    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+/// The rows the three shared filters have to separate on both boards: three Tests
+/// named `test_login*` and three Jobs named `unit*`, every one of which the search
+/// matches, plus `test_logout`, which it does not. On each board one row is stable,
+/// which the window's flaky-only tier hides, and one carries a linked Issue, which
+/// `has_issue: false` hides.
+async fn seed_the_shared_filter_rows(db: &TestDb) {
+    let _ = seed_search(db).await;
+    let front = make_project()
+        .repo("acme/app")
+        .project("frontend")
+        .create(db)
+        .await;
+    make_test_case(&front)
+        .name("test_login_form")
+        .flakiness_score(0.6)
+        .github_issue_number(7)
+        .create(db)
+        .await;
+    let pipeline = make_pipeline().repo("acme/app").create(db).await;
     make_job(&pipeline)
         .name("unit")
         .flakiness_score(0.6)
-        .create(&db)
+        .create(db)
         .await;
+    make_job(&pipeline)
+        .name("unit_with_issue")
+        .flakiness_score(0.6)
+        .github_issue_number(8)
+        .create(db)
+        .await;
+    make_job(&pipeline).name("unit_stable").create(db).await;
+}
+
+/// One listing per board with all three shared filters selected: `list` answers the
+/// page of the arm its filters carry, and its rows are what the filters select.
+/// Three `test_login` Tests and three `unit` Jobs match the search, and each of
+/// `has_issue: false` and the window's flaky-only tier hides one of them, so each
+/// board answers the one flaky row that carries no linked Issue.
+#[tokio::test]
+async fn list_for_answers_what_list_answers_for_either_entity() {
+    let db = TestDb::new().await.expect("a test database");
+    seed_the_shared_filter_rows(&db).await;
 
     let filters = TestListFilters {
         q: Some("login".to_owned()),
@@ -463,7 +489,11 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
     let through = list(db.connection(), &tests, &settings())
         .await
         .expect("a page");
-    let helper = list_tests(
+    assert!(
+        matches!(through, ListingPage::Test(_)),
+        "a Test listing answered {through:?}"
+    );
+    let page = list_tests(
         db.connection(),
         &Scope::default(),
         filters,
@@ -471,18 +501,25 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         &settings(),
     )
     .await
-    .expect("the same page through this file's helper");
-    assert!(matches!(through, ListingPage::Test(_)), "{through:?}");
+    .expect("the Tests page");
     assert_eq!(
-        serde_json::to_value(&through).expect("a page serializes"),
-        serde_json::to_value(&helper).expect("a page serializes")
+        page.total, 1,
+        "the search matched three rows and each filter hides one: {page:?}"
     );
-    assert!(
-        !serde_json::to_value(through).expect("a page serializes")["items"]
-            .as_array()
-            .expect("an items array")
-            .is_empty(),
-        "the Tests listing answered no row, so the equality proves nothing"
+    let row = &page.items[0];
+    assert_eq!(
+        (row.repo.as_str(), row.project.as_str(), row.name.as_str()),
+        ("acme/app", "backend", "test_login"),
+        "the flaky row with no linked Issue is the whole answer"
+    );
+    assert_eq!(
+        row.tier,
+        Tier::Flaky,
+        "the row the window leaves is a flaky one"
+    );
+    assert_eq!(
+        row.github_issue_number, None,
+        "`has_issue: false` answers rows with no linked Issue"
     );
 
     let filters = JobListFilters {
@@ -500,7 +537,11 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
     let through = list(db.connection(), &jobs, &settings())
         .await
         .expect("a page");
-    let helper = list_jobs(
+    assert!(
+        matches!(through, ListingPage::Job(_)),
+        "a Job listing answered {through:?}"
+    );
+    let page = list_jobs(
         db.connection(),
         Some("acme/app"),
         filters,
@@ -508,18 +549,25 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         &settings(),
     )
     .await
-    .expect("the same page through this file's helper");
-    assert!(matches!(through, ListingPage::Job(_)), "{through:?}");
+    .expect("the Jobs page");
     assert_eq!(
-        serde_json::to_value(&through).expect("a page serializes"),
-        serde_json::to_value(&helper).expect("a page serializes")
+        page.total, 1,
+        "the search matched three Jobs and each filter hides one: {page:?}"
     );
-    assert!(
-        !serde_json::to_value(through).expect("a page serializes")["items"]
-            .as_array()
-            .expect("an items array")
-            .is_empty(),
-        "the Jobs listing answered no row, so the equality proves nothing"
+    let row = &page.items[0];
+    assert_eq!(
+        (row.repo.as_str(), row.name.as_str()),
+        ("acme/app", "unit"),
+        "the flaky Job with no linked Issue is the whole answer"
+    );
+    assert_eq!(
+        row.tier,
+        Tier::Flaky,
+        "the Job the window leaves is a flaky one"
+    );
+    assert_eq!(
+        row.github_issue_number, None,
+        "`has_issue: false` answers rows with no linked Issue"
     );
 }
 
