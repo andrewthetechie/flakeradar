@@ -48,8 +48,8 @@ fn settings() -> ReadSettings {
 /// A page request with every default and the given options.
 fn options(change: impl FnOnce(&mut ListOptions)) -> ListOptions {
     let mut options = ListOptions {
-        page: 1,
-        page_size: 50,
+        page: Some(1),
+        page_size: Some(50),
         ..ListOptions::default()
     };
     change(&mut options);
