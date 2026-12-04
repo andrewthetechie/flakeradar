@@ -10,7 +10,6 @@ use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use flakeradar_core::model::EntityKind;
 use flakeradar_db::reads::{self, EntityFilters, JobListFilters, ListOptions};
 
 use crate::mcp::{
@@ -109,13 +108,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
             options,
             filters,
         };
-        let page = reads::list(
-            server.pool(),
-            EntityKind::Job,
-            &listing,
-            &server.read_settings(),
-        )
-        .await?;
+        let page = reads::list_for(server.pool(), &listing, &server.read_settings()).await?;
         ToolAnswer::shaped(LISTS, &page.items())
     })
 }
