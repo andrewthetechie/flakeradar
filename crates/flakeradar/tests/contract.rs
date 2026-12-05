@@ -6,7 +6,8 @@
 //! `OpenAPI` snapshot is `frontend/openapi.json`, which the dashboard's wire
 //! shapes are checked against; the MCP snapshots are under `tests/fixtures/`, and
 //! the `instructions` sentence alone is recorded again, for the test that reads it
-//! by name, in `tests/parity/golden/mcp/05.json`.
+//! by name, in `tests/parity/golden/mcp/05.json`. Every one of these documents is
+//! written by `FLAKERADAR_RECORD_SNAPSHOTS=1`, never by hand.
 //! The release version is replaced by a placeholder, so a version bump changes
 //! no snapshot.
 //!
@@ -185,11 +186,11 @@ async fn the_mcp_initialize_answer_matches_its_snapshot() {
 }
 
 /// The `instructions` an agent reads after the handshake is the text in
-/// `INSTRUCTIONS`, the text recorded in
-/// `tests/fixtures/mcp-initialize.json`, which the snapshot test compares the
-/// whole answer against, and the text recorded under `result.instructions` in
-/// `tests/parity/golden/mcp/05.json`: the narrow recording of the sentence an
-/// agent acts on, which outlived the replay that used to hold it.
+/// `INSTRUCTIONS`, the text recorded under `result.instructions` in
+/// `tests/parity/golden/mcp/05.json`, and, outside a record run, the text recorded
+/// in `tests/fixtures/mcp-initialize.json`, whose whole answer the snapshot test
+/// compares. Both recordings are written by `FLAKERADAR_RECORD_SNAPSHOTS=1`, never
+/// by hand.
 #[tokio::test]
 async fn the_instructions_are_the_recorded_text() {
     let result = mcp_result("initialize", initialize_params()).await;
@@ -198,29 +199,25 @@ async fn the_instructions_are_the_recorded_text() {
         Value::from(flakeradar::mcp::INSTRUCTIONS)
     );
 
-    let recorded = crate_path("tests/fixtures/mcp-initialize.json");
-    let recorded: Value =
-        serde_json::from_slice(&std::fs::read(&recorded).expect("the snapshot is readable"))
-            .expect("the snapshot is JSON");
-    assert_eq!(result["instructions"], recorded["instructions"]);
+    // A record run rewrites the whole answer in
+    // `the_mcp_initialize_answer_matches_its_snapshot`, which runs in a process of its
+    // own and in no order relative to this one, so this test must not read that
+    // document then: it would compare the live text with a file this same command is
+    // still writing.
+    if !recording() {
+        let recorded = crate_path("tests/fixtures/mcp-initialize.json");
+        let recorded: Value =
+            serde_json::from_slice(&std::fs::read(&recorded).expect("the snapshot is readable"))
+                .expect("the snapshot is JSON");
+        assert_eq!(result["instructions"], recorded["instructions"]);
+    }
 
+    // The narrow recording belongs to this test alone, so it is written here and takes
+    // part in the record command like every other snapshot.
     let golden = crate_path("../../tests/parity/golden/mcp/05.json");
-    let document: Value = serde_json::from_slice(
-        &std::fs::read(&golden)
-            .unwrap_or_else(|error| panic!("{} is readable: {error}", golden.display())),
-    )
-    .unwrap_or_else(|error| panic!("{} is JSON: {error}", golden.display()));
-    let instructions = document.pointer("/result/instructions").unwrap_or_else(|| {
-        panic!(
-            "{} records the text under `result.instructions`",
-            golden.display()
-        )
-    });
-    assert_eq!(
-        result["instructions"],
-        *instructions,
-        "{} no longer holds the instructions this server sends",
-        golden.display()
+    assert_snapshot(
+        &golden,
+        &json!({"result": {"instructions": result["instructions"]}}),
     );
 }
 
@@ -239,9 +236,9 @@ async fn the_mcp_tools_list_matches_its_snapshot() {
 /// fails, so the first difference does not hide the rest. A recorded document with
 /// no scenario fails the test too: nothing published may escape the replay. There
 /// is no allowance file to waive a difference, because these documents are this
-/// checkout's own: `tests/parity/golden/mcp/05.json` records the instructions text
-/// for `the_instructions_are_the_recorded_text`, so the directory may exist, but a
-/// ledger of excused differences may not.
+/// checkout's own: `tests/parity/golden/mcp/05.json` is a narrow recording the same
+/// record command rewrites, for `the_instructions_are_the_recorded_text`, so the
+/// directory may exist, but a ledger of excused differences may not.
 #[tokio::test]
 async fn every_scenario_replays_identically() {
     let ledger = crate_path("../../tests/parity/allowed-differences.json");
