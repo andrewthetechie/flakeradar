@@ -81,6 +81,33 @@ async fn the_mcp_initialize_answer_matches_its_snapshot() {
     assert_snapshot(&crate_path("tests/fixtures/mcp-initialize.json"), &result);
 }
 
+/// The `instructions` an agent reads after the handshake is the text in
+/// `INSTRUCTIONS` and the text recorded in
+/// `tests/fixtures/mcp-initialize.json`, which the snapshot test compares the
+/// whole answer against.
+#[tokio::test]
+async fn the_instructions_are_the_recorded_text() {
+    let result = mcp_result(
+        "initialize",
+        json!({
+            "protocolVersion": MCP_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "contract", "version": "0"},
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["instructions"],
+        Value::from(flakeradar::mcp::INSTRUCTIONS)
+    );
+
+    let recorded = crate_path("tests/fixtures/mcp-initialize.json");
+    let recorded: Value =
+        serde_json::from_slice(&std::fs::read(&recorded).expect("the snapshot is readable"))
+            .expect("the snapshot is JSON");
+    assert_eq!(result["instructions"], recorded["instructions"]);
+}
+
 #[tokio::test]
 async fn the_mcp_tools_list_matches_its_snapshot() {
     let result = mcp_result("tools/list", json!({})).await;
