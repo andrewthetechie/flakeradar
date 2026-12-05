@@ -4,7 +4,9 @@
 //! answer are what outside clients are built against, so a changed path, field,
 //! type, description or instruction shows up as a diff of a snapshot file. The
 //! `OpenAPI` snapshot is `frontend/openapi.json`, which the dashboard's wire
-//! shapes are checked against; the MCP snapshots are under `tests/fixtures/`.
+//! shapes are checked against; the MCP snapshots are under `tests/fixtures/`, and
+//! the `instructions` sentence alone is recorded again, for the test that reads it
+//! by name, in `tests/parity/golden/mcp/05.json`.
 //! The release version is replaced by a placeholder, so a version bump changes
 //! no snapshot.
 //!
@@ -183,9 +185,11 @@ async fn the_mcp_initialize_answer_matches_its_snapshot() {
 }
 
 /// The `instructions` an agent reads after the handshake is the text in
-/// `INSTRUCTIONS` and the text recorded in
+/// `INSTRUCTIONS`, the text recorded in
 /// `tests/fixtures/mcp-initialize.json`, which the snapshot test compares the
-/// whole answer against.
+/// whole answer against, and the text recorded under `result.instructions` in
+/// `tests/parity/golden/mcp/05.json`: the narrow recording of the sentence an
+/// agent acts on, which outlived the replay that used to hold it.
 #[tokio::test]
 async fn the_instructions_are_the_recorded_text() {
     let result = mcp_result("initialize", initialize_params()).await;
@@ -199,6 +203,25 @@ async fn the_instructions_are_the_recorded_text() {
         serde_json::from_slice(&std::fs::read(&recorded).expect("the snapshot is readable"))
             .expect("the snapshot is JSON");
     assert_eq!(result["instructions"], recorded["instructions"]);
+
+    let golden = crate_path("../../tests/parity/golden/mcp/05.json");
+    let document: Value = serde_json::from_slice(
+        &std::fs::read(&golden)
+            .unwrap_or_else(|error| panic!("{} is readable: {error}", golden.display())),
+    )
+    .unwrap_or_else(|error| panic!("{} is JSON: {error}", golden.display()));
+    let instructions = document.pointer("/result/instructions").unwrap_or_else(|| {
+        panic!(
+            "{} records the text under `result.instructions`",
+            golden.display()
+        )
+    });
+    assert_eq!(
+        result["instructions"],
+        *instructions,
+        "{} no longer holds the instructions this server sends",
+        golden.display()
+    );
 }
 
 #[tokio::test]
@@ -216,20 +239,18 @@ async fn the_mcp_tools_list_matches_its_snapshot() {
 /// fails, so the first difference does not hide the rest. A recorded document with
 /// no scenario fails the test too: nothing published may escape the replay. There
 /// is no allowance file to waive a difference, because these documents are this
-/// checkout's own.
+/// checkout's own: `tests/parity/golden/mcp/05.json` records the instructions text
+/// for `the_instructions_are_the_recorded_text`, so the directory may exist, but a
+/// ledger of excused differences may not.
 #[tokio::test]
 async fn every_scenario_replays_identically() {
-    for ledger in [
-        crate_path("../../tests/parity"),
-        crate_path("../../tests/parity/allowed-differences.json"),
-    ] {
-        assert!(
-            !ledger.exists(),
-            "{} exists: the replay compares whole documents and admits no exceptions, so a \
-             difference can never be excused",
-            ledger.display()
-        );
-    }
+    let ledger = crate_path("../../tests/parity/allowed-differences.json");
+    assert!(
+        !ledger.exists(),
+        "{} exists: the replay compares whole documents and admits no exceptions, so a \
+         difference can never be excused",
+        ledger.display()
+    );
 
     let db = TestDb::new().await.expect("a test database is available");
     let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
