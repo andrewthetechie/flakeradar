@@ -106,8 +106,8 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// change here shows up in review as a change to that file.
 pub const INSTRUCTIONS: &str = "FlakeRadar tracks flaky tests from CI JUnit reports.
 Vocabulary: a Repo is 'owner/name'; a Project is a test suite inside a Repo
-(e.g. frontend, backend, e2e; 'default' when a repo has one suite). Tier:
-'flaky' (score >= threshold), 'suspect' (0 < score < threshold), 'stable'.
+(e.g. frontend, backend, e2e; 'default' when a repo has one suite).
+Tier: 'flaky' (it reached the Flake threshold and its score has not yet fallen below the lower Recover threshold), 'suspect' (score above 0, not flaky), 'stable' (score 0, not flaky).
 A 'proven flake' is a commit where the same test both passed and failed.
 Start with list_repos, then top_flaky_tests(repo, project). Use get_test for
 Location (file/line/GitHub permalink at the last failing commit) and the
