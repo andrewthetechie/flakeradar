@@ -63,24 +63,25 @@ a score inside the band is still evidence worth filing. Moving it onto
 `flaky_since` would stop filing for Tests whose score had dropped to 0.25 while
 their issue is still open, which is the opposite of what the gate is for.
 
-## The SQL tier filters are the known gap
+## The SQL tier filters read the stored state
 
-The leaderboard's tier filter, the summary counts, the new-flaky count and the
-`/metrics` gauges are SQL over the cached score (`reads.rs` and `metrics.rs`), and
-they still compare `flakiness_score` with the Flake threshold. A list filtered by
-score and a `tier` field read from `flaky_since` can therefore disagree for a row
-inside the band; the parity replay reports exactly those goldens as the allowed
-difference `tier-hysteresis` (`tests/parity/allowed-differences.json`). Moving each
-SQL comparison to the column is the follow-up, and until it lands the dashboards
-read the tier honestly but filter it approximately.
+Every tier comparison in SQL is stated once, in `crates/flakeradar-db/src/tier.rs`,
+over `flaky_since`: a row is flaky when that column is set, suspect when the score
+is above 0 and the column is NULL, and stable otherwise. The shapes mirror `tier_for`
+in `crates/flakeradar-core/src/helpers.rs`, the rule every Rust read answers with, so
+the SQL and the API state one rule in two languages.
 
-**Update (2026-12-01):** The gap is closed. The leaderboard's tier filter, the
-summary counts, the new-flaky count, the category counts and the `/metrics`
-gauges each read the flaky state from `flaky_since` instead of comparing the
-score with the Flake threshold. `crates/flakeradar-db/src/tier.rs` states those
-comparisons once, so a filtered list and the `tier` field of a row cannot
-disagree inside the band. The parity replay and its allowed differences are
-removed.
+The callers are the surfaces that filter or count by tier: the board's tier filter,
+the Test and Job headline counts, the new-flaky count and the category counts in
+`crates/flakeradar-db/src/reads.rs`, and the `/metrics` tier gauges in
+`crates/flakeradar-db/src/metrics.rs`, which group by the same `CASE`. A list
+filtered by tier and the `tier` field of a row are one read, so they cannot disagree
+for a row inside the band.
+
+The `tier-hysteresis` and `tier-state-counts` allowances existed because the parity
+replay's recorded goldens held answers that still followed the score. That replay and
+its allowed-differences file have been removed, so nothing recorded still follows the
+score.
 
 ## Considered Options
 
