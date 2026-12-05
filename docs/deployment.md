@@ -84,11 +84,11 @@ docker run -d --name flakeradar-pg -p 5432:5432 \
   -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD=flakeradar -e POSTGRES_DB=flakeradar \
   postgres:17-alpine
 
-# 2. The binary for your platform, from the newest release (0.3.0 here).
+# 2. The binary for your platform, from the newest release (0.4.0 here).
 TARGET=aarch64-apple-darwin      # your target, from the table above
-gh release download v0.3.0 --repo andrewthetechie/flakeradar \
-  --pattern "flakeradar-0.3.0-$TARGET.tar.gz"
-tar -xzf "flakeradar-0.3.0-$TARGET.tar.gz"
+gh release download v0.4.0 --repo andrewthetechie/flakeradar \
+  --pattern "flakeradar-0.4.0-$TARGET.tar.gz"
+tar -xzf "flakeradar-0.4.0-$TARGET.tar.gz"
 
 # 3. Run it. On first start it creates its whole schema.
 FLAKERADAR_API_TOKEN="$(openssl rand -base64 32)" \
@@ -104,9 +104,9 @@ provenance attestation. Check both, to prove that the file is intact and that
 GitHub Actions built it from this repository:
 
 ```bash
-gh attestation verify flakeradar-0.3.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify flakeradar-0.4.0-x86_64-unknown-linux-musl.tar.gz \
   --repo andrewthetechie/flakeradar
-sha256sum -c flakeradar-0.3.0-x86_64-unknown-linux-musl.tar.gz.sha256
+sha256sum -c flakeradar-0.4.0-x86_64-unknown-linux-musl.tar.gz.sha256
 # macOS: shasum -a 256 -c ...
 ```
 
