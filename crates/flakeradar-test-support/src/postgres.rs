@@ -49,8 +49,9 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// # Errors
 ///
 /// Returns [`TestError::Docker`] when Docker is missing or the container cannot
-/// be started, and when it is still not accepting connections when its startup
-/// deadline passes.
+/// be started, when it is still not accepting connections when its startup
+/// deadline passes, and when the existing container was created from another
+/// image, which names the removal command rather than running it.
 pub fn ensure_postgres() -> Result<String, TestError> {
     if let Ok(url) = std::env::var("FLAKERADAR_TEST_DATABASE_URL")
         && !url.trim().is_empty()
@@ -98,11 +99,18 @@ fn lock() -> Result<File, TestError> {
 }
 
 /// Ensures the reused container runs, and returns its host port.
+///
+/// A container left over from another supported major is reported rather than
+/// recreated, because it may hold databases under debugging.
 fn ensure_container() -> Result<u16, TestError> {
     match container_status() {
-        Some(status) if status == "running" => {}
-        Some(_) => {
-            run_docker(&["start", CONTAINER])?;
+        Some(status) => {
+            if let Some(message) = container_image().as_deref().and_then(stale_container) {
+                return Err(TestError::Docker(message));
+            }
+            if status != "running" {
+                run_docker(&["start", CONTAINER])?;
+            }
         }
         None => {
             run_docker(&[
@@ -137,6 +145,33 @@ fn container_status() -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The image Docker reports for the reused container, if it reports one.
+fn container_image() -> Option<String> {
+    let output = Command::new("docker")
+        .args(["inspect", "--format", "{{.Config.Image}}", CONTAINER])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|image| !image.is_empty())
+}
+
+/// Why the reused container holds another image, or `None` when it holds `IMAGE`.
+///
+/// A stale container is reported instead of recreated: it may hold databases the
+/// developer was debugging, which a recreation would silently drop.
+fn stale_container(found: &str) -> Option<String> {
+    (found != IMAGE).then(|| {
+        format!(
+            "{CONTAINER} runs image {found:?}, but this suite needs {IMAGE:?}. It is left in \
+             place because it may hold databases under debugging; remove it with `docker rm -f \
+             {CONTAINER}` and rerun the suite to start a container on the wanted image."
+        )
+    })
 }
 
 /// The host port Docker published for the container's 5432.
@@ -221,8 +256,8 @@ mod tests {
     use std::thread;
 
     use super::{
-        IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_status, lock, run_docker,
-        wait_until_ready, with_database,
+        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_image,
+        container_status, lock, run_docker, stale_container, wait_until_ready, with_database,
     };
     use crate::error::TestError;
 
@@ -296,6 +331,59 @@ mod tests {
     fn a_docker_command_that_cannot_run_is_an_error() {
         let outcome = run_docker(&["--definitely-not-a-flag"]);
         assert!(outcome.is_err(), "{outcome:?}");
+    }
+
+    /// The major `.github/postgres-version` states, read rather than written here so
+    /// a test cannot restate the version the hygiene test guards.
+    fn stated_major() -> u32 {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/postgres-version");
+        fs::read_to_string(path)
+            .expect(".github/postgres-version exists, as the build script requires")
+            .trim()
+            .parse()
+            .expect("a bare major, as the build script requires")
+    }
+
+    /// A container held over from the previous major is a developer's data, not a
+    /// container to recycle: the failure must say what to remove and why it stayed.
+    #[test]
+    fn names_both_images_and_the_removal_command_for_a_stale_container() {
+        let stale = format!("postgres:{}-alpine", stated_major() - 1);
+        let outcome = stale_container(&stale);
+        let message = outcome.expect("a container on the previous major is stale");
+        for expected in [
+            CONTAINER,
+            stale.as_str(),
+            IMAGE,
+            "docker rm -f flakeradar-test-postgres",
+            "left in place",
+        ] {
+            assert!(message.contains(expected), "{message:?} lacks {expected:?}");
+        }
+    }
+
+    #[test]
+    fn the_image_this_suite_creates_is_not_stale() {
+        assert!(stale_container(IMAGE).is_none(), "{IMAGE:?}");
+    }
+
+    /// The check skips a container Docker reports no image for, so the answer is
+    /// either a real reference or `None`, never a blank that would read as stale.
+    #[test]
+    fn docker_with_no_image_to_report_answers_no_image() {
+        let image = container_image();
+        assert!(
+            image.as_ref().is_none_or(|found| !found.is_empty()),
+            "{image:?}"
+        );
+    }
+
+    /// The rule compares against `IMAGE`, which the build script derived from the
+    /// version file: a reference built the same way from that file must match it.
+    #[test]
+    fn the_stated_major_builds_a_matching_reference() {
+        let current = format!("postgres:{}-alpine", stated_major());
+        assert!(stale_container(&current).is_none(), "{current:?}");
     }
 
     #[test]
