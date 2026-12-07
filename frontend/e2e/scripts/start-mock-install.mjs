@@ -1,8 +1,9 @@
 // Start (and stop) the `e2e` Playwright project's mock install: a throwaway
-// postgres:17-alpine, the real `flakeradar` binary with the built dashboard
-// embedded, and the data `samples/simulate_ci.py` seeds. Nothing here reaches
-// outside the machine — no GitHub token, so no issue filing; no Webhook URL, so
-// no Notifications; no public origin.
+// Postgres container whose image tag comes from `.github/postgres-version`, the
+// real `flakeradar` binary with the built dashboard embedded, and the data
+// `samples/simulate_ci.py` seeds. Nothing here reaches outside the machine — no
+// GitHub token, so no issue filing; no Webhook URL, so no Notifications; no
+// public origin.
 //
 // Playwright calls the default export as `globalSetup`, so the install is up and
 // FULLY SEEDED before the first test navigates: the seeder posts 44 Reports and
@@ -22,7 +23,7 @@
 //                     seed would double every count the tests then assert.
 //   E2E_VERBOSE       also echo the binary's own log while the install runs
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -35,7 +36,15 @@ const PG_PORT = Number(process.env.E2E_PG_PORT ?? 15432);
 const HOST = "127.0.0.1";
 const TOKEN = "e2e-install-token";
 const PG_CONTAINER = "fr-e2e-pg";
-const PG_IMAGE = "postgres:17-alpine";
+// The supported major is stated once, in the file the whole stack reads; this
+// script derives its image tag from it rather than naming a version of its own.
+const PG_MAJOR = readFileSync(join(ROOT, ".github", "postgres-version"), "utf8").trim();
+if (!/^[0-9]+$/.test(PG_MAJOR)) {
+  throw new Error(
+    `.github/postgres-version must hold a bare major, found ${JSON.stringify(PG_MAJOR)}`,
+  );
+}
+export const PG_IMAGE = `postgres:${PG_MAJOR}-alpine`;
 const REPO = "demo/shop";
 /** Set when CI provides Postgres as a service instead of this script owning a
  *  container; the database it names must be empty. */
