@@ -8,7 +8,8 @@ You can run FlakeRadar in three ways:
 
 - [Docker Compose](#docker-compose) runs FlakeRadar and PostgreSQL together.
 - [The release binary](#the-release-binary) runs with a PostgreSQL database
-  that you supply. Any PostgreSQL 12 or later works.
+  that you supply, and it must be the supported major. That is PostgreSQL 19,
+  the version `.github/postgres-version` states and the one Compose ships.
 - [From source](#from-source) is for development.
 
 After you deploy, read [Configuration](configuration.md) and
@@ -45,7 +46,8 @@ publishes the port on `127.0.0.1` only.
 
 Compose runs two services:
 
-- `db` is PostgreSQL 17. Its data is in the named volume `flakeradar-pg`.
+- `db` is PostgreSQL 19, the supported major `.github/postgres-version` states.
+  Its data is in the named volume `flakeradar-pg`.
 - `flakeradar` is the API, the report processor and the built dashboard, in
   one process.
 
@@ -82,7 +84,7 @@ for the smoke test, so no Windows ARM binary is built or released.
 # 1. A database, if you do not have one.
 docker run -d --name flakeradar-pg -p 5432:5432 \
   -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD=flakeradar -e POSTGRES_DB=flakeradar \
-  postgres:17-alpine
+  postgres:19-alpine
 
 # 2. The binary for your platform, from the newest release (0.4.0 here).
 TARGET=aarch64-apple-darwin      # your target, from the table above
@@ -135,7 +137,7 @@ To build and run FlakeRadar from source, you need PostgreSQL, Cargo and Node:
 ```bash
 docker run -d --name flakeradar-pg -p 5432:5432 \
   -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD=flakeradar -e POSTGRES_DB=flakeradar \
-  postgres:17-alpine
+  postgres:19-alpine
 
 # The server embeds frontend/dist when it exists. Build the frontend first if
 # you want the binary to serve the dashboard.
