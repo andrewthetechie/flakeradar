@@ -16,8 +16,9 @@ use std::path::PathBuf;
 const DIST: &str = "../../frontend/dist";
 
 fn main() {
-    // Cargo reads the script's instructions from standard output, so this is the
-    // one place in the workspace that writes to it.
+    // Cargo reads a script's instructions from standard output, so this is where
+    // the workspace writes to it — here and in the other build script,
+    // `crates/flakeradar-test-support/build.rs`.
     let emit = |line: &str| {
         let _ = writeln!(std::io::stdout(), "{line}");
     };

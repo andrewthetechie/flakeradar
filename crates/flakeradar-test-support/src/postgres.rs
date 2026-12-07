@@ -19,8 +19,9 @@ use crate::error::TestError;
 /// Name of the container every test process reuses.
 const CONTAINER: &str = "flakeradar-test-postgres";
 
-/// Container image, matching the PostgreSQL the server supports.
-const IMAGE: &str = "postgres:17-alpine";
+/// Container image, from the supported major stated once in
+/// `.github/postgres-version` and read at compile time by this crate's build script.
+const IMAGE: &str = concat!("postgres:", env!("FLAKERADAR_POSTGRES_MAJOR"), "-alpine");
 
 /// Role, password and database the reused container is created with.
 const USER: &str = "flakeradar";
@@ -214,14 +215,35 @@ mod tests {
     //! The helpers that need no server: URL rewriting, the lock, the readiness
     //! probe, and the answers Docker gives when it cannot help.
 
+    use std::fs;
     use std::net::{Ipv4Addr, TcpListener};
+    use std::path::Path;
     use std::thread;
 
     use super::{
-        READY_POLL_INTERVAL, answers_a_connection, container_status, lock, run_docker,
+        IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_status, lock, run_docker,
         wait_until_ready, with_database,
     };
     use crate::error::TestError;
+
+    /// The image the suite runs on is the major `.github/postgres-version` states,
+    /// not one this module remembers: the two must agree or CI certifies a
+    /// different database than a local `cargo nextest` exercises.
+    #[test]
+    fn the_image_holds_the_stated_supported_major() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/postgres-version");
+        let stated = fs::read_to_string(&path)
+            .expect(".github/postgres-version exists, as the build script requires");
+        assert_eq!(IMAGE, format!("postgres:{}-alpine", stated.trim()));
+    }
+
+    /// The build script trims the file, so a stray newline or space must not have
+    /// reached the image: Docker rejects a reference holding whitespace, and it
+    /// would fail every test with a server at an unusable address.
+    #[test]
+    fn the_image_holds_no_whitespace() {
+        assert!(!IMAGE.chars().any(char::is_whitespace), "{IMAGE:?}");
+    }
 
     #[test]
     fn replaces_the_database_and_keeps_the_query() {
