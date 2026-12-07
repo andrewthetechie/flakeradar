@@ -1,12 +1,19 @@
-//! Five properties of this workspace's own source, checked from outside it.
+//! Six properties of this workspace's own source, checked from outside it.
 //!
 //! All are rules a compiler cannot see: that every log event carries a name and a
 //! static message, that every hand-written file carries the compliance marker, that
 //! the Report route module owns no database write, that the SQL literals of the
-//! tier rule live only in the module that owns them, and that the GitHub modules
-//! name their settings only through the projection. Each rule is a function over
-//! the text of one file, so a test can feed it a violation as well as the tree, and
-//! every violation shape this file is named for has a case that runs through it.
+//! tier rule live only in the module that owns them, that the GitHub modules
+//! name their settings only through the projection, and that every consumer of the
+//! supported PostgreSQL major states the version `.github/postgres-version` holds.
+//! Each rule is a function over the text of one file, so a test can feed it a
+//! violation as well as the tree, and every violation shape this file is named for
+//! has a case that runs through it.
+//!
+//! The version check has one recorded exception, the two `action-setup-postgres`
+//! inputs listed in [`ACTION_INPUTS_NOT_DERIVED_YET`], and the exception is enforced
+//! rather than assumed: a workflow outside the list that restates the major fails, and
+//! so does a listed path that stops spelling a literal.
 //!
 //! This file is the one the logging check skips: it spells the macros it looks
 //! for.
@@ -593,4 +600,296 @@ fn each_route_write_shape_is_reported() {
             .any(|offence| offence.starts_with(&format!("{quiet}: "))),
         "a line owning no write is reported: {found:?}"
     );
+}
+
+/// The one file that states the supported PostgreSQL major, and the only place the number
+/// appears as a decision.
+const POSTGRES_VERSION_FILE: &str = ".github/postgres-version";
+
+/// The consumers of that decision outside `.github/workflows/`, each with the rule it is
+/// held to: `true` for a file that reads the version file itself, and is therefore not
+/// allowed to spell a version at all, and `false` for a file that states the decision for
+/// humans or for Compose and so must agree with it.
+const VERSION_CONSUMERS: &[(&str, bool)] = &[
+    ("CONTRIBUTING.md", false),
+    ("crates/flakeradar-test-support/src/postgres.rs", true),
+    ("docker-compose.yml", false),
+    ("docs/deployment.md", false),
+    ("frontend/e2e/scripts/start-mock-install.mjs", true),
+];
+
+/// The two `action-setup-postgres` steps that still restate the major by hand, because
+/// this run cannot push `.github/workflows/`. The check excuses exactly these paths and
+/// exactly the action input, and it fails if one of them stops spelling a literal, so the
+/// exception cannot outlive its reason: the PR that derives these inputs (issue #373)
+/// deletes the entries. Adding a file here is a decision.
+const ACTION_INPUTS_NOT_DERIVED_YET: &[&str] =
+    &[".github/workflows/ci.yml", ".github/workflows/release.yml"];
+
+/// The tag of the one spelling the ledger above excuses.
+const ACTION_INPUT_TAG: &str = "postgres-version";
+
+/// The spellings of a PostgreSQL major the check reads, each with the needle that finds it
+/// in a line. Every needle and every digit is ASCII while prose is not, so the needles are
+/// matched against a lowercased copy of the line and written lowercase here. The needle
+/// ends in the character that tells the spellings apart: `postgres:` is an image reference,
+/// `postgres-version:` the action input, and the two that end in a space a sentence naming
+/// a version.
+const VERSION_SPELLINGS: &[(&str, &str)] = &[
+    ("postgres-version", "postgres-version:"),
+    ("postgres-image", "postgres:"),
+    ("postgresql", "postgresql "),
+    ("postgres", "postgres "),
+];
+
+/// The supported PostgreSQL major, as the one file that decides it spells it.
+fn postgres_major() -> String {
+    std::fs::read_to_string(workspace_root().join(POSTGRES_VERSION_FILE))
+        .expect(".github/postgres-version exists, as every consumer reads it")
+        .trim()
+        .to_string()
+}
+
+/// The version the spelling `needle` names in the lowercased `line`, if it names one.
+///
+/// A quote or spaces may sit between the spelling and the digits, which is how the
+/// `action-setup-postgres` input writes `postgres-version: "19"`. Anything else between
+/// them means the line spells no version, which is what keeps the derived spellings quiet:
+/// `concat!("postgres:", env!(…))` names no digit, a `postgresql://` URL puts a `/` after
+/// the colon, and `postgres-version: ${{ … }}` an expression.
+fn spelled_version(line: &str, needle: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(offset) = line.get(from..).and_then(|rest| rest.find(needle)) {
+        let after = from + offset + needle.len();
+        let tail = line.get(after..).unwrap_or_default();
+        let digits = tail.trim_start_matches(['"', ' ']);
+        let version: String = digits.chars().take_while(char::is_ascii_digit).collect();
+        if !version.is_empty() {
+            return Some(version);
+        }
+        from = after;
+    }
+    None
+}
+
+/// Every line of `text` that names a PostgreSQL major, each naming the file, the line, the
+/// spelling and the line itself.
+///
+/// A file that derives the version ([`VERSION_CONSUMERS`]' `true`) is reported for naming
+/// any major at all, including the file's own, because it has the file to read; every other
+/// file is reported only for naming a major other than `major`.
+fn version_offences(name: &str, text: &str, major: &str, derived: bool) -> Vec<String> {
+    let mut offences = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let lowered = line.to_lowercase();
+        for (tag, needle) in VERSION_SPELLINGS.iter().copied() {
+            let Some(version) = spelled_version(&lowered, needle) else {
+                continue;
+            };
+            if derived || version != major {
+                offences.push(format!("{name}:{}: {tag}: {}", number + 1, line.trim()));
+            }
+        }
+    }
+    offences
+}
+
+/// Whether the version file's content is a bare major: nonempty ASCII digits and nothing
+/// else, so every consumer can splice or read it without parsing prose.
+fn is_bare_major(stated: &str) -> bool {
+    !stated.is_empty() && stated.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// Whether `offence` reports the spelling `tag`, which sits right after the file and line
+/// in the report's `"{name}:{line}: {tag}: {line}"` shape.
+fn reports_tag(name: &str, tag: &str, offence: &str) -> bool {
+    let after_location = offence
+        .strip_prefix(&format!("{name}:"))
+        .and_then(|location| location.split_once(": ").map(|(_, tail)| tail));
+    after_location.is_some_and(|tail| tail.starts_with(&format!("{tag}: ")))
+}
+
+/// The names of every `*.yml` under `.github/workflows/`, from the workspace root, sorted
+/// so a report is stable. A new workflow is scanned without anyone adding it here.
+fn workflow_files() -> Vec<String> {
+    let mut found = Vec::new();
+    let directory = workspace_root().join(".github/workflows");
+    for entry in std::fs::read_dir(&directory).expect(".github/workflows/ is a directory") {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().is_some_and(|kind| kind == "yml") {
+            let name = path
+                .strip_prefix(workspace_root())
+                .expect("the workflow sits under the workspace root")
+                .to_string_lossy()
+                .into_owned();
+            found.push(name);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The version file decides the supported PostgreSQL major, and every consumer agrees with
+/// it: no workflow, no `docker-compose.yml`, no source file and no docs page names another
+/// major, and the two files that can read the decision name none.
+#[test]
+fn every_consumer_states_the_supported_postgres_major() {
+    let major = postgres_major();
+    // Nothing is agreed with unless the decision itself is well formed.
+    assert!(
+        is_bare_major(&major),
+        "{POSTGRES_VERSION_FILE} must hold a bare PostgreSQL major, found {major:?}"
+    );
+    let mut files: Vec<(String, bool)> = VERSION_CONSUMERS
+        .iter()
+        .map(|(name, derived)| ((*name).to_string(), *derived))
+        .collect();
+    let workflows: Vec<String> = workflow_files();
+    files.extend(workflows.iter().cloned().map(|name| (name, false)));
+    files.sort();
+    // A workflow that was renamed or dropped would shrink the scan, and the exception
+    // below would excuse its absence too.
+    for expected in ACTION_INPUTS_NOT_DERIVED_YET {
+        assert!(
+            files.iter().any(|(name, _)| name == expected),
+            "{expected} is a consumer of the supported major, so `.github/workflows/` must \
+             hold it: {workflows:?}"
+        );
+    }
+    let mut offenders = Vec::new();
+    let mut excused = Vec::new();
+    for (name, derived) in &files {
+        let text = std::fs::read_to_string(workspace_root().join(name))
+            .unwrap_or_else(|_| panic!("{name} is a consumer of the supported major"));
+        for offence in version_offences(name, &text, &major, *derived) {
+            if ACTION_INPUTS_NOT_DERIVED_YET.contains(&name.as_str())
+                && reports_tag(name, ACTION_INPUT_TAG, &offence)
+            {
+                excused.push(offence);
+            } else {
+                offenders.push(offence);
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these lines name a PostgreSQL major other than the `{POSTGRES_VERSION_FILE}` file's \
+         (`{major}`), or spell one in a file that reads that file:\n{}",
+        offenders.join("\n")
+    );
+    // The exception is enforced rather than assumed: each listed path must still spell the
+    // input this check excuses, exactly once. A path that derives it instead has to be
+    // deleted from the ledger.
+    for path in ACTION_INPUTS_NOT_DERIVED_YET {
+        assert_eq!(
+            excused
+                .iter()
+                .filter(|offence| offence.starts_with(&format!("{path}:")))
+                .count(),
+            1,
+            "`{path}` must spell exactly one literal `{ACTION_INPUT_TAG}` input for the ledger \
+             to excuse, and the ledger must name the file only while it does: {excused:?}"
+        );
+    }
+}
+
+/// The one file that decides the supported major holds nothing but that decision: a bare
+/// major, so every consumer can splice or read it without parsing prose.
+#[test]
+fn the_version_file_holds_a_bare_major() {
+    let stated = postgres_major();
+    assert!(
+        is_bare_major(&stated),
+        "{POSTGRES_VERSION_FILE} must hold a bare PostgreSQL major, found {stated:?}"
+    );
+}
+
+/// Each spelling the version check is named for, fed through it with a major the decision
+/// file does not hold, and reported with its file and line. The derived spelling — a file
+/// that reads the decision — is held to the stricter rule, and the lookalikes that name no
+/// version stay quiet.
+#[test]
+fn each_version_spelling_is_reported_with_its_file_and_line() {
+    let major = postgres_major();
+    // A major no consumer may name, built from the file's so this test spells none of its
+    // own: `19` becomes `191`.
+    let other = format!("{major}1");
+    let cases = [
+        (
+            ".github/workflows/probe.yml",
+            format!("    image: postgres:{other}-alpine\n"),
+            "postgres-image",
+        ),
+        (
+            ".github/workflows/probe.yml",
+            format!("    postgres-version: \"{other}\"\n"),
+            "postgres-version",
+        ),
+        (
+            "docs/deployment.md",
+            format!("- The database is PostgreSQL {other}, which Compose ships.\n"),
+            "postgresql",
+        ),
+        (
+            "CONTRIBUTING.md",
+            format!("    Run a Postgres {other} server for the suite.\n"),
+            "postgres",
+        ),
+    ];
+    for (name, text, tag) in cases {
+        let line = line_holding(&text, &other);
+        assert_eq!(
+            version_offences(name, &text, &major, false),
+            vec![format!("{name}:{line}: {tag}: {}", text.trim())],
+            "the {tag} spelling of another major is not reported with its file and line"
+        );
+    }
+    // The stricter rule for a file that can read the decision: here even the file's own
+    // major is an offence, because the version is derived rather than stated.
+    let source = "crates/flakeradar-test-support/src/postgres.rs";
+    let derived_text = format!("    image: postgres:{major}-alpine\n");
+    assert_eq!(
+        version_offences(source, &derived_text, &major, true),
+        vec![format!(
+            "{source}:1: postgres-image: {}",
+            derived_text.trim()
+        )],
+        "a derived file that spells the file's own major is still reported"
+    );
+    // The controls: the file's own major, a connection URL, an action expression and an
+    // image reference built from the decision all name no version, so none is reported —
+    // not even under the stricter rule of a file that reads the decision.
+    let workflow = ".github/workflows/probe.yml";
+    for (name, text, derived) in [
+        (
+            workflow,
+            format!("    image: postgres:{major}-alpine\n"),
+            false,
+        ),
+        (
+            workflow,
+            "    FLAKERADAR_TEST_DATABASE_URL: \
+             postgresql://flakeradar:flakeradar@localhost:5432/flakeradar\n"
+                .to_string(),
+            false,
+        ),
+        (
+            workflow,
+            "    postgres-version: ${{ steps.postgres.outputs.major }}\n".to_string(),
+            false,
+        ),
+        (
+            source,
+            "const IMAGE: &str = concat!(\"postgres:\", env!(\"FLAKERADAR_POSTGRES_MAJOR\"), \
+             \"-alpine\");\n"
+                .to_string(),
+            true,
+        ),
+    ] {
+        let offences = version_offences(name, &text, &major, derived);
+        assert!(
+            offences.is_empty(),
+            "a line that names no version other than the file's is reported: {offences:?}"
+        );
+    }
 }
