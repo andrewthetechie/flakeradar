@@ -328,8 +328,11 @@ impl DecisionBody for AcknowledgeIn {
 ///
 /// # Panics
 ///
-/// Only when an acknowledged body carries no day count: the rule of
-/// `acknowledged_days` above.
+/// Only when an acknowledged body carries no day count, which the body reader
+/// (`AcknowledgeIn::from_value`, reached through `ApiJson`) already requires:
+/// only a hand-built body that skips the reader can get here, so this is a
+/// reader bug and never a body a client can send. `acknowledged_days` above
+/// holds the `expect` that refuses to invent a day count for one.
 #[must_use]
 pub fn decision(body: impl DecisionBody) -> Decision {
     let kind = body.kind();
