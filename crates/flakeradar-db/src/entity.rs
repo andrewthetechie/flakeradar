@@ -71,6 +71,14 @@ pub(crate) struct Entity {
     pub(crate) prefix: &'static str,
     /// Whether only a GitHub Pipeline's entity can hold an Issue link (ADR 0008).
     pub(crate) provider_only: bool,
+    /// The columns the quarantine decision stores, in the order its values bind,
+    /// or `None` for an entity no quarantine can name. `None` is what makes a
+    /// quarantine on a Job a pairing [`crate::decision::set_decision`] refuses,
+    /// rather than a statement that would write nothing.
+    pub(crate) quarantine: Option<&'static [&'static str]>,
+    /// The columns the acknowledgement decision stores, in the order its values
+    /// bind: the expiry, then the reason. Both scored tables state them.
+    pub(crate) acknowledge: &'static [&'static str],
 }
 
 /// The case-insensitive literal substring search over a Test's identity.
@@ -123,6 +131,13 @@ const TEST: Entity = Entity {
     lookup_column: "t.classname",
     prefix: "",
     provider_only: false,
+    quarantine: Some(&[
+        "quarantined",
+        "quarantined_at",
+        "quarantine_reason",
+        "quarantine_expires_at",
+    ]),
+    acknowledge: &["acknowledged_until", "acknowledge_reason"],
 };
 
 /// The Jobs leaderboard's and headline counts' descriptor.
@@ -152,6 +167,8 @@ const JOB: Entity = Entity {
     lookup_column: "p.name",
     prefix: "job ",
     provider_only: true,
+    quarantine: None,
+    acknowledge: &["acknowledged_until", "acknowledge_reason"],
 };
 
 /// The descriptor `kind` is scored by.
@@ -560,6 +577,29 @@ mod tests {
         assert_eq!(entity(EntityKind::Job).lookup_column, "p.name");
         assert!(entity(EntityKind::Job).provider_only);
         assert!(!entity(EntityKind::Test).provider_only);
+    }
+
+    /// The per-decision column sets: quarantine's four columns belong to Tests
+    /// only, so a Job states none and the shared write has nothing to build for
+    /// it; the acknowledge pair is the two columns each statement binds, in the
+    /// order the decision binds them.
+    #[test]
+    fn a_job_states_no_quarantine_columns() {
+        const QUARANTINE_COLUMNS: &[&str] = &[
+            "quarantined",
+            "quarantined_at",
+            "quarantine_reason",
+            "quarantine_expires_at",
+        ];
+        const ACKNOWLEDGE_COLUMNS: &[&str] = &["acknowledged_until", "acknowledge_reason"];
+        assert_eq!(
+            entity(EntityKind::Test).quarantine,
+            Some(QUARANTINE_COLUMNS)
+        );
+        assert_eq!(entity(EntityKind::Job).quarantine, None);
+        for kind in [EntityKind::Test, EntityKind::Job] {
+            assert_eq!(entity(kind).acknowledge, ACKNOWLEDGE_COLUMNS);
+        }
     }
 
     /// The impact lateral carries its window's start as a bind, in both arms, so

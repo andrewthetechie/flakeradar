@@ -1,10 +1,17 @@
 //! The decision one human makes about one row, shared by the two bodies that
-//! carry it: what they decided, and the reason and day count they gave.
+//! carry it: what they decided, the reason and day count they gave, and the one
+//! write that stores either decision.
 //!
 //! [`decision`] turns either request body into one [`Decision`], so a write sees
 //! the decision and never the flag the body stated beside it. A [`DecisionKind`]
-//! is the key a write picks its columns by: a quarantine owns four Test columns,
-//! an acknowledgement two columns on each scored table.
+//! is the key a write picks its columns by, and the entity descriptor states
+//! them: a quarantine owns four Test columns, an acknowledgement two columns on
+//! each scored table.
+//!
+//! [`set_decision`] is the one write both decisions go through. It reads the row,
+//! stores the columns its [`DecisionKind`] names, and answers the stored row in
+//! that entity's own response shape, so a route serves what its `utoipa` path
+//! documents without naming a column.
 //!
 //! Which body must carry a day count stays each body's own reader rule: an
 //! acknowledgement always does, a quarantine may carry none. That rule lives in
@@ -13,7 +20,19 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar_core::dto::{AcknowledgeIn, QuarantineIn};
+use chrono::Duration;
+use flakeradar_core::{
+    dto::{AcknowledgeIn, JobOut, QuarantineIn, TestOut},
+    model::EntityKind,
+};
+use sea_orm::entity::prelude::DateTimeWithTimeZone;
+use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
+use serde::Serialize;
+
+use crate::entity::{EntityOut, entity, entity_out, entity_row};
+use crate::error::DbError;
+use crate::reads::ReadSettings;
+use crate::sql::{Fragment, get};
 
 /// Which of a human's two decisions a value carries: whose columns the write
 /// stores it in.
@@ -23,6 +42,33 @@ pub enum DecisionKind {
     Quarantine,
     /// The Test and Job acknowledgement decision.
     Acknowledge,
+}
+
+impl DecisionKind {
+    /// The decision's name, as the entity descriptor spells it and as an error
+    /// that names the pairing states it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine",
+            Self::Acknowledge => "acknowledge",
+        }
+    }
+}
+
+/// The columns the decision stores, in the order a decision binds its values.
+///
+/// The entity descriptor is what states them, so this only asks: a quarantine
+/// answers the Test's four columns and `None` for a Job, which states no
+/// quarantine columns at all. A pairing this answers `None` for is one no route
+/// can build, and the write refuses it rather than run an `UPDATE` that would set
+/// nothing.
+pub(crate) fn columns(kind: EntityKind, which: DecisionKind) -> Option<&'static [&'static str]> {
+    let descriptor = entity(kind);
+    match which {
+        DecisionKind::Quarantine => descriptor.quarantine,
+        DecisionKind::Acknowledge => Some(descriptor.acknowledge),
+    }
 }
 
 /// One human's decision about one row: set with a reason and an expiry, or
@@ -53,6 +99,129 @@ impl Decision {
             Self::Set { kind, .. } | Self::Clear { kind } => *kind,
         }
     }
+
+    /// The values this decision stores, one per column the descriptor states for
+    /// its kind and in that order: the four quarantine columns a Test states, or
+    /// the acknowledge pair both scored tables state.
+    ///
+    /// A clearing decision answers `NULL` for every column but the quarantine
+    /// flag, which it stores `false`, so a re-quarantine or a withdrawal never
+    /// leaves a stale reason or expiry behind. The expiry comes from `now`, the
+    /// caller's settings clock, so the instant is stated rather than waited for.
+    pub(crate) fn values(self, now: DateTimeWithTimeZone) -> Vec<Value> {
+        match self {
+            Self::Set {
+                kind,
+                reason,
+                expires_in_days,
+            } => {
+                let until = expires_in_days.map(|days| now + Duration::days(days));
+                match kind {
+                    DecisionKind::Quarantine => vec![
+                        Value::from(true),
+                        Value::from(Some(now)),
+                        Value::from(reason),
+                        Value::from(until),
+                    ],
+                    DecisionKind::Acknowledge => vec![Value::from(until), Value::from(reason)],
+                }
+            }
+            Self::Clear { kind } => match kind {
+                DecisionKind::Quarantine => vec![
+                    Value::from(false),
+                    Value::from(None::<DateTimeWithTimeZone>),
+                    Value::from(None::<String>),
+                    Value::from(None::<DateTimeWithTimeZone>),
+                ],
+                DecisionKind::Acknowledge => vec![
+                    Value::from(None::<DateTimeWithTimeZone>),
+                    Value::from(None::<String>),
+                ],
+            },
+        }
+    }
+}
+
+/// What a decision or its withdrawal answered: the target's own response shape.
+///
+/// A caller asks for one target and gets that target's row, so the variant is
+/// settled by the query that ran and no handler has to guess. `untagged` means the
+/// wire is the wrapped DTO exactly: the same `TestOut` or `JobOut` body its
+/// leaderboard serves, which is why the routes answer `Json<DecisionOut>` rather
+/// than reaching into a variant. `utoipa` still names the concrete body per route.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum DecisionOut {
+    /// A Test, in the leaderboard shape.
+    Test(TestOut),
+    /// A Job, in the leaderboard shape.
+    Job(JobOut),
+}
+
+/// Stores a human's decision for one row, whichever of the two it is, and
+/// answers the stored row in that entity's own shape.
+///
+/// This is the one decision write: the entity's columns come from the descriptor
+/// and the values from the decision, in the descriptor's order, and the statement
+/// from the two joined, so no caller spells an `UPDATE`. The row is read before
+/// the write, stored, and read again and mapped, so the answer is the stored row
+/// rather than a patched copy of it. Answers `None` when the row is gone, whether
+/// before the write or between the write and the re-read.
+///
+/// # Errors
+///
+/// Returns [`DbError::DecisionWithoutColumns`] when the entity states no columns
+/// for the decision — a quarantine named for a Job — before any statement runs,
+/// so the refused pairing stores nothing. Returns [`DbError::Database`] when a
+/// statement fails.
+pub async fn set_decision(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    entity_id: i64,
+    decision: Decision,
+    settings: &ReadSettings,
+) -> Result<Option<DecisionOut>, DbError> {
+    let table = entity(kind).table;
+    let which = decision.kind();
+    let values = decision.values(settings.clock.now());
+    // Both refusals of a pairing the descriptor does not state — no columns at
+    // all, or not one column per stored value — arrive here, before the first
+    // statement, so a refused write stores nothing.
+    let set_columns = columns(kind, which)
+        .filter(|stated| stated.len() == values.len())
+        .ok_or_else(|| DbError::DecisionWithoutColumns {
+            entity: table,
+            decision: which.as_str(),
+        })?;
+    let Some(before) = entity_row(db, kind, entity_id, settings).await? else {
+        return Ok(None);
+    };
+    let stored_id: i32 = get(&before, "id")?;
+    // One bind holder for the statement: the id first, so the `SET` placeholders
+    // continue its numbering exactly as the two statements this write replaces
+    // spelled them.
+    let mut binds = Fragment::new(String::new());
+    let id = binds.bind(Value::from(stored_id));
+    let set = set_columns
+        .iter()
+        .zip(values)
+        .map(|(column, value)| format!("{column} = {}", binds.bind(value)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("UPDATE {table} SET {set} WHERE id = {id}");
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        binds.values().to_vec(),
+    ))
+    .await?;
+    let Some(row) = entity_row(db, kind, entity_id, settings).await? else {
+        return Ok(None);
+    };
+    Ok(Some(match entity_out(&row, kind, settings)? {
+        EntityOut::Test(test) => DecisionOut::Test(test),
+        EntityOut::Job(job) => DecisionOut::Job(job),
+    }))
 }
 
 /// The parts of a request body the one conversion reads.
@@ -154,5 +323,61 @@ pub fn decision(body: impl DecisionBody) -> Decision {
         }
     } else {
         Decision::Clear { kind }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! What the one write's two sources agree on, without a database: the
+    //! descriptor states one column for every value a decision of that kind
+    //! stores, which is what lets the write join them positionally.
+
+    use super::{Decision, DecisionKind, columns};
+    use chrono::DateTime;
+    use flakeradar_core::model::EntityKind;
+    use sea_orm::entity::prelude::DateTimeWithTimeZone;
+
+    /// The instant a stored expiry is measured from.
+    fn at() -> DateTimeWithTimeZone {
+        DateTime::parse_from_rfc3339("2026-10-20T09:00:00Z").expect("a fixed instant")
+    }
+
+    /// Every pairing whose columns the descriptor states, set or cleared, answers
+    /// exactly one value per stated column; the one it states none for is the Job
+    /// plus a quarantine, which the write refuses.
+    #[test]
+    fn every_stated_column_set_holds_one_value_per_column() {
+        for kind in [EntityKind::Test, EntityKind::Job] {
+            for which in [DecisionKind::Quarantine, DecisionKind::Acknowledge] {
+                let decisions = [
+                    Decision::Set {
+                        kind: which,
+                        reason: Some("owned".to_owned()),
+                        expires_in_days: Some(7),
+                    },
+                    Decision::Set {
+                        kind: which,
+                        reason: None,
+                        expires_in_days: None,
+                    },
+                    Decision::Clear { kind: which },
+                ];
+                for decision in decisions {
+                    let Some(stated) = columns(kind, which) else {
+                        assert_eq!(
+                            which,
+                            DecisionKind::Quarantine,
+                            "only a quarantine goes unstated"
+                        );
+                        continue;
+                    };
+                    assert_eq!(
+                        stated.len(),
+                        decision.values(at()).len(),
+                        "{which:?} on {kind:?} stores one value per stated column"
+                    );
+                }
+            }
+        }
     }
 }
