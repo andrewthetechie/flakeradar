@@ -90,8 +90,7 @@ async fn write_and_drop(db: &TestDb, test_id: i32, decision: Decision) {
 fn a_quarantined_body_becomes_its_quarantine() {
     assert_eq!(
         decision(body(Some("flaky on arm runners"), Some(3))),
-        Decision::Set {
-            kind: DecisionKind::Quarantine,
+        Decision::SetQuarantine {
             reason: Some("flaky on arm runners".to_owned()),
             expires_in_days: Some(3),
         }
@@ -102,8 +101,7 @@ fn a_quarantined_body_becomes_its_quarantine() {
 fn a_quarantined_body_without_a_reason_or_expiry_quarantines_with_none() {
     assert_eq!(
         decision(body(None, None)),
-        Decision::Set {
-            kind: DecisionKind::Quarantine,
+        Decision::SetQuarantine {
             reason: None,
             expires_in_days: None,
         }
@@ -226,8 +224,7 @@ async fn a_set_decision_without_values_clears_the_stored_ones() {
         write(
             &db,
             test.id,
-            Decision::Set {
-                kind: DecisionKind::Quarantine,
+            Decision::SetQuarantine {
                 reason: None,
                 expires_in_days: None,
             },

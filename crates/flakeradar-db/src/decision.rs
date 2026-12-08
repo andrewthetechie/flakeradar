@@ -13,10 +13,11 @@
 //! that entity's own response shape, so a route serves what its `utoipa` path
 //! documents without naming a column.
 //!
-//! Which body must carry a day count stays each body's own reader rule: an
-//! acknowledgement always does, a quarantine may carry none. That rule lives in
-//! the [`DecisionBody`] implementation, beside the reader it backs up, never in a
-//! route.
+//! Which body must carry a day count is each body's own reader rule: an
+//! acknowledgement always does, a quarantine may carry none. Each [`Decision`]
+//! variant states the values its decision can be built from, so the write only
+//! ever sees a day count where one is required, and the reading of a body stays
+//! in that body's [`DecisionBody`] implementation, never in a route.
 
 // Rust guideline compliant 2026-07-21
 
@@ -73,16 +74,28 @@ pub(crate) fn columns(kind: EntityKind, which: DecisionKind) -> Option<&'static 
 
 /// One human's decision about one row: set with a reason and an expiry, or
 /// cleared.
+///
+/// Which values a setting decision carries is part of the variant, so the pairing
+/// one decision cannot mean — an acknowledgement with no day count — has no
+/// spelling here. The day count is optional exactly where a body may leave it
+/// out: see [`DecisionBody::expires_in_days`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// Store the reason and, when the body named one, the expiry.
-    Set {
-        /// Which decision the human made.
-        kind: DecisionKind,
-        /// Why the human made it.
+    /// Store a quarantine: the reason, and the expiry a quarantine body may
+    /// leave out.
+    SetQuarantine {
+        /// Why the human quarantined it.
         reason: Option<String>,
         /// How many days it lasts, when the body named a day count.
         expires_in_days: Option<i64>,
+    },
+    /// Store an acknowledgement: the reason and the day count an acknowledge
+    /// body always names.
+    SetAcknowledge {
+        /// Why the human acknowledged it.
+        reason: Option<String>,
+        /// How many days it lasts.
+        days: i64,
     },
     /// Clear whatever that decision stores.
     Clear {
@@ -96,7 +109,9 @@ impl Decision {
     #[must_use]
     pub const fn kind(&self) -> DecisionKind {
         match self {
-            Self::Set { kind, .. } | Self::Clear { kind } => *kind,
+            Self::SetQuarantine { .. } => DecisionKind::Quarantine,
+            Self::SetAcknowledge { .. } => DecisionKind::Acknowledge,
+            Self::Clear { kind } => *kind,
         }
     }
 
@@ -106,25 +121,23 @@ impl Decision {
     ///
     /// A clearing decision answers `NULL` for every column but the quarantine
     /// flag, which it stores `false`, so a re-quarantine or a withdrawal never
-    /// leaves a stale reason or expiry behind. The expiry comes from `now`, the
-    /// caller's settings clock, so the instant is stated rather than waited for.
+    /// leaves a stale reason or expiry behind. A setting acknowledgement always
+    /// answers a stored expiry beside its reason, which is why its day count is
+    /// not optional. The expiry comes from `now`, the caller's settings clock, so
+    /// the instant is stated rather than waited for.
     pub(crate) fn values(self, now: DateTimeWithTimeZone) -> Vec<Value> {
         match self {
-            Self::Set {
-                kind,
+            Self::SetQuarantine {
                 reason,
                 expires_in_days,
-            } => {
-                let until = expires_in_days.map(|days| now + Duration::days(days));
-                match kind {
-                    DecisionKind::Quarantine => vec![
-                        Value::from(true),
-                        Value::from(Some(now)),
-                        Value::from(reason),
-                        Value::from(until),
-                    ],
-                    DecisionKind::Acknowledge => vec![Value::from(until), Value::from(reason)],
-                }
+            } => vec![
+                Value::from(true),
+                Value::from(Some(now)),
+                Value::from(reason),
+                Value::from(expires_in_days.map(|days| now + Duration::days(days))),
+            ],
+            Self::SetAcknowledge { reason, days } => {
+                vec![Value::from(now + Duration::days(days)), Value::from(reason)]
             }
             Self::Clear { kind } => match kind {
                 DecisionKind::Quarantine => vec![
@@ -227,8 +240,9 @@ pub async fn set_decision(
 /// The parts of a request body the one conversion reads.
 ///
 /// A body states the flag that decides the variant and the values that belong
-/// to it. The trait is what lets one function take either body while each one's
-/// day-count rule stays the reader rule of that body.
+/// to it. The trait is what lets one function take either body; which values the
+/// decision of that body requires is stated by the [`Decision`] variant, so a
+/// body can never hand a write values its decision cannot carry.
 pub trait DecisionBody {
     /// Which decision a body of this kind describes.
     fn kind(&self) -> DecisionKind;
@@ -240,7 +254,8 @@ pub trait DecisionBody {
     /// the decision owns the text.
     fn reason(self) -> Option<String>;
 
-    /// How many days the decision lasts, when the body named a day count.
+    /// How many days the decision lasts, when the body named a day count. A
+    /// decision that requires one says so in its own [`Decision`] variant.
     fn expires_in_days(&self) -> Option<i64>;
 }
 
@@ -264,7 +279,7 @@ impl DecisionBody for QuarantineIn {
     }
 }
 
-/// The day count an acknowledged body carries.
+/// The day count a setting acknowledgement stores.
 ///
 /// # Panics
 ///
@@ -276,8 +291,8 @@ impl DecisionBody for QuarantineIn {
     reason = "the body reader requires a day count on an acknowledgement, so \
               a missing one is a reader bug, never a body a client can send"
 )]
-fn acknowledged_days(body: &AcknowledgeIn) -> i64 {
-    body.days.expect("an acknowledged body carries a day count")
+fn acknowledged_days(days: Option<i64>) -> i64 {
+    days.expect("an acknowledged body carries a day count")
 }
 
 impl DecisionBody for AcknowledgeIn {
@@ -293,15 +308,12 @@ impl DecisionBody for AcknowledgeIn {
         self.reason
     }
 
-    /// The acknowledgement's day count, read only from an acknowledgement: a
-    /// withdrawal carries none, and none is invented for it.
-    ///
-    /// # Panics
-    ///
-    /// Only when an acknowledged body carries no day count, which its reader has
-    /// already required: the rule of `acknowledged_days` above.
+    /// The day count an acknowledged body carries, and none for a withdrawal,
+    /// which names none. A body that leaves the count out despite acknowledging
+    /// answers `None` here like any other missing value: [`decision`] is where
+    /// that reader bug is refused, rather than a count invented for it.
     fn expires_in_days(&self) -> Option<i64> {
-        self.acknowledged.then(|| acknowledged_days(self))
+        self.acknowledged.then_some(self.days).flatten()
     }
 }
 
@@ -310,16 +322,29 @@ impl DecisionBody for AcknowledgeIn {
 /// The body states a flag and the values that belong to it; the write takes the
 /// decision they describe, so it never sees a flag. An un-set body answers
 /// [`Decision::Clear`] whatever values it still carries, so a stale reason or day
-/// count never reaches a write.
+/// count never reaches a write. Each setting variant takes the values its own
+/// decision requires, which is why an acknowledgement reaches the write with its
+/// day count and never without one.
+///
+/// # Panics
+///
+/// Only when an acknowledged body carries no day count: the rule of
+/// `acknowledged_days` above.
 #[must_use]
 pub fn decision(body: impl DecisionBody) -> Decision {
     let kind = body.kind();
     if body.is_set() {
-        let expires_in_days = body.expires_in_days();
-        Decision::Set {
-            kind,
-            reason: body.reason(),
-            expires_in_days,
+        let days = body.expires_in_days();
+        let reason = body.reason();
+        match kind {
+            DecisionKind::Quarantine => Decision::SetQuarantine {
+                reason,
+                expires_in_days: days,
+            },
+            DecisionKind::Acknowledge => Decision::SetAcknowledge {
+                reason,
+                days: acknowledged_days(days),
+            },
         }
     } else {
         Decision::Clear { kind }
@@ -330,16 +355,46 @@ pub fn decision(body: impl DecisionBody) -> Decision {
 mod tests {
     //! What the one write's two sources agree on, without a database: the
     //! descriptor states one column for every value a decision of that kind
-    //! stores, which is what lets the write join them positionally.
+    //! stores, which is what lets the write join them positionally, and a
+    //! setting acknowledgement stores the expiry its day count names.
 
     use super::{Decision, DecisionKind, columns};
-    use chrono::DateTime;
+    use chrono::{DateTime, Duration};
     use flakeradar_core::model::EntityKind;
+    use sea_orm::Value;
     use sea_orm::entity::prelude::DateTimeWithTimeZone;
 
     /// The instant a stored expiry is measured from.
     fn at() -> DateTimeWithTimeZone {
         DateTime::parse_from_rfc3339("2026-10-20T09:00:00Z").expect("a fixed instant")
+    }
+
+    /// Every decision of either kind, set or cleared, that a body could produce.
+    fn decisions() -> [Decision; 6] {
+        [
+            Decision::SetQuarantine {
+                reason: Some("owned".to_owned()),
+                expires_in_days: Some(7),
+            },
+            Decision::SetQuarantine {
+                reason: None,
+                expires_in_days: None,
+            },
+            Decision::SetAcknowledge {
+                reason: Some("owned".to_owned()),
+                days: 7,
+            },
+            Decision::SetAcknowledge {
+                reason: None,
+                days: 1,
+            },
+            Decision::Clear {
+                kind: DecisionKind::Quarantine,
+            },
+            Decision::Clear {
+                kind: DecisionKind::Acknowledge,
+            },
+        ]
     }
 
     /// Every pairing whose columns the descriptor states, set or cleared, answers
@@ -348,36 +403,40 @@ mod tests {
     #[test]
     fn every_stated_column_set_holds_one_value_per_column() {
         for kind in [EntityKind::Test, EntityKind::Job] {
-            for which in [DecisionKind::Quarantine, DecisionKind::Acknowledge] {
-                let decisions = [
-                    Decision::Set {
-                        kind: which,
-                        reason: Some("owned".to_owned()),
-                        expires_in_days: Some(7),
-                    },
-                    Decision::Set {
-                        kind: which,
-                        reason: None,
-                        expires_in_days: None,
-                    },
-                    Decision::Clear { kind: which },
-                ];
-                for decision in decisions {
-                    let Some(stated) = columns(kind, which) else {
-                        assert_eq!(
-                            which,
-                            DecisionKind::Quarantine,
-                            "only a quarantine goes unstated"
-                        );
-                        continue;
-                    };
+            for decision in decisions() {
+                let which = decision.kind();
+                let Some(stated) = columns(kind, which) else {
                     assert_eq!(
-                        stated.len(),
-                        decision.values(at()).len(),
-                        "{which:?} on {kind:?} stores one value per stated column"
+                        which,
+                        DecisionKind::Quarantine,
+                        "only a quarantine goes unstated"
                     );
-                }
+                    continue;
+                };
+                assert_eq!(
+                    stated.len(),
+                    decision.values(at()).len(),
+                    "{which:?} on {kind:?} stores one value per stated column"
+                );
             }
+        }
+    }
+
+    /// The pairing this type used to allow — an acknowledgement that stored a
+    /// reason beside a null expiry — has no spelling: a setting acknowledgement
+    /// names its day count, so the expiry it stores is computed from that count,
+    /// with a reason or without one.
+    #[test]
+    fn a_setting_acknowledge_stores_an_expiry_with_or_without_a_reason() {
+        let expected = Value::from(Some(at() + Duration::days(7)));
+        for reason in [None, Some("owned".to_owned())] {
+            let values = Decision::SetAcknowledge { reason, days: 7 }.values(at());
+            assert_eq!(values.len(), 2, "an acknowledgement stores its pair");
+            assert_eq!(
+                values.first(),
+                Some(&expected),
+                "the acknowledgement expiry, stored first, comes from its day count"
+            );
         }
     }
 }

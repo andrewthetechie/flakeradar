@@ -76,10 +76,9 @@ fn an_acknowledged_body_becomes_its_acknowledge() {
     };
     assert_eq!(
         decision(body),
-        Decision::Set {
-            kind: DecisionKind::Acknowledge,
+        Decision::SetAcknowledge {
             reason: Some("owned until the fixture is fixed".to_owned()),
-            expires_in_days: Some(7),
+            days: 7,
         }
     );
 }
@@ -93,10 +92,9 @@ fn an_acknowledged_body_without_a_reason_acknowledges_with_none() {
     };
     assert_eq!(
         decision(body),
-        Decision::Set {
-            kind: DecisionKind::Acknowledge,
+        Decision::SetAcknowledge {
             reason: None,
-            expires_in_days: Some(3),
+            days: 3,
         }
     );
 }
@@ -152,11 +150,11 @@ fn an_acknowledged_body_without_a_day_count_refuses_to_invent_one() {
 /// What a decision stores, apart from the kind that says whose write stores it.
 fn apart_from_kind(decision: &Decision) -> (Option<String>, Option<i64>) {
     match decision {
-        Decision::Set {
+        Decision::SetQuarantine {
             reason,
             expires_in_days,
-            ..
         } => (reason.clone(), *expires_in_days),
+        Decision::SetAcknowledge { reason, days } => (reason.clone(), Some(*days)),
         Decision::Clear { .. } => (None, None),
     }
 }
@@ -178,18 +176,16 @@ fn both_decision_bodies_become_one_decision_value() {
     });
     assert_eq!(
         quarantined,
-        Decision::Set {
-            kind: DecisionKind::Quarantine,
+        Decision::SetQuarantine {
             reason: Some("runner pool flaky".to_owned()),
             expires_in_days: Some(4),
         }
     );
     assert_eq!(
         acknowledged,
-        Decision::Set {
-            kind: DecisionKind::Acknowledge,
+        Decision::SetAcknowledge {
             reason: Some("runner pool flaky".to_owned()),
-            expires_in_days: Some(4),
+            days: 4,
         }
     );
     assert_eq!(quarantined.kind(), DecisionKind::Quarantine);
@@ -211,10 +207,9 @@ async fn an_acknowledge_write_stores_and_clears_the_pair() {
         .name("test_flaky")
         .create(&db)
         .await;
-    let acknowledge = |reason: Option<&str>, days: Option<i64>| Decision::Set {
-        kind: DecisionKind::Acknowledge,
+    let acknowledge = |reason: Option<&str>, days: i64| Decision::SetAcknowledge {
         reason: reason.map(str::to_owned),
-        expires_in_days: days,
+        days,
     };
 
     let stored = stored_test(
@@ -222,7 +217,7 @@ async fn an_acknowledge_write_stores_and_clears_the_pair() {
             &db,
             EntityKind::Test,
             test.id,
-            acknowledge(Some("known, fix in #12"), Some(7)),
+            acknowledge(Some("known, fix in #12"), 7),
         )
         .await,
     );
@@ -282,10 +277,9 @@ async fn an_acknowledge_write_answers_the_job_in_its_own_shape() {
             &db,
             EntityKind::Job,
             job.id,
-            Decision::Set {
-                kind: DecisionKind::Acknowledge,
+            Decision::SetAcknowledge {
                 reason: Some("runner pool flaky".to_owned()),
-                expires_in_days: Some(30),
+                days: 30,
             },
         )
         .await,
