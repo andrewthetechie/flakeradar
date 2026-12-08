@@ -25,6 +25,7 @@ mod attribution;
 mod batching;
 pub mod clock;
 mod connect;
+pub mod decision;
 mod deletes;
 pub mod digest;
 mod entity;

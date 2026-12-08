@@ -21,7 +21,7 @@ use flakeradar_core::{
     lax, model::EntityKind, types::CiRunId,
 };
 use flakeradar_db::{
-    acknowledge::{self, AcknowledgedOut},
+    decision::{self, DecisionOut},
     quarantine,
     reads::DEFAULT_EXECUTIONS_LIMIT,
     reads::EntityFilters,
@@ -591,11 +591,12 @@ pub async fn quarantine_test(
     State(state): State<AppState>,
     ApiPath(path): ApiPath<TestPath>,
     ApiJson(body): ApiJson<QuarantineIn>,
-) -> RouteResult<Json<TestOut>> {
-    let stored = quarantine::set_quarantine(
+) -> RouteResult<Json<DecisionOut>> {
+    let stored = decision::set_decision(
         state.pool(),
+        EntityKind::Test,
         path.test_id,
-        quarantine::decision(body),
+        decision::decision(body),
         &read_settings(&state),
     )
     .await?;
@@ -627,7 +628,7 @@ pub async fn acknowledge_test(
     State(state): State<AppState>,
     ApiPath(path): ApiPath<TestPath>,
     ApiJson(body): ApiJson<AcknowledgeIn>,
-) -> RouteResult<Json<AcknowledgedOut>> {
+) -> RouteResult<Json<DecisionOut>> {
     write_acknowledge(
         &state,
         EntityKind::Test,
@@ -642,19 +643,20 @@ pub async fn acknowledge_test(
 /// the answer is that row as the read serves it.
 ///
 /// The route owns only the 404 text and the documented path; how a body becomes
-/// a decision, and what the write stores, are `acknowledge`'s.
+/// a decision and what the write stores are both `decision`'s, the columns the
+/// entity descriptor's.
 async fn write_acknowledge(
     state: &AppState,
     kind: EntityKind,
     id: i64,
     body: AcknowledgeIn,
     not_found: &str,
-) -> RouteResult<Json<AcknowledgedOut>> {
-    let stored = acknowledge::set_acknowledge(
+) -> RouteResult<Json<DecisionOut>> {
+    let stored = decision::set_decision(
         state.pool(),
         kind,
         id,
-        acknowledge::decision(body),
+        decision::decision(body),
         &read_settings(state),
     )
     .await?;
@@ -832,7 +834,7 @@ pub async fn acknowledge_job(
     State(state): State<AppState>,
     ApiPath(path): ApiPath<JobPath>,
     ApiJson(body): ApiJson<AcknowledgeIn>,
-) -> RouteResult<Json<AcknowledgedOut>> {
+) -> RouteResult<Json<DecisionOut>> {
     write_acknowledge(&state, EntityKind::Job, path.job_id, body, "Job not found").await
 }
 

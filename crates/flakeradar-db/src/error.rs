@@ -116,6 +116,22 @@ pub enum DbError {
         /// What the liveness check found instead.
         detail: String,
     },
+    /// A decision the named entity holds no columns for.
+    ///
+    /// The column sets live in the entity descriptor, so a quarantine named for a
+    /// Job is a pairing no descriptor states rather than a statement the write
+    /// could build: it gets this error before any `UPDATE` runs, the way
+    /// [`DbError::PageOffsetTooLarge`] refuses a caller-built offset, so a refused
+    /// pairing stores nothing. The same refusal covers a stated set whose count is
+    /// not the count the decision stores. The routes name a Test for a quarantine
+    /// and cannot reach either.
+    #[error("a {decision} decision has no columns on {entity}")]
+    DecisionWithoutColumns {
+        /// The scored table the caller named.
+        entity: &'static str,
+        /// The decision it named the row for.
+        decision: &'static str,
+    },
     /// The driver rejected a statement or could not reach the server.
     #[error(transparent)]
     Database(#[from] sea_orm::DbErr),
