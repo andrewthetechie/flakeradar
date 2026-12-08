@@ -96,7 +96,16 @@ jobs:
 
       - name: Install sea-orm-cli
         if: steps.cache-sea-orm-cli.outputs.cache-hit != 'true'
-        run: cargo install sea-orm-cli --version "$SEA_ORM_CLI_VERSION" --locked
+        # rust-cache's `cache-bin` restores ~/.cargo/bin, so the binary can already
+        # be here even when this step's own cache misses, and `cargo install`
+        # refuses to overwrite it. Install the pinned version only when the binary
+        # is missing or answers another version, which `--force` replaces.
+        run: |
+          if sea-orm-cli --version 2>/dev/null | grep -qx "sea-orm-cli $SEA_ORM_CLI_VERSION"; then
+            echo "sea-orm-cli $SEA_ORM_CLI_VERSION is already installed"
+          else
+            cargo install sea-orm-cli --version "$SEA_ORM_CLI_VERSION" --locked --force
+          fi
 
       - name: Check the entities match the migrated schema
         # The entities are generated from a migrated database, so a baseline change

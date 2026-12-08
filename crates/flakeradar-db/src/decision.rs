@@ -33,7 +33,7 @@ use serde::Serialize;
 use crate::entity::{EntityOut, entity, entity_out, entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
-use crate::sql::{Fragment, get};
+use crate::sql::Fragment;
 
 /// Which of a human's two decisions a value carries: whose columns the write
 /// stores it in.
@@ -153,6 +153,24 @@ impl Decision {
             },
         }
     }
+
+    /// The setting decision one kind and the values a body gave describe.
+    ///
+    /// The variant-per-kind match is stated here, once, in a function no body type
+    /// is generic over: a body's reader states the values it carries, and this
+    /// states the variant those values belong to.
+    fn set(kind: DecisionKind, reason: Option<String>, days: Option<i64>) -> Self {
+        match kind {
+            DecisionKind::Quarantine => Self::SetQuarantine {
+                reason,
+                expires_in_days: days,
+            },
+            DecisionKind::Acknowledge => Self::SetAcknowledge {
+                reason,
+                days: acknowledged_days(days),
+            },
+        }
+    }
 }
 
 /// What a decision or its withdrawal answered: the target's own response shape.
@@ -206,15 +224,18 @@ pub async fn set_decision(
             entity: table,
             decision: which.as_str(),
         })?;
-    let Some(before) = entity_row(db, kind, entity_id, settings).await? else {
+    // A decision for a row that is gone answers `None`: this read is what states
+    // whether there is a row to store a decision for.
+    if entity_row(db, kind, entity_id, settings).await?.is_none() {
         return Ok(None);
-    };
-    let stored_id: i32 = get(&before, "id")?;
+    }
     // One bind holder for the statement: the id first, so the `SET` placeholders
     // continue its numbering exactly as the two statements this write replaces
-    // spelled them.
+    // spelled them. The id is the one that read filtered on, so no parse stands
+    // between the two: PostgreSQL widens the narrower id column for the
+    // comparison, and an id past the column's range matches no row.
     let mut binds = Fragment::new(String::new());
-    let id = binds.bind(Value::from(stored_id));
+    let id = binds.bind(Value::from(entity_id));
     let set = set_columns
         .iter()
         .zip(values)
@@ -339,16 +360,7 @@ pub fn decision(body: impl DecisionBody) -> Decision {
     if body.is_set() {
         let days = body.expires_in_days();
         let reason = body.reason();
-        match kind {
-            DecisionKind::Quarantine => Decision::SetQuarantine {
-                reason,
-                expires_in_days: days,
-            },
-            DecisionKind::Acknowledge => Decision::SetAcknowledge {
-                reason,
-                days: acknowledged_days(days),
-            },
-        }
+        Decision::set(kind, reason, days)
     } else {
         Decision::Clear { kind }
     }
@@ -423,6 +435,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each decision names itself with the word the entity descriptor and a
+    /// refusal spell it with, whichever of the two a body carries.
+    #[test]
+    fn each_decision_names_itself_for_the_descriptor_and_the_refusal() {
+        assert_eq!(DecisionKind::Quarantine.as_str(), "quarantine");
+        assert_eq!(DecisionKind::Acknowledge.as_str(), "acknowledge");
     }
 
     /// The pairing this type used to allow — an acknowledgement that stored a
