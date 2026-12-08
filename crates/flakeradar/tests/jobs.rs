@@ -1248,6 +1248,62 @@ async fn the_job_summary_lists_pipelines_in_scope() {
     assert_eq!(empty["pipelines"], json!([]));
 }
 
+/// A `?project=` on the Jobs summary stays ignored, exactly as it did when the
+/// route read a bare Repo name: the read takes a Repo-only scope, so naming a
+/// Project — with or without a Repo — never starts to answer a 422.
+#[tokio::test]
+async fn the_job_summary_ignores_a_project_it_never_reads() {
+    let db = TestDb::new().await.expect("a test database");
+    let pipeline = make_pipeline()
+        .repo("acme/app")
+        .name("ci.yml")
+        .create(&db)
+        .await;
+    make_job(&pipeline).name("test").create(&db).await;
+    let other = make_pipeline()
+        .repo("acme/other")
+        .name("ci.yml")
+        .create(&db)
+        .await;
+    make_job(&other).name("deploy").create(&db).await;
+
+    let app = app(&db, &[]);
+    let every_repo = get(&app, "/api/jobs/summary").await.json();
+    assert_eq!(every_repo["total_jobs"], 2);
+    let in_the_repo = get(&app, "/api/jobs/summary?repo=acme/app").await.json();
+    assert_eq!(in_the_repo["total_jobs"], 1);
+    assert_eq!(
+        get(&app, "/api/jobs/summary?project=web").await.json(),
+        every_repo,
+        "a Project with no Repo is ignored, not refused"
+    );
+    assert_eq!(
+        get(&app, "/api/jobs/summary?repo=acme/app&project=web")
+            .await
+            .json(),
+        in_the_repo,
+        "a Project beside a Repo binds nothing"
+    );
+}
+
+/// Every Jobs door builds its scope through `scope_of`, so a bad Repo name answers
+/// the identity rule's own sentence — and the leaderboard answers it rather than
+/// panicking, now that it holds no `expect`.
+#[tokio::test]
+async fn a_bad_repo_name_is_the_published_422_at_every_jobs_door() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db, &[]);
+    for path in ["/api/jobs?repo=acme", "/api/jobs/summary?repo=acme"] {
+        let reply = get(&app, path).await;
+        assert_eq!(reply.status, 422, "{path}");
+        assert_eq!(
+            reply.json(),
+            json!({"detail": "repo must look like 'owner/name', got 'acme'"}),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_pipeline_name_over_its_length_rule_is_a_422() {
     let db = TestDb::new().await.expect("a test database");

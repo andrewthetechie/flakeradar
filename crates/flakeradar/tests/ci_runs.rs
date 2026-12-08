@@ -1027,6 +1027,20 @@ async fn failed_jobs_of_another_attempt_are_ignored() {
     assert_eq!(first["failed_jobs"][0]["outcome"], "unexplained");
 }
 
+/// The route builds its scope through `scope_of`, so a name the identity rules
+/// refuse answers the rule's own sentence — the body the hand-written
+/// `normalize_repo` call published before.
+#[tokio::test]
+async fn a_bad_repo_name_answers_the_published_422_body() {
+    let db = TestDb::new().await.expect("a test database");
+    let reply = get(&app(&db, &[]), &url("100", "acme", "")).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(
+        reply.json(),
+        json!({"detail": "repo must look like 'owner/name', got 'acme'"})
+    );
+}
+
 #[tokio::test]
 async fn an_empty_ci_run_id_answers_the_404_body() {
     let db = TestDb::new().await.expect("a test database");

@@ -16,9 +16,8 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use flakeradar_core::classify::FailureCategory;
-use flakeradar_core::identity::{normalize_project, normalize_repo};
 use flakeradar_core::limits::{LIST_LIMIT_MAX, NEW_WITHIN_DAYS_MAX};
-use flakeradar_db::reads::{MAX_EXECUTIONS_LIMIT, Scope, SortKey};
+use flakeradar_db::reads::{MAX_EXECUTIONS_LIMIT, Scope, ScopeError, SortKey};
 
 /// The largest `page` whose `OFFSET` fits an `i64` at [`LIST_LIMIT_MAX`].
 ///
@@ -148,24 +147,20 @@ pub fn category(name: &str) -> Result<FailureCategory, NameRefusal> {
 /// The scope a named Repo and a named Project build, normalizing both.
 ///
 /// Either name may be absent, which is how a REST route asks for every Repo while
-/// an MCP tool always names one.
+/// an MCP tool always names one. [`Scope::new`] does the normalizing and the
+/// refusing; this maps its one error onto the field each rule answers for.
 ///
 /// # Errors
 ///
 /// Returns [`ScopeRefusal`] when a name is not a valid Repo or Project, or when a
 /// Project is named without the Repo it is unique within.
 pub fn scope(repo: Option<&str>, project: Option<&str>) -> Result<Scope, ScopeRefusal> {
-    let repo = match repo {
-        Some(raw) => Some(normalize_repo(raw).map_err(|error| refused_scope("repo", &error))?),
-        None => None,
-    };
-    let project = match project {
-        Some(raw) => {
-            Some(normalize_project(Some(raw)).map_err(|error| refused_scope("project", &error))?)
+    Scope::new(repo.map(str::to_owned), project.map(str::to_owned)).map_err(|error| match &error {
+        ScopeError::RepoName(_) => refused_scope("repo", &error),
+        ScopeError::ProjectName(_) | ScopeError::ProjectWithoutRepo => {
+            refused_scope("project", &error)
         }
-        None => None,
-    };
-    Scope::new(repo, project).map_err(|error| refused_scope("project", &error))
+    })
 }
 
 /// `value` when it falls inside `bounds`, refusing it by name otherwise.
@@ -222,6 +217,7 @@ mod tests {
         page_size, scope, sort,
     };
     use flakeradar_core::classify::FailureCategory;
+    use flakeradar_core::identity::IdentityError;
     use flakeradar_core::limits::{LIST_LIMIT_MAX, NEW_WITHIN_DAYS_MAX};
     use flakeradar_db::reads::{MAX_EXECUTIONS_LIMIT, ScopeError, SortKey};
 
@@ -377,6 +373,35 @@ mod tests {
             refusal.to_string(),
             "repo must look like 'owner/name', got 'acme'"
         );
+    }
+
+    #[test]
+    fn the_mapper_publishes_each_constructors_refusal_unchanged() {
+        // The door builds its body out of the constructor's one error, so the
+        // published field and sentence are exactly what the rule answers with.
+        let refusal = scope(Some(" Bad Repo "), None).expect_err("a Repo needs a slash");
+        assert_eq!(refusal.field, "repo");
+        assert_eq!(
+            refusal.message,
+            ScopeError::RepoName(IdentityError::Repo {
+                raw: " Bad Repo ".to_owned()
+            })
+            .to_string()
+        );
+
+        let refusal = scope(Some("acme/app"), Some("@@!")).expect_err("a Project has a charset");
+        assert_eq!(refusal.field, "project");
+        assert_eq!(
+            refusal.message,
+            ScopeError::ProjectName(IdentityError::Project {
+                raw: "@@!".to_owned()
+            })
+            .to_string()
+        );
+
+        let refusal = scope(None, Some("backend")).expect_err("a Project needs its Repo");
+        assert_eq!(refusal.field, "project");
+        assert_eq!(refusal.message, ScopeError::ProjectWithoutRepo.to_string());
     }
 
     #[test]

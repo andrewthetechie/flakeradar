@@ -10,12 +10,11 @@ use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use flakeradar_core::identity::normalize_repo;
 use flakeradar_db::reads;
 
 use crate::mcp::{
     BoxFuture, DEFAULT_LIMIT, McpServer, ToolAnswer, ToolResult, check_limit, checked_query,
-    default_limit, lax_integer, parse, read_only,
+    default_limit, lax_integer, parse, read_only, scope,
 };
 
 /// The tool's name on the wire.
@@ -77,10 +76,10 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let args: SearchJobsArgs = parse(arguments)?;
         check_limit(args.limit)?;
         let query = checked_query(&args.query)?;
-        let name = normalize_repo(&args.repo)?;
+        let scope = scope(&args.repo, None)?;
         let found = reads::search_jobs(
             server.pool(),
-            &name,
+            &scope,
             query,
             &server.read_settings(),
             args.limit,

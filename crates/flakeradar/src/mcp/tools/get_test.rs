@@ -107,14 +107,8 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                 ));
             };
             let scope = scope(repo, Some(args.project.as_str()))?;
-            let ids = reads::find_test_ids(
-                server.pool(),
-                scope.repo().unwrap_or_default(),
-                scope.project().unwrap_or(DEFAULT_PROJECT),
-                name,
-                args.classname.as_deref(),
-            )
-            .await?;
+            let ids = reads::find_test_ids(server.pool(), &scope, name, args.classname.as_deref())
+                .await?;
             only_id(
                 &ids,
                 "test",

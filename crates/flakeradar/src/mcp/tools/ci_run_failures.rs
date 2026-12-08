@@ -10,12 +10,12 @@ use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use flakeradar_core::{identity::normalize_repo, text::strip_wire_whitespace, types::CiRunId};
+use flakeradar_core::{text::strip_wire_whitespace, types::CiRunId};
 use flakeradar_db::reads::{self, FAILURES_LIMIT};
 
 use crate::mcp::{
     BoxFuture, McpServer, ToolAnswer, ToolFailure, ToolResult, lax_optional_integer, nullable,
-    parse, read_only,
+    parse, read_only, scope,
 };
 
 /// The tool's name on the wire.
@@ -88,7 +88,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         if strip_wire_whitespace(&args.ci_run_id).is_empty() {
             return Err(ToolFailure::Tool("ci_run_id must not be empty".to_owned()));
         }
-        let name = normalize_repo(&args.repo)?;
+        let scope = scope(&args.repo, None)?;
         // An id past the column's bound names no CI run, so it is refused with the
         // same message an unknown one is, not with a new one.
         let Ok(ci_run_id) = CiRunId::new(&args.ci_run_id) else {
@@ -96,7 +96,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         };
         let result = reads::ci_run_failures(
             server.pool(),
-            &name,
+            &scope,
             &ci_run_id,
             args.ci_run_attempt,
             &server.read_settings(),

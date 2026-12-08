@@ -13,14 +13,14 @@ use serde_json::{Value, json};
 
 use flakeradar_core::{
     dto::ExplainingJobOut, dto::ExplainingTestOut, dto::JobExecutionOut, dto::JobOut,
-    dto::RunnerStatOut, dto::timestamp, identity::normalize_repo, model::JobOutcome,
+    dto::RunnerStatOut, dto::timestamp, model::JobOutcome,
 };
 use flakeradar_db::reads;
 
 use crate::mcp::{
     BoxFuture, DEFAULT_LIMIT, EXPLAINED_BY_MAX, McpServer, ScorePointSummary, ToolAnswer,
     ToolFailure, ToolResult, check_limit, default_limit, lax_integer, lax_optional_integer,
-    nullable, only_id, parse, read_only, score_points,
+    nullable, only_id, parse, read_only, scope, score_points,
 };
 
 /// The tool's name on the wire.
@@ -101,11 +101,16 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                     "Pass job_id, or repo + name (+ pipeline when ambiguous).".to_owned(),
                 ));
             };
-            let repo_name = normalize_repo(repo)?;
+            let scope = scope(repo, None)?;
             let ids =
-                reads::find_job_ids(server.pool(), &repo_name, name, args.pipeline.as_deref())
-                    .await?;
-            only_id(&ids, "job", name, &repo_name, "pipeline")?
+                reads::find_job_ids(server.pool(), &scope, name, args.pipeline.as_deref()).await?;
+            only_id(
+                &ids,
+                "job",
+                name,
+                scope.repo().unwrap_or_default(),
+                "pipeline",
+            )?
         };
         let Some(history) =
             reads::get_job(server.pool(), job_id, &read_settings, args.executions_limit).await?
