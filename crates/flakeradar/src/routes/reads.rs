@@ -22,7 +22,7 @@ use flakeradar_core::{
 };
 use flakeradar_db::{
     acknowledge::{self, AcknowledgedOut},
-    quarantine,
+    decision, quarantine,
     reads::DEFAULT_EXECUTIONS_LIMIT,
     reads::EntityFilters,
     reads::FAILURES_LIMIT,
@@ -595,7 +595,7 @@ pub async fn quarantine_test(
     let stored = quarantine::set_quarantine(
         state.pool(),
         path.test_id,
-        quarantine::decision(body),
+        decision::decision(body),
         &read_settings(&state),
     )
     .await?;
@@ -642,7 +642,7 @@ pub async fn acknowledge_test(
 /// the answer is that row as the read serves it.
 ///
 /// The route owns only the 404 text and the documented path; how a body becomes
-/// a decision, and what the write stores, are `acknowledge`'s.
+/// a decision is `decision`'s, and what the write stores is `acknowledge`'s.
 async fn write_acknowledge(
     state: &AppState,
     kind: EntityKind,
@@ -654,7 +654,7 @@ async fn write_acknowledge(
         state.pool(),
         kind,
         id,
-        acknowledge::decision(body),
+        decision::decision(body),
         &read_settings(state),
     )
     .await?;
