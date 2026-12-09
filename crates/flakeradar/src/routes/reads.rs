@@ -17,8 +17,8 @@ use flakeradar_core::{
     dto::HistoryOut, dto::Issues, dto::JobHistoryOut, dto::JobOut, dto::JobPage,
     dto::JobSummaryOut, dto::NAME_MAX, dto::PATH_MAX, dto::PIPELINE_MAX, dto::PROJECT_MAX,
     dto::QuarantineIn, dto::QuarantineItem, dto::RepoOut, dto::SummaryOut, dto::TestOut,
-    dto::TestPage, dto::ValidationIssue, identity::normalize_project, identity::normalize_repo,
-    lax, model::EntityKind, types::CiRunId,
+    dto::TestPage, dto::ValidationIssue, identity::DEFAULT_PROJECT, lax, model::EntityKind,
+    types::CiRunId,
 };
 use flakeradar_db::{
     decision::{self, DecisionOut},
@@ -47,7 +47,7 @@ use serde_json::Value as JsonValue;
 
 use crate::app::AppState;
 use crate::args;
-use crate::error::{ApiError, ApiResult, RouteError, RouteResult, identity_error};
+use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, query_loc};
 use crate::middleware::require_token;
 use crate::routes::{JobPath, TestPath};
@@ -687,11 +687,14 @@ pub async fn quarantine(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<QuarantineQuery>,
 ) -> RouteResult<Json<Vec<QuarantineItem>>> {
-    let repo = normalize_repo(&query.repo).map_err(|error| identity_error(&error))?;
-    let project =
-        normalize_project(query.project.as_deref()).map_err(|error| identity_error(&error))?;
+    // This door spells its own `default` Project: an omitted or blank `?project=`
+    // means that one Project, not the whole Repo a `None` would name.
+    let scope = scope_of(
+        Some(&query.repo),
+        Some(query.project.as_deref().unwrap_or(DEFAULT_PROJECT)),
+    )?;
     Ok(Json(
-        quarantine::quarantine_list(state.pool(), &repo, &project).await?,
+        quarantine::quarantine_list(state.pool(), &scope).await?,
     ))
 }
 
@@ -727,19 +730,10 @@ pub async fn jobs(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<JobsQuery>,
 ) -> RouteResult<Json<ListingPage>> {
-    let repo = match &query.repo {
-        Some(raw) => Some(normalize_repo(raw).map_err(|error| identity_error(&error))?),
-        None => None,
-    };
     let (filters, options) = query.parts();
     // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
-    // scope: with no Project named, the constructor has nothing to refuse.
-    #[expect(
-        clippy::expect_used,
-        reason = "a scope with no Project is always constructible, so a failure here is a \
-                  constructor bug, never a request a client can send"
-    )]
-    let scope = Scope::new(repo, None).expect("a Repo-only scope is constructible");
+    // scope: with no Project named, the scope names nothing this read cannot bind.
+    let scope = scope_of(query.repo.as_deref(), None)?;
     let listing = Listing {
         scope,
         options,
@@ -766,12 +760,11 @@ pub async fn jobs_summary(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<ScopeQuery>,
 ) -> RouteResult<Json<JobSummaryOut>> {
-    let repo = match query.repo {
-        Some(raw) => Some(normalize_repo(&raw).map_err(|error| identity_error(&error))?),
-        None => None,
-    };
+    // Repo only, exactly as today: this read takes no Project, so a stray
+    // `?project=` stays ignored rather than starting to answer a 422.
+    let scope = scope_of(query.repo.as_deref(), None)?;
     Ok(Json(
-        job_summary(state.pool(), repo.as_deref(), &read_settings(&state)).await?,
+        job_summary(state.pool(), &scope, &read_settings(&state)).await?,
     ))
 }
 
@@ -884,11 +877,11 @@ pub async fn ci_run(
             .into(),
         );
     };
-    let repo = normalize_repo(&query.repo).map_err(|error| identity_error(&error))?;
+    let scope = scope_of(Some(&query.repo), None)?;
     Ok(Json(
         ci_run_failures(
             state.pool(),
-            &repo,
+            &scope,
             &ci_run_id,
             query.ci_run_attempt,
             &read_settings(&state),

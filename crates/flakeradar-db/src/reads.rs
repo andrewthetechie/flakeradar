@@ -25,9 +25,10 @@ use flakeradar_core::{
     dto::LocationOut, dto::RepoOut, dto::ReportCountsOut, dto::RunnerStatOut, dto::ScorePointOut,
     dto::SummaryOut, dto::TestJobLinkOut, dto::TestOut, dto::TestPage, helpers::LocationRef,
     helpers::escape_like, helpers::job_issue_url, helpers::permalink, helpers::repo_path,
-    helpers::tier_for, helpers::trend_for, model::EntityKind, model::ExecutionStatus,
-    model::FailedJobOutcome, model::JobOutcome, model::JobStatus, model::ReportStatus,
-    model::Trend, types::CiRunAttempt, types::CiRunId,
+    helpers::tier_for, helpers::trend_for, identity::IdentityError, identity::normalize_project,
+    identity::normalize_repo, model::EntityKind, model::ExecutionStatus, model::FailedJobOutcome,
+    model::JobOutcome, model::JobStatus, model::ReportStatus, model::Trend, types::CiRunAttempt,
+    types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde::Serialize;
@@ -185,6 +186,8 @@ impl ReadSettings {
 
 /// Which Tests a query covers.
 ///
+/// A name is normalized on construction, so a `Scope` only ever holds the
+/// spellings the identity rules accept and an un-normalized scope cannot exist.
 /// `project` requires `repo`, because the same Project name exists in other
 /// Repos; a caller that gives only a Project is refused before any query runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -194,17 +197,41 @@ pub struct Scope {
 }
 
 impl Scope {
-    /// A scope for a Repo and optionally a Project.
+    /// A scope for a normalized Repo and optionally a normalized Project.
+    ///
+    /// An absent name stays absent, which means "no narrowing": only a name that
+    /// is given is normalized, so no `default` Project is invented for `None`.
     ///
     /// # Errors
     ///
-    /// Returns [`ScopeError::ProjectWithoutRepo`] when a Project is given
-    /// without a Repo, which is the rule the REST and MCP filters share.
+    /// Returns [`ScopeError::RepoName`] or [`ScopeError::ProjectName`] when a
+    /// given name breaks its identity rule, checking the Repo first, and then
+    /// [`ScopeError::ProjectWithoutRepo`] when a Project is given without a
+    /// Repo. That order is the one the REST and MCP filters refuse in today.
     pub fn new(repo: Option<String>, project: Option<String>) -> Result<Self, ScopeError> {
+        let repo = match repo {
+            Some(raw) => Some(normalize_repo(&raw).map_err(ScopeError::RepoName)?),
+            None => None,
+        };
+        let project = match project {
+            Some(raw) => Some(normalize_project(Some(&raw)).map_err(ScopeError::ProjectName)?),
+            None => None,
+        };
         if project.is_some() && repo.is_none() {
             return Err(ScopeError::ProjectWithoutRepo);
         }
         Ok(Self { repo, project })
+    }
+
+    /// A scope that names a Repo and never a Project, which is the shape every
+    /// Job read takes: a Job belongs to its Repo through its Pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopeError::RepoName`] when the given Repo name breaks its
+    /// identity rule; with no Project named there is nothing else to refuse.
+    pub fn for_repo(repo: Option<String>) -> Result<Self, ScopeError> {
+        Self::new(repo, None)
     }
 
     /// The Repo's `owner/name`, when the scope names one.
@@ -221,8 +248,17 @@ impl Scope {
 }
 
 /// Why a [`Scope`] cannot be built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+///
+/// The two identity variants render the rules' own sentences, with the value as
+/// it was given, because that is what both front doors publish for a bad name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScopeError {
+    /// The Repo name is not a lowercase `owner/name`.
+    #[error(transparent)]
+    RepoName(IdentityError),
+    /// The Project name is not 1–100 lowercase characters.
+    #[error(transparent)]
+    ProjectName(IdentityError),
     /// A Project name is unique only within its Repo, so a Project needs one.
     #[error("project filter requires repo")]
     ProjectWithoutRepo,
@@ -284,6 +320,19 @@ fn scope_conditions(scope: &Scope, repo_column: &str, project_column: &str, filt
         filter.eq(repo_column, Value::from(repo.to_owned()));
     }
     if let Some(project) = scope.project() {
+        filter.eq(project_column, Value::from(project.to_owned()));
+    }
+}
+
+/// Adds the Scope's conditions for one entity, naming the columns its descriptor
+/// holds: the Repo always, and the Project only when the entity's statements have
+/// a Project column to bind. A Jobs statement names none, because its `p` is the
+/// pipelines table.
+pub(crate) fn apply_scope(scope: &Scope, descriptor: &Entity, filter: &mut Binds) {
+    if let Some(repo) = scope.repo() {
+        filter.eq(descriptor.scope_repo, Value::from(repo.to_owned()));
+    }
+    if let (Some(project), Some(project_column)) = (scope.project(), descriptor.scope_project) {
         filter.eq(project_column, Value::from(project.to_owned()));
     }
 }
@@ -872,7 +921,7 @@ pub async fn list(
 ) -> Result<ListingPage, DbError> {
     let descriptor = entity(listing.filters.kind());
     let mut filter = Binds::default();
-    scope_conditions(&listing.scope, "r.name", "p.name", &mut filter);
+    apply_scope(&listing.scope, descriptor, &mut filter);
     let options = &listing.options;
     let page = Board {
         entity: descriptor,
@@ -922,12 +971,12 @@ pub async fn summary(
     let today = settings.today();
     let counts = test_counts(db, scope).await?;
     let new_flaky = new_flaky_count(db, entity(EntityKind::Test), threshold, today, |binds| {
-        scope_conditions(scope, "r.name", "p.name", binds);
+        apply_scope(scope, entity(EntityKind::Test), binds);
     })
     .await?;
     let (executions_30d, failures_30d) =
         window_sums(db, entity(EntityKind::Test), today, |binds| {
-            scope_conditions(scope, "r.name", "p.name", binds);
+            apply_scope(scope, entity(EntityKind::Test), binds);
         })
         .await?;
     Ok(SummaryOut {
@@ -1012,7 +1061,7 @@ struct TestCounts {
 /// statement rather than a column of the shared one.
 async fn test_counts(db: &impl ConnectionTrait, scope: &Scope) -> Result<TestCounts, DbError> {
     let counts = headline_counts(db, entity(EntityKind::Test), "summary", |binds| {
-        scope_conditions(scope, "r.name", "p.name", binds);
+        apply_scope(scope, entity(EntityKind::Test), binds);
     })
     .await?;
     let mut runs = Binds::new();
@@ -1105,7 +1154,7 @@ async fn category_counts(
     let mut categories = Binds::new();
     categories.raw(tier::not_stable("t"));
     categories.raw("t.failure_category IS NOT NULL");
-    scope_conditions(scope, "r.name", "p.name", &mut categories);
+    apply_scope(scope, entity(EntityKind::Test), &mut categories);
     let categories_sql = format!(
         "SELECT t.failure_category AS category, count(*) AS count \
            FROM test_cases t \
@@ -1214,7 +1263,15 @@ pub async fn get_test(
         }
         executions.push(execution_out(execution)?);
     }
-    let jobs = test_job_links(db, &test.repo, &ci_job_ids).await?;
+    // The stored name arrived normalized at intake, so a refusal here means the
+    // row holds a name this version never wrote.
+    let link_scope =
+        Scope::for_repo(Some(test.repo.clone())).map_err(|error| DbError::UnusableStoredValue {
+            column: "name",
+            what: "a lowercase owner/name",
+            detail: error.to_string(),
+        })?;
+    let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
     let failing_sql = "SELECT r.commit_sha, r.branch \
          FROM test_executions e JOIN test_runs r ON r.id = e.test_run_id \
@@ -1261,14 +1318,21 @@ pub async fn get_test(
 
 /// The distinct Jobs whose executions share a `ci_job_id` with these Runs, in this Repo.
 ///
+/// A Job reaches its Repo through its Pipeline, so only the scope's Repo names
+/// anything here, and this statement keeps its own `ro` alias rather than the
+/// descriptor's: its `p` is the pipelines table.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
 pub async fn test_job_links(
     db: &impl ConnectionTrait,
-    repo: &str,
+    scope: &Scope,
     ci_job_ids: &BTreeSet<String>,
 ) -> Result<Vec<TestJobLinkOut>, DbError> {
+    let Some(repo) = scope.repo() else {
+        return Ok(Vec::new());
+    };
     if ci_job_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1325,9 +1389,10 @@ pub async fn latest_failure(
 /// condition, the scope, the limit and the worst-first order.
 ///
 /// A `None` scope component narrows nothing, so a search with no Repo lists every
-/// Repo and one with no Project lists the whole Repo — the rule [`scope_conditions`]
-/// applies to a [`Scope`]. The prefix arrives last, so the impact window's bind lands
-/// after the filters' and [`Binds::suffix`] keeps its own numbering.
+/// Repo and one with no Project lists the whole Repo — the rule [`apply_scope`]
+/// applies to a [`Scope`] through the entity's descriptor. The prefix arrives last,
+/// so the impact window's bind lands after the filters' and [`Binds::suffix`] keeps
+/// its own numbering.
 ///
 /// # Errors
 ///
@@ -1335,20 +1400,14 @@ pub async fn latest_failure(
 async fn search(
     db: &impl ConnectionTrait,
     kind: EntityKind,
-    repo: Option<&str>,
-    project: Option<&str>,
+    scope: &Scope,
     query: &str,
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<QueryResult>, DbError> {
     let mut binds = Binds::new();
     binds.condition((entity(kind).search)(query));
-    if let Some(repo) = repo {
-        binds.eq("r.name", Value::from(repo.to_owned()));
-    }
-    if let Some(project) = project {
-        binds.eq("p.name", Value::from(project.to_owned()));
-    }
+    apply_scope(scope, entity(kind), &mut binds);
     let limit_placeholder = binds.bind(Value::from(limit));
     let prefix = binds.embed(row_prefix(kind, impact_since(settings), ""));
     let order = score_order();
@@ -1371,30 +1430,20 @@ pub async fn search_tests(
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<TestOut>, DbError> {
-    let rows = search(
-        db,
-        EntityKind::Test,
-        scope.repo(),
-        scope.project(),
-        query,
-        settings,
-        limit,
-    )
-    .await?;
+    let rows = search(db, EntityKind::Test, scope, query, settings, limit).await?;
     read_items(db, EntityKind::Test, &rows, settings, |row, trend| {
         test_out(row, settings, trend)
     })
     .await
 }
 
-/// The exact-match lookup both entity wrappers share: the Repo, the owner
+/// The exact-match lookup both entity wrappers share: the scope, the owner
 /// table when the entity has one, the name, and the narrowing column the
 /// descriptor names. `Binds` mints every placeholder, in this order.
 async fn find_ids(
     db: &impl ConnectionTrait,
     kind: EntityKind,
-    repo: &str,
-    project: Option<&str>,
+    scope: &Scope,
     name: &str,
     optional: Option<&str>,
 ) -> Result<Vec<i64>, DbError> {
@@ -1402,10 +1451,7 @@ async fn find_ids(
     let alias = descriptor.alias;
     let name_column = format!("{alias}.name");
     let mut binds = Binds::new();
-    binds.eq("r.name", Value::from(repo.to_owned()));
-    if let Some(project) = project {
-        binds.eq("p.name", Value::from(project.to_owned()));
-    }
+    apply_scope(scope, descriptor, &mut binds);
     binds.eq(name_column.as_str(), Value::from(name.to_owned()));
     if let Some(optional) = optional {
         binds.eq(descriptor.lookup_column, Value::from(optional.to_owned()));
@@ -1424,17 +1470,19 @@ async fn find_ids(
 
 /// Exact-match lookup of a Test by name, and optionally classname.
 ///
+/// The scope names the rows the lookup reads; every caller's scope names a Repo,
+/// which is what makes a Test's name resolvable.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn find_test_ids(
     db: &impl ConnectionTrait,
-    repo: &str,
-    project: &str,
+    scope: &Scope,
     name: &str,
     classname: Option<&str>,
 ) -> Result<Vec<i64>, DbError> {
-    find_ids(db, EntityKind::Test, repo, Some(project), name, classname).await
+    find_ids(db, EntityKind::Test, scope, name, classname).await
 }
 
 /// One Job's detail page.
@@ -1811,36 +1859,24 @@ fn runner_stat_out(stat: RunnerStat) -> RunnerStatOut {
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn job_summary(
     db: &impl ConnectionTrait,
-    repo: Option<&str>,
+    scope: &Scope,
     settings: &ReadSettings,
 ) -> Result<JobSummaryOut, DbError> {
     let threshold = settings.flake_threshold;
-    let counts = headline_counts(db, entity(EntityKind::Job), "job summary", |binds| {
-        if let Some(repo) = repo {
-            binds.eq("r.name", Value::from(repo.to_owned()));
-        }
-    })
-    .await?;
+    // The Job descriptor names no Project column, so this binds the Repo alone
+    // even for a scope that also names a Project: in a Jobs statement `p` is the
+    // pipelines table.
+    let scoped = |binds: &mut Binds| apply_scope(scope, entity(EntityKind::Job), binds);
+    let counts = headline_counts(db, entity(EntityKind::Job), "job summary", &scoped).await?;
 
     let today = settings.today();
-    let new_flaky = new_flaky_count(db, entity(EntityKind::Job), threshold, today, |binds| {
-        if let Some(repo) = repo {
-            binds.eq("r.name", Value::from(repo.to_owned()));
-        }
-    })
-    .await?;
+    let new_flaky = new_flaky_count(db, entity(EntityKind::Job), threshold, today, &scoped).await?;
 
-    let (executions_30d, failures_30d) = window_sums(db, entity(EntityKind::Job), today, |binds| {
-        if let Some(repo) = repo {
-            binds.eq("r.name", Value::from(repo.to_owned()));
-        }
-    })
-    .await?;
+    let (executions_30d, failures_30d) =
+        window_sums(db, entity(EntityKind::Job), today, &scoped).await?;
 
     let mut pipelines_in = Binds::new();
-    if let Some(repo) = repo {
-        pipelines_in.eq("r.name", Value::from(repo.to_owned()));
-    }
+    scoped(&mut pipelines_in);
     let pipelines_sql = format!(
         "SELECT DISTINCT p.name AS pipeline \
            FROM pipelines p JOIN repos r ON r.id = p.repo_id{} \
@@ -1872,21 +1908,12 @@ pub async fn job_summary(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn search_jobs(
     db: &impl ConnectionTrait,
-    repo: &str,
+    scope: &Scope,
     query: &str,
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<JobOut>, DbError> {
-    let rows = search(
-        db,
-        EntityKind::Job,
-        Some(repo),
-        None,
-        query,
-        settings,
-        limit,
-    )
-    .await?;
+    let rows = search(db, EntityKind::Job, scope, query, settings, limit).await?;
     read_items(db, EntityKind::Job, &rows, settings, |row, trend| {
         job_out(row, trend)
     })
@@ -1895,16 +1922,19 @@ pub async fn search_jobs(
 
 /// Exact-match lookup of a Job by name, and optionally Pipeline name.
 ///
+/// The scope names the Rows the lookup reads, and a Job's scope names a Repo: a
+/// Job belongs to its Repo through its Pipeline, so no Project reaches this read.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn find_job_ids(
     db: &impl ConnectionTrait,
-    repo: &str,
+    scope: &Scope,
     name: &str,
     pipeline: Option<&str>,
 ) -> Result<Vec<i64>, DbError> {
-    find_ids(db, EntityKind::Job, repo, None, name, pipeline).await
+    find_ids(db, EntityKind::Job, scope, name, pipeline).await
 }
 
 /// One execution of a failing (Test, Run) pair, as the CI run listing reads it.
@@ -1917,6 +1947,10 @@ struct PairExecution {
 
 /// The failing Tests and failed Jobs of one CI run attempt.
 ///
+/// The CI run belongs to its Repo through its reports, so the scope contributes
+/// its Repo name and ignores any Project it names. A scope that names no Repo
+/// answers what an unknown one does.
+///
 /// `ci_run_attempt = None` means the highest known attempt.
 ///
 /// # Errors
@@ -1925,16 +1959,19 @@ struct PairExecution {
 /// [`ReadError::Database`] when a statement fails.
 pub async fn ci_run_failures(
     db: &impl ConnectionTrait,
-    repo: &str,
+    scope: &Scope,
     ci_run_id: &CiRunId,
     ci_run_attempt: Option<i64>,
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<CiRunFailuresOut, ReadError> {
+    let Some(name) = scope.repo() else {
+        return Err(ReadError::NotFound("Repo not found".to_owned()));
+    };
     let Some(repo_row) = one(
         db,
         "SELECT id, name FROM repos WHERE name = $1".to_owned(),
-        vec![Value::from(repo)],
+        vec![Value::from(name)],
     )
     .await?
     else {
@@ -2273,7 +2310,8 @@ mod tests {
 
     use super::{
         Binds, Entity, EntityFilters, EntityKind, Filter, ListOptions, NEW_FLAKY_DAYS, ReadError,
-        ReadSettings, SortKey, TestListFilters, TierFilter, Value, entity, newest_history_join,
+        ReadSettings, SortKey, TestListFilters, TierFilter, Value, apply_scope, entity,
+        newest_history_join,
     };
 
     /// A clock that answers one instant, so a test can name what the fragment binds.
@@ -2542,6 +2580,159 @@ mod tests {
         assert_eq!(error.to_string(), "project filter requires repo");
         let boxed: Box<dyn std::error::Error> = Box::new(error);
         assert_eq!(boxed.to_string(), "project filter requires repo");
+    }
+
+    #[test]
+    fn a_scope_normalizes_the_names_it_is_given() {
+        let scope = super::Scope::new(Some(" Acme/App ".to_owned()), Some(" Web ".to_owned()))
+            .expect("a padded mixed-case pair still names rows");
+        assert_eq!(scope.repo(), Some("acme/app"));
+        assert_eq!(scope.project(), Some("web"));
+    }
+
+    #[test]
+    fn an_absent_project_stays_absent_while_a_blank_one_is_default() {
+        // `None` means "no narrowing — the whole Repo", so the rule that maps a
+        // blank name to `default` must never be reached for it.
+        let whole_repo = super::Scope::new(Some("acme/app".to_owned()), None).expect("a scope");
+        assert_eq!(whole_repo.project(), None);
+        assert_eq!(
+            whole_repo,
+            super::Scope::for_repo(Some("acme/app".to_owned())).expect("a scope")
+        );
+
+        let blank = super::Scope::new(Some("acme/app".to_owned()), Some(String::new()))
+            .expect("a blank Project is the Project rule's own fallback");
+        assert_eq!(blank.project(), Some("default"));
+    }
+
+    #[test]
+    fn a_refused_name_answers_with_the_rule_and_the_value_as_given() {
+        // These are the sentences both front doors publish, so they are pinned as
+        // text rather than read back out of `identity.rs`.
+        for (built, expected) in [
+            (
+                super::Scope::new(Some("acme".to_owned()), None),
+                "repo must look like 'owner/name', got 'acme'",
+            ),
+            (
+                super::Scope::new(Some("acme/app".to_owned()), Some("@@!".to_owned())),
+                "project must be 1-100 chars of a-z, 0-9, '.', '_' or '-', got '@@!'",
+            ),
+        ] {
+            let error = built.expect_err("a name outside its rule is refused");
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_bad_repo_beats_a_bad_project_and_the_pair_rule_is_checked_last() {
+        let error = super::Scope::new(Some(" Bad Repo ".to_owned()), Some("@@!".to_owned()))
+            .expect_err("both names break their rule");
+        assert!(matches!(error, super::ScopeError::RepoName(_)));
+        assert_eq!(
+            error.to_string(),
+            "repo must look like 'owner/name', got ' Bad Repo '"
+        );
+
+        // A normalized Project is still a named Project, so it reaches the pair rule.
+        let error = super::Scope::new(None, Some(String::new()))
+            .expect_err("a Project without a Repo is refused");
+        assert_eq!(error, super::ScopeError::ProjectWithoutRepo);
+    }
+
+    #[test]
+    fn a_repo_only_scope_names_no_project() {
+        let scope =
+            super::Scope::for_repo(Some(" Acme/App ".to_owned())).expect("a Job-shaped scope");
+        assert_eq!(scope.repo(), Some("acme/app"));
+        assert_eq!(scope.project(), None);
+    }
+
+    /// The scope columns live on the descriptor, so a statement never spells them.
+    #[test]
+    fn each_descriptor_names_the_columns_a_scope_binds() {
+        assert_eq!(entity(EntityKind::Test).scope_repo, "r.name");
+        assert_eq!(entity(EntityKind::Test).scope_project, Some("p.name"));
+        assert_eq!(entity(EntityKind::Job).scope_repo, "r.name");
+        assert_eq!(
+            entity(EntityKind::Job).scope_project,
+            None,
+            "a Jobs statement's `p` is the pipelines table, so it has no Project column"
+        );
+    }
+
+    /// A `Scope` can name a Project without a caller knowing which entity reads it,
+    /// so the Job descriptor is what keeps a Project bind out of a Jobs statement.
+    #[test]
+    fn a_project_never_binds_for_the_job_entity() {
+        let scope = super::Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned()))
+            .expect("a full scope");
+        let mut jobs = Binds::new();
+        apply_scope(&scope, entity(EntityKind::Job), &mut jobs);
+        assert_eq!(
+            jobs.suffix(),
+            " WHERE r.name = $1",
+            "the Job descriptor names no Project column, so the Project binds nothing"
+        );
+        assert_eq!(jobs.values(), [Value::from("acme/app")].as_slice());
+
+        // The same scope on the Test entity keeps both conditions, Repo first.
+        let mut tests = Binds::new();
+        apply_scope(&scope, entity(EntityKind::Test), &mut tests);
+        assert_eq!(tests.suffix(), " WHERE r.name = $1 AND p.name = $2");
+        assert_eq!(
+            tests.values(),
+            [Value::from("acme/app"), Value::from("backend")].as_slice()
+        );
+    }
+
+    /// The folded scope takes the placeholders it took when the search and the id
+    /// lookup wrote the binds by hand: after the statement's own leading binds and
+    /// before its trailing ones.
+    #[test]
+    fn a_scope_takes_the_placeholders_between_the_statement_s_own_binds() {
+        let full = super::Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned()))
+            .expect("a full scope");
+        // `search`: the pattern first, then the scope, then the limit.
+        let mut search = Binds::new();
+        search.condition((entity(EntityKind::Test).search)("login"));
+        apply_scope(&full, entity(EntityKind::Test), &mut search);
+        assert_eq!(
+            search.bind(Value::from(20_i64)),
+            "$4",
+            "the limit is the fourth"
+        );
+
+        // `find_ids`: the scope, then the name and the narrowing column.
+        let mut lookup = Binds::new();
+        apply_scope(&full, entity(EntityKind::Test), &mut lookup);
+        lookup.eq("t.name", Value::from("test_login".to_owned()));
+        assert!(
+            lookup
+                .suffix()
+                .ends_with("r.name = $1 AND p.name = $2 AND t.name = $3"),
+            "{}",
+            lookup.suffix()
+        );
+
+        // A Repo-only scope leaves the Project bind out, and an empty scope adds
+        // nothing at all, so nothing panics and no default name is invented.
+        let mut repo_only = Binds::new();
+        apply_scope(
+            &super::Scope::for_repo(Some("acme/app".to_owned())).expect("a Repo-only scope"),
+            entity(EntityKind::Test),
+            &mut repo_only,
+        );
+        assert_eq!(repo_only.suffix(), " WHERE r.name = $1");
+        let mut empty = Binds::new();
+        apply_scope(
+            &super::Scope::default(),
+            entity(EntityKind::Test),
+            &mut empty,
+        );
+        assert_eq!(empty.suffix(), "", "an unnamed scope narrows nothing");
+        assert_eq!(empty.values(), Vec::<Value>::new());
     }
 
     #[test]

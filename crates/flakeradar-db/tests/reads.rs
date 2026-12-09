@@ -11,20 +11,23 @@
     reason = "a test fails loudly when a fixture or a read does not behave"
 )]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar_core::{
-    defaults, dto::JobPage, dto::PipelineReportIn, dto::TestPage, dto::pipeline_body,
-    model::ExecutionStatus, model::Tier, types::CiRunId,
+    defaults, dto::CiRunFailuresOut, dto::JobPage, dto::PipelineReportIn, dto::QuarantineItem,
+    dto::SummaryOut, dto::TestOut, dto::TestPage, dto::pipeline_body, model::ExecutionStatus,
+    model::Tier, types::CiRunId,
 };
 use flakeradar_db::{
     DbError, entities::projects, entities::test_cases, processing::ProcessingSettings,
-    processing::process_next, reads::EntityFilters, reads::JobListFilters, reads::ListOptions,
-    reads::Listing, reads::ListingPage, reads::ReadSettings, reads::Scope, reads::SortKey,
-    reads::TestListFilters, reads::ci_run_failures, reads::find_job_ids, reads::find_test_ids,
-    reads::get_test, reads::job_summary, reads::latest_failure, reads::list, reads::search_jobs,
-    reads::search_tests, reads::summary,
+    processing::process_next, quarantine::quarantine_list, reads::EntityFilters,
+    reads::JobListFilters, reads::ListOptions, reads::Listing, reads::ListingPage,
+    reads::ReadError, reads::ReadSettings, reads::Scope, reads::SortKey, reads::TestListFilters,
+    reads::ci_run_failures, reads::find_job_ids, reads::find_test_ids, reads::get_test,
+    reads::job_summary, reads::latest_failure, reads::list, reads::search_jobs,
+    reads::search_tests, reads::summary, reads::test_job_links,
 };
 use flakeradar_test_support::{
     FIXTURE_INSTANT, FixedClock, TestDb, make_execution, make_job, make_job_execution,
@@ -98,8 +101,21 @@ async fn list_jobs(
     options: ListOptions,
     settings: &ReadSettings,
 ) -> Result<JobPage, DbError> {
+    let scope = Scope::new(repo.map(str::to_owned), None).unwrap_or_default();
+    list_jobs_scoped(db, &scope, filters, options, settings).await
+}
+
+/// The same call over a `Scope` the case builds itself, which is how a door hands
+/// a Job read its Repo-only scope.
+async fn list_jobs_scoped(
+    db: &impl sea_orm::ConnectionTrait,
+    scope: &Scope,
+    filters: JobListFilters,
+    options: ListOptions,
+    settings: &ReadSettings,
+) -> Result<JobPage, DbError> {
     let listing = Listing {
-        scope: Scope::new(repo.map(str::to_owned), None).unwrap_or_default(),
+        scope: scope.clone(),
         options,
         filters: EntityFilters::Job(filters),
     };
@@ -141,6 +157,12 @@ async fn seed_search(db: &TestDb) -> (i32, i32) {
 /// A CI run id a test states as a literal.
 fn run_id(text: &str) -> CiRunId {
     CiRunId::new(text).expect("the test states a CI run id")
+}
+
+/// A scope that names one Repo and no Project: what a CI run read takes, and
+/// what the Jobs reads take through their doors.
+fn repo_scope(name: &str) -> Scope {
+    Scope::for_repo(Some(name.to_owned())).expect("a Repo-only scope")
 }
 
 #[tokio::test]
@@ -261,49 +283,55 @@ async fn a_search_and_the_listing_answer_the_same_order() {
 async fn find_test_ids_matches_the_name_and_the_classname() {
     let db = TestDb::new().await.expect("a test database");
     let (wanted, _) = seed_search(&db).await;
+    let scope =
+        Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned())).expect("a scope");
     assert_eq!(
-        find_test_ids(db.connection(), "acme/app", "backend", "test_login", None)
+        find_test_ids(db.connection(), &scope, "test_login", None)
             .await
             .expect("the lookup"),
         vec![i64::from(wanted)]
     );
     assert_eq!(
-        find_test_ids(
-            db.connection(),
-            "acme/app",
-            "backend",
-            "test_login",
-            Some("tests.auth")
-        )
-        .await
-        .expect("the lookup"),
+        find_test_ids(db.connection(), &scope, "test_login", Some("tests.auth"))
+            .await
+            .expect("the lookup"),
         vec![i64::from(wanted)]
     );
     assert_eq!(
-        find_test_ids(
-            db.connection(),
-            "acme/app",
-            "backend",
-            "test_login",
-            Some("tests.other")
-        )
-        .await
-        .expect("the lookup"),
+        find_test_ids(db.connection(), &scope, "test_login", Some("tests.other"))
+            .await
+            .expect("the lookup"),
         Vec::<i64>::new()
     );
     // The Project scopes the name: the same name exists in another Repo.
+    let other =
+        Scope::new(Some("acme/other".to_owned()), Some("backend".to_owned())).expect("a scope");
     assert_eq!(
-        find_test_ids(
-            db.connection(),
-            "acme/other",
-            "backend",
-            "test_missing",
-            None
-        )
-        .await
-        .expect("the lookup"),
+        find_test_ids(db.connection(), &other, "test_missing", None)
+            .await
+            .expect("the lookup"),
         Vec::<i64>::new()
     );
+    // A scope that names no Project reads the whole Repo: the Project bind is
+    // absent rather than spelled with an invented default name.
+    let whole_repo = Scope::for_repo(Some(" Acme/App ".to_owned())).expect("a Repo-only scope");
+    assert_eq!(
+        find_test_ids(db.connection(), &whole_repo, "test_login", None)
+            .await
+            .expect("the whole-Repo lookup"),
+        vec![i64::from(wanted)]
+    );
+    // A scope that names no Repo binds no Repo condition either: nothing panics and
+    // no default Repo is invented, so the name answers in every Repo at once.
+    let unnamed = find_test_ids(db.connection(), &Scope::default(), "test_login", None)
+        .await
+        .expect("the lookup over every Repo");
+    assert_eq!(
+        unnamed.len(),
+        2,
+        "the name exists in two Repos, and neither is filtered out: {unnamed:?}"
+    );
+    assert!(unnamed.contains(&i64::from(wanted)), "{unnamed:?}");
 }
 
 #[tokio::test]
@@ -350,36 +378,32 @@ async fn search_jobs_and_find_job_ids_match_a_job_by_name() {
         .create(&db)
         .await;
     make_job(&pipeline).name("lint").create(&db).await;
-    let found = search_jobs(db.connection(), "acme/app", "BUILD", &settings(), 20)
+    let scope = Scope::for_repo(Some("acme/app".to_owned())).expect("a Job-shaped scope");
+    let found = search_jobs(db.connection(), &scope, "BUILD", &settings(), 20)
         .await
         .expect("the search");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, i64::from(wanted.id));
-    let by_pipeline = search_jobs(db.connection(), "acme/app", "ci.yml", &settings(), 20)
+    let by_pipeline = search_jobs(db.connection(), &scope, "ci.yml", &settings(), 20)
         .await
         .expect("the pipeline search");
     assert_eq!(by_pipeline.len(), 2);
     assert_eq!(
-        find_job_ids(db.connection(), "acme/app", "build-thing", None)
+        find_job_ids(db.connection(), &scope, "build-thing", None)
             .await
             .expect("the lookup"),
         vec![i64::from(wanted.id)]
     );
     assert_eq!(
-        find_job_ids(db.connection(), "acme/app", "build-thing", Some("ci.yml"))
+        find_job_ids(db.connection(), &scope, "build-thing", Some("ci.yml"))
             .await
             .expect("the lookup"),
         vec![i64::from(wanted.id)]
     );
     assert_eq!(
-        find_job_ids(
-            db.connection(),
-            "acme/app",
-            "build-thing",
-            Some("other.yml")
-        )
-        .await
-        .expect("the lookup"),
+        find_job_ids(db.connection(), &scope, "build-thing", Some("other.yml"))
+            .await
+            .expect("the lookup"),
         Vec::<i64>::new()
     );
 }
@@ -1107,7 +1131,7 @@ async fn a_ci_run_listing_caps_its_failures_and_flags_the_rest() {
     }
     let listing = ci_run_failures(
         db.connection(),
-        "acme/app",
+        &repo_scope("acme/app"),
         &run_id("100"),
         None,
         &settings(),
@@ -1124,6 +1148,169 @@ async fn a_ci_run_listing_caps_its_failures_and_flags_the_rest() {
         .map(|failure| failure.name.as_str())
         .collect();
     assert_eq!(names, ["t1", "t2"]);
+}
+
+/// The rows the mixed-case proof reads, every name stored in the normalized
+/// spelling intake writes — and a second Repo holding a Project of the same name,
+/// so a scope that bound the Project alone, or nothing at all, answers rows it must
+/// not.
+async fn seed_the_mixed_case_rows(db: &TestDb) {
+    let web = make_project()
+        .repo("acme/app")
+        .project("web")
+        .create(db)
+        .await;
+    let elsewhere = make_project()
+        .repo("acme/other")
+        .project("web")
+        .create(db)
+        .await;
+    let login = make_test_case(&web)
+        .name("test_login")
+        .classname("auth.login")
+        .flakiness_score(0.6)
+        .create(db)
+        .await;
+    make_test_case(&web)
+        .name("test_upload")
+        .classname("auth.upload")
+        .flakiness_score(0.6)
+        .quarantined()
+        .create(db)
+        .await;
+    make_test_case(&elsewhere)
+        .name("test_elsewhere")
+        .classname("auth.other")
+        .flakiness_score(0.6)
+        .create(db)
+        .await;
+    let run = make_run(&web)
+        .ci_run_id("900")
+        .ci_run_attempt(1)
+        .create(db)
+        .await;
+    make_execution(&login, &run)
+        .status("failed")
+        .create(db)
+        .await;
+    let pipeline = make_pipeline().repo("acme/app").create(db).await;
+    make_job(&pipeline)
+        .name("unit")
+        .flakiness_score(0.6)
+        .create(db)
+        .await;
+    let other_pipeline = make_pipeline().repo("acme/other").create(db).await;
+    make_job(&other_pipeline)
+        .name("deploy")
+        .flakiness_score(0.6)
+        .create(db)
+        .await;
+}
+
+/// The six scoped reads a `Scope` answers, one per acceptance statement: the
+/// board, the headline counts, the search, the id lookup, the quarantine skip list
+/// and the CI run listing.
+#[derive(Debug, PartialEq)]
+struct SixReads {
+    /// The Tests leaderboard.
+    board: TestPage,
+    /// The Tests headline counts.
+    summary: SummaryOut,
+    /// The Tests search.
+    search: Vec<TestOut>,
+    /// The exact-match id lookup.
+    ids: Vec<i64>,
+    /// The quarantine skip list.
+    skips: Vec<QuarantineItem>,
+    /// The CI run's failing Tests and failed Jobs.
+    ci: CiRunFailuresOut,
+}
+
+/// Answers each read of [`SixReads`] over one `Scope`.
+async fn six_scoped_reads(db: &impl sea_orm::ConnectionTrait, scope: &Scope) -> SixReads {
+    SixReads {
+        board: list_tests(
+            db,
+            scope,
+            TestListFilters::default(),
+            options(|_| {}),
+            &settings(),
+        )
+        .await
+        .expect("the board"),
+        summary: summary(db, scope, &settings()).await.expect("the summary"),
+        search: search_tests(db, scope, "test_", &settings(), 20)
+            .await
+            .expect("the search"),
+        ids: find_test_ids(db, scope, "test_login", Some("auth.login"))
+            .await
+            .expect("the id lookup"),
+        skips: quarantine_list(db, scope).await.expect("the skip list"),
+        ci: ci_run_failures(db, scope, &run_id("900"), None, &settings(), 10)
+            .await
+            .expect("the CI run listing"),
+    }
+}
+
+/// The mixed-case proof that the `Scope` constructor is the one normalizer: a scope
+/// built from ` Acme/App ` and ` Web ` answers every scoped read with the stored
+/// lowercase rows, because no door can hand a read an un-normalized name.
+#[tokio::test]
+async fn a_mixed_case_scope_answers_every_scoped_read() {
+    let db = TestDb::new().await.expect("a test database");
+    seed_the_mixed_case_rows(&db).await;
+    let mixed = Scope::new(Some(" Acme/App ".to_owned()), Some(" Web ".to_owned()))
+        .expect("a mixed-case scope");
+    let plain = Scope::new(Some("acme/app".to_owned()), Some("web".to_owned()))
+        .expect("the normalized twin");
+
+    let stored = six_scoped_reads(db.connection(), &mixed).await;
+    assert_eq!(
+        stored,
+        six_scoped_reads(db.connection(), &plain).await,
+        "the mixed-case scope answers every scoped read as the normalized spelling does"
+    );
+    assert_eq!(
+        (
+            stored.board.total,
+            stored.summary.total_tests,
+            stored.search.len(),
+            stored.ids.len(),
+            stored.skips.len(),
+            stored.ci.failures.len(),
+        ),
+        (2, 2, 2, 1, 1, 1),
+        "none of the six answers is the empty page an un-normalized name gets: {stored:?}"
+    );
+
+    // A Repo-only scope is the shape every Job read takes and names no Project, so
+    // `for_repo` is the one construction a Jobs board needs.
+    let mixed_jobs = list_jobs_scoped(
+        db.connection(),
+        &repo_scope(" Acme/App "),
+        JobListFilters::default(),
+        options(|_| {}),
+        &settings(),
+    )
+    .await
+    .expect("the mixed-case Jobs board");
+    let plain_jobs = list_jobs_scoped(
+        db.connection(),
+        &repo_scope("acme/app"),
+        JobListFilters::default(),
+        options(|_| {}),
+        &settings(),
+    )
+    .await
+    .expect("the normalized Jobs board");
+    assert_eq!(
+        mixed_jobs.total, 1,
+        "the Repo-only scope retrieves the stored Job and not the decoy's: {mixed_jobs:?}"
+    );
+    assert_eq!(
+        mixed_jobs, plain_jobs,
+        "the Jobs board answers the same page"
+    );
 }
 
 /// Runs the processor until the queue is empty.
@@ -1155,7 +1342,7 @@ async fn a_report_status_this_server_does_not_write_counts_as_none_of_the_three(
         .await;
     let listing = ci_run_failures(
         db.connection(),
-        "acme/app",
+        &repo_scope("acme/app"),
         &run_id("700"),
         None,
         &settings(),
@@ -1216,7 +1403,7 @@ async fn a_nextest_flaky_fail_is_a_proven_flake_in_its_ci_run() {
 
     let listing = ci_run_failures(
         db.connection(),
-        "acme/app",
+        &repo_scope("acme/app"),
         &run_id("38994487107"),
         None,
         &settings(),
@@ -1275,7 +1462,7 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         .await
         .expect("the summary");
     assert_eq!(counted.executions_30d, 3);
-    let jobs = job_summary(db.connection(), None, &settings())
+    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
         .await
         .expect("the job summary");
     assert_eq!(jobs.job_executions_30d, 2);
@@ -1293,7 +1480,7 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         .await
         .expect("the summary still answers");
     assert_eq!(counted.total_tests, 1);
-    let jobs = job_summary(db.connection(), None, &settings())
+    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
         .await
         .expect("the job summary still answers");
     assert_eq!(jobs.total_jobs, 1);
@@ -1341,6 +1528,35 @@ async fn an_unknown_test_has_no_detail() {
     );
 }
 
+/// A Repo name only a row written by something other than intake can hold, so
+/// the detail reports the stored value instead of building a `Scope` around it.
+#[tokio::test]
+async fn a_stored_repo_name_the_identity_rule_refuses_is_reported() {
+    let db = TestDb::new().await.expect("a test database");
+    // The fixture writes the name as given, which is how a hand-written row holds
+    // a name this version never wrote.
+    let project = make_project().repo("not a repo name").create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_login")
+        .create(&db)
+        .await;
+
+    let refused = get_test(db.connection(), i64::from(test.id), &settings(), 60)
+        .await
+        .expect_err("the stored Repo name is not a lowercase owner/name");
+
+    assert!(
+        matches!(
+            &refused,
+            DbError::UnusableStoredValue { column, what, detail }
+                if *column == "name"
+                    && *what == "a lowercase owner/name"
+                    && detail.contains("got 'not a repo name'")
+        ),
+        "a stored Repo name outside the rule is reported, got {refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_execution_with_no_ci_job_id_names_no_job() {
     // A Runner that sends an empty `ci_job_id` stores the empty string on its Run,
@@ -1377,7 +1593,7 @@ async fn job_listings_of_an_empty_database_answer_empty_pages() {
     .expect("the page");
     assert_eq!(page.total, 0);
     assert_eq!(page.items, Vec::new());
-    let jobs = job_summary(db.connection(), Some("acme/none"), &settings())
+    let jobs = job_summary(db.connection(), &repo_scope("acme/none"), &settings())
         .await
         .expect("the summary");
     assert_eq!(jobs.total_jobs, 0);
@@ -1591,7 +1807,7 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
         .create(&db)
         .await;
     make_job(&pipeline).name("c").create(&db).await;
-    let jobs = job_summary(db.connection(), None, &settings())
+    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
         .await
         .expect("the job summary");
     assert_eq!(
@@ -1649,5 +1865,141 @@ async fn the_summary_counts_each_tier_from_the_stored_state() {
         ),
         (5, 2, 3, 1, 4),
         "each tier counts its own Tests and the Runs count the whole scope"
+    );
+}
+
+/// A scope whose Project is `None` means the whole Repo, which is the one spelling
+/// the quarantine door never sends: it spells its `default` fallback itself.
+#[tokio::test]
+async fn a_repo_only_quarantine_scope_lists_every_project_of_the_repo() {
+    let db = TestDb::new().await.expect("a test database");
+    let backend = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let frontend = make_project()
+        .repo("acme/app")
+        .project("frontend")
+        .create(&db)
+        .await;
+    let elsewhere = make_project()
+        .repo("acme/other")
+        .project("backend")
+        .create(&db)
+        .await;
+    for (project, name) in [
+        (&backend, "login"),
+        (&frontend, "upload"),
+        (&elsewhere, "elsewhere"),
+    ] {
+        make_test_case(project)
+            .name(name)
+            .quarantined()
+            .create(&db)
+            .await;
+    }
+    // The same Project holds a Test nobody quarantined, so it must not appear.
+    make_test_case(&backend).name("steady").create(&db).await;
+
+    let whole_repo = quarantine_list(db.connection(), &repo_scope("acme/app"))
+        .await
+        .expect("the whole-Repo listing");
+    let names: Vec<&str> = whole_repo.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["login", "upload"],
+        "a scope that names no Project lists the whole Repo, in its own order"
+    );
+
+    let one_project = quarantine_list(
+        db.connection(),
+        &Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned())).expect("a scope"),
+    )
+    .await
+    .expect("the Project listing");
+    let names: Vec<&str> = one_project.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["login"], "naming a Project narrows to that Project");
+}
+
+/// The Job descriptor names no Project column, so a scope that also names one
+/// binds nothing beyond its Repo: no `p.name` condition reaches a Jobs statement,
+/// where `p` is the pipelines table.
+#[tokio::test]
+async fn a_project_a_job_scope_names_binds_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let pipeline = make_pipeline()
+        .repo("acme/app")
+        .name("ci.yml")
+        .create(&db)
+        .await;
+    make_job(&pipeline).name("test").create(&db).await;
+    // A Pipeline in another Repo, so a mis-bound statement is visible.
+    let other = make_pipeline()
+        .repo("acme/other")
+        .name("release.yml")
+        .create(&db)
+        .await;
+    make_job(&other).name("deploy").create(&db).await;
+
+    let repo_only = job_summary(db.connection(), &repo_scope("acme/app"), &settings())
+        .await
+        .expect("the Repo-only summary");
+    assert_eq!(repo_only.total_jobs, 1);
+    assert_eq!(repo_only.pipelines, ["ci.yml"]);
+    let named_project = job_summary(
+        db.connection(),
+        &Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned())).expect("a scope"),
+        &settings(),
+    )
+    .await
+    .expect("the summary of a scope that also names a Project");
+    assert_eq!(
+        named_project, repo_only,
+        "a Project binds nothing for a Job read, so the answers are the same"
+    );
+}
+
+/// A scope that names no Repo names no CI run and no Job link either: each read
+/// answers what an unknown name does, not an unscoped scan of every Repo.
+#[tokio::test]
+async fn a_scope_with_no_repo_names_no_ci_run_and_no_job_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let pipeline = make_pipeline()
+        .repo("acme/app")
+        .name("ci.yml")
+        .create(&db)
+        .await;
+    let job = make_job(&pipeline).name("test").create(&db).await;
+    make_job_execution(&job).ci_job_id("J-1").create(&db).await;
+    let ci_job_ids = BTreeSet::from(["J-1".to_owned()]);
+    assert_eq!(
+        test_job_links(db.connection(), &repo_scope("acme/app"), &ci_job_ids)
+            .await
+            .expect("the links")
+            .len(),
+        1,
+        "the named Repo holds the link"
+    );
+    assert!(
+        test_job_links(db.connection(), &Scope::default(), &ci_job_ids)
+            .await
+            .expect("the unscoped links")
+            .is_empty(),
+        "a scope with no Repo names no Job link"
+    );
+
+    let missing = ci_run_failures(
+        db.connection(),
+        &Scope::default(),
+        &run_id("1"),
+        None,
+        &settings(),
+        10,
+    )
+    .await;
+    assert!(
+        matches!(&missing, Err(ReadError::NotFound(reason)) if reason == "Repo not found"),
+        "a scope with no Repo answers the same refusal an unknown name does: {missing:?}"
     );
 }

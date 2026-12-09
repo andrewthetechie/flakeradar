@@ -66,6 +66,15 @@ pub(crate) struct Entity {
     /// The column an exact-name lookup narrows by: a Test's classname, a Job's
     /// Pipeline name.
     pub(crate) lookup_column: &'static str,
+    /// The column a [`crate::reads::Scope`]'s Repo name binds against.
+    pub(crate) scope_repo: &'static str,
+    /// The column a [`crate::reads::Scope`]'s Project name binds against, or
+    /// `None` when the entity's statements have no Project to narrow.
+    ///
+    /// A Jobs statement names no Project: its `p` is the **pipelines** table, so
+    /// a Project bind must never be generated for a Job, and the descriptor is
+    /// where that is stated.
+    pub(crate) scope_project: Option<&'static str>,
     /// How the entity's queries are named in the error a statement that
     /// answered nothing gives: nothing for a Test, `job ` for a Job.
     pub(crate) prefix: &'static str,
@@ -129,6 +138,8 @@ const TEST: Entity = Entity {
     issue_column: "t.github_issue_number",
     search: test_search,
     lookup_column: "t.classname",
+    scope_repo: "r.name",
+    scope_project: Some("p.name"),
     prefix: "",
     provider_only: false,
     quarantine: Some(&[
@@ -165,6 +176,8 @@ const JOB: Entity = Entity {
     issue_column: "j.github_issue_number",
     search: job_search,
     lookup_column: "p.name",
+    scope_repo: "r.name",
+    scope_project: None,
     prefix: "job ",
     provider_only: true,
     quarantine: None,

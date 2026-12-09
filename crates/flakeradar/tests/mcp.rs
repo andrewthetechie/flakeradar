@@ -712,6 +712,21 @@ async fn list_repos_and_projects() {
     .await;
 }
 
+/// `list_projects` builds its scope through the shared helper, so a name the
+/// identity rules refuse answers the rules' own sentence, as `normalize_repo` did.
+#[tokio::test]
+async fn list_projects_answers_the_identity_rule_for_a_bad_repo_name() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db);
+    refused(
+        &app,
+        "list_projects",
+        json!({"repo": "acme"}),
+        "repo must look like 'owner/name', got 'acme'",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn top_flaky_tests_lists_worst_first() {
     let db = TestDb::new().await.expect("a test database is available");
@@ -1255,6 +1270,63 @@ async fn search_jobs_matches_a_name_and_a_pipeline() {
     assert_eq!(found, ["e2e (ubuntu-latest)", "test"]);
 }
 
+/// The two Jobs doors build their scope through the shared helper, so a mixed-case
+/// Repo reaches the same rows and a bad name answers the identity rule's own
+/// sentence, as it did when each called `normalize_repo` itself.
+#[tokio::test]
+async fn the_jobs_tools_read_a_mixed_case_repo_and_refuse_a_bad_name() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db);
+    let _ = seed_jobs(&db).await;
+    let plain = call(
+        &app,
+        "search_jobs",
+        json!({"repo": "acme/app", "query": "e2e"}),
+    )
+    .await;
+    let mixed = call(
+        &app,
+        "search_jobs",
+        json!({"repo": "ACME/App", "query": "e2e"}),
+    )
+    .await;
+    assert_eq!(
+        names(&mixed),
+        names(&plain),
+        "a mixed-case Repo answers the same Jobs"
+    );
+    assert_eq!(names(&mixed), ["e2e (ubuntu-latest)"]);
+    for (tool, arguments) in [
+        ("search_jobs", json!({"repo": "acme", "query": "e2e"})),
+        ("get_job", json!({"repo": "acme", "name": "test"})),
+    ] {
+        refused(
+            &app,
+            tool,
+            arguments,
+            "repo must look like 'owner/name', got 'acme'",
+        )
+        .await;
+    }
+    // The lookup context names the normalized Repo, as it did before.
+    refused(
+        &app,
+        "get_job",
+        json!({"repo": "ACME/App", "name": "nope"}),
+        "No job named 'nope' in acme/app.",
+    )
+    .await;
+    // `get_test` takes the whole Scope now, and its refusal still reads the
+    // Project the tool defaults to when the caller names none.
+    refused(
+        &app,
+        "get_test",
+        json!({"repo": "acme/app", "name": "nope"}),
+        "No test named 'nope' in acme/app / default.",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn get_job_by_id_and_by_name_with_explained_failures() {
     let db = TestDb::new().await.expect("a test database is available");
@@ -1514,6 +1586,21 @@ async fn ci_run_failures_refuses_what_it_cannot_read() {
     )
     .await;
     assert_eq!(bad_repo["isError"], true);
+}
+
+/// The tool builds its scope through the shared helper, so a name the identity
+/// rules refuse answers the rules' own sentence, as `normalize_repo` did.
+#[tokio::test]
+async fn ci_run_failures_answers_the_identity_rule_for_a_bad_repo_name() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db);
+    refused(
+        &app,
+        "ci_run_failures",
+        json!({"repo": "acme", "ci_run_id": "100"}),
+        "repo must look like 'owner/name', got 'acme'",
+    )
+    .await;
 }
 
 #[tokio::test]

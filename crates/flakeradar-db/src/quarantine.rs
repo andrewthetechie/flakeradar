@@ -14,39 +14,39 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar_core::dto::QuarantineItem;
+use flakeradar_core::{dto::QuarantineItem, model::EntityKind};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, Value};
 
+use crate::entity::entity;
 use crate::error::DbError;
-use crate::sql::{fingerprint, get, id, optional_timestamp, rows};
+use crate::reads::{Scope, apply_scope};
+use crate::sql::{Binds, fingerprint, get, id, optional_timestamp, rows};
 
 /// For test runners: the quarantined Tests to skip in one Repo and Project.
+///
+/// The scope's `None` Project means the whole Repo, which the REST door never
+/// sends: it spells its `default` fallback itself.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
 pub async fn quarantine_list(
     db: &impl ConnectionTrait,
-    repo: &str,
-    project: &str,
+    scope: &Scope,
 ) -> Result<Vec<QuarantineItem>, DbError> {
-    let sql = "SELECT t.* FROM test_cases t \
+    let mut filter = Binds::new();
+    filter.raw("t.quarantined");
+    apply_scope(scope, entity(EntityKind::Test), &mut filter);
+    let sql = format!(
+        "SELECT t.* FROM test_cases t \
            JOIN projects p ON p.id = t.project_id \
-           JOIN repos r ON r.id = p.repo_id \
-          WHERE r.name = $1 AND p.name = $2 AND t.quarantined \
-          ORDER BY t.name, t.id";
+           JOIN repos r ON r.id = p.repo_id{} \
+          ORDER BY t.name, t.id",
+        filter.suffix()
+    );
     let mut items = Vec::new();
-    for row in rows(
-        db,
-        sql,
-        vec![
-            Value::from(repo.to_owned()),
-            Value::from(project.to_owned()),
-        ],
-    )
-    .await?
-    {
+    for row in rows(db, sql, filter.into_values()).await? {
         items.push(QuarantineItem {
             suite: get(&row, "suite")?,
             classname: get(&row, "classname")?,

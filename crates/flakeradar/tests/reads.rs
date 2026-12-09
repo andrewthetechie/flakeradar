@@ -2087,6 +2087,72 @@ async fn a_scope_that_fails_its_length_rule_is_a_422() {
     assert_eq!(reply.json()["detail"][0]["loc"], json!(["query", "file"]));
 }
 
+/// One authenticated `GET /api/quarantine`, as the runner sends it.
+async fn quarantine_get(app: &axum::Router, uri: &str) -> Reply {
+    request_with_headers(app, axum::http::Method::GET, uri, &[("X-API-Key", AUTH)]).await
+}
+
+/// The names a quarantine listing answers, in the order it lists them.
+fn quarantined_names(reply: &Reply) -> Vec<String> {
+    reply
+        .json()
+        .as_array()
+        .expect("the skip list is a list")
+        .iter()
+        .map(|item| item["name"].as_str().expect("a name").to_owned())
+        .collect()
+}
+
+/// The quarantine door spells its own `default` Project, so an omitted, an empty
+/// and a whitespace-only `?project=` all name that one Project — never the whole
+/// Repo a scope with no Project would name, and never a 422.
+#[tokio::test]
+async fn the_quarantine_list_falls_back_to_the_default_project() {
+    let db = TestDb::new().await.expect("a test database");
+    let default = make_project().repo("acme/app").create(&db).await;
+    let frontend = make_project()
+        .repo("acme/app")
+        .project("frontend")
+        .create(&db)
+        .await;
+    make_test_case(&default)
+        .name("renders")
+        .quarantined()
+        .create(&db)
+        .await;
+    make_test_case(&frontend)
+        .name("uploads")
+        .quarantined()
+        .create(&db)
+        .await;
+
+    let app = token_app(&db);
+    let omitted = quarantine_get(&app, "/api/quarantine?repo=acme/app").await;
+    assert_eq!(omitted.status, 200);
+    assert_eq!(
+        quarantined_names(&omitted),
+        ["renders"],
+        "an omitted `?project=` means the `default` Project alone"
+    );
+    for suffix in ["project=", "project=%20%20"] {
+        let path = format!("/api/quarantine?repo=acme/app&{suffix}");
+        let reply = quarantine_get(&app, &path).await;
+        assert_eq!(reply.status, 200, "a blank Project is not a 422: {path}");
+        assert_eq!(
+            reply.json(),
+            omitted.json(),
+            "a blank Project answers the omitted one's rows: {path}"
+        );
+    }
+    assert_eq!(
+        quarantined_names(
+            &quarantine_get(&app, "/api/quarantine?repo=acme/app&project=frontend").await
+        ),
+        ["uploads"],
+        "naming the other Project narrows the list, so the fallback really is one Project"
+    );
+}
+
 #[tokio::test]
 async fn a_failed_read_query_answers_the_plain_text_500() {
     let db = TestDb::new().await.expect("a test database");

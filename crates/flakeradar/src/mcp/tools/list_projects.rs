@@ -10,10 +10,11 @@ use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use flakeradar_core::identity::normalize_repo;
 use flakeradar_db::reads;
 
-use crate::mcp::{BoxFuture, McpServer, ToolAnswer, ToolFailure, ToolResult, parse, read_only};
+use crate::mcp::{
+    BoxFuture, McpServer, ToolAnswer, ToolFailure, ToolResult, parse, read_only, scope,
+};
 
 /// The tool's name on the wire.
 pub(super) const NAME: &str = "list_projects";
@@ -63,7 +64,8 @@ pub(super) fn annotations() -> ToolAnnotations {
 pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolResult> {
     Box::pin(async move {
         let ListProjectsArgs { repo } = parse(arguments)?;
-        let name = normalize_repo(&repo)?;
+        let scope = scope(&repo, None)?;
+        let name = scope.repo().unwrap_or_default();
         for found in reads::list_repos(server.pool()).await? {
             if found.name == name {
                 return ToolAnswer::shaped(LISTS, &found.projects);
