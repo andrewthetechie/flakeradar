@@ -11,7 +11,10 @@
 //! [`set_decision`] is the one write both decisions go through. It reads the row,
 //! stores the columns its [`DecisionKind`] names, and answers the stored row in
 //! that entity's own response shape, so a route serves what its `utoipa` path
-//! documents without naming a column.
+//! documents without naming a column. [`clear_expired`] is the one lapse both
+//! decisions go through: it runs the clear each decision states and answers every
+//! cleared row in one shape, so the retention loop logs either decision the same
+//! way.
 //!
 //! Which body must carry a day count is each body's own reader rule: an
 //! acknowledgement always does, a quarantine may carry none. Each [`Decision`]
@@ -55,6 +58,23 @@ impl DecisionKind {
             Self::Acknowledge => "acknowledge",
         }
     }
+}
+
+/// One row [`clear_expired`] cleared, named for the caller that logs it.
+///
+/// Both decisions answer this one row, so the lapse of a quarantine and that of an
+/// acknowledgement are logged from the same fields: the entity the row belongs to,
+/// its id and its name. A row is named rather than returned as a tuple, because
+/// the two decisions live on different tables and only the entity says which one
+/// a log line names.
+#[derive(Debug, Clone)]
+pub struct ExpiredDecision {
+    /// Whether the cleared row was a Test or a Job.
+    pub entity: EntityKind,
+    /// The cleared row's id.
+    pub id: i32,
+    /// The cleared row's name.
+    pub name: String,
 }
 
 /// The columns the decision stores, in the order a decision binds its values.
@@ -256,6 +276,31 @@ pub async fn set_decision(
         EntityOut::Test(test) => DecisionOut::Test(test),
         EntityOut::Job(job) => DecisionOut::Job(job),
     }))
+}
+
+/// Clears every decision of one kind whose human-set expiry has passed, all in
+/// this round, and answers the rows it cleared.
+///
+/// This is the one decision lapse, the counterpart of [`set_decision`]: each
+/// decision states its own clear, so a quarantine runs the Test's always-run
+/// `UPDATE ... RETURNING` and an acknowledgement the guarded per-table probe over
+/// both scored tables. Both answer the same [`ExpiredDecision`] row, so one caller
+/// logs and counts either decision without naming a table or a column.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn clear_expired(
+    db: &impl ConnectionTrait,
+    which: DecisionKind,
+    now: DateTimeWithTimeZone,
+) -> Result<Vec<ExpiredDecision>, DbError> {
+    match which {
+        DecisionKind::Quarantine => crate::quarantine::clear_expired_quarantines(db, now).await,
+        DecisionKind::Acknowledge => {
+            crate::acknowledge::clear_expired_acknowledgements(db, now).await
+        }
+    }
 }
 
 /// The parts of a request body the one conversion reads.

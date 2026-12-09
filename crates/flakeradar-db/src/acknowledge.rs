@@ -6,14 +6,15 @@
 //! the one conversion in the workspace — and writes it through
 //! [`crate::decision::set_decision`], the one decision write; the pair is the
 //! descriptor's own columns, which `crate::entity` states. The retention
-//! loop clears the same pair through [`clear_expired_acknowledgements`] when the
-//! expiry passes. An acknowledged row still lists
+//! loop clears the same pair through [`crate::decision::clear_expired`], whose
+//! lapse rule this module's clear states, when the expiry passes. An acknowledged
+//! row still lists
 //! in the leaderboard until the expiry clears, so the decision is reversible by
 //! waiting or by a new request.
 //!
 //! The rules live here, once for both targets: `live_condition` and
-//! `lapsed_condition` state when an acknowledgement counts, and
-//! [`clear_expired_acknowledgements`] states the lapse rule the retention loop's
+//! `lapsed_condition` state when an acknowledgement counts, and the clear the
+//! lapse path reaches states the lapse rule the retention loop's
 //! prune consumes — the same arrangement `crate::quarantine` keeps for a
 //! quarantine. The listings and the filing gate call the condition instead of
 //! spelling the comparison, so no statement can drift from the others.
@@ -28,6 +29,7 @@ use flakeradar_core::model::EntityKind;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, Value};
 
+use crate::decision::ExpiredDecision;
 use crate::entity::entity;
 use crate::error::DbError;
 use crate::sql::{Fragment, get, one, rows};
@@ -58,20 +60,6 @@ pub(crate) fn lapsed_condition(alias: &str, now: DateTimeWithTimeZone) -> Fragme
     fragment
 }
 
-/// One acknowledgement the lapse cleared.
-///
-/// A named row, so the caller states which entity it is logging rather than
-/// reading a table name out of a tuple.
-#[derive(Debug, Clone)]
-pub struct ExpiredAcknowledgement {
-    /// Whether the cleared row was a Test or a Job.
-    pub kind: EntityKind,
-    /// The cleared row's id.
-    pub id: i32,
-    /// The cleared row's name.
-    pub name: String,
-}
-
 /// Clears every acknowledgement whose human-set end has passed, all in this round.
 ///
 /// This is the one place the lapse rule is stated: a row whose expiry passed loses
@@ -82,13 +70,16 @@ pub struct ExpiredAcknowledgement {
 /// so a round with nothing due sends no `UPDATE` at all. The caller logs each
 /// cleared row it returns, which is where the operator-facing line stays.
 ///
+/// Reached through [`crate::decision::clear_expired`], the one lapse path, which is
+/// what names this clear's decision; nothing else calls it directly.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
-pub async fn clear_expired_acknowledgements(
+pub(crate) async fn clear_expired_acknowledgements(
     db: &impl ConnectionTrait,
     now: DateTimeWithTimeZone,
-) -> Result<Vec<ExpiredAcknowledgement>, DbError> {
+) -> Result<Vec<ExpiredDecision>, DbError> {
     let mut cleared = Vec::new();
     for kind in [EntityKind::Test, EntityKind::Job] {
         let table = entity(kind).table;
@@ -112,8 +103,8 @@ pub async fn clear_expired_acknowledgements(
         )
         .await?;
         for row in &expired {
-            cleared.push(ExpiredAcknowledgement {
-                kind,
+            cleared.push(ExpiredDecision {
+                entity: kind,
                 id: get(row, "id")?,
                 name: get(row, "name")?,
             });

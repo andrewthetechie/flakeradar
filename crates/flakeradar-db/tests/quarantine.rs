@@ -1,5 +1,5 @@
 //! Quarantine: the decision a request body describes, and what the shared write
-//! and this module's lapse rule store for it against a real database.
+//! and the shared lapse path store for it against a real database.
 //!
 //! The clock is injected, so the expiry the write computes is a value the test
 //! states rather than one it waits for. The lapse test and the refusal test pin
@@ -30,9 +30,8 @@ use flakeradar_core::{
 };
 use flakeradar_db::{
     DbError,
-    decision::{Decision, DecisionKind, DecisionOut, decision, set_decision},
+    decision::{Decision, DecisionKind, DecisionOut, clear_expired, decision, set_decision},
     entities::{jobs, test_cases},
-    quarantine::clear_expired_quarantines,
     reads::ReadSettings,
 };
 use flakeradar_test_support::{
@@ -278,11 +277,25 @@ async fn an_expired_quarantine_leaves_exactly_what_a_release_leaves() {
     .await;
     write_and_drop(&db, lapsed.id, quarantine).await;
 
-    let cleared = clear_expired_quarantines(db.connection(), at() + TimeDelta::days(10))
-        .await
-        .expect("the lapse rule runs");
+    let cleared = clear_expired(
+        db.connection(),
+        DecisionKind::Quarantine,
+        at() + TimeDelta::days(10),
+    )
+    .await
+    .expect("the lapse rule runs");
 
-    assert_eq!(cleared, vec![(lapsed.id, "test_lapsed".to_owned())]);
+    // The lapse answers the shared named row, not a tuple: the entity it cleared,
+    // which for a quarantine is always the Test, beside the id and name.
+    let named: Vec<(EntityKind, i32, &str)> = cleared
+        .iter()
+        .map(|row| (row.entity, row.id, row.name.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        vec![(EntityKind::Test, lapsed.id, "test_lapsed")],
+        "the lapse names the Test it cleared: {cleared:?}"
+    );
     let after_release = test_cases::Entity::find_by_id(released.id)
         .one(db.connection())
         .await
