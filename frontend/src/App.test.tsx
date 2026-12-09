@@ -238,6 +238,17 @@ function ciRunBody(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
+/** The CI run view's reads, answering the failures endpoint with these report counts. */
+function stubCiRunLoad(reports: { pending: number; processed: number; failed: number }): string[] {
+  return stubOrdered([
+    ["/api/ci-runs/", () => json(ciRunBody({ reports }))],
+    ["/api/repos", () => json([])],
+    ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ["/api/tests", () => json({ items: [], total: 0, page: 1, page_size: 50 })],
+    ["/api/summary", () => json(testsSummary)],
+  ]);
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -414,6 +425,137 @@ describe("App", () => {
     // and the bundle load issues no failures request either.
     expect(screen.queryByText("Flakiness leaderboard")).not.toBeInTheDocument();
     expect(urls.some((u) => u.startsWith("/api/ci-runs/"))).toBe(false);
+  });
+
+  it("polls the CI run view every 5 s while its reports are still landing", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 2, processed: 1, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    // Only the App's bundle load reads the repos list, so it counts the App's
+    // own re-reads; CiRunView's duplicate load is not part of this Task.
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(appReads()).toBe(2);
+  });
+
+  it("never arms the CI run poll once every report is processed", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 0, processed: 2, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    // Short of the 30 s poll, so the only timer that could re-read is the 5 s one.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(appReads()).toBe(1);
+  });
+
+  it("keeps polling every 5 s for as long as CI run reports are pending", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 1, processed: 1, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    // One act per round: the timer is armed from the answer, so React has to
+    // re-render before the next timer exists.
+    for (let round = 0; round < 3; round++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+    }
+    // t=0, 5 s, 10 s, 15 s
+    expect(appReads()).toBe(4);
+  });
+
+  it("does not poll the leaderboard with a stale CI run answer", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 2, processed: 1, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    // Forward to the leaderboard, where the CI run answer stays in App state.
+    act(() => {
+      window.history.pushState(null, "", "/?repo=a%2Fb");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {});
+    const leaderboardReads = () => urls.filter((u) => u.startsWith("/api/tests")).length;
+    const afterSwitch = leaderboardReads();
+    expect(afterSwitch).toBeGreaterThan(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(leaderboardReads()).toBe(afterSwitch);
+  });
+
+  it("never stacks CI run poll timers on a slow answer", async () => {
+    vi.useFakeTimers();
+    let holdRepos = false;
+    let finishRepos: (response: Response) => void = () => {};
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
+        if (url.startsWith("/api/ci-runs/")) {
+          return json(ciRunBody({ reports: { pending: 2, processed: 1, failed: 0 } }));
+        }
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        if (url.startsWith("/api/repos") && holdRepos) {
+          return new Promise<Response>((resolve) => {
+            finishRepos = resolve;
+          });
+        }
+        if (url.startsWith("/api/repos")) return json([]);
+        return json({});
+      }),
+    );
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    // The answer arms the timer; the re-read it causes never settles.
+    holdRepos = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(appReads()).toBe(2);
+
+    // No second timer exists while that answer is outstanding.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(appReads()).toBe(2);
+
+    // The answer lands, and exactly one timer re-arms.
+    await act(async () => {
+      finishRepos(new Response(JSON.stringify([])));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(appReads()).toBe(3);
   });
 
   it("opens the CI run view from the header input", async () => {

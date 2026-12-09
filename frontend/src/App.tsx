@@ -44,10 +44,18 @@ import {
   useViewState,
   type ViewState,
 } from "./urlState";
-import { loadJobHistory, loadTestHistory, loadViewBundle, type ViewBundle } from "./viewData";
+import {
+  loadJobHistory,
+  loadTestHistory,
+  loadViewBundle,
+  type CiRunLoad,
+  type ViewBundle,
+} from "./viewData";
 import { APP_VERSION } from "./version";
 
 const REFRESH_MS = 30_000;
+/** While reports are still landing, the App asks again this often (issue #26). */
+const CI_RUN_POLL_MS = 5_000;
 
 export default function App() {
   const [view, setView] = useViewState();
@@ -57,6 +65,10 @@ export default function App() {
   const [queue, setQueue] = useState<ReportSummary | null>(null);
   const [page, setPage] = useState<TestPage | null>(null);
   const [jobPage, setJobPage] = useState<JobPage | null>(null);
+  // The CI run arm of the current bundle, kept for one reader: the pending
+  // reports poll below, which arms from the answer rather than from a clock of
+  // its own. CiRunView does not read it yet.
+  const [ciRun, setCiRun] = useState<CiRunLoad | null>(null);
   // The dashboard's one error surface: the guarded loads and the confirmed
   // decisions mirror their own writes into it, so no single writer knows what
   // is showing. Every write therefore goes through.
@@ -93,10 +105,10 @@ export default function App() {
 
   const list = useListLoad<ViewBundle>(load, {
     onData: (bundle) => {
-      // Every view's header data. The CI run bundle also answers its `run` arm,
-      // which is deliberately unread here for now: CiRunView still loads the run
-      // itself, so the failures endpoint is answered twice per refresh and this
-      // arm goes into service when that duplicate load is removed.
+      // Every view's header data. The CI run bundle's `run` arm is read here for
+      // its report counts alone, which is what arms the poll below; CiRunView
+      // still loads the run itself, so the failures endpoint is answered twice
+      // per refresh until that duplicate load is removed.
       setRepos(bundle.repos);
       setQueue(bundle.queue);
       if (bundle.kind === "tests") {
@@ -105,6 +117,8 @@ export default function App() {
       } else if (bundle.kind === "jobs") {
         setJobSummary(bundle.jobSummary);
         setJobPage(bundle.jobPage);
+      } else {
+        setCiRun(bundle.run);
       }
     },
     onErrorChange: setError,
@@ -125,6 +139,19 @@ export default function App() {
     const timer = setInterval(() => void refresh(), REFRESH_MS);
     return () => clearInterval(timer);
   }, [refresh]);
+
+  // Reports still landing on the CI run view (issue #26): re-read after 5 s. The
+  // timer is armed from the answer itself — keyed on the bundle's `run` arm, not
+  // on a settle counter — so nothing re-arms until an answer has landed, and a
+  // slow or failing answer cannot stack timers. Gated on the current view, so a
+  // stale CI-run answer never polls the leaderboard.
+  useEffect(() => {
+    if (kind !== "ci-run" || ciRun?.state !== "data" || ciRun.failures.reports.pending <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => void refresh(), CI_RUN_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [kind, ciRun, refresh]);
 
   // The drawers' histories, one guarded load each at effect guard lifetime:
   // every run gets a guard of its own, cancelled when the drawer closes or the
