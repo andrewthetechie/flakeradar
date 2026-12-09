@@ -1,5 +1,5 @@
 //! The one decision suite: the cases both entities share, driven through the shared
-//! interface against a real database.
+//! interface against a real database, and the conversions that feed it.
 //!
 //! Every case here reaches a stored row the same way a route does — through
 //! [`set_decision`] for the write and [`clear_expired`] for the lapse a maintenance
@@ -14,14 +14,21 @@
 //! (ADR 0011, `docs/adr/0011-quarantine-gate-mode.md`, is what keeps it one stored
 //! boolean per Test).
 //!
+//! Both decisions enter through the one conversion, so this file owns both bodies:
+//! what each becomes, the day count an acknowledge body requires and refuses to
+//! invent, and the one value the two bodies agree on. The same write's HTTP pins stay
+//! where they are — `quarantine_toggles_and_lists_one_project` and
+//! `acknowledge_sets_and_clears_one_test` in `crates/flakeradar/tests/reads.rs`, and
+//! `acknowledge_sets_and_clears_one_job` in `crates/flakeradar/tests/jobs.rs` — which
+//! pin the body and status on the wire rather than the stored columns.
+//!
 //! The write's error contract is pinned from below here, where the HTTP suite cannot
 //! reach: a statement the database refuses is a [`DbError::Database`] and stores
 //! nothing, a read the database refuses is an error rather than a row that is
 //! gone, and a row the answer cannot map is reported rather than served.
 //!
-//! `tests/acknowledge.rs` still holds its own assertions, which it retires as its
-//! remaining pins move here; each test below names the pin it is now the merged
-//! home of.
+//! Each test below names the pin it is now the merged home of, from the two retired
+//! fixtures, `tests/quarantine.rs` and `tests/acknowledge.rs`.
 
 // Rust guideline compliant 2026-07-21
 
@@ -35,13 +42,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use flakeradar_core::{
-    dto::{JobOut, QuarantineIn, TestOut},
+    dto::{AcknowledgeIn, JobOut, QuarantineIn, TestOut},
     model::EntityKind,
 };
 use flakeradar_db::{
     DbError,
     decision::{
-        Decision, DecisionKind, DecisionOut, ExpiredDecision, clear_expired, decision, set_decision,
+        Decision, DecisionBody, DecisionKind, DecisionOut, ExpiredDecision, clear_expired,
+        decision, set_decision,
     },
     entities::{jobs, test_cases},
     reads::ReadSettings,
@@ -232,6 +240,138 @@ fn a_quarantine_body_becomes_its_quarantine() {
         Decision::Clear {
             kind: DecisionKind::Quarantine
         }
+    );
+}
+
+/// The conversion of an acknowledge body into the decision the write is handed: the
+/// reason and day count the person gave, the same decision when the body names no
+/// reason, and a withdrawal that clears even though it still carries both values —
+/// while reading no day count out of itself, which is what keeps the write from
+/// being handed an invented one.
+///
+/// The merged home of
+/// `tests/acknowledge.rs::an_acknowledged_body_becomes_its_acknowledge`,
+/// `tests/acknowledge.rs::an_acknowledged_body_without_a_reason_acknowledges_with_none`,
+/// `tests/acknowledge.rs::an_unacknowledged_body_clears`, and
+/// `tests/acknowledge.rs::an_unacknowledged_body_without_a_day_count_reads_no_day_count`.
+#[test]
+fn an_acknowledge_body_becomes_its_acknowledge() {
+    assert_eq!(
+        decision(AcknowledgeIn {
+            acknowledged: true,
+            reason: Some("owned until the fixture is fixed".to_owned()),
+            days: Some(7),
+        }),
+        Decision::SetAcknowledge {
+            reason: Some("owned until the fixture is fixed".to_owned()),
+            days: 7,
+        }
+    );
+    assert_eq!(
+        decision(AcknowledgeIn {
+            acknowledged: true,
+            reason: None,
+            days: Some(3),
+        }),
+        Decision::SetAcknowledge {
+            reason: None,
+            days: 3,
+        }
+    );
+    assert_eq!(
+        decision(AcknowledgeIn {
+            acknowledged: false,
+            reason: Some("stale".to_owned()),
+            days: Some(9),
+        }),
+        Decision::Clear {
+            kind: DecisionKind::Acknowledge
+        }
+    );
+
+    // A withdrawal names no day count, and the conversion reads none: the accessor
+    // answers `None` for the body itself, so the write is handed a clearing decision
+    // with nothing invented in it.
+    let withdrawn = AcknowledgeIn {
+        acknowledged: false,
+        reason: None,
+        days: None,
+    };
+    assert_eq!(withdrawn.expires_in_days(), None);
+    assert_eq!(
+        decision(withdrawn),
+        Decision::Clear {
+            kind: DecisionKind::Acknowledge
+        }
+    );
+}
+
+/// An acknowledged body that carries no day count cannot be sent: the reader requires
+/// one. A hand-built one is a reader bug, and the conversion refuses to invent a day
+/// count for it.
+///
+/// The merged home of
+/// `tests/acknowledge.rs::an_acknowledged_body_without_a_day_count_refuses_to_invent_one`.
+#[test]
+#[should_panic(expected = "an acknowledged body carries a day count")]
+fn an_acknowledged_body_without_a_day_count_refuses_to_invent_one() {
+    let body = AcknowledgeIn {
+        acknowledged: true,
+        reason: None,
+        days: None,
+    };
+    let _ignored = decision(body);
+}
+
+/// What a decision stores, apart from the kind that says whose write stores it.
+fn apart_from_kind(decision: &Decision) -> (Option<String>, Option<i64>) {
+    match decision {
+        Decision::SetQuarantine {
+            reason,
+            expires_in_days,
+        } => (reason.clone(), *expires_in_days),
+        Decision::SetAcknowledge { reason, days } => (reason.clone(), Some(*days)),
+        Decision::Clear { .. } => (None, None),
+    }
+}
+
+/// The one conversion answers one value: the same reason and day count arrive as the
+/// same decision whatever body carried them, and only `kind` says which write the
+/// value belongs to.
+///
+/// The merged home of
+/// `tests/acknowledge.rs::both_decision_bodies_become_one_decision_value`.
+#[test]
+fn both_decision_bodies_become_one_decision_value() {
+    let quarantined = decision(QuarantineIn {
+        quarantined: true,
+        reason: Some("runner pool flaky".to_owned()),
+        expires_in_days: Some(4),
+    });
+    let acknowledged = decision(AcknowledgeIn {
+        acknowledged: true,
+        reason: Some("runner pool flaky".to_owned()),
+        days: Some(4),
+    });
+    assert_eq!(
+        quarantined,
+        Decision::SetQuarantine {
+            reason: Some("runner pool flaky".to_owned()),
+            expires_in_days: Some(4),
+        }
+    );
+    assert_eq!(
+        acknowledged,
+        Decision::SetAcknowledge {
+            reason: Some("runner pool flaky".to_owned()),
+            days: 4,
+        }
+    );
+    assert_eq!(quarantined.kind(), DecisionKind::Quarantine);
+    assert_eq!(acknowledged.kind(), DecisionKind::Acknowledge);
+    assert_eq!(
+        apart_from_kind(&quarantined),
+        apart_from_kind(&acknowledged)
     );
 }
 
@@ -509,7 +649,12 @@ async fn a_clear_leaves_no_stored_value_for_either_decision() {
 
     for (kind, id) in [(EntityKind::Test, test.id), (EntityKind::Job, job.id)] {
         write_and_drop(&db, kind, id, acknowledge(Some("known, fix in #12"), 7)).await;
-        write_and_drop(&db, kind, id, clear(DecisionKind::Acknowledge)).await;
+        let answer = write(&db, kind, id, clear(DecisionKind::Acknowledge)).await;
+        assert_eq!(
+            answered_pair(&answer),
+            (None, None),
+            "the withdrawal answers the empty pair it stored, for {kind:?}"
+        );
     }
 
     let row = read_test(&db, test.id).await;
