@@ -12,12 +12,12 @@
 //! in the leaderboard until the expiry clears, so the decision is reversible by
 //! waiting or by a new request.
 //!
-//! The rules live here, once for both targets: `live_condition` and
-//! `lapsed_condition` state when an acknowledgement counts, and the clear the
-//! lapse path reaches states the lapse rule the retention loop's
-//! prune consumes — the same arrangement `crate::quarantine` keeps for a
-//! quarantine. The listings and the filing gate call the condition instead of
-//! spelling the comparison, so no statement can drift from the others.
+//! The mechanism lives in one place for both targets: `crate::decision` states how
+//! an acknowledgement's expiry takes effect, and the read filters and the filing
+//! gate build their clauses from that statement instead of spelling the comparison,
+//! so no statement can drift from the others. The clear the lapse path reaches states
+//! the lapse rule the retention loop's prune consumes — the same arrangement
+//! `crate::quarantine` keeps for a quarantine.
 //!
 //! The row is read and mapped through the shared entry points in `crate::reads`;
 //! the table the write updates is named by the descriptor in `crate::entity`,
@@ -32,33 +32,7 @@ use sea_orm::{ConnectionTrait, Value};
 use crate::decision::ExpiredDecision;
 use crate::entity::entity;
 use crate::error::DbError;
-use crate::sql::{Fragment, get, one, rows};
-
-/// The condition for a live acknowledgement, over the row aliased `alias`.
-///
-/// This is the one place the rule is stated: an acknowledgement is live while its
-/// expiry is in the future. The fragment carries the instant as its own value, so
-/// no caller has to know where the clause lands: a listing and a filing gate
-/// embed it at different positions and each gets its own placeholder.
-#[must_use]
-pub(crate) fn live_condition(alias: &str, now: DateTimeWithTimeZone) -> Fragment {
-    let mut fragment = Fragment::new(format!("{alias}.acknowledged_until > $1"));
-    fragment.bind(Value::from(now));
-    fragment
-}
-
-/// The condition for a lapsed or absent acknowledgement, over the row aliased
-/// `alias`: everything [`live_condition`] rejects, parenthesized so an `OR` in the
-/// surrounding statement cannot read past it. Like [`live_condition`] it carries the
-/// instant as its one value, so its caller embeds it instead of naming a position.
-#[must_use]
-pub(crate) fn lapsed_condition(alias: &str, now: DateTimeWithTimeZone) -> Fragment {
-    let mut fragment = Fragment::new(format!(
-        "({alias}.acknowledged_until IS NULL OR {alias}.acknowledged_until <= $1)"
-    ));
-    fragment.bind(Value::from(now));
-    fragment
-}
+use crate::sql::{get, one, rows};
 
 /// Clears every acknowledgement whose human-set end has passed, all in this round.
 ///

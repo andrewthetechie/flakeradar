@@ -17,6 +17,7 @@ use flakeradar_core::digest::{DigestTest, RepoDigest};
 use flakeradar_core::model::EntityKind;
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
+use crate::decision::DecisionKind;
 use crate::entity::{IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since};
 use crate::error::DbError;
 use crate::reads::{ReadSettings, newest_history_join};
@@ -196,30 +197,36 @@ async fn list_top_impact(
 }
 
 /// The Tests of `repo` under a quarantine that lapses inside the week after `now`.
+///
+/// The two columns it names come from the quarantine's stated expiry mechanism: the
+/// flag is what says a Test is quarantined, and the instant is only the date
+/// maintenance will clear that flag on, so the list asks the flag and warns over the
+/// instant (ADR 0011).
 async fn list_quarantine_expiring(
     db: &impl ConnectionTrait,
     repo: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<DigestTest>, DbError> {
+    let expiry = DecisionKind::Quarantine.expiry();
+    let flag = expiry.read_column();
+    let instant = expiry.instant_column();
     let mut binds = Binds::new();
     binds.eq("r.name", Value::from(repo.to_owned()));
-    binds.raw("t.quarantined");
+    binds.raw(format!("t.{flag}"));
     let starts = binds.bind(Value::from(now));
     let ends = binds.bind(Value::from(now + Duration::days(WEEK_DAYS)));
-    binds.raw(format!(
-        "t.quarantine_expires_at > {starts} AND t.quarantine_expires_at <= {ends}"
-    ));
+    binds.raw(format!("t.{instant} > {starts} AND t.{instant} <= {ends}"));
     let tests_from = entity(EntityKind::Test).from;
     let sql = format!(
-        "{DIGEST_COLUMNS}, t.quarantine_expires_at {tests_from}{} ORDER BY \
-           t.quarantine_expires_at, t.id",
+        "{DIGEST_COLUMNS}, t.{instant} {tests_from}{} ORDER BY \
+           t.{instant}, t.id",
         binds.suffix()
     );
     let stored = rows(db, sql, binds.into_values()).await?;
     let mut tests = Vec::with_capacity(stored.len());
     for row in &stored {
         let mut test = digest_test(row)?;
-        test.quarantine_expires_at = optional_timestamp(row, "quarantine_expires_at")?;
+        test.quarantine_expires_at = optional_timestamp(row, instant)?;
         tests.push(test);
     }
     Ok(tests)

@@ -34,12 +34,12 @@ use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
-use crate::acknowledge::{lapsed_condition, live_condition};
 use crate::attribution::{
     explained_ci_job_ids, int_array, job_execution_explained_sql, job_window_ids_overall_sql,
     summary_explaining_siblings,
 };
 use crate::clock::SharedClock;
+use crate::decision::DecisionKind;
 use crate::entity::{
     Entity, IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since, job_out, row_prefix,
     stored_category, test_flags, test_out,
@@ -401,15 +401,18 @@ impl Filter<'_> {
                 Value::from(category.as_str().to_owned()),
             ),
             Self::Quarantined(quarantined) => {
-                filter.eq(&format!("{alias}.quarantined"), Value::from(*quarantined));
+                // The column is the one the decision's stated mechanism says a read
+                // asks: the stored boolean, never the expiry it leaves behind.
+                let flag = DecisionKind::Quarantine.expiry().read_column();
+                filter.eq(&format!("{alias}.{flag}"), Value::from(*quarantined));
             }
-            // The comparison is the one `acknowledge` owns.
+            // The comparison is the one the decision's stated mechanism names.
             Self::Acknowledged(acknowledged) => {
                 let now = settings.clock.now();
                 filter.condition(if *acknowledged {
-                    live_condition(alias, now)
+                    DecisionKind::Acknowledge.live_condition(alias, now)
                 } else {
-                    lapsed_condition(alias, now)
+                    DecisionKind::Acknowledge.lapsed_condition(alias, now)
                 });
             }
             // Detection disabled (`broken_streak == 0`): `is_broken` is false for every

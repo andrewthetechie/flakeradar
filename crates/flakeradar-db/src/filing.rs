@@ -20,9 +20,9 @@ use flakeradar_core::{
 use sea_orm::sea_query::Value;
 use sea_orm::{ConnectionTrait, QueryResult};
 
-use crate::acknowledge::lapsed_condition;
 use crate::attribution::{int_array, test_window_ids_overall_sql, unexplained_failure_counts};
 use crate::batching::chunks;
+use crate::decision::DecisionKind;
 use crate::error::DbError;
 use crate::issue_links::{fix_unnoted, unlinked};
 use crate::sql::{Fragment, execution_status, fingerprint, get, rows, score};
@@ -261,7 +261,10 @@ pub async fn test_candidates(
             }
             None => String::new(),
         };
-        let ack = format!(" AND {}", binds.embed(lapsed_condition("t", now)));
+        let ack = format!(
+            " AND {}",
+            binds.embed(DecisionKind::Acknowledge.lapsed_condition("t", now))
+        );
         let unlinked = unlinked("t");
         // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
         // a score, not a tier. A row whose tier is merely suspect files nothing,
@@ -330,7 +333,10 @@ pub async fn job_candidates(
             }
             None => String::new(),
         };
-        let ack = format!(" AND {}", binds.embed(lapsed_condition("j", now)));
+        let ack = format!(
+            " AND {}",
+            binds.embed(DecisionKind::Acknowledge.lapsed_condition("j", now))
+        );
         let unlinked = unlinked("j");
         // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
         // a score, not a tier. A Job whose tier is merely suspect files nothing,
