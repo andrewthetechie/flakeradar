@@ -20,6 +20,8 @@ const filters = (over: Partial<LoadFilters> = {}): LoadFilters => ({
   repo: "a/b",
   project: "backend",
   page: 2,
+  ci_run: "99",
+  attempt: 2,
   ...over,
 });
 
@@ -33,6 +35,17 @@ const jobPageFixture = { items: [{ id: 9, name: "job_a" }], total: 1, page: 2, p
 const queueFixture = { pending: 2, failed: 1 };
 const historyFixture = { test: { id: 7, name: "test_a" }, executions: [] };
 const jobHistoryFixture = { job: { id: 9, name: "job_a" }, executions: [] };
+const ciRunFailuresFixture = {
+  repo: "a/b",
+  ci_run_id: "99",
+  ci_run_attempt: 2,
+  flake_threshold: 0.5,
+  reports: { pending: 1, processed: 3, failed: 2 },
+  total_failures: 1,
+  truncated: false,
+  failures: [{ test_id: 7, name: "test_a", status: "failed" }],
+  failed_jobs: [{ job_id: 9, name: "job_a", outcome: "unexplained" }],
+};
 
 /** The canned body of each endpoint, keyed by path with the query stripped. */
 const BODIES: Record<string, unknown> = {
@@ -44,18 +57,26 @@ const BODIES: Record<string, unknown> = {
   [QUEUE]: queueFixture,
   "/api/tests/7/history": historyFixture,
   "/api/jobs/9/history": jobHistoryFixture,
+  "/api/ci-runs/99/failures": ciRunFailuresFixture,
 };
 
 /**
  * Stubs the network, recording every requested URL and answering each path with
- * its canned body. The paths in `failPaths` answer with a failed response.
+ * its canned body. The paths in `failPaths` answer with a failed (503) response;
+ * those in `notFoundPaths` answer with a 404.
  */
-function stubFetch(failPaths: readonly string[] = []): string[] {
+function stubFetch(
+  failPaths: readonly string[] = [],
+  notFoundPaths: readonly string[] = [],
+): string[] {
   const urls: string[] = [];
   vi.stubGlobal("fetch", async (input: string | URL) => {
     const url = String(input);
     urls.push(url);
     const path = url.split("?")[0];
+    if (notFoundPaths.includes(path)) {
+      return { ok: false, status: 404, json: async () => ({}) } as unknown as Response;
+    }
     if (failPaths.includes(path)) {
       return { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
     }
@@ -237,14 +258,92 @@ describe("per-view filter reach", () => {
 });
 
 describe("loadCiRunBundle", () => {
-  it("issues the repos and queue requests, and nothing else", async () => {
+  const FAILURES = "/api/ci-runs/99/failures?repo=a%2Fb&ci_run_attempt=2";
+
+  it("answers the whole bundle in one load", async () => {
     const urls = stubFetch();
     const guard = latestWins();
     const bundle = await unwrap(loadCiRunBundle(filters({ view: "ci-run" }), guard, guard.start()));
 
-    expect([...urls].sort()).toEqual(["/api/repos", QUEUE].sort());
+    expect([...urls].sort()).toEqual(["/api/repos", QUEUE, FAILURES].sort());
     expect(queueRequests(urls)).toHaveLength(1);
-    expect(bundle).toEqual({ kind: "ci-run", repos: reposFixture, queue: queueFixture });
+    expect(bundle).toEqual({
+      kind: "ci-run",
+      repos: reposFixture,
+      queue: queueFixture,
+      run: { state: "data", failures: ciRunFailuresFixture },
+    });
+  });
+
+  // e1: an absent or empty `ci_run=` (urlState.ts parses both to null) still
+  // loads the header data and never names a run to the endpoint.
+  it("answers no-run, and requests no failures, when ci_run is null", async () => {
+    const urls = stubFetch();
+    const guard = latestWins();
+    const bundle = await unwrap(
+      loadCiRunBundle(filters({ view: "ci-run", ci_run: null }), guard, guard.start()),
+    );
+
+    expect(bundle).toEqual({
+      kind: "ci-run",
+      repos: reposFixture,
+      queue: queueFixture,
+      run: { state: "no-run" },
+    });
+    expect(urls.some((url) => url.startsWith("/api/ci-runs/"))).toBe(false);
+  });
+
+  // e2: without a Repo the endpoint could not be named either.
+  it("answers no-run, and requests no failures, when repo is null", async () => {
+    const urls = stubFetch();
+    const guard = latestWins();
+    const bundle = await unwrap(
+      loadCiRunBundle(filters({ view: "ci-run", repo: null }), guard, guard.start()),
+    );
+
+    expect(bundle).toEqual({
+      kind: "ci-run",
+      repos: reposFixture,
+      queue: queueFixture,
+      run: { state: "no-run" },
+    });
+    expect(urls.some((url) => url.startsWith("/api/ci-runs/"))).toBe(false);
+  });
+
+  it("omits the attempt param for a null attempt", async () => {
+    const urls = stubFetch();
+    const guard = latestWins();
+    const bundle = await unwrap(
+      loadCiRunBundle(filters({ view: "ci-run", attempt: null }), guard, guard.start()),
+    );
+
+    expect(urls.some((url) => url.startsWith("/api/ci-runs/99/failures?repo=a%2Fb"))).toBe(true);
+    expect(urls.some((url) => url.includes("ci_run_attempt"))).toBe(false);
+    expect(bundle.run.state).toBe("data");
+  });
+
+  // e3: the 404 is the one error this module answers: repos and queue still arrive.
+  it("answers the missing arm on a 404", async () => {
+    stubFetch([], ["/api/ci-runs/99/failures"]);
+    const guard = latestWins();
+    const bundle = await unwrap(loadCiRunBundle(filters({ view: "ci-run" }), guard, guard.start()));
+
+    expect(bundle).toEqual({
+      kind: "ci-run",
+      repos: reposFixture,
+      queue: queueFixture,
+      run: { state: "missing" },
+    });
+  });
+
+  // e4: a non-404 propagates uncaught, per the module header.
+  it("propagates a 503 uncaught, so the caller's single catch maps it", async () => {
+    stubFetch(["/api/ci-runs/99/failures"]);
+    const guard = latestWins();
+
+    await expect(
+      loadCiRunBundle(filters({ view: "ci-run" }), guard, guard.start()),
+    ).rejects.toBeInstanceOf(ApiError);
   });
 });
 
@@ -264,9 +363,13 @@ describe("loadViewBundle", () => {
     urls.length = 0;
     const ciRun = await unwrap(loadViewBundle(filters({ view: "ci-run" }), guard, guard.start()));
     expect(ciRun.kind).toBe("ci-run");
-    if (ciRun.kind === "ci-run") expect(ciRun.queue).toEqual(queueFixture);
+    if (ciRun.kind === "ci-run") {
+      expect(ciRun.run).toEqual({ state: "data", failures: ciRunFailuresFixture });
+    }
     // Dispatching means asking only what that view renders: no leaderboard query.
-    expect([...urls].sort()).toEqual(["/api/repos", QUEUE].sort());
+    expect([...urls].sort()).toEqual(
+      ["/api/repos", QUEUE, "/api/ci-runs/99/failures?repo=a%2Fb&ci_run_attempt=2"].sort(),
+    );
   });
 });
 
@@ -279,7 +382,18 @@ describe("a superseded answer", () => {
     guard.start(); // a newer request begins before any of these answers
     await expect(loadTestsBundle(filters(), guard, stale)).resolves.toBeNull();
     await expect(loadJobsBundle(filters({ view: "jobs" }), guard, stale)).resolves.toBeNull();
-    await expect(loadCiRunBundle(filters({ view: "ci-run" }), guard, stale)).resolves.toBeNull();
+    // e6: with a run selected the ci-run loader resolves null, not a bundle arm.
+    await expect(
+      loadCiRunBundle(filters({ view: "ci-run", ci_run: "99" }), guard, stale),
+    ).resolves.toBeNull();
+    // The `no-run` branch answers repos and queue of its own, so it carries its
+    // own supersede guard: neither arm of the no-run case may write state either.
+    await expect(
+      loadCiRunBundle(filters({ view: "ci-run", ci_run: null }), guard, stale),
+    ).resolves.toBeNull();
+    await expect(
+      loadCiRunBundle(filters({ view: "ci-run", repo: null }), guard, stale),
+    ).resolves.toBeNull();
     await expect(loadViewBundle(filters(), guard, stale)).resolves.toBeNull();
     await expect(loadTestHistory(7, guard, stale)).resolves.toBeNull();
     await expect(loadJobHistory(9, guard, stale)).resolves.toBeNull();

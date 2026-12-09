@@ -89,6 +89,21 @@ function jobHistoryFixture(id: number, name: string): JobHistory {
   };
 }
 
+// A CI run failures body with no rows, for the bundle's failures read. Empty
+// counts so neither the view's pending poll nor a table render has anything to
+// do; the test below asserts on the repos dropdown, not on this.
+const ciRunFixture = () => ({
+  repo: "a/b",
+  ci_run_id: "99",
+  ci_run_attempt: 1,
+  flake_threshold: 0.3,
+  reports: { pending: 0, processed: 1, failed: 0 },
+  total_failures: 0,
+  truncated: false,
+  failures: [],
+  failed_jobs: [],
+});
+
 // The default /api/summary body, as the other App tests serve it.
 const summary = {
   total_tests: 1,
@@ -281,18 +296,20 @@ describe("App refresh", () => {
       "fetch",
       vi.fn((url: string) => {
         if (url.startsWith("/api/ci-runs/")) {
-          // CiRunView stays loading, so only the header's repos can race.
-          return new Promise<Response>(() => {});
+          // The request still in flight when the user leaves is the bundle's own
+          // failures read: the loader holds the whole ci-run bundle until it
+          // settles, so its late answer — repos included — is the stale one the
+          // guard has to drop.
+          return new Promise<Response>((resolve) => {
+            finishOld = resolve;
+          });
         }
         if (url.startsWith("/api/tests")) return json(page("login"));
         if (url.startsWith("/api/repos")) {
+          // The CI run bundle's own repos answer, kept distinct from the
+          // leaderboard's so the assertion below can tell them apart.
           reposCalls++;
-          if (reposCalls === 1) {
-            return new Promise<Response>((resolve) => {
-              finishOld = resolve;
-            });
-          }
-          return json([{ name: "new/repo", projects: [] }]);
+          return json([{ name: reposCalls === 1 ? "old/repo" : "new/repo", projects: [] }]);
         }
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json(summary);
@@ -309,9 +326,9 @@ describe("App refresh", () => {
     expect(await screen.findByRole("option", { name: "new/repo" })).toBeInTheDocument();
 
     await act(async () => {
-      finishOld(new Response(JSON.stringify([{ name: "stale/repo", projects: [] }])));
+      finishOld(new Response(JSON.stringify(ciRunFixture())));
     });
-    expect(screen.queryByRole("option", { name: "stale/repo" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "old/repo" })).toBeNull();
     expect(screen.getByRole("option", { name: "new/repo" })).toBeInTheDocument();
   });
 

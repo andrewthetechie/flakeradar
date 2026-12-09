@@ -1,12 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import {
-  ApiError,
-  fetchCiRunFailures,
-  type CiRunFailedJob,
-  type CiRunFailures,
-  type CiRunTestFailure,
-} from "../api";
-import { useGuardedLoad, type GuardedLoader } from "../guardedLoad";
+import type { CiRunFailedJob, CiRunTestFailure } from "../api";
+import type { CiRunLoad } from "../viewData";
 import { breakable } from "../breakable";
 import { StatusMark } from "./StatusMark";
 import { SummaryBadge } from "./SummaryBadge";
@@ -17,14 +10,6 @@ import {
   ProvenCell,
   QuarantinedPill,
 } from "./resultCells";
-
-/** While reports are still landing, ask again this often (issue #26). */
-const POLL_MS = 5000;
-
-/** True when FlakeRadar has no reports for the requested CI run. */
-function isNotFound(e: unknown): boolean {
-  return e instanceof ApiError && e.status === 404;
-}
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -230,12 +215,15 @@ function AttemptPicker({
 
 /**
  * One CI run attempt: its report counts, failing Tests and failed Jobs
- * (issue #26), read from `GET /api/ci-runs/{id}/failures`.
+ * (issue #26), rendered from the `run` arm of the App's one load bundle. The
+ * view owns no load: a non-404 failure surfaces in the App's banner while the
+ * last answered run stays on screen, because the shared load applies no answer
+ * it did not receive.
  */
 export function CiRunView({
-  repo,
   ciRun,
   attempt,
+  run,
   onAttempt,
   onOpenTest,
   onOpenJob,
@@ -243,59 +231,25 @@ export function CiRunView({
   repo: string;
   ciRun: string;
   attempt: number | null;
+  run: CiRunLoad | null;
   onAttempt: (attempt: number | null) => void;
   onOpenTest: (testId: number) => void;
   onOpenJob: (jobId: number) => void;
 }) {
-  const [missing, setMissing] = useState(false);
-  const [reload, setReload] = useState(0);
-  // Bumped when a request settles, so the next poll is timed from the answer
-  // and a slow or failing one never stacks.
-  const [settled, setSettled] = useState(0);
-
-  // Only the newest request may write state: an answer for an attempt the user
-  // has since picked again must not overwrite the view. The guarded-load hook
-  // owns that comparison, the token and the error mapping, and keeps its guard
-  // for the lifetime of the component so it outlives each poll. This loader is
-  // a plain fetch: it takes the guard and the token and needs neither.
-  const load = useCallback<GuardedLoader<CiRunFailures>>(
-    () => fetchCiRunFailures(repo, ciRun, attempt),
-    // reload is unread here on purpose: it is the poll's re-fetch trigger,
-    // carried on the loader's identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [repo, ciRun, attempt, reload],
-  );
-
-  const { data, error } = useGuardedLoad<CiRunFailures>(load, {
-    clearErrorOnSuccess: true,
-    // A 404 means nothing is known about this CI run, so drop whatever is on
-    // screen rather than showing a different attempt's rows. Any other failure
-    // says nothing about the attempt, so its rows stay.
-    clearDataOn: isNotFound,
-    onData: () => setMissing(false),
-    onFailure: (e) => setMissing(isNotFound(e)),
-    onSettled: () => setSettled((n) => n + 1),
-  });
-
-  // Reports still landing: ask again until the attempt is fully processed.
-  useEffect(() => {
-    if (!data || data.reports.pending <= 0) return;
-    const timer = setTimeout(() => setReload((n) => n + 1), POLL_MS);
-    return () => clearTimeout(timer);
-  }, [data, settled]);
+  const failures = run?.state === "data" ? run.failures : null;
 
   const header = (title: string) => (
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
       <h2 className="text-[15px] font-semibold">{title}</h2>
       <AttemptPicker
         attempt={attempt}
-        loadedAttempt={data?.ci_run_attempt ?? null}
+        loadedAttempt={failures?.ci_run_attempt ?? null}
         onAttempt={onAttempt}
       />
     </div>
   );
 
-  if (missing) {
+  if (run?.state === "missing") {
     return (
       <section className="rounded-xl border border-line bg-surface">
         {header(`CI run ${ciRun}`)}
@@ -307,22 +261,23 @@ export function CiRunView({
     );
   }
 
-  if (!data) {
+  // No answer yet, or the arm a no-run bundle answers: either way the bundle's
+  // load is still open, and a failed one leaves this last answer standing while
+  // the App's banner names the error.
+  if (failures == null) {
     return (
       <section className="rounded-xl border border-line bg-surface">
         {header(`CI run ${ciRun}`)}
-        <div className="px-4 py-10 text-center text-text-2">
-          {error ? `Could not read CI run ${ciRun}: ${error}` : "Loading…"}
-        </div>
+        <div className="px-4 py-10 text-center text-text-2">Loading…</div>
       </section>
     );
   }
 
-  const { reports } = data;
+  const { reports } = failures;
   return (
     <div className="flex flex-col gap-4">
       <section className="rounded-xl border border-line bg-surface">
-        {header(`CI run ${data.ci_run_id}`)}
+        {header(`CI run ${failures.ci_run_id}`)}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line px-4 py-2 text-xs">
           <span className="text-text-2">{plural(reports.processed, "report")} processed</span>
           {reports.pending > 0 && (
@@ -335,12 +290,11 @@ export function CiRunView({
               {`${plural(reports.failed, "report")} failed to process`}
             </span>
           )}
-          {error && <span className="text-critical">Last refresh failed: {error}</span>}
         </div>
         <FailuresTable
-          failures={data.failures}
-          total={data.total_failures}
-          truncated={data.truncated}
+          failures={failures.failures}
+          total={failures.total_failures}
+          truncated={failures.truncated}
           onOpenTest={onOpenTest}
         />
       </section>
@@ -349,7 +303,7 @@ export function CiRunView({
         <div className="border-b border-line px-4 py-3">
           <h2 className="text-[15px] font-semibold">Failed jobs</h2>
         </div>
-        <FailedJobsTable jobs={data.failed_jobs} onOpenJob={onOpenJob} />
+        <FailedJobsTable jobs={failures.failed_jobs} onOpenJob={onOpenJob} />
       </section>
     </div>
   );

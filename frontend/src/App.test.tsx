@@ -238,6 +238,17 @@ function ciRunBody(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
+/** The CI run view's reads, answering the failures endpoint with these report counts. */
+function stubCiRunLoad(reports: { pending: number; processed: number; failed: number }): string[] {
+  return stubOrdered([
+    ["/api/ci-runs/", () => json(ciRunBody({ reports }))],
+    ["/api/repos", () => json([])],
+    ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ["/api/tests", () => json({ items: [], total: 0, page: 1, page_size: 50 })],
+    ["/api/summary", () => json(testsSummary)],
+  ]);
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -393,10 +404,92 @@ describe("App", () => {
     );
   });
 
-  it("shows the URL hint when the ci-run view is opened with no run selected", async () => {
+  // e6: the bundle's failures read fails on the view's first load. onData
+  // never runs (guardedLoad.ts), so the view keeps rendering Loading… and the
+  // error appears in the App's one banner, not inline in the component.
+  it("surfaces a first-load CI run failure in the banner over a Loading view", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
+        if (url.startsWith("/api/ci-runs/")) {
+          return Promise.resolve(new Response("boom", { status: 500 }));
+        }
+        if (url.startsWith("/api/repos")) return json([]);
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        return json({});
+      }),
+    );
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+
+    expect(
+      await screen.findByText(/Could not reach the FlakeRadar API \(.*\/api\/ci-runs\/.*-> 500/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
+  });
+
+  // e1: the failures endpoint's 404 — an unknown Repo, CI run or attempt — is an
+  // answer, not a failure: the bundle lands its `missing` arm, so the rest of it
+  // still reaches the screen and the App's one error surface stays clear.
+  it("renders the no-reports state when the CI run failures endpoint answers 404", async () => {
+    const urls = stubOrdered([
+      ["/api/ci-runs/", () => new Response("not found", { status: 404 })],
+      ["/api/repos", () => json([{ name: "a/b", projects: [] }])],
+      ["/api/reports/summary", () => json({ pending: 1, failed: 0 })],
+    ]);
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99&attempt=3");
+    render(<App />);
+
+    // The arm renders, naming the attempt the URL carries.
+    expect(await screen.findByText(/has no reports for this CI run/)).toBeInTheDocument();
+    expect(screen.getByText("(attempt 3).")).toBeInTheDocument();
+    // The bundle itself landed, so its other reads wrote: the repos it answered
+    // are in the picker, and the queue it answered is on screen.
+    expect(await screen.findByRole("option", { name: "a/b" })).toBeInTheDocument();
+    expect(screen.getByText("1 pending · 0 failed")).toBeInTheDocument();
+    expect(urls.some((u) => u.startsWith("/api/ci-runs/99/failures?"))).toBe(true);
+    // A 404 is an answer, not a failure: it never reaches the banner.
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  // e2: a re-read that fails is not an answer, so guardedLoad writes nothing:
+  // the last answered run stays on screen and the App's banner is the only
+  // surface the failure reaches (the view's own inline line is gone).
+  it("keeps the previous CI run rows when a later read fails", async () => {
+    let failuresReads = 0;
+    vi.useFakeTimers();
+    stubOrdered([
+      [
+        "/api/ci-runs/",
+        // The first load answers a run with a failing Test row; the poll's
+        // re-read fails, and only the banner may show that.
+        () => (++failuresReads === 1 ? json(ciRunBody()) : new Response("boom", { status: 500 })),
+      ],
+      ["/api/repos", () => json([])],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ]);
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+
+    // The 30 s poll re-reads the same bundle.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+    expect(screen.getByRole("alert").textContent).toContain("500");
+    expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
+  });
+
+  it("shows the URL hint when the ci-run view is opened with no run selected", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
         if (url.startsWith("/api/repos")) return json([]);
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json({});
@@ -408,8 +501,141 @@ describe("App", () => {
     expect(await screen.findByText(/No CI run selected/)).toBeInTheDocument();
     // The hint names the exact query the developer must add.
     expect(screen.getByText(/\?view=ci-run&repo=owner\/name&ci_run=12345678/)).toBeInTheDocument();
-    // No leaderboard and no run fetch: the view is inert until a run is given.
+    // No leaderboard and no run fetch: the view is inert until a run is given,
+    // and the bundle load issues no failures request either.
     expect(screen.queryByText("Flakiness leaderboard")).not.toBeInTheDocument();
+    expect(urls.some((u) => u.startsWith("/api/ci-runs/"))).toBe(false);
+  });
+
+  it("polls the CI run view every 5 s while its reports are still landing", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 2, processed: 1, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    // Only the App's bundle load reads the repos list, so it counts the App's
+    // own re-reads; the view adds no request of its own.
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(appReads()).toBe(2);
+  });
+
+  it("never arms the CI run poll once every report is processed", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 0, processed: 2, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    // Short of the 30 s poll, so the only timer that could re-read is the 5 s one.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(appReads()).toBe(1);
+  });
+
+  it("keeps polling every 5 s for as long as CI run reports are pending", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 1, processed: 1, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    // One act per round: the timer is armed from the answer, so React has to
+    // re-render before the next timer exists.
+    for (let round = 0; round < 3; round++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+    }
+    // t=0, 5 s, 10 s, 15 s
+    expect(appReads()).toBe(4);
+  });
+
+  it("does not poll the leaderboard with a stale CI run answer", async () => {
+    vi.useFakeTimers();
+    const urls = stubCiRunLoad({ pending: 2, processed: 1, failed: 0 });
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    // Forward to the leaderboard, where the CI run answer stays in App state.
+    act(() => {
+      window.history.pushState(null, "", "/?repo=a%2Fb");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {});
+    const leaderboardReads = () => urls.filter((u) => u.startsWith("/api/tests")).length;
+    const afterSwitch = leaderboardReads();
+    expect(afterSwitch).toBeGreaterThan(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(leaderboardReads()).toBe(afterSwitch);
+  });
+
+  it("never stacks CI run poll timers on a slow answer", async () => {
+    vi.useFakeTimers();
+    let holdRepos = false;
+    let finishRepos: (response: Response) => void = () => {};
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
+        if (url.startsWith("/api/ci-runs/")) {
+          return json(ciRunBody({ reports: { pending: 2, processed: 1, failed: 0 } }));
+        }
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        if (url.startsWith("/api/repos") && holdRepos) {
+          return new Promise<Response>((resolve) => {
+            finishRepos = resolve;
+          });
+        }
+        if (url.startsWith("/api/repos")) return json([]);
+        return json({});
+      }),
+    );
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+    const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
+    expect(appReads()).toBe(1);
+
+    // The answer arms the timer; the re-read it causes never settles.
+    holdRepos = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(appReads()).toBe(2);
+
+    // No second timer exists while that answer is outstanding.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(appReads()).toBe(2);
+
+    // The answer lands, and exactly one timer re-arms.
+    await act(async () => {
+      finishRepos(new Response(JSON.stringify([])));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(appReads()).toBe(3);
   });
 
   it("opens the CI run view from the header input", async () => {
@@ -1812,6 +2038,56 @@ describe("App", () => {
     fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "3" } });
     await act(async () => {});
     expect(window.location.search).toBe("?repo=a%2Fb&view=ci-run&ci_run=99&attempt=3");
+  });
+
+  // e3: with no attempt in the URL the picker falls back to the attempt the
+  // endpoint answered, and picking another one re-reads through the bundle's
+  // seam — the failures request is issued by the loader, not by the view.
+  it("re-reads the failures endpoint when an attempt is picked", async () => {
+    const urls = stubOrdered([
+      ["/api/ci-runs/", () => json(ciRunBody())],
+      ["/api/repos", () => json([])],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ]);
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await screen.findByRole("button", { name: "test_login" });
+    const first = urls.filter((u) => u.startsWith("/api/ci-runs/")).at(-1) ?? "";
+    expect(first.startsWith("/api/ci-runs/99/failures?")).toBe(true);
+    expect(new URL(first, "http://localhost").searchParams.has("ci_run_attempt")).toBe(false);
+
+    // The endpoint answered attempt 2, and with no attempt in the URL that is
+    // what the picker shows.
+    expect(screen.getByLabelText("Attempt")).toHaveValue(2);
+
+    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "3" } });
+    await act(async () => {});
+    const last = urls.filter((u) => u.startsWith("/api/ci-runs/")).at(-1) ?? "";
+    expect(last.startsWith("/api/ci-runs/99/failures?")).toBe(true);
+    expect(new URL(last, "http://localhost").searchParams.get("ci_run_attempt")).toBe("3");
+    expect(screen.getByLabelText("Attempt")).toHaveValue(3);
+  });
+
+  // e4: clearing the attempt is also a load input — the next read names no
+  // attempt, and the picker falls back to whatever the endpoint answers.
+  it("re-reads the failures endpoint with no attempt when the picker is cleared", async () => {
+    const urls = stubOrdered([
+      ["/api/ci-runs/", () => json(ciRunBody())],
+      ["/api/repos", () => json([])],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ]);
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99&attempt=3");
+    render(<App />);
+    await screen.findByRole("button", { name: "test_login" });
+    expect(screen.getByLabelText("Attempt")).toHaveValue(3);
+
+    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "" } });
+    await act(async () => {});
+    const last = urls.filter((u) => u.startsWith("/api/ci-runs/")).at(-1) ?? "";
+    expect(last.startsWith("/api/ci-runs/99/failures?")).toBe(true);
+    expect(new URL(last, "http://localhost").searchParams.has("ci_run_attempt")).toBe(false);
+    // The URL carries no attempt now, so the picker shows the one just answered.
+    expect(screen.getByLabelText("Attempt")).toHaveValue(2);
   });
 
   it("opens the Test drawer from a CI run failure row", async () => {

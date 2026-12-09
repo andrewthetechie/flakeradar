@@ -1,7 +1,7 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import type { CiRunFailedJob, CiRunFailures, CiRunTestFailure } from "../api";
+import type { CiRunLoad } from "../viewData";
 import { CiRunView } from "./CiRunView";
 
 function failure(over: Partial<CiRunTestFailure> = {}): CiRunTestFailure {
@@ -69,128 +69,91 @@ function body(over: Partial<CiRunFailures> = {}): CiRunFailures {
   };
 }
 
-/** Stub fetch for /api/ci-runs/… and record every URL it is called with. */
-function stubFetch(make: () => Response): string[] {
-  const urls: string[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn((url: string) => {
-      urls.push(url);
-      return Promise.resolve(make());
-    }),
-  );
-  return urls;
-}
+/** The arm the App's bundle answers for a run it found. */
+const data = (over: Partial<CiRunFailures> = {}): CiRunLoad => ({
+  state: "data",
+  failures: body(over),
+});
 
-const json = (value: unknown) => new Response(JSON.stringify(value));
-
-/** CiRunView takes the attempt from the URL state, so tests need a parent that holds it. */
-function Harness({ start = null }: { start?: number | null }) {
-  const [attempt, setAttempt] = useState<number | null>(start);
+/**
+ * The view is a pure renderer of the arm it is handed, so a fixture is all a
+ * case needs. No HTTP call is stubbed anywhere in this suite; the load-level
+ * behaviours live at the levels that own them (viewData, App).
+ */
+function View({
+  run,
+  attempt = null,
+  onAttempt = () => {},
+  onOpenTest = () => {},
+  onOpenJob = () => {},
+}: {
+  run: CiRunLoad | null;
+  attempt?: number | null;
+  onAttempt?: (attempt: number | null) => void;
+  onOpenTest?: (testId: number) => void;
+  onOpenJob?: (jobId: number) => void;
+}) {
   return (
     <CiRunView
       repo="a/b"
       ciRun="99"
       attempt={attempt}
-      onAttempt={setAttempt}
-      onOpenTest={() => {}}
-      onOpenJob={() => {}}
+      run={run}
+      onAttempt={onAttempt}
+      onOpenTest={onOpenTest}
+      onOpenJob={onOpenJob}
     />
   );
 }
 
-/** Let queued timers and promise chains run (fake timers make findByText unusable). */
-async function flush() {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
-  });
-}
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
-
 describe("CiRunView", () => {
-  it("says reports are still processing and asks again after 5 s", async () => {
-    vi.useFakeTimers();
-    const urls = stubFetch(() => json(body({ reports: { pending: 2, processed: 1, failed: 0 } })));
-    render(<Harness />);
-    await flush();
-
-    expect(screen.getByText("Still processing 2 reports")).toBeInTheDocument();
-    expect(urls.filter((u) => u.startsWith("/api/ci-runs/"))).toHaveLength(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
-    expect(urls.filter((u) => u.startsWith("/api/ci-runs/"))).toHaveLength(2);
-    expect(urls.at(-1)).toContain("/api/ci-runs/99/failures");
+  it("warns when a report of the CI run failed to process", () => {
+    render(<View run={data({ reports: { pending: 0, processed: 1, failed: 1 } })} />);
+    expect(screen.getByText(/1 report failed to process/)).toBeInTheDocument();
   });
 
-  it("stops polling once every report is processed", async () => {
+  // e5: the counts render from the arm alone, and nothing else happens over
+  // time: the view owns no clock and issues no request, so advancing the timers
+  // re-renders nothing (there is nothing to stub — no fetch global is touched).
+  it("shows the pending and failed Report counts from the bundle's run", async () => {
     vi.useFakeTimers();
-    const urls = stubFetch(() => json(body()));
-    render(<Harness />);
-    await flush();
-
-    expect(screen.queryByText(/Still processing/)).not.toBeInTheDocument();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(30000);
-    });
-    expect(urls.filter((u) => u.startsWith("/api/ci-runs/"))).toHaveLength(1);
-  });
-
-  it("keeps asking every 5 s for as long as reports are pending", async () => {
-    vi.useFakeTimers();
-    const urls = stubFetch(() => json(body({ reports: { pending: 1, processed: 1, failed: 0 } })));
-    render(<Harness />);
-    await flush();
-
-    // One act per round: the poll is armed from the answer, so React has to
-    // re-render before the next timer exists.
-    for (let round = 0; round < 3; round++) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_000);
-      });
+    try {
+      render(<View run={data({ reports: { pending: 2, processed: 1, failed: 1 } })} />);
+      expect(screen.getByRole("status")).toHaveTextContent("Still processing 2 reports");
+      expect(screen.getByRole("alert")).toHaveTextContent("1 report failed to process");
+      expect(screen.getByText("1 report processed")).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(screen.getByRole("status")).toHaveTextContent("Still processing 2 reports");
+    } finally {
+      vi.useRealTimers();
     }
-    // t=0, 5 s, 10 s, 15 s
-    expect(urls.filter((u) => u.startsWith("/api/ci-runs/"))).toHaveLength(4);
   });
 
-  it("warns when a report of the CI run failed to process", async () => {
-    stubFetch(() => json(body({ reports: { pending: 0, processed: 1, failed: 1 } })));
-    render(<Harness />);
-    expect(await screen.findByText(/1 report failed to process/)).toBeInTheDocument();
+  it("labels the failure issue pill when the issue was closed as not planned", () => {
+    render(<View run={data({ failures: [failure({ github_issue_closed: true })] })} />);
+    expect(screen.getByRole("link", { name: "#12 (closed as not planned)" })).toHaveAttribute(
+      "href",
+      "https://github.com/a/b/issues/12",
+    );
   });
 
-  it("labels the failure issue pill when the issue was closed as not planned", async () => {
-    stubFetch(() => json(body({ failures: [failure({ github_issue_closed: true })] })));
-    render(<Harness />);
-    expect(
-      await screen.findByRole("link", { name: "#12 (closed as not planned)" }),
-    ).toHaveAttribute("href", "https://github.com/a/b/issues/12");
+  it("badges a failure from a suspected-infrastructure run", () => {
+    render(<View run={data({ failures: [failure({ infra_suspect: true })] })} />);
+    expect(screen.getByText("⚠ infrastructure?")).toBeInTheDocument();
   });
 
-  it("badges a failure from a suspected-infrastructure run", async () => {
-    stubFetch(() => json(body({ failures: [failure({ infra_suspect: true })] })));
-    render(<Harness />);
-    expect(await screen.findByText("⚠ infrastructure?")).toBeInTheDocument();
-  });
-
-  it("shows no infrastructure badge on an ordinary failure", async () => {
-    stubFetch(() => json(body({ failures: [failure()] })));
-    render(<Harness />);
-    expect(await screen.findByText("test_login")).toBeInTheDocument();
+  it("shows no infrastructure badge on an ordinary failure", () => {
+    render(<View run={data()} />);
+    expect(screen.getByText("test_login")).toBeInTheDocument();
     expect(screen.queryByText("⚠ infrastructure?")).toBeNull();
   });
 
-  it("lists the failing tests and the failed jobs of a complete run", async () => {
+  it("lists the failing tests and the failed jobs of a complete run", () => {
     const onOpenTest = vi.fn();
     const onOpenJob = vi.fn();
-    stubFetch(() =>
-      json(
-        body({
+    render(
+      <View
+        run={data({
           total_failures: 2,
           failures: [
             failure({ status: "passed", failed_attempts: 2 }),
@@ -209,21 +172,13 @@ describe("CiRunView", () => {
             }),
           ],
           failed_jobs: [failedJob({ summary: true })],
-        }),
-      ),
-    );
-    render(
-      <CiRunView
-        repo="a/b"
-        ciRun="99"
-        attempt={null}
-        onAttempt={() => {}}
+        })}
         onOpenTest={onOpenTest}
         onOpenJob={onOpenJob}
       />,
     );
 
-    expect(await screen.findByText("passed on retry")).toBeInTheDocument();
+    expect(screen.getByText("passed on retry")).toBeInTheDocument();
     expect(screen.getByText("tests.test_login")).toBeInTheDocument();
     expect(screen.getByText("likely: network")).toBeInTheDocument();
     expect(screen.getByText("0.60")).toBeInTheDocument();
@@ -251,167 +206,81 @@ describe("CiRunView", () => {
     expect(onOpenJob).toHaveBeenCalledWith(5);
   });
 
-  it("says how many failures are shown when the response is truncated", async () => {
-    stubFetch(() =>
-      json(
-        body({
+  it("says how many failures are shown when the response is truncated", () => {
+    render(
+      <View
+        run={data({
           truncated: true,
           total_failures: 800,
           failures: Array.from({ length: 500 }, (_, i) => failure({ test_id: i + 1 })),
-        }),
-      ),
+        })}
+      />,
     );
-    render(<Harness />);
     // The server's total, not the length of the capped list.
-    expect(await screen.findByText("Showing 500 of 800")).toBeInTheDocument();
+    expect(screen.getByText("Showing 500 of 800")).toBeInTheDocument();
   });
 
-  it("says so when FlakeRadar has no reports for the CI run", async () => {
-    stubFetch(() => new Response("not found", { status: 404 }));
-    render(<Harness start={3} />);
-    expect(
-      await screen.findByText("FlakeRadar has no reports for this CI run"),
-    ).toBeInTheDocument();
+  it("renders a row whose flakiness score is zero", () => {
+    render(<View run={data({ failures: [failure({ flakiness_score: 0, tier: "stable" })] })} />);
+    expect(screen.getByText("0.00")).toBeInTheDocument();
   });
 
-  it("re-requests the attempt picked in the number input", async () => {
-    const urls = stubFetch(() => json(body()));
-    render(<Harness />);
-    expect(await screen.findByRole("button", { name: "test_login" })).toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "3" } });
-    await waitFor(() => expect(urls.at(-1)).toContain("ci_run_attempt=3"));
-    expect(screen.getByLabelText("Attempt")).toHaveValue(3);
+  it("falls back to the suite when a failure has no classname", () => {
+    render(<View run={data({ failures: [failure({ classname: "", suite: "unit-suite" })] })} />);
+    expect(screen.getByText("unit-suite")).toBeInTheDocument();
   });
 
-  it("asks for the latest attempt again when the input is cleared", async () => {
-    const urls = stubFetch(() => json(body()));
-    render(<Harness start={3} />);
-    expect(await screen.findByRole("button", { name: "test_login" })).toBeInTheDocument();
+  // e3: the bundle's 404 arm, named to the view as `missing`, renders the
+  // no-reports message — with the attempt suffix only when the URL carries one.
+  it("says so when FlakeRadar has no reports for the CI run", () => {
+    render(<View run={{ state: "missing" }} attempt={3} />);
+    expect(screen.getByText("FlakeRadar has no reports for this CI run")).toBeInTheDocument();
+    expect(screen.getByText("(attempt 3).")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "test_login" })).not.toBeInTheDocument();
+  });
 
-    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "" } });
-    await waitFor(() => expect(urls.at(-1)).not.toContain("ci_run_attempt"));
-    // Nothing picked means the attempt the endpoint just answered.
+  it("omits the attempt suffix when the no-reports arm answers for the latest attempt", () => {
+    render(<View run={{ state: "missing" }} attempt={null} />);
+    expect(screen.getByText("FlakeRadar has no reports for this CI run")).toBeInTheDocument();
+    expect(screen.queryByText(/\(attempt/)).not.toBeInTheDocument();
+  });
+
+  // e1/e2: no answer yet, or the no-run arm left over from picking a run, both
+  // render the loading state — never an error line, which the App's banner owns.
+  it("renders Loading… when the bundle has not answered yet", () => {
+    render(<View run={null} />);
+    expect(screen.getByRole("heading", { name: "CI run 99" })).toBeInTheDocument();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "test_login" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Could not read/)).not.toBeInTheDocument();
+  });
+
+  it("renders Loading… for the stale no-run arm while a run load is open", () => {
+    render(<View run={{ state: "no-run" }} />);
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByText(/has no reports/)).not.toBeInTheDocument();
+  });
+
+  // e4: with the URL carrying no attempt, the picker shows the attempt the
+  // bundle answered.
+  it("shows the attempt the bundle answered when the URL carries none", () => {
+    render(<View run={data()} attempt={null} />);
     expect(screen.getByLabelText("Attempt")).toHaveValue(2);
   });
 
-  it("renders a row whose flakiness score is zero", async () => {
-    stubFetch(() => json(body({ failures: [failure({ flakiness_score: 0, tier: "stable" })] })));
-    render(<Harness />);
-    expect(await screen.findByText("0.00")).toBeInTheDocument();
+  it("keeps the URL's attempt in the picker over the answered one", () => {
+    render(<View run={data()} attempt={5} />);
+    expect(screen.getByLabelText("Attempt")).toHaveValue(5);
   });
 
-  it("falls back to the suite when a failure has no classname", async () => {
-    stubFetch(() => json(body({ failures: [failure({ classname: "", suite: "unit-suite" })] })));
-    render(<Harness />);
-    expect(await screen.findByText("unit-suite")).toBeInTheDocument();
-  });
-
-  it("names the CI run when the very first request fails", async () => {
-    vi.useFakeTimers();
-    stubFetch(() => new Response("boom", { status: 500 }));
-    render(<Harness />);
-    await flush();
-
-    // Regexes only: the exact message belongs to the api module.
-    const note = screen.getByText(/Could not read CI run 99/);
-    expect(note).toHaveTextContent("500");
-  });
-
-  it("keeps the rows and flags the error when a refresh fails", async () => {
-    vi.useFakeTimers();
-    let calls = 0;
-    stubFetch(() => {
-      calls++;
-      return calls === 1
-        ? json(body({ reports: { pending: 1, processed: 1, failed: 0 } }))
-        : new Response("boom", { status: 500 });
-    });
-    render(<Harness />);
-    await flush();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
-
-    // A server error says nothing about the attempt, so its rows stay on screen.
-    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
-    expect(screen.getByText(/Last refresh failed: .*500/)).toBeInTheDocument();
-  });
-
-  it("shows a rejected non-Error as text", async () => {
-    vi.useFakeTimers();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => Promise.reject("offline")),
-    );
-    render(<Harness />);
-    await flush();
-
-    expect(screen.getByText(/Could not read CI run 99: offline/)).toBeInTheDocument();
-  });
-
-  it("drops a stale answer for a replaced attempt", async () => {
-    vi.useFakeTimers();
-    let resolveStale: (r: Response) => void = () => {};
-    const stale = new Promise<Response>((resolve) => {
-      resolveStale = resolve;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) =>
-        url.includes("ci_run_attempt=3")
-          ? stale
-          : Promise.resolve(
-              json(body({ ci_run_attempt: 4, failures: [failure({ name: "newest" })] })),
-            ),
-      ),
-    );
-    render(<Harness start={3} />);
-    await flush();
-    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "4" } });
-    await flush();
-
-    expect(screen.getByRole("button", { name: "newest" })).toBeInTheDocument();
-
-    await act(async () => {
-      resolveStale(json(body({ ci_run_attempt: 3, failures: [failure({ name: "stale" })] })));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-
-    expect(screen.queryByRole("button", { name: "stale" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "newest" })).toBeInTheDocument();
-  });
-
-  it("drops a stale failure for a replaced attempt", async () => {
-    vi.useFakeTimers();
-    let resolveStale: (r: Response) => void = () => {};
-    const stale = new Promise<Response>((resolve) => {
-      resolveStale = resolve;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) =>
-        url.includes("ci_run_attempt=3")
-          ? stale
-          : Promise.resolve(
-              json(body({ ci_run_attempt: 4, failures: [failure({ name: "newest" })] })),
-            ),
-      ),
-    );
-    render(<Harness start={3} />);
-    await flush();
-    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "4" } });
-    await flush();
-
-    expect(screen.getByRole("button", { name: "newest" })).toBeInTheDocument();
-
-    await act(async () => {
-      resolveStale(new Response("boom", { status: 500 }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-
-    expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "newest" })).toBeInTheDocument();
+  // The picker is how the URL attempt changes; the view only reports, the App
+  // re-reads. Both arms of the input's mapping: a number, and the clear.
+  it("reports the picked attempt, or null when the input is cleared", () => {
+    const onAttempt = vi.fn();
+    render(<View run={data()} attempt={null} onAttempt={onAttempt} />);
+    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "3" } });
+    expect(onAttempt).toHaveBeenCalledWith(3);
+    fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "" } });
+    expect(onAttempt).toHaveBeenCalledWith(null);
   });
 });
