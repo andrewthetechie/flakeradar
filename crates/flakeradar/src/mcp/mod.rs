@@ -27,9 +27,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use flakeradar_core::{
-    classify::FailureCategory, dto::ScorePointOut, identity::DEFAULT_PROJECT,
-    identity::IdentityError, lax, model::EntityKind, text::TRUNCATION_MARKER,
-    text::strip_wire_whitespace,
+    classify::FailureCategory, dto::ScorePointOut, identity::DEFAULT_PROJECT, lax,
+    model::EntityKind, text::TRUNCATION_MARKER, text::strip_wire_whitespace,
 };
 use flakeradar_db::issue_links::LinkError;
 use flakeradar_db::reads::{ReadError, ReadSettings, Scope, SortKey};
@@ -200,13 +199,6 @@ impl From<LinkError> for ToolFailure {
             LinkError::Refused(refused) => Self::Tool(refused.detail().to_owned()),
             LinkError::Database(error) => Self::from(error),
         }
-    }
-}
-
-/// A Repo or Project name that is not one.
-impl From<IdentityError> for ToolFailure {
-    fn from(error: IdentityError) -> Self {
-        Self::Tool(error.to_string())
     }
 }
 

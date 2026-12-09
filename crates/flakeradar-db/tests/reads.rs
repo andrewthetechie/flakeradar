@@ -1528,6 +1528,35 @@ async fn an_unknown_test_has_no_detail() {
     );
 }
 
+/// A Repo name only a row written by something other than intake can hold, so
+/// the detail reports the stored value instead of building a `Scope` around it.
+#[tokio::test]
+async fn a_stored_repo_name_the_identity_rule_refuses_is_reported() {
+    let db = TestDb::new().await.expect("a test database");
+    // The fixture writes the name as given, which is how a hand-written row holds
+    // a name this version never wrote.
+    let project = make_project().repo("not a repo name").create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_login")
+        .create(&db)
+        .await;
+
+    let refused = get_test(db.connection(), i64::from(test.id), &settings(), 60)
+        .await
+        .expect_err("the stored Repo name is not a lowercase owner/name");
+
+    assert!(
+        matches!(
+            &refused,
+            DbError::UnusableStoredValue { column, what, detail }
+                if *column == "name"
+                    && *what == "a lowercase owner/name"
+                    && detail.contains("got 'not a repo name'")
+        ),
+        "a stored Repo name outside the rule is reported, got {refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_execution_with_no_ci_job_id_names_no_job() {
     // A Runner that sends an empty `ci_job_id` stores the empty string on its Run,
