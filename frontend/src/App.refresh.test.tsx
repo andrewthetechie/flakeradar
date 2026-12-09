@@ -89,6 +89,21 @@ function jobHistoryFixture(id: number, name: string): JobHistory {
   };
 }
 
+// A CI run failures body with no rows, for the bundle's failures read. Empty
+// counts so neither the view's pending poll nor a table render has anything to
+// do; the test below asserts on the repos dropdown, not on this.
+const ciRunFixture = () => ({
+  repo: "a/b",
+  ci_run_id: "99",
+  ci_run_attempt: 1,
+  flake_threshold: 0.3,
+  reports: { pending: 0, processed: 1, failed: 0 },
+  total_failures: 0,
+  truncated: false,
+  failures: [],
+  failed_jobs: [],
+});
+
 // The default /api/summary body, as the other App tests serve it.
 const summary = {
   total_tests: 1,
@@ -281,8 +296,10 @@ describe("App refresh", () => {
       "fetch",
       vi.fn((url: string) => {
         if (url.startsWith("/api/ci-runs/")) {
-          // CiRunView stays loading, so only the header's repos can race.
-          return new Promise<Response>(() => {});
+          // The bundle's failures read answers at once (CiRunView's own copy of
+          // it too), so the only request still in flight when the user leaves is
+          // the held repos one — the stale answer the guard has to drop.
+          return json(ciRunFixture());
         }
         if (url.startsWith("/api/tests")) return json(page("login"));
         if (url.startsWith("/api/repos")) {

@@ -93,8 +93,10 @@ export default function App() {
 
   const list = useListLoad<ViewBundle>(load, {
     onData: (bundle) => {
-      // Every view's header data. The CI run view fetches its own run inside
-      // CiRunView, so it applies nothing beyond this.
+      // Every view's header data. The CI run bundle also answers its `run` arm,
+      // which is deliberately unread here for now: CiRunView still loads the run
+      // itself, so the failures endpoint is answered twice per refresh and this
+      // arm goes into service when that duplicate load is removed.
       setRepos(bundle.repos);
       setQueue(bundle.queue);
       if (bundle.kind === "tests") {

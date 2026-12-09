@@ -386,6 +386,14 @@ describe("a superseded answer", () => {
     await expect(
       loadCiRunBundle(filters({ view: "ci-run", ci_run: "99" }), guard, stale),
     ).resolves.toBeNull();
+    // The `no-run` branch answers repos and queue of its own, so it carries its
+    // own supersede guard: neither arm of the no-run case may write state either.
+    await expect(
+      loadCiRunBundle(filters({ view: "ci-run", ci_run: null }), guard, stale),
+    ).resolves.toBeNull();
+    await expect(
+      loadCiRunBundle(filters({ view: "ci-run", repo: null }), guard, stale),
+    ).resolves.toBeNull();
     await expect(loadViewBundle(filters(), guard, stale)).resolves.toBeNull();
     await expect(loadTestHistory(7, guard, stale)).resolves.toBeNull();
     await expect(loadJobHistory(9, guard, stale)).resolves.toBeNull();
