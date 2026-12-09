@@ -82,8 +82,13 @@ export default function App() {
   // token, the supersede check and the error mapping; this file names the loader
   // and applies the answer.
   const load = useCallback<GuardedLoader<ViewBundle>>(
-    (guard, request) => loadViewBundle({ ...filters, page: pageNumber }, guard, request),
-    [filters, pageNumber],
+    (guard, request) =>
+      loadViewBundle(
+        { ...filters, page: pageNumber, ci_run: view.ci_run, attempt: view.attempt },
+        guard,
+        request,
+      ),
+    [filters, pageNumber, view.ci_run, view.attempt],
   );
 
   const list = useListLoad<ViewBundle>(load, {
@@ -127,8 +132,9 @@ export default function App() {
   // change — those flow through refresh's identity, which is the filter slice's
   // or the page's — but not on an imperative refresh() call, which leaves that
   // identity alone. The slice is what keeps it that way: it is referentially
-  // stable across a render whose filters are unchanged, so opening a drawer,
-  // editing the CI-run fields, or a poll tick hands back the same refresh (the
+  // stable across a render whose filters are unchanged, so opening a drawer or
+  // a poll tick hands back the same refresh; the CI-run fields, now load inputs
+  // threaded beside the page, change the list load's identity on purpose (the
   // rule is documented with `listFilterSlice` in urlState.ts).
   const testHistoryLoader = useCallback<GuardedLoader<History>>(
     // The null arm is a safety net for a null drawer id, which `enabled` below

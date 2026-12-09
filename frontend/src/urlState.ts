@@ -361,9 +361,12 @@ let sliceCache: { source: ViewState; slice: ListFilters } | null = null;
  *
  *  Referentially stable by design: the dashboard keys its loaders on the slice,
  *  and the fields it excludes (the drawer ids, page, CI-run fields) change the
- *  ViewState on every `setView` without changing what is listed. A call whose
- *  filter values equal the cached ones therefore answers the same slice, so
- *  opening a drawer cannot refetch the list.
+ *  ViewState on every `setView` without changing what this slice lists. A call
+ *  whose filter values equal the cached ones therefore answers the same slice, so
+ *  opening a drawer cannot refetch the list. The CI-run fields are load inputs
+ *  nonetheless — hand-threaded onto `LoadFilters` beside `page` at App's one call
+ *  site — so a changed CI run or attempt re-fires the load while this slice's
+ *  identity stays put.
  *
  *  The memo compares against the current table, so a slice cached before an
  *  entry was pushed onto `LIST_FILTERS` can lack that entry; only the live app

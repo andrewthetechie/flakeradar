@@ -4,8 +4,13 @@
 // component's refresh. The caller keeps the clock and the React lifecycle: it
 // hands in the latestWins guard and the token it started, and this module answers
 // nothing once a newer request superseded it. Errors propagate uncaught for the
-// caller's single catch to map, exactly as the fetchers in api.ts do.
+// caller's single catch to map, exactly as the fetchers in api.ts do — with one
+// deliberate exception: the CI run failures endpoint's 404 is an answer ("no
+// reports for this CI run"), so the CI run loader catches just that status into
+// a bundle arm; every other error still propagates.
 import {
+  ApiError,
+  fetchCiRunFailures,
   fetchHistory,
   fetchJobHistory,
   fetchJobSummary,
@@ -14,6 +19,7 @@ import {
   fetchRepos,
   fetchSummary,
   fetchTests,
+  type CiRunFailures,
   type History,
   type JobHistory,
   type JobQuery,
@@ -47,13 +53,23 @@ export interface JobsBundle {
 }
 
 /**
- * Everything the CI run view renders from one load. CiRunView fetches the run
- * itself, so the header bundle stays repos + queue.
+ * What the CI run load answers about the run itself. "Still loading" is not an
+ * arm: it is the caller having no bundle answer yet.
+ */
+export type CiRunLoad =
+  | { state: "no-run" } // no repo or no ci_run: repos and queue, no failures read
+  | { state: "missing" } // the endpoint answered 404: no reports for this CI run
+  | { state: "data"; failures: CiRunFailures };
+
+/**
+ * Everything the CI run view renders from one load: the scope picker's repos,
+ * the queue, and the run's own failures — or the arm explaining their absence.
  */
 export interface CiRunBundle {
   kind: "ci-run";
   repos: RepoInfo[];
   queue: ReportSummary;
+  run: CiRunLoad;
 }
 
 export type ViewBundle = TestsBundle | JobsBundle | CiRunBundle;
@@ -62,9 +78,15 @@ export type ViewBundle = TestsBundle | JobsBundle | CiRunBundle;
  * The filters a load consumes: the slice the filter table derives, plus `page`,
  * which the table does not describe but every list request carries. `page` stays
  * out of the derived slice itself because a page change must re-fire the load
- * while the slice keeps its identity.
+ * while the slice keeps its identity. The CI run id and attempt follow the same
+ * precedent: hand-threaded load inputs, excluded from the table, that change what
+ * the CI run load answers while the derived slice keeps its identity.
  */
-export type LoadFilters = ListFilters & { page: number };
+export type LoadFilters = ListFilters & {
+  page: number;
+  ci_run: string | null;
+  attempt: number | null;
+};
 
 /** Every leaderboard page loads at this size. */
 const PAGE_SIZE = 50;
@@ -143,19 +165,34 @@ export async function loadJobsBundle(
 }
 
 /**
- * The CI run view's bundle: the scope picker's repos and the queue. CiRunView
- * fetches the run itself, so this view's filters go unread; the signature stays
- * uniform so one call site can hand the same arguments to every loader.
+ * The CI run view's bundle: the scope picker's repos, the queue, and the run's
+ * report counts, failing Tests and failed Jobs. With no repo or no CI run the
+ * failures endpoint cannot be named, so the bundle answers the `no-run` arm and
+ * never requests it. The endpoint's 404 — an unknown Repo, CI run or attempt —
+ * is the one error this module answers instead of propagating: it becomes the
+ * `missing` arm; anything else reaches the caller's single catch.
  */
 export async function loadCiRunBundle(
-  _f: LoadFilters,
+  f: LoadFilters,
   guard: LatestWins,
   request: number,
 ): Promise<CiRunBundle | null> {
   const queueQ = fetchReportSummary();
-  const [repos, queue] = await Promise.all([fetchRepos(), queueQ]);
+  if (f.repo == null || f.ci_run == null) {
+    const [repos, queue] = await Promise.all([fetchRepos(), queueQ]);
+    if (!guard.current(request)) return null;
+    return { kind: "ci-run", repos, queue, run: { state: "no-run" } };
+  }
+  const runQ = fetchCiRunFailures(f.repo, f.ci_run, f.attempt).then(
+    (failures): CiRunLoad => ({ state: "data", failures }),
+    (e: unknown): CiRunLoad => {
+      if (e instanceof ApiError && e.status === 404) return { state: "missing" };
+      throw e; // anything else is the caller's single catch's
+    },
+  );
+  const [repos, queue, run] = await Promise.all([fetchRepos(), queueQ, runQ]);
   if (!guard.current(request)) return null;
-  return { kind: "ci-run", repos, queue };
+  return { kind: "ci-run", repos, queue, run };
 }
 
 /**

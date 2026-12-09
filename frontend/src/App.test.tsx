@@ -394,9 +394,11 @@ describe("App", () => {
   });
 
   it("shows the URL hint when the ci-run view is opened with no run selected", async () => {
+    const urls: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
+        urls.push(url);
         if (url.startsWith("/api/repos")) return json([]);
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json({});
@@ -408,8 +410,10 @@ describe("App", () => {
     expect(await screen.findByText(/No CI run selected/)).toBeInTheDocument();
     // The hint names the exact query the developer must add.
     expect(screen.getByText(/\?view=ci-run&repo=owner\/name&ci_run=12345678/)).toBeInTheDocument();
-    // No leaderboard and no run fetch: the view is inert until a run is given.
+    // No leaderboard and no run fetch: the view is inert until a run is given,
+    // and the bundle load issues no failures request either.
     expect(screen.queryByText("Flakiness leaderboard")).not.toBeInTheDocument();
+    expect(urls.some((u) => u.startsWith("/api/ci-runs/"))).toBe(false);
   });
 
   it("opens the CI run view from the header input", async () => {
