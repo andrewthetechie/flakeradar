@@ -296,20 +296,20 @@ describe("App refresh", () => {
       "fetch",
       vi.fn((url: string) => {
         if (url.startsWith("/api/ci-runs/")) {
-          // The bundle's failures read answers at once, so the only request
-          // still in flight when the user leaves is the held repos one — the
-          // stale answer the guard has to drop.
-          return json(ciRunFixture());
+          // The request still in flight when the user leaves is the bundle's own
+          // failures read: the loader holds the whole ci-run bundle until it
+          // settles, so its late answer — repos included — is the stale one the
+          // guard has to drop.
+          return new Promise<Response>((resolve) => {
+            finishOld = resolve;
+          });
         }
         if (url.startsWith("/api/tests")) return json(page("login"));
         if (url.startsWith("/api/repos")) {
+          // The CI run bundle's own repos answer, kept distinct from the
+          // leaderboard's so the assertion below can tell them apart.
           reposCalls++;
-          if (reposCalls === 1) {
-            return new Promise<Response>((resolve) => {
-              finishOld = resolve;
-            });
-          }
-          return json([{ name: "new/repo", projects: [] }]);
+          return json([{ name: reposCalls === 1 ? "old/repo" : "new/repo", projects: [] }]);
         }
         if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
         return json(summary);
@@ -326,9 +326,9 @@ describe("App refresh", () => {
     expect(await screen.findByRole("option", { name: "new/repo" })).toBeInTheDocument();
 
     await act(async () => {
-      finishOld(new Response(JSON.stringify([{ name: "stale/repo", projects: [] }])));
+      finishOld(new Response(JSON.stringify(ciRunFixture())));
     });
-    expect(screen.queryByRole("option", { name: "stale/repo" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "old/repo" })).toBeNull();
     expect(screen.getByRole("option", { name: "new/repo" })).toBeInTheDocument();
   });
 
