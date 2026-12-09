@@ -296,9 +296,9 @@ describe("App refresh", () => {
       "fetch",
       vi.fn((url: string) => {
         if (url.startsWith("/api/ci-runs/")) {
-          // The bundle's failures read answers at once (CiRunView's own copy of
-          // it too), so the only request still in flight when the user leaves is
-          // the held repos one — the stale answer the guard has to drop.
+          // The bundle's failures read answers at once, so the only request
+          // still in flight when the user leaves is the held repos one — the
+          // stale answer the guard has to drop.
           return json(ciRunFixture());
         }
         if (url.startsWith("/api/tests")) return json(page("login"));

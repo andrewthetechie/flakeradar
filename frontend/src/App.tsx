@@ -65,9 +65,9 @@ export default function App() {
   const [queue, setQueue] = useState<ReportSummary | null>(null);
   const [page, setPage] = useState<TestPage | null>(null);
   const [jobPage, setJobPage] = useState<JobPage | null>(null);
-  // The CI run arm of the current bundle, kept for one reader: the pending
-  // reports poll below, which arms from the answer rather than from a clock of
-  // its own. CiRunView does not read it yet.
+  // The CI run arm of the current bundle: the run the view renders, and the
+  // answer the pending-reports poll below arms from. A failed load never writes
+  // it, so a refresh error leaves the previous answer on screen.
   const [ciRun, setCiRun] = useState<CiRunLoad | null>(null);
   // The dashboard's one error surface: the guarded loads and the confirmed
   // decisions mirror their own writes into it, so no single writer knows what
@@ -105,10 +105,10 @@ export default function App() {
 
   const list = useListLoad<ViewBundle>(load, {
     onData: (bundle) => {
-      // Every view's header data. The CI run bundle's `run` arm is read here for
-      // its report counts alone, which is what arms the poll below; CiRunView
-      // still loads the run itself, so the failures endpoint is answered twice
-      // per refresh until that duplicate load is removed.
+      // Every view's header data. The CI run bundle's `run` arm is the run the
+      // view renders and what arms the poll below. A non-404 failure never
+      // reaches onData (guardedLoad.ts), so it surfaces in the banner alone and
+      // the last answered run stays on screen.
       setRepos(bundle.repos);
       setQueue(bundle.queue);
       if (bundle.kind === "tests") {
@@ -326,6 +326,7 @@ export default function App() {
             repo={repo}
             ciRun={view.ci_run}
             attempt={view.attempt}
+            run={ciRun}
             onAttempt={(a) => setView({ attempt: a })}
             onOpenTest={openTestFromJob}
             onOpenJob={openJobFromTest}

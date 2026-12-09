@@ -404,6 +404,31 @@ describe("App", () => {
     );
   });
 
+  // e6: the bundle's failures read fails on the view's first load. onData
+  // never runs (guardedLoad.ts), so the view keeps rendering Loading… and the
+  // error appears in the App's one banner, not inline in the component.
+  it("surfaces a first-load CI run failure in the banner over a Loading view", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url.startsWith("/api/ci-runs/")) {
+          return Promise.resolve(new Response("boom", { status: 500 }));
+        }
+        if (url.startsWith("/api/repos")) return json([]);
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        return json({});
+      }),
+    );
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+
+    expect(
+      await screen.findByText(/Could not reach the FlakeRadar API \(.*\/api\/ci-runs\/.*-> 500/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
+  });
+
   it("shows the URL hint when the ci-run view is opened with no run selected", async () => {
     const urls: string[] = [];
     vi.stubGlobal(
@@ -435,7 +460,7 @@ describe("App", () => {
     await act(async () => {});
 
     // Only the App's bundle load reads the repos list, so it counts the App's
-    // own re-reads; CiRunView's duplicate load is not part of this Task.
+    // own re-reads; the view adds no request of its own.
     const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
     expect(appReads()).toBe(1);
 
