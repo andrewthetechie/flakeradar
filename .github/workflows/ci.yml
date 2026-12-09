@@ -213,7 +213,7 @@ jobs:
       - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov@0.9.3,cargo-nextest
+          tool: cargo-llvm-cov@0.9.4,cargo-nextest
 
       - name: Install Node
         uses: actions/setup-node@v7
