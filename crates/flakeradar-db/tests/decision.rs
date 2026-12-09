@@ -14,9 +14,14 @@
 //! (ADR 0011, `docs/adr/0011-quarantine-gate-mode.md`, is what keeps it one stored
 //! boolean per Test).
 //!
-//! `tests/quarantine.rs` and `tests/acknowledge.rs` still hold their own assertions,
-//! which they retire as their remaining pins move here; each test below names the
-//! pin it is now the merged home of.
+//! The write's error contract is pinned from below here, where the HTTP suite cannot
+//! reach: a statement the database refuses is a [`DbError::Database`] and stores
+//! nothing, a read the database refuses is an error rather than a row that is
+//! gone, and a row the answer cannot map is reported rather than served.
+//!
+//! `tests/acknowledge.rs` still holds its own assertions, which it retires as its
+//! remaining pins move here; each test below names the pin it is now the merged
+//! home of.
 
 // Rust guideline compliant 2026-07-21
 
@@ -30,19 +35,21 @@ use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use flakeradar_core::{
-    dto::{JobOut, TestOut},
+    dto::{JobOut, QuarantineIn, TestOut},
     model::EntityKind,
 };
 use flakeradar_db::{
     DbError,
-    decision::{Decision, DecisionKind, DecisionOut, ExpiredDecision, clear_expired, set_decision},
+    decision::{
+        Decision, DecisionKind, DecisionOut, ExpiredDecision, clear_expired, decision, set_decision,
+    },
     entities::{jobs, test_cases},
     reads::ReadSettings,
 };
 use flakeradar_test_support::{
     FixedClock, TestDb, make_job, make_pipeline, make_project, make_test_case,
 };
-use sea_orm::EntityTrait as _;
+use sea_orm::{ConnectionTrait as _, EntityTrait as _};
 
 /// The four columns a Test's quarantine stores, in the order the descriptor states
 /// them: the flag, the instant, the reason and the expiry.
@@ -122,6 +129,15 @@ async fn read_job(db: &TestDb, id: i32) -> jobs::Model {
         .expect("the Job exists")
 }
 
+/// The body of a quarantine request, with the reason and expiry the person gave.
+fn body(reason: Option<&str>, expires_in_days: Option<i64>) -> QuarantineIn {
+    QuarantineIn {
+        quarantined: true,
+        reason: reason.map(str::to_owned),
+        expires_in_days,
+    }
+}
+
 /// A Test quarantine, with the reason and day count the person gave.
 fn quarantine(reason: Option<&str>, days: Option<i64>) -> Decision {
     Decision::SetQuarantine {
@@ -178,6 +194,45 @@ fn named_rows(rows: &[ExpiredDecision]) -> Vec<(EntityKind, i32, String)> {
     rows.iter()
         .map(|row| (row.entity, row.id, row.name.clone()))
         .collect()
+}
+
+/// The conversion of a quarantine body into the decision the write is handed: the
+/// reason and day count the person gave, the same decision when the body names
+/// neither, and a withdrawal that clears even though the release still carries both
+/// values. The body is the only shape a route hands [`decision`], so this is where
+/// the merged suite reads the pairing from.
+///
+/// The merged home of
+/// `tests/quarantine.rs::a_quarantined_body_becomes_its_quarantine`,
+/// `tests/quarantine.rs::a_quarantined_body_without_a_reason_or_expiry_quarantines_with_none`,
+/// and
+/// `tests/quarantine.rs::an_unquarantined_body_releases_even_with_a_reason_and_expiry`.
+#[test]
+fn a_quarantine_body_becomes_its_quarantine() {
+    assert_eq!(
+        decision(body(Some("flaky on arm runners"), Some(3))),
+        Decision::SetQuarantine {
+            reason: Some("flaky on arm runners".to_owned()),
+            expires_in_days: Some(3),
+        }
+    );
+    assert_eq!(
+        decision(body(None, None)),
+        Decision::SetQuarantine {
+            reason: None,
+            expires_in_days: None,
+        }
+    );
+    let released = QuarantineIn {
+        quarantined: false,
+        ..body(Some("stale"), Some(9))
+    };
+    assert_eq!(
+        decision(released),
+        Decision::Clear {
+            kind: DecisionKind::Quarantine
+        }
+    );
 }
 
 /// The SET on a Test, for both decisions the Test states: each stores the values the
@@ -730,5 +785,237 @@ async fn a_quarantine_named_for_a_job_is_refused() {
     assert_eq!(
         after, before,
         "the refused write reached no column of the Job row"
+    );
+}
+
+/// Makes every `test_cases` update fail, so it is the write's own statement the
+/// database refuses rather than any read of it.
+async fn refuse_test_case_updates(db: &TestDb) {
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_update() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'this table is update-blocked for this test'; END $$",
+        )
+        .await
+        .expect("the trigger function");
+    db.connection()
+        .execute_unprepared(
+            "CREATE TRIGGER refuse_test_case_update BEFORE UPDATE ON test_cases \
+             FOR EACH ROW EXECUTE FUNCTION refuse_update()",
+        )
+        .await
+        .expect("the trigger");
+}
+
+/// The one write reports a statement the database refuses as a database error,
+/// and stores nothing: the Test keeps every column it had. The trigger stands in
+/// for the database that refuses an `UPDATE`.
+///
+/// The merged home of
+/// `tests/quarantine.rs::a_refused_update_surfaces_as_a_database_error`.
+#[tokio::test]
+async fn a_refused_update_surfaces_as_a_database_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_flaky")
+        .create(&db)
+        .await;
+    refuse_test_case_updates(&db).await;
+
+    let refused = set_decision(
+        db.connection(),
+        EntityKind::Test,
+        i64::from(test.id),
+        quarantine(Some("flaky on arm runners"), Some(3)),
+        &settings(),
+    )
+    .await
+    .expect_err("the trigger refuses the write's statement");
+
+    assert!(
+        matches!(refused, DbError::Database(_)),
+        "a refused statement is a database error, got {refused:?}"
+    );
+
+    let stored = read_test(&db, test.id).await;
+    assert!(!stored.quarantined, "the refused write stored nothing");
+    assert_eq!(stored.quarantined_at, None);
+    assert_eq!(stored.quarantine_reason, None);
+    assert_eq!(stored.quarantine_expires_at, None);
+}
+
+/// The one write reads before it stores, so a decision for a row that is already
+/// gone answers `None`: the Test a person decided about was deleted first, and
+/// there is no stored row to answer.
+///
+/// The merged home of
+/// `tests/quarantine.rs::a_decision_for_a_deleted_test_answers_none`.
+#[tokio::test]
+async fn a_decision_for_a_deleted_test_answers_none() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_flaky")
+        .create(&db)
+        .await;
+    test_cases::Entity::delete_by_id(test.id)
+        .exec(db.connection())
+        .await
+        .expect("the Test is deleted");
+
+    let answer = set_decision(
+        db.connection(),
+        EntityKind::Test,
+        i64::from(test.id),
+        quarantine(Some("flaky on arm runners"), Some(3)),
+        &settings(),
+    )
+    .await
+    .expect("the write runs");
+
+    assert!(answer.is_none(), "a gone Test answers no stored row");
+}
+
+/// Renames the table the write reads, so a read of it answers the error a
+/// database without that relation answers.
+async fn vanish_test_case_table(db: &TestDb) {
+    db.connection()
+        .execute_unprepared("ALTER TABLE test_cases RENAME TO test_cases_gone")
+        .await
+        .expect("the table is renamed away");
+}
+
+/// A read the database refuses is reported as a database error rather than
+/// answered as a row that is gone: the write cannot tell the two apart, and
+/// storing a decision for a row it could not read would be the worse answer.
+///
+/// The merged home of
+/// `tests/quarantine.rs::a_read_the_database_refuses_surfaces_as_a_database_error`.
+#[tokio::test]
+async fn a_read_the_database_refuses_surfaces_as_a_database_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_flaky")
+        .create(&db)
+        .await;
+    vanish_test_case_table(&db).await;
+
+    let refused = set_decision(
+        db.connection(),
+        EntityKind::Test,
+        i64::from(test.id),
+        quarantine(Some("flaky on arm runners"), Some(3)),
+        &settings(),
+    )
+    .await
+    .expect_err("the table the read names is gone");
+
+    assert!(
+        matches!(refused, DbError::Database(_)),
+        "a refused read is a database error, got {refused:?}"
+    );
+}
+
+/// Stores a status this version does not write, so the row the write answers
+/// cannot be mapped to the leaderboard shape.
+async fn store_an_unknown_status(db: &TestDb) {
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION stamp_unknown_status() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN NEW.last_status := 'bogus'; RETURN NEW; END $$",
+        )
+        .await
+        .expect("the trigger function");
+    db.connection()
+        .execute_unprepared(
+            "CREATE TRIGGER stamp_unknown_status BEFORE UPDATE ON test_cases \
+             FOR EACH ROW EXECUTE FUNCTION stamp_unknown_status()",
+        )
+        .await
+        .expect("the trigger");
+}
+
+/// The answer is the stored row, mapped, so a row whose status is not one this
+/// version writes is reported as such: the write stored the decision, and the
+/// mapping of what it stored is what fails.
+///
+/// The merged home of
+/// `tests/quarantine.rs::a_stored_status_this_version_does_not_write_is_reported`.
+#[tokio::test]
+async fn a_stored_status_this_version_does_not_write_is_reported() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_flaky")
+        .create(&db)
+        .await;
+    store_an_unknown_status(&db).await;
+
+    let refused = set_decision(
+        db.connection(),
+        EntityKind::Test,
+        i64::from(test.id),
+        quarantine(Some("flaky on arm runners"), Some(3)),
+        &settings(),
+    )
+    .await
+    .expect_err("the stored status is not one this version writes");
+
+    assert!(
+        matches!(refused, DbError::UnknownExecutionStatus { ref value } if value == "bogus"),
+        "an unknown stored status is reported, got {refused:?}"
+    );
+}
+
+/// Drops the tables the write's read back joins as the write's own statement
+/// runs, which is how a schema change another connection committed can land
+/// between the write and the read that answers it.
+async fn drop_joined_tables_after_update(db: &TestDb) {
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION drop_joined_tables() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN DROP TABLE projects CASCADE; RETURN NULL; END $$",
+        )
+        .await
+        .expect("the trigger function");
+    db.connection()
+        .execute_unprepared(
+            "CREATE TRIGGER drop_joined_tables AFTER UPDATE ON test_cases \
+             FOR EACH ROW EXECUTE FUNCTION drop_joined_tables()",
+        )
+        .await
+        .expect("the trigger");
+}
+
+/// The read that answers the write can fail while the write itself succeeded,
+/// and that failure is reported as a database error rather than as a gone row.
+///
+/// The merged home of
+/// `tests/quarantine.rs::a_read_back_the_database_refuses_surfaces_as_a_database_error`.
+#[tokio::test]
+async fn a_read_back_the_database_refuses_surfaces_as_a_database_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("test_flaky")
+        .create(&db)
+        .await;
+    drop_joined_tables_after_update(&db).await;
+
+    let refused = set_decision(
+        db.connection(),
+        EntityKind::Test,
+        i64::from(test.id),
+        quarantine(Some("flaky on arm runners"), Some(3)),
+        &settings(),
+    )
+    .await
+    .expect_err("the tables the read back joins are gone");
+
+    assert!(
+        matches!(refused, DbError::Database(_)),
+        "a refused read back is a database error, got {refused:?}"
     );
 }
