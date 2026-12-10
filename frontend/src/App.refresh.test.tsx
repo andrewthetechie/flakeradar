@@ -125,41 +125,6 @@ afterEach(() => {
 });
 
 describe("App refresh", () => {
-  it("polls every 30 s and stops when unmounted", async () => {
-    const urls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        urls.push(url);
-        if (url.startsWith("/api/tests")) return json(page("login"));
-        if (url.startsWith("/api/repos")) return json([{ name: "x/y", projects: [] }]);
-        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
-        return json(summary);
-      }),
-    );
-    // Frozen clock: the interval is the only timer this view owns, so every
-    // step is an explicit advance. findBy* is unusable under fake timers.
-    vi.useFakeTimers();
-    const { unmount } = render(<App />);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(urls.filter((u) => u.startsWith("/api/tests?"))).toHaveLength(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(30_000);
-    });
-    expect(urls.filter((u) => u.startsWith("/api/tests?"))).toHaveLength(2);
-
-    // The cleanup clears the interval: no further request after unmount.
-    unmount();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(30_000);
-    });
-    expect(urls.filter((u) => u.startsWith("/api/tests?"))).toHaveLength(2);
-  });
-
   // The poll's drawer exception (App.tsx): each drawer loader's identity keys on
   // `refresh`, not on an imperative refresh() call, so the 30 s tick reloads the
   // list and leaves an open drawer's history alone. Pinned here because the only

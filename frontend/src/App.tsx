@@ -14,6 +14,7 @@ import {
   type TestCase,
   type TestPage,
 } from "./api";
+import { LEADERBOARD_POLL_MS, usePollInterval } from "./clock";
 import { AcknowledgeDialog, type AcknowledgeChoice } from "./components/AcknowledgeDialog";
 import { CiRunView } from "./components/CiRunView";
 import { JobDrawer } from "./components/JobDrawer";
@@ -53,7 +54,6 @@ import {
 } from "./viewData";
 import { APP_VERSION } from "./version";
 
-const REFRESH_MS = 30_000;
 /** While reports are still landing, the App asks again this often (issue #26). */
 const CI_RUN_POLL_MS = 5_000;
 
@@ -134,11 +134,8 @@ export default function App() {
   const onSearch = useCallback((text: string) => setView({ q: text }), [setView]);
 
   // The hook loads on mount and re-fetches whenever the scope changes, so this
-  // effect is the 30 s poll alone, keyed on refresh's stable identity.
-  useEffect(() => {
-    const timer = setInterval(() => void refresh(), REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  // is the 30 s poll alone, keyed on refresh's stable identity.
+  usePollInterval(refresh, LEADERBOARD_POLL_MS);
 
   // Reports still landing on the CI run view (issue #26): re-read after 5 s. The
   // timer is armed from the answer itself — keyed on the bundle's `run` arm, not
