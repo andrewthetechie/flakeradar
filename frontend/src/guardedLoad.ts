@@ -30,25 +30,30 @@ export type RowKind = "tests" | "jobs";
  * instead of in module state or in every caller. A row nobody displays has no
  * entry, so reloading it is a no-op; the 30 s poll never goes through the registry.
  */
-export interface RowReloadRegistry {
+/**
+ * Generic over the kind key so a caller can hold rows of its own kinds — a test
+ * table with a third kind, say — without touching the production `RowKind`
+ * union. The default is that union, so every existing use reads unchanged.
+ */
+export interface RowReloadRegistry<K extends string = RowKind> {
   /**
    * Registers `reload` as the refresher of one row's displays and returns its
    * unregistration. Registering fires no load — it only says who to refetch later.
    */
-  register: (kind: RowKind, id: number, reload: () => Promise<void>) => () => void;
+  register: (kind: K, id: number, reload: () => Promise<void>) => () => void;
   /**
    * Awaits the refresher registered for one row, if any, and resolves without
    * doing anything when nobody displays it. A hook-registered refresher never
    * rejects — see `refresh` — but a caller-supplied one may, and this forwards it.
    */
-  reload: (kind: RowKind, id: number) => Promise<void>;
+  reload: (kind: K, id: number) => Promise<void>;
 }
 
 /** The key one row is held under. Module-private: the hook uses it for its dep. */
-const rowKey = (kind: RowKind, id: number): string => `${kind}:${id}`;
+const rowKey = <K extends string>(kind: K, id: number): string => `${kind}:${id}`;
 
 /** Builds a registry: one Map, reachable only through the returned value. */
-export function createRowReloadRegistry(): RowReloadRegistry {
+export function createRowReloadRegistry<K extends string = RowKind>(): RowReloadRegistry<K> {
   const rowReloads = new Map<string, () => Promise<void>>();
   return {
     register: (kind, id, reload) => {
@@ -66,7 +71,7 @@ export function createRowReloadRegistry(): RowReloadRegistry {
   };
 }
 
-export interface GuardedLoadOptions<TData> {
+export interface GuardedLoadOptions<TData, K extends string = RowKind> {
   /**
    * The shared engine's own option set. A dashboard view takes `useListLoad` or
    * `useRowHistoryLoad` instead, which fix the choices an entry point should not
@@ -85,7 +90,7 @@ export interface GuardedLoadOptions<TData> {
    * decision on that row can refetch it: while `enabled` the hook registers its
    * own `refresh` in the registry the caller passed. Registration fires no load.
    */
-  rowReload?: { registry: RowReloadRegistry; kind: RowKind; id: number };
+  rowReload?: { registry: RowReloadRegistry<K>; kind: K; id: number };
   /** A current success clears the error. */
   clearErrorOnSuccess?: boolean;
   /** A current failure clears the data when this answers true. */
@@ -129,16 +134,16 @@ type Handlers<TData> = Pick<
  * effect's deps gets exactly the trigger set it has today, and inline callbacks
  * cannot restart a poll keyed on it.
  */
-export function useGuardedLoad<TData>(
+export function useGuardedLoad<TData, K extends string = RowKind>(
   load: GuardedLoader<TData>,
-  options: GuardedLoadOptions<TData> = {},
+  options: GuardedLoadOptions<TData, K> = {},
 ): { data: TData | null; error: string | null; refresh: () => Promise<void> } {
   const [data, setData] = useState<TData | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // The options carry inline callbacks that change identity every render, so the
   // run reads them at settle time instead of closing over a stale copy.
-  const optionsRef = useRef<GuardedLoadOptions<TData>>(options);
+  const optionsRef = useRef<GuardedLoadOptions<TData, K>>(options);
   optionsRef.current = options;
 
   // The component-lifetime guard, read only when that lifetime is chosen. An
@@ -267,13 +272,13 @@ export function useListLoad<TData>(
   });
 }
 
-export interface RowHistoryLoadOptions {
+export interface RowHistoryLoadOptions<K extends string = RowKind> {
   /** The app's registry, the value this load registers its row's refresher into. */
-  registry: RowReloadRegistry;
+  registry: RowReloadRegistry<K>;
   /** While false no load runs and nothing is registered — a closed drawer loads nothing. */
   enabled: boolean;
   /** The row whose history this is, which this load registers itself against. */
-  row?: { kind: RowKind; id: number };
+  row?: { kind: K; id: number };
   /** Every error write, mirrored onto a surface shared across loads. */
   onErrorChange?: (message: string | null) => void;
 }
@@ -284,10 +289,14 @@ export interface RowHistoryLoadOptions {
  * `enabled`, and the optional row it registers itself against while enabled, so
  * a confirmed decision on that row refetches it. As with `useListLoad` the
  * option set carries only what such a call site uses.
+ *
+ * `K` defaults to `RowKind`, so the App call sites and the hook-level tests that
+ * pass no type argument are typed by the closed union exactly as before; a table
+ * of its own kinds hands in its key type and its own registry.
  */
-export function useRowHistoryLoad<TData>(
+export function useRowHistoryLoad<TData, K extends string = RowKind>(
   load: GuardedLoader<TData>,
-  options: RowHistoryLoadOptions,
+  options: RowHistoryLoadOptions<K>,
 ) {
   return useGuardedLoad(load, {
     lifetime: "effect",

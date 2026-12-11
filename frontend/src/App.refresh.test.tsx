@@ -166,6 +166,90 @@ describe("App refresh", () => {
     expect(histories()).toBe(1);
   });
 
+  // The other half of the same dep array: a scope or page change is the trigger
+  // set that *does* reach an open drawer, because both change the list load's
+  // identity and therefore `refresh`'s. Pinned at App level for the same reason
+  // as the poll exception above: only a deps array with an eslint-disable above
+  // it keeps the drawer's history in step with the list.
+  it("changing the scope re-reads an open Test drawer's history", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
+        // /api/tests/5/history must be matched before the /api/tests list.
+        if (url.startsWith("/api/tests/5/history")) return json(testHistoryFixture(5, "login"));
+        if (url.startsWith("/api/tests"))
+          return json({ ...page("login"), items: [testRow(5, "login")] });
+        if (url.startsWith("/api/repos")) return json([]);
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        return json(summary);
+      }),
+    );
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?test=5");
+    render(<App />);
+
+    const lists = () => urls.filter((u) => u.startsWith("/api/tests?")).length;
+    const histories = () => urls.filter((u) => u.startsWith("/api/tests/5/history")).length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(1);
+    expect(histories()).toBe(1);
+
+    // A repo switch leaves the open drawer alone (urlState.ts applyPatch), so
+    // this is the drawer surviving a scope change, not a re-open.
+    act(() => {
+      window.history.pushState(null, "", "/?test=5&repo=b%2Ftwo");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(2);
+    expect(histories()).toBe(2);
+  });
+
+  it("changing the page re-reads an open Test drawer's history", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
+        if (url.startsWith("/api/tests/5/history")) return json(testHistoryFixture(5, "login"));
+        if (url.startsWith("/api/tests"))
+          return json({ ...page("login"), items: [testRow(5, "login")] });
+        if (url.startsWith("/api/repos")) return json([]);
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        return json(summary);
+      }),
+    );
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?test=5");
+    render(<App />);
+
+    const lists = () => urls.filter((u) => u.startsWith("/api/tests?")).length;
+    const histories = () => urls.filter((u) => u.startsWith("/api/tests/5/history")).length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(1);
+    expect(histories()).toBe(1);
+
+    act(() => {
+      window.history.pushState(null, "", "/?test=5&page=2");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(2);
+    expect(histories()).toBe(2);
+  });
+
   it("the 30 s poll refetches the list but never an open Job drawer", async () => {
     const urls: string[] = [];
     vi.stubGlobal(
@@ -198,6 +282,84 @@ describe("App refresh", () => {
     });
     expect(lists()).toBe(2);
     expect(histories()).toBe(1);
+  });
+
+  // The Job drawer's copies of the re-read pins above: the same trigger set,
+  // stated a second time in App, so it gets pinned a second time.
+  it("changing the scope re-reads an open Job drawer's history", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
+        if (url.startsWith("/api/jobs/3/history")) return json(jobHistoryFixture(3, "e2e"));
+        if (url.startsWith("/api/jobs/summary")) return json(jobSummaryFixture);
+        if (url.startsWith("/api/jobs")) return json(jobPageFixture(3, "e2e"));
+        if (url.startsWith("/api/repos")) return json([]);
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        return json(summary);
+      }),
+    );
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?view=jobs&job=3");
+    render(<App />);
+
+    const lists = () => urls.filter((u) => u.startsWith("/api/jobs?")).length;
+    const histories = () => urls.filter((u) => u.startsWith("/api/jobs/3/history")).length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(1);
+    expect(histories()).toBe(1);
+
+    act(() => {
+      window.history.pushState(null, "", "/?view=jobs&job=3&repo=b%2Ftwo");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(2);
+    expect(histories()).toBe(2);
+  });
+
+  it("changing the page re-reads an open Job drawer's history", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(url);
+        if (url.startsWith("/api/jobs/3/history")) return json(jobHistoryFixture(3, "e2e"));
+        if (url.startsWith("/api/jobs/summary")) return json(jobSummaryFixture);
+        if (url.startsWith("/api/jobs")) return json(jobPageFixture(3, "e2e"));
+        if (url.startsWith("/api/repos")) return json([]);
+        if (url.startsWith("/api/reports/summary")) return json({ pending: 0, failed: 0 });
+        return json(summary);
+      }),
+    );
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?view=jobs&job=3");
+    render(<App />);
+
+    const lists = () => urls.filter((u) => u.startsWith("/api/jobs?")).length;
+    const histories = () => urls.filter((u) => u.startsWith("/api/jobs/3/history")).length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(1);
+    expect(histories()).toBe(1);
+
+    act(() => {
+      window.history.pushState(null, "", "/?view=jobs&job=3&page=2");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lists()).toBe(2);
+    expect(histories()).toBe(2);
   });
 
   it("shows the API error banner for a 500 and clears it on the next good refresh", async () => {
