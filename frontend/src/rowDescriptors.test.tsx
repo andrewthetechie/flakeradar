@@ -77,6 +77,9 @@ function fakeRow(
         </span>
       );
     },
+    // The machinery suite drives the display half only, so the fake table
+    // declares no decisions.
+    decisions: {},
   };
   return {
     descriptor,
@@ -597,5 +600,172 @@ describe("the production row table", () => {
     expect(openSiblingJob).toHaveBeenCalledWith(44);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(close).toHaveBeenCalled();
+  });
+
+  // The decision half: what each entry declares, copied fact for fact from what
+  // `App` spells at its three confirmed-decision declarations and its three
+  // dialog renders. Nothing here runs the flow — that is the confirmed-decision
+  // module's own suite — so these reach the declarations directly.
+  interface Call {
+    path: string;
+    method?: string;
+    body?: Record<string, unknown>;
+  }
+
+  /** Stubs the network and records every request a declared call makes, the way
+   *  the api suite does: the wire the declarations spell is the point. */
+  function stubFetch(): Call[] {
+    const calls: Call[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+      calls.push({
+        path: String(input),
+        method: init?.method,
+        body: init?.body == null ? undefined : (JSON.parse(String(init.body)) as Call["body"]),
+      });
+      return { ok: true, status: 200, json: async () => ({}) } as Response;
+    });
+    return calls;
+  }
+
+  it("declares quarantine and acknowledge for Tests, and acknowledge only for Jobs", () => {
+    expect(Object.keys(testsRow?.decisions ?? {}).sort()).toEqual(["acknowledge", "quarantine"]);
+    expect(Object.keys(jobsRow?.decisions ?? {})).toEqual(["acknowledge"]);
+    // The Tests-only asymmetry is a declaration now: the Jobs entry has no
+    // quarantine key at all, so no call site can reach one.
+    expect(jobsRow?.decisions.quarantine).toBeUndefined();
+  });
+
+  it("reads each row's own decided state", () => {
+    const quarantined = aTest({ id: 7, quarantined: true });
+    const clean = aTest({ id: 8, quarantined: false });
+    expect(testsRow?.decisions.quarantine?.isDecided(quarantined)).toBe(true);
+    expect(testsRow?.decisions.quarantine?.isDecided(clean)).toBe(false);
+
+    const live = "2999-01-01T00:00:00Z";
+    const expired = "2000-01-01T00:00:00Z";
+    // Acknowledge reads the timestamp, not a stored flag — for either kind.
+    for (const [entry, row] of [
+      [testsRow, aTest({ id: 7 })],
+      [jobsRow, aJob({ id: 3 })],
+    ] as const) {
+      expect(entry?.decisions.acknowledge?.isDecided({ ...row, acknowledged_until: live })).toBe(
+        true,
+      );
+      expect(entry?.decisions.acknowledge?.isDecided({ ...row, acknowledged_until: expired })).toBe(
+        false,
+      );
+      expect(entry?.decisions.acknowledge?.isDecided({ ...row, acknowledged_until: null })).toBe(
+        false,
+      );
+    }
+  });
+
+  it("names the row each decision mutates", () => {
+    expect(testsRow?.decisions.quarantine?.rowId(aTest({ id: 7 }))).toBe(7);
+    expect(testsRow?.decisions.acknowledge?.rowId(aTest({ id: 7 }))).toBe(7);
+    expect(jobsRow?.decisions.acknowledge?.rowId(aJob({ id: 3 }))).toBe(3);
+  });
+
+  it("keeps the quarantine wire on both declared paths", async () => {
+    const calls = stubFetch();
+    const quarantine = testsRow?.decisions.quarantine;
+    // The direct path: an already-decided row clears as a plain toggle.
+    await quarantine?.call(aTest({ id: 7 }), false, null);
+    // The confirm path: the reason and the expiry the dialog collected.
+    await quarantine?.call(aTest({ id: 7 }), true, {
+      reason: "flaky on Windows",
+      expiresInDays: 14,
+    });
+    expect(calls).toEqual([
+      { path: "/api/tests/7/quarantine", method: "POST", body: { quarantined: false } },
+      {
+        path: "/api/tests/7/quarantine",
+        method: "POST",
+        body: { quarantined: true, reason: "flaky on Windows", expires_in_days: 14 },
+      },
+    ]);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the acknowledge wire for both kinds", async () => {
+    const calls = stubFetch();
+    // A Test's acknowledge names the tests endpoint; the confirm path carries the
+    // reason and the duration, the direct path stays a plain toggle.
+    await testsRow?.decisions.acknowledge?.call(aTest({ id: 5 }), true, {
+      reason: "runner pool",
+      days: 7,
+    });
+    await testsRow?.decisions.acknowledge?.call(aTest({ id: 5 }), false, null);
+    await jobsRow?.decisions.acknowledge?.call(aJob({ id: 3 }), true, {
+      reason: "runner pool",
+      days: 7,
+    });
+    await jobsRow?.decisions.acknowledge?.call(aJob({ id: 3 }), false, null);
+    expect(calls).toEqual([
+      {
+        path: "/api/tests/5/acknowledge",
+        method: "POST",
+        body: { acknowledged: true, reason: "runner pool", days: 7 },
+      },
+      { path: "/api/tests/5/acknowledge", method: "POST", body: { acknowledged: false } },
+      {
+        path: "/api/jobs/3/acknowledge",
+        method: "POST",
+        body: { acknowledged: true, reason: "runner pool", days: 7 },
+      },
+      { path: "/api/jobs/3/acknowledge", method: "POST", body: { acknowledged: false } },
+    ]);
+    vi.unstubAllGlobals();
+  });
+
+  it("opens QuarantineDialog on the row and collects its choice", () => {
+    const close = vi.fn();
+    const confirm = vi.fn();
+    const test = aTest({ id: 7, repo: "x/y", project: "frontend", name: "renders" });
+    render(<div>{testsRow?.decisions.quarantine?.dialog(test, { close, confirm })}</div>);
+
+    const dialog = screen.getByRole("dialog", { name: /Quarantine renders/ });
+    expect(screen.getByRole("heading", { name: "Quarantine test" })).toBeInTheDocument();
+    // The dialog derives its own name and scope line from the Test it was handed.
+    expect(dialog.textContent).toContain("renders");
+    expect(dialog.textContent).toContain("x/y / frontend");
+
+    fireEvent.click(screen.getByRole("radio", { name: "14 days" }));
+    fireEvent.change(screen.getByRole("textbox", { name: /Reason/ }), {
+      target: { value: "flaky on Windows" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(confirm).toHaveBeenCalledWith({ reason: "flaky on Windows", expiresInDays: 14 });
+    expect(close).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  it("opens AcknowledgeDialog with the kind, name and scope line each entry spells", () => {
+    const close = vi.fn();
+    const confirm = vi.fn();
+    const test = aTest({ id: 7, repo: "x/y", project: "frontend", name: "renders" });
+    render(<div>{testsRow?.decisions.acknowledge?.dialog(test, { close, confirm })}</div>);
+    let dialog = screen.getByRole("dialog", { name: /Acknowledge renders/ });
+    expect(screen.getByRole("heading", { name: "Acknowledge test" })).toBeInTheDocument();
+    // A Test's scope line is the project, joined with a slash.
+    expect(dialog.textContent).toContain("x/y / frontend");
+    fireEvent.change(screen.getByRole("textbox", { name: /Reason/ }), {
+      target: { value: "known flake" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(confirm).toHaveBeenCalledWith({ reason: "known flake", days: 7 });
+    cleanup();
+
+    // The Jobs entry: the job word, and the pipeline joined with a middot.
+    const job = aJob({ id: 3, repo: "x/y", pipeline: ".github/workflows/ci.yml", name: "build" });
+    render(<div>{jobsRow?.decisions.acknowledge?.dialog(job, { close, confirm })}</div>);
+    dialog = screen.getByRole("dialog", { name: /Acknowledge build/ });
+    expect(screen.getByRole("heading", { name: "Acknowledge job" })).toBeInTheDocument();
+    expect(dialog.textContent).toContain("x/y · .github/workflows/ci.yml");
+    fireEvent.click(screen.getByRole("radio", { name: "30 days" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(confirm).toHaveBeenLastCalledWith({ reason: null, days: 30 });
+    expect(close).not.toHaveBeenCalled();
+    cleanup();
   });
 });

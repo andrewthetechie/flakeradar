@@ -1,5 +1,6 @@
-// One descriptor per row kind: what its history load is, and the drawer that
-// renders it. `App` hands the table plus the open row to `useRowDrawerSlot` and
+// One descriptor per row kind: what its history load is, the drawer that renders
+// it, and the reversible human decisions it offers. `App` hands the table plus
+// the open row to `useRowDrawerSlot` and
 // renders the one node it gets back, so adding a row kind is one entry here — the
 // same shape `LIST_FILTERS` gives the leaderboard filters (`urlState.ts`): a
 // generic declaration table walked by shared machinery, with the per-kind
@@ -12,8 +13,19 @@
 // `react-hooks/rules-of-hooks` is an error here: a table cannot be mapped into
 // hook calls, so exactly one load runs, for the one row the view displays.
 import { createElement, useCallback, type ReactNode } from "react";
-import type { History, Job, JobHistory, LatestWins, TestCase } from "./api";
+import {
+  setAcknowledge,
+  setQuarantine,
+  type History,
+  type Job,
+  type JobHistory,
+  type LatestWins,
+  type TestCase,
+} from "./api";
+import { AcknowledgeDialog, type AcknowledgeChoice } from "./components/AcknowledgeDialog";
 import { JobDrawer } from "./components/JobDrawer";
+import { QuarantineDialog, type QuarantineChoice } from "./components/QuarantineDialog";
+import { isAcknowledged } from "./components/resultCells";
 import { TestDrawer } from "./components/TestDrawer";
 import {
   useRowHistoryLoad,
@@ -59,7 +71,33 @@ export interface DrawerContext {
   handlers: DrawerHandlers;
 }
 
-/** One row kind: its history load and the drawer that renders it. */
+/** The reversible human decisions the dashboard knows, and their names. */
+export type DecisionName = "quarantine" | "acknowledge";
+
+/** What the declared dialog can do: dismiss, or settle with what it collected. */
+export interface DecisionControls<TChoice> {
+  close: () => void;
+  confirm: (choice: TChoice) => void;
+}
+
+/**
+ * One declared decision, in the table's erased form: the members take the row
+ * the decision is about, whatever kind it is. `declared` is where a member is
+ * written in its own row and choice types, so no entry body needs a cast —
+ * heterogeneity is the table's existing convention (`DrawerContext.data`).
+ */
+export interface RowDecision {
+  /** The api write: the plain toggle with no choice, the collected one with it. */
+  call: (row: unknown, decided: boolean, choice: unknown) => Promise<unknown>;
+  /** Has this row already had the decision? Decides the one-click path. */
+  isDecided: (row: unknown) => boolean;
+  /** The entity's row id; `kind` comes from this entry, never from the caller. */
+  rowId: (row: unknown) => number;
+  /** The dialog the decision opens, built from the pending row. */
+  dialog: (row: unknown, controls: DecisionControls<unknown>) => ReactNode;
+}
+
+/** One row kind: its history load, the drawer that renders it, and its decisions. */
 export interface RowDescriptor<K extends string> {
   /** The key this kind's rows are registered and reloaded under. */
   kind: K;
@@ -77,6 +115,13 @@ export interface RowDescriptor<K extends string> {
   load: (rowId: number | null, guard: LatestWins, request: number) => Promise<unknown>;
   /** The drawer for this kind's open row, from the slot's context. */
   render: (ctx: DrawerContext) => ReactNode;
+  /**
+   * The reversible human decisions this kind offers, keyed by name. An absent
+   * key means the kind has no such decision — Quarantine is declared only on the
+   * Tests entry, which is where the Tests-only asymmetry now lives rather than in
+   * which call sites happen to exist.
+   */
+  decisions: Partial<Record<DecisionName, RowDecision>>;
 }
 
 /** The slot's data narrowed to a Test history: this row's, or nothing to read. */
@@ -94,6 +139,25 @@ function isJobHistory(data: unknown, id: number): data is JobHistory {
   return (
     typeof data === "object" && data !== null && "job" in data && (data as JobHistory).job.id === id
   );
+}
+
+/**
+ * One decision declaration, typed in its own row and choice types and erased
+ * once for the table — the single place a decision casts, the way `isTestHistory`
+ * is the single place a payload narrows.
+ */
+function declared<TEntity, TChoice>(spec: {
+  call: (row: TEntity, decided: boolean, choice: TChoice | null) => Promise<unknown>;
+  isDecided: (row: TEntity) => boolean;
+  rowId: (row: TEntity) => number;
+  dialog: (row: TEntity, controls: DecisionControls<TChoice>) => ReactNode;
+}): RowDecision {
+  return {
+    call: (row, decided, choice) => spec.call(row as TEntity, decided, choice as TChoice | null),
+    isDecided: (row) => spec.isDecided(row as TEntity),
+    rowId: (row) => spec.rowId(row as TEntity),
+    dialog: (row, controls) => spec.dialog(row as TEntity, controls as DecisionControls<TChoice>),
+  };
 }
 
 /** The row kinds the dashboard displays, in the order the slot walks them. */
@@ -114,6 +178,46 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
         onOpenJob: handlers.openJobFromTest,
         onOpenCiRun: handlers.openCiRun,
       }),
+    decisions: {
+      // The facts App spells today at its three confirmed-decision declarations
+      // and their three dialog renders: the write, the predicate that picks the
+      // one-click path, the row the reload tail names, and the dialog.
+      quarantine: declared<TestCase, QuarantineChoice>({
+        call: (t, decided, choice) =>
+          choice == null
+            ? setQuarantine(t.id, decided)
+            : setQuarantine(t.id, decided, {
+                reason: choice.reason,
+                expiresInDays: choice.expiresInDays,
+              }),
+        isDecided: (t) => t.quarantined,
+        rowId: (t) => t.id,
+        // The dialog reads the Test itself: it derives its own heading and scope.
+        dialog: (t, { close, confirm }) =>
+          createElement(QuarantineDialog, { test: t, onClose: close, onConfirm: confirm }),
+      }),
+      acknowledge: declared<TestCase, AcknowledgeChoice>({
+        call: (t, decided, choice) =>
+          choice == null
+            ? setAcknowledge("tests", t.id, decided)
+            : setAcknowledge("tests", t.id, decided, {
+                reason: choice.reason,
+                days: choice.days,
+              }),
+        isDecided: (t) => isAcknowledged(t.acknowledged_until),
+        rowId: (t) => t.id,
+        // `AcknowledgeDialog` takes plain strings, so the entry derives the
+        // heading's kind word, the name and the scope line it shows.
+        dialog: (t, { close, confirm }) =>
+          createElement(AcknowledgeDialog, {
+            kind: "test",
+            name: t.name,
+            scope: `${t.repo} / ${t.project}`,
+            onClose: close,
+            onConfirm: confirm,
+          }),
+      }),
+    },
   },
   {
     kind: "jobs",
@@ -131,6 +235,31 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
         onOpenCiRun: handlers.openCiRun,
         onAcknowledge: handlers.toggleJobAcknowledge,
       }),
+    decisions: {
+      // Acknowledge only: a Job has no Quarantine — the Tests entry above has it,
+      // and this one has no such key.
+      acknowledge: declared<Job, AcknowledgeChoice>({
+        call: (j, decided, choice) =>
+          choice == null
+            ? setAcknowledge("jobs", j.id, decided)
+            : setAcknowledge("jobs", j.id, decided, {
+                reason: choice.reason,
+                days: choice.days,
+              }),
+        isDecided: (j) => isAcknowledged(j.acknowledged_until),
+        rowId: (j) => j.id,
+        // The Job scope line is the pipeline, joined with a middot — the other
+        // spelling App writes today.
+        dialog: (j, { close, confirm }) =>
+          createElement(AcknowledgeDialog, {
+            kind: "job",
+            name: j.name,
+            scope: `${j.repo} · ${j.pipeline}`,
+            onClose: close,
+            onConfirm: confirm,
+          }),
+      }),
+    },
   },
 ];
 
