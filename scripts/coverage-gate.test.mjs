@@ -687,6 +687,21 @@ test("main passes with a notice and floors only when no baseline matches", () =>
   }
 });
 
+test("main skips gh entirely and passes when BASE_REF is empty or unset", () => {
+  const dir = fixtureDir({ "summary.json": summaryWith(87, 71) });
+  for (const env of [{ BASE_REF: "" }, {}]) {
+    const throwingGh = () => {
+      throw new Error("gh must not be called without BASE_REF");
+    };
+    const result = runMainInProcess(
+      [path.join(dir, "summary.json"), "--baseline-artifact", "rust-coverage"],
+      { env, runGh: throwingGh },
+    );
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /::notice::No rust-coverage baseline for .* yet; only the floors apply\./);
+  }
+});
+
 test("main still fails the floors when no baseline artifact exists", () => {
   const dir = fixtureDir({
     "summary.json": summaryWith(87, 71),

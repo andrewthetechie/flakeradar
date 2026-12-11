@@ -366,6 +366,9 @@ function defaultRunGh(args) {
  * A failed list or download throws, never reading a broken fetch as no baseline.
  */
 function fetchBaselineSummary(artifact, baseRef, gh) {
+  if (!baseRef) {
+    return null;
+  }
   const repository = process.env.GITHUB_REPOSITORY;
   let selected;
   try {
