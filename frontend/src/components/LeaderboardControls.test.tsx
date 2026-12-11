@@ -1,224 +1,178 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LeaderboardControls } from "./LeaderboardControls";
+import { DEFAULT_VIEW, listFilterSlice, type ListFilters, type ViewState } from "../urlState";
 
-const base = {
-  sort: "score" as const,
-  showStable: false,
-  search: "",
-  onSort: () => {},
-  onShowStable: () => {},
-  onSearch: () => {},
-};
+// The component's input is the filter slice App already holds (`listFilterSlice`
+// of a ViewState), so the fixtures are built the same way and name no field: a
+// case says which filter value it cares about, and the table supplies the rest.
+const slice = (patch: Partial<ViewState> = {}): ListFilters =>
+  listFilterSlice({ ...DEFAULT_VIEW, ...patch });
+
+const PIPELINES = [".github/workflows/ci.yml", ".github/workflows/nightly.yml"];
+
+/** Render the controls over a slice and hand back the patch spy they report to. */
+function renderControls(patch: Partial<ViewState> = {}) {
+  const onFilterPatch = vi.fn();
+  const result = render(
+    <LeaderboardControls
+      filters={slice(patch)}
+      onFilterPatch={onFilterPatch}
+      pipelines={PIPELINES}
+    />,
+  );
+  // A rerender hands over a fresh slice object, as the app does on every load.
+  const rerenderPatch = (next: Partial<ViewState>) =>
+    result.rerender(
+      <LeaderboardControls
+        filters={slice(next)}
+        onFilterPatch={onFilterPatch}
+        pipelines={PIPELINES}
+      />,
+    );
+  return { onFilterPatch, rerenderPatch, unmount: result.unmount };
+}
 
 const quarantinedBox = () => screen.queryByRole("checkbox", { name: /quarantined only/i });
-const issueSelect = () => screen.queryByRole("combobox", { name: /issue/i });
+const brokenBox = () => screen.queryByRole("checkbox", { name: /broken on default branch/i });
+const acknowledgedBox = () => screen.queryByRole("checkbox", { name: /acknowledged only/i });
+const stableBox = () => screen.queryByRole("checkbox", { name: /show stable/i });
+const newFlakyBox = () => screen.queryByRole("checkbox", { name: /new in the last 7 days/i });
+const causeSelect = () => screen.queryByRole("combobox", { name: /likely cause/i });
 const pipelineSelect = () => screen.queryByRole("combobox", { name: /pipeline/i });
+const issueSelect = () => screen.queryByRole("combobox", { name: /issue/i });
+const sortSelect = () => screen.queryByRole("combobox", { name: /sort by/i });
+const searchBox = () => screen.queryByRole("searchbox");
 
-describe("LeaderboardControls quarantine and issue filters", () => {
-  it("shows both controls when the view provides their handlers", () => {
-    render(
-      <LeaderboardControls
-        {...base}
-        quarantined={false}
-        issue={null}
-        onQuarantined={() => {}}
-        onIssue={() => {}}
-      />,
-    );
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("LeaderboardControls view gating", () => {
+  it("renders the Tests filters, and no pipeline select even with pipelines to list", () => {
+    const { onFilterPatch } = renderControls();
+    expect(causeSelect()).toBeInTheDocument();
     expect(quarantinedBox()).toBeInTheDocument();
-    expect(issueSelect()).toBeInTheDocument();
-  });
-
-  it("shows neither control for a view without the handlers (jobs)", () => {
-    render(<LeaderboardControls {...base} />);
-    expect(quarantinedBox()).not.toBeInTheDocument();
-    expect(issueSelect()).not.toBeInTheDocument();
-  });
-
-  it("checking the box reports quarantined only", () => {
-    const onQuarantined = vi.fn();
-    render(<LeaderboardControls {...base} quarantined={false} onQuarantined={onQuarantined} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /quarantined only/i }));
-    expect(onQuarantined).toHaveBeenCalledWith(true);
-  });
-
-  it("the new-flaky checkbox reports the window, or null when unticked", () => {
-    const onNewDays = vi.fn();
-    const { unmount } = render(
-      <LeaderboardControls {...base} newDays={null} onNewDays={onNewDays} />,
-    );
-    // Rendered whenever the view wires it, i.e. in the Tests and Jobs views alike.
-    fireEvent.click(screen.getByRole("checkbox", { name: /new in the last 7 days/i }));
-    expect(onNewDays).toHaveBeenLastCalledWith(7);
-    unmount();
-    render(<LeaderboardControls {...base} newDays={7} onNewDays={onNewDays} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /new in the last 7 days/i }));
-    expect(onNewDays).toHaveBeenLastCalledWith(null);
-  });
-
-  it("shows no new-flaky checkbox for a view without the handler", () => {
-    render(<LeaderboardControls {...base} />);
-    expect(
-      screen.queryByRole("checkbox", { name: /new in the last 7 days/i }),
-    ).not.toBeInTheDocument();
-  });
-
-  it("the issue select reports linked, none and any", () => {
-    const onIssue = vi.fn();
-    render(<LeaderboardControls {...base} issue={null} onIssue={onIssue} />);
-    const select = screen.getByRole("combobox", { name: /issue/i });
-    fireEvent.change(select, { target: { value: "linked" } });
-    expect(onIssue).toHaveBeenLastCalledWith("linked");
-    fireEvent.change(select, { target: { value: "none" } });
-    expect(onIssue).toHaveBeenLastCalledWith("none");
-    fireEvent.change(select, { target: { value: "" } });
-    expect(onIssue).toHaveBeenLastCalledWith(null);
-  });
-});
-
-describe("LeaderboardControls pipeline filter", () => {
-  it("lists All and one option per pipeline of the summary", () => {
-    render(
-      <LeaderboardControls
-        {...base}
-        pipelines={[".github/workflows/ci.yml", ".github/workflows/nightly.yml"]}
-        pipeline={null}
-        onPipeline={() => {}}
-      />,
-    );
-    const select = screen.getByRole("combobox", { name: /pipeline/i });
-    expect(
-      within(select)
-        .getAllByRole("option")
-        .map((o) => o.textContent),
-    ).toEqual(["All", ".github/workflows/ci.yml", ".github/workflows/nightly.yml"]);
-    expect(select).toHaveValue("");
-  });
-
-  it("the pipeline select reports the name, and All reports null", () => {
-    const onPipeline = vi.fn();
-    render(
-      <LeaderboardControls
-        {...base}
-        pipelines={["ci.yml"]}
-        pipeline="ci.yml"
-        onPipeline={onPipeline}
-      />,
-    );
-    const select = screen.getByRole("combobox", { name: /pipeline/i });
-    expect(select).toHaveValue("ci.yml");
-    fireEvent.change(select, { target: { value: "" } });
-    expect(onPipeline).toHaveBeenCalledWith(null);
-  });
-
-  it("shows no pipeline select for a view without the handler (tests)", () => {
-    render(<LeaderboardControls {...base} issue={null} onIssue={() => {}} />);
+    expect(brokenBox()).toBeInTheDocument();
+    // `pipeline` lists only the jobs view in the table, so the bundle data alone
+    // cannot opt its control in on a tests-view slice.
     expect(pipelineSelect()).not.toBeInTheDocument();
+    // The controls that do render report through the one seam.
+    fireEvent.change(screen.getByRole("combobox", { name: /issue/i }), {
+      target: { value: "linked" },
+    });
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ issue: "linked" });
+  });
+
+  it("renders the Jobs filters, no Tests-only control, and the pipeline patch", () => {
+    const { onFilterPatch } = renderControls({ view: "jobs" });
+    const select = pipelineSelect();
+    expect(select).toBeInTheDocument();
+    expect(causeSelect()).not.toBeInTheDocument();
+    expect(quarantinedBox()).not.toBeInTheDocument();
+    expect(brokenBox()).not.toBeInTheDocument();
+    fireEvent.change(select!, { target: { value: PIPELINES[0] } });
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ pipeline: PIPELINES[0] });
+    fireEvent.change(select!, { target: { value: "" } });
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ pipeline: null });
+  });
+
+  it("renders search, sort, stable, acknowledged, issue and new-flaky in both views", () => {
+    for (const view of ["tests", "jobs"] as const) {
+      const { unmount } = renderControls({ view });
+      for (const control of [
+        searchBox(),
+        sortSelect(),
+        stableBox(),
+        acknowledgedBox(),
+        issueSelect(),
+        newFlakyBox(),
+      ]) {
+        expect(control).not.toBeNull();
+      }
+      unmount();
+    }
   });
 });
 
-describe("LeaderboardControls sort and filter handlers", () => {
-  it("the sort select reports the chosen key", () => {
-    const onSort = vi.fn();
-    render(<LeaderboardControls {...base} onSort={onSort} />);
-    fireEvent.change(screen.getByRole("combobox", { name: /sort by/i }), {
-      target: { value: "last_seen" },
-    });
-    expect(onSort).toHaveBeenCalledWith("last_seen");
+describe("LeaderboardControls filter patches", () => {
+  it("the quarantined and broken boxes each emit exactly their own patch", () => {
+    const first = renderControls();
+    fireEvent.click(screen.getByRole("checkbox", { name: /quarantined only/i }));
+    expect(first.onFilterPatch).toHaveBeenCalledTimes(1);
+    expect(first.onFilterPatch).toHaveBeenLastCalledWith({ quarantined: true });
+    first.unmount();
+
+    const second = renderControls();
+    fireEvent.click(screen.getByRole("checkbox", { name: /broken on default branch/i }));
+    expect(second.onFilterPatch).toHaveBeenCalledTimes(1);
+    expect(second.onFilterPatch).toHaveBeenLastCalledWith({ broken: true });
   });
 
-  it("the sort select reports the impact key", () => {
-    const onSort = vi.fn();
-    render(<LeaderboardControls {...base} onSort={onSort} />);
+  it("the new-flaky box emits the window, and null when unticked", () => {
+    const { onFilterPatch, rerenderPatch } = renderControls();
+    fireEvent.click(newFlakyBox()!);
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ newDays: 7 });
+    // Ticked in the slice, so unticking it turns the filter off with null, the
+    // value `applyPatch`'s relist rule compares against.
+    rerenderPatch({ newDays: 7 });
+    const box = screen.getByRole("checkbox", { name: /new in the last 7 days/i });
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ newDays: null });
+  });
+
+  it("the sort select, the stable box and the acknowledged box emit their patches", () => {
+    const { onFilterPatch } = renderControls();
     fireEvent.change(screen.getByRole("combobox", { name: /sort by/i }), {
       target: { value: "impact" },
     });
-    expect(onSort).toHaveBeenCalledWith("impact");
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ sort: "impact" });
+    fireEvent.click(screen.getByRole("checkbox", { name: /show stable/i }));
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ showStable: true });
+    fireEvent.click(screen.getByRole("checkbox", { name: /acknowledged only/i }));
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ acknowledged: true });
   });
 
-  it("the sort select lists Impact after Proven flakes", () => {
-    render(<LeaderboardControls {...base} />);
-    expect(
-      within(screen.getByRole("combobox", { name: /sort by/i }))
-        .getAllByRole("option")
-        .map((o) => o.textContent),
-    ).toEqual(["Flakiness score", "Last seen", "Proven flakes", "Impact"]);
-  });
-
-  it("the cause select reports the category, and Any reports null", () => {
-    const onCause = vi.fn();
-    render(<LeaderboardControls {...base} cause={null} causeCounts={null} onCause={onCause} />);
+  it("the cause select emits the category, and Any emits null rather than an empty string", () => {
+    const { onFilterPatch } = renderControls();
     const cause = screen.getByRole("combobox", { name: /likely cause/i });
     fireEvent.change(cause, { target: { value: "timing" } });
-    expect(onCause).toHaveBeenLastCalledWith("timing");
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ cause: "timing" });
     fireEvent.change(cause, { target: { value: "" } });
-    expect(onCause).toHaveBeenLastCalledWith(null);
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ cause: null });
+    expect(onFilterPatch).not.toHaveBeenCalledWith({ cause: "" });
   });
 
-  it("the pipeline select lists only All when the summary has no pipelines", () => {
-    render(<LeaderboardControls {...base} onPipeline={() => {}} />);
-    const select = screen.getByRole("combobox", { name: /pipeline/i });
-    expect(
-      within(select)
-        .getAllByRole("option")
-        .map((o) => o.textContent),
-    ).toEqual(["All"]);
-  });
+  it("the search box emits q after 300 ms of quiet, and the cleared term too", async () => {
+    vi.useFakeTimers();
+    const { onFilterPatch, rerenderPatch } = renderControls();
+    const input = screen.getByRole("searchbox") as HTMLInputElement;
 
-  it("the stable checkbox reports the new value", () => {
-    const onShowStable = vi.fn();
-    render(<LeaderboardControls {...base} onShowStable={onShowStable} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /show stable/i }));
-    expect(onShowStable).toHaveBeenCalledWith(true);
-  });
+    fireEvent.change(input, { target: { value: "log" } });
+    expect(input.value).toBe("log");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(onFilterPatch).not.toHaveBeenCalled();
 
-  it("the quarantined box is unchecked when the view omits it", () => {
-    render(<LeaderboardControls {...base} onQuarantined={() => {}} />);
-    expect(screen.getByRole("checkbox", { name: /quarantined only/i })).not.toBeChecked();
-  });
+    // A re-render that hands over a genuinely different slice — a sort change,
+    // which defeats the single-entry memo in urlState.ts — must not restart the
+    // timer, so the keystroke still lands on its original 300 ms deadline.
+    rerenderPatch({ sort: "proven" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(onFilterPatch).toHaveBeenCalledTimes(1);
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ q: "log" });
 
-  it("the broken checkbox defaults to unchecked when the value is unknown", () => {
-    render(<LeaderboardControls {...base} onBroken={() => {}} />);
-    // onBroken wires the control, but `broken` is undefined, so the `broken ?? false`
-    // fallback renders the box unchecked.
-    expect(screen.getByRole("checkbox", { name: /broken on default branch/i })).not.toBeChecked();
-  });
-
-  it("the broken checkbox reports the new value", () => {
-    const onBroken = vi.fn();
-    const { unmount } = render(
-      <LeaderboardControls {...base} broken={false} onBroken={onBroken} />,
-    );
-    fireEvent.click(screen.getByRole("checkbox", { name: /broken on default branch/i }));
-    expect(onBroken).toHaveBeenLastCalledWith(true);
-    unmount();
-    render(<LeaderboardControls {...base} broken={true} onBroken={onBroken} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /broken on default branch/i }));
-    expect(onBroken).toHaveBeenLastCalledWith(false);
-  });
-
-  it("shows no broken checkbox for a view without the handler (jobs)", () => {
-    render(<LeaderboardControls {...base} />);
-    expect(
-      screen.queryByRole("checkbox", { name: /broken on default branch/i }),
-    ).not.toBeInTheDocument();
-  });
-
-  it("checking the box reports acknowledged only", () => {
-    const onAcknowledged = vi.fn();
-    render(<LeaderboardControls {...base} acknowledged={false} onAcknowledged={onAcknowledged} />);
-    fireEvent.click(screen.getByRole("checkbox", { name: /acknowledged only/i }));
-    expect(onAcknowledged).toHaveBeenCalledWith(true);
-  });
-
-  it("the acknowledged box defaults to unchecked when the value is unknown", () => {
-    render(<LeaderboardControls {...base} onAcknowledged={() => {}} />);
-    expect(screen.getByRole("checkbox", { name: /acknowledged only/i })).not.toBeChecked();
-  });
-
-  it("shows no acknowledged checkbox for a view without the handler", () => {
-    render(<LeaderboardControls {...base} />);
-    expect(screen.queryByRole("checkbox", { name: /acknowledged only/i })).not.toBeInTheDocument();
+    // Once the term is in the slice, clearing the box emits the empty term: it
+    // is a real filter value, not an omission.
+    rerenderPatch({ q: "log" });
+    fireEvent.change(input, { target: { value: "" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(onFilterPatch).toHaveBeenLastCalledWith({ q: "" });
   });
 });

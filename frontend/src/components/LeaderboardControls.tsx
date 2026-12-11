@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { FAILURE_CATEGORIES, type FailureCategory, type IssueFilter, type SortKey } from "../api";
+import { LIST_FILTERS, type ListFilterField, type ListFilters, type ViewState } from "../urlState";
 
 const SORT_LABELS: Record<SortKey, string> = {
   score: "Flakiness score",
@@ -20,105 +21,80 @@ const SEARCH_DEBOUNCE_MS = 300;
 const NEW_FLAKY_DAYS = 7;
 
 export function LeaderboardControls({
-  sort,
-  showStable,
+  filters,
   stableLabel = "Show stable tests",
-  cause,
-  causeCounts,
-  quarantined,
-  broken,
-  acknowledged,
-  issue,
-  newDays,
-  pipelines,
-  pipeline,
-  search,
   searchPlaceholder,
-  onSort,
-  onShowStable,
-  onCause,
-  onQuarantined,
-  onBroken,
-  onAcknowledged,
-  onIssue,
-  onNewDays,
-  onPipeline,
-  onSearch,
+  causeCounts,
+  pipelines,
+  onFilterPatch,
 }: {
-  sort: SortKey;
-  showStable: boolean;
+  /** The filter slice of the view this leaderboard lists, from `listFilterSlice`. */
+  filters: ListFilters;
   stableLabel?: string;
-  cause?: FailureCategory | null;
+  searchPlaceholder?: string;
+  /** Tests view: counts per category, from the tests summary. */
   causeCounts?: Record<FailureCategory, number> | null;
-  quarantined?: boolean;
-  broken?: boolean;
-  /** Both views: list only what a person acknowledged (still live). */
-  acknowledged?: boolean;
-  issue?: IssueFilter | null;
-  /** Both views: days window of the "new flaky" filter, or null when it is off. */
-  newDays?: number | null;
   /** Jobs view: Pipeline names of the current scope, from the job summary. */
   pipelines?: string[] | null;
-  pipeline?: string | null;
-  search: string;
-  searchPlaceholder?: string;
-  onSort: (sort: SortKey) => void;
-  onShowStable: (show: boolean) => void;
-  onCause?: (cause: FailureCategory | null) => void;
-  onQuarantined?: (quarantined: boolean) => void;
-  onBroken?: (broken: boolean) => void;
-  onAcknowledged?: (acknowledged: boolean) => void;
-  onIssue?: (issue: IssueFilter | null) => void;
-  /** Both views: turn the "new flaky" filter on with the day window, or off with null. */
-  onNewDays?: (newDays: number | null) => void;
-  onPipeline?: (pipeline: string | null) => void;
-  onSearch: (q: string) => void;
+  /** One seam for every control: the patch lands on App's `setView`. */
+  onFilterPatch: (patch: Partial<ViewState>) => void;
 }) {
+  // Which views offer which filter is stated once, in `LIST_FILTERS[].views`: a
+  // control renders exactly when its descriptor lists the view being rendered.
+  const offers = (field: ListFilterField): boolean =>
+    LIST_FILTERS.some((d) => d.field === field && d.views.includes(filters.view));
+
   // Local text so typing stays instant; the URL (and a fetch) only sees the
   // term once the keystrokes have been quiet for SEARCH_DEBOUNCE_MS.
-  const [text, setText] = useState(search);
+  const [text, setText] = useState(filters.q);
   // Keep in sync with the URL for back / forward navigation.
-  useEffect(() => setText(search), [search]);
+  useEffect(() => setText(filters.q), [filters.q]);
   useEffect(() => {
-    if (text === search) return;
-    const timer = setTimeout(() => onSearch(text), SEARCH_DEBOUNCE_MS);
+    if (text === filters.q) return;
+    const timer = setTimeout(() => onFilterPatch({ q: text }), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [text, search, onSearch]);
+  }, [text, filters.q, onFilterPatch]);
 
   return (
     <div className="flex flex-wrap items-center gap-4 text-xs text-text-2">
-      <label className="flex items-center gap-2">
-        Search
-        <input
-          type="search"
-          className="control py-0.5 text-xs"
-          value={text}
-          maxLength={200}
-          placeholder={searchPlaceholder}
-          onChange={(e) => setText(e.target.value)}
-        />
-      </label>
-      <label className="flex items-center gap-2">
-        Sort by
-        <select
-          className="control py-0.5 text-xs"
-          value={sort}
-          onChange={(e) => onSort(e.target.value as SortKey)}
-        >
-          {(Object.keys(SORT_LABELS) as SortKey[]).map((k) => (
-            <option key={k} value={k}>
-              {SORT_LABELS[k]}
-            </option>
-          ))}
-        </select>
-      </label>
-      {onCause && (
+      {offers("q") && (
+        <label className="flex items-center gap-2">
+          Search
+          <input
+            type="search"
+            className="control py-0.5 text-xs"
+            value={text}
+            maxLength={200}
+            placeholder={searchPlaceholder}
+            onChange={(e) => setText(e.target.value)}
+          />
+        </label>
+      )}
+      {offers("sort") && (
+        <label className="flex items-center gap-2">
+          Sort by
+          <select
+            className="control py-0.5 text-xs"
+            value={filters.sort}
+            onChange={(e) => onFilterPatch({ sort: e.target.value as SortKey })}
+          >
+            {(Object.keys(SORT_LABELS) as SortKey[]).map((k) => (
+              <option key={k} value={k}>
+                {SORT_LABELS[k]}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {offers("cause") && (
         <label className="flex items-center gap-2">
           Likely cause
           <select
             className="control py-0.5 text-xs"
-            value={cause ?? ""}
-            onChange={(e) => onCause((e.target.value || null) as FailureCategory | null)}
+            value={filters.cause ?? ""}
+            onChange={(e) =>
+              onFilterPatch({ cause: (e.target.value || null) as FailureCategory | null })
+            }
           >
             <option value="">Any</option>
             {FAILURE_CATEGORIES.map((c) => (
@@ -129,13 +105,13 @@ export function LeaderboardControls({
           </select>
         </label>
       )}
-      {onPipeline && (
+      {offers("pipeline") && (
         <label className="flex items-center gap-2">
           Pipeline
           <select
             className="control py-0.5 text-xs"
-            value={pipeline ?? ""}
-            onChange={(e) => onPipeline(e.target.value || null)}
+            value={filters.pipeline ?? ""}
+            onChange={(e) => onFilterPatch({ pipeline: e.target.value || null })}
           >
             <option value="">All</option>
             {(pipelines ?? []).map((name) => (
@@ -146,13 +122,15 @@ export function LeaderboardControls({
           </select>
         </label>
       )}
-      {onIssue && (
+      {offers("issue") && (
         <label className="flex items-center gap-2">
           Issue
           <select
             className="control py-0.5 text-xs"
-            value={issue ?? ""}
-            onChange={(e) => onIssue((e.target.value || null) as IssueFilter | null)}
+            value={filters.issue ?? ""}
+            onChange={(e) =>
+              onFilterPatch({ issue: (e.target.value || null) as IssueFilter | null })
+            }
           >
             <option value="">Any</option>
             {(Object.keys(ISSUE_LABELS) as IssueFilter[]).map((i) => (
@@ -163,55 +141,57 @@ export function LeaderboardControls({
           </select>
         </label>
       )}
-      <label className="flex cursor-pointer items-center gap-2">
-        <input
-          type="checkbox"
-          className="size-3.5 accent-(--signal)"
-          checked={showStable}
-          onChange={(e) => onShowStable(e.target.checked)}
-        />
-        {stableLabel}
-      </label>
-      {onQuarantined && (
+      {offers("showStable") && (
         <label className="flex cursor-pointer items-center gap-2">
           <input
             type="checkbox"
             className="size-3.5 accent-(--signal)"
-            checked={quarantined ?? false}
-            onChange={(e) => onQuarantined(e.target.checked)}
+            checked={filters.showStable}
+            onChange={(e) => onFilterPatch({ showStable: e.target.checked })}
+          />
+          {stableLabel}
+        </label>
+      )}
+      {offers("quarantined") && (
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            className="size-3.5 accent-(--signal)"
+            checked={filters.quarantined}
+            onChange={(e) => onFilterPatch({ quarantined: e.target.checked })}
           />
           Quarantined only
         </label>
       )}
-      {onBroken && (
+      {offers("broken") && (
         <label className="flex cursor-pointer items-center gap-2">
           <input
             type="checkbox"
             className="size-3.5 accent-(--signal)"
-            checked={broken ?? false}
-            onChange={(e) => onBroken(e.target.checked)}
+            checked={filters.broken}
+            onChange={(e) => onFilterPatch({ broken: e.target.checked })}
           />
           Broken on default branch
         </label>
       )}
-      {onAcknowledged && (
+      {offers("acknowledged") && (
         <label className="flex cursor-pointer items-center gap-2">
           <input
             type="checkbox"
             className="size-3.5 accent-(--signal)"
-            checked={acknowledged ?? false}
-            onChange={(e) => onAcknowledged(e.target.checked)}
+            checked={filters.acknowledged}
+            onChange={(e) => onFilterPatch({ acknowledged: e.target.checked })}
           />
           Acknowledged only
         </label>
       )}
-      {onNewDays && (
+      {offers("newDays") && (
         <label className="flex cursor-pointer items-center gap-2">
           <input
             type="checkbox"
             className="size-3.5 accent-(--signal)"
-            checked={newDays != null}
-            onChange={(e) => onNewDays(e.target.checked ? NEW_FLAKY_DAYS : null)}
+            checked={filters.newDays != null}
+            onChange={(e) => onFilterPatch({ newDays: e.target.checked ? NEW_FLAKY_DAYS : null })}
           />
           New in the last {NEW_FLAKY_DAYS} days
         </label>
