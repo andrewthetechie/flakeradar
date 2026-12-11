@@ -484,6 +484,96 @@ describe("App", () => {
     expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
   });
 
+  // The 5 s pending-Report re-poll (App.tsx) is the read the clock Tasks
+  // re-schedule, so its failure path is pinned here: a failed round writes no
+  // answer, the answered rows stay, and the banner is the one surface it hits.
+  it("raises the banner and keeps the rows when the pending-Report re-poll fails", async () => {
+    let failuresReads = 0;
+    vi.useFakeTimers();
+    const urls = stubOrdered([
+      [
+        "/api/ci-runs/",
+        // Read 1 answers while reports are still landing, which is what arms the
+        // 5 s round; read 2 is that round's failure. `failed: 0` keeps the view's
+        // counts-bar alert off screen, so the banner is the only role="alert".
+        () =>
+          ++failuresReads === 1
+            ? json(ciRunBody({ reports: { pending: 2, processed: 1, failed: 0 } }))
+            : new Response("boom", { status: 500 }),
+      ],
+      ["/api/repos", () => json([])],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ]);
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+
+    // The first load answered, so the rows are on screen and nothing is failing
+    // yet: the alert below can only come from the re-poll, not from mount.
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // One act for one round: the re-poll's read is the one that 500s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(failuresReads).toBe(2);
+
+    // A failed read writes no answer: the rows survive, the banner names the
+    // failing URL, and the view adds no error line of its own.
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toMatch(/\/api\/ci-runs\//);
+    expect(alert.textContent).toContain("500");
+    expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Could not read CI run/)).not.toBeInTheDocument();
+    expect(urls.filter((u) => u.startsWith("/api/ci-runs/"))).toHaveLength(2);
+  });
+
+  it("clears the banner when the CI run read answers well again after a failing re-poll round", async () => {
+    let failuresReads = 0;
+    vi.useFakeTimers();
+    stubOrdered([
+      [
+        "/api/ci-runs/",
+        // Read 1 arms the 5 s round, read 2 is its 500, and every read after is
+        // a healthy answer with nothing pending: the rows are identical and no
+        // new 5 s round arms, so the same case stays true once the re-poll is
+        // re-armed after a failing round.
+        () => {
+          if (++failuresReads === 1) {
+            return json(ciRunBody({ reports: { pending: 2, processed: 1, failed: 0 } }));
+          }
+          if (failuresReads === 2) return new Response("boom", { status: 500 });
+          return json(ciRunBody());
+        },
+      ],
+      ["/api/repos", () => json([])],
+      ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
+    ]);
+    window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
+    render(<App />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+
+    // The failing re-poll round raises the banner over the rows it did not clear.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("500");
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+
+    // A failing round leaves the re-poll unarmed, so the next read the app issues
+    // is the 30 s leaderboard tick — and its success clears the shared surface.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
+    expect(screen.queryByText(/Last refresh failed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Could not read CI run/)).not.toBeInTheDocument();
+  });
+
   it("shows the URL hint when the ci-run view is opened with no run selected", async () => {
     const urls: string[] = [];
     vi.stubGlobal(

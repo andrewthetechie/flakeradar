@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import {
   fetchFailedReports,
   setAcknowledge,
@@ -14,6 +14,7 @@ import {
   type TestCase,
   type TestPage,
 } from "./api";
+import { LEADERBOARD_POLL_MS, PENDING_REPORT_POLL_MS, usePollInterval, useRepoll } from "./clock";
 import { AcknowledgeDialog, type AcknowledgeChoice } from "./components/AcknowledgeDialog";
 import { CiRunView } from "./components/CiRunView";
 import { JobDrawer } from "./components/JobDrawer";
@@ -46,10 +47,6 @@ import {
   type ViewBundle,
 } from "./viewData";
 import { APP_VERSION } from "./version";
-
-const REFRESH_MS = 30_000;
-/** While reports are still landing, the App asks again this often (issue #26). */
-const CI_RUN_POLL_MS = 5_000;
 
 export default function App() {
   const [view, setView] = useViewState();
@@ -124,24 +121,16 @@ export default function App() {
   const refresh = list.refresh;
 
   // The hook loads on mount and re-fetches whenever the scope changes, so this
-  // effect is the 30 s poll alone, keyed on refresh's stable identity.
-  useEffect(() => {
-    const timer = setInterval(() => void refresh(), REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  // is the 30 s poll alone, keyed on refresh's stable identity.
+  usePollInterval(refresh, LEADERBOARD_POLL_MS);
 
-  // Reports still landing on the CI run view (issue #26): re-read after 5 s. The
-  // timer is armed from the answer itself — keyed on the bundle's `run` arm, not
-  // on a settle counter — so nothing re-arms until an answer has landed, and a
-  // slow or failing answer cannot stack timers. Gated on the current view, so a
-  // stale CI-run answer never polls the leaderboard.
-  useEffect(() => {
-    if (kind !== "ci-run" || ciRun?.state !== "data" || ciRun.failures.reports.pending <= 0) {
-      return;
-    }
-    const timer = setTimeout(() => void refresh(), CI_RUN_POLL_MS);
-    return () => clearTimeout(timer);
-  }, [kind, ciRun, refresh]);
+  // Reports still landing on the CI run view (issue #26): ask again every 5 s,
+  // each round armed from the last settle, so a slow or failing answer cannot
+  // stack. Gated on the current view, so a stale CI-run answer never polls the
+  // leaderboard.
+  const repollPending =
+    kind === "ci-run" && ciRun?.state === "data" && ciRun.failures.reports.pending > 0;
+  useRepoll(repollPending, refresh, PENDING_REPORT_POLL_MS);
 
   // The drawers' histories, one guarded load each at effect guard lifetime:
   // every run gets a guard of its own, cancelled when the drawer closes or the
