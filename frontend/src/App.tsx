@@ -3,9 +3,7 @@ import {
   fetchFailedReports,
   setAcknowledge,
   setQuarantine,
-  type History,
   type Job,
-  type JobHistory,
   type JobPage,
   type JobSummary,
   type RepoInfo,
@@ -17,7 +15,6 @@ import {
 import { LEADERBOARD_POLL_MS, PENDING_REPORT_POLL_MS, usePollInterval, useRepoll } from "./clock";
 import { AcknowledgeDialog, type AcknowledgeChoice } from "./components/AcknowledgeDialog";
 import { CiRunView } from "./components/CiRunView";
-import { JobDrawer } from "./components/JobDrawer";
 import { JobLeaderboard } from "./components/JobLeaderboard";
 import { JobStatTiles } from "./components/JobStatTiles";
 import { Leaderboard } from "./components/Leaderboard";
@@ -28,24 +25,13 @@ import { QuarantineDialog, type QuarantineChoice } from "./components/Quarantine
 import { isAcknowledged } from "./components/resultCells";
 import { ScopePicker } from "./components/ScopePicker";
 import { StatTiles } from "./components/StatTiles";
-import { TestDrawer } from "./components/TestDrawer";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { ViewToggle } from "./components/ViewToggle";
 import { useConfirmedDecision } from "./confirmedDecision";
-import {
-  createRowReloadRegistry,
-  useListLoad,
-  useRowHistoryLoad,
-  type GuardedLoader,
-} from "./guardedLoad";
+import { createRowReloadRegistry, useListLoad, type GuardedLoader } from "./guardedLoad";
+import { ROW_DESCRIPTORS, useRowDrawerSlot } from "./rowDescriptors";
 import { isNarrowed, listFilterSlice, useViewState } from "./urlState";
-import {
-  loadJobHistory,
-  loadTestHistory,
-  loadViewBundle,
-  type CiRunLoad,
-  type ViewBundle,
-} from "./viewData";
+import { loadViewBundle, type CiRunLoad, type ViewBundle } from "./viewData";
 import { APP_VERSION } from "./version";
 
 export default function App() {
@@ -132,54 +118,6 @@ export default function App() {
     kind === "ci-run" && ciRun?.state === "data" && ciRun.failures.reports.pending > 0;
   useRepoll(repollPending, refresh, PENDING_REPORT_POLL_MS);
 
-  // The drawers' histories, one guarded load each at effect guard lifetime:
-  // every run gets a guard of its own, cancelled when the drawer closes or the
-  // scope changes, so a closed drawer's in-flight answer is dropped without
-  // superseding the list's refresh. `refresh` stays in each loader's deps, as
-  // it was in the old effect's: a drawer re-fetches on any scope or filter
-  // change — those flow through refresh's identity, which is the filter slice's
-  // or the page's — but not on an imperative refresh() call, which leaves that
-  // identity alone. The slice is what keeps it that way: it is referentially
-  // stable across a render whose filters are unchanged, so opening a drawer or
-  // a poll tick hands back the same refresh; the CI-run fields, now load inputs
-  // threaded beside the page, change the list load's identity on purpose (the
-  // rule is documented with `listFilterSlice` in urlState.ts).
-  const testHistoryLoader = useCallback<GuardedLoader<History>>(
-    // The null arm is a safety net for a null drawer id, which `enabled` below
-    // already prevents; it stays so the loader is total on its own.
-    async (guard, request) =>
-      view.test == null ? null : loadTestHistory(view.test, guard, request),
-    // pageNumber and refresh are unread here on purpose: they are the old
-    // effect's re-fetch triggers, carried on the loader's identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view.test, pageNumber, refresh],
-  );
-  const testHistoryLoad = useRowHistoryLoad<History>(testHistoryLoader, {
-    registry,
-    // The early returns of the effect this replaces: only the Tests view with
-    // an open drawer loads, and the ci-run view loads neither history.
-    enabled: kind === "tests" && view.test != null,
-    // The drawer displays one Test, so it registers as that row's refresher: a
-    // confirmed decision on that row re-fetches this load too.
-    row: view.test == null ? undefined : { kind: "tests", id: view.test },
-    onErrorChange: setError,
-  });
-
-  const jobHistoryLoader = useCallback<GuardedLoader<JobHistory>>(
-    // The same safety net as the Test drawer's loader above.
-    async (guard, request) => (view.job == null ? null : loadJobHistory(view.job, guard, request)),
-    // The same deliberate triggers as the Test drawer's loader above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view.job, pageNumber, refresh],
-  );
-  const jobHistoryLoad = useRowHistoryLoad<JobHistory>(jobHistoryLoader, {
-    registry,
-    enabled: kind === "jobs" && view.job != null,
-    // The same as the Test drawer's: this load displays one Job.
-    row: view.job == null ? undefined : { kind: "jobs", id: view.job },
-    onErrorChange: setError,
-  });
-
   // Quarantining a Test: the direct path un-quarantines a quarantined row with
   // one click; the confirm path posts the reason and expiry the dialog
   // collected. The flow itself — pending, dialog split, refresh, error mapping
@@ -253,6 +191,45 @@ export default function App() {
       setView({ view: "ci-run", repo, ci_run: ciRun, attempt }),
     [setView],
   );
+  // The Job drawer's own row navigation: a Job execution links to its sibling
+  // Jobs, which replace the row the drawer already shows.
+  const openSiblingJob = useCallback((jobId: number) => setView({ job: jobId }), [setView]);
+
+  // The open drawer's history and its render, in one call: the descriptor table
+  // (rowDescriptors.ts) names the kind the view displays, that kind's history
+  // load and the drawer that renders it, so nothing here enumerates row kinds.
+  // The load runs at effect guard lifetime — every run gets a guard of its own,
+  // cancelled when the drawer closes or the scope changes — so a closed drawer's
+  // in-flight answer is dropped without superseding the list's refresh.
+  //
+  // `pageNumber` and `refresh` are the drawer's re-read triggers, stated once in
+  // that module: a drawer re-fetches on any scope or filter change — those flow
+  // through refresh's identity, which is the filter slice's or the page's — but
+  // not on an imperative refresh() call, which leaves that identity alone. The
+  // slice is what keeps it that way: it is referentially stable across a render
+  // whose filters are unchanged, so opening a drawer or a poll tick hands back the
+  // same refresh; the CI-run fields, now load inputs threaded beside the page,
+  // change the list load's identity on purpose (the rule is documented with
+  // `listFilterSlice` in urlState.ts). The handlers are read at render time only,
+  // so a new handler object never re-runs the load.
+  const drawer = useRowDrawerSlot({
+    table: ROW_DESCRIPTORS,
+    view,
+    pageNumber,
+    refresh,
+    registry,
+    onErrorChange: setError,
+    handlers: {
+      close: closeDrawer,
+      openTest: openTestFromJob,
+      openJobFromTest,
+      openSiblingJob,
+      openCiRun,
+      toggleQuarantine: (t) => void quarantine.toggle(t),
+      toggleTestAcknowledge: (t) => void testAcknowledge.toggle(t),
+      toggleJobAcknowledge: (j) => void jobAcknowledge.toggle(j),
+    },
+  });
 
   const visiblePage = kind === "jobs" ? jobPage : page;
 
@@ -363,17 +340,7 @@ export default function App() {
         </section>
       )}
 
-      {kind === "tests" && view.test != null && (
-        <TestDrawer
-          testId={view.test}
-          history={testHistoryLoad.data}
-          onClose={closeDrawer}
-          onToggleQuarantine={(t) => void quarantine.toggle(t)}
-          onToggleAcknowledge={(t) => void testAcknowledge.toggle(t)}
-          onOpenJob={openJobFromTest}
-          onOpenCiRun={openCiRun}
-        />
-      )}
+      {drawer.node}
       {quarantine.pending != null && (
         <QuarantineDialog
           test={quarantine.pending}
@@ -397,17 +364,6 @@ export default function App() {
           scope={`${jobAcknowledge.pending.repo} · ${jobAcknowledge.pending.pipeline}`}
           onClose={jobAcknowledge.cancel}
           onConfirm={(choice) => void jobAcknowledge.confirm(choice)}
-        />
-      )}
-      {kind === "jobs" && view.job != null && (
-        <JobDrawer
-          jobId={view.job}
-          history={jobHistoryLoad.data}
-          onClose={closeDrawer}
-          onOpenTest={openTestFromJob}
-          onOpenJob={(jobId) => setView({ job: jobId })}
-          onOpenCiRun={openCiRun}
-          onAcknowledge={(j) => void jobAcknowledge.toggle(j)}
         />
       )}
 
