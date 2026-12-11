@@ -13,12 +13,17 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use flakeradar_core::model::EntityKind;
 use flakeradar_db::entities::{
     job_executions, job_score_history, jobs, reports, test_cases, test_executions, test_runs,
     test_score_history,
 };
 use flakeradar_db::{
-    DbError, processing::ProcessingSettings, retention::RetentionSettings, retention::prune,
+    DbError,
+    decision::{self, DecisionKind, ExpiredDecision},
+    processing::ProcessingSettings,
+    retention::RetentionSettings,
+    retention::prune,
     retention::run_prune,
 };
 use flakeradar_test_support::{
@@ -436,8 +441,9 @@ async fn prune_clears_expired_quarantines_only() {
     );
     assert_eq!(kept_never.quarantine_expires_at, None);
     assert!(
-        log.lines().contains(&format!("test_id={}", expired.id)),
-        "the clear names the Test: {}",
+        log.lines()
+            .contains(&format!("kind=\"test\" id={}", expired.id)),
+        "the clear names the Test and its kind: {}",
         log.lines()
     );
 }
@@ -511,6 +517,101 @@ async fn prune_clears_expired_acknowledgements_only() {
         "the clear names the Job and its kind: {}",
         log.lines()
     );
+}
+
+/// The rows a lapse cleared, in the shape the lapse answers them.
+fn named_rows(rows: &[ExpiredDecision]) -> Vec<(EntityKind, i32, String)> {
+    rows.iter()
+        .map(|row| (row.entity, row.id, row.name.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_lapse_of_either_decision_answers_the_named_row() {
+    let now = now();
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    // One Test due for both decisions and one Job due for the acknowledgement: the
+    // two decisions clear different rows and still answer one row shape.
+    let lapsed = make_test_case(&project)
+        .name("lapsed")
+        .quarantined_at(days_before(now, 20))
+        .quarantine_reason("flaky on arm")
+        .quarantine_expires_at(days_before(now, 1))
+        .acknowledged_until(days_before(now, 1))
+        .acknowledge_reason("known")
+        .create(&db)
+        .await;
+    let lapsed_job = make_job(&pipeline)
+        .name("deploy")
+        .acknowledged_until(days_before(now, 2))
+        .acknowledge_reason("owned")
+        .create(&db)
+        .await;
+
+    let quarantines = decision::clear_expired(db.connection(), DecisionKind::Quarantine, now)
+        .await
+        .expect("the quarantine lapse runs");
+    let acknowledgements = decision::clear_expired(db.connection(), DecisionKind::Acknowledge, now)
+        .await
+        .expect("the acknowledgement lapse runs");
+
+    assert_eq!(
+        named_rows(&quarantines),
+        vec![(EntityKind::Test, lapsed.id, "lapsed".to_owned())],
+        "a lapsed quarantine names the Test it cleared"
+    );
+    assert_eq!(
+        named_rows(&acknowledgements),
+        vec![
+            (EntityKind::Test, lapsed.id, "lapsed".to_owned()),
+            (EntityKind::Job, lapsed_job.id, "deploy".to_owned()),
+        ],
+        "a lapsed acknowledgement names every row it cleared, and its entity"
+    );
+
+    // A second due set, left for the prune: the shared path above cleared the
+    // first, so the counters below can only count this round's lapse.
+    let due = make_test_case(&project)
+        .name("due")
+        .quarantined_at(days_before(now, 20))
+        .quarantine_reason("flaky on arm")
+        .quarantine_expires_at(days_before(now, 1))
+        .acknowledged_until(days_before(now, 1))
+        .acknowledge_reason("known")
+        .create(&db)
+        .await;
+    let due_job = make_job(&pipeline)
+        .name("ship")
+        .acknowledged_until(days_before(now, 2))
+        .acknowledge_reason("owned")
+        .create(&db)
+        .await;
+
+    let result = prune(db.connection(), now, &retention(), &processing(now))
+        .await
+        .expect("the prune runs");
+
+    assert_eq!(result.expired_quarantines, 1, "{result:?}");
+    assert_eq!(result.expired_acknowledgements, 2, "{result:?}");
+    let cleared = test_cases::Entity::find_by_id(due.id)
+        .one(db.connection())
+        .await
+        .expect("the Test reads")
+        .expect("the Test exists");
+    assert!(!cleared.quarantined);
+    assert_eq!(cleared.acknowledged_until, None);
+    let cleared_job = jobs::Entity::find_by_id(due_job.id)
+        .one(db.connection())
+        .await
+        .expect("the Job reads")
+        .expect("the Job exists");
+    assert_eq!(cleared_job.acknowledged_until, None);
 }
 
 #[tokio::test]

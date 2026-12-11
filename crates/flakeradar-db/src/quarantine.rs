@@ -6,9 +6,10 @@
 //! through [`crate::decision`] — the one conversion in the workspace — and writes
 //! it through [`crate::decision::set_decision`], the one decision write; the
 //! columns are the Test descriptor's, which `crate::entity` states.
-//! [`quarantine_list`] serves the skip list the runners poll, and
-//! [`clear_expired_quarantines`] states the lapse rule the retention loop's prune
-//! consumes. A quarantined Test keeps listing in
+//! [`quarantine_list`] serves the skip list the runners poll, and the lapse rule
+//! this module's clear states is what [`crate::decision::clear_expired`], the one
+//! lapse path, runs for the retention loop's prune.
+//! A quarantined Test keeps listing in
 //! the leaderboard, and the runner skip list serves it until the expiry clears
 //! or a new request releases it.
 
@@ -18,6 +19,7 @@ use flakeradar_core::{dto::QuarantineItem, model::EntityKind};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, Value};
 
+use crate::decision::ExpiredDecision;
 use crate::entity::entity;
 use crate::error::DbError;
 use crate::reads::{Scope, apply_scope};
@@ -71,13 +73,16 @@ pub async fn quarantine_list(
 /// no longer grows with the number of expired Tests. The caller logs each
 /// cleared Test it returns, which is where the operator-facing line stays.
 ///
+/// Reached through [`crate::decision::clear_expired`], the one lapse path, which is
+/// what names this clear's decision; nothing else calls it directly.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
-pub async fn clear_expired_quarantines(
+pub(crate) async fn clear_expired_quarantines(
     db: &impl ConnectionTrait,
     now: DateTimeWithTimeZone,
-) -> Result<Vec<(i32, String)>, DbError> {
+) -> Result<Vec<ExpiredDecision>, DbError> {
     let cleared = rows(
         db,
         "UPDATE test_cases SET quarantined = FALSE, quarantined_at = NULL, \
@@ -89,6 +94,12 @@ pub async fn clear_expired_quarantines(
     .await?;
     cleared
         .iter()
-        .map(|row| Ok((get::<i32>(row, "id")?, get::<String>(row, "name")?)))
+        .map(|row| {
+            Ok(ExpiredDecision {
+                entity: EntityKind::Test,
+                id: get::<i32>(row, "id")?,
+                name: get::<String>(row, "name")?,
+            })
+        })
         .collect()
 }

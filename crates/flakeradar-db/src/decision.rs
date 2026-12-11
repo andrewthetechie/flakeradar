@@ -11,7 +11,18 @@
 //! [`set_decision`] is the one write both decisions go through. It reads the row,
 //! stores the columns its [`DecisionKind`] names, and answers the stored row in
 //! that entity's own response shape, so a route serves what its `utoipa` path
-//! documents without naming a column.
+//! documents without naming a column. [`clear_expired`] is the one lapse both
+//! decisions go through: it runs the clear each decision states and answers every
+//! cleared row in one shape, so the retention loop logs either decision the same
+//! way.
+//!
+//! [`DecisionKind::expiry`] states how each decision's expiry takes effect, and it
+//! is the one place that says so: an Acknowledge is compared against its stored
+//! instant when a row is read, while a Quarantine is the one boolean stored per
+//! Test (ADR 0011, `docs/adr/0011-quarantine-gate-mode.md`), which a maintenance
+//! round clears once the instant passes. A reader of a stored row — a listing
+//! filter, the filing gate, the digest's expiring-quarantine list — asks the
+//! mechanism for its columns and clauses rather than spelling a column of its own.
 //!
 //! Which body must carry a day count is each body's own reader rule: an
 //! acknowledgement always does, a quarantine may carry none. Each [`Decision`]
@@ -55,6 +66,129 @@ impl DecisionKind {
             Self::Acknowledge => "acknowledge",
         }
     }
+
+    /// How this decision's expiry takes effect, stated once for every reader of a
+    /// stored row: the read filter, the filing gate and the digest each ask this
+    /// instead of naming a column of their own.
+    #[must_use]
+    pub const fn expiry(self) -> Expiry {
+        match self {
+            // ADR 0011 (`docs/adr/0011-quarantine-gate-mode.md`): what says a Test
+            // is quarantined is the one boolean stored per Test, and a maintenance
+            // round clears that boolean once the instant passes. A read therefore
+            // asks the boolean and never the date it leaves behind.
+            Self::Quarantine => Expiry::ByMaintenance {
+                flag: "quarantined",
+                instant: "quarantine_expires_at",
+            },
+            // An acknowledgement stores no flag, so a read compares the instant the
+            // write stored.
+            Self::Acknowledge => Expiry::AtRead {
+                instant: "acknowledged_until",
+            },
+        }
+    }
+
+    /// The condition for a live decision of this kind over the row aliased `alias`:
+    /// the stated expiry instant, still in the future at `now`.
+    ///
+    /// Only a read-time expiry has one: [`Expiry::AtRead`] is the mechanism this
+    /// clause states, and what the read filters and the filing gate ask. The
+    /// fragment carries the instant as its own value, so no caller has to know where
+    /// the clause lands: a listing and a filing gate embed it at different positions
+    /// and each gets its own placeholder (ADR 0014,
+    /// `docs/adr/0014-positional-binds-renumbered-on-embed.md`).
+    #[must_use]
+    pub(crate) fn live_condition(self, alias: &str, now: DateTimeWithTimeZone) -> Fragment {
+        let instant = self.expiry().instant_column();
+        let mut fragment = Fragment::new(format!("{alias}.{instant} > $1"));
+        fragment.bind(Value::from(now));
+        fragment
+    }
+
+    /// The condition for a lapsed or absent decision of this kind over the row
+    /// aliased `alias`: everything [`Self::live_condition`] rejects, parenthesized so
+    /// an `OR` in the surrounding statement cannot read past it. Like
+    /// [`Self::live_condition`] it carries the instant as its one value, so its
+    /// caller embeds it instead of naming a position.
+    #[must_use]
+    pub(crate) fn lapsed_condition(self, alias: &str, now: DateTimeWithTimeZone) -> Fragment {
+        let instant = self.expiry().instant_column();
+        let mut fragment = Fragment::new(format!(
+            "({alias}.{instant} IS NULL OR {alias}.{instant} <= $1)"
+        ));
+        fragment.bind(Value::from(now));
+        fragment
+    }
+}
+
+/// How one decision's expiry takes effect, as the decision's interface states it.
+///
+/// The two decisions lapse differently, and every reader of a stored row has to know
+/// which way: whether a row still carries a decision is either a comparison made when
+/// the row is read, or a fact the row stores until maintenance changes it. The
+/// variant names the columns that hold each, so a clause or a filter built from an
+/// `Expiry` can only name a column the write stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    /// The stored instant is what a read compares, at the moment the row is read: a
+    /// row past its instant has already stopped carrying the decision, however long
+    /// the stored value stays.
+    AtRead {
+        /// The stored instant a read compares against its own clock.
+        instant: &'static str,
+    },
+    /// The decision is one stored flag that says what a row is, and a maintenance
+    /// round clears that flag once the instant passes — ADR 0011
+    /// (`docs/adr/0011-quarantine-gate-mode.md`), which keeps a Quarantine one
+    /// boolean per Test so that a workflow that skips and one that gates read the
+    /// same fact. A read asks the flag and never the instant, because a flag whose
+    /// instant has passed is on its way to being cleared rather than already gone.
+    ByMaintenance {
+        /// The stored flag a read asks.
+        flag: &'static str,
+        /// The stored instant whose passing maintenance clears the flag on.
+        instant: &'static str,
+    },
+}
+
+impl Expiry {
+    /// The column a read of the decision asks: the instant for a [`Self::AtRead`]
+    /// expiry, the stored flag for a [`Self::ByMaintenance`] one.
+    #[must_use]
+    pub(crate) const fn read_column(self) -> &'static str {
+        match self {
+            Self::AtRead { instant } => instant,
+            Self::ByMaintenance { flag, .. } => flag,
+        }
+    }
+
+    /// The stored instant an expiry is measured against: the one a read compares for
+    /// a [`Self::AtRead`] expiry, and the one whose passing clears the flag for a
+    /// [`Self::ByMaintenance`] one.
+    #[must_use]
+    pub(crate) const fn instant_column(self) -> &'static str {
+        match self {
+            Self::AtRead { instant } | Self::ByMaintenance { instant, .. } => instant,
+        }
+    }
+}
+
+/// One row [`clear_expired`] cleared, named for the caller that logs it.
+///
+/// Both decisions answer this one row, so the lapse of a quarantine and that of an
+/// acknowledgement are logged from the same fields: the entity the row belongs to,
+/// its id and its name. A row is named rather than returned as a tuple, because
+/// the two decisions live on different tables and only the entity says which one
+/// a log line names.
+#[derive(Debug, Clone)]
+pub struct ExpiredDecision {
+    /// Whether the cleared row was a Test or a Job.
+    pub entity: EntityKind,
+    /// The cleared row's id.
+    pub id: i32,
+    /// The cleared row's name.
+    pub name: String,
 }
 
 /// The columns the decision stores, in the order a decision binds its values.
@@ -258,6 +392,31 @@ pub async fn set_decision(
     }))
 }
 
+/// Clears every decision of one kind whose human-set expiry has passed, all in
+/// this round, and answers the rows it cleared.
+///
+/// This is the one decision lapse, the counterpart of [`set_decision`]: each
+/// decision states its own clear, so a quarantine runs the Test's always-run
+/// `UPDATE ... RETURNING` and an acknowledgement the guarded per-table probe over
+/// both scored tables. Both answer the same [`ExpiredDecision`] row, so one caller
+/// logs and counts either decision without naming a table or a column.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn clear_expired(
+    db: &impl ConnectionTrait,
+    which: DecisionKind,
+    now: DateTimeWithTimeZone,
+) -> Result<Vec<ExpiredDecision>, DbError> {
+    match which {
+        DecisionKind::Quarantine => crate::quarantine::clear_expired_quarantines(db, now).await,
+        DecisionKind::Acknowledge => {
+            crate::acknowledge::clear_expired_acknowledgements(db, now).await
+        }
+    }
+}
+
 /// The parts of a request body the one conversion reads.
 ///
 /// A body states the flag that decides the variant and the values that belong
@@ -370,10 +529,12 @@ pub fn decision(body: impl DecisionBody) -> Decision {
 mod tests {
     //! What the one write's two sources agree on, without a database: the
     //! descriptor states one column for every value a decision of that kind
-    //! stores, which is what lets the write join them positionally, and a
-    //! setting acknowledgement stores the expiry its day count names.
+    //! stores, which is what lets the write join them positionally, a setting
+    //! acknowledgement stores the expiry its day count names, and the expiry
+    //! mechanism every consumer asks the interface for names the very columns the
+    //! descriptor states.
 
-    use super::{Decision, DecisionKind, columns};
+    use super::{Decision, DecisionKind, Expiry, columns};
     use chrono::{DateTime, Duration};
     use flakeradar_core::model::EntityKind;
     use sea_orm::Value;
@@ -443,6 +604,80 @@ mod tests {
     fn each_decision_names_itself_for_the_descriptor_and_the_refusal() {
         assert_eq!(DecisionKind::Quarantine.as_str(), "quarantine");
         assert_eq!(DecisionKind::Acknowledge.as_str(), "acknowledge");
+    }
+
+    /// The interface states how each expiry takes effect: an acknowledgement is
+    /// compared against its stored instant when a row is read, while a quarantine
+    /// is the one stored boolean a read asks, whose instant maintenance clears.
+    #[test]
+    fn each_decision_states_how_its_expiry_takes_effect() {
+        assert_eq!(
+            DecisionKind::Acknowledge.expiry(),
+            Expiry::AtRead {
+                instant: "acknowledged_until",
+            },
+            "an acknowledgement is judged when a row is read, against its stored instant"
+        );
+        assert_eq!(
+            DecisionKind::Quarantine.expiry(),
+            Expiry::ByMaintenance {
+                flag: "quarantined",
+                instant: "quarantine_expires_at",
+            },
+            "a quarantine is the stored boolean a read asks, cleared by maintenance"
+        );
+        // What each consumer asks, then, is stated rather than guessed.
+        assert_eq!(
+            DecisionKind::Acknowledge.expiry().read_column(),
+            "acknowledged_until",
+            "a read of an acknowledgement compares the instant itself"
+        );
+        assert_eq!(
+            DecisionKind::Quarantine.expiry().read_column(),
+            "quarantined",
+            "a read of a quarantine asks the boolean, never the date it leaves behind"
+        );
+        assert_eq!(
+            DecisionKind::Quarantine.expiry().instant_column(),
+            "quarantine_expires_at",
+            "the instant maintenance clears is the one a reader may still list"
+        );
+    }
+
+    /// The columns the interface states for each mechanism are the ones the entity
+    /// descriptor states for that decision, so a clause or a filter built from the
+    /// mechanism names a column that exists on the row.
+    #[test]
+    fn the_stated_mechanism_names_the_descriptor_own_columns() {
+        let quarantine = columns(EntityKind::Test, DecisionKind::Quarantine)
+            .expect("a Test states the columns its quarantine stores");
+        let expiry = DecisionKind::Quarantine.expiry();
+        assert!(
+            quarantine.contains(&expiry.read_column()),
+            "the quarantine mechanism names the flag a read asks among the four columns the Test \
+             states: {expiry:?} against {quarantine:?}"
+        );
+        assert!(
+            quarantine.contains(&expiry.instant_column()),
+            "the quarantine mechanism names the instant maintenance clears among the four columns \
+             the Test states: {expiry:?} against {quarantine:?}"
+        );
+
+        for kind in [EntityKind::Test, EntityKind::Job] {
+            let acknowledge = columns(kind, DecisionKind::Acknowledge)
+                .expect("both scored tables state the acknowledge pair");
+            let expiry = DecisionKind::Acknowledge.expiry();
+            assert!(
+                acknowledge.contains(&expiry.read_column()),
+                "the acknowledgement mechanism names the column a read compares among the ones the \
+                 {kind:?} descriptor states: {expiry:?} against {acknowledge:?}"
+            );
+            assert!(
+                acknowledge.contains(&expiry.instant_column()),
+                "the acknowledgement mechanism names the stored instant among the ones the {kind:?} \
+                 descriptor states: {expiry:?} against {acknowledge:?}"
+            );
+        }
     }
 
     /// The pairing this type used to allow — an acknowledgement that stored a

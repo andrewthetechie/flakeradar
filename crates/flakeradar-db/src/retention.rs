@@ -26,6 +26,7 @@ use sea_orm::{
 use tracing::info;
 
 use crate::clock::MonotonicClock;
+use crate::decision::{self, DecisionKind};
 use crate::entities::{reports, test_executions, test_runs};
 use crate::error::DbError;
 use crate::processing::{ProcessingSettings, rescore};
@@ -207,29 +208,45 @@ pub async fn prune(
 
     let notifications_dropped =
         drop_silent_tier_changes(db, &stale_tests, &stale_jobs, processing).await?;
-    let cleared_quarantines = crate::quarantine::clear_expired_quarantines(db, now).await?;
-    for (test_id, name) in &cleared_quarantines {
-        info!(
-            name: "retention.quarantine_expired",
-            test_id,
-            name = %name,
-            "Quarantine expired; cleared"
-        );
+    // Both decisions lapse through the one path and answer the one named row, so
+    // one loop logs and counts either: only the event and the counter it fills
+    // belong to a decision.
+    let mut expired_quarantines = 0;
+    let mut expired_acknowledgements = 0;
+    for (which, cleared) in [
+        (
+            DecisionKind::Quarantine,
+            decision::clear_expired(db, DecisionKind::Quarantine, now).await?,
+        ),
+        (
+            DecisionKind::Acknowledge,
+            decision::clear_expired(db, DecisionKind::Acknowledge, now).await?,
+        ),
+    ] {
+        for row in &cleared {
+            match which {
+                DecisionKind::Quarantine => info!(
+                    name: "retention.quarantine_expired",
+                    kind = row.entity.as_str(),
+                    id = row.id,
+                    name = %row.name,
+                    "Quarantine expired; cleared"
+                ),
+                DecisionKind::Acknowledge => info!(
+                    name: "retention.acknowledgement_expired",
+                    kind = row.entity.as_str(),
+                    id = row.id,
+                    name = %row.name,
+                    "Acknowledgement expired; cleared"
+                ),
+            }
+        }
+        let cleared = u64::try_from(cleared.len()).unwrap_or(u64::MAX);
+        match which {
+            DecisionKind::Quarantine => expired_quarantines = cleared,
+            DecisionKind::Acknowledge => expired_acknowledgements = cleared,
+        }
     }
-    let expired_quarantines = u64::try_from(cleared_quarantines.len()).unwrap_or(u64::MAX);
-    let cleared_acknowledgements =
-        crate::acknowledge::clear_expired_acknowledgements(db, now).await?;
-    for cleared in &cleared_acknowledgements {
-        info!(
-            name: "retention.acknowledgement_expired",
-            kind = cleared.kind.as_str(),
-            id = cleared.id,
-            name = %cleared.name,
-            "Acknowledgement expired; cleared"
-        );
-    }
-    let expired_acknowledgements =
-        u64::try_from(cleared_acknowledgements.len()).unwrap_or(u64::MAX);
 
     Ok(PruneResult {
         reports,
