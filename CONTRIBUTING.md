@@ -103,12 +103,12 @@ command.
 
 ### Frontend coverage
 
-Coverage (v8) is measured in CI only, where `CI` is set; local `npm test` stays
-fast. To see per-file coverage locally:
+Vitest measures v8 coverage when `CI` is set; local `npm test` stays fast. To
+measure coverage and write the JSON summary locally:
 
 ```bash
 cd frontend
-npx vitest run --coverage.enabled --coverage.reporter=text
+npx vitest run --coverage.enabled --coverage.reporter=text --coverage.reporter=json-summary
 ```
 
 CI fails the frontend job in two cases:
@@ -116,9 +116,21 @@ CI fails the frontend job in two cases:
 - Statements, branches, functions or lines is below its threshold in
   `frontend/vite.config.ts`. The thresholds are the measured baseline, rounded
   down. Raise them as coverage grows. Never lower them.
-- On a PR, any of the four is lower than the newest push to `main`. Each push
-  to `main` uploads `coverage-summary.json` as the `frontend-coverage`
-  artifact for this comparison.
+- On a PR, any of the four falls below the newest push to `main` at two
+  decimals **and** leaves more items uncovered than `main` did. Each push to
+  `main` uploads `coverage-summary.json` as the `frontend-coverage` artifact.
+  A fall that only follows a smaller total passes: a refactor that deletes
+  covered code leaves nothing newly uncovered.
+
+`scripts/coverage-gate.mjs` runs the same no-decrease check locally on two
+summaries (no floor file is passed, so the Rust floors in `coverage-floor.json`
+do not apply):
+
+```bash
+node scripts/coverage-gate.mjs \
+  frontend/test-results/coverage/coverage-summary.json \
+  --baseline path/to/base-coverage-summary.json
+```
 
 ## Dashboard tests (Playwright)
 
