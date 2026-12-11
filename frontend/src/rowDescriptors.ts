@@ -1,17 +1,20 @@
 // One descriptor per row kind: what its history load is, the drawer that renders
-// it, and the reversible human decisions it offers. `App` hands the table plus
-// the open row to `useRowDrawerSlot` and
-// renders the one node it gets back, so adding a row kind is one entry here — the
-// same shape `LIST_FILTERS` gives the leaderboard filters (`urlState.ts`): a
-// generic declaration table walked by shared machinery, with the per-kind
-// adaptation kept inside the entry.
+// it, and the reversible human decisions it offers. `App` hands the table plus the
+// open row to `useRowDrawerSlot` and renders the one drawer node it gets back, and
+// hands the same table plus the list refresh, the registry and the error surface to
+// `useRowDecisions`, which returns the declared decisions as handlers and the one
+// dialog node — so adding a row kind is one entry here, the same shape
+// `LIST_FILTERS` gives the leaderboard filters (`urlState.ts`): a generic
+// declaration table walked by shared machinery, with the per-kind adaptation kept
+// inside the entry.
 //
-// The machinery is generic over the kind key with `RowKind` as the default, so
-// the production union stays closed while a table of its own kinds — a test's
-// third kind — flows through the same load, registry and slot. It lives beside
-// `guardedLoad.ts` rather than inside a component because
-// `react-hooks/rules-of-hooks` is an error here: a table cannot be mapped into
-// hook calls, so exactly one load runs, for the one row the view displays.
+// The machinery is generic over the kind key with `RowKind` as the default, so the
+// production union stays closed while a table of its own kinds — a test's third
+// kind — flows through the same load, registry, slot and decision flow. It lives
+// beside `guardedLoad.ts` rather than inside a component because
+// `react-hooks/rules-of-hooks` is an error here: a table cannot be mapped into hook
+// calls, so exactly one load runs, for the one row the view displays, and one flow
+// instance holds the one decision the view has open.
 import { createElement, useCallback, type ReactNode } from "react";
 import {
   setAcknowledge,
@@ -22,6 +25,7 @@ import {
   type LatestWins,
   type TestCase,
 } from "./api";
+import { useConfirmedDecision } from "./confirmedDecision";
 import { AcknowledgeDialog, type AcknowledgeChoice } from "./components/AcknowledgeDialog";
 import { JobDrawer } from "./components/JobDrawer";
 import { QuarantineDialog, type QuarantineChoice } from "./components/QuarantineDialog";
@@ -328,5 +332,110 @@ export function useRowDrawerSlot<K extends string = RowKind>(
     data: load.data,
     node:
       open == null || rowId == null ? null : open.render({ id: rowId, data: load.data, handlers }),
+  };
+}
+
+/** What `useRowDecisions` hands the view: the toggles, and the one dialog slot. */
+export interface RowDecisions<K extends string = RowKind> {
+  /**
+   * Act on one declared decision of one declared kind: an already-decided row
+   * runs the declared call directly, anything else is held pending. A decision
+   * the kind does not declare — Quarantine for a Job — runs nothing.
+   */
+  toggle: (kind: K, decision: DecisionName, row: unknown) => Promise<void>;
+  /** The pending decision's declared dialog — the one slot the view renders, or null. */
+  node: ReactNode;
+}
+
+/** The wiring every decision shares, which the view holds rather than the table. */
+export interface RowDecisionsOptions<K extends string = RowKind> {
+  /** The declaration table the toggles read; a module-level declaration, as the slot's is. */
+  table: readonly RowDescriptor<K>[];
+  /** The list's refresh, awaited after every successful call. */
+  refresh: () => Promise<void>;
+  /** The registry the open displays register into, keyed by this table's kinds. */
+  registry: RowReloadRegistry<K>;
+  /** The view's one error surface; `App` passes `setError`. */
+  onError: (message: string) => void;
+}
+
+/** The pending decision: the row, and the declaration that was resolved for it. */
+interface Pending<K extends string> {
+  /** The entry's kind key, which the reload tail needs beside the declared row id. */
+  kind: K;
+  /** Which of the entry's decisions this is — the node renders this one's dialog. */
+  decision: DecisionName;
+  /** The row the decision is about, in the table's erased form. */
+  entity: unknown;
+  /** The declaration, resolved from the table at toggle time for the two arms to call. */
+  spec: RowDecision;
+}
+
+/**
+ * The table's declared decisions, turned into handlers: one toggle per kind and
+ * decision, one pending decision shared across kinds — so at most one dialog is
+ * open — and that decision's declared dialog as the single node the view renders.
+ *
+ * It is one flow instance, from `confirmedDecision.ts`, whose options dispatch to
+ * the decision the flow itself is holding: the way the flow already reads its
+ * options at settle time, one option set serves every entry. The flow rules — the
+ * one-click path, the dialog clearing before the call settles, the refresh then
+ * reload tail, the error mapping — stay pinned by that module's own suite, and
+ * nothing here repeats them. What this hook owns is the lookup: which entry, which
+ * decision, and so which declaration each option arm should call.
+ *
+ * The pending value carries the declaration, resolved when the decision was opened
+ * rather than at settle time, so a table that moved underneath a held dialog cannot
+ * change what that dialog does.
+ */
+export function useRowDecisions<K extends string = RowKind>(
+  options: RowDecisionsOptions<K>,
+): RowDecisions<K> {
+  const { table, refresh, registry, onError } = options;
+
+  const flow = useConfirmedDecision<Pending<K>, unknown>({
+    call: (req, decided, choice) => req.spec.call(req.entity, decided, choice),
+    isDecided: (req) => req.spec.isDecided(req.entity),
+    refresh,
+    // The flow's own tail: the list refresh, then the display registered for the
+    // row this run is about. It is derived from the entity the flow is running, as
+    // `App`'s three declarations do, so two decisions settled one after another each
+    // reload their own row. Both casts say the same thing about the one seam this hook
+    // exists to bridge — a table of any kinds against the `RowKind` pair the flow and
+    // the registry share — where at runtime the key is always this table's own.
+    row: (req) => ({ kind: req.kind as RowKind, id: req.spec.rowId(req.entity) }),
+    registry: registry as unknown as RowReloadRegistry,
+    onError,
+  });
+
+  // The flow's handlers are stable callbacks, so they can be dependencies of the one
+  // this hook hands out; its `pending` is state, read where it renders.
+  const { toggle: toggleFlow, cancel, confirm, pending } = flow;
+
+  const toggle = useCallback(
+    async (kind: K, decision: DecisionName, entity: unknown): Promise<void> => {
+      const spec = table.find((entry) => entry.kind === kind)?.decisions[decision];
+      // No such key means this kind declares no such decision, which is what
+      // Quarantine-only-for-Tests now is: the handler exists for every kind, and
+      // runs nothing for this one.
+      if (spec == null) return;
+      await toggleFlow({ kind, decision, entity, spec });
+    },
+    [toggleFlow, table],
+  );
+
+  return {
+    toggle,
+    // The pending decision's declared dialog: one node, because exactly one
+    // decision is pending, whichever kind or decision it is.
+    node:
+      pending == null
+        ? null
+        : pending.spec.dialog(pending.entity, {
+            close: cancel,
+            confirm: (choice) => {
+              void confirm(choice);
+            },
+          }),
   };
 }
