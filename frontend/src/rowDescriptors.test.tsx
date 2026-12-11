@@ -1,7 +1,8 @@
 // The descriptor contract, driven through the shared machinery with a table that
 // names none of the production kinds. Everything here — the kinds, the registry,
-// the payloads, the rendered marker — is a fake: what is under test is that one
-// `useRowHistoryLoad` call and one drawer slot come out of a declaration entry,
+// the payloads, the rendered marker, the decisions — is a fake: what is under test
+// is that one `useRowHistoryLoad` call and one drawer slot come out of a
+// declaration entry, and that a declared decision comes out of it as a handler,
 // including for a third kind that `RowKind` does not mention.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,9 +12,14 @@ import { aJob, aTest } from "./test/fixtures";
 import { DEFAULT_VIEW, type ViewState } from "./urlState";
 import {
   ROW_DESCRIPTORS,
+  useRowDecisions,
   useRowDrawerSlot,
+  type DecisionName,
   type DrawerContext,
   type DrawerHandlers,
+  type RowDecisions,
+  type RowDecisionsOptions,
+  type RowDecision,
   type RowDescriptor,
 } from "./rowDescriptors";
 
@@ -25,6 +31,23 @@ const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function flush() {
   await act(settled);
+}
+
+/** A call whose answer the test hands over by hand. */
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (error: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => {};
+  let reject: (error: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 /** The contexts the slot has handed an entry, oldest first — the last is current. */
@@ -50,6 +73,7 @@ function fakeRow(
   kind: FakeKind,
   pick: (view: ViewState) => number | null,
   answers: string[] = [],
+  decisions: RowDescriptor<FakeKind>["decisions"] = {},
 ): FakeRow {
   const ids: (number | null)[] = [];
   let fetched = 0;
@@ -77,6 +101,9 @@ function fakeRow(
         </span>
       );
     },
+    // The display half asks for none, so a fake entry declares decisions only
+    // when the test passes them — the decision contract has its own table below.
+    decisions,
   };
   return {
     descriptor,
@@ -101,9 +128,7 @@ const handlers: DrawerHandlers = {
   openJobFromTest: () => {},
   openSiblingJob: () => {},
   openCiRun: () => {},
-  toggleQuarantine: () => {},
-  toggleTestAcknowledge: () => {},
-  toggleJobAcknowledge: () => {},
+  toggleDecision: async () => {},
 };
 
 afterEach(() => {
@@ -545,25 +570,24 @@ describe("the production row table", () => {
 
   it("adapts the one context onto the props each drawer takes", () => {
     const close = vi.fn();
-    const toggleQuarantine = vi.fn();
-    const toggleTestAcknowledge = vi.fn();
+    const toggleDecision = vi.fn().mockResolvedValue(undefined);
     const openJobFromTest = vi.fn();
     const openCiRun = vi.fn();
     const testHandlers: DrawerHandlers = {
       ...handlers,
       close,
-      toggleQuarantine,
-      toggleTestAcknowledge,
+      toggleDecision,
       openJobFromTest,
       openCiRun,
     };
 
     render(<div>{testsRow?.render({ id: 7, data: aTestHistory(7), handlers: testHandlers })}</div>);
     const test = aTestHistory(7).test;
+    // Each entry names its own kind and decision: the control passes only its row.
     fireEvent.click(screen.getByRole("button", { name: "Quarantine" }));
-    expect(toggleQuarantine).toHaveBeenCalledWith(test);
+    expect(toggleDecision).toHaveBeenCalledWith("tests", "quarantine", test);
     fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
-    expect(toggleTestAcknowledge).toHaveBeenCalledWith(test);
+    expect(toggleDecision).toHaveBeenCalledWith("tests", "acknowledge", test);
     // The Test drawer's own navigation: its Job link is the cross-view one, and
     // its execution link opens the CI run.
     fireEvent.click(screen.getByTitle("Open this Job"));
@@ -574,7 +598,6 @@ describe("the production row table", () => {
     expect(close).toHaveBeenCalled();
 
     cleanup();
-    const acknowledge = vi.fn();
     const openTest = vi.fn();
     const openSiblingJob = vi.fn();
     // The Jobs drawer's `onOpenJob` is the sibling-Job handler, not the Test
@@ -585,17 +608,578 @@ describe("the production row table", () => {
         {jobsRow?.render({
           id: 3,
           data: aJobHistory(3),
-          handlers: { ...handlers, openTest, openSiblingJob, toggleJobAcknowledge: acknowledge },
+          handlers: { ...handlers, openTest, openSiblingJob, toggleDecision },
         })}
       </div>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
-    expect(acknowledge).toHaveBeenCalledWith(aJobHistory(3).job);
+    expect(toggleDecision).toHaveBeenCalledWith("jobs", "acknowledge", aJobHistory(3).job);
     fireEvent.click(screen.getByTitle("Open this Test"));
     expect(openTest).toHaveBeenCalledWith(55);
     fireEvent.click(screen.getByTitle("Open this Job"));
     expect(openSiblingJob).toHaveBeenCalledWith(44);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(close).toHaveBeenCalled();
+  });
+
+  // The decision half: what each entry declares, copied fact for fact from what
+  // `App` spells at its three confirmed-decision declarations and its three
+  // dialog renders. Nothing here runs the flow — that is the confirmed-decision
+  // module's own suite — so these reach the declarations directly.
+  interface Call {
+    path: string;
+    method?: string;
+    body?: Record<string, unknown>;
+  }
+
+  /** Stubs the network and records every request a declared call makes, the way
+   *  the api suite does: the wire the declarations spell is the point. */
+  function stubFetch(): Call[] {
+    const calls: Call[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
+      calls.push({
+        path: String(input),
+        method: init?.method,
+        body: init?.body == null ? undefined : (JSON.parse(String(init.body)) as Call["body"]),
+      });
+      return { ok: true, status: 200, json: async () => ({}) } as Response;
+    });
+    return calls;
+  }
+
+  it("declares quarantine and acknowledge for Tests, and acknowledge only for Jobs", () => {
+    expect(Object.keys(testsRow?.decisions ?? {}).sort()).toEqual(["acknowledge", "quarantine"]);
+    expect(Object.keys(jobsRow?.decisions ?? {})).toEqual(["acknowledge"]);
+    // The Tests-only asymmetry is a declaration now: the Jobs entry has no
+    // quarantine key at all, so no call site can reach one.
+    expect(jobsRow?.decisions.quarantine).toBeUndefined();
+  });
+
+  it("reads each row's own decided state", () => {
+    const quarantined = aTest({ id: 7, quarantined: true });
+    const clean = aTest({ id: 8, quarantined: false });
+    expect(testsRow?.decisions.quarantine?.isDecided(quarantined)).toBe(true);
+    expect(testsRow?.decisions.quarantine?.isDecided(clean)).toBe(false);
+
+    const live = "2999-01-01T00:00:00Z";
+    const expired = "2000-01-01T00:00:00Z";
+    // Acknowledge reads the timestamp, not a stored flag — for either kind.
+    for (const [entry, row] of [
+      [testsRow, aTest({ id: 7 })],
+      [jobsRow, aJob({ id: 3 })],
+    ] as const) {
+      expect(entry?.decisions.acknowledge?.isDecided({ ...row, acknowledged_until: live })).toBe(
+        true,
+      );
+      expect(entry?.decisions.acknowledge?.isDecided({ ...row, acknowledged_until: expired })).toBe(
+        false,
+      );
+      expect(entry?.decisions.acknowledge?.isDecided({ ...row, acknowledged_until: null })).toBe(
+        false,
+      );
+    }
+  });
+
+  it("names the row each decision mutates", () => {
+    expect(testsRow?.decisions.quarantine?.rowId(aTest({ id: 7 }))).toBe(7);
+    expect(testsRow?.decisions.acknowledge?.rowId(aTest({ id: 7 }))).toBe(7);
+    expect(jobsRow?.decisions.acknowledge?.rowId(aJob({ id: 3 }))).toBe(3);
+  });
+
+  it("keeps the quarantine wire on both declared paths", async () => {
+    const calls = stubFetch();
+    const quarantine = testsRow?.decisions.quarantine;
+    // The direct path: an already-decided row clears as a plain toggle.
+    await quarantine?.call(aTest({ id: 7 }), false, null);
+    // The confirm path: the reason and the expiry the dialog collected.
+    await quarantine?.call(aTest({ id: 7 }), true, {
+      reason: "flaky on Windows",
+      expiresInDays: 14,
+    });
+    expect(calls).toEqual([
+      { path: "/api/tests/7/quarantine", method: "POST", body: { quarantined: false } },
+      {
+        path: "/api/tests/7/quarantine",
+        method: "POST",
+        body: { quarantined: true, reason: "flaky on Windows", expires_in_days: 14 },
+      },
+    ]);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the acknowledge wire for both kinds", async () => {
+    const calls = stubFetch();
+    // A Test's acknowledge names the tests endpoint; the confirm path carries the
+    // reason and the duration, the direct path stays a plain toggle.
+    await testsRow?.decisions.acknowledge?.call(aTest({ id: 5 }), true, {
+      reason: "runner pool",
+      days: 7,
+    });
+    await testsRow?.decisions.acknowledge?.call(aTest({ id: 5 }), false, null);
+    await jobsRow?.decisions.acknowledge?.call(aJob({ id: 3 }), true, {
+      reason: "runner pool",
+      days: 7,
+    });
+    await jobsRow?.decisions.acknowledge?.call(aJob({ id: 3 }), false, null);
+    expect(calls).toEqual([
+      {
+        path: "/api/tests/5/acknowledge",
+        method: "POST",
+        body: { acknowledged: true, reason: "runner pool", days: 7 },
+      },
+      { path: "/api/tests/5/acknowledge", method: "POST", body: { acknowledged: false } },
+      {
+        path: "/api/jobs/3/acknowledge",
+        method: "POST",
+        body: { acknowledged: true, reason: "runner pool", days: 7 },
+      },
+      { path: "/api/jobs/3/acknowledge", method: "POST", body: { acknowledged: false } },
+    ]);
+    vi.unstubAllGlobals();
+  });
+
+  it("opens QuarantineDialog on the row and collects its choice", () => {
+    const close = vi.fn();
+    const confirm = vi.fn();
+    const test = aTest({ id: 7, repo: "x/y", project: "frontend", name: "renders" });
+    render(<div>{testsRow?.decisions.quarantine?.dialog(test, { close, confirm })}</div>);
+
+    const dialog = screen.getByRole("dialog", { name: /Quarantine renders/ });
+    expect(screen.getByRole("heading", { name: "Quarantine test" })).toBeInTheDocument();
+    // The dialog derives its own name and scope line from the Test it was handed.
+    expect(dialog.textContent).toContain("renders");
+    expect(dialog.textContent).toContain("x/y / frontend");
+
+    fireEvent.click(screen.getByRole("radio", { name: "14 days" }));
+    fireEvent.change(screen.getByRole("textbox", { name: /Reason/ }), {
+      target: { value: "flaky on Windows" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(confirm).toHaveBeenCalledWith({ reason: "flaky on Windows", expiresInDays: 14 });
+    expect(close).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  it("opens AcknowledgeDialog with the kind, name and scope line each entry spells", () => {
+    const close = vi.fn();
+    const confirm = vi.fn();
+    const test = aTest({ id: 7, repo: "x/y", project: "frontend", name: "renders" });
+    render(<div>{testsRow?.decisions.acknowledge?.dialog(test, { close, confirm })}</div>);
+    let dialog = screen.getByRole("dialog", { name: /Acknowledge renders/ });
+    expect(screen.getByRole("heading", { name: "Acknowledge test" })).toBeInTheDocument();
+    // A Test's scope line is the project, joined with a slash.
+    expect(dialog.textContent).toContain("x/y / frontend");
+    fireEvent.change(screen.getByRole("textbox", { name: /Reason/ }), {
+      target: { value: "known flake" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(confirm).toHaveBeenCalledWith({ reason: "known flake", days: 7 });
+    cleanup();
+
+    // The Jobs entry: the job word, and the pipeline joined with a middot.
+    const job = aJob({ id: 3, repo: "x/y", pipeline: ".github/workflows/ci.yml", name: "build" });
+    render(<div>{jobsRow?.decisions.acknowledge?.dialog(job, { close, confirm })}</div>);
+    dialog = screen.getByRole("dialog", { name: /Acknowledge build/ });
+    expect(screen.getByRole("heading", { name: "Acknowledge job" })).toBeInTheDocument();
+    expect(dialog.textContent).toContain("x/y · .github/workflows/ci.yml");
+    fireEvent.click(screen.getByRole("radio", { name: "30 days" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(confirm).toHaveBeenLastCalledWith({ reason: null, days: 30 });
+    expect(close).not.toHaveBeenCalled();
+    cleanup();
+  });
+});
+
+// The decision half of the machinery, driven by the same table shape with fake
+// declarations. As in the flow's own suite, `decided` plays the role of
+// `t.quarantined` or `isAcknowledged(...)` and the collected reason that of a
+// QuarantineChoice: what is under test is the contract that turns a declaration
+// into a handler, not either production kind.
+describe("the declared-decision contract", () => {
+  /** A fake row: `decided` plays the role of `t.quarantined` or `isAcknowledged(...)`. */
+  interface FakeEntity {
+    id: number;
+    decided: boolean;
+  }
+
+  const entity = (id: number, decided: boolean): FakeEntity => ({ id, decided });
+
+  /** One recorded run of a declared call: the row, the path, and the collected choice. */
+  interface FakeRun {
+    id: number;
+    decided: boolean;
+    choice: unknown;
+  }
+
+  /** One fake declaration, in the erased form the table stores. */
+  interface FakeDecision {
+    spec: RowDecision;
+    /** Every run of the declared call, in order. */
+    runs: () => FakeRun[];
+    /** Every row whose declared dialog was built, in order. */
+    dialogs: () => number[];
+  }
+
+  /**
+   * A decision the fake table declares, recording what the machinery asked of it.
+   * Its dialog is the marker of a dialog: it names the decision, carries the row,
+   * and gives the controls the two buttons a real one hands them. `answer` is what
+   * the call returns — a deferred lets a test hold the call open.
+   */
+  function fakeDecision(
+    name: DecisionName,
+    steps: string[],
+    answer: (row: FakeEntity) => Promise<unknown> = () => Promise.resolve(),
+  ): FakeDecision {
+    const runs: FakeRun[] = [];
+    const dialogs: number[] = [];
+    const spec: RowDecision = {
+      call: (row, decided, choice) => {
+        runs.push({ id: (row as FakeEntity).id, decided, choice });
+        steps.push(`call ${name}`);
+        return answer(row as FakeEntity);
+      },
+      isDecided: (row) => (row as FakeEntity).decided,
+      rowId: (row) => (row as FakeEntity).id,
+      dialog: (row, { close, confirm }) => {
+        const id = (row as FakeEntity).id;
+        dialogs.push(id);
+        return (
+          <span data-testid={`dialog-${name}`} data-id={id}>
+            <button onClick={() => confirm({ reason: `${name} reason` })}>confirm {name}</button>
+            <button onClick={close}>close</button>
+          </span>
+        );
+      },
+    };
+    return { spec, runs: () => runs, dialogs: () => dialogs };
+  }
+
+  /** The handle the view was last rendered with — what its row controls call. */
+  let held: RowDecisions<FakeKind> | null = null;
+
+  /** A view holding the machinery's one dialog slot, which is all `App` will render. */
+  function DecisionView(props: RowDecisionsOptions<FakeKind>) {
+    const decisions = useRowDecisions<FakeKind>(props);
+    held = decisions;
+    return <div data-testid="slot">{decisions.node}</div>;
+  }
+
+  const handle = (): RowDecisions<FakeKind> => {
+    if (held == null) throw new Error("the decision view has not rendered yet");
+    return held;
+  };
+
+  /**
+   * Every dialog the slot shows, as its marker and its row: one entry is the
+   * "at most one dialog is open" assertion, and an empty list is an empty slot.
+   */
+  const shownDialogs = () =>
+    screen.queryAllByTestId(/^dialog-/).map((node) => ({
+      testid: node.getAttribute("data-testid"),
+      id: node.getAttribute("data-id"),
+    }));
+
+  /**
+   * The view over `table`, wired the way `App` wires it: this suite's own registry,
+   * a refresh that records, and one error surface the assertions read.
+   */
+  function drive(
+    table: readonly RowDescriptor<FakeKind>[],
+    steps: string[],
+    refresh: () => Promise<void> = () => Promise.resolve(),
+  ) {
+    const registry = createRowReloadRegistry<FakeKind>();
+    const errors: string[] = [];
+    held = null;
+    render(
+      <DecisionView
+        table={table}
+        refresh={() => {
+          steps.push("refresh");
+          return refresh();
+        }}
+        registry={registry}
+        onError={(message) => {
+          errors.push(message);
+        }}
+      />,
+    );
+    return { registry, errors };
+  }
+
+  /**
+   * The table of both fake kinds: `alpha` declares quarantine and acknowledge,
+   * `omega` acknowledge only — the Tests-only asymmetry, in kinds of this suite's
+   * own so the machinery's kind-agnostic half is what is exercised.
+   */
+  const decisionTable = (quarantine: RowDecision, acknowledge: RowDecision) =>
+    tableOf(
+      fakeRow("alpha", () => 1, [], { quarantine, acknowledge }),
+      fakeRow("omega", () => 1, [], { acknowledge }),
+    );
+
+  afterEach(() => {
+    held = null;
+  });
+
+  it("a decided row runs the declared call directly, with no choice and no dialog", async () => {
+    const steps: string[] = [];
+    const quarantine = fakeDecision("quarantine", steps);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    drive(decisionTable(quarantine.spec, acknowledge.spec), steps);
+
+    await act(async () => {
+      await handle().toggle("alpha", "quarantine", entity(7, true));
+    });
+
+    // One click, straight to the declaration: `decided` false, nothing collected.
+    expect(quarantine.runs()).toEqual([{ id: 7, decided: false, choice: null }]);
+    expect(acknowledge.runs()).toEqual([]);
+    // Nothing was asked of the dialog, and the slot stayed empty.
+    expect(quarantine.dialogs()).toEqual([]);
+    expect(shownDialogs()).toEqual([]);
+    expect(handle().node).toBeNull();
+    // The whole tail ran too: the list refresh, with no dialog in between.
+    expect(steps).toEqual(["call quarantine", "refresh"]);
+  });
+
+  it("an undecided row is held pending, the declared dialog is the node, and nothing has run", async () => {
+    const steps: string[] = [];
+    const quarantine = fakeDecision("quarantine", steps);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    drive(decisionTable(quarantine.spec, acknowledge.spec), steps);
+
+    await act(async () => {
+      await handle().toggle("alpha", "quarantine", entity(7, false));
+    });
+
+    // Held, not run: neither the call nor the refresh has started.
+    expect(quarantine.runs()).toEqual([]);
+    expect(steps).toEqual([]);
+    // The node is the decision's own declared dialog, built for the pending row.
+    expect(quarantine.dialogs()).toEqual([7]);
+    expect(shownDialogs()).toEqual([{ testid: "dialog-quarantine", id: "7" }]);
+  });
+
+  it("one pending across decisions: a second row leaves exactly one node, for the decision named", async () => {
+    const steps: string[] = [];
+    const quarantine = fakeDecision("quarantine", steps);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    drive(decisionTable(quarantine.spec, acknowledge.spec), steps);
+
+    await act(async () => {
+      await handle().toggle("alpha", "quarantine", entity(3, false));
+    });
+    expect(shownDialogs()).toEqual([{ testid: "dialog-quarantine", id: "3" }]);
+
+    // The second decision belongs to another kind: the pending slot is one for the
+    // whole table, not one per kind or per decision, so the first dialog is gone.
+    await act(async () => {
+      await handle().toggle("omega", "acknowledge", entity(9, false));
+    });
+    expect(shownDialogs()).toEqual([{ testid: "dialog-acknowledge", id: "9" }]);
+    expect(quarantine.runs()).toEqual([]);
+    expect(acknowledge.runs()).toEqual([]);
+    expect(steps).toEqual([]);
+  });
+
+  it("cancel runs nothing and clears the node", async () => {
+    const steps: string[] = [];
+    const quarantine = fakeDecision("quarantine", steps);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    drive(decisionTable(quarantine.spec, acknowledge.spec), steps);
+
+    await act(async () => {
+      await handle().toggle("alpha", "quarantine", entity(7, false));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "close" }));
+
+    expect(quarantine.runs()).toEqual([]);
+    expect(acknowledge.runs()).toEqual([]);
+    expect(steps).toEqual([]);
+    expect(shownDialogs()).toEqual([]);
+    expect(handle().node).toBeNull();
+  });
+
+  it("confirm clears the pending row before the declared call settles, with the collected choice", async () => {
+    const steps: string[] = [];
+    const answer = deferred<unknown>();
+    const quarantine = fakeDecision("quarantine", steps, () => answer.promise);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    drive(decisionTable(quarantine.spec, acknowledge.spec), steps);
+
+    await act(async () => {
+      await handle().toggle("alpha", "quarantine", entity(7, false));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "confirm quarantine" }));
+      await settled();
+    });
+
+    // The dialog is closed already, while the call is still unanswered ...
+    expect(handle().node).toBeNull();
+    expect(shownDialogs()).toEqual([]);
+    // ... and the declared call holds what the dialog handed back.
+    expect(quarantine.runs()).toEqual([
+      { id: 7, decided: true, choice: { reason: "quarantine reason" } },
+    ]);
+    expect(steps).toEqual(["call quarantine"]);
+
+    await act(async () => {
+      answer.resolve(undefined);
+      await settled();
+    });
+    expect(steps).toEqual(["call quarantine", "refresh"]);
+  });
+
+  it("a settled decision refreshes, then reloads the entry's kind at the declared row id", async () => {
+    const steps: string[] = [];
+    const refreshGate = deferred<void>();
+    const quarantine = fakeDecision("quarantine", steps);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    const { registry } = drive(
+      decisionTable(quarantine.spec, acknowledge.spec),
+      steps,
+      () => refreshGate.promise,
+    );
+    // The open display of the row the decision mutates, registered the way
+    // `useRowHistoryLoad` registers one, plus another row's that must stay silent.
+    const unregister = registry.register("omega", 9, () => {
+      steps.push("reload omega:9");
+      return Promise.resolve();
+    });
+    const unregisterOther = registry.register("alpha", 9, () => {
+      steps.push("reload alpha:9");
+      return Promise.resolve();
+    });
+
+    await act(async () => {
+      await handle().toggle("omega", "acknowledge", entity(9, false));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "confirm acknowledge" }));
+      await settled();
+    });
+    // The refresh is in flight: the reload of the display has not started.
+    expect(steps).toEqual(["call acknowledge", "refresh"]);
+
+    await act(async () => {
+      refreshGate.resolve();
+      await settled();
+    });
+    // The list first, then the display of the row the dialog had just cleared —
+    // the declared id, under the entry's own kind key.
+    expect(steps).toEqual(["call acknowledge", "refresh", "reload omega:9"]);
+    expect(acknowledge.runs()).toEqual([
+      { id: 9, decided: true, choice: { reason: "acknowledge reason" } },
+    ]);
+    unregister();
+    unregisterOther();
+  });
+
+  it("each settled decision reloads the row it was about, whichever was opened last", async () => {
+    const steps: string[] = [];
+    const refreshGate = deferred<void>();
+    // One gate per call, handed over by row id, so the second decision can be
+    // opened while the first is still in flight. Both rows are already decided, so
+    // neither opens a dialog and both tails run against the one shared refresh.
+    const gates = new Map<number, Deferred<unknown>>();
+    const quarantine = fakeDecision("quarantine", steps, (row) => {
+      const gate = deferred<unknown>();
+      gates.set(row.id, gate);
+      return gate.promise;
+    });
+    const acknowledge = fakeDecision("acknowledge", steps);
+    const { registry } = drive(
+      decisionTable(quarantine.spec, acknowledge.spec),
+      steps,
+      () => refreshGate.promise,
+    );
+    const unregisterSeven = registry.register("alpha", 7, () => {
+      steps.push("reload alpha:7");
+      return Promise.resolve();
+    });
+    const unregisterEight = registry.register("alpha", 8, () => {
+      steps.push("reload alpha:8");
+      return Promise.resolve();
+    });
+
+    await act(async () => {
+      void handle().toggle("alpha", "quarantine", entity(7, true));
+      await settled();
+    });
+    await act(async () => {
+      void handle().toggle("alpha", "quarantine", entity(8, true));
+      await settled();
+    });
+    expect(steps).toEqual(["call quarantine", "call quarantine"]);
+
+    await act(async () => {
+      gates.get(7)?.resolve(undefined);
+      gates.get(8)?.resolve(undefined);
+      await settled();
+    });
+    expect(steps).toEqual(["call quarantine", "call quarantine", "refresh", "refresh"]);
+
+    await act(async () => {
+      refreshGate.resolve();
+      await settled();
+    });
+    // Two rows, two tails, each naming its own: the reload is derived from the row
+    // a run was about, not from whatever the table was last asked to decide.
+    expect(steps).toEqual([
+      "call quarantine",
+      "call quarantine",
+      "refresh",
+      "refresh",
+      "reload alpha:7",
+      "reload alpha:8",
+    ]);
+    unregisterSeven();
+    unregisterEight();
+  });
+
+  it("a decision the kind does not declare runs nothing, and a rejection maps onto the error callback and runs nothing further", async () => {
+    const steps: string[] = [];
+    const answer = deferred<unknown>();
+    const quarantine = fakeDecision("quarantine", steps, () => answer.promise);
+    const acknowledge = fakeDecision("acknowledge", steps);
+    const { registry, errors } = drive(decisionTable(quarantine.spec, acknowledge.spec), steps);
+    const unregister = registry.register("alpha", 7, () => {
+      steps.push("reload alpha:7");
+      return Promise.resolve();
+    });
+
+    // `omega` declares no quarantine: the kind-agnostic toggle has no declaration
+    // to run, so nothing happens at all — no call, not even the other entry's, no
+    // dialog, no error.
+    await act(async () => {
+      await handle().toggle("omega", "quarantine", entity(7, true));
+    });
+    expect(quarantine.runs()).toEqual([]);
+    expect(steps).toEqual([]);
+    expect(errors).toEqual([]);
+    expect(shownDialogs()).toEqual([]);
+
+    // The kind that does declare it: an already-decided row, so the call is in
+    // flight on the direct path with the display open.
+    await act(async () => {
+      void handle().toggle("alpha", "quarantine", entity(7, true));
+      await settled();
+    });
+    expect(quarantine.runs()).toEqual([{ id: 7, decided: false, choice: null }]);
+    expect(steps).toEqual(["call quarantine"]);
+
+    await act(async () => {
+      answer.reject(new Error("quarantine 7 -> 500"));
+      await settled();
+    });
+    // The message on the view's one error surface, and the tail ends there: no
+    // refresh, no reload, nothing pending.
+    expect(errors).toEqual(["quarantine 7 -> 500"]);
+    expect(steps).toEqual(["call quarantine"]);
+    expect(handle().node).toBeNull();
+    unregister();
   });
 });

@@ -1384,13 +1384,16 @@ describe("App", () => {
 
   // Mutation wiring: each trigger surface opens the right dialog, the direct
   // path posts the api's reset body, and the confirm path posts the body the
-  // dialog collected — the choice-to-api mapping lives in App's declarations.
-  // The flow rules themselves — nothing posts until Confirm, cancel records
-  // nothing, the pending entity clears whatever the answer, the refresh and
-  // drawer reloads after a settled confirm, the error mapping — are pinned by
-  // the confirmed-decision module's own suite (confirmedDecision.test.ts).
-  // The user-visible failure surface stays asserted here too: a rejecting
-  // acknowledge POST closes the dialog and reaches the role="alert" banner,
+  // dialog collected — that choice-to-api mapping is declared in the row-kind
+  // descriptor's decision table (rowDescriptors.ts) and pinned once in that
+  // module's own suite. The flow rules themselves — nothing posts until Confirm,
+  // cancel records nothing, the pending entity clears whatever the answer, the
+  // refresh and drawer reloads after a settled confirm, the error mapping — are
+  // pinned by the confirmed-decision module's own suite
+  // (confirmedDecision.test.ts). What these suites keep pinning is the
+  // user-visible wire: the dialog a click opens, the body and url it posts, the
+  // reloads that follow, and the failure banner — including a rejecting
+  // acknowledge POST closing the dialog and reaching the role="alert" banner,
   // like the quarantine cases in App.refresh.test.tsx.
   it("the leaderboard Quarantine button opens the Quarantine dialog", async () => {
     stubTests(false);

@@ -1,19 +1,14 @@
 import { useCallback, useState } from "react";
 import {
   fetchFailedReports,
-  setAcknowledge,
-  setQuarantine,
-  type Job,
   type JobPage,
   type JobSummary,
   type RepoInfo,
   type ReportSummary,
   type Summary,
-  type TestCase,
   type TestPage,
 } from "./api";
 import { LEADERBOARD_POLL_MS, PENDING_REPORT_POLL_MS, usePollInterval, useRepoll } from "./clock";
-import { AcknowledgeDialog, type AcknowledgeChoice } from "./components/AcknowledgeDialog";
 import { CiRunView } from "./components/CiRunView";
 import { JobLeaderboard } from "./components/JobLeaderboard";
 import { JobStatTiles } from "./components/JobStatTiles";
@@ -21,15 +16,12 @@ import { Leaderboard } from "./components/Leaderboard";
 import { LeaderboardControls } from "./components/LeaderboardControls";
 import { Pagination } from "./components/Pagination";
 import { QueueIndicator } from "./components/QueueIndicator";
-import { QuarantineDialog, type QuarantineChoice } from "./components/QuarantineDialog";
-import { isAcknowledged } from "./components/resultCells";
 import { ScopePicker } from "./components/ScopePicker";
 import { StatTiles } from "./components/StatTiles";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { ViewToggle } from "./components/ViewToggle";
-import { useConfirmedDecision } from "./confirmedDecision";
 import { createRowReloadRegistry, useListLoad, type GuardedLoader } from "./guardedLoad";
-import { ROW_DESCRIPTORS, useRowDrawerSlot } from "./rowDescriptors";
+import { ROW_DESCRIPTORS, useRowDecisions, useRowDrawerSlot } from "./rowDescriptors";
 import { isNarrowed, listFilterSlice, useViewState } from "./urlState";
 import { loadViewBundle, type CiRunLoad, type ViewBundle } from "./viewData";
 import { APP_VERSION } from "./version";
@@ -118,57 +110,15 @@ export default function App() {
     kind === "ci-run" && ciRun?.state === "data" && ciRun.failures.reports.pending > 0;
   useRepoll(repollPending, refresh, PENDING_REPORT_POLL_MS);
 
-  // Quarantining a Test: the direct path un-quarantines a quarantined row with
-  // one click; the confirm path posts the reason and expiry the dialog
-  // collected. The flow itself — pending, dialog split, refresh, error mapping
-  // — lives in the confirmed-decision module.
-  const quarantine = useConfirmedDecision<TestCase, QuarantineChoice>({
-    call: (t, decided, choice) =>
-      choice == null
-        ? setQuarantine(t.id, decided)
-        : setQuarantine(t.id, decided, {
-            reason: choice.reason,
-            expiresInDays: choice.expiresInDays,
-          }),
-    isDecided: (t) => t.quarantined,
+  // Every decision the dashboard offers, from the descriptor table: the writes,
+  // the already-decided predicates, the dialogs and the row the reload tail
+  // names are all declared there (rowDescriptors.ts), so this one call wires the
+  // list refresh, the registry and the error surface onto all of them. The flow
+  // itself — pending, dialog split, refresh, error mapping — lives in the
+  // confirmed-decision module; the per-decision facts in the table.
+  const decisions = useRowDecisions({
+    table: ROW_DESCRIPTORS,
     refresh,
-    row: (t) => ({ kind: "tests", id: t.id }),
-    registry,
-    onError: setError,
-  });
-
-  // Acknowledging a Test: the direct path clears an acknowledged row with one
-  // click; the confirm path posts the reason and duration the dialog collected.
-  const testAcknowledge = useConfirmedDecision<TestCase, AcknowledgeChoice>({
-    call: (t, decided, choice) =>
-      choice == null
-        ? setAcknowledge("tests", t.id, decided)
-        : setAcknowledge("tests", t.id, decided, {
-            reason: choice.reason,
-            days: choice.days,
-          }),
-    isDecided: (t) => isAcknowledged(t.acknowledged_until),
-    refresh,
-    row: (t) => ({ kind: "tests", id: t.id }),
-    registry,
-    onError: setError,
-  });
-
-  // The reload rule no longer lives here: the load layer owns it. A decision
-  // names the row it mutated, and the guarded-load registry refetches whatever
-  // is open and showing that row — here, the Job drawer whose loader is keyed on
-  // the scope alone and would otherwise keep showing the pre-mutation Job.
-  const jobAcknowledge = useConfirmedDecision<Job, AcknowledgeChoice>({
-    call: (j, decided, choice) =>
-      choice == null
-        ? setAcknowledge("jobs", j.id, decided)
-        : setAcknowledge("jobs", j.id, decided, {
-            reason: choice.reason,
-            days: choice.days,
-          }),
-    isDecided: (j) => isAcknowledged(j.acknowledged_until),
-    refresh,
-    row: (j) => ({ kind: "jobs", id: j.id }),
     registry,
     onError: setError,
   });
@@ -225,9 +175,7 @@ export default function App() {
       openJobFromTest,
       openSiblingJob,
       openCiRun,
-      toggleQuarantine: (t) => void quarantine.toggle(t),
-      toggleTestAcknowledge: (t) => void testAcknowledge.toggle(t),
-      toggleJobAcknowledge: (j) => void jobAcknowledge.toggle(j),
+      toggleDecision: decisions.toggle,
     },
   });
 
@@ -325,7 +273,7 @@ export default function App() {
                 narrowed={isNarrowed(view)}
                 selectedId={view.test}
                 onSelect={(id) => setView({ test: id })}
-                onToggleQuarantine={(t) => void quarantine.toggle(t)}
+                onToggleQuarantine={(t) => void decisions.toggle("tests", "quarantine", t)}
               />
             )}
           </div>
@@ -341,31 +289,7 @@ export default function App() {
       )}
 
       {drawer.node}
-      {quarantine.pending != null && (
-        <QuarantineDialog
-          test={quarantine.pending}
-          onClose={quarantine.cancel}
-          onConfirm={(choice) => void quarantine.confirm(choice)}
-        />
-      )}
-      {testAcknowledge.pending != null && (
-        <AcknowledgeDialog
-          kind="test"
-          name={testAcknowledge.pending.name}
-          scope={`${testAcknowledge.pending.repo} / ${testAcknowledge.pending.project}`}
-          onClose={testAcknowledge.cancel}
-          onConfirm={(choice) => void testAcknowledge.confirm(choice)}
-        />
-      )}
-      {jobAcknowledge.pending != null && (
-        <AcknowledgeDialog
-          kind="job"
-          name={jobAcknowledge.pending.name}
-          scope={`${jobAcknowledge.pending.repo} · ${jobAcknowledge.pending.pipeline}`}
-          onClose={jobAcknowledge.cancel}
-          onConfirm={(choice) => void jobAcknowledge.confirm(choice)}
-        />
-      )}
+      {decisions.node}
 
       <footer className="mt-8 text-xs text-muted">
         Ingest from CI:{" "}
