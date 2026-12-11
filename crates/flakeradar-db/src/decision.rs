@@ -653,10 +653,14 @@ mod tests {
             .expect("a Test states the columns its quarantine stores");
         let expiry = DecisionKind::Quarantine.expiry();
         assert!(
-            quarantine.contains(&expiry.read_column())
-                && quarantine.contains(&expiry.instant_column()),
-            "the quarantine mechanism names two of the four columns the Test states: {expiry:?} \
-             against {quarantine:?}"
+            quarantine.contains(&expiry.read_column()),
+            "the quarantine mechanism names the flag a read asks among the four columns the Test \
+             states: {expiry:?} against {quarantine:?}"
+        );
+        assert!(
+            quarantine.contains(&expiry.instant_column()),
+            "the quarantine mechanism names the instant maintenance clears among the four columns \
+             the Test states: {expiry:?} against {quarantine:?}"
         );
 
         for kind in [EntityKind::Test, EntityKind::Job] {
@@ -664,10 +668,14 @@ mod tests {
                 .expect("both scored tables state the acknowledge pair");
             let expiry = DecisionKind::Acknowledge.expiry();
             assert!(
-                acknowledge.contains(&expiry.read_column())
-                    && acknowledge.contains(&expiry.instant_column()),
-                "the acknowledgement mechanism names the instant the {kind:?} descriptor states: \
-                 {expiry:?} against {acknowledge:?}"
+                acknowledge.contains(&expiry.read_column()),
+                "the acknowledgement mechanism names the column a read compares among the ones the \
+                 {kind:?} descriptor states: {expiry:?} against {acknowledge:?}"
+            );
+            assert!(
+                acknowledge.contains(&expiry.instant_column()),
+                "the acknowledgement mechanism names the stored instant among the ones the {kind:?} \
+                 descriptor states: {expiry:?} against {acknowledge:?}"
             );
         }
     }
