@@ -44,7 +44,7 @@ if (!/^[0-9]+$/.test(PG_MAJOR)) {
     `.github/postgres-version must hold a bare major, found ${JSON.stringify(PG_MAJOR)}`,
   );
 }
-export const PG_IMAGE = `postgres:${PG_MAJOR}-alpine`;
+const PG_IMAGE = `postgres:${PG_MAJOR}-alpine`;
 const REPO = "demo/shop";
 /** Set when CI provides Postgres as a service instead of this script owning a
  *  container; the database it names must be empty. */

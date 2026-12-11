@@ -128,6 +128,18 @@ jobs:
       - name: Test the core crate
         run: cargo test -p flakeradar-core
 
+      - name: Read the supported PostgreSQL major
+        id: postgres
+        shell: bash
+        run: |
+          set -euo pipefail
+          major=$(tr -d '[:space:]' < .github/postgres-version)
+          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+            echo "::error::.github/postgres-version must hold a bare PostgreSQL major, found '$major'"
+            exit 1
+          fi
+          echo "major=${major}" >> "$GITHUB_OUTPUT"
+
       - name: Set up PostgreSQL
         uses: ikalnytskyi/action-setup-postgres@v9
         with:
@@ -135,7 +147,7 @@ jobs:
           password: flakeradar
           database: flakeradar
           port: 5432
-          postgres-version: "17"
+          postgres-version: ${{ steps.postgres.outputs.major }}
 
       - name: Smoke test the binary
         shell: bash

@@ -19,8 +19,10 @@ use crate::error::TestError;
 /// Name of the container every test process reuses.
 const CONTAINER: &str = "flakeradar-test-postgres";
 
-/// Container image, from the supported major stated once in
-/// `.github/postgres-version` and read at compile time by this crate's build script.
+/// Container image built from the supported PostgreSQL major.
+///
+/// The major is stated once in `.github/postgres-version` and read at compile
+/// time by this crate's build script.
 const IMAGE: &str = concat!("postgres:", env!("FLAKERADAR_POSTGRES_MAJOR"), "-alpine");
 
 /// Role, password and database the reused container is created with.
@@ -149,15 +151,13 @@ fn container_status() -> Option<String> {
 
 /// The image Docker reports for the reused container, if it reports one.
 fn container_image() -> Option<String> {
-    let output = Command::new("docker")
-        .args(["inspect", "--format", "{{.Config.Image}}", CONTAINER])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|image| !image.is_empty())
+    let output = run_docker(&["inspect", "--format", "{{.Config.Image}}", CONTAINER]).ok()?;
+    nonempty_image(&output)
+}
+
+/// The image reference from Docker's inspect output, if it is not blank.
+fn nonempty_image(output: &str) -> Option<String> {
+    (!output.is_empty()).then(|| output.to_owned())
 }
 
 /// Why the reused container holds another image, or `None` when it holds `IMAGE`.
@@ -256,27 +256,40 @@ mod tests {
     use std::thread;
 
     use super::{
-        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_image,
-        container_status, lock, run_docker, stale_container, wait_until_ready, with_database,
+        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_status, lock,
+        nonempty_image, run_docker, stale_container, wait_until_ready, with_database,
     };
     use crate::error::TestError;
+
+    /// Reads the trimmed major from `.github/postgres-version`, rather than spelling
+    /// a version here that the hygiene test would flag.
+    fn stated_version() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/postgres-version");
+        fs::read_to_string(path)
+            .expect(".github/postgres-version exists, as the build script requires")
+            .trim()
+            .to_owned()
+    }
+
+    fn stated_major() -> u32 {
+        stated_version()
+            .parse()
+            .expect("a bare major, as the build script requires")
+    }
 
     /// The image the suite runs on is the major `.github/postgres-version` states,
     /// not one this module remembers: the two must agree or CI certifies a
     /// different database than a local `cargo nextest` exercises.
     #[test]
-    fn the_image_holds_the_stated_supported_major() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/postgres-version");
-        let stated = fs::read_to_string(&path)
-            .expect(".github/postgres-version exists, as the build script requires");
-        assert_eq!(IMAGE, format!("postgres:{}-alpine", stated.trim()));
+    fn image_matches_stated_major() {
+        assert_eq!(IMAGE, format!("postgres:{}-alpine", stated_version()));
     }
 
     /// The build script trims the file, so a stray newline or space must not have
     /// reached the image: Docker rejects a reference holding whitespace, and it
     /// would fail every test with a server at an unusable address.
     #[test]
-    fn the_image_holds_no_whitespace() {
+    fn image_has_no_whitespace() {
         assert!(!IMAGE.chars().any(char::is_whitespace), "{IMAGE:?}");
     }
 
@@ -333,21 +346,10 @@ mod tests {
         assert!(outcome.is_err(), "{outcome:?}");
     }
 
-    /// The major `.github/postgres-version` states, read rather than written here so
-    /// a test cannot restate the version the hygiene test guards.
-    fn stated_major() -> u32 {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/postgres-version");
-        fs::read_to_string(path)
-            .expect(".github/postgres-version exists, as the build script requires")
-            .trim()
-            .parse()
-            .expect("a bare major, as the build script requires")
-    }
-
     /// A container held over from the previous major is a developer's data, not a
     /// container to recycle: the failure must say what to remove and why it stayed.
     #[test]
-    fn names_both_images_and_the_removal_command_for_a_stale_container() {
+    fn stale_container_names_images_and_removal() {
         let stale = format!("postgres:{}-alpine", stated_major() - 1);
         let outcome = stale_container(&stale);
         let message = outcome.expect("a container on the previous major is stale");
@@ -363,27 +365,16 @@ mod tests {
     }
 
     #[test]
-    fn the_image_this_suite_creates_is_not_stale() {
+    fn current_image_is_not_stale() {
         assert!(stale_container(IMAGE).is_none(), "{IMAGE:?}");
     }
 
-    /// The check skips a container Docker reports no image for, so the answer is
-    /// either a real reference or `None`, never a blank that would read as stale.
+    /// Blank inspect output means no image, while a reference is kept as reported.
     #[test]
-    fn docker_with_no_image_to_report_answers_no_image() {
-        let image = container_image();
-        assert!(
-            image.as_ref().is_none_or(|found| !found.is_empty()),
-            "{image:?}"
-        );
-    }
-
-    /// The rule compares against `IMAGE`, which the build script derived from the
-    /// version file: a reference built the same way from that file must match it.
-    #[test]
-    fn the_stated_major_builds_a_matching_reference() {
+    fn blank_image_output_is_none() {
         let current = format!("postgres:{}-alpine", stated_major());
-        assert!(stale_container(&current).is_none(), "{current:?}");
+        assert_eq!(nonempty_image(""), None);
+        assert_eq!(nonempty_image(&current), Some(current));
     }
 
     #[test]

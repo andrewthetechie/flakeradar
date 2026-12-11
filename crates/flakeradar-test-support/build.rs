@@ -45,8 +45,10 @@ fn main() {
     }
 }
 
-/// Reads the major version from `path`, accepting only a nonempty run of ASCII
-/// digits, and describing the problem with the file otherwise.
+/// Reads the PostgreSQL major version from `path`.
+///
+/// Accepts only a nonempty run of ASCII digits, and describes the problem with
+/// the file otherwise.
 fn read_major(path: &Path) -> Result<String, String> {
     let raw = std::fs::read_to_string(path).map_err(|error| format!("cannot be read ({error})"))?;
     // The file conventionally ends with a newline, which is not part of the
