@@ -245,24 +245,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          baseline=""
-          if [ -n "$BASE_REF" ]; then
-            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=rust-coverage&per_page=100" \
-              --jq "[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == \"$BASE_REF\")]
-                    | sort_by(.created_at) | last | .workflow_run.id // empty")
-            if [ -z "$run_id" ]; then
-              echo "::notice::No rust-coverage baseline for $BASE_REF; only the floors apply."
-              echo "Rust coverage: no baseline for \`$BASE_REF\` yet; only the floors apply." >> "$GITHUB_STEP_SUMMARY"
-            else
-              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n rust-coverage -D "$RUNNER_TEMP/base-coverage"
-              baseline="$RUNNER_TEMP/base-coverage/coverage-summary.json"
-            fi
-          fi
-          if [ -n "$baseline" ]; then
-            node scripts/coverage-gate.mjs coverage-summary.json --baseline "$baseline" coverage-floor.json
-          else
-            node scripts/coverage-gate.mjs coverage-summary.json coverage-floor.json
-          fi
+          baseline=()
+          if [ -n "$BASE_REF" ]; then baseline=(--baseline-artifact rust-coverage); fi
+          node scripts/coverage-gate.mjs coverage-summary.json coverage-floor.json "${baseline[@]}"
 
       - name: Upload coverage reports
         if: always()
@@ -352,28 +337,16 @@ jobs:
           retention-days: 90
 
       # Fail the PR when any of statements, branches, functions or lines falls
-      # below the newest main baseline (at two decimals) and leaves more items
-      # uncovered than the baseline did — the same uncovered-count rule the Rust
-      # gate applies. Without a baseline (none uploaded yet, or it expired) only
-      # the vite.config.ts thresholds apply.
+      # below the newest base-branch baseline (at two decimals) and leaves more
+      # items uncovered than the baseline did — the same uncovered-count rule the
+      # Rust gate applies. Without a baseline (none uploaded yet, or it expired)
+      # only the vite.config.ts thresholds apply.
       - name: Coverage must not decrease (PRs only)
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}
-        run: |
-          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=frontend-coverage&per_page=100" \
-            --jq "[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == \"$BASE_REF\")]
-                  | sort_by(.created_at) | last | .workflow_run.id // empty")
-          if [ -z "$run_id" ]; then
-            echo "::notice::No frontend-coverage baseline for $BASE_REF; only the thresholds apply."
-            echo "Frontend coverage: no baseline for \`$BASE_REF\` yet; only the thresholds apply." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n frontend-coverage -D "$RUNNER_TEMP/base-coverage"
-          node ../scripts/coverage-gate.mjs \
-            test-results/coverage/coverage-summary.json \
-            --baseline "$RUNNER_TEMP/base-coverage/coverage-summary.json"
+        run: node ../scripts/coverage-gate.mjs test-results/coverage/coverage-summary.json --baseline-artifact frontend-coverage
 
   # Builds the binary once and hands it to the jobs that exercise the shipped
   # interfaces, exactly as a user downloads it. `frontend/dist` is not built

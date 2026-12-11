@@ -71,8 +71,8 @@ cargo +nightly-2026-10-25 llvm-cov nextest --branch --all-features --profile ci 
 ```
 
 The floors are the measured totals, rounded down, and they ratchet: a PR fails
-when either total is below the baseline `main` last uploaded as the
-`rust-coverage` artifact, and a PR that adds tests raises the floors in the same
+when either total is below the newest coverage artifact the base branch uploaded
+(`rust-coverage`), and a PR that adds tests raises the floors in the same
 change. A total below the baseline is a failure only when the PR also leaves more
 lines or branches uncovered than the baseline did, so a refactor that deletes
 covered code lowers the percentage without failing: the suite still covers every
@@ -116,11 +116,12 @@ CI fails the frontend job in two cases:
 - Statements, branches, functions or lines is below its threshold in
   `frontend/vite.config.ts`. The thresholds are the measured baseline, rounded
   down. Raise them as coverage grows. Never lower them.
-- On a PR, any of the four falls below the newest push to `main` at two
-  decimals **and** leaves more items uncovered than `main` did. Each push to
-  `main` uploads `coverage-summary.json` as the `frontend-coverage` artifact.
-  A fall that only follows a smaller total passes: a refactor that deletes
-  covered code leaves nothing newly uncovered.
+- On a PR, any of the four falls below the newest coverage artifact the base
+  branch uploaded (`frontend-coverage`) at two decimals **and** leaves more
+  items uncovered than that baseline did. Each push to `main` uploads
+  `coverage-summary.json` as the `frontend-coverage` artifact. A fall that only
+  follows a smaller total passes: a refactor that deletes covered code leaves
+  nothing newly uncovered.
 
 `scripts/coverage-gate.mjs` runs the same no-decrease check locally on two
 summaries (no floor file is passed, so the Rust floors in `coverage-floor.json`
@@ -131,6 +132,11 @@ node scripts/coverage-gate.mjs \
   frontend/test-results/coverage/coverage-summary.json \
   --baseline path/to/base-coverage-summary.json
 ```
+
+Pass `--baseline-artifact <name>` instead of `--baseline <path>` to fetch the
+newest unexpired artifact on `BASE_REF` with `gh` (uses `GH_TOKEN` and
+`GITHUB_REPOSITORY`). When `BASE_REF` has no baseline, the gate prints a notice
+and applies only the floors.
 
 ## Dashboard tests (Playwright)
 

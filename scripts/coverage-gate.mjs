@@ -8,7 +8,13 @@
  * that baseline too, then prints a Markdown report. CI appends the report to
  * the job summary.
  *
- *   node scripts/coverage-gate.mjs <summary.json> [--baseline <baseline.json>] [floor.json]
+ *   node scripts/coverage-gate.mjs <summary.json> [--baseline <baseline.json> | --baseline-artifact <name>] [floor.json]
+ *
+ * `--baseline <path>` reads a local baseline summary. `--baseline-artifact
+ * <name>` asks `gh` for the newest unexpired `<name>` artifact on `BASE_REF`
+ * and compares against its `coverage-summary.json`. When the branch has no
+ * baseline, only the floors apply and the gate passes with a notice; a failed
+ * fetch exits 2.
  *
  * Floors come only from `[floor.json]` (the Rust job passes
  * `coverage-floor.json` explicitly; the frontend relies on its vite.config.ts
@@ -25,7 +31,9 @@
  * Exits 1 when a total is below its floor or its baseline, 2 on bad input.
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -278,18 +286,43 @@ function renderIstanbulReport(totals, baseline, format) {
   return lines.join("\n") + "\n";
 }
 
+/**
+ * Pick the newest unexpired artifact on `baseRef` that has a workflow run id,
+ * or null when none qualifies (or `baseRef` is empty). `created_at` is an
+ * ISO-8601 UTC timestamp, so string comparison orders the candidates.
+ */
+export function selectBaselineArtifact(artifacts, baseRef) {
+  if (!baseRef || !Array.isArray(artifacts)) {
+    return null;
+  }
+  return (
+    artifacts
+      .filter(
+        (a) => !a.expired && a.workflow_run?.head_branch === baseRef && a.workflow_run?.id != null,
+      )
+      .sort((a, b) => {
+        const left = a.created_at ?? "";
+        const right = b.created_at ?? "";
+        return left < right ? -1 : left > right ? 1 : 0;
+      })
+      .at(-1) ?? null
+  );
+}
+
 // ── CLI ───────────────────────────────────────────────────────────────────
 
 const USAGE =
-  "Usage: node scripts/coverage-gate.mjs <summary.json> [--baseline <baseline.json>] [floor.json]";
+  "Usage: node scripts/coverage-gate.mjs <summary.json> [--baseline <baseline.json> | --baseline-artifact <name>] [floor.json]";
 
 /**
- * Split the arguments into positional paths and the `--baseline` path. Throws on
- * a flag it does not know, so a typo cannot silently drop the no-decrease check.
+ * Split the arguments into positional paths and the `--baseline` path or
+ * `--baseline-artifact` name. Throws on a flag it does not know or on both
+ * baseline routes at once, so a typo cannot silently drop the no-decrease check.
  */
 export function parseArgs(args) {
   const positional = [];
   let baselinePath = null;
+  let baselineArtifact = null;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--baseline") {
@@ -299,31 +332,85 @@ export function parseArgs(args) {
       }
       baselinePath = value;
       i += 1;
+    } else if (arg === "--baseline-artifact") {
+      const value = args[i + 1];
+      if (value == null) {
+        throw new Error("--baseline-artifact needs an artifact name");
+      }
+      baselineArtifact = value;
+      i += 1;
     } else if (arg.startsWith("-")) {
       throw new Error(`unknown option ${arg}`);
     } else {
       positional.push(arg);
     }
   }
-  return { positional, baselinePath };
+  if (baselinePath != null && baselineArtifact != null) {
+    throw new Error("--baseline and --baseline-artifact cannot be used together");
+  }
+  return { positional, baselinePath, baselineArtifact };
 }
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-function main(args) {
+/** The default GitHub CLI call; tests inject a fake in place of this. */
+function defaultRunGh(args) {
+  return execFileSync("gh", args, { encoding: "utf8" });
+}
+
+/**
+ * Fetch the newest unexpired `artifact` on `baseRef` with `gh` and return its
+ * parsed `coverage-summary.json`, or null when the branch has no baseline.
+ * A failed list or download throws, never reading a broken fetch as no baseline.
+ */
+function fetchBaselineSummary(artifact, baseRef, gh) {
+  const repository = process.env.GITHUB_REPOSITORY;
+  let selected;
+  try {
+    const response = JSON.parse(
+      gh(["api", `repos/${repository}/actions/artifacts?name=${artifact}&per_page=100`]),
+    );
+    selected = selectBaselineArtifact(response.artifacts, baseRef);
+  } catch (e) {
+    throw new Error(`failed to list ${artifact} baseline artifacts: ${e.message}`);
+  }
+  if (selected == null) {
+    return null;
+  }
+  const runId = selected.workflow_run.id;
+  let dir;
+  try {
+    dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), "coverage-baseline-"));
+    gh(["run", "download", String(runId), "--repo", repository, "-n", artifact, "-D", dir]);
+    const summaryPath = path.join(dir, "coverage-summary.json");
+    if (!fs.existsSync(summaryPath)) {
+      throw new Error("downloaded archive has no coverage-summary.json");
+    }
+    return readJson(summaryPath);
+  } catch (e) {
+    throw new Error(`failed to download ${artifact} baseline from run ${runId}: ${e.message}`);
+  } finally {
+    if (dir != null) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+export function main(args, { runGh = defaultRunGh } = {}) {
   let summary;
   let format;
   let totals;
   let floors = {};
   let baseline = null;
+  let notice = null;
   try {
-    const { positional, baselinePath } = parseArgs(args);
+    const { positional, baselinePath, baselineArtifact } = parseArgs(args);
     const [summaryPath, floorPath] = positional;
     if (summaryPath == null) {
       console.error(USAGE);
-      process.exit(2);
+      return 2;
     }
     summary = readJson(summaryPath);
     format = detectFormat(summary, summaryPath);
@@ -331,19 +418,37 @@ function main(args) {
     if (floorPath != null) {
       floors = parseFloors(readJson(floorPath), format);
     }
+    let baselineSummary = null;
+    let baselineSource = baselinePath;
     if (baselinePath != null) {
-      const baselineSummary = readJson(baselinePath);
-      const baselineFormat = detectFormat(baselineSummary, baselinePath);
+      baselineSummary = readJson(baselinePath);
+    } else if (baselineArtifact != null) {
+      const baseRef = process.env.BASE_REF;
+      baselineSummary = fetchBaselineSummary(baselineArtifact, baseRef, runGh);
+      baselineSource = `${baselineArtifact} artifact on ${baseRef || "the base branch"}`;
+      if (baselineSummary == null) {
+        notice = `No ${baselineArtifact} baseline for ${baseRef || "the base branch"} yet; only the floors apply.`;
+      }
+    }
+    if (baselineSummary != null) {
+      const baselineFormat = detectFormat(baselineSummary, baselineSource);
       if (baselineFormat !== format) {
         throw new Error(
-          `${baselinePath}: baseline is ${baselineFormat.label}, expected ${format.label} to match ${summaryPath}`,
+          `${baselineSource}: baseline is ${baselineFormat.label}, expected ${format.label} to match ${summaryPath}`,
         );
       }
-      baseline = readTotals(baselineSummary, baselinePath);
+      baseline = readTotals(baselineSummary, baselineSource);
     }
   } catch (e) {
     console.error(`Coverage gate input error: ${e.message}`);
-    process.exit(2);
+    return 2;
+  }
+
+  if (notice != null) {
+    console.log(`::notice::${notice}`);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${notice}\n\n`);
+    }
   }
 
   const worst = format === FORMATS["llvm-cov"] ? worstFiles(summary, REPO_ROOT) : [];
@@ -362,13 +467,14 @@ function main(args) {
     for (const p of problems) {
       console.error(`  - ${p}`);
     }
-    process.exit(1);
+    return 1;
   }
   console.log("Coverage gate passed.");
+  return 0;
 }
 
 const isMain =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  main(process.argv.slice(2));
+  process.exitCode = main(process.argv.slice(2));
 }

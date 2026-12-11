@@ -9,11 +9,13 @@ import {
   checkFloors,
   checkNoDecrease,
   detectFormat,
+  main,
   missedCount,
   parseArgs,
   parseFloors,
   readTotals,
   renderReport,
+  selectBaselineArtifact,
   worstFiles,
 } from "./coverage-gate.mjs";
 
@@ -358,19 +360,64 @@ test("renderReport renders the four-row istanbul table with baseline, head and c
 });
 
 test("parseArgs splits the summary, the baseline and the floor", () => {
-  assert.deepEqual(parseArgs([]), { positional: [], baselinePath: null });
+  assert.deepEqual(parseArgs([]), { positional: [], baselinePath: null, baselineArtifact: null });
   assert.deepEqual(parseArgs(["s.json", "f.json"]), {
     positional: ["s.json", "f.json"],
     baselinePath: null,
+    baselineArtifact: null,
   });
   assert.deepEqual(parseArgs(["s.json", "--baseline", "b.json"]), {
     positional: ["s.json"],
     baselinePath: "b.json",
+    baselineArtifact: null,
+  });
+  assert.deepEqual(parseArgs(["s.json", "--baseline-artifact", "rust-coverage"]), {
+    positional: ["s.json"],
+    baselinePath: null,
+    baselineArtifact: "rust-coverage",
   });
 });
 
 test("parseArgs rejects a baseline flag with no path", () => {
   assert.throws(() => parseArgs(["s.json", "--baseline"]), /needs a file path/);
+  assert.throws(() => parseArgs(["s.json", "--baseline-artifact"]), /needs an artifact name/);
+});
+
+test("parseArgs rejects passing both --baseline and --baseline-artifact", () => {
+  assert.throws(
+    () => parseArgs(["s.json", "--baseline", "b.json", "--baseline-artifact", "rust-coverage"]),
+    /cannot be used together|either --baseline or --baseline-artifact/,
+  );
+});
+
+function artifact(runId, { branch = "main", createdAt, expired = false } = {}) {
+  return {
+    name: "rust-coverage",
+    expired,
+    created_at: createdAt,
+    workflow_run: runId == null ? { head_branch: branch } : { id: runId, head_branch: branch },
+  };
+}
+
+test("selectBaselineArtifact picks the newest unexpired artifact on the base branch", () => {
+  const newest = artifact(30, { createdAt: "2026-03-03T10:00:00Z" });
+  const artifacts = [
+    artifact(10, { createdAt: "2026-03-01T10:00:00Z" }),
+    newest,
+    artifact(40, { createdAt: "2026-03-04T10:00:00Z", expired: true }),
+    artifact(50, { branch: "feature", createdAt: "2026-03-05T10:00:00Z" }),
+    artifact(null, { createdAt: "2026-03-06T10:00:00Z" }),
+  ];
+  assert.equal(selectBaselineArtifact(artifacts, "main"), newest);
+});
+
+test("selectBaselineArtifact returns null when no usable baseline exists", () => {
+  const onlyOtherBranch = [artifact(50, { branch: "feature", createdAt: "2026-03-05T10:00:00Z" })];
+  const onlyExpired = [artifact(40, { createdAt: "2026-03-04T10:00:00Z", expired: true })];
+  assert.equal(selectBaselineArtifact([], "main"), null);
+  assert.equal(selectBaselineArtifact(onlyExpired, "main"), null);
+  assert.equal(selectBaselineArtifact(onlyOtherBranch, "main"), null);
+  assert.equal(selectBaselineArtifact([artifact(10, { createdAt: "2026-03-01T10:00:00Z" })], ""), null);
 });
 
 test("parseArgs rejects an unknown option", () => {
@@ -503,6 +550,198 @@ test("the gate applies no default floor when no floor file is given", () => {
   const istanbulDir = fixtureDir({ "summary.json": ISTANBUL_SUMMARY });
   const istanbulRun = runGate([path.join(istanbulDir, "summary.json")]);
   assert.equal(istanbulRun.status, 0);
+});
+
+/** Call `main` in-process with `env` and a fake `runGh`, capturing its output. */
+function runMainInProcess(args, { env = {}, runGh }) {
+  const savedEnv = { ...process.env };
+  Object.assign(process.env, env);
+  if (!("GITHUB_STEP_SUMMARY" in env)) {
+    delete process.env.GITHUB_STEP_SUMMARY;
+  }
+  const stdout = [];
+  const stderr = [];
+  const log = console.log;
+  const error = console.error;
+  console.log = (...lines) => stdout.push(lines.join(" "));
+  console.error = (...lines) => stderr.push(lines.join(" "));
+  try {
+    const status = main(args, { runGh });
+    return { status, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+  } finally {
+    console.log = log;
+    console.error = error;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) {
+        delete process.env[key];
+      }
+    }
+    Object.assign(process.env, savedEnv);
+  }
+}
+
+/** A fake `gh` that serves `artifacts` on `gh api` and writes `downloadFiles` into the `-D` dir. */
+function fakeGh({ artifacts = [], downloadError = null, downloadFiles = { "coverage-summary.json": SUMMARY } } = {}) {
+  const calls = [];
+  const runGh = (args) => {
+    calls.push(args);
+    if (args[0] === "api") {
+      return JSON.stringify({ artifacts });
+    }
+    if (args[0] === "run" && args[1] === "download") {
+      if (downloadError != null) {
+        throw downloadError;
+      }
+      const dir = args[args.indexOf("-D") + 1];
+      for (const [name, contents] of Object.entries(downloadFiles)) {
+        fs.writeFileSync(path.join(dir, name), JSON.stringify(contents));
+      }
+      return "";
+    }
+    throw new Error(`unexpected gh call: ${args.join(" ")}`);
+  };
+  return { calls, runGh };
+}
+
+test("main downloads the newest unexpired base-branch artifact and compares against it", () => {
+  const dir = fixtureDir({
+    "summary.json": summaryWith(87, 71),
+    "floor.json": { lines: 0, branches: 0 },
+  });
+  const gh = fakeGh({
+    artifacts: [
+      artifact(11, { createdAt: "2026-03-01T10:00:00Z" }),
+      artifact(12, { createdAt: "2026-03-02T10:00:00Z" }),
+      artifact(13, { createdAt: "2026-03-03T10:00:00Z", expired: true }),
+      artifact(14, { branch: "feature", createdAt: "2026-03-04T10:00:00Z" }),
+    ],
+    downloadFiles: { "coverage-summary.json": summaryWith(88, 71) },
+  });
+  const result = runMainInProcess(
+    [
+      path.join(dir, "summary.json"),
+      "--baseline-artifact",
+      "rust-coverage",
+      path.join(dir, "floor.json"),
+    ],
+    { env: { GITHUB_REPOSITORY: "andrewthetechie/flakeradar", BASE_REF: "main" }, runGh: gh.runGh },
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /below the baseline of 88\.00%/);
+  assert.deepEqual(gh.calls[0], [
+    "api",
+    "repos/andrewthetechie/flakeradar/actions/artifacts?name=rust-coverage&per_page=100",
+  ]);
+  assert.equal(gh.calls.length, 2);
+  assert.deepEqual(gh.calls[1].slice(0, 6), [
+    "run",
+    "download",
+    "12",
+    "--repo",
+    "andrewthetechie/flakeradar",
+    "-n",
+  ]);
+  assert.equal(gh.calls[1][6], "rust-coverage");
+  assert.equal(gh.calls[1][7], "-D");
+});
+
+test("main passes with a notice and floors only when no baseline matches", () => {
+  for (const [label, artifacts, baseRef] of [
+    ["none", [], "main"],
+    ["all expired", [artifact(40, { createdAt: "2026-03-04T10:00:00Z", expired: true })], "main"],
+    ["wrong branch", [artifact(50, { branch: "feature", createdAt: "2026-03-05T10:00:00Z" })], "main"],
+    ["empty BASE_REF", [artifact(10, { createdAt: "2026-03-01T10:00:00Z" })], ""],
+  ]) {
+    const dir = fixtureDir({
+      "summary.json": summaryWith(87, 71),
+      "floor.json": { lines: 85, branches: 70 },
+    });
+    const stepSummary = path.join(dir, "step-summary.md");
+    const gh = fakeGh({ artifacts });
+    const result = runMainInProcess(
+      [
+        path.join(dir, "summary.json"),
+        "--baseline-artifact",
+        "rust-coverage",
+        path.join(dir, "floor.json"),
+      ],
+      {
+        env: {
+          GITHUB_REPOSITORY: "andrewthetechie/flakeradar",
+          BASE_REF: baseRef,
+          GITHUB_STEP_SUMMARY: stepSummary,
+        },
+        runGh: gh.runGh,
+      },
+    );
+    assert.equal(result.status, 0, label);
+    assert.match(result.stdout, /::notice::No rust-coverage baseline for .* yet; only the floors apply\./);
+    assert.match(result.stdout, /Coverage gate passed\./);
+    const summaryText = fs.readFileSync(stepSummary, "utf8");
+    assert.match(summaryText, /No rust-coverage baseline for .* yet; only the floors apply\./);
+    assert.match(summaryText, /## Rust coverage/);
+    assert.ok(
+      gh.calls.every((call) => call[0] !== "run"),
+      `${label}: must not download when no baseline matches`,
+    );
+  }
+});
+
+test("main still fails the floors when no baseline artifact exists", () => {
+  const dir = fixtureDir({
+    "summary.json": summaryWith(87, 71),
+    "floor.json": { lines: 90 },
+  });
+  const gh = fakeGh({ artifacts: [] });
+  const result = runMainInProcess(
+    [path.join(dir, "summary.json"), "--baseline-artifact", "rust-coverage", path.join(dir, "floor.json")],
+    { env: { GITHUB_REPOSITORY: "andrewthetechie/flakeradar", BASE_REF: "main" }, runGh: gh.runGh },
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /below the floor of 90%/);
+});
+
+test("main exits 2 naming the artifact and run id when the download fails", () => {
+  const dir = fixtureDir({ "summary.json": SUMMARY });
+  for (const [label, gh] of [
+    [
+      "gh exits non-zero",
+      fakeGh({
+        artifacts: [artifact(42, { createdAt: "2026-03-01T10:00:00Z" })],
+        downloadError: new Error("gh: HTTP 404"),
+      }),
+    ],
+    [
+      "download lacks coverage-summary.json",
+      fakeGh({
+        artifacts: [artifact(42, { createdAt: "2026-03-01T10:00:00Z" })],
+        downloadFiles: {},
+      }),
+    ],
+  ]) {
+    const result = runMainInProcess(
+      [path.join(dir, "summary.json"), "--baseline-artifact", "rust-coverage"],
+      { env: { GITHUB_REPOSITORY: "andrewthetechie/flakeradar", BASE_REF: "main" }, runGh: gh.runGh },
+    );
+    assert.equal(result.status, 2, label);
+    assert.match(result.stderr, /rust-coverage/, label);
+    assert.match(result.stderr, /42/, label);
+    assert.match(result.stderr, /download/, label);
+  }
+});
+
+test("the gate exits 2 when given both --baseline and --baseline-artifact", () => {
+  const dir = fixtureDir({ "summary.json": SUMMARY, "baseline.json": SUMMARY });
+  const run = runGate([
+    path.join(dir, "summary.json"),
+    "--baseline",
+    path.join(dir, "baseline.json"),
+    "--baseline-artifact",
+    "rust-coverage",
+  ]);
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /Coverage gate input error:/);
+  assert.match(run.stderr, /--baseline/);
 });
 
 test("the gate refuses a floor metric from the other format with exit 2", () => {
