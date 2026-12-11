@@ -355,6 +355,12 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+function appendStepSummary(text) {
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
+  }
+}
+
 /** The default GitHub CLI call; tests inject a fake in place of this. */
 function defaultRunGh(args) {
   return execFileSync("gh", args, { encoding: "utf8" });
@@ -449,17 +455,13 @@ export function main(args, { runGh = defaultRunGh } = {}) {
 
   if (notice != null) {
     console.log(`::notice::${notice}`);
-    if (process.env.GITHUB_STEP_SUMMARY) {
-      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${notice}\n\n`);
-    }
+    appendStepSummary(`${notice}\n\n`);
   }
 
   const worst = format === FORMATS["llvm-cov"] ? worstFiles(summary, REPO_ROOT) : [];
   const report = renderReport(totals, floors, worst, baseline, format);
   console.log(report);
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, report);
-  }
+  appendStepSummary(report);
 
   const problems = checkFloors(totals, floors);
   if (baseline != null) {
