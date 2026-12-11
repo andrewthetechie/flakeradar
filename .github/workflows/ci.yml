@@ -259,9 +259,9 @@ jobs:
             fi
           fi
           if [ -n "$baseline" ]; then
-            node scripts/coverage-gate.mjs coverage-summary.json --baseline "$baseline"
+            node scripts/coverage-gate.mjs coverage-summary.json --baseline "$baseline" coverage-floor.json
           else
-            node scripts/coverage-gate.mjs coverage-summary.json
+            node scripts/coverage-gate.mjs coverage-summary.json coverage-floor.json
           fi
 
       - name: Upload coverage reports
@@ -351,10 +351,11 @@ jobs:
           path: frontend/test-results/coverage/coverage-summary.json
           retention-days: 90
 
-      # Fail the PR when any of statements, branches, functions or lines is
-      # below the newest main baseline. The suite gives the same figures on
-      # every run, so the comparison is exact (two decimals). Without a
-      # baseline (none uploaded yet, or it expired) only the thresholds apply.
+      # Fail the PR when any of statements, branches, functions or lines falls
+      # below the newest main baseline (at two decimals) and leaves more items
+      # uncovered than the baseline did — the same uncovered-count rule the Rust
+      # gate applies. Without a baseline (none uploaded yet, or it expired) only
+      # the vite.config.ts thresholds apply.
       - name: Coverage must not decrease (PRs only)
         if: github.event_name == 'pull_request'
         env:
@@ -370,30 +371,9 @@ jobs:
             exit 0
           fi
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n frontend-coverage -D "$RUNNER_TEMP/base-coverage"
-          node --input-type=commonjs - "$RUNNER_TEMP/base-coverage/coverage-summary.json" test-results/coverage/coverage-summary.json "$BASE_REF" "$run_id" <<'EOF'
-          const fs = require("node:fs");
-          const [basePath, headPath, baseRef, runId] = process.argv.slice(2);
-          const total = (p) => JSON.parse(fs.readFileSync(p, "utf8")).total;
-          const base = total(basePath);
-          const head = total(headPath);
-          const metrics = ["statements", "branches", "functions", "lines"];
-          const pct = (t, m) => Math.round(t[m].pct * 100) / 100;
-          let table = `| Frontend coverage | \`${baseRef}\` (run ${runId}) | this PR | change |\n|---|---|---|---|\n`;
-          const fell = [];
-          for (const m of metrics) {
-            const b = pct(base, m);
-            const h = pct(head, m);
-            const d = h - b;
-            table += `| ${m} | ${b.toFixed(2)}% | ${h.toFixed(2)}% | ${d >= 0 ? "+" : ""}${d.toFixed(2)} |\n`;
-            if (h < b) fell.push(`${m} ${b.toFixed(2)}% -> ${h.toFixed(2)}%`);
-          }
-          console.log(table);
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
-          if (fell.length) {
-            console.log(`::error::Frontend coverage fell: ${fell.join(", ")}. Add tests for the new or changed code.`);
-            process.exit(1);
-          }
-          EOF
+          node ../scripts/coverage-gate.mjs \
+            test-results/coverage/coverage-summary.json \
+            --baseline "$RUNNER_TEMP/base-coverage/coverage-summary.json"
 
   # Builds the binary once and hands it to the jobs that exercise the shipped
   # interfaces, exactly as a user downloads it. `frontend/dist` is not built
