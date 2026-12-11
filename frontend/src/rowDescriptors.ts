@@ -43,8 +43,8 @@ import { loadJobHistory, loadTestHistory } from "./viewData";
 /**
  * `App`'s handler set, handed to the open entry whole so an entry can pick the
  * ones its drawer takes. They are plain values — the hooks that produce them
- * (the confirmed decisions, `closeDrawer`, the cross-navigation callbacks) stay
- * declared in `App`, which is also why they cannot live in the entry.
+ * (`closeDrawer`, the cross-navigation callbacks, the decision machinery's one
+ * toggle) stay declared in `App`, which is also why they cannot live in the entry.
  */
 export interface DrawerHandlers {
   /** Close the open drawer. */
@@ -57,12 +57,13 @@ export interface DrawerHandlers {
   openSiblingJob: (jobId: number) => void;
   /** Open the CI run view for one execution. */
   openCiRun: (repo: string, ciRun: string, attempt: number | null) => void;
-  /** Quarantine / un-quarantine a Test. */
-  toggleQuarantine: (test: TestCase) => void;
-  /** Acknowledge / un-acknowledge a Test. */
-  toggleTestAcknowledge: (test: TestCase) => void;
-  /** Acknowledge / un-acknowledge a Job. */
-  toggleJobAcknowledge: (job: Job) => void;
+  /**
+   * The decision machinery's own toggle — `useRowDecisions`' `toggle`, whole.
+   * Kind-agnostic by design: the entry names its own kind and decision in the
+   * adaptation below, so the control passes only its row and no call site has to
+   * know which decision or endpoint a kind declares.
+   */
+  toggleDecision: (kind: RowKind, decision: DecisionName, row: unknown) => Promise<void>;
 }
 
 /** The one kind-agnostic value the slot hands an entry: what to render it from. */
@@ -177,8 +178,8 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
         testId: id,
         history: isTestHistory(data, id) ? data : null,
         onClose: handlers.close,
-        onToggleQuarantine: handlers.toggleQuarantine,
-        onToggleAcknowledge: handlers.toggleTestAcknowledge,
+        onToggleQuarantine: (t) => void handlers.toggleDecision("tests", "quarantine", t),
+        onToggleAcknowledge: (t) => void handlers.toggleDecision("tests", "acknowledge", t),
         onOpenJob: handlers.openJobFromTest,
         onOpenCiRun: handlers.openCiRun,
       }),
@@ -237,7 +238,7 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
         onOpenTest: handlers.openTest,
         onOpenJob: handlers.openSiblingJob,
         onOpenCiRun: handlers.openCiRun,
-        onAcknowledge: handlers.toggleJobAcknowledge,
+        onAcknowledge: (j) => void handlers.toggleDecision("jobs", "acknowledge", j),
       }),
     decisions: {
       // Acknowledge only: a Job has no Quarantine — the Tests entry above has it,

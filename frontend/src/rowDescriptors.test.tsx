@@ -128,9 +128,7 @@ const handlers: DrawerHandlers = {
   openJobFromTest: () => {},
   openSiblingJob: () => {},
   openCiRun: () => {},
-  toggleQuarantine: () => {},
-  toggleTestAcknowledge: () => {},
-  toggleJobAcknowledge: () => {},
+  toggleDecision: async () => {},
 };
 
 afterEach(() => {
@@ -572,25 +570,24 @@ describe("the production row table", () => {
 
   it("adapts the one context onto the props each drawer takes", () => {
     const close = vi.fn();
-    const toggleQuarantine = vi.fn();
-    const toggleTestAcknowledge = vi.fn();
+    const toggleDecision = vi.fn().mockResolvedValue(undefined);
     const openJobFromTest = vi.fn();
     const openCiRun = vi.fn();
     const testHandlers: DrawerHandlers = {
       ...handlers,
       close,
-      toggleQuarantine,
-      toggleTestAcknowledge,
+      toggleDecision,
       openJobFromTest,
       openCiRun,
     };
 
     render(<div>{testsRow?.render({ id: 7, data: aTestHistory(7), handlers: testHandlers })}</div>);
     const test = aTestHistory(7).test;
+    // Each entry names its own kind and decision: the control passes only its row.
     fireEvent.click(screen.getByRole("button", { name: "Quarantine" }));
-    expect(toggleQuarantine).toHaveBeenCalledWith(test);
+    expect(toggleDecision).toHaveBeenCalledWith("tests", "quarantine", test);
     fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
-    expect(toggleTestAcknowledge).toHaveBeenCalledWith(test);
+    expect(toggleDecision).toHaveBeenCalledWith("tests", "acknowledge", test);
     // The Test drawer's own navigation: its Job link is the cross-view one, and
     // its execution link opens the CI run.
     fireEvent.click(screen.getByTitle("Open this Job"));
@@ -601,7 +598,6 @@ describe("the production row table", () => {
     expect(close).toHaveBeenCalled();
 
     cleanup();
-    const acknowledge = vi.fn();
     const openTest = vi.fn();
     const openSiblingJob = vi.fn();
     // The Jobs drawer's `onOpenJob` is the sibling-Job handler, not the Test
@@ -612,12 +608,12 @@ describe("the production row table", () => {
         {jobsRow?.render({
           id: 3,
           data: aJobHistory(3),
-          handlers: { ...handlers, openTest, openSiblingJob, toggleJobAcknowledge: acknowledge },
+          handlers: { ...handlers, openTest, openSiblingJob, toggleDecision },
         })}
       </div>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
-    expect(acknowledge).toHaveBeenCalledWith(aJobHistory(3).job);
+    expect(toggleDecision).toHaveBeenCalledWith("jobs", "acknowledge", aJobHistory(3).job);
     fireEvent.click(screen.getByTitle("Open this Test"));
     expect(openTest).toHaveBeenCalledWith(55);
     fireEvent.click(screen.getByTitle("Open this Job"));
