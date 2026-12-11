@@ -37,13 +37,7 @@ import {
   useRowHistoryLoad,
   type GuardedLoader,
 } from "./guardedLoad";
-import {
-  isNarrowed,
-  LIST_FILTERS,
-  listFilterSlice,
-  useViewState,
-  type ViewState,
-} from "./urlState";
+import { isNarrowed, listFilterSlice, useViewState } from "./urlState";
 import {
   loadJobHistory,
   loadTestHistory,
@@ -128,10 +122,6 @@ export default function App() {
   // changes exactly when the load's does — that is, when the filter slice's or
   // the page's does — so the search debounce survives the poll.
   const refresh = list.refresh;
-
-  // Stable identity: the search box's debounce timer must not restart on the
-  // 30 s polling re-renders.
-  const onSearch = useCallback((text: string) => setView({ q: text }), [setView]);
 
   // The hook loads on mount and re-fetches whenever the scope changes, so this
   // effect is the 30 s poll alone, keyed on refresh's stable identity.
@@ -277,13 +267,6 @@ export default function App() {
 
   const visiblePage = kind === "jobs" ? jobPage : page;
 
-  // Which controls this view offers comes from the filter table: an entry names
-  // the views that render it, and LeaderboardControls shows a control exactly when
-  // App passes its handler. The next filter is one table entry plus its control,
-  // with no conditional added here.
-  const offers = (field: keyof ViewState): boolean =>
-    LIST_FILTERS.some((d) => d.field === field && d.views.includes(kind));
-
   return (
     <div className="mx-auto max-w-6xl px-4 pt-5 pb-12 sm:px-6">
       <header className="mb-6 flex flex-wrap items-center gap-x-4 gap-y-3">
@@ -344,34 +327,16 @@ export default function App() {
         <section className="rounded-xl border border-line bg-surface">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
             <h2 className="text-[15px] font-semibold">Flakiness leaderboard</h2>
+            {/* The slice it already holds, plus one patch seam that lands on
+                `setView`: the component gates its own controls from the filter
+                table, so no per-filter prop or handler is wired here. */}
             <LeaderboardControls
-              sort={filters.sort}
-              showStable={filters.showStable}
+              filters={filters}
               stableLabel={kind === "jobs" ? "Show stable jobs" : "Show stable tests"}
-              cause={filters.cause}
               causeCounts={summary?.category_counts ?? null}
-              quarantined={filters.quarantined}
-              broken={filters.broken}
-              acknowledged={filters.acknowledged}
-              issue={filters.issue}
-              newDays={filters.newDays}
               pipelines={jobSummary?.pipelines ?? []}
-              pipeline={filters.pipeline}
-              search={filters.q}
               searchPlaceholder={kind === "jobs" ? "Job or pipeline" : "Name, classname or file"}
-              onSort={(s) => setView({ sort: s })}
-              onShowStable={(v) => setView({ showStable: v })}
-              onCause={offers("cause") ? (c) => setView({ cause: c }) : undefined}
-              onQuarantined={offers("quarantined") ? (v) => setView({ quarantined: v }) : undefined}
-              onBroken={offers("broken") ? (v) => setView({ broken: v }) : undefined}
-              // acknowledged is offered on both leaderboard views — the only views
-              // that render these controls — so unlike the view-specific filters
-              // above it passes its handler unconditionally.
-              onAcknowledged={(v) => setView({ acknowledged: v })}
-              onPipeline={offers("pipeline") ? (p) => setView({ pipeline: p }) : undefined}
-              onIssue={(i) => setView({ issue: i })}
-              onNewDays={(d) => setView({ newDays: d })}
-              onSearch={onSearch}
+              onFilterPatch={setView}
             />
           </div>
           <div className="overflow-x-auto">
