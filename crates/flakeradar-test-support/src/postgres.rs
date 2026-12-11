@@ -261,8 +261,7 @@ mod tests {
     };
     use crate::error::TestError;
 
-    /// Reads the trimmed major from `.github/postgres-version`, rather than spelling
-    /// a version here that the hygiene test would flag.
+    /// Reads the trimmed major from `.github/postgres-version`.
     fn stated_version() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/postgres-version");
         fs::read_to_string(path)

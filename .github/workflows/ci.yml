@@ -800,6 +800,7 @@ jobs:
               - 'actions/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
+              - '.github/postgres-version'
               - 'Dockerfile'
 
   # Built once and handed to every matrix leg: the binary embeds `frontend/dist`,
