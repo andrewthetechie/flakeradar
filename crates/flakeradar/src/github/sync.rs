@@ -68,9 +68,14 @@ pub async fn sync_closed_issues(
             record_check(db, target, &row, issue_links::Check::Kept, now).await;
             continue;
         }
-        if let ControlFlow::Break(stop_reason) =
-            clear_if_closed(db, target, &row, api, &mut report, now, stop).await
-        {
+        let ctx = CheckContext {
+            db,
+            target,
+            api,
+            now,
+            stop,
+        };
+        if let ControlFlow::Break(stop_reason) = ctx.clear_if_closed(&row, &mut report).await {
             report.stopped = Some(stop_reason);
             break;
         }
@@ -79,88 +84,102 @@ pub async fn sync_closed_issues(
     report
 }
 
-/// Checks one issue and records what the answer meant for its link.
-///
-/// Every row that got an answer is stamped, whatever the answer said, so a closed
-/// issue is not asked about again; a rate-limit stop or a transport error leaves
-/// the row unstamped, so it is retried first.
-async fn clear_if_closed(
-    db: &impl ConnectionTrait,
+/// Everything one row's check needs besides the row and its report.
+struct CheckContext<'a, D: ConnectionTrait> {
+    db: &'a D,
     target: EntityKind,
-    row: &issue_links::LinkedIssue,
-    api: &Api,
-    report: &mut BatchReport,
+    api: &'a Api,
     now: DateTime<Utc>,
-    stop: &CancellationToken,
-) -> ControlFlow<BatchStop> {
-    let Some(call) = until_stopped(
-        stop,
-        step(
-            Operation::Sync,
-            Success::Fetched,
-            Box::pin(api.get_issue(&row.repo, row.number)),
-            |error| {
-                tracing::warn!(
-                    name: "github.sync.unreachable",
-                    error = %error,
-                    "GitHub unreachable, skipping issue-state sync",
-                );
-            },
-        ),
-    )
-    .await
-    else {
-        tracing::info!(
-            name: "github.sync.stopped",
-            "stopping the GitHub issue-state sync: leadership ended",
-        );
-        return ControlFlow::Break(BatchStop::Stopped);
-    };
-    let (answer, checked, verdict) = match call {
-        Call::Answered {
-            answer,
-            verdict,
-            action,
-        } => (answer, action, verdict),
-        // No answer at all, so this row goes unstamped. The table's `Sync` row
-        // answers an outage by ending the batch.
-        Call::Unreachable { .. } => return ControlFlow::Break(call.stop()),
-    };
-    let checked = match checked {
-        Action::Use => sync_decision(&answer, row, target),
-        Action::Rearm => {
+    stop: &'a CancellationToken,
+}
+
+impl<D: ConnectionTrait> CheckContext<'_, D> {
+    /// Checks one issue and records what the answer meant for its link.
+    ///
+    /// Every row that got an answer is stamped, whatever the answer said, so a closed
+    /// issue is not asked about again; a rate-limit stop or a transport error leaves
+    /// the row unstamped, so it is retried first.
+    async fn clear_if_closed(
+        &self,
+        row: &issue_links::LinkedIssue,
+        report: &mut BatchReport,
+    ) -> ControlFlow<BatchStop> {
+        let Self {
+            db,
+            target,
+            api,
+            now,
+            stop,
+        } = *self;
+        let Some(call) = until_stopped(
+            stop,
+            step(
+                Operation::Sync,
+                Success::Fetched,
+                Box::pin(api.get_issue(&row.repo, row.number)),
+                |error| {
+                    tracing::warn!(
+                        name: "github.sync.unreachable",
+                        error = %error,
+                        "GitHub unreachable, skipping issue-state sync",
+                    );
+                },
+            ),
+        )
+        .await
+        else {
             tracing::info!(
-                name: "github.sync.issue_gone",
-                repo = %row.repo,
-                number = row.number,
-                target = target.as_str(),
-                entity_id = row.entity_id,
-                "issue gone; re-arming the link"
+                name: "github.sync.stopped",
+                "stopping the GitHub issue-state sync: leadership ended",
             );
-            issue_links::Check::Gone
-        }
-        Action::SkipRepo => {
-            tracing::warn!(
-                name: "github.sync.repo_skipped",
-                repo = %row.repo,
-                status = answer.status(),
-                body = %answer.short_text(),
-                "GitHub issue-state sync skipped for this Repo"
-            );
-            report.skipped.insert(row.repo.clone());
-            issue_links::Check::Kept
-        }
-        Action::SkipRow => issue_links::Check::Kept,
-        Action::Stop => {
-            tracing::warn!(
-                name: "github.sync.rate_limited",
-                "GitHub rate limit in sync; stopping the batch",
-            );
-            return ControlFlow::Break(batch_stop(verdict));
-        }
-    };
-    record_check(db, target, row, checked, now).await;
-    ControlFlow::Continue(())
+            return ControlFlow::Break(BatchStop::Stopped);
+        };
+        let (answer, checked, verdict) = match call {
+            Call::Answered {
+                answer,
+                verdict,
+                action,
+            } => (answer, action, verdict),
+            // No answer at all, so this row goes unstamped. The table's `Sync` row
+            // answers an outage by ending the batch.
+            Call::Unreachable { .. } => return ControlFlow::Break(call.stop()),
+        };
+        let checked = match checked {
+            Action::Use => sync_decision(&answer, row, target),
+            Action::Rearm => {
+                tracing::info!(
+                    name: "github.sync.issue_gone",
+                    repo = %row.repo,
+                    number = row.number,
+                    target = target.as_str(),
+                    entity_id = row.entity_id,
+                    "issue gone; re-arming the link"
+                );
+                issue_links::Check::Gone
+            }
+            Action::SkipRepo => {
+                tracing::warn!(
+                    name: "github.sync.repo_skipped",
+                    repo = %row.repo,
+                    status = answer.status(),
+                    body = %answer.short_text(),
+                    "GitHub issue-state sync skipped for this Repo"
+                );
+                report.skipped.insert(row.repo.clone());
+                issue_links::Check::Kept
+            }
+            Action::SkipRow => issue_links::Check::Kept,
+            Action::Stop => {
+                tracing::warn!(
+                    name: "github.sync.rate_limited",
+                    "GitHub rate limit in sync; stopping the batch",
+                );
+                return ControlFlow::Break(batch_stop(verdict));
+            }
+        };
+        record_check(db, target, row, checked, now).await;
+        ControlFlow::Continue(())
+    }
 }
 
 /// What one answered check means for its link, with the line that says why.
