@@ -940,12 +940,15 @@ mod tests {
     use sea_orm::Value;
 
     use crate::entity::{Entity, entity};
+    use crate::error::DbError;
     use crate::reads::test_support::{one_instant, stopped_settings, tests};
     use crate::reads::{NEW_FLAKY_DAYS, ReadSettings};
     use crate::sql::Binds;
     use flakeradar_core::model::EntityKind;
 
-    use super::{EntityFilters, Filter, ListOptions, SortKey, TestListFilters, TierFilter};
+    use super::{
+        EntityFilters, Filter, ListOptions, SortKey, TestListFilters, TierFilter, page_bounds,
+    };
 
     #[test]
     fn sort_keys_parse_their_spellings() {
@@ -1314,6 +1317,47 @@ mod tests {
             !empty.iter().any(|text| text.contains("t.classname")),
             "{}",
             empty.join(" | ")
+        );
+    }
+
+    /// The arithmetic `page_bounds` took from `Board::run`: the limit is the page
+    /// size and the offset the pages before this one, so the two binds differ, and
+    /// a page whose offset would not fit an `i64` is refused with both numbers.
+    #[test]
+    fn page_bounds_binds_the_limit_then_the_offset_and_refuses_an_overflowing_page() {
+        let mut binds = Binds::default();
+        let bounds = page_bounds(
+            &ListOptions {
+                page: Some(3),
+                page_size: Some(2),
+                ..ListOptions::default()
+            },
+            &mut binds,
+        )
+        .expect("page 3 at 2 rows a page fits");
+        assert_eq!(bounds.paging, "LIMIT $1 OFFSET $2");
+        assert_eq!(
+            binds.values(),
+            [Value::from(2_i64), Value::from(4_i64)].as_slice(),
+            "the limit is bound before the offset"
+        );
+
+        let overflow = page_bounds(
+            &ListOptions {
+                page: Some(i64::MAX),
+                page_size: Some(2),
+                ..ListOptions::default()
+            },
+            &mut Binds::default(),
+        );
+        assert!(
+            matches!(
+                overflow,
+                Err(DbError::PageOffsetTooLarge { page, page_size })
+                    if page == i64::MAX && page_size == 2
+            ),
+            "the refused page names both numbers: {:?}",
+            overflow.err()
         );
     }
 }
