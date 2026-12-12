@@ -337,36 +337,15 @@ pub async fn job_candidates(
 ) -> Result<Vec<JobCandidate>, DbError> {
     let mut candidates = Vec::new();
     for chunk in chunks(job_ids) {
-        // The same bind holder as the Test gate: the Job's id chunk, the two
-        // minimums, the streak when the gate sets one, then the acknowledgement.
+        // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
-        let min_score = binds.bind(Value::from(gate.min_score));
-        let proven = binds.bind(Value::from(
-            i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX),
-        ));
-        let fixed = match gate.fixed_streak {
-            Some(streak) => {
-                let bound = binds.bind(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
-                format!(" AND j.clean_streak < {bound}")
-            }
-            None => String::new(),
-        };
-        let ack = format!(
-            " AND {}",
-            binds.embed(DecisionKind::Acknowledge.lapsed_condition("j", now))
-        );
-        let unlinked = unlinked("j");
-        // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
-        // a score, not a tier. A Job whose tier is merely suspect files nothing,
-        // so `flaky_since` is not what this query reads.
+        let clauses = gate_clauses(&mut binds, gate, "j", now);
         let sql = format!(
             "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name \
              FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github' \
-               AND j.flakiness_score >= {min_score} AND j.confirmed_flake_count >= {proven} \
-               AND {unlinked}{fixed}{ack} \
+             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github'{clauses} \
              ORDER BY j.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
