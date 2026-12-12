@@ -64,18 +64,7 @@ pub async fn get_test(
         })?;
     let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
-    let failing_sql = "SELECT r.commit_sha, r.branch \
-         FROM test_executions e JOIN test_runs r ON r.id = e.test_run_id \
-        WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
-        ORDER BY e.id DESC LIMIT 1";
-    let failing = one(db, failing_sql, vec![Value::from(stored_id)]).await?;
-    let (last_failing_sha, last_failing_branch) = match failing {
-        Some(row) => (
-            Some(get::<String>(&row, "commit_sha")?),
-            Some(get::<String>(&row, "branch")?),
-        ),
-        None => (None, None),
-    };
+    let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
 
     let root: String = get(&row, "project_root")?;
     let location = match test.file.as_deref().filter(|file| !file.is_empty()) {
@@ -129,6 +118,25 @@ async fn executions_out(
         executions.push(execution_out(execution)?);
     }
     Ok((executions, ci_job_ids))
+}
+
+/// The newest failing Execution's commit SHA and branch, in that order.
+async fn last_failing(
+    db: &impl ConnectionTrait,
+    test_id: i32,
+) -> Result<(Option<String>, Option<String>), DbError> {
+    let failing_sql = "SELECT r.commit_sha, r.branch \
+         FROM test_executions e JOIN test_runs r ON r.id = e.test_run_id \
+        WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
+        ORDER BY e.id DESC LIMIT 1";
+    let failing = one(db, failing_sql, vec![Value::from(test_id)]).await?;
+    Ok(match failing {
+        Some(row) => (
+            Some(get::<String>(&row, "commit_sha")?),
+            Some(get::<String>(&row, "branch")?),
+        ),
+        None => (None, None),
+    })
 }
 
 /// The distinct Jobs whose executions share a `ci_job_id` with these Runs, in this Repo.
