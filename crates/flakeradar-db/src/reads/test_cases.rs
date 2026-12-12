@@ -53,26 +53,7 @@ pub async fn get_test(
         trend_for(score.as_f64(), past.get(&stored_id).copied()),
     )?;
 
-    let exec_sql = format!(
-        "{EXECUTION_WITH_RUN} \
-         WHERE e.test_case_id = $1 ORDER BY e.id DESC LIMIT $2"
-    );
-    let execution_rows = rows(
-        db,
-        exec_sql,
-        vec![Value::from(stored_id), Value::from(executions_limit)],
-    )
-    .await?;
-    let mut executions = Vec::with_capacity(execution_rows.len());
-    let mut ci_job_ids: BTreeSet<String> = BTreeSet::new();
-    for execution in &execution_rows {
-        if let Some(ci_job_id) = get::<Option<String>>(execution, "ci_job_id")?
-            && !ci_job_id.is_empty()
-        {
-            let _ = ci_job_ids.insert(ci_job_id);
-        }
-        executions.push(execution_out(execution)?);
-    }
+    let (executions, ci_job_ids) = executions_out(db, stored_id, executions_limit).await?;
     // The stored name arrived normalized at intake, so a refusal here means the
     // row holds a name this version never wrote.
     let link_scope =
@@ -124,6 +105,30 @@ pub async fn get_test(
         jobs,
         score_history: history.iter().map(score_point).collect(),
     }))
+}
+
+/// The newest Executions of one Test and the `ci_job_id`s they ran under.
+async fn executions_out(
+    db: &impl ConnectionTrait,
+    test_id: i32,
+    limit: i64,
+) -> Result<(Vec<ExecutionOut>, BTreeSet<String>), DbError> {
+    let exec_sql = format!(
+        "{EXECUTION_WITH_RUN} \
+         WHERE e.test_case_id = $1 ORDER BY e.id DESC LIMIT $2"
+    );
+    let execution_rows = rows(db, exec_sql, vec![Value::from(test_id), Value::from(limit)]).await?;
+    let mut executions = Vec::with_capacity(execution_rows.len());
+    let mut ci_job_ids: BTreeSet<String> = BTreeSet::new();
+    for execution in &execution_rows {
+        if let Some(ci_job_id) = get::<Option<String>>(execution, "ci_job_id")?
+            && !ci_job_id.is_empty()
+        {
+            let _ = ci_job_ids.insert(ci_job_id);
+        }
+        executions.push(execution_out(execution)?);
+    }
+    Ok((executions, ci_job_ids))
 }
 
 /// The distinct Jobs whose executions share a `ci_job_id` with these Runs, in this Repo.
