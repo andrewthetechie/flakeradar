@@ -219,8 +219,10 @@ async fn write_link(
     Ok(())
 }
 
-/// Opens a transaction and locks one Test's or Job's row, answering the same
-/// refusal the engines answered before when the row is absent.
+/// Opens a transaction and locks one Test's or Job's row.
+///
+/// An absent row rolls the transaction back and answers
+/// [`LinkError::Refused`] wrapping [`IssueLinkError::NotFound`].
 async fn lock_or_not_found<Db: ConnectionTrait + TransactionTrait>(
     db: &Db,
     target: EntityKind,
@@ -235,9 +237,11 @@ async fn lock_or_not_found<Db: ConnectionTrait + TransactionTrait>(
     Ok((transaction, row))
 }
 
-/// Re-reads one locked row as its response shape and commits, answering the
-/// same refusal the engines answered before when the row is gone; a failed
-/// mapping drops the transaction, which rolls back implicitly, as it does today.
+/// Re-reads the locked row as its response shape and commits.
+///
+/// An absent row rolls back and answers [`LinkError::Refused`] wrapping
+/// [`IssueLinkError::NotFound`]. A failed mapping returns early and the
+/// dropped transaction rolls back implicitly.
 async fn finish_locked<Txn: ConnectionTrait + TransactionSession>(
     tx: Txn,
     target: EntityKind,
