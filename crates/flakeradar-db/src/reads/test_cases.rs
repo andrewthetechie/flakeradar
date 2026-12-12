@@ -33,14 +33,7 @@ pub async fn get_test(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let mut prefix = row_prefix(
-        EntityKind::Test,
-        impact_since(settings),
-        ", p.root AS project_root",
-    );
-    let id_placeholder = prefix.bind(Value::from(test_id));
-    let (sql, values) = prefix.into_parts();
-    let Some(row) = one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await? else {
+    let Some(row) = test_row(db, test_id, settings).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -53,26 +46,7 @@ pub async fn get_test(
         trend_for(score.as_f64(), past.get(&stored_id).copied()),
     )?;
 
-    let exec_sql = format!(
-        "{EXECUTION_WITH_RUN} \
-         WHERE e.test_case_id = $1 ORDER BY e.id DESC LIMIT $2"
-    );
-    let execution_rows = rows(
-        db,
-        exec_sql,
-        vec![Value::from(stored_id), Value::from(executions_limit)],
-    )
-    .await?;
-    let mut executions = Vec::with_capacity(execution_rows.len());
-    let mut ci_job_ids: BTreeSet<String> = BTreeSet::new();
-    for execution in &execution_rows {
-        if let Some(ci_job_id) = get::<Option<String>>(execution, "ci_job_id")?
-            && !ci_job_id.is_empty()
-        {
-            let _ = ci_job_ids.insert(ci_job_id);
-        }
-        executions.push(execution_out(execution)?);
-    }
+    let (executions, ci_job_ids) = executions_out(db, stored_id, executions_limit).await?;
     // The stored name arrived normalized at intake, so a refusal here means the
     // row holds a name this version never wrote.
     let link_scope =
@@ -83,36 +57,10 @@ pub async fn get_test(
         })?;
     let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
-    let failing_sql = "SELECT r.commit_sha, r.branch \
-         FROM test_executions e JOIN test_runs r ON r.id = e.test_run_id \
-        WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
-        ORDER BY e.id DESC LIMIT 1";
-    let failing = one(db, failing_sql, vec![Value::from(stored_id)]).await?;
-    let (last_failing_sha, last_failing_branch) = match failing {
-        Some(row) => (
-            Some(get::<String>(&row, "commit_sha")?),
-            Some(get::<String>(&row, "branch")?),
-        ),
-        None => (None, None),
-    };
+    let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
 
     let root: String = get(&row, "project_root")?;
-    let location = match test.file.as_deref().filter(|file| !file.is_empty()) {
-        Some(file) => Some(LocationOut {
-            path: repo_path(&root, file),
-            line: test.line,
-            url: last_failing_sha.as_deref().map(|sha| {
-                permalink(&LocationRef {
-                    repo: &test.repo,
-                    commit_sha: sha,
-                    project_root: &root,
-                    file,
-                    line: test.line,
-                })
-            }),
-        }),
-        None => None,
-    };
+    let location = location_out(&test, &root, last_failing_sha.as_deref());
 
     let history = score_history::window_rows(db, EntityKind::Test, stored_id, today).await?;
     Ok(Some(HistoryOut {
@@ -124,6 +72,83 @@ pub async fn get_test(
         jobs,
         score_history: history.iter().map(score_point).collect(),
     }))
+}
+
+/// The Test's header row: the shared entity columns plus its Repo's `root`.
+async fn test_row(
+    db: &impl ConnectionTrait,
+    test_id: i64,
+    settings: &ReadSettings,
+) -> Result<Option<QueryResult>, DbError> {
+    let mut prefix = row_prefix(
+        EntityKind::Test,
+        impact_since(settings),
+        ", p.root AS project_root",
+    );
+    let id_placeholder = prefix.bind(Value::from(test_id));
+    let (sql, values) = prefix.into_parts();
+    one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await
+}
+
+/// The newest Executions of one Test and the `ci_job_id`s they ran under.
+async fn executions_out(
+    db: &impl ConnectionTrait,
+    test_id: i32,
+    limit: i64,
+) -> Result<(Vec<ExecutionOut>, BTreeSet<String>), DbError> {
+    let exec_sql = format!(
+        "{EXECUTION_WITH_RUN} \
+         WHERE e.test_case_id = $1 ORDER BY e.id DESC LIMIT $2"
+    );
+    let execution_rows = rows(db, exec_sql, vec![Value::from(test_id), Value::from(limit)]).await?;
+    let mut executions = Vec::with_capacity(execution_rows.len());
+    let mut ci_job_ids: BTreeSet<String> = BTreeSet::new();
+    for execution in &execution_rows {
+        if let Some(ci_job_id) = get::<Option<String>>(execution, "ci_job_id")?
+            && !ci_job_id.is_empty()
+        {
+            let _ = ci_job_ids.insert(ci_job_id);
+        }
+        executions.push(execution_out(execution)?);
+    }
+    Ok((executions, ci_job_ids))
+}
+
+/// The newest failing Execution's commit SHA and branch, in that order.
+async fn last_failing(
+    db: &impl ConnectionTrait,
+    test_id: i32,
+) -> Result<(Option<String>, Option<String>), DbError> {
+    let failing_sql = "SELECT r.commit_sha, r.branch \
+         FROM test_executions e JOIN test_runs r ON r.id = e.test_run_id \
+        WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
+        ORDER BY e.id DESC LIMIT 1";
+    let failing = one(db, failing_sql, vec![Value::from(test_id)]).await?;
+    Ok(match failing {
+        Some(row) => (
+            Some(get::<String>(&row, "commit_sha")?),
+            Some(get::<String>(&row, "branch")?),
+        ),
+        None => (None, None),
+    })
+}
+
+/// The Test's file in the Repo, with the permalink to the last failing commit.
+fn location_out(test: &TestOut, root: &str, last_failing_sha: Option<&str>) -> Option<LocationOut> {
+    let file = test.file.as_deref().filter(|file| !file.is_empty())?;
+    Some(LocationOut {
+        path: repo_path(root, file),
+        line: test.line,
+        url: last_failing_sha.map(|sha| {
+            permalink(&LocationRef {
+                repo: &test.repo,
+                commit_sha: sha,
+                project_root: root,
+                file,
+                line: test.line,
+            })
+        }),
+    })
 }
 
 /// The distinct Jobs whose executions share a `ci_job_id` with these Runs, in this Repo.
