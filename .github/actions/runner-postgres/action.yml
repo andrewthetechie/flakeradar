@@ -1,0 +1,126 @@
+name: Runner PostgreSQL
+description: Start the supported PostgreSQL server on the runner for smoke tests.
+
+inputs:
+  username:
+    description: Superuser to create.
+    default: flakeradar
+  password:
+    description: Password for the superuser.
+    default: flakeradar
+  database:
+    description: Database to create and grant to the superuser.
+    default: flakeradar
+  port:
+    description: Port for PostgreSQL to listen on.
+    default: "5432"
+
+runs:
+  using: composite
+  steps:
+    - name: Read the supported PostgreSQL major
+      id: version
+      shell: bash
+      run: |
+        set -euo pipefail
+        major=$(tr -d '[:space:]' < .github/postgres-version)
+        if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+          echo "::error::.github/postgres-version must hold a bare PostgreSQL major, found '$major'"
+          exit 1
+        fi
+        echo "major=$major" >> "$GITHUB_OUTPUT"
+
+    - name: Start PostgreSQL in Docker
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        PG_MAJOR: ${{ steps.version.outputs.major }}
+        PG_USER: ${{ inputs.username }}
+        PG_PASSWORD: ${{ inputs.password }}
+        PG_DATABASE: ${{ inputs.database }}
+        PG_PORT: ${{ inputs.port }}
+      run: |
+        set -euo pipefail
+        docker run --detach --name flakeradar-smoke-postgres \
+          --env "POSTGRES_USER=$PG_USER" \
+          --env "POSTGRES_PASSWORD=$PG_PASSWORD" \
+          --env "POSTGRES_DB=$PG_DATABASE" \
+          --publish "$PG_PORT:5432" \
+          "postgres:${PG_MAJOR}-alpine"
+        for _ in {1..30}; do
+          if docker exec flakeradar-smoke-postgres pg_isready -U "$PG_USER" -d "$PG_DATABASE"; then
+            exit 0
+          fi
+          sleep 1
+        done
+        docker logs flakeradar-smoke-postgres >&2
+        echo "::error::PostgreSQL did not become ready within 30 seconds"
+        exit 1
+
+    # Homebrew no longer bottles PostgreSQL for Intel macOS, so a brew install
+    # compiles 11 dependencies from source. Postgres.app ships universal binaries.
+    - name: Install PostgreSQL (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        PG_MAJOR: ${{ steps.version.outputs.major }}
+      run: |
+        set -euo pipefail
+        dmg="$RUNNER_TEMP/postgres.dmg"
+        curl --fail --location --silent --show-error \
+          "https://github.com/PostgresApp/PostgresApp/releases/download/v3.0/Postgres-3.0-${PG_MAJOR}.dmg" \
+          --output "$dmg"
+        volume=$(hdiutil attach -nobrowse -readonly "$dmg" | tail -n 1 | awk '{print $NF}')
+        cp -R "$volume/Postgres.app" "$RUNNER_TEMP/Postgres.app"
+        hdiutil detach "$volume" -quiet
+        rm -f "$dmg"
+        bindir="$RUNNER_TEMP/Postgres.app/Contents/Versions/$PG_MAJOR/bin"
+        echo "$bindir" >> "$GITHUB_PATH"
+        echo "PATH=$bindir:$PATH" >> "$GITHUB_ENV"
+
+    - name: Install PostgreSQL (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      env:
+        PG_MAJOR: ${{ steps.version.outputs.major }}
+      run: |
+        set -euo pipefail
+        # The Chocolatey package downloads from get.enterprisedb.com, which can
+        # answer HTTP 403 transiently.
+        for attempt in 1 2 3; do
+          if choco install "postgresql$PG_MAJOR" \
+            --ia "--enable-components server,commandlinetools --extract-only 1" \
+            --no-progress; then
+            break
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            echo "::error::Failed to install PostgreSQL $PG_MAJOR after $attempt attempts"
+            exit 1
+          fi
+          sleep 15
+        done
+        bindir=$("$PROGRAMFILES/PostgreSQL/$PG_MAJOR/bin/pg_config.exe" --bindir)
+        echo "$bindir" >> "$GITHUB_PATH"
+
+    - name: Initialize and start PostgreSQL
+      if: runner.os != 'Linux'
+      shell: bash
+      env:
+        PG_USER: ${{ inputs.username }}
+        PG_PASSWORD: ${{ inputs.password }}
+        PG_DATABASE: ${{ inputs.database }}
+        PG_PORT: ${{ inputs.port }}
+      run: |
+        set -euo pipefail
+        pgdata="$RUNNER_TEMP/pgdata"
+        pwfile="$RUNNER_TEMP/pg-password"
+        printf '%s' "$PG_PASSWORD" > "$pwfile"
+        initdb --pgdata="$pgdata" --username="$PG_USER" --pwfile="$pwfile" \
+          --auth=scram-sha-256 --encoding=UTF-8 --locale=en_US.UTF-8 --no-instructions
+        rm -f "$pwfile"
+        {
+          echo "unix_socket_directories = ''"
+          echo "port = $PG_PORT"
+        } >> "$pgdata/postgresql.conf"
+        pg_ctl start --pgdata="$pgdata" --wait
+        PGPASSWORD="$PG_PASSWORD" createdb -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" "$PG_DATABASE"

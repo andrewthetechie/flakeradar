@@ -100,22 +100,29 @@ fn lock() -> Result<File, TestError> {
     Ok(file)
 }
 
+/// Runs `docker` with the given arguments, or fails as [`run_docker`] does.
+type DockerRunner<'a> = dyn Fn(&[&str]) -> Result<String, TestError> + 'a;
+
 /// Ensures the reused container runs, and returns its host port.
 ///
 /// A container left over from another supported major is reported rather than
 /// recreated, because it may hold databases under debugging.
 fn ensure_container() -> Result<u16, TestError> {
-    match container_status() {
+    ensure_container_with(&run_docker)
+}
+
+fn ensure_container_with(docker: &DockerRunner<'_>) -> Result<u16, TestError> {
+    match container_status(docker) {
         Some(status) => {
-            if let Some(message) = container_image().as_deref().and_then(stale_container) {
+            if let Some(message) = container_image(docker).as_deref().and_then(stale_container) {
                 return Err(TestError::Docker(message));
             }
             if status != "running" {
-                run_docker(&["start", CONTAINER])?;
+                docker(&["start", CONTAINER])?;
             }
         }
         None => {
-            run_docker(&[
+            docker(&[
                 "run",
                 "--detach",
                 "--name",
@@ -132,26 +139,21 @@ fn ensure_container() -> Result<u16, TestError> {
             ])?;
         }
     }
-    let port = host_port()?;
+    let port = host_port(docker)?;
     wait_until_ready(port)?;
     Ok(port)
 }
 
 /// The container's state, or `None` when Docker has no such container.
-fn container_status() -> Option<String> {
-    let output = Command::new("docker")
-        .args(["inspect", "--format", "{{.State.Status}}", CONTAINER])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+fn container_status(docker: &DockerRunner<'_>) -> Option<String> {
+    docker(&["inspect", "--format", "{{.State.Status}}", CONTAINER])
+        .ok()
+        .filter(|status| !status.is_empty())
 }
 
 /// The image Docker reports for the reused container, if it reports one.
-fn container_image() -> Option<String> {
-    let output = run_docker(&["inspect", "--format", "{{.Config.Image}}", CONTAINER]).ok()?;
+fn container_image(docker: &DockerRunner<'_>) -> Option<String> {
+    let output = docker(&["inspect", "--format", "{{.Config.Image}}", CONTAINER]).ok()?;
     nonempty_image(&output)
 }
 
@@ -175,8 +177,8 @@ fn stale_container(found: &str) -> Option<String> {
 }
 
 /// The host port Docker published for the container's 5432.
-fn host_port() -> Result<u16, TestError> {
-    let output = run_docker(&["port", CONTAINER, "5432/tcp"])?;
+fn host_port(docker: &DockerRunner<'_>) -> Result<u16, TestError> {
+    let output = docker(&["port", CONTAINER, "5432/tcp"])?;
     let port = output
         .lines()
         .next()
@@ -250,14 +252,16 @@ mod tests {
     //! The helpers that need no server: URL rewriting, the lock, the readiness
     //! probe, and the answers Docker gives when it cannot help.
 
+    use std::cell::RefCell;
     use std::fs;
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::Path;
     use std::thread;
 
     use super::{
-        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_status, lock,
-        nonempty_image, run_docker, stale_container, wait_until_ready, with_database,
+        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_status,
+        ensure_container_with, ensure_postgres, lock, nonempty_image, run_docker, stale_container,
+        wait_until_ready, with_database,
     };
     use crate::error::TestError;
 
@@ -332,7 +336,7 @@ mod tests {
     fn docker_with_no_such_container_answers_no_status() {
         // Whether Docker is missing entirely or only knows nothing of the
         // container, the state is None; whatever it answers, it is not blank.
-        let status = container_status();
+        let status = container_status(&run_docker);
         assert!(
             status.as_ref().is_none_or(|answer| !answer.is_empty()),
             "{status:?}"
@@ -376,24 +380,124 @@ mod tests {
         assert_eq!(nonempty_image(&current), Some(current));
     }
 
-    #[test]
-    fn a_port_that_answers_the_ssl_request_is_ready() {
+    /// Binds a loopback port that answers every readiness probe with `answer`.
+    fn greeter(answer: u8) -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port binds");
         let port = listener
             .local_addr()
             .expect("a bound port has an address")
             .port();
-        // A stand-in server that answers every probe with `N`, the answer a
-        // PostgreSQL server gives when it does not require SSL.
-        let _greeter = thread::spawn(move || {
+        thread::spawn(move || {
             let mut request = [0_u8; 8];
             while let Ok((mut stream, _)) = listener.accept() {
                 use std::io::{Read as _, Write as _};
                 let _ = stream.read_exact(&mut request);
-                let _ = stream.write_all(b"N");
+                let _ = stream.write_all(&[answer]);
             }
         });
+        port
+    }
 
+    /// A Docker runner that answers `status` and `image` for inspect calls, records
+    /// every call, and reports `port` for the published-port query.
+    fn fake_docker<'a>(
+        status: Option<&'a str>,
+        image: &'a str,
+        port: u16,
+        calls: &'a RefCell<Vec<Vec<String>>>,
+    ) -> impl Fn(&[&str]) -> Result<String, TestError> + 'a {
+        move |args: &[&str]| {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            match args {
+                ["inspect", "--format", "{{.State.Status}}", _] => status
+                    .map(str::to_owned)
+                    .ok_or_else(|| TestError::Docker("no such container".to_owned())),
+                ["inspect", "--format", "{{.Config.Image}}", _] => Ok(image.to_owned()),
+                ["port", _, "5432/tcp"] => Ok(format!("127.0.0.1:{port}")),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_container_refuses_a_stale_container_without_recreating_it() {
+        let stale = format!("postgres:{}-alpine", stated_major() - 1);
+        for status in ["running", "exited"] {
+            let calls = RefCell::new(Vec::new());
+            let docker = fake_docker(Some(status), &stale, 1, &calls);
+            let outcome = ensure_container_with(&docker);
+            let message = outcome
+                .expect_err("a stale container must fail")
+                .to_string();
+            assert!(message.contains("docker rm -f flakeradar-test-postgres"));
+            let recorded = calls.borrow();
+            let commands: Vec<&str> = recorded.iter().map(|call| call[0].as_str()).collect();
+            assert_eq!(commands, ["inspect", "inspect"], "{commands:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_container_starts_a_stopped_current_container() {
+        let port = greeter(b'N');
+        let calls = RefCell::new(Vec::new());
+        let docker = fake_docker(Some("exited"), IMAGE, port, &calls);
+        assert_eq!(ensure_container_with(&docker).ok(), Some(port));
+        let recorded = calls.borrow();
+        let commands: Vec<&str> = recorded.iter().map(|call| call[0].as_str()).collect();
+        assert_eq!(
+            commands,
+            ["inspect", "inspect", "start", "port"],
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_container_creates_a_missing_container_on_the_stated_image() {
+        let port = greeter(b'N');
+        let calls = RefCell::new(Vec::new());
+        let docker = fake_docker(None, "", port, &calls);
+        assert_eq!(ensure_container_with(&docker).ok(), Some(port));
+        let recorded = calls.borrow();
+        assert_eq!(recorded[1][0], "run", "{recorded:?}");
+        assert!(recorded[1].contains(&IMAGE.to_owned()), "{recorded:?}");
+    }
+
+    #[test]
+    fn ensure_container_accepts_a_running_container_with_no_reported_image() {
+        let port = greeter(b'N');
+        let calls = RefCell::new(Vec::new());
+        let docker = fake_docker(Some("running"), "", port, &calls);
+        assert_eq!(ensure_container_with(&docker).ok(), Some(port));
+        let recorded = calls.borrow();
+        let commands: Vec<&str> = recorded.iter().map(|call| call[0].as_str()).collect();
+        assert_eq!(commands, ["inspect", "inspect", "port"], "{commands:?}");
+    }
+
+    #[test]
+    fn ensure_container_rejects_port_output_without_a_port() {
+        let docker = |args: &[&str]| match args {
+            ["inspect", "--format", "{{.State.Status}}", _] => Ok("running".to_owned()),
+            ["inspect", "--format", "{{.Config.Image}}", _] => Ok(IMAGE.to_owned()),
+            _ => Ok("unparseable".to_owned()),
+        };
+        let outcome = ensure_container_with(&docker);
+        assert!(outcome.is_err(), "{outcome:?}");
+    }
+
+    #[test]
+    fn ensure_postgres_uses_a_configured_database_url() {
+        if let Ok(url) = std::env::var("FLAKERADAR_TEST_DATABASE_URL")
+            && !url.trim().is_empty()
+        {
+            assert_eq!(ensure_postgres().ok(), Some(url));
+        }
+    }
+
+    #[test]
+    fn a_port_that_answers_the_ssl_request_is_ready() {
+        let port = greeter(b'N');
         assert!(
             answers_a_connection(port),
             "an N answer is a server that takes connections"
@@ -406,22 +510,7 @@ mod tests {
 
     #[test]
     fn a_server_that_demands_ssl_is_ready_too() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port binds");
-        let port = listener
-            .local_addr()
-            .expect("a bound port has an address")
-            .port();
-        // A server that would switch the connection to TLS answers `S`; it is
-        // accepting connections, which is all the readiness probe asks.
-        let _greeter = thread::spawn(move || {
-            let mut request = [0_u8; 8];
-            while let Ok((mut stream, _)) = listener.accept() {
-                use std::io::{Read as _, Write as _};
-                let _ = stream.read_exact(&mut request);
-                let _ = stream.write_all(b"S");
-            }
-        });
-
+        let port = greeter(b'S');
         assert!(
             answers_a_connection(port),
             "an S answer is a server that takes connections"

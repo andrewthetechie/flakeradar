@@ -614,6 +614,10 @@ enum VersionRule {
 /// The consumers of the version decision outside `.github/workflows/`, each with
 /// the rule it is held to.
 const VERSION_CONSUMERS: &[(&str, VersionRule)] = &[
+    (
+        ".github/actions/runner-postgres/action.yml",
+        VersionRule::Derived,
+    ),
     ("CONTRIBUTING.md", VersionRule::Stated),
     (
         "crates/flakeradar-test-support/src/postgres.rs",

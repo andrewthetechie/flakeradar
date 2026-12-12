@@ -32,7 +32,6 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       image: ${{ steps.read.outputs.image }}
-      major: ${{ steps.read.outputs.major }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -48,7 +47,6 @@ jobs:
             exit 1
           fi
           echo "image=postgres:${major}-alpine" >> "$GITHUB_OUTPUT"
-          echo "major=${major}" >> "$GITHUB_OUTPUT"
 
   rust:
     name: Rust (fmt + clippy + test + audit)
@@ -798,6 +796,7 @@ jobs:
               - 'frontend/**'
               - 'scripts/**'
               - 'actions/**'
+              - '.github/actions/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
               - '.github/postgres-version'
@@ -1107,13 +1106,7 @@ jobs:
           }
 
       - name: Set up PostgreSQL
-        uses: ikalnytskyi/action-setup-postgres@v9
-        with:
-          username: flakeradar
-          password: flakeradar
-          database: flakeradar
-          port: 5432
-          postgres-version: ${{ needs.postgres-version.outputs.major }}
+        uses: ./.github/actions/runner-postgres
 
       - name: Smoke test the binary
         shell: bash
