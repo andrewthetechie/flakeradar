@@ -356,6 +356,40 @@ fn a_processing_instruction_named_xml_inside_the_document_is_read() {
 }
 
 #[test]
+fn a_processing_instruction_named_xml_in_the_doctype_is_read() {
+    const RECORDED: &str = "not well-formed (invalid token)";
+    let case = one(format!("<!DOCTYPE testsuite [<?xml x?>]>{REPORT}").as_bytes());
+    assert_eq!(case.name, "a", "a strict reader refuses it: {RECORDED}");
+}
+
+#[test]
+fn a_processing_instruction_named_xml_with_no_content_is_read() {
+    // The declaration is `<?xml` followed by whitespace, so this is an ordinary
+    // instruction with an empty body, which a strict reader refuses.
+    const RECORDED: &str = "not well-formed (invalid token)";
+    let case = one(format!("<?xml?>{REPORT}").as_bytes());
+    assert_eq!(case.name, "a", "a strict reader refuses it: {RECORDED}");
+}
+
+#[test]
+fn a_processing_instruction_that_never_ends_is_refused() {
+    let error = refused(b"<?xml");
+    assert!(
+        matches!(error, ParseError::InvalidXml { .. }),
+        "an unterminated instruction cannot hold a report"
+    );
+}
+
+#[test]
+fn a_tag_that_never_ends_after_a_processing_instruction_is_refused() {
+    let error = refused(b"<?xml version=\"1.0\"?><testsuite");
+    assert!(
+        matches!(error, ParseError::InvalidXml { .. }),
+        "an unterminated tag cannot hold a report"
+    );
+}
+
+#[test]
 fn a_standalone_value_that_is_not_yes_or_no_is_read() {
     // XML allows `yes` and `no` only, which is a well-formedness rule
     // `roxmltree` does not check.
