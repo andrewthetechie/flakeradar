@@ -67,22 +67,7 @@ pub async fn get_test(
     let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
 
     let root: String = get(&row, "project_root")?;
-    let location = match test.file.as_deref().filter(|file| !file.is_empty()) {
-        Some(file) => Some(LocationOut {
-            path: repo_path(&root, file),
-            line: test.line,
-            url: last_failing_sha.as_deref().map(|sha| {
-                permalink(&LocationRef {
-                    repo: &test.repo,
-                    commit_sha: sha,
-                    project_root: &root,
-                    file,
-                    line: test.line,
-                })
-            }),
-        }),
-        None => None,
-    };
+    let location = location_out(&test, &root, last_failing_sha.as_deref());
 
     let history = score_history::window_rows(db, EntityKind::Test, stored_id, today).await?;
     Ok(Some(HistoryOut {
@@ -136,6 +121,24 @@ async fn last_failing(
             Some(get::<String>(&row, "branch")?),
         ),
         None => (None, None),
+    })
+}
+
+/// The Test's file in the Repo, with the permalink to the last failing commit.
+fn location_out(test: &TestOut, root: &str, last_failing_sha: Option<&str>) -> Option<LocationOut> {
+    let file = test.file.as_deref().filter(|file| !file.is_empty())?;
+    Some(LocationOut {
+        path: repo_path(root, file),
+        line: test.line,
+        url: last_failing_sha.map(|sha| {
+            permalink(&LocationRef {
+                repo: &test.repo,
+                commit_sha: sha,
+                project_root: root,
+                file,
+                line: test.line,
+            })
+        }),
     })
 }
 
