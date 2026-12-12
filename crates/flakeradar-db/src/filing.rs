@@ -227,6 +227,46 @@ pub struct JobCandidate {
     pub repo: String,
 }
 
+/// The clauses [`FilingGate`] adds to a candidate query, over the rows aliased `alias`.
+///
+/// The answer begins with `" AND "` and ends with the unlinked filter, the fixed-streak
+/// bound and the acknowledgement, so a caller that bound its id chunk first appends it
+/// directly. It mints the placeholders it names in bind order — the score minimum, the
+/// Proven flake minimum, the streak bound when the gate sets one, then the
+/// acknowledgement instant — so a caller takes the numbers from [`Fragment::bind`]
+/// instead of counting `$n` by hand.
+///
+/// This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`): a score, not a
+/// tier. A row whose tier is merely suspect files nothing, so `flaky_since` is not what
+/// these queries read.
+fn gate_clauses(
+    binds: &mut Fragment,
+    gate: &FilingGate,
+    alias: &str,
+    now: DateTime<FixedOffset>,
+) -> String {
+    let min_score = binds.bind(Value::from(gate.min_score));
+    let proven = binds.bind(Value::from(
+        i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX),
+    ));
+    let fixed = match gate.fixed_streak {
+        Some(streak) => {
+            let bound = binds.bind(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
+            format!(" AND {alias}.clean_streak < {bound}")
+        }
+        None => String::new(),
+    };
+    let ack = format!(
+        " AND {}",
+        binds.embed(DecisionKind::Acknowledge.lapsed_condition(alias, now))
+    );
+    let unlinked = unlinked(alias);
+    format!(
+        " AND {alias}.flakiness_score >= {min_score} \
+         AND {alias}.confirmed_flake_count >= {proven} AND {unlinked}{fixed}{ack}"
+    )
+}
+
 /// The Tests that meet `gate` and still have no open issue.
 ///
 /// `window` is the number of newest Executions the failure minimum counts over,
@@ -245,36 +285,15 @@ pub async fn test_candidates(
 ) -> Result<Vec<TestCandidate>, DbError> {
     let mut candidates = Vec::new();
     for chunk in chunks(test_ids) {
-        // One bind holder for the whole gate: each clause takes the next
-        // placeholder it mints, so the acknowledgement instant lands after the
-        // streak clause when there is one and after the minimums when there is not.
+        // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
-        let min_score = binds.bind(Value::from(gate.min_score));
-        let proven = binds.bind(Value::from(
-            i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX),
-        ));
-        let fixed = match gate.fixed_streak {
-            Some(streak) => {
-                let bound = binds.bind(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
-                format!(" AND t.clean_streak < {bound}")
-            }
-            None => String::new(),
-        };
-        let ack = format!(
-            " AND {}",
-            binds.embed(DecisionKind::Acknowledge.lapsed_condition("t", now))
-        );
-        let unlinked = unlinked("t");
-        // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
-        // a score, not a tier. A row whose tier is merely suspect files nothing,
-        // so `flaky_since` is not what this query reads.
+        let clauses = gate_clauses(&mut binds, gate, "t", now);
         let sql = format!(
             "SELECT t.*, p.name AS project_name, p.root AS root, r.name AS repo_name \
              FROM test_cases t JOIN projects p ON p.id = t.project_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE t.id = ANY({ids}::INTEGER[]) AND t.flakiness_score >= {min_score} \
-               AND t.confirmed_flake_count >= {proven} AND {unlinked}{fixed}{ack} \
+             WHERE t.id = ANY({ids}::INTEGER[]){clauses} \
              ORDER BY t.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
@@ -318,36 +337,15 @@ pub async fn job_candidates(
 ) -> Result<Vec<JobCandidate>, DbError> {
     let mut candidates = Vec::new();
     for chunk in chunks(job_ids) {
-        // The same bind holder as the Test gate: the Job's id chunk, the two
-        // minimums, the streak when the gate sets one, then the acknowledgement.
+        // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
-        let min_score = binds.bind(Value::from(gate.min_score));
-        let proven = binds.bind(Value::from(
-            i32::try_from(gate.min_proven_flakes).unwrap_or(i32::MAX),
-        ));
-        let fixed = match gate.fixed_streak {
-            Some(streak) => {
-                let bound = binds.bind(Value::from(i32::try_from(streak).unwrap_or(i32::MAX)));
-                format!(" AND j.clean_streak < {bound}")
-            }
-            None => String::new(),
-        };
-        let ack = format!(
-            " AND {}",
-            binds.embed(DecisionKind::Acknowledge.lapsed_condition("j", now))
-        );
-        let unlinked = unlinked("j");
-        // This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`):
-        // a score, not a tier. A Job whose tier is merely suspect files nothing,
-        // so `flaky_since` is not what this query reads.
+        let clauses = gate_clauses(&mut binds, gate, "j", now);
         let sql = format!(
             "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name \
              FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github' \
-               AND j.flakiness_score >= {min_score} AND j.confirmed_flake_count >= {proven} \
-               AND {unlinked}{fixed}{ack} \
+             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github'{clauses} \
              ORDER BY j.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
@@ -458,4 +456,54 @@ pub async fn note_candidates(
         }
     }
     Ok(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The filing gate's clauses, checked as text and without a database.
+
+    use super::{FilingGate, Fragment, gate_clauses};
+    use chrono::DateTime;
+    use sea_orm::sea_query::Value;
+
+    /// Both arms of the streak: the tail names the two minimums, the unlinked
+    /// filter, the streak bound and the acknowledgement, in that bind order, and a
+    /// gate without a fixed streak binds no streak value at all.
+    #[test]
+    fn the_gate_clauses_render_the_whole_gate_in_bind_order() {
+        let now = DateTime::parse_from_rfc3339("2026-11-01T12:00:00+00:00")
+            .expect("a fixed instant for the gate");
+        let gate = FilingGate::new(0.5, 2, 0, Some(2));
+        let mut binds = Fragment::new(String::new());
+        assert_eq!(
+            gate_clauses(&mut binds, &gate, "t", now),
+            " AND t.flakiness_score >= $1 AND t.confirmed_flake_count >= $2 \
+             AND t.github_issue_number IS NULL AND t.clean_streak < $3 \
+             AND (t.acknowledged_until IS NULL OR t.acknowledged_until <= $4)"
+        );
+        assert_eq!(
+            binds.values(),
+            [
+                Value::from(0.5_f64),
+                Value::from(2_i32),
+                Value::from(2_i32),
+                Value::from(now)
+            ]
+            .as_slice()
+        );
+
+        let mut unstreaked = Fragment::new(String::new());
+        let gate = FilingGate::new(0.5, 2, 0, None);
+        assert_eq!(
+            gate_clauses(&mut unstreaked, &gate, "t", now),
+            " AND t.flakiness_score >= $1 AND t.confirmed_flake_count >= $2 \
+             AND t.github_issue_number IS NULL \
+             AND (t.acknowledged_until IS NULL OR t.acknowledged_until <= $3)"
+        );
+        assert_eq!(
+            unstreaked.values(),
+            [Value::from(0.5_f64), Value::from(2_i32), Value::from(now)].as_slice(),
+            "the instant lands at $3 with no streak clause before it"
+        );
+    }
 }
