@@ -1,7 +1,7 @@
 //! The Test reads the routes and the MCP tools serve: one Test's detail page,
 //! its Job links and newest failure, the substring search, and the exact-name
 //! lookup. The search and the lookup are stated for whichever entity the caller
-//! names, so the Job reads share them until they move to their own module.
+//! names, so the Job reads in the sibling `jobs` module share them.
 
 // Rust guideline compliant 2026-07-21
 
