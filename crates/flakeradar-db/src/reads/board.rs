@@ -1342,22 +1342,39 @@ mod tests {
             "the limit is bound before the offset"
         );
 
-        let overflow = page_bounds(
+        // The refusal names the page and the page size it multiplied, so the caller
+        // that built the options itself learns which page the engine refused.
+        for (page, page_size) in [(i64::MAX, 2), (i64::MAX, 3), (1 << 32, 1 << 32)] {
+            assert_eq!(
+                refused_page(page, page_size),
+                Some((page, page_size)),
+                "the refused page names both of its own numbers"
+            );
+        }
+        assert_eq!(
+            refused_page(3, 2),
+            None,
+            "the page stated above is answered rather than refused"
+        );
+    }
+
+    /// The page and page size `page_bounds` refuses because their offset would not
+    /// fit an `i64`, or `None` when it answers the page.
+    fn refused_page(page: i64, page_size: i64) -> Option<(i64, i64)> {
+        match page_bounds(
             &ListOptions {
-                page: Some(i64::MAX),
-                page_size: Some(2),
+                page: Some(page),
+                page_size: Some(page_size),
                 ..ListOptions::default()
             },
             &mut Binds::default(),
-        );
-        assert!(
-            matches!(
-                overflow,
-                Err(DbError::PageOffsetTooLarge { page, page_size })
-                    if page == i64::MAX && page_size == 2
-            ),
-            "the refused page names both numbers: {:?}",
-            overflow.err()
-        );
+        )
+        .err()
+        {
+            Some(DbError::PageOffsetTooLarge { page, page_size }) => Some((page, page_size)),
+            // The page it answered: `PageOffsetTooLarge` is the only failure
+            // `page_bounds` has, so no other error can arrive here.
+            _ => None,
+        }
     }
 }
