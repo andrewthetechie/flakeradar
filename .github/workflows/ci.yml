@@ -25,58 +25,22 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  # Reads the one file that states the supported PostgreSQL major, so the six
-  # service containers below name no version of their own.
-  postgres-version:
-    name: Supported PostgreSQL version
-    runs-on: ubuntu-26.04
-    outputs:
-      image: ${{ steps.read.outputs.image }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Read the supported PostgreSQL major
-        id: read
-        shell: bash
-        run: |
-          set -euo pipefail
-          major=$(tr -d '[:space:]' < .github/postgres-version)
-          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
-            echo "::error::.github/postgres-version must hold a bare PostgreSQL major, found '$major'"
-            exit 1
-          fi
-          echo "image=postgres:${major}-alpine" >> "$GITHUB_OUTPUT"
-
   rust:
     name: Rust (fmt + clippy + test + audit)
-    needs: postgres-version
     runs-on: ubuntu-26.04
     env:
       # Pinned so the cached binary is replaced when this is bumped.
       CARGO_AUDIT_VERSION: 0.23.0
       # Pinned to the sea-orm version the workspace depends on.
       SEA_ORM_CLI_VERSION: 2.0.4
-      # Nextest starts its own Postgres only when this is unset; CI points the
-      # suite at the service below instead, so no Docker is needed.
-      FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
-    services:
-      postgres:
-        image: ${{ needs.postgres-version.outputs.image }}
-        env:
-          POSTGRES_USER: flakeradar
-          POSTGRES_PASSWORD: flakeradar
-          POSTGRES_DB: flakeradar
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flakeradar"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      # Nextest starts its own Postgres only when FLAKERADAR_TEST_DATABASE_URL
+      # is unset; this action sets it, so the suite needs no Docker.
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -191,7 +155,6 @@ jobs:
 
   coverage:
     name: Rust coverage (lines + branches)
-    needs: postgres-version
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -204,24 +167,12 @@ jobs:
       # workflow-wide `-D warnings` here so a new nightly-only lint cannot fail
       # coverage; cargo-llvm-cov adds its own instrumentation flags.
       RUSTFLAGS: ""
-      FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
-    services:
-      postgres:
-        image: ${{ needs.postgres-version.outputs.image }}
-        env:
-          POSTGRES_USER: flakeradar
-          POSTGRES_PASSWORD: flakeradar
-          POSTGRES_DB: flakeradar
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flakeradar"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
 
       - name: Install the coverage toolchain
         # Installed by name and invoked as `cargo +$COVERAGE_TOOLCHAIN`, never
@@ -403,29 +354,19 @@ jobs:
   # binary: one Report per matched file, every one of them processed.
   report-action:
     name: Report action (fixtures)
-    needs: [binary, postgres-version]
+    needs: binary
     runs-on: ubuntu-26.04
-    services:
-      postgres:
-        image: ${{ needs.postgres-version.outputs.image }}
-        env:
-          POSTGRES_USER: flakeradar
-          POSTGRES_PASSWORD: flakeradar
-          POSTGRES_DB: flakeradar
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flakeradar"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      FLAKERADAR_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
       FLAKERADAR_ALLOW_INSECURE: "1"
       FLAKERADAR_API_TOKEN: flakeradar-test-token
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
+        with:
+          env-name: FLAKERADAR_DATABASE_URL
 
       - name: Download the binary
         uses: actions/download-artifact@v8
@@ -532,29 +473,19 @@ jobs:
   # on the binary (flaky 0.8, three proven flakes).
   summary-action:
     name: Summary action (fixture)
-    needs: [binary, postgres-version]
+    needs: binary
     runs-on: ubuntu-26.04
-    services:
-      postgres:
-        image: ${{ needs.postgres-version.outputs.image }}
-        env:
-          POSTGRES_USER: flakeradar
-          POSTGRES_PASSWORD: flakeradar
-          POSTGRES_DB: flakeradar
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flakeradar"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      FLAKERADAR_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
       FLAKERADAR_ALLOW_INSECURE: "1"
       FLAKERADAR_API_TOKEN: flakeradar-test-token
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
+        with:
+          env-name: FLAKERADAR_DATABASE_URL
 
       - name: Download the binary
         uses: actions/download-artifact@v8
@@ -668,30 +599,20 @@ jobs:
   # visible through the read APIs. Needs pytest, httpx and the standard library.
   samples:
     name: Samples (GitLab reporter + demo data)
-    needs: [binary, postgres-version]
+    needs: binary
     runs-on: ubuntu-26.04
-    services:
-      postgres:
-        image: ${{ needs.postgres-version.outputs.image }}
-        env:
-          POSTGRES_USER: flakeradar
-          POSTGRES_PASSWORD: flakeradar
-          POSTGRES_DB: flakeradar
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flakeradar"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
-      FLAKERADAR_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
       FLAKERADAR_ALLOW_INSECURE: "1"
       FLAKERADAR_API_TOKEN: flakeradar-test-token
       FLAKERADAR_URL: http://127.0.0.1:8000
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
+        with:
+          env-name: FLAKERADAR_DATABASE_URL
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -910,37 +831,25 @@ jobs:
   # database seeded by `samples/simulate_ci.py`.
   dashboard-e2e:
     name: Dashboard e2e (Playwright, mock install)
-    needs: [changes, frontend-dist, postgres-version]
+    needs: [changes, frontend-dist]
     if: >-
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true') &&
-      needs.frontend-dist.result == 'success' &&
-      needs.postgres-version.result == 'success'
+      needs.frontend-dist.result == 'success'
     runs-on: ubuntu-26.04
-    services:
-      postgres:
-        image: ${{ needs.postgres-version.outputs.image }}
-        env:
-          POSTGRES_USER: flakeradar
-          POSTGRES_PASSWORD: flakeradar
-          POSTGRES_DB: flakeradar
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flakeradar"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      # The mock install owns this database and seeds it; it refuses to start if
-      # the seed is not the only thing in it.
-      E2E_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     defaults:
       run:
         working-directory: frontend
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      # The mock install owns this database and seeds it; it refuses to start
+      # if the seed is not the only thing in it.
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
+        with:
+          env-name: E2E_DATABASE_URL
 
       - name: Set up Node
         uses: actions/setup-node@v7
@@ -1012,12 +921,11 @@ jobs:
   # and no emulation.
   targets:
     name: Target (${{ matrix.target }})
-    needs: [changes, frontend-dist, postgres-version]
+    needs: [changes, frontend-dist]
     if: >-
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true') &&
-      needs.frontend-dist.result == 'success' &&
-      needs.postgres-version.result == 'success'
+      needs.frontend-dist.result == 'success'
     strategy:
       fail-fast: false
       matrix:

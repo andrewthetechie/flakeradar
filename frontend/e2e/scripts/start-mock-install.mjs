@@ -18,9 +18,10 @@
 //   FLAKERADAR_BIN    the binary to run (default: newest build under target/)
 //   E2E_CORE_PORT     the dashboard's port (default 8543)
 //   E2E_PG_PORT       postgres's host port (default 15432)
-//   E2E_DATABASE_URL  Postgres to use instead of starting a container, for CI's
-//                     `postgres` service. The database must be empty: a second
-//                     seed would double every count the tests then assert.
+//   E2E_DATABASE_URL  Postgres to use instead of starting a container, for the
+//                     database CI's test-postgres action starts. The database
+//                     must be empty: a second seed would double every count the
+//                     tests then assert.
 //   E2E_VERBOSE       also echo the binary's own log while the install runs
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -46,8 +47,8 @@ if (!/^[0-9]+$/.test(PG_MAJOR)) {
 }
 const PG_IMAGE = `postgres:${PG_MAJOR}-alpine`;
 const REPO = "demo/shop";
-/** Set when CI provides Postgres as a service instead of this script owning a
- *  container; the database it names must be empty. */
+/** Set when CI's test-postgres action provides Postgres instead of this script
+ *  owning a container; the database it names must be empty. */
 const DATABASE_URL = process.env.E2E_DATABASE_URL;
 
 function requireInstall() {
@@ -112,8 +113,8 @@ function getJson(path) {
 
 async function startPostgres() {
   if (DATABASE_URL) {
-    // CI's `postgres` service already owns the database, and the runner's
-    // health check has waited for it; there is no container of ours to remove.
+    // CI's test-postgres action already owns the database, and it waited for
+    // the container to become healthy; there is no container of ours to remove.
     return;
   }
   try {
