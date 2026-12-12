@@ -291,6 +291,18 @@ struct BoardPage {
     page_size: i64,
 }
 
+/// The ordering and paging one board statement carries.
+struct PageBounds {
+    /// The sort order the engine answered, after its default.
+    order: &'static str,
+    /// The page the engine answered, after its default.
+    page: i64,
+    /// The page size the engine answered, after its default.
+    page_size: i64,
+    /// The `LIMIT`/`OFFSET` clause, with the two placeholders it bound.
+    paging: String,
+}
+
 impl Board<'_> {
     /// Runs the count and the page over the filters, in the one place the shared
     /// rules are stated.
@@ -334,30 +346,14 @@ impl Board<'_> {
             None => 0,
         };
 
-        let sort = self.options.sort.unwrap_or(SortKey::Score);
-        let page = self.options.page.unwrap_or(DEFAULT_PAGE);
-        let page_size = self
-            .options
-            .page_size
-            .unwrap_or(defaults::DEFAULT_PAGE_SIZE);
-        let order = match sort {
-            SortKey::Score => score_order(),
-            SortKey::LastSeen => "last_seen_at DESC, id DESC",
-            SortKey::Proven => "confirmed_flake_count DESC, flakiness_score DESC, id",
-            // The lateral's own output column, so the page orders it bare.
-            SortKey::Impact => "impacted_runs DESC, flakiness_score DESC, id",
-        };
-        let limit = conditions.bind(Value::from(page_size));
-        // A page whose offset does not fit is an error rather than a wrapped
-        // offset: the route refuses such a page, and a caller building the
-        // options itself is told instead of being answered another page's rows.
-        let offset_rows = page
-            .saturating_sub(1)
-            .checked_mul(page_size)
-            .ok_or(DbError::PageOffsetTooLarge { page, page_size })?;
-        let offset = conditions.bind(Value::from(offset_rows));
+        let PageBounds {
+            order,
+            page,
+            page_size,
+            paging,
+        } = page_bounds(self.options, &mut conditions)?;
         let values = conditions.into_values();
-        let page_sql = format!("{base} ORDER BY {order} LIMIT {limit} OFFSET {offset}");
+        let page_sql = format!("{base} ORDER BY {order} {paging}");
         let rows = rows(db, page_sql, values).await?;
         Ok(BoardPage {
             rows,
@@ -366,6 +362,43 @@ impl Board<'_> {
             page_size,
         })
     }
+}
+
+/// Chooses the order and paging `Board::run` asks the database for.
+///
+/// Owns every default a caller left unnamed, and binds the page size and the
+/// offset it computed onto `binds`, in that order.
+///
+/// # Errors
+///
+/// Returns [`DbError::PageOffsetTooLarge`] when the page's offset would not fit
+/// an `i64`.
+fn page_bounds(options: &ListOptions, binds: &mut Binds) -> Result<PageBounds, DbError> {
+    let sort = options.sort.unwrap_or(SortKey::Score);
+    let page = options.page.unwrap_or(DEFAULT_PAGE);
+    let page_size = options.page_size.unwrap_or(defaults::DEFAULT_PAGE_SIZE);
+    let order = match sort {
+        SortKey::Score => score_order(),
+        SortKey::LastSeen => "last_seen_at DESC, id DESC",
+        SortKey::Proven => "confirmed_flake_count DESC, flakiness_score DESC, id",
+        // The lateral's own output column, so the page orders it bare.
+        SortKey::Impact => "impacted_runs DESC, flakiness_score DESC, id",
+    };
+    let limit = binds.bind(Value::from(page_size));
+    // A page whose offset does not fit is an error rather than a wrapped
+    // offset: the route refuses such a page, and a caller building the
+    // options itself is told instead of being answered another page's rows.
+    let offset_rows = page
+        .saturating_sub(1)
+        .checked_mul(page_size)
+        .ok_or(DbError::PageOffsetTooLarge { page, page_size })?;
+    let offset = binds.bind(Value::from(offset_rows));
+    Ok(PageBounds {
+        order,
+        page,
+        page_size,
+        paging: format!("LIMIT {limit} OFFSET {offset}"),
+    })
 }
 
 /// Every Repo with its Projects, ordered by Repo name then Project name.
