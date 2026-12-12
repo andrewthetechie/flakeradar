@@ -12,14 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use flakeradar_core::{
     classify::FailureCategory, defaults, dto::CiRunFailedJobOut, dto::CiRunFailuresOut,
-    dto::CiRunTestFailureOut, dto::ExecutionOut, dto::ExplainingTestOut, dto::HistoryOut,
-    dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut, dto::JobSummaryOut, dto::LocationOut,
-    dto::ReportCountsOut, dto::RunnerStatOut, dto::ScorePointOut, dto::TestJobLinkOut,
-    dto::TestOut, helpers::LocationRef, helpers::job_issue_url, helpers::permalink,
-    helpers::repo_path, helpers::tier_for, helpers::trend_for, identity::IdentityError,
-    identity::normalize_project, identity::normalize_repo, model::EntityKind,
-    model::ExecutionStatus, model::FailedJobOutcome, model::JobOutcome, model::JobStatus,
-    model::ReportStatus, types::CiRunAttempt, types::CiRunId,
+    dto::CiRunTestFailureOut, dto::ExecutionOut, dto::ExplainingTestOut, dto::JobExecutionOut,
+    dto::JobHistoryOut, dto::JobOut, dto::JobSummaryOut, dto::ReportCountsOut, dto::RunnerStatOut,
+    dto::ScorePointOut, helpers::job_issue_url, helpers::tier_for, helpers::trend_for,
+    identity::IdentityError, identity::normalize_project, identity::normalize_repo,
+    model::EntityKind, model::ExecutionStatus, model::FailedJobOutcome, model::JobOutcome,
+    model::JobStatus, model::ReportStatus, types::CiRunAttempt, types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde_json::Value as JsonValue;
@@ -30,7 +28,7 @@ use crate::attribution::{
 };
 use crate::clock::SharedClock;
 use crate::entity::{
-    Entity, entity, impact_since, job_out, row_prefix, stored_category, test_flags, test_out,
+    Entity, entity, impact_since, job_out, row_prefix, stored_category, test_flags,
 };
 use crate::error::DbError;
 use crate::score_history;
@@ -40,14 +38,18 @@ use crate::sql::{
 };
 
 mod board;
+mod test_cases;
 
 #[doc(inline)]
 pub use board::{
     EntityFilters, JobListFilters, ListOptions, Listing, ListingItems, ListingPage, SortKey,
     TestListFilters, list, list_repos, summary,
 };
+#[doc(inline)]
+pub use test_cases::{find_test_ids, get_test, latest_failure, search_tests, test_job_links};
 
-use board::{RunnerCounts, headline_counts, new_flaky_count, read_items, score_order, window_sums};
+use board::{RunnerCounts, headline_counts, new_flaky_count, read_items, window_sums};
+use test_cases::{find_ids, search};
 
 /// The dashboard tiles' "became flaky recently" window, in days.
 ///
@@ -343,279 +345,6 @@ fn score_point(row: &score_history::ScoreHistoryRow) -> ScorePointOut {
         executions: i64::from(row.executions),
         failures: i64::from(row.failures),
     }
-}
-
-/// One Test's detail page.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when a statement fails.
-pub async fn get_test(
-    db: &impl ConnectionTrait,
-    test_id: i64,
-    settings: &ReadSettings,
-    executions_limit: i64,
-) -> Result<Option<HistoryOut>, DbError> {
-    let mut prefix = row_prefix(
-        EntityKind::Test,
-        impact_since(settings),
-        ", p.root AS project_root",
-    );
-    let id_placeholder = prefix.bind(Value::from(test_id));
-    let (sql, values) = prefix.into_parts();
-    let Some(row) = one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await? else {
-        return Ok(None);
-    };
-    let stored_id: i32 = get(&row, "id")?;
-    let today = settings.today();
-    let past = score_history::past_scores(db, EntityKind::Test, &[stored_id], today).await?;
-    let score = score(get(&row, "flakiness_score")?, "flakiness_score")?;
-    let test = test_out(
-        &row,
-        settings,
-        trend_for(score.as_f64(), past.get(&stored_id).copied()),
-    )?;
-
-    let exec_sql = format!(
-        "{EXECUTION_WITH_RUN} \
-         WHERE e.test_case_id = $1 ORDER BY e.id DESC LIMIT $2"
-    );
-    let execution_rows = rows(
-        db,
-        exec_sql,
-        vec![Value::from(stored_id), Value::from(executions_limit)],
-    )
-    .await?;
-    let mut executions = Vec::with_capacity(execution_rows.len());
-    let mut ci_job_ids: BTreeSet<String> = BTreeSet::new();
-    for execution in &execution_rows {
-        if let Some(ci_job_id) = get::<Option<String>>(execution, "ci_job_id")?
-            && !ci_job_id.is_empty()
-        {
-            let _ = ci_job_ids.insert(ci_job_id);
-        }
-        executions.push(execution_out(execution)?);
-    }
-    // The stored name arrived normalized at intake, so a refusal here means the
-    // row holds a name this version never wrote.
-    let link_scope =
-        Scope::for_repo(Some(test.repo.clone())).map_err(|error| DbError::UnusableStoredValue {
-            column: "name",
-            what: "a lowercase owner/name",
-            detail: error.to_string(),
-        })?;
-    let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
-
-    let failing_sql = "SELECT r.commit_sha, r.branch \
-         FROM test_executions e JOIN test_runs r ON r.id = e.test_run_id \
-        WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
-        ORDER BY e.id DESC LIMIT 1";
-    let failing = one(db, failing_sql, vec![Value::from(stored_id)]).await?;
-    let (last_failing_sha, last_failing_branch) = match failing {
-        Some(row) => (
-            Some(get::<String>(&row, "commit_sha")?),
-            Some(get::<String>(&row, "branch")?),
-        ),
-        None => (None, None),
-    };
-
-    let root: String = get(&row, "project_root")?;
-    let location = match test.file.as_deref().filter(|file| !file.is_empty()) {
-        Some(file) => Some(LocationOut {
-            path: repo_path(&root, file),
-            line: test.line,
-            url: last_failing_sha.as_deref().map(|sha| {
-                permalink(&LocationRef {
-                    repo: &test.repo,
-                    commit_sha: sha,
-                    project_root: &root,
-                    file,
-                    line: test.line,
-                })
-            }),
-        }),
-        None => None,
-    };
-
-    let history = score_history::window_rows(db, EntityKind::Test, stored_id, today).await?;
-    Ok(Some(HistoryOut {
-        test,
-        location,
-        last_failing_sha,
-        last_failing_branch,
-        executions,
-        jobs,
-        score_history: history.iter().map(score_point).collect(),
-    }))
-}
-
-/// The distinct Jobs whose executions share a `ci_job_id` with these Runs, in this Repo.
-///
-/// A Job reaches its Repo through its Pipeline, so only the scope's Repo names
-/// anything here, and this statement keeps its own `ro` alias rather than the
-/// descriptor's: its `p` is the pipelines table.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when the statement fails.
-pub async fn test_job_links(
-    db: &impl ConnectionTrait,
-    scope: &Scope,
-    ci_job_ids: &BTreeSet<String>,
-) -> Result<Vec<TestJobLinkOut>, DbError> {
-    let Some(repo) = scope.repo() else {
-        return Ok(Vec::new());
-    };
-    if ci_job_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let wanted: Vec<String> = ci_job_ids.iter().cloned().collect();
-    let placeholders = placeholder_list(2, wanted.len());
-    let sql = format!(
-        "SELECT DISTINCT j.id AS job_id, p.name AS pipeline, j.name AS name \
-           FROM job_executions e \
-           JOIN jobs j ON j.id = e.job_id \
-           JOIN pipelines p ON p.id = j.pipeline_id \
-           JOIN repos ro ON ro.id = p.repo_id \
-          WHERE ro.name = $1 AND e.ci_job_id IN ({placeholders}) \
-          ORDER BY j.name, j.id"
-    );
-    let mut values = vec![Value::from(repo.to_owned())];
-    values.extend(wanted.into_iter().map(Value::from));
-    let mut links = Vec::new();
-    for row in rows(db, sql, values).await? {
-        links.push(TestJobLinkOut {
-            job_id: id(get(&row, "job_id")?),
-            pipeline: get(&row, "pipeline")?,
-            name: get(&row, "name")?,
-        });
-    }
-    Ok(links)
-}
-
-/// The newest failing Execution of one Test, in the Execution shape.
-///
-/// This read is not built from the descriptor: `Entity` carries no join to
-/// `job_executions`, so the statement keeps the
-/// hand-written `EXECUTION_WITH_RUN` that brings the Execution and its Run in
-/// one row.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when the statement fails.
-pub async fn latest_failure(
-    db: &impl ConnectionTrait,
-    test_id: i64,
-) -> Result<Option<ExecutionOut>, DbError> {
-    let sql = format!(
-        "{EXECUTION_WITH_RUN} \
-         WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
-         ORDER BY e.id DESC LIMIT 1"
-    );
-    let Some(row) = one(db, sql, vec![Value::from(test_id)]).await? else {
-        return Ok(None);
-    };
-    Ok(Some(execution_out(&row)?))
-}
-
-/// One search, stated for whichever entity the caller names: the literal substring
-/// condition, the scope, the limit and the worst-first order.
-///
-/// A `None` scope component narrows nothing, so a search with no Repo lists every
-/// Repo and one with no Project lists the whole Repo — the rule [`apply_scope`]
-/// applies to a [`Scope`] through the entity's descriptor. The prefix arrives last,
-/// so the impact window's bind lands after the filters' and [`Binds::suffix`] keeps
-/// its own numbering.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when a statement fails.
-async fn search(
-    db: &impl ConnectionTrait,
-    kind: EntityKind,
-    scope: &Scope,
-    query: &str,
-    settings: &ReadSettings,
-    limit: i64,
-) -> Result<Vec<QueryResult>, DbError> {
-    let mut binds = Binds::new();
-    binds.condition((entity(kind).search)(query));
-    apply_scope(scope, entity(kind), &mut binds);
-    let limit_placeholder = binds.bind(Value::from(limit));
-    let prefix = binds.embed(row_prefix(kind, impact_since(settings), ""));
-    let order = score_order();
-    let sql = format!(
-        "{prefix}{} ORDER BY {order} LIMIT {limit_placeholder}",
-        binds.suffix().trim_start()
-    );
-    rows(db, sql, binds.into_values()).await
-}
-
-/// Case-insensitive literal substring over a Test's name, classname and file; worst first.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when a statement fails.
-pub async fn search_tests(
-    db: &impl ConnectionTrait,
-    scope: &Scope,
-    query: &str,
-    settings: &ReadSettings,
-    limit: i64,
-) -> Result<Vec<TestOut>, DbError> {
-    let rows = search(db, EntityKind::Test, scope, query, settings, limit).await?;
-    read_items(db, EntityKind::Test, &rows, settings, |row, trend| {
-        test_out(row, settings, trend)
-    })
-    .await
-}
-
-/// The exact-match lookup both entity wrappers share: the scope, the owner
-/// table when the entity has one, the name, and the narrowing column the
-/// descriptor names. `Binds` mints every placeholder, in this order.
-async fn find_ids(
-    db: &impl ConnectionTrait,
-    kind: EntityKind,
-    scope: &Scope,
-    name: &str,
-    optional: Option<&str>,
-) -> Result<Vec<i64>, DbError> {
-    let descriptor = entity(kind);
-    let alias = descriptor.alias;
-    let name_column = format!("{alias}.name");
-    let mut binds = Binds::new();
-    apply_scope(scope, descriptor, &mut binds);
-    binds.eq(name_column.as_str(), Value::from(name.to_owned()));
-    if let Some(optional) = optional {
-        binds.eq(descriptor.lookup_column, Value::from(optional.to_owned()));
-    }
-    let sql = format!(
-        "SELECT {alias}.id {}{} ORDER BY {alias}.id",
-        descriptor.from,
-        binds.suffix()
-    );
-    let mut found = Vec::new();
-    for row in rows(db, sql, binds.into_values()).await? {
-        found.push(id(get::<i32>(&row, "id")?));
-    }
-    Ok(found)
-}
-
-/// Exact-match lookup of a Test by name, and optionally classname.
-///
-/// The scope names the rows the lookup reads; every caller's scope names a Repo,
-/// which is what makes a Test's name resolvable.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when a statement fails.
-pub async fn find_test_ids(
-    db: &impl ConnectionTrait,
-    scope: &Scope,
-    name: &str,
-    classname: Option<&str>,
-) -> Result<Vec<i64>, DbError> {
-    find_ids(db, EntityKind::Test, scope, name, classname).await
 }
 
 /// One Job's detail page.
