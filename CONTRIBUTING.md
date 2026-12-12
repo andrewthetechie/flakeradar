@@ -64,6 +64,11 @@ built binary end to end — every route, an ingest that reaches
 `processed`, `/docs`, MCP `tools/list` and the `/metrics` series — and is what
 the release matrix runs on each of the five targets.
 
+Each CI job that needs a database starts its own through
+`.github/actions/test-postgres`, fresh per job, on the PostgreSQL major
+`.github/postgres-version` names. The action publishes it on `localhost:5432` and
+assigns the connection URL to the environment variable the job already reads.
+
 ### Rust coverage
 
 CI measures line and branch coverage on a pinned nightly with

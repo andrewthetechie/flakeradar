@@ -1,0 +1,133 @@
+name: Test PostgreSQL
+description: Start a throwaway PostgreSQL for a CI job and export its connection URL.
+
+# A composite action cannot declare `services:` (a job-level workflow key), so it
+# starts the container itself. One start per job: the container is unnamed and
+# `--rm`, so nothing is reused by name or volume and a second start in the same
+# job collides on the published port.
+#
+# The image major is read at run time from `.github/postgres-version`, the one
+# file that states the supported PostgreSQL version. There is no version input
+# and no version literal here.
+
+inputs:
+  user:
+    description: Superuser to create.
+    default: flakeradar
+  password:
+    description: Password for the superuser.
+    default: flakeradar
+  database:
+    description: Database to create and grant to the superuser.
+    default: flakeradar
+  port:
+    description: Host port to publish PostgreSQL on.
+    default: "5432"
+  health-cmd:
+    description: Command Docker runs to decide the container is ready.
+    default: pg_isready -U flakeradar
+  health-interval:
+    description: Time between health checks, as a Docker duration.
+    default: 5s
+  health-timeout:
+    description: Time one health check may take, as a Docker duration.
+    default: 5s
+  health-retries:
+    description: Consecutive failed checks before the container is unhealthy.
+    default: "10"
+  env-name:
+    description: Environment variable to write the connection URL to.
+    default: FLAKERADAR_TEST_DATABASE_URL
+
+outputs:
+  url:
+    description: The PostgreSQL connection URL.
+    value: ${{ steps.start.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read the supported PostgreSQL major
+      id: version
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="$GITHUB_WORKSPACE/.github/postgres-version"
+        if [[ ! -f "$file" ]]; then
+          echo "::error::missing $file: it states the supported PostgreSQL major"
+          exit 1
+        fi
+        major=$(tr -d '[:space:]' < "$file")
+        if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+          echo "::error::$file must hold a bare PostgreSQL major, found '$major'"
+          exit 1
+        fi
+        echo "major=$major" >> "$GITHUB_OUTPUT"
+
+    - name: Start PostgreSQL
+      id: start
+      shell: bash
+      env:
+        PG_MAJOR: ${{ steps.version.outputs.major }}
+        PG_USER: ${{ inputs.user }}
+        PG_PASSWORD: ${{ inputs.password }}
+        PG_DATABASE: ${{ inputs.database }}
+        PG_PORT: ${{ inputs.port }}
+        PG_HEALTH_CMD: ${{ inputs.health-cmd }}
+        PG_HEALTH_INTERVAL: ${{ inputs.health-interval }}
+        PG_HEALTH_TIMEOUT: ${{ inputs.health-timeout }}
+        PG_HEALTH_RETRIES: ${{ inputs.health-retries }}
+        ENV_NAME: ${{ inputs.env-name }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$ENV_NAME" ]]; then
+          echo "::error::env-name must name the environment variable to assign"
+          exit 1
+        fi
+        url="postgresql://${PG_USER}:${PG_PASSWORD}@localhost:${PG_PORT}/${PG_DATABASE}"
+        id=$(docker run --detach --rm \
+          --env "POSTGRES_USER=$PG_USER" \
+          --env "POSTGRES_PASSWORD=$PG_PASSWORD" \
+          --env "POSTGRES_DB=$PG_DATABASE" \
+          --publish "${PG_PORT}:5432" \
+          --health-cmd "$PG_HEALTH_CMD" \
+          --health-interval "$PG_HEALTH_INTERVAL" \
+          --health-timeout "$PG_HEALTH_TIMEOUT" \
+          --health-retries "$PG_HEALTH_RETRIES" \
+          "postgres:${PG_MAJOR}-alpine")
+
+        seconds() {
+          local value=$1
+          case "$value" in
+            *ms) echo $(( ${value%ms} / 1000 + 1 )) ;;
+            *s) echo "${value%s}" ;;
+            *m) echo $(( ${value%m} * 60 )) ;;
+            *h) echo $(( ${value%h} * 3600 )) ;;
+            *) echo "$value" ;;
+          esac
+        }
+        budget=$(( $(seconds "$PG_HEALTH_INTERVAL") * PG_HEALTH_RETRIES \
+          + $(seconds "$PG_HEALTH_TIMEOUT") ))
+
+        fail() {
+          echo "::error::PostgreSQL did not become healthy within ${budget}s (health-cmd: ${PG_HEALTH_CMD}; interval ${PG_HEALTH_INTERVAL}, timeout ${PG_HEALTH_TIMEOUT}, retries ${PG_HEALTH_RETRIES})"
+          docker logs "$id" >&2 || true
+          docker rm --force "$id" >/dev/null 2>&1 || true
+          exit 1
+        }
+
+        deadline=$(( $(date +%s) + budget ))
+        while true; do
+          status=$(docker inspect --format '{{.State.Health.Status}}' "$id" 2>/dev/null || echo missing)
+          case "$status" in
+            healthy) break ;;
+            unhealthy | missing) fail ;;
+          esac
+          if (( $(date +%s) >= deadline )); then
+            fail
+          fi
+          sleep 1
+        done
+
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+        echo "${ENV_NAME}=${url}" >> "$GITHUB_ENV"
