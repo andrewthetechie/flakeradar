@@ -33,14 +33,7 @@ pub async fn get_test(
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let mut prefix = row_prefix(
-        EntityKind::Test,
-        impact_since(settings),
-        ", p.root AS project_root",
-    );
-    let id_placeholder = prefix.bind(Value::from(test_id));
-    let (sql, values) = prefix.into_parts();
-    let Some(row) = one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await? else {
+    let Some(row) = test_row(db, test_id, settings).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -79,6 +72,22 @@ pub async fn get_test(
         jobs,
         score_history: history.iter().map(score_point).collect(),
     }))
+}
+
+/// The Test's header row: the shared entity columns plus its Repo's `root`.
+async fn test_row(
+    db: &impl ConnectionTrait,
+    test_id: i64,
+    settings: &ReadSettings,
+) -> Result<Option<QueryResult>, DbError> {
+    let mut prefix = row_prefix(
+        EntityKind::Test,
+        impact_since(settings),
+        ", p.root AS project_root",
+    );
+    let id_placeholder = prefix.bind(Value::from(test_id));
+    let (sql, values) = prefix.into_parts();
+    one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await
 }
 
 /// The newest Executions of one Test and the `ci_job_id`s they ran under.
