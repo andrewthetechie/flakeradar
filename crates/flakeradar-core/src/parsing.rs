@@ -574,6 +574,8 @@ fn parse_text(text: &str, line_base: i64) -> Result<Vec<ParsedCase>, ParseError>
     refuse_unrepresentable_character_references(text)?;
     refuse_expansion_past_the_budget(text)?;
     refuse_namespace_entries_past_the_budget(text)?;
+    let unreserved = unreserve_xml_pi_targets(text);
+    let text = unreserved.as_deref().unwrap_or(text);
     let options = ParsingOptions {
         // A `DOCTYPE` is accepted: external entities stay unfetched, and an
         // entity bomb is refused by the expansion bound above rather than
@@ -603,6 +605,81 @@ fn parse_text(text: &str, line_base: i64) -> Result<Vec<ParsedCase>, ParseError>
         return Err(ParseError::NoTestCases);
     }
     Ok(collector.cases)
+}
+
+/// The document's text with a processing instruction target XML reserves
+/// renamed, or `None` when every target is already readable.
+///
+/// XML reserves the target `xml` in every spelling, and `roxmltree` refuses it,
+/// but this server reads such an instruction as an ordinary one: `<?XML
+/// version="1.0"?>` is not the declaration, and `<?xMl x?>` inside a document is
+/// text it does not read. A processing instruction carries nothing this parser
+/// reads, so its target is renamed to `_xml` and the rest of the instruction is
+/// kept byte for byte. The declaration itself is left alone, because the parser
+/// reads it as the declaration and not as an instruction.
+fn unreserve_xml_pi_targets(text: &str) -> Option<String> {
+    if !text.contains("<?") {
+        return None;
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut copied = 0_usize;
+    let mut at = 0_usize;
+    let mut changed = false;
+    while let Some(rest) = text.get(at..) {
+        if rest.starts_with("<?") {
+            let target_start = at.saturating_add(2);
+            let target_len = text
+                .get(target_start..)
+                .and_then(|tail| tail.find(|ch: char| !is_name_char(ch)))
+                .unwrap_or_else(|| text.len().saturating_sub(target_start));
+            let target = text
+                .get(target_start..target_start.saturating_add(target_len))
+                .unwrap_or_default();
+            let after = text
+                .get(target_start.saturating_add(target_len)..)
+                .unwrap_or_default();
+            let declaration =
+                at == 0 && target == "xml" && after.starts_with(|ch: char| ch.is_whitespace());
+            if target.eq_ignore_ascii_case("xml") && !declaration {
+                kept.push_str(text.get(copied..target_start).unwrap_or_default());
+                kept.push_str("_xml");
+                copied = target_start.saturating_add(target_len);
+                changed = true;
+            }
+            at = rest
+                .get(2..)
+                .and_then(|tail| tail.find("?>"))
+                .map_or(text.len(), |end| {
+                    at.saturating_add(2).saturating_add(end).saturating_add(2)
+                });
+            continue;
+        }
+        if let Some(length) = literal_region_length(rest) {
+            at = at.saturating_add(length);
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let (extent, subset) = declaration_extent(rest);
+            // The internal subset holds instructions of its own, so it is
+            // scanned too; a declaration without one is skipped whole.
+            at = at.saturating_add(subset.map_or(extent, |range| range.start));
+            continue;
+        }
+        if rest.starts_with('<') {
+            let length = start_tag(rest)
+                .map(|(_, _, length)| length)
+                .or_else(|| rest.find('>').map(|end| end.saturating_add(1)))
+                .unwrap_or(rest.len());
+            at = at.saturating_add(length);
+            continue;
+        }
+        at = at.saturating_add(rest.chars().next().map_or(1, char::len_utf8));
+    }
+    if !changed {
+        return None;
+    }
+    kept.push_str(text.get(copied..).unwrap_or_default());
+    Some(kept)
 }
 
 /// Refuses a character reference XML cannot carry.
