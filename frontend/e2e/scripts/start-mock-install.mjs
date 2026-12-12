@@ -47,8 +47,8 @@ if (!/^[0-9]+$/.test(PG_MAJOR)) {
 }
 const PG_IMAGE = `postgres:${PG_MAJOR}-alpine`;
 const REPO = "demo/shop";
-/** Set when CI provides Postgres as a service instead of this script owning a
- *  container; the database it names must be empty. */
+/** Set when CI's test-postgres action provides Postgres instead of this script
+ *  owning a container; the database it names must be empty. */
 const DATABASE_URL = process.env.E2E_DATABASE_URL;
 
 function requireInstall() {

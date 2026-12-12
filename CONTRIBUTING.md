@@ -66,8 +66,8 @@ the release matrix runs on each of the five targets.
 
 Each CI job that needs a database starts its own through
 `.github/actions/test-postgres`, fresh per job, on the PostgreSQL major
-`.github/postgres-version` names. The action publishes it on `localhost:5432` and
-assigns the connection URL to the environment variable the job already reads.
+`.github/postgres-version` names. The action assigns the connection URL to the
+environment variable the job already reads.
 
 ### Rust coverage
 
@@ -218,7 +218,7 @@ rather than one per package:
 | rust toolchain | `rust-toolchain.toml`, the Dockerfile's `rust:` builder image, `rust-version` in `Cargo.toml`, and the README badge |
 | javascript dependencies | everything in `frontend/package.json` |
 | github actions | every `uses:` reference, and the `node-version`, `python-version` and `runs-on` pins in the workflows |
-| docker images | the Dockerfile stages, `docker-compose.yml`, and the CI `services:` images |
+| docker images | the Dockerfile stages, `docker-compose.yml`, and any container image a workflow pins |
 
 A major bump rides in the same PR as the rest of its group. CI is the only
 gate: nothing merges on a pending or failing run, so a bump that breaks the

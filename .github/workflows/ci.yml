@@ -33,12 +33,12 @@ jobs:
       CARGO_AUDIT_VERSION: 0.23.0
       # Pinned to the sea-orm version the workspace depends on.
       SEA_ORM_CLI_VERSION: 2.0.4
-      # Nextest starts its own Postgres only when this is unset; CI starts one
-      # with the test-postgres action below instead.
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Nextest starts its own Postgres only when FLAKERADAR_TEST_DATABASE_URL
+      # is unset; this action sets it, so the suite needs no Docker.
       - name: Start PostgreSQL
         uses: ./.github/actions/test-postgres
 

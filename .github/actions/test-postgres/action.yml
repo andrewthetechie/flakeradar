@@ -85,7 +85,7 @@ runs:
           exit 1
         fi
         url="postgresql://${PG_USER}:${PG_PASSWORD}@localhost:${PG_PORT}/${PG_DATABASE}"
-        id=$(docker run --detach --rm \
+        container=$(docker run --detach --rm \
           --env "POSTGRES_USER=$PG_USER" \
           --env "POSTGRES_PASSWORD=$PG_PASSWORD" \
           --env "POSTGRES_DB=$PG_DATABASE" \
@@ -96,29 +96,42 @@ runs:
           --health-retries "$PG_HEALTH_RETRIES" \
           "postgres:${PG_MAJOR}-alpine")
 
+        # A Docker duration ("5s", "500ms", "1m30s") in whole seconds.
         seconds() {
-          local value=$1
-          case "$value" in
-            *ms) echo $(( ${value%ms} / 1000 + 1 )) ;;
-            *s) echo "${value%s}" ;;
-            *m) echo $(( ${value%m} * 60 )) ;;
-            *h) echo $(( ${value%h} * 3600 )) ;;
-            *) echo "$value" ;;
-          esac
+          local value=$1 total=0 number unit rest
+          while [[ -n "$value" ]]; do
+            number=${value%%[!0-9]*}
+            rest=${value:${#number}}
+            unit=${rest%%[0-9]*}
+            case "$unit" in
+              "") total=$(( total + number )) ;;
+              ms) total=$(( total + (number + 999) / 1000 )) ;;
+              s) total=$(( total + number )) ;;
+              m) total=$(( total + number * 60 )) ;;
+              h) total=$(( total + number * 3600 )) ;;
+              *)
+                echo "::error::unsupported health duration '$1'" >&2
+                return 1
+                ;;
+            esac
+            value=${rest:${#unit}}
+          done
+          echo "$total"
         }
-        budget=$(( $(seconds "$PG_HEALTH_INTERVAL") * PG_HEALTH_RETRIES \
-          + $(seconds "$PG_HEALTH_TIMEOUT") ))
+        interval=$(seconds "$PG_HEALTH_INTERVAL") || exit 1
+        timeout=$(seconds "$PG_HEALTH_TIMEOUT") || exit 1
+        budget=$(( interval * PG_HEALTH_RETRIES + timeout ))
 
         fail() {
           echo "::error::PostgreSQL did not become healthy within ${budget}s (health-cmd: ${PG_HEALTH_CMD}; interval ${PG_HEALTH_INTERVAL}, timeout ${PG_HEALTH_TIMEOUT}, retries ${PG_HEALTH_RETRIES})"
-          docker logs "$id" >&2 || true
-          docker rm --force "$id" >/dev/null 2>&1 || true
+          docker logs "$container" >&2 || true
+          docker rm --force "$container" >/dev/null 2>&1 || true
           exit 1
         }
 
         deadline=$(( $(date +%s) + budget ))
         while true; do
-          status=$(docker inspect --format '{{.State.Health.Status}}' "$id" 2>/dev/null || echo missing)
+          status=$(docker inspect --format '{{.State.Health.Status}}' "$container" 2>/dev/null || echo missing)
           case "$status" in
             healthy) break ;;
             unhealthy | missing) fail ;;
