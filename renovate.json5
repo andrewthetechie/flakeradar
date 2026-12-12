@@ -98,7 +98,8 @@
       "managerFilePatterns": ["/^\\.github\\/workflows\\/ci\\.yml$/"],
       "matchStrings": ["CARGO_AUDIT_VERSION:\\s*(?<currentValue>[^\\s]+)"],
       "depNameTemplate": "cargo-audit",
-      "datasourceTemplate": "crate"
+      "datasourceTemplate": "crate",
+      "versioningTemplate": "semver"
     },
     {
       "customType": "regex",
@@ -106,7 +107,8 @@
       "managerFilePatterns": ["/^\\.github\\/workflows\\/ci\\.yml$/"],
       "matchStrings": ["SEA_ORM_CLI_VERSION:\\s*(?<currentValue>[^\\s]+)"],
       "depNameTemplate": "sea-orm-cli",
-      "datasourceTemplate": "crate"
+      "datasourceTemplate": "crate",
+      "versioningTemplate": "semver"
     },
     {
       "customType": "regex",
