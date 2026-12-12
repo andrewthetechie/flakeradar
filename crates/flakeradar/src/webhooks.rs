@@ -157,10 +157,15 @@ impl WebhookShared {
         let label = webhook_sender::endpoint(url);
         for attempt in 0..ATTEMPTS {
             let delay = self.retry_delays.get(attempt).copied().unwrap_or_default();
-            let after = match self
-                .attempt(url, &body, &label, batch.len(), attempt, stop)
-                .await
-            {
+            let ctx = AttemptContext {
+                url,
+                body: &body,
+                label: &label,
+                events: batch.len(),
+                number: attempt,
+                stop,
+            };
+            let after = match self.sender.attempt(&ctx).await {
                 Attempt::Stopped | Attempt::Finished => return,
                 Attempt::Retry { after } => after.unwrap_or(delay),
             };
@@ -175,24 +180,37 @@ impl WebhookShared {
             }
         }
     }
+}
 
-    /// One POST of `body` to `url` through the sender, and what its answer means.
+/// One try at one endpoint: everything the attempt names but does not own.
+struct AttemptContext<'a> {
+    url: &'a str,
+    body: &'a Value,
+    label: &'a str,
+    events: usize,
+    number: usize,
+    stop: &'a CancellationToken,
+}
+
+impl WebhookSender {
+    /// One POST of `body` to `url`, and what its answer means.
     ///
     /// The sender makes the request and classifies it; this decides what the
     /// classification costs the retry policy. `events` is how many Tier changes
-    /// the batch holds, and `attempt` is which try this is, both of which the
-    /// endpoint's log line carries. `label` is the host the delivery went to,
-    /// which the stop arm needs because a stopped delivery answers with nothing.
-    async fn attempt(
-        &self,
-        url: &str,
-        body: &Value,
-        label: &str,
-        events: usize,
-        attempt: usize,
-        stop: &CancellationToken,
-    ) -> Attempt {
-        let answer = until_stopped(stop, self.sender.post(url, body)).await;
+    /// the batch holds, and `number` is which try this is (0-based), both of
+    /// which the endpoint's log line carries. `label` is the host the delivery
+    /// went to, which the stop arm needs because a stopped delivery answers
+    /// with nothing.
+    async fn attempt(&self, ctx: &AttemptContext<'_>) -> Attempt {
+        let AttemptContext {
+            url,
+            body,
+            label,
+            events,
+            number,
+            stop,
+        } = *ctx;
+        let answer = until_stopped(stop, self.post(url, body)).await;
         let Some(answer) = answer else {
             tracing::info!(
                 name: "webhook.task.stopped",
@@ -215,7 +233,7 @@ impl WebhookShared {
                 tracing::warn!(
                     name: "webhook.delivery.unreachable",
                     endpoint = %endpoint,
-                    attempt = attempt + 1,
+                    attempt = number + 1,
                     attempts = ATTEMPTS,
                     error = %error,
                     "Webhook endpoint unreachable"
@@ -240,7 +258,7 @@ impl WebhookShared {
                     name: "webhook.delivery.failed",
                     endpoint = %endpoint,
                     status,
-                    attempt = attempt + 1,
+                    attempt = number + 1,
                     attempts = ATTEMPTS,
                     "Webhook delivery failed"
                 );
