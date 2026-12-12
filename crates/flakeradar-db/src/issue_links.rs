@@ -218,6 +218,22 @@ async fn write_link(
     Ok(())
 }
 
+/// Opens a transaction and locks one Test's or Job's row, answering the same
+/// refusal the engines answered before when the row is absent.
+async fn lock_or_not_found<Db: ConnectionTrait + TransactionTrait>(
+    db: &Db,
+    target: EntityKind,
+    target_id: i64,
+    settings: &ReadSettings,
+) -> Result<(Db::Transaction, sea_orm::QueryResult), LinkError> {
+    let transaction = db.begin().await?;
+    let Some(row) = locked_entity_row(&transaction, target, target_id, settings).await? else {
+        transaction.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    };
+    Ok((transaction, row))
+}
+
 /// Links `number` to one Test or Job: the one link engine.
 ///
 /// Locks the row, applies the number/url/conflict rules, stores the pair and
@@ -236,12 +252,7 @@ pub async fn link_issue(
     replace: bool,
     settings: &ReadSettings,
 ) -> Result<LinkedOut, LinkError> {
-    let transaction = db.begin().await?;
-    let row = locked_entity_row(&transaction, target, target_id, settings).await?;
-    let Some(row) = row else {
-        transaction.rollback().await?;
-        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    };
+    let (transaction, row) = lock_or_not_found(db, target, target_id, settings).await?;
     let repo: String = get(&row, "repo_name")?;
     if github_provider_only(target) {
         let provider: String = get(&row, "provider")?;
@@ -304,12 +315,7 @@ pub async fn unlink_issue(
     target_id: i64,
     settings: &ReadSettings,
 ) -> Result<LinkedOut, LinkError> {
-    let transaction = db.begin().await?;
-    let row = locked_entity_row(&transaction, target, target_id, settings).await?;
-    let Some(row) = row else {
-        transaction.rollback().await?;
-        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    };
+    let (transaction, row) = lock_or_not_found(db, target, target_id, settings).await?;
     let repo: String = get(&row, "repo_name")?;
     let previous = link_state(&row)?.number;
     // Both halves go unconditionally: with no number there is nothing for the
