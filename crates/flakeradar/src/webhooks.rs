@@ -165,7 +165,7 @@ impl WebhookShared {
                 number: attempt,
                 stop,
             };
-            let after = match self.sender.attempt(&ctx).await {
+            let after = match self.attempt(&ctx).await {
                 Attempt::Stopped | Attempt::Finished => return,
                 Attempt::Retry { after } => after.unwrap_or(delay),
             };
@@ -180,19 +180,7 @@ impl WebhookShared {
             }
         }
     }
-}
 
-/// One try at one endpoint: everything the attempt names but does not own.
-struct AttemptContext<'a> {
-    url: &'a str,
-    body: &'a Value,
-    label: &'a str,
-    events: usize,
-    number: usize,
-    stop: &'a CancellationToken,
-}
-
-impl WebhookSender {
     /// One POST of `body` to `url`, and what its answer means.
     ///
     /// The sender makes the request and classifies it; this decides what the
@@ -210,7 +198,7 @@ impl WebhookSender {
             number,
             stop,
         } = *ctx;
-        let answer = until_stopped(stop, self.post(url, body)).await;
+        let answer = until_stopped(stop, self.sender.post(url, body)).await;
         let Some(answer) = answer else {
             tracing::info!(
                 name: "webhook.task.stopped",
@@ -268,6 +256,16 @@ impl WebhookSender {
             }
         }
     }
+}
+
+/// One try at one endpoint: everything the attempt names but does not own.
+struct AttemptContext<'a> {
+    url: &'a str,
+    body: &'a Value,
+    label: &'a str,
+    events: usize,
+    number: usize,
+    stop: &'a CancellationToken,
 }
 
 /// What one Notification attempt did, and whether another is worth making.
