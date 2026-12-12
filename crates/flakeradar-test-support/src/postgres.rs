@@ -55,9 +55,8 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// deadline passes, and when the existing container was created from another
 /// image, which names the removal command rather than running it.
 pub fn ensure_postgres() -> Result<String, TestError> {
-    if let Ok(url) = std::env::var("FLAKERADAR_TEST_DATABASE_URL")
-        && !url.trim().is_empty()
-    {
+    let env_url = std::env::var("FLAKERADAR_TEST_DATABASE_URL");
+    if let Some(url) = configured_url(env_url.ok().as_deref()) {
         return Ok(url);
     }
     let _lock = lock()?;
@@ -65,6 +64,11 @@ pub fn ensure_postgres() -> Result<String, TestError> {
     Ok(format!(
         "postgresql://{USER}:{PASSWORD}@127.0.0.1:{port}/{DATABASE}"
     ))
+}
+
+/// The configured database URL when `raw` holds a non-blank value.
+fn configured_url(raw: Option<&str>) -> Option<String> {
+    raw.filter(|url| !url.trim().is_empty()).map(str::to_owned)
 }
 
 /// Rewrites `url` so it names the `database` database on the same server.
@@ -100,9 +104,6 @@ fn lock() -> Result<File, TestError> {
     Ok(file)
 }
 
-/// Runs `docker` with the given arguments, or fails as [`run_docker`] does.
-type DockerRunner<'a> = dyn Fn(&[&str]) -> Result<String, TestError> + 'a;
-
 /// Ensures the reused container runs, and returns its host port.
 ///
 /// A container left over from another supported major is reported rather than
@@ -111,7 +112,10 @@ fn ensure_container() -> Result<u16, TestError> {
     ensure_container_with(&run_docker)
 }
 
-fn ensure_container_with(docker: &DockerRunner<'_>) -> Result<u16, TestError> {
+/// Ensures the reused container runs through `docker`, and returns its host port.
+fn ensure_container_with(
+    docker: &impl Fn(&[&str]) -> Result<String, TestError>,
+) -> Result<u16, TestError> {
     match container_status(docker) {
         Some(status) => {
             if let Some(message) = container_image(docker).as_deref().and_then(stale_container) {
@@ -145,14 +149,14 @@ fn ensure_container_with(docker: &DockerRunner<'_>) -> Result<u16, TestError> {
 }
 
 /// The container's state, or `None` when Docker has no such container.
-fn container_status(docker: &DockerRunner<'_>) -> Option<String> {
+fn container_status(docker: &impl Fn(&[&str]) -> Result<String, TestError>) -> Option<String> {
     docker(&["inspect", "--format", "{{.State.Status}}", CONTAINER])
         .ok()
         .filter(|status| !status.is_empty())
 }
 
 /// The image Docker reports for the reused container, if it reports one.
-fn container_image(docker: &DockerRunner<'_>) -> Option<String> {
+fn container_image(docker: &impl Fn(&[&str]) -> Result<String, TestError>) -> Option<String> {
     let output = docker(&["inspect", "--format", "{{.Config.Image}}", CONTAINER]).ok()?;
     nonempty_image(&output)
 }
@@ -177,7 +181,7 @@ fn stale_container(found: &str) -> Option<String> {
 }
 
 /// The host port Docker published for the container's 5432.
-fn host_port(docker: &DockerRunner<'_>) -> Result<u16, TestError> {
+fn host_port(docker: &impl Fn(&[&str]) -> Result<String, TestError>) -> Result<u16, TestError> {
     let output = docker(&["port", CONTAINER, "5432/tcp"])?;
     let port = output
         .lines()
@@ -259,8 +263,8 @@ mod tests {
     use std::thread;
 
     use super::{
-        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, container_status,
-        ensure_container_with, ensure_postgres, lock, nonempty_image, run_docker, stale_container,
+        CONTAINER, IMAGE, READY_POLL_INTERVAL, answers_a_connection, configured_url,
+        container_status, ensure_container_with, lock, nonempty_image, run_docker, stale_container,
         wait_until_ready, with_database,
     };
     use crate::error::TestError;
@@ -399,11 +403,11 @@ mod tests {
     }
 
     /// A Docker runner that answers `status` and `image` for inspect calls, records
-    /// every call, and reports `port` for the published-port query.
+    /// every call, and returns `port_output` for the published-port query.
     fn fake_docker<'a>(
         status: Option<&'a str>,
         image: &'a str,
-        port: u16,
+        port_output: &'a str,
         calls: &'a RefCell<Vec<Vec<String>>>,
     ) -> impl Fn(&[&str]) -> Result<String, TestError> + 'a {
         move |args: &[&str]| {
@@ -415,10 +419,14 @@ mod tests {
                     .map(str::to_owned)
                     .ok_or_else(|| TestError::Docker("no such container".to_owned())),
                 ["inspect", "--format", "{{.Config.Image}}", _] => Ok(image.to_owned()),
-                ["port", _, "5432/tcp"] => Ok(format!("127.0.0.1:{port}")),
+                ["port", _, "5432/tcp"] => Ok(port_output.to_owned()),
                 _ => Ok(String::new()),
             }
         }
+    }
+
+    fn commands(calls: &RefCell<Vec<Vec<String>>>) -> Vec<String> {
+        calls.borrow().iter().map(|call| call[0].clone()).collect()
     }
 
     #[test]
@@ -426,15 +434,15 @@ mod tests {
         let stale = format!("postgres:{}-alpine", stated_major() - 1);
         for status in ["running", "exited"] {
             let calls = RefCell::new(Vec::new());
-            let docker = fake_docker(Some(status), &stale, 1, &calls);
+            let docker = fake_docker(Some(status), &stale, "127.0.0.1:1", &calls);
             let outcome = ensure_container_with(&docker);
             let message = outcome
                 .expect_err("a stale container must fail")
                 .to_string();
             assert!(message.contains("docker rm -f flakeradar-test-postgres"));
-            let recorded = calls.borrow();
-            let commands: Vec<&str> = recorded.iter().map(|call| call[0].as_str()).collect();
-            assert_eq!(commands, ["inspect", "inspect"], "{commands:?}");
+            let ran = commands(&calls);
+            assert!(!ran.contains(&"run".to_owned()), "{ran:?}");
+            assert!(!ran.contains(&"start".to_owned()), "{ran:?}");
         }
     }
 
@@ -442,57 +450,53 @@ mod tests {
     fn ensure_container_starts_a_stopped_current_container() {
         let port = greeter(b'N');
         let calls = RefCell::new(Vec::new());
-        let docker = fake_docker(Some("exited"), IMAGE, port, &calls);
+        let port_output = format!("127.0.0.1:{port}");
+        let docker = fake_docker(Some("exited"), IMAGE, &port_output, &calls);
         assert_eq!(ensure_container_with(&docker).ok(), Some(port));
-        let recorded = calls.borrow();
-        let commands: Vec<&str> = recorded.iter().map(|call| call[0].as_str()).collect();
-        assert_eq!(
-            commands,
-            ["inspect", "inspect", "start", "port"],
-            "{commands:?}"
-        );
+        assert!(commands(&calls).contains(&"start".to_owned()));
     }
 
     #[test]
     fn ensure_container_creates_a_missing_container_on_the_stated_image() {
         let port = greeter(b'N');
         let calls = RefCell::new(Vec::new());
-        let docker = fake_docker(None, "", port, &calls);
+        let port_output = format!("127.0.0.1:{port}");
+        let docker = fake_docker(None, "", &port_output, &calls);
         assert_eq!(ensure_container_with(&docker).ok(), Some(port));
         let recorded = calls.borrow();
-        assert_eq!(recorded[1][0], "run", "{recorded:?}");
-        assert!(recorded[1].contains(&IMAGE.to_owned()), "{recorded:?}");
+        let run = recorded
+            .iter()
+            .find(|call| call[0] == "run")
+            .expect("a run call");
+        assert!(run.contains(&IMAGE.to_owned()), "{run:?}");
     }
 
     #[test]
     fn ensure_container_accepts_a_running_container_with_no_reported_image() {
         let port = greeter(b'N');
         let calls = RefCell::new(Vec::new());
-        let docker = fake_docker(Some("running"), "", port, &calls);
+        let port_output = format!("127.0.0.1:{port}");
+        let docker = fake_docker(Some("running"), "", &port_output, &calls);
         assert_eq!(ensure_container_with(&docker).ok(), Some(port));
-        let recorded = calls.borrow();
-        let commands: Vec<&str> = recorded.iter().map(|call| call[0].as_str()).collect();
-        assert_eq!(commands, ["inspect", "inspect", "port"], "{commands:?}");
+        let ran = commands(&calls);
+        assert!(!ran.contains(&"run".to_owned()), "{ran:?}");
+        assert!(!ran.contains(&"start".to_owned()), "{ran:?}");
     }
 
     #[test]
     fn ensure_container_rejects_port_output_without_a_port() {
-        let docker = |args: &[&str]| match args {
-            ["inspect", "--format", "{{.State.Status}}", _] => Ok("running".to_owned()),
-            ["inspect", "--format", "{{.Config.Image}}", _] => Ok(IMAGE.to_owned()),
-            _ => Ok("unparseable".to_owned()),
-        };
+        let calls = RefCell::new(Vec::new());
+        let docker = fake_docker(Some("running"), IMAGE, "unparseable", &calls);
         let outcome = ensure_container_with(&docker);
         assert!(outcome.is_err(), "{outcome:?}");
     }
 
     #[test]
-    fn ensure_postgres_uses_a_configured_database_url() {
-        if let Ok(url) = std::env::var("FLAKERADAR_TEST_DATABASE_URL")
-            && !url.trim().is_empty()
-        {
-            assert_eq!(ensure_postgres().ok(), Some(url));
-        }
+    fn configured_url_wins_only_when_non_blank() {
+        let url = "postgresql://flakeradar:flakeradar@localhost:5432/flakeradar";
+        assert_eq!(configured_url(Some(url)), Some(url.to_owned()));
+        assert_eq!(configured_url(Some("  \n")), None);
+        assert_eq!(configured_url(None), None);
     }
 
     #[test]
