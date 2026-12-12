@@ -1,6 +1,7 @@
 // The `e2e` project: a browser against a real install. Playwright starts
-// `e2e/scripts/start-mock-install.mjs`, which boots postgres:17-alpine, runs the
-// `flakeradar` binary with `frontend/dist` embedded, and seeds it with
+// `e2e/scripts/start-mock-install.mjs`, which boots the Postgres image that
+// `.github/postgres-version` selects, runs the `flakeradar` binary with
+// `frontend/dist` embedded, and seeds it with
 // `samples/simulate_ci.py`. Every number below is that seed's answer: the seeder
 // draws from `random.Random(42)`, so the same 14 CI runs of demo/shop are
 // replayed on every machine and the scores, streaks and counts are fixed.

@@ -16,7 +16,7 @@ project in `frontend/`.
 # PostgreSQL
 docker run -d --name flakeradar-pg -p 5432:5432 \
   -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD=flakeradar -e POSTGRES_DB=flakeradar \
-  postgres:17-alpine
+  postgres:19-alpine
 
 # The server. The crate embeds frontend/dist when it exists, so build the
 # dashboard first if you want it served from the binary; `cargo` never runs npm.
@@ -51,12 +51,16 @@ cd frontend && npm run typecheck && npm run lint && npm run format:check && npm 
 
 The Rust tests need a PostgreSQL server. Without a `FLAKERADAR_TEST_DATABASE_URL`
 they start one with the `docker` command line: `flakeradar-test-support` runs one
-`postgres:17-alpine` container named `flakeradar-test-postgres`, reuses it across
+`postgres:19-alpine` container named `flakeradar-test-postgres`, reuses it across
 runs and across every test process, and every test then clones a migrated
-template database of its own. Set `FLAKERADAR_TEST_DATABASE_URL=postgresql://…`
-to run them against an existing (throwaway!) server instead, with no Docker at
-all; their databases are created and dropped per test. `scripts/smoke.sh <binary> <database-url>`
-exercises a built binary end to end — every route, an ingest that reaches
+template database of its own. The major is the one stated once in
+`.github/postgres-version`, so bump that file and the image follows; a container
+left over from another major is refused, not recreated, and the failure names the
+`docker rm -f flakeradar-test-postgres` command that clears it. Set
+`FLAKERADAR_TEST_DATABASE_URL=postgresql://…` to run them against an existing
+(throwaway!) server instead, with no Docker at all; their databases are created
+and dropped per test. `scripts/smoke.sh <binary> <database-url>` exercises a
+built binary end to end — every route, an ingest that reaches
 `processed`, `/docs`, MCP `tools/list` and the `/metrics` series — and is what
 the release matrix runs on each of the five targets.
 
@@ -158,7 +162,7 @@ npx playwright test --project=e2e   # the real binary, a throwaway postgres, see
 page out of the binary rather than from a dev server, so run `cargo build -p
 flakeradar` after `npm run build` (`build.rs` embeds whatever `frontend/dist`
 held at build time). It then starts and stops everything itself: one
-`postgres:17-alpine` container, the server, the seed, and the teardown. To hold
+`postgres:19-alpine` container, the server, the seed, and the teardown. To hold
 that same install open while writing a test, run `node
 e2e/scripts/start-mock-install.mjs` and stop it with Ctrl-C; `node
 e2e/scripts/serve-dist.mjs` is the `ui` project's static server on its own.

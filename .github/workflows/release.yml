@@ -129,13 +129,7 @@ jobs:
         run: cargo test -p flakeradar-core
 
       - name: Set up PostgreSQL
-        uses: ikalnytskyi/action-setup-postgres@v9
-        with:
-          username: flakeradar
-          password: flakeradar
-          database: flakeradar
-          port: 5432
-          postgres-version: "17"
+        uses: ./.github/actions/runner-postgres
 
       - name: Smoke test the binary
         shell: bash

@@ -1,5 +1,9 @@
 services:
   db:
+    # The supported PostgreSQL major is stated once, in .github/postgres-version.
+    # Compose cannot read that file, so the image names the tag here, and the
+    # hygiene test in crates/flakeradar/tests/source_hygiene.rs fails if the two
+    # ever drift apart.
     image: postgres:19-alpine
     environment:
       POSTGRES_USER: flakeradar

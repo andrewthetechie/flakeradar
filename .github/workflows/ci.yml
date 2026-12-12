@@ -25,8 +25,32 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Reads the one file that states the supported PostgreSQL major, so the six
+  # service containers below name no version of their own.
+  postgres-version:
+    name: Supported PostgreSQL version
+    runs-on: ubuntu-26.04
+    outputs:
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Read the supported PostgreSQL major
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          major=$(tr -d '[:space:]' < .github/postgres-version)
+          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+            echo "::error::.github/postgres-version must hold a bare PostgreSQL major, found '$major'"
+            exit 1
+          fi
+          echo "image=postgres:${major}-alpine" >> "$GITHUB_OUTPUT"
+
   rust:
     name: Rust (fmt + clippy + test + audit)
+    needs: postgres-version
     runs-on: ubuntu-26.04
     env:
       # Pinned so the cached binary is replaced when this is bumped.
@@ -38,7 +62,7 @@ jobs:
       FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     services:
       postgres:
-        image: postgres:19-alpine
+        image: ${{ needs.postgres-version.outputs.image }}
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -167,6 +191,7 @@ jobs:
 
   coverage:
     name: Rust coverage (lines + branches)
+    needs: postgres-version
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -182,7 +207,7 @@ jobs:
       FLAKERADAR_TEST_DATABASE_URL: postgresql://flakeradar:flakeradar@localhost:5432/flakeradar
     services:
       postgres:
-        image: postgres:19-alpine
+        image: ${{ needs.postgres-version.outputs.image }}
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -378,11 +403,11 @@ jobs:
   # binary: one Report per matched file, every one of them processed.
   report-action:
     name: Report action (fixtures)
-    needs: binary
+    needs: [binary, postgres-version]
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:19-alpine
+        image: ${{ needs.postgres-version.outputs.image }}
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -507,11 +532,11 @@ jobs:
   # on the binary (flaky 0.8, three proven flakes).
   summary-action:
     name: Summary action (fixture)
-    needs: binary
+    needs: [binary, postgres-version]
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:19-alpine
+        image: ${{ needs.postgres-version.outputs.image }}
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -643,11 +668,11 @@ jobs:
   # visible through the read APIs. Needs pytest, httpx and the standard library.
   samples:
     name: Samples (GitLab reporter + demo data)
-    needs: binary
+    needs: [binary, postgres-version]
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:19-alpine
+        image: ${{ needs.postgres-version.outputs.image }}
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -771,8 +796,10 @@ jobs:
               - 'frontend/**'
               - 'scripts/**'
               - 'actions/**'
+              - '.github/actions/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
+              - '.github/postgres-version'
               - 'Dockerfile'
 
   # Built once and handed to every matrix leg: the binary embeds `frontend/dist`,
@@ -883,15 +910,16 @@ jobs:
   # database seeded by `samples/simulate_ci.py`.
   dashboard-e2e:
     name: Dashboard e2e (Playwright, mock install)
-    needs: [changes, frontend-dist]
+    needs: [changes, frontend-dist, postgres-version]
     if: >-
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true') &&
-      needs.frontend-dist.result == 'success'
+      needs.frontend-dist.result == 'success' &&
+      needs.postgres-version.result == 'success'
     runs-on: ubuntu-26.04
     services:
       postgres:
-        image: postgres:19-alpine
+        image: ${{ needs.postgres-version.outputs.image }}
         env:
           POSTGRES_USER: flakeradar
           POSTGRES_PASSWORD: flakeradar
@@ -984,11 +1012,12 @@ jobs:
   # and no emulation.
   targets:
     name: Target (${{ matrix.target }})
-    needs: [changes, frontend-dist]
+    needs: [changes, frontend-dist, postgres-version]
     if: >-
       always() && (github.event_name != 'pull_request' ||
       needs.changes.outputs.relevant == 'true') &&
-      needs.frontend-dist.result == 'success'
+      needs.frontend-dist.result == 'success' &&
+      needs.postgres-version.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -1077,13 +1106,7 @@ jobs:
           }
 
       - name: Set up PostgreSQL
-        uses: ikalnytskyi/action-setup-postgres@v9
-        with:
-          username: flakeradar
-          password: flakeradar
-          database: flakeradar
-          port: 5432
-          postgres-version: "17"
+        uses: ./.github/actions/runner-postgres
 
       - name: Smoke test the binary
         shell: bash
