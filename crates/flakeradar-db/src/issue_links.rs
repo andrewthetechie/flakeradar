@@ -22,8 +22,9 @@
 //! The rules live in the engines, once for both targets; only an intended
 //! per-target difference is `github_provider_only` (a Job may link an issue only
 //! on a GitHub Pipeline), and the table names come from `crate::entity`. Both
-//! read the row through `entity`'s locked entity read, and switch on the target
-//! only to answer their own response shape.
+//! take the locked entity read, the response shape and the commit from the two
+//! shared helpers `lock_or_not_found` and `finish_locked`, which switch on the
+//! target only to answer the target's own shape.
 
 // Rust guideline compliant 2026-07-21
 
@@ -218,6 +219,44 @@ async fn write_link(
     Ok(())
 }
 
+/// Opens a transaction and locks one Test's or Job's row.
+///
+/// An absent row rolls the transaction back and answers
+/// [`LinkError::Refused`] wrapping [`IssueLinkError::NotFound`].
+async fn lock_or_not_found<Db: ConnectionTrait + TransactionTrait>(
+    db: &Db,
+    target: EntityKind,
+    target_id: i64,
+    settings: &ReadSettings,
+) -> Result<(Db::Transaction, sea_orm::QueryResult), LinkError> {
+    let transaction = db.begin().await?;
+    let Some(row) = locked_entity_row(&transaction, target, target_id, settings).await? else {
+        transaction.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    };
+    Ok((transaction, row))
+}
+
+/// Re-reads the locked row as its response shape and commits.
+///
+/// An absent row rolls back and answers [`LinkError::Refused`] wrapping
+/// [`IssueLinkError::NotFound`]. A failed mapping returns early and the
+/// dropped transaction rolls back implicitly.
+async fn finish_locked<Txn: ConnectionTrait + TransactionSession>(
+    tx: Txn,
+    target: EntityKind,
+    target_id: i64,
+    settings: &ReadSettings,
+) -> Result<LinkedOut, LinkError> {
+    let Some(fresh) = locked_entity_row(&tx, target, target_id, settings).await? else {
+        tx.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    };
+    let out = out_for(target, &fresh, settings)?;
+    tx.commit().await?;
+    Ok(out)
+}
+
 /// Links `number` to one Test or Job: the one link engine.
 ///
 /// Locks the row, applies the number/url/conflict rules, stores the pair and
@@ -236,12 +275,7 @@ pub async fn link_issue(
     replace: bool,
     settings: &ReadSettings,
 ) -> Result<LinkedOut, LinkError> {
-    let transaction = db.begin().await?;
-    let row = locked_entity_row(&transaction, target, target_id, settings).await?;
-    let Some(row) = row else {
-        transaction.rollback().await?;
-        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    };
+    let (transaction, row) = lock_or_not_found(db, target, target_id, settings).await?;
     let repo: String = get(&row, "repo_name")?;
     if github_provider_only(target) {
         let provider: String = get(&row, "provider")?;
@@ -272,14 +306,9 @@ pub async fn link_issue(
         }
     };
     write_link(&transaction, target, target_id, stored).await?;
-    // The answer is the row as it now stands, read under the lock this
+    // The answer is the row as it now stands, read under the lock the
     // transaction still holds, so it is never a patched copy of the old one.
-    let Some(fresh) = locked_entity_row(&transaction, target, target_id, settings).await? else {
-        transaction.rollback().await?;
-        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    };
-    let out = out_for(target, &fresh, settings)?;
-    transaction.commit().await?;
+    let out = finish_locked(transaction, target, target_id, settings).await?;
     tracing::info!(
         name: "db.issue_link.linked",
         repo = %repo,
@@ -304,12 +333,7 @@ pub async fn unlink_issue(
     target_id: i64,
     settings: &ReadSettings,
 ) -> Result<LinkedOut, LinkError> {
-    let transaction = db.begin().await?;
-    let row = locked_entity_row(&transaction, target, target_id, settings).await?;
-    let Some(row) = row else {
-        transaction.rollback().await?;
-        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    };
+    let (transaction, row) = lock_or_not_found(db, target, target_id, settings).await?;
     let repo: String = get(&row, "repo_name")?;
     let previous = link_state(&row)?.number;
     // Both halves go unconditionally: with no number there is nothing for the
@@ -321,14 +345,9 @@ pub async fn unlink_issue(
         fixed_noted_at: None,
     };
     write_link(&transaction, target, target_id, cleared).await?;
-    // The answer is the row as it now stands, read under the lock this
+    // The answer is the row as it now stands, read under the lock the
     // transaction still holds, so it is never a patched copy of the old one.
-    let Some(fresh) = locked_entity_row(&transaction, target, target_id, settings).await? else {
-        transaction.rollback().await?;
-        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    };
-    let out = out_for(target, &fresh, settings)?;
-    transaction.commit().await?;
+    let out = finish_locked(transaction, target, target_id, settings).await?;
     if let Some(previous) = previous {
         tracing::info!(
             name: "db.issue_link.unlinked",
