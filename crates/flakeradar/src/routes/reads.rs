@@ -177,6 +177,22 @@ fn validate_paging(page: Option<i64>, page_size: Option<i64>, issues: &mut Vec<V
     }
 }
 
+/// The options the query names, spelling no default: the engine applies those.
+fn list_options(
+    include_stable: Option<bool>,
+    sort: Option<&str>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+) -> ListOptions {
+    ListOptions {
+        include_stable: include_stable.unwrap_or(false),
+        flaky_only: false,
+        sort: sort.and_then(SortKey::parse),
+        page,
+        page_size,
+    }
+}
+
 /// The `new_within_days` range both leaderboards share.
 fn validate_new_within_days(value: Option<i64>, issues: &mut Vec<ValidationIssue>) {
     if let Some(value) = value {
@@ -283,13 +299,12 @@ impl Validate for TestsQuery {
 impl TestsQuery {
     /// The options the query names, spelling no default: the engine applies those.
     fn options(&self) -> ListOptions {
-        ListOptions {
-            include_stable: self.include_stable.unwrap_or(false),
-            flaky_only: false,
-            sort: self.sort.as_deref().and_then(SortKey::parse),
-            page: self.page,
-            page_size: self.page_size,
-        }
+        list_options(
+            self.include_stable,
+            self.sort.as_deref(),
+            self.page,
+            self.page_size,
+        )
     }
 
     /// The filters and options the query names, as a Tests listing.
@@ -358,13 +373,12 @@ impl Validate for JobsQuery {
 impl JobsQuery {
     /// The options the query names, spelling no default: the engine applies those.
     fn options(&self) -> ListOptions {
-        ListOptions {
-            include_stable: self.include_stable.unwrap_or(false),
-            flaky_only: false,
-            sort: self.sort.as_deref().and_then(SortKey::parse),
-            page: self.page,
-            page_size: self.page_size,
-        }
+        list_options(
+            self.include_stable,
+            self.sort.as_deref(),
+            self.page,
+            self.page_size,
+        )
     }
 
     /// The filters and options the query names, as a Jobs listing.
