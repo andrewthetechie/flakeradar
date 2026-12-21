@@ -165,7 +165,9 @@ impl Filter<'_> {
             }
             // The window compares a past Score, which has no `flaky_since`:
             // history records the score of its own day, not today's tier state.
-            Self::NewWithinDays(_) => {
+            // `_days` is not read here; `Filter::join` builds the lateral that
+            // brings in the past Score this condition compares.
+            Self::NewWithinDays(_days) => {
                 let placeholder = filter.bind(Value::from(settings.flake_threshold));
                 filter.raw(format!(
                     "(past.score IS NULL OR past.score < {placeholder})"
