@@ -184,12 +184,17 @@ pub async fn start(
 ///
 /// `sealed` must still be the stored ciphertext, so a code proved against one
 /// secret cannot confirm a later one. Every session of the User ends except the
-/// one `proof` keeps, while MCP grants stay. The `totp.enable` entry commits with the change. Answers `false`
+/// one `proof` keeps, while MCP grants stay. The `totp.enable` entry commits
+/// with the change. Answers `false`
 /// when the pending secret is gone or replaced.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one fact of the enrollment and its Audit entry"
+)]
 pub async fn confirm(
     db: &(impl ConnectionTrait + TransactionTrait),
     sealed: &StoredTotp,

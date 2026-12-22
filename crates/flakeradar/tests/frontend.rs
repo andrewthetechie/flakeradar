@@ -387,15 +387,25 @@ async fn the_embedded_frontend_is_in_the_binary() {
 }
 
 #[tokio::test]
-async fn no_html_page_can_be_framed() {
+async fn every_response_is_hardened_and_no_html_page_can_be_framed() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_serving(&db, FILES);
     for path in ["/", "/login", "/oauth/authorize", "/sub/", "/docs"] {
         let reply = get(&app, path).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}");
-        assert_eq!(
-            reply.header("content-security-policy").as_deref(),
-            Some("frame-ancestors 'none'"),
+        let csp = reply
+            .header("content-security-policy")
+            .unwrap_or_else(|| panic!("{path} has no CSP"));
+        assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+        assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("script-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("connect-src 'self'"), "{path}: {csp}");
+        assert!(
+            reply.header("x-content-type-options").as_deref() == Some("nosniff"),
+            "{path}"
+        );
+        assert!(
+            reply.header("referrer-policy").as_deref() == Some("no-referrer"),
             "{path}"
         );
         assert_eq!(
@@ -403,5 +413,40 @@ async fn no_html_page_can_be_framed() {
             Some("DENY"),
             "{path}"
         );
+        if path != "/docs" {
+            assert!(csp.contains("style-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("worker-src 'self' blob:"), "{path}: {csp}");
+            assert!(csp.contains("img-src 'self' data: blob:"), "{path}: {csp}");
+            assert!(!csp.contains("unsafe-eval"), "{path}: {csp}");
+            assert!(
+                csp.contains("script-src 'self' 'sha256-"),
+                "the app's inline theme bootstrap is hash-allowed: {path}: {csp}"
+            );
+            assert!(
+                !csp.contains("script-src 'self' 'unsafe-inline'"),
+                "{path}: {csp}"
+            );
+        }
     }
+    for path in ["/api/health", "/docs"] {
+        let reply = get(&app, path).await;
+        assert!(
+            reply.header("x-content-type-options").as_deref() == Some("nosniff"),
+            "{path}"
+        );
+        assert!(
+            reply.header("referrer-policy").as_deref() == Some("no-referrer"),
+            "{path}"
+        );
+    }
+    let reply = get(&app, "/api/tests").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(
+        reply.header("referrer-policy").as_deref(),
+        Some("no-referrer")
+    );
 }

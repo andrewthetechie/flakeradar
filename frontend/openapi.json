@@ -3163,7 +3163,7 @@
     },
     "/api/account/password": {
       "post": {
-        "description": "# Errors\n\nAnswers a password that breaks the policy, or a database failure.",
+        "description": "# Errors\n\nAnswers 422 for a password that breaks the policy or matches the current\none, 403 for a wrong current password, or a database failure.",
         "operationId": "change_password",
         "responses": {
           "204": {
@@ -3171,6 +3171,9 @@
           },
           "403": {
             "description": "The current password is wrong"
+          },
+          "422": {
+            "description": "The new password breaks the policy or matches the current one"
           }
         },
         "security": [
@@ -3760,6 +3763,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Demoting an admin requires a Scope: all_repos or repos"
           },
           "404": {
             "description": "User not found"

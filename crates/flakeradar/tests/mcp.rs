@@ -2327,3 +2327,29 @@ async fn a_request_that_is_not_a_post_reaches_the_transport_unchanged() {
     );
     assert_eq!(reply.text(), "Method Not Allowed");
 }
+
+#[tokio::test]
+async fn stored_non_http_job_urls_are_filtered_on_mcp() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    let job = make_job(&pipeline).name("e2e").create(&db).await;
+    make_job_execution(&job)
+        .status("failed")
+        .ci_job_id("J-E")
+        .ci_run_id("100")
+        .url("javascript:alert(1)")
+        .create(&db)
+        .await;
+
+    let detail = call(&app, "get_job", json!({"job_id": job.id})).await;
+    assert_eq!(detail["executions"][0]["url"], "");
+
+    let body = call(
+        &app,
+        "ci_run_failures",
+        json!({"repo": "acme/app", "ci_run_id": "100"}),
+    )
+    .await;
+    assert_eq!(body["failed_jobs"][0]["url"], "");
+}
