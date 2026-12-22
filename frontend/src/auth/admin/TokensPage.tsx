@@ -1,26 +1,25 @@
 // /admin/tokens (issue 430, token stories): create, edit, rotate with an
 // overlap the admin chooses, revoke, and the status the server computes —
 // active, expiring, expired, revoked. The secret answers {token, secret} once
-// and is shown once with copy. The page also carries the Repos card: deleting
-// a Repo or one of its Projects is an admin action with a typed confirmation
-// (docs/api.md), and the Scope editor is where Repos are already being named.
-import { useCallback, useEffect, useState } from "react";
+// and is shown once with copy. Repo and Project deletion lives on
+// /admin/repos (ReposPage.tsx).
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { breakable } from "../../breakable";
 import { formatWhen, daysUntil } from "../../format";
-import { fetchRepos, type RepoInfo } from "../../api";
+import { Pagination } from "../../components/Pagination";
+import { useQueryState } from "../../urlState";
 import { AdminNav } from "./AdminNav";
 import { AccessPill, AdminError, AdminSection, StatusBadge } from "./pieces";
 import { scopeSentence } from "./scopeSentence";
 import {
   createToken,
-  deleteProject,
-  deleteRepo,
   fetchTokens,
   revokeToken,
   rotateToken,
   updateToken,
   type ApiToken,
   type NewToken,
+  type TokenPatch,
   type TokenIssued,
   type TokenPage,
 } from "../adminApi";
@@ -45,7 +44,25 @@ function oneYearOut(): string {
   return d.toISOString().slice(0, 10);
 }
 
+const PAGE_SIZE = 25;
+
+/** The page number, kept in the URL as the audit page keeps its filters.
+ *  The state is a one-field record: `useQueryState`'s patch merges objects. */
+interface ListUrl {
+  page: number;
+}
+
+function parseListUrl(search: string): ListUrl {
+  const raw = new URLSearchParams(search).get("page");
+  return { page: /^\d+$/.test(raw ?? "") && Number(raw) >= 1 ? Number(raw) : 1 };
+}
+
+function serializeListUrl(s: ListUrl): string {
+  return s.page === 1 ? "" : `page=${s.page}`;
+}
+
 export function TokensPage() {
+  const [{ page: pageNumber }, setPageNumber] = useQueryState(parseListUrl, serializeListUrl);
   const [page, setPage] = useState<TokenPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -56,12 +73,12 @@ export function TokensPage() {
 
   const reload = useCallback(async () => {
     try {
-      setPage(await fetchTokens());
+      setPage(await fetchTokens(PAGE_SIZE, (pageNumber - 1) * PAGE_SIZE));
       setError(null);
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.detail : String(e));
     }
-  }, []);
+  }, [pageNumber]);
 
   useEffect(() => {
     void reload();
@@ -194,10 +211,15 @@ export function TokensPage() {
             </table>
           </div>
         )}
+        {page && page.total > PAGE_SIZE && (
+          <Pagination
+            page={pageNumber}
+            pageSize={PAGE_SIZE}
+            total={page.total}
+            onPage={(p) => setPageNumber({ page: p })}
+          />
+        )}
       </AdminSection>
-      <div className="mt-4">
-        <ReposCard />
-      </div>
 
       {creating && (
         <TokenFormDialog
@@ -284,12 +306,40 @@ function TokenFormDialog({
   );
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
-  const ready = name.trim() !== "" && (allRepos || repos.length > 0);
+
+  // Create: every field is new. An empty date on "On date" blocks saving —
+  // it must not become expires_at: null, which means never-expiring.
+  const initial = useMemo(() => {
+    const never = token ? token.expires_at == null : false;
+    return {
+      name: token?.name ?? "",
+      accessLevel: token?.access_level ?? "write",
+      allRepos: token?.all_repos ?? true,
+      repos: token?.repos ?? [],
+      never,
+      date: token?.expires_at != null ? token.expires_at.slice(0, 10) : "",
+    };
+  }, [token]);
+
+  const expiryDateChanged =
+    expiresNever !== initial.never || (!expiresNever && expiresAt !== initial.date);
+  const changed =
+    token != null &&
+    (name.trim() !== initial.name ||
+      accessLevel !== initial.accessLevel ||
+      allRepos !== initial.allRepos ||
+      repos.join(",") !== initial.repos.join(",") ||
+      expiryDateChanged);
+  const ready =
+    name.trim() !== "" &&
+    (allRepos || repos.length > 0) &&
+    (token == null ? true : changed) &&
+    (expiresNever || expiresAt !== "");
 
   const save = async () => {
     setWorking(true);
     setError(null);
-    const iso = expiresNever ? null : expiresAt === "" ? null : `${expiresAt}T00:00:00Z`;
+    const expiry = expiresNever ? null : expiresAt === "" ? null : `${expiresAt}T00:00:00Z`;
     try {
       if (token == null) {
         const created: NewToken = {
@@ -297,17 +347,19 @@ function TokenFormDialog({
           access_level: accessLevel,
           all_repos: allRepos,
           repos: allRepos ? [] : repos,
-          expires_at: expiresNever ? null : expiresAt === "" ? null : iso,
+          expires_at: expiry,
         };
         onSaved(await createToken(created));
       } else {
-        await updateToken(token.id, {
-          name: name.trim(),
-          access_level: accessLevel,
-          all_repos: allRepos,
-          repos: allRepos ? [] : repos,
-          expires_at: expiresNever ? null : expiresAt === "" ? null : iso,
-        });
+        // Only what moved: a rename must not shorten the token's life by
+        // rewriting its expiry, and an untouched field must not be sent.
+        const patch: TokenPatch = {};
+        if (name.trim() !== initial.name) patch.name = name.trim();
+        if (accessLevel !== initial.accessLevel) patch.access_level = accessLevel;
+        if (allRepos !== initial.allRepos) patch.all_repos = allRepos;
+        if (repos.join(",") !== initial.repos.join(",")) patch.repos = allRepos ? [] : repos;
+        if (expiryDateChanged) patch.expires_at = expiry;
+        await updateToken(token.id, patch);
         await onSaved(undefined);
       }
     } catch (e) {
@@ -393,6 +445,9 @@ function TokenFormDialog({
           {token == null && !expiresNever && (
             <p className="mt-1 text-[11px] text-muted">A year out unless you move it.</p>
           )}
+          {!expiresNever && expiresAt === "" && (
+            <p className="mt-1 text-[11px] text-critical">Pick a date, or choose Never.</p>
+          )}
         </fieldset>
         <div className="mt-1 flex justify-end gap-2">
           <button type="button" className="btn" onClick={onClose} disabled={working}>
@@ -475,106 +530,5 @@ function RotateDialog({
         </button>
       </div>
     </Overlay>
-  );
-}
-
-/** The Repos card: every Repo and its Projects, each deletable with a typed
- *  confirmation. FlakeRadar creates a Repo on its first report; deleting one
- *  removes all its data (docs/api.md). */
-export function ReposCard() {
-  const [repos, setRepos] = useState<RepoInfo[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [target, setTarget] = useState<
-    { kind: "repo"; name: string } | { kind: "project"; repo: string; project: string } | null
-  >(null);
-
-  const reload = useCallback(async () => {
-    try {
-      setRepos(await fetchRepos());
-      setError(null);
-    } catch (e) {
-      setError(e instanceof ApiRequestError ? e.detail : String(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  const confirm = useConfirmAction(() => setTarget(null));
-
-  return (
-    <AdminSection
-      title="Repos"
-      hint="A Repo is created by its first report; deleting one removes all its data."
-    >
-      <div className="px-4 py-3">
-        <AdminError message={error} />
-        {repos && repos.length === 0 && <p className="text-sm text-muted">No repos yet.</p>}
-        {repos != null && repos.length > 0 && (
-          <ul className="flex flex-col gap-2">
-            {repos.map((repo) => (
-              <li key={repo.name} className="flex flex-wrap items-center gap-2 text-[13px]">
-                <span className="font-mono [overflow-wrap:anywhere]">{breakable(repo.name)}</span>
-                <button
-                  type="button"
-                  className="btn border-critical/60 text-critical"
-                  onClick={() => setTarget({ kind: "repo", name: repo.name })}
-                >
-                  Delete repo
-                </button>
-                <ul className="flex flex-wrap items-center gap-2">
-                  {repo.projects.map((project) => (
-                    <li key={project.name} className="flex items-center gap-1.5 text-xs text-muted">
-                      <span className="font-mono">{project.name}</span>
-                      <button
-                        type="button"
-                        className="btn px-1.5 py-0.5 text-[11px]"
-                        onClick={() =>
-                          setTarget({ kind: "project", repo: repo.name, project: project.name })
-                        }
-                      >
-                        Delete project
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-      {target && (
-        <ConfirmDialog
-          label={
-            target.kind === "repo"
-              ? `Delete repo ${target.name}`
-              : `Delete project ${target.repo} / ${target.project}`
-          }
-          body={
-            target.kind === "repo"
-              ? "Every project, test, run, execution, job and report of this repo is deleted in one transaction, and the GitHub issues FlakeRadar filed are closed. This cannot be undone."
-              : "The tests, runs, executions and reports of this project are deleted. The repo and its other projects stay. This cannot be undone."
-          }
-          confirmText="Delete"
-          typeToConfirm={target.kind === "repo" ? target.name : `${target.repo}/${target.project}`}
-          inputLabel={
-            target.kind === "repo"
-              ? `Type ${target.name} to confirm`
-              : `Type ${target.repo}/${target.project} to confirm`
-          }
-          busy={confirm.busy}
-          error={confirm.error}
-          onClose={() => setTarget(null)}
-          onConfirm={() =>
-            void confirm.run(async () => {
-              if (target.kind === "repo") await deleteRepo(target.name);
-              else await deleteProject(target.repo, target.project);
-              await reload();
-            })
-          }
-        />
-      )}
-    </AdminSection>
   );
 }

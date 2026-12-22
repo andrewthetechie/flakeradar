@@ -3,7 +3,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ReposCard, TokensPage } from "./TokensPage";
+import { TokensPage } from "./TokensPage";
 import { jsonResponse, stubAuthFetch } from "../../test/authStub";
 import type { ApiToken } from "../adminApi";
 
@@ -153,6 +153,84 @@ describe("TokensPage", () => {
     expect(await screen.findByText("flkr_rotated")).toBeInTheDocument();
   });
 
+  it("pages the list like the audit page does, keeping the page in the URL", async () => {
+    const user = userEvent.setup();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        calls.push(url);
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [aToken({ id: 99, name: "overflow" })],
+            total: 30,
+          }),
+        );
+      }),
+    );
+    render(<TokensPage />);
+    await screen.findByText("overflow");
+    expect(calls[0]).toContain("limit=25");
+    expect(calls[0]).toContain("offset=0");
+    await user.click(screen.getByRole("button", { name: "Next ›" }));
+    await vi.waitFor(() => expect(window.location.search).toBe("?page=2"));
+    expect(calls.at(-1)).toContain("offset=25");
+  });
+
+  it("an empty date on “On date” blocks saving", async () => {
+    const user = userEvent.setup();
+    const posts: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        void url;
+        if (init?.method === "POST") posts.push(JSON.parse(String(init.body)));
+        return Promise.resolve(jsonResponse(200, { items: [], total: 0 }));
+      }),
+    );
+    render(<TokensPage />);
+    await user.click(await screen.findByRole("button", { name: "Create token" }));
+    const dialog = screen.getByRole("dialog", { name: "Create token" });
+    await user.type(within(dialog).getByLabelText("Name"), "ci / dated");
+    await user.click(within(dialog).getByText("All repos"));
+    await user.type(
+      within(dialog).getByLabelText("Repo name to add to the scope"),
+      "acme/x{Enter}",
+    );
+    await within(dialog).getByRole("radio", { name: "On date" }).click();
+    await user.clear(within(dialog).getByLabelText("Expiry date"));
+    expect(within(dialog).getByText("Pick a date, or choose Never.")).toBeInTheDocument();
+    await within(dialog).getByRole("button", { name: "Create token" }).click();
+    expect(posts).toEqual([]); // nothing sent, so nothing becomes never-expiring
+  });
+
+  it("a rename-only edit sends only the name, never a new expiry", async () => {
+    const user = userEvent.setup();
+    let patched: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/tokens/7" && init?.method === "PATCH") {
+          patched = JSON.parse(String(init.body));
+          return Promise.resolve(jsonResponse(200, aToken()));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [aToken()], total: 1 }));
+      }),
+    );
+    render(<TokensPage />);
+    await screen.findByText("ci / acme-app");
+    const row = screen.getAllByRole("row").find((r) => r.textContent?.includes("ci / acme-app"));
+    await user.click(within(row!).getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit ci / acme-app" });
+    // Touch nothing but the name.
+    await user.clear(within(dialog).getByLabelText("Name"));
+    await user.type(within(dialog).getByLabelText("Name"), "ci / renamed");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(patched).not.toBeNull());
+    expect(patched).toEqual({ name: "ci / renamed" });
+    expect(Object.keys(patched as object)).toEqual(["name"]);
+  });
+
   it("revoke goes through its confirm and announces a refusal", async () => {
     const user = userEvent.setup();
     stubAuthFetch([
@@ -169,65 +247,5 @@ describe("TokensPage", () => {
       expect(within(dialog).getByRole("alert")).toHaveTextContent("already revoked"),
     );
     expect(dialog).toBeInTheDocument();
-  });
-});
-
-describe("ReposCard", () => {
-  it("lists repos and projects, and deletes them only after typing the name", async () => {
-    const user = userEvent.setup();
-    const deletes: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init?: RequestInit) => {
-        if (init?.method === "DELETE") {
-          deletes.push(url);
-          return Promise.resolve(jsonResponse(200, { repo: "acme/app", deleted: {} }));
-        }
-        if (url.startsWith("/api/repos")) {
-          return Promise.resolve(
-            jsonResponse(200, [
-              {
-                name: "acme/app",
-                projects: [
-                  { name: "web", root: "web" },
-                  { name: "api", root: "api" },
-                ],
-              },
-              { name: "demo/shop", projects: [{ name: "default", root: "." }] },
-            ]),
-          );
-        }
-        return Promise.resolve(jsonResponse(200, { items: [], total: 0 }));
-      }),
-    );
-    render(<ReposCard />);
-    await screen.findByText("acme/app");
-    expect(screen.getByText("demo/shop")).toBeInTheDocument();
-
-    // Project delete: type owner/name/project.
-    await user.click(
-      within(screen.getByText("web").closest("li")!).getByRole("button", {
-        name: "Delete project",
-      }),
-    );
-    let dialog = screen.getByRole("dialog", { name: "Delete project acme/app / web" });
-    const confirm = within(dialog).getByRole("button", { name: "Delete" });
-    expect(confirm).toBeDisabled();
-    await user.type(within(dialog).getByLabelText("Type acme/app/web to confirm"), "acme/app/web");
-    await user.click(confirm);
-    await vi.waitFor(() => expect(deletes).toEqual(["/api/repos/acme/app/projects/web"]));
-
-    // Repo delete: type owner/name.
-    const shopRow = screen
-      .getAllByRole("listitem")
-      .find((li) => li.textContent?.startsWith("demo/shop"));
-    await user.click(within(shopRow!).getByRole("button", { name: "Delete repo" }));
-    dialog = screen.getByRole("dialog", { name: "Delete repo demo/shop" });
-    expect(dialog).toHaveTextContent("This cannot be undone");
-    await user.type(within(dialog).getByLabelText("Type demo/shop to confirm"), "demo/shop");
-    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
-    await vi.waitFor(() =>
-      expect(deletes).toEqual(["/api/repos/acme/app/projects/web", "/api/repos/demo/shop"]),
-    );
   });
 });
