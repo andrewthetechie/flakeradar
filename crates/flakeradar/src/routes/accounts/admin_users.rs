@@ -113,7 +113,7 @@ pub async fn get_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found"), (status = 409, description = "Last active admin")),
+#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 400, description = "Demoting an admin requires a Scope: all_repos or repos"), (status = 404, description = "User not found"), (status = 409, description = "Last active admin")),
     security(("session" = []))
 )]
 pub async fn update_user(

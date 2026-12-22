@@ -742,15 +742,15 @@ async fn scoped_job_history_and_update_user_branches_are_covered() {
         admin1.id,
         &UserPatch {
             access_level: Some(AccessLevel::Read),
-            all_repos: None,
-            repos: None,
+            all_repos: Some(false),
+            repos: Some(vec!["acme/one".to_owned()]),
         },
         &Caller::cli(),
         None,
         instant(),
     )
     .await
-    .expect("disabled admin may be demoted");
+    .expect("disabled admin may be demoted with a Scope");
     assert_eq!(demoted.access_level, AccessLevel::Read);
     let regular = seed_user(&db, "regular", AccessLevel::Read, false, &["acme/one"]).await;
     let all = db_auth::update_user(

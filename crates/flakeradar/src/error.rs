@@ -273,6 +273,9 @@ impl From<AuthError> for RouteError {
             AuthError::Invalid(detail) => {
                 Self::Rejected(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, detail))
             }
+            AuthError::BadRequest(detail) => {
+                Self::Rejected(ApiError::new(StatusCode::BAD_REQUEST, detail))
+            }
             AuthError::NotFound(detail) => Self::NotFound(detail),
             AuthError::Conflict(detail) => {
                 Self::Rejected(ApiError::new(StatusCode::CONFLICT, detail))

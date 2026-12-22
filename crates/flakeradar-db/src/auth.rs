@@ -65,6 +65,9 @@ pub enum AuthError {
     /// A field breaks its rule.
     #[error("{0}")]
     Invalid(String),
+    /// The request is missing a required field or combination.
+    #[error("{0}")]
+    BadRequest(String),
     /// The named User or token does not exist.
     #[error("{0}")]
     NotFound(String),
@@ -636,6 +639,17 @@ pub async fn update_user(
     let new_access = patch.access_level.unwrap_or(current.access_level);
     if !new_access.is_admin() {
         guard_last_admin(&active_admins, &current)?;
+    }
+    if current.access_level.is_admin()
+        && !new_access.is_admin()
+        && patch.all_repos.is_none()
+        && patch.repos.is_none()
+    {
+        transaction.rollback().await?;
+        return Err(AuthError::BadRequest(
+            "Demoting an admin requires a Scope: send all_repos or repos with the new access_level"
+                .to_owned(),
+        ));
     }
     let new_all = patch.all_repos.unwrap_or(current.all_repos) || new_access.is_admin();
     let source_repos = match &patch.repos {

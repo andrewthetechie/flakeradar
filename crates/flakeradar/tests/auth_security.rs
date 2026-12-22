@@ -473,7 +473,8 @@ async fn concurrent_admin_demotions_leave_one_active_admin() {
     let two = seed_user(&db, "admin-two", AccessLevel::Admin, true, &[]).await;
     let patch = flakeradar_db::auth::UserPatch {
         access_level: Some(AccessLevel::Read),
-        ..flakeradar_db::auth::UserPatch::default()
+        all_repos: Some(false),
+        repos: Some(vec!["acme/one".to_owned()]),
     };
     let caller = Caller::cli();
     let now = instant();
@@ -771,4 +772,58 @@ async fn a_password_over_the_byte_maximum_is_refused_when_created() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn demoting_an_admin_without_a_scope_answers_400_with_a_clear_message() {
+    let db = TestDb::new().await.expect("a test database");
+    let root = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let target = seed_user(&db, "target", AccessLevel::Admin, true, &[]).await;
+    let root_cookie = cookie(&db, root.id).await;
+    let app = app_at(&db);
+    let headers = [
+        ("cookie", root_cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ];
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{}", target.id),
+        &headers,
+        Some(json!({"access_level": "read"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let detail = reply.json()["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(detail.contains("Scope"), "{detail}");
+    assert!(
+        detail.contains("all_repos") && detail.contains("repos"),
+        "the message names the fields that carry a Scope: {detail}"
+    );
+    let reply = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/users/{}", target.id),
+        &[("cookie", root_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(reply.json()["access_level"], "admin");
+
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{}", target.id),
+        &headers,
+        Some(json!({"access_level": "read", "all_repos": false, "repos": ["acme/app"]})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["access_level"], "read");
+    assert_eq!(reply.json()["all_repos"], false);
+    assert_eq!(reply.json()["repos"], json!(["acme/app"]));
 }

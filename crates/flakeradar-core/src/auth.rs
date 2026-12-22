@@ -93,10 +93,9 @@ impl fmt::Display for AccessLevel {
 
 /// The Repos a Caller can see and act on: all of them, or a list of normalized
 /// names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Every Repo, including ones created later.
-    #[default]
     All,
     /// Only the named Repos, each a normalized `owner/name`.
     Repos(BTreeSet<String>),

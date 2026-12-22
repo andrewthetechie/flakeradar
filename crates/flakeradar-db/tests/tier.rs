@@ -196,7 +196,7 @@ async fn a_zero_broken_streak_lists_no_broken_row() {
 
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
         &filters,
         &options(|_| {}),
         &disabled,
@@ -209,7 +209,7 @@ async fn a_zero_broken_streak_lists_no_broken_row() {
     // answer above is the disabled filter's and not the board hiding it.
     let listed = list_tests(
         db.connection(),
-        &Scope::default(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
         &filters,
         &options(|_| {}),
         &settings(),
