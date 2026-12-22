@@ -11,12 +11,13 @@
 )]
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::BoxFuture;
@@ -834,6 +835,7 @@ async fn a_reused_refresh_token_revokes_the_grant() {
     assert_refused(&site.refresh(&stranger, &[]).await, "invalid_grant");
     assert_eq!(site.mcp_status(&second.access).await, StatusCode::OK);
 
+    site.clock.advance(Duration::seconds(10));
     assert_refused(&site.refresh(&first, &[]).await, "invalid_grant");
     for access in [&first.access, &second.access] {
         assert_eq!(site.mcp_status(access).await, StatusCode::UNAUTHORIZED);
@@ -1237,21 +1239,92 @@ async fn an_unused_registration_is_pruned_after_a_day() {
     assert_eq!(kept.status, StatusCode::OK);
 }
 
-/// Unused registrations are capped by dropping the oldest.
-#[tokio::test]
-async fn a_flood_of_registrations_drops_the_oldest_unused_one() {
-    let site = site().await;
-    let first = site.client().await;
-    site.run(
+/// Adds `count` unused registrations made at the clock's `at`.
+async fn flood(site: &Site, count: u32, at: DateTime<FixedOffset>) {
+    site.run(&format!(
         "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) \
-         SELECT 'mcpc_flood' || n, 'flood', '[]', TIMESTAMPTZ '2026-07-21 12:00:01+00' \
-           FROM generate_series(1, 999) AS n",
-    )
+         SELECT 'mcpc_flood' || n || '-{}', 'flood', '[]', TIMESTAMPTZ '{}' \
+           FROM generate_series(1, {count}) AS n",
+        at.timestamp(),
+        at.to_rfc3339()
+    ))
     .await;
-    let _ = site.client().await;
+}
+
+#[tokio::test]
+async fn a_full_table_refuses_rather_than_evicting_a_young_registration() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let first = site.client().await;
+    flood(&site, 999, site.clock.now() + Duration::seconds(1)).await;
+    site.clock.advance(Duration::minutes(59));
+
+    let body = json!({"redirect_uris": [MCP_REDIRECT_URI]});
+    let full = site.register(body.clone()).await;
+    assert_eq!(
+        full.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        full.text()
+    );
+    assert_eq!(full.header("retry-after").as_deref(), Some("60"));
     assert_eq!(site.count("oauth_clients").await, 1000);
-    let dropped = format!("oauth_clients WHERE client_id = '{first}'");
-    assert_eq!(site.count(&dropped).await, 0);
+    let kept = site
+        .get(&query(&first, MCP_REDIRECT_URI, &[]), &cookie)
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
+    let metadata = site.get(&query(CIMD_ID, CIMD_REDIRECT, &[]), &cookie).await;
+    assert_eq!(metadata.status, StatusCode::OK, "{}", metadata.text());
+
+    // Past an hour the oldest goes, but not one a User is deciding about.
+    site.clock.advance(Duration::minutes(2));
+    let pending = site
+        .get(&query(&first, MCP_REDIRECT_URI, &[]), &cookie)
+        .await;
+    assert_eq!(pending.status, StatusCode::OK);
+    assert_eq!(site.register(body).await.status, StatusCode::CREATED);
+    assert_eq!(site.count("oauth_clients").await, 1000);
+    let survived = format!("oauth_clients WHERE client_id = '{first}'");
+    assert_eq!(site.count(&survived).await, 1);
+}
+
+impl Site {
+    /// Registers from `address`, seen through a trusted proxy.
+    async fn register_from(&self, address: u32) -> Reply {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", Ipv4Addr::from(address).to_string())
+            .body(Body::from(
+                json!({"redirect_uris": [MCP_REDIRECT_URI]}).to_string(),
+            ))
+            .expect("the request builds");
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 1));
+        let _ = request.extensions_mut().insert(ConnectInfo(proxy));
+        send(&self.app, request).await
+    }
+}
+
+#[tokio::test]
+async fn registrations_are_limited_across_all_addresses() {
+    let site = site_with(&[
+        ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ])
+    .await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    for address in 1..=100 {
+        let reply = site.register_from(address).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{address}");
+    }
+    let refused = site.register_from(101).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.header("retry-after").as_deref(), Some("6"));
+    let metadata = site.get(&query(CIMD_ID, CIMD_REDIRECT, &[]), &cookie).await;
+    assert_eq!(metadata.status, StatusCode::OK, "{}", metadata.text());
+    site.clock.advance(Duration::seconds(6));
+    assert_eq!(site.register_from(101).await.status, StatusCode::CREATED);
 }
 
 /// The statuses of requests sent at once.
@@ -1280,16 +1353,50 @@ async fn racing_exchanges_of_one_code_leave_no_grant() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn racing_refreshes_of_one_token_leave_no_grant() {
+async fn racing_refreshes_of_one_token_issue_once_and_keep_the_grant() {
     let site = site().await;
     let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let mut held = site.connected(&cookie).await;
     for _ in 0..5 {
-        let held = site.connected(&cookie).await;
         let replies: [Reply; 2] =
             tokio::join!(site.refresh(&held, &[]), site.refresh(&held, &[])).into();
         assert_eq!(successes(&replies), 1);
-        assert_eq!(site.count("oauth_grants").await, 0, "reuse revokes");
+        let (won, lost): (Vec<_>, Vec<_>) = replies
+            .iter()
+            .partition(|reply| reply.status == StatusCode::OK);
+        assert_refused(lost[0], "invalid_grant");
+        assert!(lost[0].json().get("access_token").is_none());
+        held = tokens(won[0], &held.client_id);
+        assert_eq!(site.mcp_status(&held.access).await, StatusCode::OK);
     }
+    assert_eq!(site.count("oauth_grants").await, 1);
+}
+
+#[tokio::test]
+async fn a_spent_refresh_token_is_tolerated_only_briefly_and_only_the_previous_one() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let first = site.connected(&cookie).await;
+    let second = tokens(&site.refresh(&first, &[]).await, &first.client_id);
+    site.clock.advance(Duration::seconds(9));
+    assert_refused(&site.refresh(&first, &[]).await, "invalid_grant");
+    assert_eq!(site.mcp_status(&second.access).await, StatusCode::OK);
+    site.clock.advance(Duration::seconds(1));
+    assert_refused(&site.refresh(&first, &[]).await, "invalid_grant");
+    assert_eq!(
+        site.mcp_status(&second.access).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A token two rotations old ends the grant at once.
+    let first = site.connected(&cookie).await;
+    let second = tokens(&site.refresh(&first, &[]).await, &first.client_id);
+    let third = tokens(&site.refresh(&second, &[]).await, &first.client_id);
+    assert_refused(&site.refresh(&first, &[]).await, "invalid_grant");
+    assert_eq!(
+        site.mcp_status(&third.access).await,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1404,4 +1511,206 @@ async fn the_entry_that_ends_grants_says_how_many() {
         0,
         "no entry for each grant"
     );
+}
+
+#[tokio::test]
+async fn refreshes_of_one_grant_are_limited_without_ending_it() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let mut held = site.connected(&cookie).await;
+    for _ in 0..30 {
+        held = tokens(&site.refresh(&held, &[]).await, &held.client_id);
+    }
+    let refused = site.refresh(&held, &[]).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.header("retry-after").as_deref(), Some("3600"));
+    assert_eq!(site.mcp_status(&held.access).await, StatusCode::OK);
+    site.clock.advance(Duration::hours(1));
+    held = tokens(&site.refresh(&held, &[]).await, &held.client_id);
+
+    // And 200 a day, however they are spread.
+    site.run(
+        "INSERT INTO oauth_tokens (secret_hash, grant_id, kind, read_only, expires_at, used_at) \
+         SELECT 'spent' || n, id, 'refresh', FALSE, TIMESTAMPTZ '2026-09-01 00:00+00', \
+                TIMESTAMPTZ '2026-07-21 11:00+00' FROM oauth_grants, generate_series(1, 169) AS n",
+    )
+    .await;
+    site.clock.advance(Duration::hours(2));
+    let refused = site.refresh(&held, &[]).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    site.clock.advance(Duration::hours(24));
+    let _ = tokens(&site.refresh(&held, &[]).await, &held.client_id);
+}
+
+#[tokio::test]
+async fn maintenance_drains_more_oauth_rows_than_one_batch() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let _ = site.connected(&cookie).await;
+    site.run(
+        "INSERT INTO oauth_tokens (secret_hash, grant_id, kind, read_only, expires_at) \
+         SELECT 'old' || n, id, 'access', FALSE, TIMESTAMPTZ '2026-07-01 00:00+00' \
+           FROM oauth_grants, generate_series(1, 25) AS n",
+    )
+    .await;
+    let settings = settings(&[("FLAKERADAR_PRUNE_BATCH", "10")]);
+    let monotonic = flakeradar_db::clock::SystemMonotonic::default();
+    let totals = flakeradar_db::retention::run_prune(
+        site.db.connection(),
+        &settings.retention(),
+        &settings.processing(Arc::new(site.clock.clone())),
+        &monotonic,
+    )
+    .await
+    .expect("maintenance runs");
+    assert_eq!(totals.oauth_tokens, 25);
+    assert_eq!(site.count("oauth_tokens").await, 2);
+}
+
+#[tokio::test]
+async fn an_approved_client_is_deleted_a_month_after_its_last_grant_and_request() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let kept = site.connected(&cookie).await;
+    let gone = site.connected(&cookie).await;
+    let revoked = site
+        .form(
+            "/oauth/revoke",
+            &[("token", &gone.refresh), ("client_id", &gone.client_id)],
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    site.clock.advance(Duration::days(29));
+    let _ = tokens(&site.refresh(&kept, &[]).await, &kept.client_id);
+    site.prune().await;
+    assert_eq!(site.count("oauth_clients").await, 2);
+    site.clock.advance(Duration::days(1));
+    site.prune().await;
+    let left = format!("oauth_clients WHERE client_id = '{}'", kept.client_id);
+    assert_eq!(site.count("oauth_clients").await, 1);
+    assert_eq!(site.count(&left).await, 1);
+}
+
+#[tokio::test]
+async fn a_second_factor_reset_ends_the_users_grants() {
+    let site = site().await;
+    let (_, admin) = site.user("root", AccessLevel::Admin, &[]).await;
+    let (user_id, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let held = site.connected(&cookie).await;
+    let path = format!("/api/admin/users/{user_id}/totp/reset");
+    let reply = site.write(Method::POST, &path, &admin, json!({})).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(
+        site.mcp_status(&held.access).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_refused(&site.refresh(&held, &[]).await, "invalid_grant");
+    let entry = format!(
+        "audit_events WHERE action = 'totp.disable' AND target = '{user_id}' \
+         AND detail->>'mcp_grants_ended' = '1'"
+    );
+    assert_eq!(site.count(&entry).await, 1);
+}
+
+#[tokio::test]
+async fn refusals_are_audited_once_a_minute_per_address_and_reason() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let code = site.code(&cookie, &client_id).await;
+    let held = tokens(&site.exchange(&client_id, &code, &[]).await, &client_id);
+    let rows = |action: &str, reason: &str, suppressed: u8| {
+        format!(
+            "audit_events WHERE action = '{action}' AND outcome = 'denied' \
+             AND caller_kind = 'anonymous' AND detail->>'reason' = '{reason}' \
+             AND detail->>'suppressed' = '{suppressed}'"
+        )
+    };
+
+    // No credential at all is how discovery starts, not a refusal.
+    let _ = site.request(Method::POST, "/mcp/", &[], "{}").await;
+    assert_eq!(site.count("audit_events WHERE outcome = 'denied'").await, 0);
+
+    for _ in 0..3 {
+        assert_eq!(
+            site.mcp_status("not-a-token").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(site.count(&rows("read.mcp", "invalid_token", 2)).await, 1);
+    site.clock.advance(Duration::minutes(1));
+    let _ = site.mcp_status("not-a-token").await;
+    assert_eq!(site.count(&rows("read.mcp", "invalid_token", 0)).await, 1);
+
+    // A replayed code, a garbage refresh token and a malformed request.
+    assert_refused(
+        &site.exchange(&client_id, &code, &[]).await,
+        "invalid_grant",
+    );
+    let garbage = Tokens {
+        refresh: "not-a-token".to_owned(),
+        ..held.clone()
+    };
+    assert_refused(&site.refresh(&garbage, &[]).await, "invalid_grant");
+    assert_eq!(site.count(&rows("mcp.token", "invalid_grant", 1)).await, 1);
+    let _ = site
+        .form("/oauth/token", &[("grant_type", "password")])
+        .await;
+    assert_eq!(
+        site.count(&rows("mcp.token", "unsupported_grant_type", 0))
+            .await,
+        1
+    );
+    let leaked = format!(
+        "audit_events WHERE concat_ws(' ', target, caller_name, detail::text) \
+         ~ '(not-a-token|{code}|{}|{})'",
+        held.access, held.refresh
+    );
+    assert_eq!(site.count(&leaked).await, 0);
+}
+
+#[tokio::test]
+async fn control_characters_are_refused_and_never_a_server_error() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    for change in [
+        ("state", "a\0b"),
+        ("state", "a\nb"),
+        ("client_id", "mcpc_\0"),
+        ("redirect_uri", "http://127.0.0.1:1/callback\0"),
+        ("scope", "mcp:read\0"),
+    ] {
+        let reply = site
+            .get(&query(&client_id, MCP_REDIRECT_URI, &[change]), &cookie)
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{change:?}");
+    }
+    let held = site.connected(&cookie).await;
+    let odd = Tokens {
+        client_id: "mcpc_\0".to_owned(),
+        ..held.clone()
+    };
+    assert_refused(&site.refresh(&odd, &[]).await, "invalid_request");
+    let reply = site
+        .form("/oauth/revoke", &[("token", "t"), ("client_id", "a\0")])
+        .await;
+    assert_refused(&reply, "invalid_request");
+    for body in [
+        json!({"redirect_uris": ["https://a.example/cb\0"]}),
+        json!({"redirect_uris": [MCP_REDIRECT_URI], "client_uri": "https://a.example/\0"}),
+    ] {
+        let reply = site.register(body.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+    }
 }

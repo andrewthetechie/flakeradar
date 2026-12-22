@@ -187,6 +187,7 @@ async fn authenticate(
         .await
         .map_err(|error| Box::new(internal(&error).into_response()))?;
     let Some(access) = found.filter(|access| !access.disabled) else {
+        oauth::record_refusal(state, "read.mcp", "invalid_token", client_ip).await;
         return Err(Box::new(unauthorized(Some(&issuer), true)));
     };
     // A grant never lets a client administer, whatever its User may do.

@@ -2,14 +2,18 @@
 //! redirect URI rules and the client metadata fetch.
 
 pub mod address;
+pub mod limit;
 pub mod metadata;
 pub mod redirect;
 
 // Rust guideline compliant 2026-07-21
 
+use flakeradar_db::oauth as store;
 use reqwest::Url;
 
+use crate::app::AppState;
 use crate::login_guard::LoginGuard;
+use crate::oauth::limit::RegistrationLimit;
 use crate::oauth::metadata::MetadataClient;
 use crate::settings::Settings;
 
@@ -26,6 +30,23 @@ pub struct OAuthServices {
     pub metadata: MetadataClient,
     /// The per-address limit on `/oauth/register`.
     pub registrations: LoginGuard,
+    /// The limit on `/oauth/register` across all addresses.
+    pub all_registrations: RegistrationLimit,
+}
+
+/// Records a refused token request or Bearer token, at most once a minute for
+/// each address and reason. A failure to record is logged, and the refusal that
+/// is being answered stands.
+pub(crate) async fn record_refusal(state: &AppState, action: &str, reason: &str, ip: Option<&str>) {
+    let now = state.clock().now();
+    if let Err(error) = store::record_refusal(state.pool(), action, reason, ip, now).await {
+        tracing::warn!(
+            name: "oauth.audit_refusal.failed",
+            action,
+            error = %error,
+            "a refused request could not be recorded",
+        );
+    }
 }
 
 /// The issuer this instance is, when `FLAKERADAR_PUBLIC_URL` can be one.

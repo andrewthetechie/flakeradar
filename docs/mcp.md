@@ -51,13 +51,22 @@ These actions end a sign-in:
 - You disconnect the client.
 - The user's password changes or is reset.
 - An admin disables or deletes the user.
+- An admin, or `flakeradar admin reset-password --clear-2fa`, resets the user's
+  2FA.
 
 A client must also sign in again after 30 days without use, or after
 `FLAKERADAR_PUBLIC_URL` changes.
 
 The Audit log records each approval and disconnection. Each entry for a client's
-action names the client. A password change or reset, a disable and a delete
-record the number of ended sign-ins in `mcp_grants_ended`.
+action names the client. A password change or reset, a disable, a delete and a
+2FA reset record the number of ended sign-ins in `mcp_grants_ended`.
+
+Ending a session does not disconnect a client. If someone else used your
+session, check the connected clients on your account page too.
+
+The Audit log also records refused token requests (`mcp.token`) and refused
+access tokens (`read.mcp`). One entry covers an address and a reason for one
+minute. Its `suppressed` field counts the further refusals.
 
 ## Connect an MCP client
 
@@ -142,7 +151,16 @@ these conditions:
   `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to stop these requests.
 - Anyone who can reach the server can register a client. A registration gives no
   access until a user approves it. FlakeRadar deletes an unused registration
-  after 24 hours.
+  after 24 hours, and an approved one 30 days after its last use.
+- FlakeRadar limits registrations for each address and for all addresses
+  together. It keeps at most 1,000 unused registrations. When all of them are
+  less than one hour old, registration answers `503` with `Retry-After`. Clients
+  that use a metadata document do not register, so a flood does not stop them.
+- One sign-in can renew its token 30 times an hour and 200 times a day. Over
+  that, the server answers `429` with `Retry-After`.
+- A client that uses a refresh token a second time loses its sign-in. The one
+  exception is the 10 seconds after the first use, when the second request is
+  only refused.
 - The client chooses the name on the approval page. Check the redirect address
   too.
 - Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES`, or all clients share
