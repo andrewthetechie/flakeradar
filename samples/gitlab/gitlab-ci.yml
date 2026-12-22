@@ -76,6 +76,10 @@ flakeradar:report:
 #         --data-urlencode "default_branch=$CI_DEFAULT_BRANCH" \
 #         "http://query.invalid/" 2>/dev/null || true)
 #       QUERY=${QUERY#'http://query.invalid/?'}
+#       HEADER=$(mktemp)
+#       chmod 600 "$HEADER"
+#       trap 'rm -f "$HEADER"' EXIT
+#       printf 'X-API-Key: %s\n' "$FLAKERADAR_TOKEN" > "$HEADER"
 #       curl --fail-with-body -sS --retry 5 --retry-all-errors --retry-delay 2 -X POST \
 #         "$FLAKERADAR_URL/api/ingest?$QUERY" \
-#         -H "X-API-Key: $FLAKERADAR_TOKEN" -H "Content-Type: application/xml" --data-binary @junit.xml
+#         -H "@$HEADER" -H "Content-Type: application/xml" --data-binary @junit.xml

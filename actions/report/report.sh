@@ -102,8 +102,13 @@ if [ "$count" -eq 0 ]; then
 fi
 
 # --- Upload each matched file as its own Report. ---
+# The token goes in a private header file, never in curl's arguments.
+header_file="$(mktemp)"
+chmod 600 "$header_file"
+printf 'X-API-Key: %s\n' "${FR_TOKEN}" > "$header_file"
 resp_file="$(mktemp)"
-trap 'rm -f "$resp_file"' EXIT
+chmod 600 "$resp_file"
+trap 'rm -f "$resp_file" "$header_file"' EXIT
 ids=""
 last_code="000"
 last_detail=""
@@ -130,7 +135,7 @@ upload_file() {                      # $1: the file to POST
   last_code=$(curl --fail-with-body -sS -o "$resp_file" -w '%{http_code}' \
     --retry 5 --retry-all-errors --retry-delay 2 -X POST \
     "${FR_URL%/}/api/ingest?${query}" \
-    -H "X-API-Key: ${FR_TOKEN}" \
+    -H "@${header_file}" \
     -H "Content-Type: application/xml" \
     --data-binary "@${file}" 2>/dev/null)
   [ -n "$last_code" ] || last_code="000"

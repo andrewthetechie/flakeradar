@@ -376,7 +376,9 @@ jobs:
         # bootstrap creates the first admin and mints the one API token these
         # steps use. The admin password file is in $RUNNER_TEMP and is never
         # printed or uploaded. The token secret is masked and left in
-        # $GITHUB_ENV for the steps below. The server keeps running.
+        # $GITHUB_ENV for the steps below; curl reads it from a private header
+        # file in $RUNNER_TEMP, never from its arguments. The server keeps
+        # running.
         run: |
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
           secret=$(scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
@@ -386,6 +388,9 @@ jobs:
             --token-name ci --access write --all-repos)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
+          header="$RUNNER_TEMP/flakeradar-api-header.txt"
+          (umask 077; printf 'X-API-Key: %s\n' "$secret" > "$header")
+          echo "FR_API_HEADER=$header" >> "$GITHUB_ENV"
           curl -fsS http://127.0.0.1:8000/api/health/ready
 
       - name: Run the report action on both fixtures
@@ -410,7 +415,7 @@ jobs:
           IFS=, read -r first second <<< "$ids"
           for id in "$first" "$second"; do
             for i in $(seq 1 60); do
-              body=$(curl -fsS -H "X-API-Key: $FR_TOKEN_SECRET" \
+              body=$(curl -fsS -H "@$FR_API_HEADER" \
                 "http://127.0.0.1:8000/api/reports/$id")
               status=$(printf '%s' "$body" | jq -r .status)
               [ "$status" = "pending" ] || break
@@ -460,7 +465,7 @@ jobs:
             echo "::error::a pattern that matches nothing reported report_ids='$ids'"
             exit 1
           fi
-          after=$(curl -fsS -H "X-API-Key: $FR_TOKEN_SECRET" \
+          after=$(curl -fsS -H "@$FR_API_HEADER" \
             "http://127.0.0.1:8000/api/reports?limit=200" | jq 'length')
           if [ "$after" -ne 2 ]; then
             echo "::error::expected the two fixture Reports and nothing else, got $after"
@@ -647,6 +652,9 @@ jobs:
             --token-name ci --access write --all-repos)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
+          header="$RUNNER_TEMP/flakeradar-api-header.txt"
+          (umask 077; printf 'X-API-Key: %s\n' "$secret" > "$header")
+          echo "FR_API_HEADER=$header" >> "$GITHUB_ENV"
           curl -fsS "$FLAKERADAR_URL/api/health/ready"
 
       - name: The GitLab reporter's payload is accepted by the real endpoint
@@ -679,8 +687,8 @@ jobs:
 
       - name: The demo history is visible through the read APIs
         run: |
-          python samples/simulate_ci.py "$FLAKERADAR_URL" "$FR_TOKEN_SECRET"
-          key=(-H "X-API-Key: $FR_TOKEN_SECRET")
+          FLAKERADAR_TOKEN="$FR_TOKEN_SECRET" python samples/simulate_ci.py "$FLAKERADAR_URL"
+          key=(-H "@$FR_API_HEADER")
           tests=$(curl -fsS "${key[@]}" "$FLAKERADAR_URL/api/tests?repo=demo%2Fshop&include_stable=true")
           jobs=$(curl -fsS "${key[@]}" "$FLAKERADAR_URL/api/jobs?repo=demo%2Fshop&include_stable=true")
           [ "$(printf '%s' "$tests" | jq -r .total)" -eq 10 ] || { echo "::error::expected 10 demo Tests: $tests"; exit 1; }

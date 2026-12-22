@@ -1,6 +1,6 @@
 """Replay a realistic CI history into a running FlakeRadar instance.
 
-Usage:  python samples/simulate_ci.py [base_url] [token]
+Usage:  FLAKERADAR_TOKEN=<token> python samples/simulate_ci.py [base_url]
 Defaults: http://localhost:8000  /  no token
 
 Simulates 14 CI runs of one Repo with two Projects and a CI pipeline:
@@ -23,6 +23,7 @@ unexplained and it should score higher (flakier) than backend.
 
 Reports are queued (202); the script waits until every Report is processed.
 """
+import os
 import random
 import sys
 import time
@@ -31,9 +32,10 @@ import httpx
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
 # An API token with write access, created on the server on /admin/tokens or
-# with scripts/bootstrap-auth.sh. The script sends it on every request, reads
+# with scripts/bootstrap-auth.sh. The script reads it from FLAKERADAR_TOKEN, so
+# it never appears in a process argument, and sends it on every request, reads
 # included.
-TOKEN = sys.argv[2] if len(sys.argv) > 2 else ""
+TOKEN = os.environ.get("FLAKERADAR_TOKEN", "")
 REPO = "demo/shop"
 PIPELINE = ".github/workflows/ci.yml"
 

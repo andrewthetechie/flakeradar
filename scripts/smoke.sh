@@ -128,12 +128,16 @@ secret="$("$script_dir/bootstrap-auth.sh" --base-url "$base_url" \
   --token-name smoke --access write --all-repos)" || died "bootstrap-auth.sh failed"
 [ -n "$secret" ] || died "bootstrap-auth.sh returned no token secret"
 note "authentication bootstrapped (admin created, token minted)"
+api_header="$workdir/api-header.txt"
+(umask 077; printf 'X-API-Key: %s\n' "$secret" > "$api_header")
+bearer_header="$workdir/bearer-header.txt"
+(umask 077; printf 'Authorization: Bearer %s\n' "$secret" > "$bearer_header")
 
 # 3. Upload one JUnit Report, the way actions/report/report.sh does: an API
 #    token with write access, sent as X-API-Key.
 upload="$(curl --fail-with-body -sS --max-time 30 -X POST \
   "$base_url/api/ingest?repo=smoke/alpha&project=default&commit_sha=smoke-sha&branch=main&default_branch=main&ci_run_id=smoke-run-1&ci_job_id=smoke-job" \
-  -H "X-API-Key: $secret" \
+  -H "@$api_header" \
   -H "Content-Type: application/xml" \
   --data-binary "@$fixture")" || died "POST /api/ingest failed"
 report_id="$(printf '%s' "$upload" | sed -n 's/.*"report_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
@@ -148,7 +152,7 @@ note "queued Report $report_id"
 status=""
 for _ in $(seq 1 60); do
   kill -0 "$pid" 2>/dev/null || died "the binary exited while a Report was pending"
-  body="$(curl -sS --max-time 5 -H "X-API-Key: $secret" \
+  body="$(curl -sS --max-time 5 -H "@$api_header" \
     "$base_url/api/reports/$report_id" || true)"
   status="$(printf '%s' "$body" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
   case "$status" in
@@ -168,7 +172,7 @@ unauth_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
 [ "$unauth_code" = "401" ] || died "an unauthenticated read answered $unauth_code, not 401"
 note "an unauthenticated read is refused (401)"
 tests="$(fetch "$base_url/api/tests?repo=smoke/alpha&include_stable=true" \
-  -H "X-API-Key: $secret")"
+  -H "@$api_header")"
 for name in test_cart_total_sums_line_items test_refund_requires_an_order; do
   case "$tests" in
     *"$name"*) ;;
@@ -210,7 +214,7 @@ cat >"$workdir/tools-list.json" <<EOF
 {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"$PROTOCOL_VERSION","io.modelcontextprotocol/clientCapabilities":{}}}}
 EOF
 mcp_code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -X POST "$base_url/mcp/" \
-  -H "Authorization: Bearer $secret" \
+  -H "@$bearer_header" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "MCP-Protocol-Version: $PROTOCOL_VERSION" \
@@ -256,9 +260,10 @@ issued="$(fetch -X POST "$base_url/oauth/token" \
 access_token="$(printf '%s' "$issued" | json_text access_token)"
 [ -n "$access_token" ] || died "the code exchange answered no access token"
 note "an MCP client signed in"
+(umask 077; printf 'Authorization: Bearer %s\n' "$access_token" > "$bearer_header")
 
 tools="$(curl --fail-with-body -sS --max-time 15 -X POST "$base_url/mcp/" \
-  -H "Authorization: Bearer $access_token" \
+  -H "@$bearer_header" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "MCP-Protocol-Version: $PROTOCOL_VERSION" \

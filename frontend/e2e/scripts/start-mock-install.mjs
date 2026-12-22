@@ -71,8 +71,12 @@ function requireInstall() {
 }
 
 /** Run one program to completion; its stdout comes back trimmed. */
-function run(program, args, { print = false } = {}) {
-  const result = spawnSync(program, args, { encoding: "utf8", stdio: print ? "inherit" : "pipe" });
+function run(program, args, { print = false, env } = {}) {
+  const result = spawnSync(program, args, {
+    encoding: "utf8",
+    stdio: print ? "inherit" : "pipe",
+    env: env ? { ...process.env, ...env } : process.env,
+  });
   if (result.error) throw new Error(`${program}: ${result.error.message}`);
   if (result.status !== 0) {
     throw new Error(`${program} ${args.join(" ")} exited ${result.status}: ${result.stderr ?? ""}`);
@@ -319,11 +323,11 @@ export default async function startMockInstall() {
       );
     }
     // 14 CI runs of demo/shop: 43 Reports, then the worker drains the queue.
-    run("python3", [
-      join(ROOT, "samples", "simulate_ci.py"),
-      `http://${HOST}:${PORT}`,
-      token,
-    ]);
+    run(
+      "python3",
+      [join(ROOT, "samples", "simulate_ci.py"), `http://${HOST}:${PORT}`],
+      { env: { FLAKERADAR_TOKEN: token } },
+    );
     await waitFor(() => seeded(token), `the seed to show 10 Tests of ${REPO} with an empty queue`);
     // The specs meet an install with no Users and already-seeded data.
     clearUsers();

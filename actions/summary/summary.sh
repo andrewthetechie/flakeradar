@@ -121,8 +121,13 @@ http_request() {
 }
 
 # --- Poll until this attempt's reports are processed, or the timeout ends. ---
+# The token goes in a private header file, never in curl's arguments.
+header_file="$(mktemp)"
+chmod 600 "$header_file"
+printf 'X-API-Key: %s\n' "${FR_TOKEN}" > "$header_file"
 resp_file="$(mktemp)"
-trap 'rm -f "$resp_file"' EXIT
+chmod 600 "$resp_file"
+trap 'rm -f "$resp_file" "$header_file"' EXIT
 deadline=$(( $(date +%s) + FR_TIMEOUT ))
 poll_interval="$FR_POLL_INTERVAL"
 saw_response=false                        # a 200 that had a pending>0 count
@@ -132,7 +137,7 @@ timeout_line="**FlakeRadar:** timed out after ${FR_TIMEOUT}s waiting for this CI
 while :; do
   now=$(date +%s)
   http_code=$(http_request "$resp_file" \
-    -H "X-API-Key: ${FR_TOKEN}" \
+    -H "@${header_file}" \
     "$endpoint?repo=${enc_repo}&ci_run_attempt=${FR_ATTEMPT}")
 
   if [ "$http_code" = "200" ]; then
@@ -218,13 +223,17 @@ if [ -n "$comment_pr" ] && [ -n "$comment_repo" ]; then
   comment_body="${marker}
 ${markdown}"
   api_url="${GITHUB_API_URL:-https://api.github.com}"
+  gh_header_file="$(mktemp)"
+  chmod 600 "$gh_header_file"
+  printf 'Authorization: Bearer %s\n' "${FR_GITHUB_TOKEN}" > "$gh_header_file"
   gh_headers=(
-    -H "Authorization: Bearer ${FR_GITHUB_TOKEN}"
+    -H "@${gh_header_file}"
     -H "Accept: application/vnd.github+json"
     -H "X-GitHub-Api-Version: 2022-11-28"
   )
   comment_file="$(mktemp)"
-  trap 'rm -f "$resp_file" "$comment_file"' EXIT
+  chmod 600 "$comment_file"
+  trap 'rm -f "$resp_file" "$header_file" "$comment_file" "$gh_header_file"' EXIT
 
   # Find our earlier comment: list page by page until a page holds fewer than
   # 100 comments, and take the first comment whose body starts with the marker.
