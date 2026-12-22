@@ -262,7 +262,11 @@ impl Site {
     }
 
     async fn login(&self, name: &str) -> String {
-        let body = json!({"username": name, "password": MCP_PASSWORD}).to_string();
+        self.login_with(name, MCP_PASSWORD).await
+    }
+
+    async fn login_with(&self, name: &str, password: &str) -> String {
+        let body = json!({"username": name, "password": password}).to_string();
         let headers = [("content-type", "application/json")];
         let reply = self
             .request(Method::POST, "/api/auth/login", &headers, body)
@@ -1559,7 +1563,8 @@ async fn the_entry_that_ends_grants_says_how_many() {
     let client_id = site.client().await;
     // An approval whose code is not exchanged yet counts.
     let _ = site.code(&cookie, &client_id).await;
-    let body = json!({"current_password": MCP_PASSWORD, "new_password": MCP_PASSWORD});
+    let changed_password = "battery-staple-2!";
+    let body = json!({"current_password": MCP_PASSWORD, "new_password": changed_password});
     let changed = site
         .write(Method::POST, "/api/account/password", &cookie, body)
         .await;
@@ -1567,7 +1572,9 @@ async fn the_entry_that_ends_grants_says_how_many() {
     assert_eq!(site.count(&ended("password.change", 2)).await, 1);
 
     let user = format!("/api/admin/users/{user_id}");
-    let _ = site.connected(&site.login("ada").await).await;
+    let _ = site
+        .connected(&site.login_with("ada", changed_password).await)
+        .await;
     let body = json!({"new_password": MCP_PASSWORD});
     let path = format!("{user}/password");
     let reply = site.write(Method::POST, &path, &admin, body).await;
