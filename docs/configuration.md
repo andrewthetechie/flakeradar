@@ -40,7 +40,8 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `GITHUB_REOPEN_DAYS` | `30` | How many days a completed close is remembered: a flake within the window reopens the issue with a comment instead of filing a new one. `0` disables reopening. |
 | `WEBHOOK_URLS` | empty (disabled) | Comma-separated URLs that get [notifications](notifications.md). |
 | `WEBHOOK_FORMAT` | `json` | `json` posts a list of event objects. `slack` posts `{"text": ...}` with one line for each event. |
-| `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. |
+| `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. [MCP sign-in](mcp.md) needs it: an `https://` URL, or `http://` on `localhost`, with no path. |
+| `OAUTH_CLIENT_METADATA` | `true` | Whether [MCP sign-in](mcp.md) fetches a client's metadata document from the URL the client names as its `client_id`. `false` leaves only dynamic registration. Clients that are already connected stay connected. |
 | `TRUSTED_PROXIES` | empty | A comma-separated list of IP addresses or CIDR ranges whose `X-Forwarded-For` header is trusted for the client IP in sessions and the Audit log. Empty trusts no proxy, so the socket peer is the client. |
 | `TOTP_KEY` | empty (2FA not offered) | The key that encrypts two-factor secrets: 32 bytes in base64, for example from `openssl rand -base64 32`. See [Two-factor key](#two-factor-key). |
 | `TOTP_KEY_FILE` | empty | A file that holds `TOTP_KEY`. Setting both stops the start-up. |

@@ -25,6 +25,7 @@ use crate::gate::Gate;
 use crate::github::Api;
 use crate::middleware::{cors_layer, report_arrival, request_log_layer};
 use crate::password::Passwords;
+use crate::oauth::{OAuthServices, metadata::MetadataClient};
 use crate::routes;
 use crate::settings::Settings;
 use crate::signin::SignInServices;
@@ -66,6 +67,7 @@ pub struct AppState {
     clock: SharedClock,
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
+    oauth: Arc<OAuthServices>,
 }
 
 impl AppState {
@@ -92,6 +94,7 @@ impl AppState {
             clock: Arc::new(SystemClock),
             request_signal: None,
             signin: Arc::default(),
+            oauth: Arc::default(),
         })
     }
 
@@ -133,6 +136,23 @@ impl AppState {
     #[must_use]
     pub fn signin(&self) -> &SignInServices {
         &self.signin
+    }
+
+    /// Replaces the client that fetches client metadata documents, so a test
+    /// can answer them.
+    #[must_use]
+    pub fn with_metadata_client(mut self, metadata: MetadataClient) -> Self {
+        self.oauth = Arc::new(OAuthServices {
+            metadata,
+            ..OAuthServices::default()
+        });
+        self
+    }
+
+    /// The metadata fetch and the registration limit of MCP sign-in.
+    #[must_use]
+    pub fn oauth(&self) -> &OAuthServices {
+        &self.oauth
     }
 
     /// The clock every handler reads the current instant from.

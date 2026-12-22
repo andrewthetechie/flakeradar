@@ -65,7 +65,10 @@ pub use junit::make_junit;
 #[doc(inline)]
 pub use links::{IssueLink, Stamp, clear_note, link_of, link_table, stamp, stamp_link, stamp_note};
 #[doc(inline)]
-pub use mcp::{MCP_PROTOCOL, mcp_call, mcp_meta, mcp_post};
+pub use mcp::{
+    MCP_CHALLENGE, MCP_PASSWORD, MCP_PROTOCOL, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER,
+    McpSignIn, mcp_call, mcp_meta, mcp_post, mcp_sign_in,
+};
 #[doc(inline)]
 pub use monotonic::ScriptedMonotonic;
 #[doc(inline)]

@@ -43,6 +43,7 @@ const VARIABLES: &[&str] = &[
     "INFRA_MIN_TESTS",
     "MAX_REPORT_RETRIES",
     "NEW_TEST_DAYS",
+    "OAUTH_CLIENT_METADATA",
     "PORT",
     "PRUNE_BATCH",
     "PRUNE_INTERVAL_SECONDS",
@@ -145,6 +146,7 @@ fn every_setting_defaults_to_the_documented_value() {
     assert_eq!(settings.github_reopen_days, 30);
     assert_eq!(settings.public_url, "");
     assert_eq!(settings.trusted_proxies, "");
+    assert!(settings.oauth_client_metadata);
     assert_eq!(settings.audit_retention_days, 90);
     assert_eq!(settings.flake_threshold, 0.30);
     assert_eq!(settings.recover_threshold, 0.20);
@@ -188,6 +190,7 @@ fn every_setting_can_be_set_from_its_variable() {
         ("FLAKERADAR_GITHUB_REOPEN_DAYS", "7"),
         ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
         ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8"),
+        ("FLAKERADAR_OAUTH_CLIENT_METADATA", "false"),
         ("FLAKERADAR_AUDIT_RETENTION_DAYS", "30"),
         ("FLAKERADAR_FLAKE_THRESHOLD", "0.5"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "0.1"),
@@ -241,6 +244,7 @@ fn every_setting_can_be_set_from_its_variable() {
     assert_eq!(settings.github_reopen_days, 7);
     assert_eq!(settings.public_url, "https://flake.example.com");
     assert_eq!(settings.trusted_proxies, "127.0.0.1,10.0.0.0/8");
+    assert!(!settings.oauth_client_metadata);
     assert_eq!(settings.audit_retention_days, 30);
     assert_eq!(settings.flake_threshold, 0.5);
     assert_eq!(settings.recover_threshold, 0.1);

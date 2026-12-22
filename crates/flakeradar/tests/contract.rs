@@ -33,16 +33,15 @@ use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::http::StatusCode;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    MCP_PROTOCOL, RECORD_VARIABLE, TestDb, app, assert_snapshot, mcp_call,
+    MCP_PROTOCOL, MCP_PUBLIC_URL, RECORD_VARIABLE, TestDb, app, assert_snapshot, mcp_call,
+    mcp_sign_in,
 };
 use serde_json::{Value, json};
 
 /// What a snapshot holds where the live answer holds the release version.
 const VERSION_PLACEHOLDER: &str = "<version>";
-
-/// The token the MCP requests present.
-const TOKEN: &str = "contract-test-token";
 
 /// The path of `relative`, which is relative to this crate's directory.
 fn crate_path(relative: &str) -> PathBuf {
@@ -70,8 +69,8 @@ fn initialize_params() -> Value {
 /// The JSON-RPC `result` a server built for the occasion answers to `method`.
 async fn mcp_result(method: &str, params: Value) -> Value {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
-    mcp_result_from(&app, method, params).await
+    let (app, token) = signed_in(&db).await;
+    mcp_result_from(&app, &token, method, params).await
 }
 
 /// The JSON-RPC `result` the server `app` answers to `method`.
@@ -79,14 +78,21 @@ async fn mcp_result(method: &str, params: Value) -> Value {
 /// A caller that sends several requests builds one app, and so one database,
 /// once: the answers then come from one server rather than from a fresh one each
 /// time, which is what a client holding a session sees.
-async fn mcp_result_from(app: &Router, method: &str, params: Value) -> Value {
-    let reply = mcp_call(app, TOKEN, method, None, params).await;
+async fn mcp_result_from(app: &Router, token: &str, method: &str, params: Value) -> Value {
+    let reply = mcp_call(app, token, method, None, params).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     reply
         .json()
         .get("result")
         .cloned()
         .unwrap_or_else(|| panic!("{method} answered no result: {}", reply.text()))
+}
+
+/// An app with an MCP client signed in to it, and that client's access token.
+async fn signed_in(db: &TestDb) -> (Router, String) {
+    let app = app(db, &[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)]);
+    let signed = mcp_sign_in(&app, db, "agent", AccessLevel::Write, &[]).await;
+    (app, signed.access_token)
 }
 
 /// Whether this run rewrites the recorded documents instead of checking them.
@@ -152,7 +158,7 @@ impl Scenario {
 
     /// The answer `app` gives for this scenario, with the release version put
     /// back into its placeholder.
-    async fn capture(self, app: &Router) -> Value {
+    async fn capture(self, app: &Router, token: &str) -> Value {
         match self {
             Self::OpenApiDocument => {
                 let mut document = serde_json::to_value(flakeradar::docs::document())
@@ -161,11 +167,12 @@ impl Scenario {
                 document
             }
             Self::Initialize => {
-                let mut result = mcp_result_from(app, "initialize", initialize_params()).await;
+                let mut result =
+                    mcp_result_from(app, token, "initialize", initialize_params()).await;
                 hide_version(&mut result, "/serverInfo/version");
                 result
             }
-            Self::ToolsList => mcp_result_from(app, "tools/list", json!({})).await,
+            Self::ToolsList => mcp_result_from(app, token, "tools/list", json!({})).await,
         }
     }
 }
@@ -250,12 +257,12 @@ async fn every_scenario_replays_identically() {
     );
 
     let db = TestDb::new().await.expect("a test database is available");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let (app, token) = signed_in(&db).await;
 
     let mut offenders = Vec::new();
     for scenario in Scenario::ALL {
-        let first = scenario.capture(&app).await;
-        let second = scenario.capture(&app).await;
+        let first = scenario.capture(&app, &token).await;
+        let second = scenario.capture(&app, &token).await;
         if first != second {
             offenders.push(format!(
                 "{}: the server answered two identical requests differently",
