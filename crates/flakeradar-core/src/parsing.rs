@@ -1027,7 +1027,7 @@ fn standalone_yes(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("<?xml") else {
         return false;
     };
-    let Some(declaration) = rest.get(..rest.find("?>").unwrap_or_default()) else {
+    let Some((declaration, _)) = rest.split_once("?>") else {
         return false;
     };
     let Some((_, tail)) = declaration.split_once("standalone") else {
@@ -1724,7 +1724,13 @@ fn location(case: Node<'_, '_>, line_base: i64) -> (Option<String>, Option<i64>)
 mod tests {
     use std::collections::HashMap;
 
-    use super::Expansion;
+    use super::{Expansion, standalone_yes};
+
+    #[test]
+    fn a_declaration_that_never_closes_is_not_standalone() {
+        assert!(!standalone_yes(r#"<?xml standalone="yes""#));
+        assert!(standalone_yes(r#"<?xml standalone="yes"?>"#));
+    }
 
     #[test]
     fn a_text_already_past_the_budget_is_not_scanned() {

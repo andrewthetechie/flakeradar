@@ -242,7 +242,7 @@ fn render(snapshot: &Snapshot) -> String {
 /// print in exponent notation.
 fn render_seconds(value: f64) -> String {
     let text = format!("{value}");
-    if value.is_finite() && !text.contains('.') && !text.contains('e') && !text.contains('E') {
+    if value.is_finite() && !text.contains('.') {
         return format!("{text}.0");
     }
     text

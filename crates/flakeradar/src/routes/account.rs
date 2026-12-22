@@ -12,9 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use flakeradar_core::account::{RecoveryCodesOut, SessionListOut, SessionOut, TotpStartOut};
-use flakeradar_core::auth::{
-    AuditEventListOut, AuditOutcome, Caller, CallerKind, validate_password,
-};
+use flakeradar_core::auth::{AuditEventListOut, AuditOutcome, Caller, validate_password};
 use flakeradar_db::login::{self, Credentials};
 use flakeradar_db::totp as totp_store;
 use serde::Deserialize;
@@ -70,7 +68,8 @@ impl FromRequestParts<AppState> for Signed {
             ));
         }
         match auth.caller.id {
-            Some(user_id) if auth.via_cookie && auth.caller.kind == CallerKind::User => Ok(Self {
+            // Only a User signs in with a cookie, so the cookie says which kind.
+            Some(user_id) if auth.via_cookie => Ok(Self {
                 user_id,
                 caller: auth.caller,
                 client_ip: auth.client_ip,

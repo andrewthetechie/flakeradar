@@ -1783,3 +1783,64 @@ async fn a_state_already_shared_keeps_its_queues() {
     let reply = from(&app, OWNER, Method::GET, "/api/auth/captcha", Value::Null).await;
     assert_eq!(reply.status, StatusCode::OK);
 }
+
+/// Makes the database do what a competing request would, at one exact point:
+/// `event` names the write of the request under test that `body` follows.
+async fn competing(site: &Site, event: &str, body: &str) {
+    let db = site.db.connection();
+    db.execute_unprepared(&format!(
+        "CREATE OR REPLACE FUNCTION competing() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN {body}; RETURN NULL; END $$"
+    ))
+    .await
+    .expect("the function");
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER competing AFTER {event} FOR EACH ROW EXECUTE FUNCTION competing()"
+    ))
+    .await
+    .expect("the trigger");
+}
+
+#[tokio::test]
+async fn a_second_step_overtaken_after_its_checks_makes_no_session() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let (secret, _) = site.enroll(&cookie).await;
+    let db = site.db.connection();
+
+    // The ticket is spent between being read and being consumed.
+    let ticket = site.ticket("ada").await;
+    let spend = "UPDATE login_tickets SET used_at = now() WHERE id = NEW.id";
+    competing(&site, "UPDATE OF attempts ON login_tickets", spend).await;
+    let reply = site
+        .second(json!({"ticket": ticket, "code": site.code(&secret)}))
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "spent ticket");
+    db.execute_unprepared("DROP TRIGGER competing ON login_tickets")
+        .await
+        .expect("dropped");
+
+    // The password changes after the code is claimed: the code was right, so it
+    // does not count against the budget.
+    let ticket = site.ticket("ada").await;
+    let replace = "UPDATE users SET password_hash = 'replaced' WHERE id = NEW.user_id";
+    competing(&site, "UPDATE OF last_step ON user_totp", replace).await;
+    let reply = site
+        .second(json!({"ticket": ticket, "code": site.code(&secret)}))
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "new password");
+    assert_eq!(site.count("totp_failures").await, 0);
+    assert_eq!(site.count("sessions").await, 1, "only the first one");
+}
+
+#[tokio::test]
+async fn a_user_deleted_as_they_sign_in_gets_no_cookie() {
+    let site = site(&[]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let delete = "DELETE FROM users WHERE id = NEW.id";
+    competing(&site, "UPDATE OF last_login_at ON users", delete).await;
+    let reply = site.login("ada", PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+    assert!(reply.header("set-cookie").is_none());
+}
