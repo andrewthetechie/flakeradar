@@ -47,7 +47,7 @@ the MCP server are on `http://localhost:8000`. Compose publishes the port on
 Compose runs two services:
 
 - `db` is PostgreSQL 19, the supported major `.github/postgres-version` states.
-  Its data is in the named volume `flakeradar-pg`.
+  Its data is in the named volume `flakeradar-db`, mounted at `/var/lib/postgresql`.
 - `flakeradar` is the API, the report processor and the built dashboard, in
   one process.
 
