@@ -7,6 +7,9 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv6Addr};
+
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, Scope};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -42,6 +45,27 @@ pub const UNUSED_CLIENTS_MAX: i64 = 1000;
 
 /// Authorization requests one session may have waiting.
 const REQUESTS_PER_SESSION: i64 = 20;
+
+/// How long a new registration is safe from eviction.
+pub const PROTECTED_CLIENT_MINUTES: i64 = 60;
+
+/// How long a registration that was once approved outlives its last approval,
+/// once no grant or request names it.
+pub const IDLE_CLIENT_DAYS: i64 = 30;
+
+/// How long after a rotation the previous refresh token is refused without
+/// ending the grant.
+const REUSE_GRACE_SECONDS: i64 = 10;
+
+/// Rotations one grant may make in an hour. A client renews about once an hour.
+const REFRESHES_PER_HOUR: i64 = 30;
+
+/// Rotations one grant may make in a day, which bounds the spent tokens kept to
+/// recognize a replay: each stays until it would have expired.
+const REFRESHES_PER_DAY: i64 = 200;
+
+/// The advisory lock namespace that keeps one refusal entry per minute.
+const REFUSAL_LOCK_SPACE: i32 = 726_300_004;
 
 /// The advisory lock that keeps [`UNUSED_CLIENTS_MAX`] under concurrency.
 const REGISTRATION_LOCK_KEY: i64 = 726_300_003;
@@ -142,6 +166,8 @@ pub enum Refusal {
     Scope,
     /// The requested resource is not the grant's.
     Target,
+    /// The grant refreshed too often; the seconds to wait.
+    Throttled(u64),
 }
 
 /// What a client presents to exchange a code.
@@ -282,7 +308,77 @@ async fn record(
     .await
 }
 
-/// Stores a new registration, dropping the oldest unused ones over the limit.
+/// Evicts unused registrations until one more fits. Answers the seconds to wait
+/// when too few may be evicted.
+async fn make_room(
+    db: &impl ConnectionTrait,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<u64>, DbError> {
+    let unused = count(
+        db,
+        "SELECT count(*) AS total FROM oauth_clients WHERE used_at IS NULL",
+        Vec::new(),
+    )
+    .await?;
+    let excess = unused - (UNUSED_CLIENTS_MAX - 1);
+    if excess <= 0 {
+        return Ok(None);
+    }
+    let protected = now - Duration::minutes(PROTECTED_CLIENT_MINUTES);
+    let evicted = exec(
+        db,
+        "DELETE FROM oauth_clients WHERE id IN (SELECT c.id FROM oauth_clients c \
+         WHERE c.used_at IS NULL AND c.created_at <= $1 AND NOT EXISTS \
+               (SELECT 1 FROM oauth_requests r WHERE r.client_id = c.client_id AND r.expires_at > $2) \
+         ORDER BY c.created_at, c.id LIMIT $3)",
+        vec![
+            Value::from(protected),
+            Value::from(now),
+            Value::from(excess),
+        ],
+    )
+    .await?;
+    if i64::try_from(evicted).is_ok_and(|evicted| evicted >= excess) {
+        return Ok(None);
+    }
+    // The first registration to lose its protection, or else the first request
+    // to expire.
+    let oldest = one(
+        db,
+        "SELECT min(created_at) AS oldest FROM oauth_clients \
+         WHERE used_at IS NULL AND created_at > $1"
+            .to_owned(),
+        vec![Value::from(protected)],
+    )
+    .await?;
+    let oldest = match oldest {
+        Some(row) => optional_timestamp(&row, "oldest")?,
+        None => None,
+    };
+    Ok(Some(oldest.map_or_else(
+        || seconds(Duration::minutes(REQUEST_MINUTES)),
+        |oldest| seconds(oldest + Duration::minutes(PROTECTED_CLIENT_MINUTES) - now.to_utc()),
+    )))
+}
+
+/// A wait as whole seconds, at least one.
+fn seconds(wait: Duration) -> u64 {
+    u64::try_from(wait.num_seconds()).unwrap_or_default().max(1)
+}
+
+/// The `total` a counting statement answers.
+async fn count(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Result<i64, DbError> {
+    match one(db, sql.to_owned(), values).await? {
+        Some(row) => get(&row, "total"),
+        None => Ok(0),
+    }
+}
+
+/// Stores a new registration.
+///
+/// At [`UNUSED_CLIENTS_MAX`] unused ones, the oldest makes room, unless it is
+/// younger than [`PROTECTED_CLIENT_MINUTES`] or a User is deciding about it.
+/// Answers the seconds to wait when none can make room.
 ///
 /// # Errors
 ///
@@ -291,7 +387,7 @@ pub async fn register_client(
     db: &(impl ConnectionTrait + TransactionTrait),
     client: &Client,
     now: DateTimeWithTimeZone,
-) -> Result<(), DbError> {
+) -> Result<Result<(), u64>, DbError> {
     let transaction = db.begin().await?;
     let _ = exec(
         &transaction,
@@ -299,13 +395,10 @@ pub async fn register_client(
         vec![Value::from(REGISTRATION_LOCK_KEY)],
     )
     .await?;
-    let _ = exec(
-        &transaction,
-        "DELETE FROM oauth_clients WHERE id IN (SELECT id FROM oauth_clients \
-         WHERE used_at IS NULL ORDER BY created_at DESC, id DESC OFFSET $1)",
-        vec![Value::from(UNUSED_CLIENTS_MAX - 1)],
-    )
-    .await?;
+    if let Some(wait) = make_room(&transaction, now).await? {
+        transaction.rollback().await?;
+        return Ok(Err(wait));
+    }
     let _ = exec(
         &transaction,
         "INSERT INTO oauth_clients (client_id, client_name, client_uri, redirect_uris, created_at) \
@@ -320,7 +413,7 @@ pub async fn register_client(
     )
     .await?;
     transaction.commit().await?;
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Reads a registration that is approved or still young enough to be.
@@ -750,6 +843,55 @@ pub async fn exchange_code(
     Ok(Ok(issued))
 }
 
+/// Whether no refresh token of the grant was rotated after this spent one.
+async fn is_previous(
+    db: &impl ConnectionTrait,
+    grant_id: i64,
+    secret_hash: &str,
+) -> Result<bool, DbError> {
+    let later = count(
+        db,
+        "SELECT count(*) AS total FROM oauth_tokens \
+         WHERE grant_id = $1 AND kind = 'refresh' AND used_at IS NOT NULL \
+           AND id > (SELECT id FROM oauth_tokens WHERE secret_hash = $2)",
+        vec![Value::from(grant_id), Value::from(secret_hash.to_owned())],
+    )
+    .await?;
+    Ok(later == 0)
+}
+
+/// The seconds a grant must wait before it may refresh again, if it must.
+async fn refresh_wait(
+    db: &impl ConnectionTrait,
+    grant_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<u64>, DbError> {
+    for (limit, window) in [
+        (REFRESHES_PER_HOUR, Duration::hours(1)),
+        (REFRESHES_PER_DAY, Duration::days(1)),
+    ] {
+        let Some(row) = one(
+            db,
+            "SELECT used_at FROM oauth_tokens \
+             WHERE grant_id = $1 AND kind = 'refresh' AND used_at > $2 \
+             ORDER BY used_at DESC OFFSET $3 LIMIT 1"
+                .to_owned(),
+            vec![
+                Value::from(grant_id),
+                Value::from(now - window),
+                Value::from(limit - 1),
+            ],
+        )
+        .await?
+        else {
+            continue;
+        };
+        let used = timestamp(&row, "used_at")?;
+        return Ok(Some(seconds(used + window - now.to_utc())));
+    }
+    Ok(None)
+}
+
 /// Spends a refresh token for a new pair of tokens.
 ///
 /// A spent refresh token that comes back ends the grant.
@@ -781,7 +923,14 @@ pub async fn refresh(
     if grant.client_id != refresh.client_id {
         return Ok(Err(Refusal::Grant));
     }
-    if optional_timestamp(&token, "used_at")?.is_some() {
+    if let Some(used) = optional_timestamp(&token, "used_at")? {
+        // Two processes sharing a token refresh together. Shortly after its
+        // rotation, the previous token is refused and nothing else happens.
+        if now.to_utc() - used < Duration::seconds(REUSE_GRACE_SECONDS)
+            && is_previous(&transaction, grant.id, &hash).await?
+        {
+            return Ok(Err(Refusal::Grant));
+        }
         end_grant(
             &transaction,
             &grant,
@@ -805,6 +954,9 @@ pub async fn refresh(
     }
     if refresh.write == Some(true) && grant.read_only {
         return Ok(Err(Refusal::Scope));
+    }
+    if let Some(wait) = refresh_wait(&transaction, grant.id, now).await? {
+        return Ok(Err(Refusal::Throttled(wait)));
     }
     let read_only = grant.read_only || refresh.write == Some(false);
     let _ = exec(
@@ -1063,8 +1215,27 @@ pub async fn disconnect(
     Ok(true)
 }
 
-/// Deletes one batch each of expired requests and tokens, dead grants and
-/// unused registrations older than [`UNUSED_CLIENT_HOURS`].
+/// What one [`prune`] deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Expired authorization requests.
+    pub requests: u64,
+    /// Expired access and refresh tokens.
+    pub tokens: u64,
+    /// Grants with nothing left to use.
+    pub grants: u64,
+    /// Registrations nobody uses.
+    pub clients: u64,
+}
+
+/// Deletes one batch of each kind of row nothing can use again.
+///
+/// Those are expired requests and tokens, dead grants, and registrations never
+/// approved after [`UNUSED_CLIENT_HOURS`] or without a grant or request
+/// [`IDLE_CLIENT_DAYS`] after the last approval.
+///
+/// A spent refresh token stays until it expires: until then its return means
+/// somebody else holds it.
 ///
 /// # Errors
 ///
@@ -1073,34 +1244,156 @@ pub async fn prune(
     db: &impl ConnectionTrait,
     now: DateTimeWithTimeZone,
     batch: u64,
-) -> Result<(), DbError> {
+) -> Result<Pruned, DbError> {
     let registered = now - Duration::hours(UNUSED_CLIENT_HOURS);
-    for (sql, cutoff) in [
-        (
-            "DELETE FROM oauth_requests WHERE id IN \
-             (SELECT id FROM oauth_requests WHERE expires_at <= $1 LIMIT $2)",
-            now,
-        ),
-        (
-            "DELETE FROM oauth_tokens WHERE id IN \
-             (SELECT id FROM oauth_tokens WHERE expires_at <= $1 LIMIT $2)",
-            now,
-        ),
-        (
-            "DELETE FROM oauth_grants WHERE id IN (SELECT g.id FROM oauth_grants g \
-             WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t \
-                   WHERE t.grant_id = g.id AND t.expires_at > $1) \
-               AND NOT EXISTS (SELECT 1 FROM oauth_codes c \
-                   WHERE c.grant_id = g.id AND c.used_at IS NULL AND c.expires_at > $1) LIMIT $2)",
-            now,
-        ),
-        (
-            "DELETE FROM oauth_clients WHERE id IN (SELECT id FROM oauth_clients \
-             WHERE used_at IS NULL AND created_at <= $1 LIMIT $2)",
-            registered,
-        ),
-    ] {
-        let _ = exec(db, sql, vec![Value::from(cutoff), Value::from(batch)]).await?;
+    let idle = now - Duration::days(IDLE_CLIENT_DAYS);
+    let requests = delete_batch(
+        db,
+        "DELETE FROM oauth_requests WHERE id IN \
+         (SELECT id FROM oauth_requests WHERE expires_at <= $1 LIMIT $2)",
+        now,
+        batch,
+    )
+    .await?;
+    let tokens = delete_batch(
+        db,
+        "DELETE FROM oauth_tokens WHERE id IN \
+         (SELECT id FROM oauth_tokens WHERE expires_at <= $1 LIMIT $2)",
+        now,
+        batch,
+    )
+    .await?;
+    let grants = delete_batch(
+        db,
+        "DELETE FROM oauth_grants WHERE id IN (SELECT g.id FROM oauth_grants g \
+         WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t \
+               WHERE t.grant_id = g.id AND t.expires_at > $1) \
+           AND NOT EXISTS (SELECT 1 FROM oauth_codes c \
+               WHERE c.grant_id = g.id AND c.used_at IS NULL AND c.expires_at > $1) LIMIT $2)",
+        now,
+        batch,
+    )
+    .await?;
+    // Both kinds of unused registration share one batch, so a full count means
+    // there may be more.
+    let mut clients = delete_batch(
+        db,
+        "DELETE FROM oauth_clients WHERE id IN (SELECT c.id FROM oauth_clients c \
+         WHERE c.used_at IS NULL AND c.created_at <= $1 \
+           AND NOT EXISTS (SELECT 1 FROM oauth_requests r WHERE r.client_id = c.client_id) \
+         LIMIT $2)",
+        registered,
+        batch,
+    )
+    .await?;
+    clients += delete_batch(
+        db,
+        "DELETE FROM oauth_clients WHERE id IN (SELECT c.id FROM oauth_clients c \
+         WHERE c.used_at <= $1 \
+           AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.client_id) \
+           AND NOT EXISTS (SELECT 1 FROM oauth_requests r WHERE r.client_id = c.client_id) \
+         LIMIT $2)",
+        idle,
+        batch.saturating_sub(clients),
+    )
+    .await?;
+    Ok(Pruned {
+        requests,
+        tokens,
+        grants,
+        clients,
+    })
+}
+
+/// Runs one delete bound to a cutoff and a row limit.
+async fn delete_batch(
+    db: &impl ConnectionTrait,
+    sql: &str,
+    cutoff: DateTimeWithTimeZone,
+    batch: u64,
+) -> Result<u64, DbError> {
+    exec(db, sql, vec![Value::from(cutoff), Value::from(batch)]).await
+}
+
+/// Records a refused request as `action`, outcome `denied`.
+///
+/// One entry covers a source and a reason for a minute, and counts in
+/// `suppressed` the ones it stands for, so a flood cannot fill the log. A source
+/// is an address, or the /64 of an IPv6 one. No part of the request is kept.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn record_refusal(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    action: &str,
+    reason: &str,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    let source = source_of(ip);
+    let transaction = db.begin().await?;
+    let _ = exec(
+        &transaction,
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        vec![
+            Value::from(REFUSAL_LOCK_SPACE),
+            Value::from(format!("{action} {reason} {source}")),
+        ],
+    )
+    .await?;
+    let counted = exec(
+        &transaction,
+        "UPDATE audit_events SET detail = jsonb_set(detail, '{suppressed}', \
+                to_jsonb((detail->>'suppressed')::bigint + 1)) \
+         WHERE id = (SELECT id FROM audit_events \
+              WHERE at > $1 AND action = $2 AND outcome = 'denied' AND caller_kind = 'anonymous' \
+                AND detail->>'reason' = $3 AND detail->>'source' = $4 \
+              ORDER BY at DESC, id DESC LIMIT 1)",
+        vec![
+            Value::from(now - Duration::minutes(1)),
+            Value::from(action.to_owned()),
+            Value::from(reason.to_owned()),
+            Value::from(source.clone()),
+        ],
+    )
+    .await?;
+    if counted == 0 {
+        audit::record(
+            &transaction,
+            AuditRecord {
+                caller: &nobody(),
+                ip,
+                action,
+                repo: None,
+                target: None,
+                outcome: AuditOutcome::Denied,
+                detail: Some(json!({ "reason": reason, "source": source, "suppressed": 0 })),
+                at: now,
+            },
+        )
+        .await?;
     }
+    transaction.commit().await?;
     Ok(())
+}
+
+/// What refusals from `ip` are counted under. One host can walk its IPv6 /64.
+fn source_of(ip: Option<&str>) -> String {
+    let text = ip.unwrap_or_default();
+    match text.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{}/64", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        _ => text.to_owned(),
+    }
+}
+
+/// The Caller of a request that proved nothing.
+fn nobody() -> Caller {
+    let mut caller = Caller::unauthenticated_unrestricted();
+    caller.access = AccessLevel::Read;
+    caller.scope = Scope::Repos(BTreeSet::new());
+    caller
 }

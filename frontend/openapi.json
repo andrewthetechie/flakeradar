@@ -5603,6 +5603,9 @@
           },
           "429": {
             "description": "Too many registrations"
+          },
+          "503": {
+            "description": "No room for another registration yet"
           }
         },
         "summary": "Registers a public client.",
@@ -5671,6 +5674,9 @@
           },
           "404": {
             "description": "MCP sign-in is off"
+          },
+          "429": {
+            "description": "The grant refreshed too often"
           }
         },
         "summary": "Exchanges a code or a refresh token.",

@@ -141,6 +141,15 @@ fn no_store(response: impl IntoResponse) -> Response {
     ([(CACHE_CONTROL, "no-store")], response).into_response()
 }
 
+/// A refusal that will pass, with how many seconds to wait.
+fn try_later(status: StatusCode, wait: u64) -> Response {
+    no_store((
+        status,
+        [(RETRY_AFTER, wait.to_string())],
+        Json(json!({ "error": "temporarily_unavailable" })),
+    ))
+}
+
 /// An error in the shape RFC 6749 section 5.2 gives.
 fn oauth_error(error: &str, description: &str) -> Response {
     no_store((
@@ -157,6 +166,10 @@ fn parameters(encoded: &[u8]) -> Result<BTreeMap<String, String>, String> {
     for (name, value) in form_urlencoded::parse(encoded) {
         let name = name.into_owned();
         let value = value.into_owned();
+        // No parameter has a use for one, and the database refuses a NUL.
+        if name.contains(char::is_control) || value.contains(char::is_control) {
+            return Err("A parameter holds a control character".to_owned());
+        }
         if let Some(previous) = found.insert(name.clone(), value.clone())
             && (name != "resource" || previous != value)
         {
@@ -199,7 +212,7 @@ struct Registration {
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/register", tag = "oauth", request_body = Object, responses((status = 201, body = Object), (status = 400, description = "Unusable metadata"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "Too many registrations")))]
+#[utoipa::path(post, path = "/oauth/register", tag = "oauth", request_body = Object, responses((status = 201, body = Object), (status = 400, description = "Unusable metadata"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "Too many registrations"), (status = 503, description = "No room for another registration yet")))]
 pub(crate) async fn register(
     _issuer: Issuer,
     State(state): State<AppState>,
@@ -208,16 +221,15 @@ pub(crate) async fn register(
 ) -> RouteResult<Response> {
     let now = state.clock().now();
     let address = Limit::Address(client.ip.as_deref());
+    // The address first, so one that is over its limit costs nobody else.
     let allowed = state
         .oauth()
         .registrations
-        .check(Route::Register, address, now);
-    if let Err(throttled) = allowed {
-        return Ok(no_store((
-            StatusCode::TOO_MANY_REQUESTS,
-            [(RETRY_AFTER, throttled.retry_after.to_string())],
-            Json(json!({ "error": "temporarily_unavailable" })),
-        )));
+        .check(Route::Register, address, now)
+        .map_err(|throttled| throttled.retry_after)
+        .and_then(|()| state.oauth().all_registrations.check(now));
+    if let Err(wait) = allowed {
+        return Ok(try_later(StatusCode::TOO_MANY_REQUESTS, wait));
     }
     let Ok(wanted) = serde_json::from_slice::<Registration>(&body) else {
         return Ok(oauth_error(
@@ -251,6 +263,16 @@ pub(crate) async fn register(
         ));
     }
     let named = wanted.client_name.unwrap_or_default();
+    if wanted
+        .client_uri
+        .as_deref()
+        .is_some_and(|uri| uri.contains(char::is_control))
+    {
+        return Ok(oauth_error(
+            "invalid_client_metadata",
+            "client_uri holds a control character",
+        ));
+    }
     if named.chars().count() > metadata::NAME_MAX {
         return Ok(oauth_error(
             "invalid_client_metadata",
@@ -267,7 +289,9 @@ pub(crate) async fn register(
         uri: metadata::home_page(wanted.client_uri.as_deref()),
         redirect_uris: uris,
     };
-    store::register_client(state.pool(), &registered, now).await?;
+    if let Err(wait) = store::register_client(state.pool(), &registered, now).await? {
+        return Ok(try_later(StatusCode::SERVICE_UNAVAILABLE, wait));
+    }
     Ok(no_store((
         StatusCode::CREATED,
         Json(json!({
@@ -305,35 +329,41 @@ fn wants_write(scope: &str) -> Result<bool, ()> {
     if read { Ok(false) } else { Err(()) }
 }
 
-/// Exchanges a code or a refresh token.
-///
-/// # Errors
-///
-/// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/token", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, body = Object), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off")))]
-pub(crate) async fn token(
-    Issuer(issuer): Issuer,
-    State(state): State<AppState>,
-    client: Client,
-    headers: HeaderMap,
-    body: Bytes,
-) -> RouteResult<Response> {
-    let sent = match form(&headers, &body) {
+/// Why `/oauth/token` issued nothing.
+enum TokenError {
+    /// An RFC 6749 error code and its description.
+    Refused(&'static str, String),
+    /// The grant refreshed too often; the seconds to wait.
+    Throttled(u64),
+}
+
+fn refused(code: &'static str, description: impl Into<String>) -> TokenError {
+    TokenError::Refused(code, description.into())
+}
+
+/// Checks a token request and issues the tokens it earns.
+async fn issue_tokens(
+    state: &AppState,
+    issuer: &str,
+    ip: Option<&str>,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> RouteResult<Result<store::Issued, TokenError>> {
+    let sent = match form(headers, body) {
         Ok(sent) => sent,
-        Err(description) => return Ok(oauth_error("invalid_request", &description)),
+        Err(description) => return Ok(Err(refused("invalid_request", description))),
     };
     let field = |name: &str| sent.get(name).map(String::as_str).filter(|v| !v.is_empty());
-    if field("resource").is_some_and(|named| !oauth::is_resource(named, &issuer)) {
-        return Ok(oauth_error(
+    if field("resource").is_some_and(|named| !oauth::is_resource(named, issuer)) {
+        return Ok(Err(refused(
             "invalid_target",
             "resource is not this MCP server",
-        ));
+        )));
     }
     // Always passed on, so a grant made under another public URL is refused.
-    let resource = oauth::resource(&issuer);
+    let resource = oauth::resource(issuer);
     let now = state.clock().now();
-    let ip = client.ip.as_deref();
-    let missing = || oauth_error("invalid_request", "A required parameter is missing");
+    let missing = || refused("invalid_request", "A required parameter is missing");
     let outcome = match field("grant_type") {
         Some("authorization_code") => {
             let (Some(code), Some(client_id), Some(redirect_uri), Some(verifier)) = (
@@ -342,10 +372,13 @@ pub(crate) async fn token(
                 field("redirect_uri"),
                 field("code_verifier"),
             ) else {
-                return Ok(missing());
+                return Ok(Err(missing()));
             };
             if !pkce_form(verifier) {
-                return Ok(oauth_error("invalid_request", "code_verifier is malformed"));
+                return Ok(Err(refused(
+                    "invalid_request",
+                    "code_verifier is malformed",
+                )));
             }
             let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
             let exchange = store::CodeExchange {
@@ -361,13 +394,13 @@ pub(crate) async fn token(
         Some("refresh_token") => {
             let (Some(token), Some(client_id)) = (field("refresh_token"), field("client_id"))
             else {
-                return Ok(missing());
+                return Ok(Err(missing()));
             };
             let write = match field("scope").map(wants_write) {
                 None => None,
                 Some(Ok(write)) => Some(write),
                 Some(Err(())) => {
-                    return Ok(oauth_error("invalid_scope", "Name mcp:read or mcp:write"));
+                    return Ok(Err(refused("invalid_scope", "Name mcp:read or mcp:write")));
                 }
             };
             let refresh = store::Refresh {
@@ -380,31 +413,56 @@ pub(crate) async fn token(
             store::refresh(state.pool(), refresh, now).await?
         }
         _ => {
-            return Ok(oauth_error(
+            return Ok(Err(refused(
                 "unsupported_grant_type",
                 "Use authorization_code or refresh_token",
-            ));
+            )));
         }
     };
-    Ok(match outcome {
+    Ok(outcome.map_err(|refusal| match refusal {
+        Refusal::Grant => refused("invalid_grant", "The code or token is not valid"),
+        Refusal::Scope => refused("invalid_scope", "The grant does not allow that"),
+        Refusal::Target => refused("invalid_target", "resource is not this MCP server"),
+        Refusal::Throttled(wait) => TokenError::Throttled(wait),
+    }))
+}
+
+/// Exchanges a code or a refresh token.
+///
+/// # Errors
+///
+/// Answers a database failure.
+#[utoipa::path(post, path = "/oauth/token", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, body = Object), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "The grant refreshed too often")))]
+pub(crate) async fn token(
+    Issuer(issuer): Issuer,
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+    body: Bytes,
+) -> RouteResult<Response> {
+    let ip = client.ip.as_deref();
+    let (reason, answer) = match issue_tokens(&state, &issuer, ip, &headers, &body).await? {
         Ok(tokens) => {
             let scope = if tokens.read_only {
                 SCOPE_READ.to_owned()
             } else {
                 format!("{SCOPE_READ} {SCOPE_WRITE}")
             };
-            no_store(Json(json!({
+            return Ok(no_store(Json(json!({
                 "access_token": tokens.access_token,
                 "token_type": "Bearer",
                 "expires_in": store::ACCESS_SECONDS,
                 "refresh_token": tokens.refresh_token,
                 "scope": scope,
-            })))
+            }))));
         }
-        Err(Refusal::Grant) => oauth_error("invalid_grant", "The code or token is not valid"),
-        Err(Refusal::Scope) => oauth_error("invalid_scope", "The grant does not allow that"),
-        Err(Refusal::Target) => oauth_error("invalid_target", "resource is not this MCP server"),
-    })
+        Err(TokenError::Refused(code, description)) => (code, oauth_error(code, &description)),
+        Err(TokenError::Throttled(wait)) => {
+            ("throttled", try_later(StatusCode::TOO_MANY_REQUESTS, wait))
+        }
+    };
+    oauth::record_refusal(&state, "mcp.token", reason, ip).await;
+    Ok(answer)
 }
 
 /// Revokes a token (RFC 7009).
