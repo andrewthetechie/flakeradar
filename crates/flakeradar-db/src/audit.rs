@@ -291,7 +291,7 @@ pub async fn list_events_batch(
 }
 
 /// One stored Audit row as its response shape.
-fn event_out(row: &sea_orm::QueryResult) -> Result<AuditEventOut, DbError> {
+pub(crate) fn event_out(row: &sea_orm::QueryResult) -> Result<AuditEventOut, DbError> {
     let kind_text: String = get(row, "caller_kind")?;
     let outcome_text: String = get(row, "outcome")?;
     Ok(AuditEventOut {

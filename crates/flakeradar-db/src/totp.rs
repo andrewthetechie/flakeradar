@@ -1,0 +1,327 @@
+//! Stored TOTP secrets and recovery codes.
+//!
+//! The server encrypts and decrypts; this module only moves the sealed bytes.
+//! Every single-use rule is one conditional statement, so two requests that race
+//! for the same step or code cannot both win.
+
+// Rust guideline compliant 2026-07-21
+
+use flakeradar_core::auth::{AuditOutcome, Caller};
+use sea_orm::entity::prelude::DateTimeWithTimeZone;
+use sea_orm::{
+    ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
+};
+
+use crate::audit::{self, AuditRecord};
+use crate::error::DbError;
+use crate::sql::{get, one, rows};
+
+/// One User's sealed TOTP secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredTotp {
+    /// The User who owns the secret.
+    pub user_id: i64,
+    /// Which key sealed it.
+    pub key_id: String,
+    /// The nonce it was sealed with.
+    pub nonce: Vec<u8>,
+    /// The sealed secret and its tag.
+    pub ciphertext: Vec<u8>,
+    /// Whether the User proved their authenticator, which turns 2FA on.
+    pub confirmed: bool,
+}
+
+impl std::fmt::Debug for StoredTotp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredTotp")
+            .field("user_id", &self.user_id)
+            .field("key_id", &self.key_id)
+            .field("confirmed", &self.confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs one statement and answers how many rows it changed.
+async fn exec(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Result<u64, DbError> {
+    let statement = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
+    Ok(db.execute_raw(statement).await?.rows_affected())
+}
+
+/// One stored row as its Rust shape.
+fn stored(row: &sea_orm::QueryResult) -> Result<StoredTotp, DbError> {
+    Ok(StoredTotp {
+        user_id: get(row, "user_id")?,
+        key_id: get(row, "key_id")?,
+        nonce: get(row, "nonce")?,
+        ciphertext: get(row, "ciphertext")?,
+        confirmed: get(row, "confirmed")?,
+    })
+}
+
+/// The columns [`stored`] reads.
+const COLUMNS: &str = "user_id, key_id, nonce, ciphertext, confirmed_at IS NOT NULL AS confirmed";
+
+/// Reads one User's secret, confirmed or pending.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn find(db: &impl ConnectionTrait, user_id: i64) -> Result<Option<StoredTotp>, DbError> {
+    let sql = format!("SELECT {COLUMNS} FROM user_totp WHERE user_id = $1");
+    match one(db, sql, vec![Value::from(user_id)]).await? {
+        Some(row) => Ok(Some(stored(&row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Every confirmed and pending secret, for re-encryption and health checks.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn all(db: &impl ConnectionTrait) -> Result<Vec<StoredTotp>, DbError> {
+    let sql = format!("SELECT {COLUMNS} FROM user_totp ORDER BY user_id");
+    let mut found = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        found.push(stored(&row)?);
+    }
+    Ok(found)
+}
+
+/// Replaces one secret's sealing, when it is still sealed by `old_key_id`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn reseal(
+    db: &impl ConnectionTrait,
+    sealed: &StoredTotp,
+    old_key_id: &str,
+) -> Result<(), DbError> {
+    let _ = exec(
+        db,
+        "UPDATE user_totp SET key_id = $3, nonce = $4, ciphertext = $5 \
+         WHERE user_id = $1 AND key_id = $2",
+        vec![
+            Value::from(sealed.user_id),
+            Value::from(old_key_id.to_owned()),
+            Value::from(sealed.key_id.clone()),
+            Value::from(sealed.nonce.clone()),
+            Value::from(sealed.ciphertext.clone()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Stores a pending enrollment, replacing an earlier pending one.
+///
+/// Answers `false` when 2FA is already on, which the enrollment must not undo.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+pub async fn start(
+    db: &impl ConnectionTrait,
+    sealed: &StoredTotp,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, DbError> {
+    let changed = exec(
+        db,
+        "INSERT INTO user_totp (user_id, key_id, nonce, ciphertext, created_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (user_id) DO UPDATE \
+         SET key_id = EXCLUDED.key_id, nonce = EXCLUDED.nonce, \
+             ciphertext = EXCLUDED.ciphertext, created_at = EXCLUDED.created_at \
+         WHERE user_totp.confirmed_at IS NULL",
+        vec![
+            Value::from(sealed.user_id),
+            Value::from(sealed.key_id.clone()),
+            Value::from(sealed.nonce.clone()),
+            Value::from(sealed.ciphertext.clone()),
+            Value::from(now),
+        ],
+    )
+    .await?;
+    Ok(changed == 1)
+}
+
+/// Turns 2FA on for a pending enrollment and stores its recovery code hashes.
+///
+/// `sealed` must still be the stored ciphertext, so a code proved against one
+/// secret cannot confirm a later one. The `totp.enable` entry commits with the
+/// change. Answers `false` when the pending secret is gone or replaced.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn confirm(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    sealed: &StoredTotp,
+    step: i64,
+    code_hashes: &[String],
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, DbError> {
+    let transaction = db.begin().await?;
+    let changed = exec(
+        &transaction,
+        "UPDATE user_totp SET confirmed_at = $3, last_step = $4 \
+         WHERE user_id = $1 AND ciphertext = $2 AND confirmed_at IS NULL",
+        vec![
+            Value::from(sealed.user_id),
+            Value::from(sealed.ciphertext.clone()),
+            Value::from(now),
+            Value::from(step),
+        ],
+    )
+    .await?;
+    if changed != 1 {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    let _ = exec(
+        &transaction,
+        "DELETE FROM recovery_codes WHERE user_id = $1",
+        vec![Value::from(sealed.user_id)],
+    )
+    .await?;
+    for hash in code_hashes {
+        let _ = exec(
+            &transaction,
+            "INSERT INTO recovery_codes (user_id, code_hash) VALUES ($1, $2)",
+            vec![Value::from(sealed.user_id), Value::from(hash.clone())],
+        )
+        .await?;
+    }
+    record(&transaction, "totp.enable", sealed.user_id, actor, ip, now).await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
+/// Takes `step` as used, refusing it and every earlier step afterwards.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn claim_step(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    step: i64,
+) -> Result<bool, DbError> {
+    let changed = exec(
+        db,
+        "UPDATE user_totp SET last_step = $2 \
+         WHERE user_id = $1 AND confirmed_at IS NOT NULL \
+           AND (last_step IS NULL OR last_step < $2)",
+        vec![Value::from(user_id), Value::from(step)],
+    )
+    .await?;
+    Ok(changed == 1)
+}
+
+/// Spends one unused recovery code.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn claim_recovery_code(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    code_hash: &str,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, DbError> {
+    let changed = exec(
+        db,
+        "UPDATE recovery_codes SET used_at = $3 \
+         WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL",
+        vec![
+            Value::from(user_id),
+            Value::from(code_hash.to_owned()),
+            Value::from(now),
+        ],
+    )
+    .await?;
+    Ok(changed == 1)
+}
+
+/// Removes a User's secret and recovery codes on `db`, usually a transaction.
+async fn remove(db: &impl ConnectionTrait, user_id: i64) -> Result<(), DbError> {
+    for table in ["user_totp", "recovery_codes", "login_tickets"] {
+        let sql = format!("DELETE FROM {table} WHERE user_id = $1");
+        let _ = exec(db, &sql, vec![Value::from(user_id)]).await?;
+    }
+    Ok(())
+}
+
+/// Inserts one successful second-factor entry.
+async fn record(
+    db: &impl ConnectionTrait,
+    action: &str,
+    user_id: i64,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    audit::record(
+        db,
+        AuditRecord {
+            caller: actor,
+            ip,
+            action,
+            repo: None,
+            target: Some(&user_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await
+}
+
+/// Turns a User's own 2FA off, auditing `totp.disable`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn disable(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    user_id: i64,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    let transaction = db.begin().await?;
+    remove(&transaction, user_id).await?;
+    record(&transaction, "totp.disable", user_id, actor, ip, now).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Clears another User's 2FA and ends their sessions, auditing `totp.disable`.
+///
+/// This is the admin and CLI reset for a lost authenticator.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn reset(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    user_id: i64,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    let transaction = db.begin().await?;
+    remove(&transaction, user_id).await?;
+    let _ = exec(
+        &transaction,
+        "DELETE FROM sessions WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    record(&transaction, "totp.disable", user_id, actor, ip, now).await?;
+    transaction.commit().await?;
+    Ok(())
+}

@@ -126,7 +126,8 @@ async fn a_second_migration_run_migrates_nothing() {
             "0005_issue_reopen",
             "0006_first_seen",
             "0007_digest_state",
-            "0008_auth"
+            "0008_auth",
+            "0009_login"
         ]
     );
 }
@@ -392,7 +393,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        8,
+        9,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -433,6 +434,11 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations.get(7).expect("a set with eight entries").name(),
         "0008_auth",
+        "the added migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations.get(8).expect("a set with nine entries").name(),
+        "0009_login",
         "the added migration is recorded under its own name"
     );
 }

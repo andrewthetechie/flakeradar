@@ -35,6 +35,7 @@ mod error;
 pub mod filing;
 mod identity;
 pub mod issue_links;
+pub mod login;
 mod metrics;
 mod migration;
 pub mod processing;
@@ -45,6 +46,7 @@ pub mod retention;
 pub mod score_history;
 pub mod sql;
 mod tier;
+pub mod totp;
 
 /// The `SeaORM` entities, generated from the baseline schema by `sea-orm-cli`.
 ///

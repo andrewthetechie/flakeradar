@@ -379,7 +379,7 @@ fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, A
             repos
         },
         must_change_password: get(row, "must_change_password")?,
-        totp_enabled: false,
+        totp_enabled: get(row, "totp_enabled")?,
         disabled_at: optional_timestamp(row, "disabled_at")?,
         created_at: timestamp(row, "created_at")?,
         created_by_name: get(row, "created_by_name")?,
@@ -389,7 +389,8 @@ fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, A
 
 /// The User table columns one read selects.
 const USER_COLUMNS: &str = "id, username, password_hash, must_change_password, \
-    access_level, all_repos, disabled_at, created_at, created_by_name, last_login_at";
+    access_level, all_repos, disabled_at, created_at, created_by_name, last_login_at, \
+    EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL) AS totp_enabled";
 
 /// Loads one User by id inside `db`.
 async fn load_user(db: &impl ConnectionTrait, user_id: i64) -> Result<Option<UserOut>, AuthError> {
@@ -1049,7 +1050,8 @@ pub async fn resolve_session(
 
 /// The User columns with the `u.` alias for joins.
 const USER_COLUMNS_NEW: &str = "u.id, u.username, u.password_hash, u.must_change_password, \
-    u.access_level, u.all_repos, u.disabled_at, u.created_at, u.created_by_name, u.last_login_at";
+    u.access_level, u.all_repos, u.disabled_at, u.created_at, u.created_by_name, u.last_login_at, \
+    EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL) AS totp_enabled";
 
 /// A token row's columns.
 const TOKEN_COLUMNS: &str = "id, name, access_level, all_repos, created_at, \
