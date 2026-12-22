@@ -16,8 +16,14 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use clap::Parser as _;
 use flakeradar::{
-    cli::Cli, cli::Command, cli::healthcheck, init_tracing, server::Server,
-    settings::ALLOW_INSECURE_VARIABLE, settings::Settings, settings::assert_secure_token,
+    cli::{
+        AdminCommand, Cli, Command, admin_create, admin_reset_password, healthcheck, read_password,
+    },
+    init_tracing,
+    server::Server,
+    settings::ALLOW_INSECURE_VARIABLE,
+    settings::Settings,
+    settings::assert_secure_token,
 };
 
 /// The allocator musl builds run with.
@@ -38,6 +44,7 @@ fn main() -> ExitCode {
     let outcome = match cli.action() {
         Command::Serve => serve(),
         Command::Healthcheck => health_check(),
+        Command::Admin { command } => admin(command),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -79,6 +86,25 @@ fn serve() -> anyhow::Result<()> {
 fn health_check() -> anyhow::Result<()> {
     let settings = Settings::from_env().context("reading the settings")?;
     runtime()?.block_on(healthcheck(&settings))
+}
+
+/// Runs one `admin` command, reading the password from a no-echo prompt or
+/// standard input.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn admin(command: AdminCommand) -> anyhow::Result<()> {
+    let settings = Settings::from_env().context("reading the settings")?;
+    let password = read_password()?;
+    runtime()?.block_on(async move {
+        match command {
+            AdminCommand::Create { username } => {
+                admin_create(&settings, &username, &password).await
+            }
+            AdminCommand::ResetPassword {
+                username,
+                clear_2fa,
+            } => admin_reset_password(&settings, &username, &password, clear_2fa).await,
+        }
+    })
 }
 
 /// A multi-threaded runtime with a worker per core, as the server runs.

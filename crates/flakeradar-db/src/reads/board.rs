@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use flakeradar_core::{
-    classify::FailureCategory, defaults, dto::JobOut, dto::JobPage, dto::RepoOut, dto::SummaryOut,
-    dto::TestOut, dto::TestPage, helpers::escape_like, helpers::trend_for, model::EntityKind,
-    model::Trend,
+    auth::Scope as AccessScope, classify::FailureCategory, defaults, dto::JobOut, dto::JobPage,
+    dto::RepoOut, dto::SummaryOut, dto::TestOut, dto::TestPage, helpers::escape_like,
+    helpers::trend_for, model::EntityKind, model::Trend,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde::Serialize;
@@ -30,8 +30,8 @@ use crate::sql::{Binds, get, one, required_one, rows, score};
 use crate::tier;
 
 use super::{
-    DEFAULT_PAGE, NEW_FLAKY_DAYS, ReadSettings, SUMMARY_WINDOW_DAYS, Scope, apply_scope,
-    newest_history_join, scope_conditions,
+    DEFAULT_PAGE, NEW_FLAKY_DAYS, ReadSettings, SUMMARY_WINDOW_DAYS, Scope, apply_access,
+    apply_scope, newest_history_join, scope_conditions,
 };
 
 /// The sort orders both leaderboards share.
@@ -408,12 +408,20 @@ fn page_bounds(options: &ListOptions, binds: &mut Binds) -> Result<PageBounds, D
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
-pub async fn list_repos(db: &impl ConnectionTrait) -> Result<Vec<RepoOut>, DbError> {
-    let sql = "SELECT r.name AS repo, p.name AS project, p.root AS root \
-                 FROM projects p JOIN repos r ON r.id = p.repo_id \
-                ORDER BY r.name, p.name";
+pub async fn list_repos(
+    db: &impl ConnectionTrait,
+    access: &AccessScope,
+) -> Result<Vec<RepoOut>, DbError> {
+    let mut binds = Binds::new();
+    apply_access(access, "r.name", &mut binds);
+    let sql = format!(
+        "SELECT r.name AS repo, p.name AS project, p.root AS root \
+           FROM projects p JOIN repos r ON r.id = p.repo_id{} \
+          ORDER BY r.name, p.name",
+        binds.suffix()
+    );
     let mut repos: Vec<RepoOut> = Vec::new();
-    for row in rows(db, sql, Vec::new()).await? {
+    for row in rows(db, sql, binds.into_values()).await? {
         let repo: String = get(&row, "repo")?;
         let project = flakeradar_core::dto::ProjectOut {
             name: get(&row, "project")?,
@@ -675,11 +683,13 @@ pub(super) async fn read_items<T>(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn list(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     listing: &Listing,
     settings: &ReadSettings,
 ) -> Result<ListingPage, DbError> {
     let descriptor = entity(listing.filters.kind());
     let mut filter = Binds::default();
+    apply_access(access, descriptor.scope_repo, &mut filter);
     apply_scope(&listing.scope, descriptor, &mut filter);
     let options = &listing.options;
     let page = Board {
@@ -723,18 +733,21 @@ pub async fn list(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn summary(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     scope: &Scope,
     settings: &ReadSettings,
 ) -> Result<SummaryOut, DbError> {
     let threshold = settings.flake_threshold;
     let today = settings.today();
-    let counts = test_counts(db, scope).await?;
+    let counts = test_counts(db, access, scope).await?;
     let new_flaky = new_flaky_count(db, entity(EntityKind::Test), threshold, today, |binds| {
+        apply_access(access, "r.name", binds);
         apply_scope(scope, entity(EntityKind::Test), binds);
     })
     .await?;
     let (executions_30d, failures_30d) =
         window_sums(db, entity(EntityKind::Test), today, |binds| {
+            apply_access(access, "r.name", binds);
             apply_scope(scope, entity(EntityKind::Test), binds);
         })
         .await?;
@@ -748,7 +761,7 @@ pub async fn summary(
         executions_30d,
         failures_30d,
         flake_threshold: threshold,
-        category_counts: category_counts(db, scope).await?,
+        category_counts: category_counts(db, access, scope).await?,
     })
 }
 
@@ -818,12 +831,18 @@ struct TestCounts {
 ///
 /// The Run count reads the Runs a scope holds, not the Tests, so it is its own
 /// statement rather than a column of the shared one.
-async fn test_counts(db: &impl ConnectionTrait, scope: &Scope) -> Result<TestCounts, DbError> {
+async fn test_counts(
+    db: &impl ConnectionTrait,
+    access: &AccessScope,
+    scope: &Scope,
+) -> Result<TestCounts, DbError> {
     let counts = headline_counts(db, entity(EntityKind::Test), "summary", |binds| {
+        apply_access(access, "r.name", binds);
         apply_scope(scope, entity(EntityKind::Test), binds);
     })
     .await?;
     let mut runs = Binds::new();
+    apply_access(access, "trr.name", &mut runs);
     scope_conditions(scope, "trr.name", "tp.name", &mut runs);
     let runs_sql = format!(
         "SELECT count(*) AS total FROM test_runs tr \
@@ -908,11 +927,13 @@ pub(super) async fn window_sums(
 /// Failing Executions per Failure category, for the flaky Tests in scope.
 async fn category_counts(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     scope: &Scope,
 ) -> Result<BTreeMap<FailureCategory, i64>, DbError> {
     let mut categories = Binds::new();
     categories.raw(tier::not_stable("t"));
     categories.raw("t.failure_category IS NOT NULL");
+    apply_access(access, "r.name", &mut categories);
     apply_scope(scope, entity(EntityKind::Test), &mut categories);
     let categories_sql = format!(
         "SELECT t.failure_category AS category, count(*) AS count \

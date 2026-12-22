@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::{
-    classify::FailureCategory, dto::CiRunFailedJobOut, dto::CiRunFailuresOut,
-    dto::CiRunTestFailureOut, dto::ReportCountsOut, helpers::job_issue_url, helpers::tier_for,
-    model::ExecutionStatus, model::FailedJobOutcome, model::ReportStatus, types::CiRunId,
+    auth::Scope as AccessScope, classify::FailureCategory, dto::CiRunFailedJobOut,
+    dto::CiRunFailuresOut, dto::CiRunTestFailureOut, dto::ReportCountsOut, helpers::job_issue_url,
+    helpers::tier_for, model::ExecutionStatus, model::FailedJobOutcome, model::ReportStatus,
+    types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
@@ -44,6 +45,7 @@ struct PairExecution {
 /// [`ReadError::Database`] when a statement fails.
 pub async fn ci_run_failures(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     scope: &Scope,
     ci_run_id: &CiRunId,
     ci_run_attempt: Option<i64>,
@@ -53,6 +55,9 @@ pub async fn ci_run_failures(
     let Some(name) = scope.repo() else {
         return Err(ReadError::NotFound("Repo not found".to_owned()));
     };
+    if !access.contains(name) {
+        return Err(ReadError::NotFound("Repo not found".to_owned()));
+    }
     let Some(repo_row) = one(
         db,
         "SELECT id, name FROM repos WHERE name = $1".to_owned(),

@@ -1000,6 +1000,9 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
 
     let refused = link_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         0,
@@ -1031,6 +1034,9 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
 
     let linked = link_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         11,

@@ -84,7 +84,7 @@ async fn list_tests(
         options,
         filters: EntityFilters::Test(filters),
     };
-    match list(db, &listing, settings).await? {
+    match list(db, &flakeradar_core::auth::Scope::all(), &listing, settings).await? {
         ListingPage::Test(page) => Ok(page),
         ListingPage::Job(_) => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
             "a Test listing answered Job rows".to_owned(),
@@ -119,7 +119,7 @@ async fn list_jobs_scoped(
         options,
         filters: EntityFilters::Job(filters),
     };
-    match list(db, &listing, settings).await? {
+    match list(db, &flakeradar_core::auth::Scope::all(), &listing, settings).await? {
         ListingPage::Job(page) => Ok(page),
         ListingPage::Test(_) => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
             "a Job listing answered Test rows".to_owned(),
@@ -169,13 +169,21 @@ fn repo_scope(name: &str) -> Scope {
 async fn search_tests_is_a_scoped_literal_substring_worst_first() {
     let db = TestDb::new().await.expect("a test database");
     let (wanted, _) = seed_search(&db).await;
-    let found = search_tests(db.connection(), &Scope::default(), "LOGIN", &settings(), 20)
-        .await
-        .expect("the search");
+    let found = search_tests(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        "LOGIN",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the search");
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].flakiness_score.as_f64(), 0.6);
     let scoped = search_tests(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &Scope::new(Some("acme/app".to_owned()), None).expect("a scope"),
         "login",
         &settings(),
@@ -186,13 +194,27 @@ async fn search_tests_is_a_scoped_literal_substring_worst_first() {
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].id, i64::from(wanted));
     assert_eq!(scoped[0].trend, None);
-    let literal = search_tests(db.connection(), &Scope::default(), "%25", &settings(), 20)
-        .await
-        .expect("the literal search");
+    let literal = search_tests(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        "%25",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the literal search");
     assert_eq!(literal, Vec::new());
-    let limited = search_tests(db.connection(), &Scope::default(), "test_", &settings(), 1)
-        .await
-        .expect("the limited search");
+    let limited = search_tests(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        "test_",
+        &settings(),
+        1,
+    )
+    .await
+    .expect("the limited search");
     assert_eq!(limited.len(), 1);
 }
 
@@ -216,6 +238,7 @@ async fn a_test_search_scopes_a_project_within_its_repo() {
     make_test_case(&api).name("test_login").create(&db).await;
     let project = search_tests(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &Scope::new(Some("acme/app".to_owned()), Some("web".to_owned())).expect("a scope"),
         "login",
         &settings(),
@@ -228,6 +251,7 @@ async fn a_test_search_scopes_a_project_within_its_repo() {
     assert_eq!(project[0].project, "web");
     let repo = search_tests(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &Scope::new(Some("acme/app".to_owned()), None).expect("a scope"),
         "login",
         &settings(),
@@ -258,9 +282,16 @@ async fn a_search_and_the_listing_answer_the_same_order() {
         .last_seen_at(at())
         .create(&db)
         .await;
-    let found = search_tests(db.connection(), &Scope::default(), "cron", &settings(), 20)
-        .await
-        .expect("the search");
+    let found = search_tests(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        "cron",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the search");
     let searched: Vec<i64> = found.iter().map(|item| item.id).collect();
     assert_eq!(searched, vec![i64::from(newer.id), i64::from(older.id)]);
     let page = list_tests(
@@ -286,46 +317,82 @@ async fn find_test_ids_matches_the_name_and_the_classname() {
     let scope =
         Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned())).expect("a scope");
     assert_eq!(
-        find_test_ids(db.connection(), &scope, "test_login", None)
-            .await
-            .expect("the lookup"),
+        find_test_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &scope,
+            "test_login",
+            None
+        )
+        .await
+        .expect("the lookup"),
         vec![i64::from(wanted)]
     );
     assert_eq!(
-        find_test_ids(db.connection(), &scope, "test_login", Some("tests.auth"))
-            .await
-            .expect("the lookup"),
+        find_test_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &scope,
+            "test_login",
+            Some("tests.auth")
+        )
+        .await
+        .expect("the lookup"),
         vec![i64::from(wanted)]
     );
     assert_eq!(
-        find_test_ids(db.connection(), &scope, "test_login", Some("tests.other"))
-            .await
-            .expect("the lookup"),
+        find_test_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &scope,
+            "test_login",
+            Some("tests.other")
+        )
+        .await
+        .expect("the lookup"),
         Vec::<i64>::new()
     );
     // The Project scopes the name: the same name exists in another Repo.
     let other =
         Scope::new(Some("acme/other".to_owned()), Some("backend".to_owned())).expect("a scope");
     assert_eq!(
-        find_test_ids(db.connection(), &other, "test_missing", None)
-            .await
-            .expect("the lookup"),
+        find_test_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &other,
+            "test_missing",
+            None
+        )
+        .await
+        .expect("the lookup"),
         Vec::<i64>::new()
     );
     // A scope that names no Project reads the whole Repo: the Project bind is
     // absent rather than spelled with an invented default name.
     let whole_repo = Scope::for_repo(Some(" Acme/App ".to_owned())).expect("a Repo-only scope");
     assert_eq!(
-        find_test_ids(db.connection(), &whole_repo, "test_login", None)
-            .await
-            .expect("the whole-Repo lookup"),
+        find_test_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &whole_repo,
+            "test_login",
+            None
+        )
+        .await
+        .expect("the whole-Repo lookup"),
         vec![i64::from(wanted)]
     );
     // A scope that names no Repo binds no Repo condition either: nothing panics and
     // no default Repo is invented, so the name answers in every Repo at once.
-    let unnamed = find_test_ids(db.connection(), &Scope::default(), "test_login", None)
-        .await
-        .expect("the lookup over every Repo");
+    let unnamed = find_test_ids(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        "test_login",
+        None,
+    )
+    .await
+    .expect("the lookup over every Repo");
     assert_eq!(
         unnamed.len(),
         2,
@@ -340,10 +407,14 @@ async fn latest_failure_is_the_newest_failing_execution() {
     let project = make_project().create(&db).await;
     let test = make_test_case(&project).create(&db).await;
     assert!(
-        latest_failure(db.connection(), i64::from(test.id))
-            .await
-            .expect("the lookup")
-            .is_none()
+        latest_failure(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            i64::from(test.id)
+        )
+        .await
+        .expect("the lookup")
+        .is_none()
     );
     let run = make_run(&project).create(&db).await;
     make_execution(&test, &run)
@@ -357,10 +428,14 @@ async fn latest_failure_is_the_newest_failing_execution() {
         .create(&db)
         .await;
     make_execution(&test, &run).create(&db).await;
-    let failure = latest_failure(db.connection(), i64::from(test.id))
-        .await
-        .expect("the lookup")
-        .expect("a failure");
+    let failure = latest_failure(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(test.id),
+    )
+    .await
+    .expect("the lookup")
+    .expect("a failure");
     assert_eq!(failure.message, "second");
 }
 
@@ -379,31 +454,63 @@ async fn search_jobs_and_find_job_ids_match_a_job_by_name() {
         .await;
     make_job(&pipeline).name("lint").create(&db).await;
     let scope = Scope::for_repo(Some("acme/app".to_owned())).expect("a Job-shaped scope");
-    let found = search_jobs(db.connection(), &scope, "BUILD", &settings(), 20)
-        .await
-        .expect("the search");
+    let found = search_jobs(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &scope,
+        "BUILD",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the search");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, i64::from(wanted.id));
-    let by_pipeline = search_jobs(db.connection(), &scope, "ci.yml", &settings(), 20)
-        .await
-        .expect("the pipeline search");
+    let by_pipeline = search_jobs(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &scope,
+        "ci.yml",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the pipeline search");
     assert_eq!(by_pipeline.len(), 2);
     assert_eq!(
-        find_job_ids(db.connection(), &scope, "build-thing", None)
-            .await
-            .expect("the lookup"),
+        find_job_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &scope,
+            "build-thing",
+            None
+        )
+        .await
+        .expect("the lookup"),
         vec![i64::from(wanted.id)]
     );
     assert_eq!(
-        find_job_ids(db.connection(), &scope, "build-thing", Some("ci.yml"))
-            .await
-            .expect("the lookup"),
+        find_job_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &scope,
+            "build-thing",
+            Some("ci.yml")
+        )
+        .await
+        .expect("the lookup"),
         vec![i64::from(wanted.id)]
     );
     assert_eq!(
-        find_job_ids(db.connection(), &scope, "build-thing", Some("other.yml"))
-            .await
-            .expect("the lookup"),
+        find_job_ids(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &scope,
+            "build-thing",
+            Some("other.yml")
+        )
+        .await
+        .expect("the lookup"),
         Vec::<i64>::new()
     );
 }
@@ -494,6 +601,10 @@ async fn seed_the_shared_filter_rows(db: &TestDb) {
 /// `has_issue: false` and the window's flaky-only tier hides one of them, so each
 /// board answers the one flaky row that carries no linked Issue.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture proves the whole shared-filter contract for both entities"
+)]
 async fn list_for_answers_what_list_answers_for_either_entity() {
     let db = TestDb::new().await.expect("a test database");
     seed_the_shared_filter_rows(&db).await;
@@ -510,9 +621,14 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         options: opts.clone(),
         filters: EntityFilters::Test(filters.clone()),
     };
-    let through = list(db.connection(), &tests, &settings())
-        .await
-        .expect("a page");
+    let through = list(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &tests,
+        &settings(),
+    )
+    .await
+    .expect("a page");
     assert!(
         matches!(through, ListingPage::Test(_)),
         "a Test listing answered {through:?}"
@@ -558,9 +674,14 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         options: opts.clone(),
         filters: EntityFilters::Job(filters.clone()),
     };
-    let through = list(db.connection(), &jobs, &settings())
-        .await
-        .expect("a page");
+    let through = list(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &jobs,
+        &settings(),
+    )
+    .await
+    .expect("a page");
     assert!(
         matches!(through, ListingPage::Job(_)),
         "a Job listing answered {through:?}"
@@ -868,16 +989,29 @@ async fn the_impact_window_counts_runs_branches_and_time_lost() {
 
     // The detail and the search answer the same three values: every select that
     // feeds the mapper carries the impact rule.
-    let detail = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect("the detail")
-        .expect("the Test has a detail");
+    let detail = get_test(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the detail")
+    .expect("the Test has a detail");
     assert_eq!(detail.test.impacted_runs, 2);
     assert_eq!(detail.test.impacted_branches, 2);
     assert_eq!(detail.test.time_lost_seconds, 5.0);
-    let found = search_tests(db.connection(), &Scope::default(), "flaky", &settings(), 20)
-        .await
-        .expect("the search");
+    let found = search_tests(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        "flaky",
+        &settings(),
+        20,
+    )
+    .await
+    .expect("the search");
     assert_eq!(found[0].impacted_runs, 2);
     assert_eq!(found[0].impacted_branches, 2);
     assert_eq!(found[0].time_lost_seconds, 5.0);
@@ -988,10 +1122,16 @@ async fn the_impact_window_counts_unexplained_job_failures() {
     assert_eq!(listed.items[0].time_lost_seconds, 100.0);
 
     // The Job's detail answer carries the same three values.
-    let detail = flakeradar_db::reads::get_job(db.connection(), i64::from(job.id), &settings(), 60)
-        .await
-        .expect("the detail")
-        .expect("the Job has a detail");
+    let detail = flakeradar_db::reads::get_job(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(job.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the detail")
+    .expect("the Job has a detail");
     assert_eq!(detail.job.impacted_runs, 4);
     assert_eq!(detail.job.impacted_branches, 1);
     assert_eq!(detail.job.time_lost_seconds, 100.0);
@@ -1131,6 +1271,7 @@ async fn a_ci_run_listing_caps_its_failures_and_flags_the_rest() {
     }
     let listing = ci_run_failures(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &repo_scope("acme/app"),
         &run_id("100"),
         None,
@@ -1238,17 +1379,42 @@ async fn six_scoped_reads(db: &impl sea_orm::ConnectionTrait, scope: &Scope) -> 
         )
         .await
         .expect("the board"),
-        summary: summary(db, scope, &settings()).await.expect("the summary"),
-        search: search_tests(db, scope, "test_", &settings(), 20)
+        summary: summary(db, &flakeradar_core::auth::Scope::all(), scope, &settings())
             .await
-            .expect("the search"),
-        ids: find_test_ids(db, scope, "test_login", Some("auth.login"))
+            .expect("the summary"),
+        search: search_tests(
+            db,
+            &flakeradar_core::auth::Scope::all(),
+            scope,
+            "test_",
+            &settings(),
+            20,
+        )
+        .await
+        .expect("the search"),
+        ids: find_test_ids(
+            db,
+            &flakeradar_core::auth::Scope::all(),
+            scope,
+            "test_login",
+            Some("auth.login"),
+        )
+        .await
+        .expect("the id lookup"),
+        skips: quarantine_list(db, &flakeradar_core::auth::Scope::all(), scope)
             .await
-            .expect("the id lookup"),
-        skips: quarantine_list(db, scope).await.expect("the skip list"),
-        ci: ci_run_failures(db, scope, &run_id("900"), None, &settings(), 10)
-            .await
-            .expect("the CI run listing"),
+            .expect("the skip list"),
+        ci: ci_run_failures(
+            db,
+            &flakeradar_core::auth::Scope::all(),
+            scope,
+            &run_id("900"),
+            None,
+            &settings(),
+            10,
+        )
+        .await
+        .expect("the CI run listing"),
     }
 }
 
@@ -1342,6 +1508,7 @@ async fn a_report_status_this_server_does_not_write_counts_as_none_of_the_three(
         .await;
     let listing = ci_run_failures(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &repo_scope("acme/app"),
         &run_id("700"),
         None,
@@ -1403,6 +1570,7 @@ async fn a_nextest_flaky_fail_is_a_proven_flake_in_its_ci_run() {
 
     let listing = ci_run_failures(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &repo_scope("acme/app"),
         &run_id("38994487107"),
         None,
@@ -1458,13 +1626,23 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         .failures(1)
         .create(&db)
         .await;
-    let counted = summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the summary");
+    let counted = summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the summary");
     assert_eq!(counted.executions_30d, 3);
-    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the job summary");
+    let jobs = job_summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the job summary");
     assert_eq!(jobs.job_executions_30d, 2);
 
     // Renaming both Execution tables proves neither summary read them: a
@@ -1476,18 +1654,34 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         )
         .await
         .expect("the tables are renamed");
-    let counted = summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the summary still answers");
+    let counted = summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the summary still answers");
     assert_eq!(counted.total_tests, 1);
-    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the job summary still answers");
+    let jobs = job_summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the job summary still answers");
     assert_eq!(jobs.total_jobs, 1);
     // A read that does name one now fails, so the rename really bit.
-    let _ = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect_err("a renamed table makes the detail read fail");
+    let _ = get_test(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect_err("a renamed table makes the detail read fail");
 }
 
 #[tokio::test]
@@ -1502,9 +1696,14 @@ async fn a_summary_ignores_a_category_the_enum_does_not_know() {
         .failure_category("bogus")
         .create(&db)
         .await;
-    let counted = summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the summary");
+    let counted = summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the summary");
     assert_eq!(counted.total_tests, 1);
     assert_eq!(counted.category_counts.len(), 5);
     assert_eq!(counted.category_counts.values().copied().sum::<i64>(), 0);
@@ -1515,16 +1714,28 @@ async fn a_summary_ignores_a_category_the_enum_does_not_know() {
 async fn an_unknown_test_has_no_detail() {
     let db = TestDb::new().await.expect("a test database");
     assert!(
-        get_test(db.connection(), 9999, &settings(), 60)
-            .await
-            .expect("the lookup")
-            .is_none()
+        get_test(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            9999,
+            &settings(),
+            60
+        )
+        .await
+        .expect("the lookup")
+        .is_none()
     );
     assert!(
-        flakeradar_db::reads::get_job(db.connection(), 9999, &settings(), 60)
-            .await
-            .expect("the lookup")
-            .is_none()
+        flakeradar_db::reads::get_job(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            9999,
+            &settings(),
+            60
+        )
+        .await
+        .expect("the lookup")
+        .is_none()
     );
 }
 
@@ -1541,9 +1752,15 @@ async fn a_stored_repo_name_the_identity_rule_refuses_is_reported() {
         .create(&db)
         .await;
 
-    let refused = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect_err("the stored Repo name is not a lowercase owner/name");
+    let refused = get_test(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect_err("the stored Repo name is not a lowercase owner/name");
 
     assert!(
         matches!(
@@ -1566,10 +1783,16 @@ async fn an_execution_with_no_ci_job_id_names_no_job() {
     let run = make_run(&project).ci_job_id("").create(&db).await;
     let test = make_test_case(&project).name("no_job").create(&db).await;
     make_execution(&test, &run).create(&db).await;
-    let detail = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect("the detail")
-        .expect("the Test has a detail");
+    let detail = get_test(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the detail")
+    .expect("the Test has a detail");
     assert_eq!(detail.executions.len(), 1, "the Execution is listed");
     assert!(
         detail.jobs.is_empty(),
@@ -1593,9 +1816,14 @@ async fn job_listings_of_an_empty_database_answer_empty_pages() {
     .expect("the page");
     assert_eq!(page.total, 0);
     assert_eq!(page.items, Vec::new());
-    let jobs = job_summary(db.connection(), &repo_scope("acme/none"), &settings())
-        .await
-        .expect("the summary");
+    let jobs = job_summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &repo_scope("acme/none"),
+        &settings(),
+    )
+    .await
+    .expect("the summary");
     assert_eq!(jobs.total_jobs, 0);
     assert_eq!(jobs.pipelines, Vec::<String>::new());
 }
@@ -1639,11 +1867,16 @@ async fn a_skipped_job_execution_has_the_skipped_outcome() {
         .ci_job_id("J-S")
         .create(&db)
         .await;
-    let history =
-        flakeradar_db::reads::get_job(db.connection(), i64::from(job.id), &settings(), 60)
-            .await
-            .expect("the history")
-            .expect("a Job");
+    let history = flakeradar_db::reads::get_job(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(job.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the history")
+    .expect("a Job");
     assert_eq!(
         history.executions[0].outcome,
         flakeradar_core::model::JobOutcome::Skipped
@@ -1672,9 +1905,14 @@ async fn runner_statistics_break_ties_by_labels_then_name() {
             .create(&db)
             .await;
     }
-    let stats = flakeradar_db::reads::runner_stats(db.connection(), job.id, 50)
-        .await
-        .expect("the statistics");
+    let stats = flakeradar_db::reads::runner_stats(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        job.id,
+        50,
+    )
+    .await
+    .expect("the statistics");
     assert_eq!(stats.len(), 3);
     // Worst rate first, then the execution count, then the label set, then the name.
     assert_eq!(stats[0].labels, ["gamma"]);
@@ -1727,10 +1965,16 @@ async fn a_tests_tier_reads_the_stored_flaky_state() {
         .flaky_since(Some(FIXTURE_INSTANT.fixed_offset()))
         .create(&db)
         .await;
-    let detail = get_test(db.connection(), i64::from(flaky.id), &settings(), 60)
-        .await
-        .expect("the lookup")
-        .expect("the Test");
+    let detail = get_test(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(flaky.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the lookup")
+    .expect("the Test");
     assert_eq!(detail.test.tier, Tier::Flaky);
     // Above the Flake threshold, but not flaky while nothing is stored.
     let suspect = make_test_case(&project)
@@ -1739,10 +1983,16 @@ async fn a_tests_tier_reads_the_stored_flaky_state() {
         .flaky_since(None)
         .create(&db)
         .await;
-    let detail = get_test(db.connection(), i64::from(suspect.id), &settings(), 60)
-        .await
-        .expect("the lookup")
-        .expect("the Test");
+    let detail = get_test(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        i64::from(suspect.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the lookup")
+    .expect("the Test");
     assert_eq!(detail.test.tier, Tier::Suspect);
 }
 
@@ -1767,9 +2017,14 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
         .await;
     make_test_case(&project).name("c").create(&db).await;
 
-    let counted = summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the summary");
+    let counted = summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the summary");
     assert_eq!(
         (
             counted.flaky_tests,
@@ -1807,9 +2062,14 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
         .create(&db)
         .await;
     make_job(&pipeline).name("c").create(&db).await;
-    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the job summary");
+    let jobs = job_summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the job summary");
     assert_eq!(
         (jobs.flaky_jobs, jobs.suspect_jobs),
         (1, 1),
@@ -1852,9 +2112,14 @@ async fn the_summary_counts_each_tier_from_the_stored_state() {
         make_run(&project).ci_run_id(ci_run_id).create(&db).await;
     }
 
-    let counted = summary(db.connection(), &Scope::default(), &settings())
-        .await
-        .expect("the summary");
+    let counted = summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &Scope::default(),
+        &settings(),
+    )
+    .await
+    .expect("the summary");
     assert_eq!(
         (
             counted.total_tests,
@@ -1902,9 +2167,13 @@ async fn a_repo_only_quarantine_scope_lists_every_project_of_the_repo() {
     // The same Project holds a Test nobody quarantined, so it must not appear.
     make_test_case(&backend).name("steady").create(&db).await;
 
-    let whole_repo = quarantine_list(db.connection(), &repo_scope("acme/app"))
-        .await
-        .expect("the whole-Repo listing");
+    let whole_repo = quarantine_list(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &repo_scope("acme/app"),
+    )
+    .await
+    .expect("the whole-Repo listing");
     let names: Vec<&str> = whole_repo.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(
         names,
@@ -1914,6 +2183,7 @@ async fn a_repo_only_quarantine_scope_lists_every_project_of_the_repo() {
 
     let one_project = quarantine_list(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned())).expect("a scope"),
     )
     .await
@@ -1942,13 +2212,19 @@ async fn a_project_a_job_scope_names_binds_nothing() {
         .await;
     make_job(&other).name("deploy").create(&db).await;
 
-    let repo_only = job_summary(db.connection(), &repo_scope("acme/app"), &settings())
-        .await
-        .expect("the Repo-only summary");
+    let repo_only = job_summary(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &repo_scope("acme/app"),
+        &settings(),
+    )
+    .await
+    .expect("the Repo-only summary");
     assert_eq!(repo_only.total_jobs, 1);
     assert_eq!(repo_only.pipelines, ["ci.yml"]);
     let named_project = job_summary(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &Scope::new(Some("acme/app".to_owned()), Some("backend".to_owned())).expect("a scope"),
         &settings(),
     )
@@ -1974,23 +2250,34 @@ async fn a_scope_with_no_repo_names_no_ci_run_and_no_job_link() {
     make_job_execution(&job).ci_job_id("J-1").create(&db).await;
     let ci_job_ids = BTreeSet::from(["J-1".to_owned()]);
     assert_eq!(
-        test_job_links(db.connection(), &repo_scope("acme/app"), &ci_job_ids)
-            .await
-            .expect("the links")
-            .len(),
+        test_job_links(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &repo_scope("acme/app"),
+            &ci_job_ids
+        )
+        .await
+        .expect("the links")
+        .len(),
         1,
         "the named Repo holds the link"
     );
     assert!(
-        test_job_links(db.connection(), &Scope::default(), &ci_job_ids)
-            .await
-            .expect("the unscoped links")
-            .is_empty(),
+        test_job_links(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &Scope::default(),
+            &ci_job_ids
+        )
+        .await
+        .expect("the unscoped links")
+        .is_empty(),
         "a scope with no Repo names no Job link"
     );
 
     let missing = ci_run_failures(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
         &Scope::default(),
         &run_id("1"),
         None,

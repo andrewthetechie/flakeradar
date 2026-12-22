@@ -66,7 +66,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let ListProjectsArgs { repo } = parse(arguments)?;
         let scope = scope(&repo, None)?;
         let name = scope.repo().unwrap_or_default();
-        for found in reads::list_repos(server.pool()).await? {
+        for found in reads::list_repos(server.pool(), &server.caller().scope).await? {
             if found.name == name {
                 return ToolAnswer::shaped(LISTS, &found.projects);
             }

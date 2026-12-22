@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::{
-    dto::ExplainingTestOut, dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut,
-    dto::JobSummaryOut, dto::RunnerStatOut, helpers::trend_for, model::EntityKind,
+    auth::Scope as AccessScope, dto::ExplainingTestOut, dto::JobExecutionOut, dto::JobHistoryOut,
+    dto::JobOut, dto::JobSummaryOut, dto::RunnerStatOut, helpers::trend_for, model::EntityKind,
     model::JobOutcome, model::JobStatus, types::CiRunAttempt,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
@@ -31,7 +31,8 @@ use crate::sql::{
 use super::board::{RunnerCounts, headline_counts, new_flaky_count, read_items, window_sums};
 use super::test_cases::{find_ids, search};
 use super::{
-    EXPLAINED_TESTS_MAX, RUNNER_STATS_LIMIT, ReadSettings, Scope, apply_scope, score_point,
+    EXPLAINED_TESTS_MAX, RUNNER_STATS_LIMIT, ReadSettings, Scope, apply_access, apply_scope,
+    score_point,
 };
 
 /// One Job's detail page.
@@ -41,14 +42,19 @@ use super::{
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn get_job(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     job_id: i64,
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<JobHistoryOut>, DbError> {
+    let mut conditions = Binds::new();
+    apply_access(access, "r.name", &mut conditions);
+    let id_placeholder = conditions.bind(Value::from(job_id));
+    conditions.raw(format!("j.id = {id_placeholder}"));
     let mut prefix = row_prefix(EntityKind::Job, impact_since(settings), "");
-    let id_placeholder = prefix.bind(Value::from(job_id));
+    let filter = prefix.embed(conditions.into_fragment());
     let (sql, values) = prefix.into_parts();
-    let Some(row) = one(db, format!("{sql}WHERE j.id = {id_placeholder}"), values).await? else {
+    let Some(row) = one(db, format!("{sql}{filter}"), values).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -75,7 +81,7 @@ pub async fn get_job(
         .map(|row| get::<String>(row, "ci_job_id"))
         .collect::<Result<_, _>>()?;
     let explained = explained_ci_job_ids(db, repo_id, &ci_job_ids).await?;
-    let runners = runner_stats(db, stored_id, settings.score_window).await?;
+    let runners = runner_stats(db, access, stored_id, settings.score_window).await?;
 
     let mut histories = job_executions_out(&exec_rows, &explained)?;
     if !histories.failed_ci_to_exec.is_empty() {
@@ -288,24 +294,34 @@ impl RunnerStat {
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn runner_stats(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     job_id: i32,
     window: usize,
 ) -> Result<Vec<RunnerStatOut>, DbError> {
+    let mut binds = Binds::new();
+    let _ = binds.bind(int_array(&[job_id]));
+    let _ = binds.bind(Value::from(i32::try_from(window).unwrap_or(i32::MAX)));
+    apply_access(access, "repos.name", &mut binds);
+    let filter = binds.suffix();
+    let filter = filter.trim_start_matches(" WHERE ");
+    let extra = if filter.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {filter}")
+    };
     let sql = format!(
         "SELECT job_executions.runner_name, job_executions.runner_labels, \
                 job_executions.status, {} AS explained \
            FROM job_executions \
            JOIN jobs ON jobs.id = job_executions.job_id \
            JOIN pipelines ON pipelines.id = jobs.pipeline_id \
-          WHERE job_executions.id IN (SELECT w.id FROM ({}) AS w)",
+           JOIN repos ON repos.id = pipelines.repo_id \
+          WHERE job_executions.id IN (SELECT w.id FROM ({}) AS w){}",
         job_execution_explained_sql(),
-        job_window_ids_overall_sql()
+        job_window_ids_overall_sql(),
+        extra
     );
-    let values = vec![
-        int_array(&[job_id]),
-        Value::from(i32::try_from(window).unwrap_or(i32::MAX)),
-    ];
-    let rows = rows(db, sql, values).await?;
+    let rows = rows(db, sql, binds.into_values()).await?;
     let mut stats = tally_runners(&rows)?;
     rank_runners(&mut stats);
     Ok(stats
@@ -408,6 +424,7 @@ fn runner_stat_out(stat: RunnerStat) -> RunnerStatOut {
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn job_summary(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     scope: &Scope,
     settings: &ReadSettings,
 ) -> Result<JobSummaryOut, DbError> {
@@ -415,7 +432,10 @@ pub async fn job_summary(
     // The Job descriptor names no Project column, so this binds the Repo alone
     // even for a scope that also names a Project: in a Jobs statement `p` is the
     // pipelines table.
-    let scoped = |binds: &mut Binds| apply_scope(scope, entity(EntityKind::Job), binds);
+    let scoped = |binds: &mut Binds| {
+        apply_access(access, "r.name", binds);
+        apply_scope(scope, entity(EntityKind::Job), binds);
+    };
     let counts = headline_counts(db, entity(EntityKind::Job), "job summary", &scoped).await?;
 
     let today = settings.today();
@@ -457,12 +477,13 @@ pub async fn job_summary(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn search_jobs(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     scope: &Scope,
     query: &str,
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<JobOut>, DbError> {
-    let rows = search(db, EntityKind::Job, scope, query, settings, limit).await?;
+    let rows = search(db, access, EntityKind::Job, scope, query, settings, limit).await?;
     read_items(db, EntityKind::Job, &rows, settings, |row, trend| {
         job_out(row, trend)
     })
@@ -479,9 +500,10 @@ pub async fn search_jobs(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn find_job_ids(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     scope: &Scope,
     name: &str,
     pipeline: Option<&str>,
 ) -> Result<Vec<i64>, DbError> {
-    find_ids(db, EntityKind::Job, scope, name, pipeline).await
+    find_ids(db, access, EntityKind::Job, scope, name, pipeline).await
 }

@@ -1,6 +1,15 @@
 {
   "components": {
     "schemas": {
+      "AccessLevel": {
+        "description": "What a Caller may do inside its Scope.",
+        "enum": [
+          "read",
+          "write",
+          "admin"
+        ],
+        "type": "string"
+      },
       "AcknowledgeIn": {
         "description": "A human's acknowledgement decision.",
         "properties": {
@@ -28,6 +37,380 @@
           "acknowledged"
         ],
         "type": "object"
+      },
+      "ApiTokenCreatedOut": {
+        "description": "A newly created or rotated token secret, shown once.\n\nThe raw secret is redacted from `Debug` so a log line or panic message that\nformats this value cannot leak it.",
+        "properties": {
+          "secret": {
+            "description": "The raw secret, shown only in this answer.",
+            "type": "string"
+          },
+          "token": {
+            "$ref": "#/components/schemas/ApiTokenOut",
+            "description": "The token without its raw secret."
+          }
+        },
+        "required": [
+          "token",
+          "secret"
+        ],
+        "type": "object"
+      },
+      "ApiTokenListOut": {
+        "description": "A page of API tokens.",
+        "properties": {
+          "items": {
+            "description": "The page's tokens.",
+            "items": {
+              "$ref": "#/components/schemas/ApiTokenOut"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "The total matching tokens.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "ApiTokenOut": {
+        "description": "An API token as an admin route serves it.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "What the token may do inside its Scope."
+          },
+          "all_repos": {
+            "description": "Whether the token's Scope covers every Repo.",
+            "type": "boolean"
+          },
+          "created_at": {
+            "description": "When the token was created.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "description": "The username that created the token.",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the token expires, or `None` when it never does.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The token's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "description": "The token's name.",
+            "type": "string"
+          },
+          "repos": {
+            "description": "The Repo names in the token's Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revoked_at": {
+            "description": "When the token was revoked, or `None` while it is not.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secrets": {
+            "description": "Every secret the token has held, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ApiTokenSecretOut"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TokenStatus",
+            "description": "The token's status now."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "access_level",
+          "all_repos",
+          "repos",
+          "created_at",
+          "created_by",
+          "status",
+          "secrets"
+        ],
+        "type": "object"
+      },
+      "ApiTokenSecretOut": {
+        "description": "One secret belonging to an API token, without the secret itself.",
+        "properties": {
+          "created_at": {
+            "description": "When this secret was created.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "hint": {
+            "description": "The last four characters of the presented secret.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The secret's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_used_at": {
+            "description": "When this secret was last used.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_until": {
+            "description": "When this secret stops being valid, or `None` while it is current.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "hint",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AuditEventListOut": {
+        "description": "A page of Audit entries.",
+        "properties": {
+          "items": {
+            "description": "The page's entries.",
+            "items": {
+              "$ref": "#/components/schemas/AuditEventOut"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "The total matching entries.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "AuditEventOut": {
+        "description": "One entry of the Audit log.",
+        "properties": {
+          "action": {
+            "description": "What was attempted, such as `token.create`.",
+            "type": "string"
+          },
+          "at": {
+            "description": "When the action happened.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "caller_id": {
+            "description": "The User's or API token's id, when known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "caller_kind": {
+            "$ref": "#/components/schemas/CallerKind",
+            "description": "What kind of Caller acted."
+          },
+          "caller_name": {
+            "description": "The username, token name or internal name.",
+            "type": "string"
+          },
+          "client_name": {
+            "description": "The MCP client's name, when the action came from one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "Extra structured facts that hold no secret."
+          },
+          "id": {
+            "description": "The entry's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "ip": {
+            "description": "The client's IP address, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditOutcome",
+            "description": "Whether the action succeeded, was refused or failed."
+          },
+          "repo": {
+            "description": "The Repo the action named, when it named one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "description": "The API token secret's id, when one was used.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "description": "The target of the action, when it had one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "at",
+          "caller_kind",
+          "caller_name",
+          "action",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "AuditOutcome": {
+        "description": "Whether an audited action succeeded was refused or failed.",
+        "enum": [
+          "ok",
+          "denied",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "AuditReadCountOut": {
+        "description": "One day's read count for a Caller, Repo and action.",
+        "properties": {
+          "action": {
+            "description": "The read action, such as `read.tests`.",
+            "type": "string"
+          },
+          "caller_id": {
+            "description": "The User's or API token's id, when known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "caller_kind": {
+            "$ref": "#/components/schemas/CallerKind",
+            "description": "What kind of Caller read."
+          },
+          "caller_name": {
+            "description": "The username, token name or internal name.",
+            "type": "string"
+          },
+          "client_name": {
+            "description": "The MCP client's name, when the read came from one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "count": {
+            "description": "How many reads matched.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "day": {
+            "description": "The UTC day the reads happened on.",
+            "format": "date",
+            "type": "string"
+          },
+          "repo": {
+            "description": "The Repo read, or `None` for a listing across the Scope.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "description": "The API token secret's id, when one was used.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "day",
+          "caller_kind",
+          "caller_name",
+          "action",
+          "count"
+        ],
+        "type": "object"
+      },
+      "AuditReadListOut": {
+        "description": "A page of daily read counts.",
+        "properties": {
+          "items": {
+            "description": "The page's read counts.",
+            "items": {
+              "$ref": "#/components/schemas/AuditReadCountOut"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "The total matching rows.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "CallerKind": {
+        "description": "The kind of Caller an Audit event records.",
+        "enum": [
+          "user",
+          "api_token",
+          "cli",
+          "system",
+          "anonymous"
+        ],
+        "type": "string"
       },
       "CiRunFailedJobOut": {
         "description": "One failed Job in a CI run attempt.",
@@ -2030,6 +2413,16 @@
         ],
         "type": "string"
       },
+      "TokenStatus": {
+        "description": "The status an API token has at a moment in time.",
+        "enum": [
+          "active",
+          "expiring",
+          "expired",
+          "revoked"
+        ],
+        "type": "string"
+      },
       "Trend": {
         "description": "The direction a score moved over the last [`TREND_DAYS`](crate::helpers::TREND_DAYS) days.",
         "enum": [
@@ -2038,6 +2431,97 @@
           "steady"
         ],
         "type": "string"
+      },
+      "UserListOut": {
+        "description": "A page of Users.",
+        "properties": {
+          "items": {
+            "description": "The page's Users.",
+            "items": {
+              "$ref": "#/components/schemas/UserOut"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "The total matching Users.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "UserOut": {
+        "description": "A User as an admin route serves it.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "What the User may do inside its Scope."
+          },
+          "all_repos": {
+            "description": "Whether the User's Scope covers every Repo.",
+            "type": "boolean"
+          },
+          "created_at": {
+            "description": "When the User was created.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "description": "The username that created the User.",
+            "type": "string"
+          },
+          "disabled_at": {
+            "description": "When an admin disabled the User, or `None` while active.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The User's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_login_at": {
+            "description": "When the User last signed in.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "must_change_password": {
+            "description": "Whether the User must choose a new password before other routes answer.",
+            "type": "boolean"
+          },
+          "repos": {
+            "description": "The Repo names in the User's Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "username": {
+            "description": "The username as it was created.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "access_level",
+          "all_repos",
+          "repos",
+          "must_change_password",
+          "created_at",
+          "created_by"
+        ],
+        "type": "object"
       },
       "ValidationIssue": {
         "description": "One entry of the `detail` list a 422 response carries.",
@@ -2088,6 +2572,509 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/admin/audit": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "list_audit",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEventListOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lists Audit entries.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/audit.csv": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "export_audit_csv",
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Exports Audit entries as CSV with spreadsheet formula cells escaped.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/audit/reads": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "list_audit_reads",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditReadListOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lists daily read counts.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/tokens": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "list_tokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTokenListOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lists API tokens.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "create_token",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTokenCreatedOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Creates an API token and returns its secret once.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/tokens/{id}": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "get_token",
+        "parameters": [
+          {
+            "description": "The token's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTokenOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token not found"
+          }
+        },
+        "summary": "Reads one API token.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "patch": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "update_token",
+        "parameters": [
+          {
+            "description": "The token's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTokenOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token not found"
+          }
+        },
+        "summary": "Updates an API token.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/tokens/{id}/revoke": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "revoke_token",
+        "parameters": [
+          {
+            "description": "The token's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          }
+        },
+        "summary": "Revokes an API token.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/tokens/{id}/rotate": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "rotate_token",
+        "parameters": [
+          {
+            "description": "The token's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTokenCreatedOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token not found"
+          }
+        },
+        "summary": "Rotates an API token and returns the new secret once.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/users": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserListOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lists Users.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "create_user",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Username exists"
+          }
+        },
+        "summary": "Creates a User.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/users/{id}": {
+      "delete": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "delete_user",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "409": {
+            "description": "Last active admin"
+          }
+        },
+        "summary": "Deletes a User.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "get_user",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found"
+          }
+        },
+        "summary": "Reads one User.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "patch": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "update_user",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found"
+          },
+          "409": {
+            "description": "Last active admin"
+          }
+        },
+        "summary": "Updates a User.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/users/{id}/disable": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "disable_user",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Last active admin"
+          }
+        },
+        "summary": "Disables a User.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/users/{id}/enable": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "enable_user",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Enables a User.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/users/{id}/password": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "reset_password",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Password reset"
+          }
+        },
+        "summary": "Resets a User's password.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/users/{id}/totp/reset": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "reset_totp",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Second factor cleared"
+          }
+        },
+        "summary": "Clears a User's second factor.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/ci-runs/{ci_run_id}/failures": {
       "get": {
         "description": "# Errors\n\nAnswers 404 for an unknown Repo, CI run or attempt, 422 for an unusable Repo\nname or a path or attempt outside its rules, and 500 when a query fails.",

@@ -183,6 +183,14 @@ pub const EXECUTION_RETENTION_DAYS: i64 = 90;
 /// (ADR 0007); the table grows by one row per Test or Job per day.
 pub const SCORE_HISTORY_RETENTION_DAYS: i64 = 365;
 
+/// How many days an Audit log entry or daily read count is kept.
+///
+/// Ninety days covers a quarter of logins, token changes and refusals, which is
+/// what an operator reviewing an incident needs, while keeping the Audit tables
+/// bounded. `FLAKERADAR_AUDIT_RETENTION_DAYS` sets it and the existing prune step
+/// applies it.
+pub const AUDIT_RETENTION_DAYS: i64 = 90;
+
 /// How many days after a Test is first seen it still counts as new.
 ///
 /// A week is long enough that a Test which has survived its first week is no

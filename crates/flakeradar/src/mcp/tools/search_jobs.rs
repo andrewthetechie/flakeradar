@@ -79,6 +79,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let scope = scope(&args.repo, None)?;
         let found = reads::search_jobs(
             server.pool(),
+            &server.caller().scope,
             &scope,
             query,
             &server.read_settings(),

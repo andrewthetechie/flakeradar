@@ -7,10 +7,14 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::io::IsTerminal as _;
+use std::io::Read as _;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
+use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller};
+use flakeradar_db::clock::{Clock as _, SystemClock};
 use reqwest::StatusCode;
 
 use crate::settings::{DEFAULT_HOST, Settings};
@@ -28,12 +32,36 @@ pub const HEALTH_PATH: &str = "/api/health";
 const LOOPBACK_V6: &str = "::1";
 
 /// What the command line asked the binary to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
     /// Serve the API, the MCP endpoint and the embedded dashboard.
     Serve,
     /// Check that a running server answers `GET /api/health`.
     Healthcheck,
+    /// Manage Users in the database.
+    Admin {
+        /// The admin action to run.
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
+}
+
+/// The `flakeradar admin` actions.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AdminCommand {
+    /// Create a User in the database.
+    Create {
+        /// The User's username.
+        username: String,
+    },
+    /// Set a User's password, and optionally clear their second factor.
+    ResetPassword {
+        /// The User's username.
+        username: String,
+        /// Also clear the User's second factor.
+        #[arg(long)]
+        clear_2fa: bool,
+    },
 }
 
 /// The parsed command line.
@@ -56,7 +84,7 @@ impl Cli {
     /// The action the command line asks for, serving when it named none.
     #[must_use]
     pub fn action(&self) -> Command {
-        self.command.unwrap_or(Command::Serve)
+        self.command.clone().unwrap_or(Command::Serve)
     }
 }
 
@@ -107,4 +135,115 @@ pub async fn healthcheck(settings: &Settings) -> anyhow::Result<()> {
         return Ok(());
     }
     anyhow::bail!("{url} answered {status}")
+}
+
+/// Reads one password from a no-echo prompt on a terminal or one line from
+/// standard input.
+///
+/// # Errors
+///
+/// Returns an error when standard input cannot be read or the terminal prompt
+/// cannot be shown.
+pub fn read_password() -> anyhow::Result<String> {
+    if std::io::stdin().is_terminal() {
+        let first = rpassword::prompt_password("Password: ")
+            .context("reading the password without echo")?;
+        let second = rpassword::prompt_password("Confirm password: ")
+            .context("reading the password confirmation without echo")?;
+        if first != second {
+            anyhow::bail!("passwords do not match");
+        }
+        return Ok(first);
+    }
+    let mut line = String::new();
+    let mut stdin = std::io::stdin();
+    let _ = stdin
+        .read_to_string(&mut line)
+        .context("reading the password from standard input")?;
+    let first = line.lines().next().unwrap_or_default();
+    Ok(first.to_owned())
+}
+
+/// Connects to the database and applies the migrations.
+async fn admin_pool(settings: &Settings) -> anyhow::Result<sea_orm::DatabaseConnection> {
+    let pool = flakeradar_db::connect(
+        settings.database_url.expose(),
+        settings.database_settings()?,
+    )
+    .await
+    .context("connecting to the database")?;
+    flakeradar_db::run_migrations(&pool)
+        .await
+        .context("migrating the database")?;
+    Ok(pool)
+}
+
+/// Creates a User from the CLI, as an admin over all Repos.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be reached, the username exists or
+/// the password breaks the policy.
+pub async fn admin_create(
+    settings: &Settings,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<()> {
+    let pool = admin_pool(settings).await?;
+    let now = SystemClock.now();
+    let new = flakeradar_db::auth::NewUser {
+        username: username.to_owned(),
+        password: password.to_owned(),
+        access_level: AccessLevel::Admin,
+        all_repos: true,
+        repos: Vec::new(),
+        must_change_password: false,
+        created_by: "cli".to_owned(),
+    };
+    flakeradar_db::auth::create_user(&pool, &new, &Caller::cli(), None, now)
+        .await
+        .with_context(|| format!("creating User '{username}'"))?;
+    Ok(())
+}
+
+/// Resets a User's password from the CLI, optionally clearing their second
+/// factor.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be reached, the User does not exist
+/// or the password breaks the policy.
+pub async fn admin_reset_password(
+    settings: &Settings,
+    username: &str,
+    password: &str,
+    clear_2fa: bool,
+) -> anyhow::Result<()> {
+    let pool = admin_pool(settings).await?;
+    let now = SystemClock.now();
+    let user = flakeradar_db::auth::find_user_by_username(&pool, username)
+        .await
+        .context("looking up the User")?
+        .ok_or_else(|| anyhow::anyhow!("no User named '{username}'"))?;
+    flakeradar_db::auth::set_password(&pool, user.id, password, false, &Caller::cli(), None, now)
+        .await
+        .with_context(|| format!("resetting the password for '{username}'"))?;
+    if clear_2fa {
+        flakeradar_db::audit::record(
+            &pool,
+            flakeradar_db::audit::AuditRecord {
+                caller: &Caller::cli(),
+                ip: None,
+                action: "totp.disable",
+                repo: None,
+                target: Some(&user.id.to_string()),
+                outcome: AuditOutcome::Ok,
+                detail: None,
+                at: now,
+            },
+        )
+        .await
+        .context("recording the second-factor reset")?;
+    }
+    Ok(())
 }

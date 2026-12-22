@@ -16,6 +16,7 @@
     )
 )]
 
+pub mod auth;
 pub mod classify;
 pub mod decision;
 pub mod defaults;

@@ -1223,6 +1223,9 @@ async fn link_writes_reset_the_closed_flag() {
 
     issue_links::unlink_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(flagged),
         &ReadSettings::default(),
@@ -1291,6 +1294,9 @@ async fn job_link_change_and_unlink_reset_the_check_stamp() {
 
     issue_links::link_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Job,
         i64::from(job),
         301,
@@ -1308,6 +1314,9 @@ async fn job_link_change_and_unlink_reset_the_check_stamp() {
 
     issue_links::link_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Job,
         i64::from(job),
         44,
@@ -1328,9 +1337,17 @@ async fn job_link_change_and_unlink_reset_the_check_stamp() {
         "the new link is checked"
     );
 
-    issue_links::unlink_issue(db.connection(), EntityKind::Job, i64::from(job), &reads)
-        .await
-        .expect("the unlink succeeds");
+    issue_links::unlink_issue(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        EntityKind::Job,
+        i64::from(job),
+        &reads,
+    )
+    .await
+    .expect("the unlink succeeds");
     assert_eq!(
         link_of(&db, EntityKind::Job, job).await.number,
         None,
@@ -1491,6 +1508,9 @@ async fn an_unlink_clears_both_halves_and_a_rearm_keeps_its_stamp() {
 
     issue_links::unlink_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(unlinked),
         &ReadSettings::default(),
@@ -1558,6 +1578,9 @@ async fn an_unlink_after_a_rearm_clears_the_kept_stamp(kind: EntityKind) {
 
     issue_links::unlink_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         kind,
         i64::from(id),
         &ReadSettings::default(),
@@ -1616,6 +1639,9 @@ async fn an_unlink_rearms_a_declined_link_and_the_filer_files_it_again() {
 
     issue_links::unlink_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test),
         &ReadSettings::default(),
@@ -1629,6 +1655,9 @@ async fn an_unlink_rearms_a_declined_link_and_the_filer_files_it_again() {
 
     issue_links::unlink_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Job,
         i64::from(job),
         &ReadSettings::default(),
@@ -1694,6 +1723,9 @@ async fn every_link_write_clears_the_fixed_note_stamp() {
 
     issue_links::link_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(relinked),
         22,
@@ -1707,6 +1739,9 @@ async fn every_link_write_clears_the_fixed_note_stamp() {
 
     issue_links::link_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Job,
         i64::from(job),
         41,
@@ -1721,6 +1756,9 @@ async fn every_link_write_clears_the_fixed_note_stamp() {
 
     issue_links::unlink_issue(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(unlinked),
         &ReadSettings::default(),

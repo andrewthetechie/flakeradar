@@ -96,6 +96,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         };
         let result = reads::ci_run_failures(
             server.pool(),
+            &server.caller().scope,
             &scope,
             &ci_run_id,
             args.ci_run_attempt,

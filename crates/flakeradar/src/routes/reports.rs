@@ -27,6 +27,7 @@ use flakeradar_core::{
     identity::normalize_repo, identity::normalize_root, lax, model::ReportStatus,
     parsing::ParseError, parsing::classify_report, text::strip_wire_whitespace,
 };
+use flakeradar_db::audit;
 use flakeradar_db::list_reports as report_queue;
 use flakeradar_db::{
     DismissAnswer, NewJunitReport, NewPipelineReport, RetryAnswer, accept_junit_report,
@@ -37,6 +38,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use crate::app::AppState;
+use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult, identity_error};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, off_thread, query_loc};
 use crate::middleware::require_token;
@@ -468,6 +470,7 @@ impl Validate for ListQuery {
 )]
 pub async fn ingest(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<IngestQuery>,
     request: Request,
 ) -> RouteResult<Response> {
@@ -484,6 +487,19 @@ pub async fn ingest(
     let project_name =
         normalize_project(query.project.as_deref()).map_err(|error| identity_error(&error))?;
     let root = normalize_root(query.root.as_deref()).map_err(|error| identity_error(&error))?;
+    if let Err(error) = auth.require_write(&repo_name) {
+        audit::record_denied(
+            state.pool(),
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "report.upload",
+            Some(&repo_name),
+            None,
+            state.clock().now(),
+        )
+        .await;
+        return Err(error.into());
+    }
     let line_base = query.line_base;
     parse_report_body(content.clone(), line_base).await?;
     // The number `validate` already accepted, or nothing at all: a value past the
@@ -508,8 +524,17 @@ pub async fn ingest(
         pipeline: blank_to_none(query.pipeline),
         default_branch: blank_to_none(query.default_branch),
     };
-    let answer =
-        accept_junit_report(state.pool(), &repo_name, &project_name, candidate, now).await?;
+    let answer = accept_junit_report(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        &repo_name,
+        &project_name,
+        candidate,
+        now,
+    )
+    .await?;
     Ok(accepted(answer))
 }
 
@@ -637,8 +662,23 @@ fn blank_to_none(value: Option<String>) -> Option<String> {
 )]
 pub async fn ingest_pipeline(
     State(state): State<AppState>,
+    auth: Auth,
     ApiJson(payload): ApiJson<PipelineReportIn>,
 ) -> RouteResult<Response> {
+    let repo_name = normalize_repo(&payload.repo).map_err(|error| identity_error(&error))?;
+    if let Err(error) = auth.require_write(&repo_name) {
+        audit::record_denied(
+            state.pool(),
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "report.upload",
+            Some(&repo_name),
+            None,
+            state.clock().now(),
+        )
+        .await;
+        return Err(error.into());
+    }
     let now = state.clock().now();
     // The stored body is the whole Report as canonical JSON, which is CPU work
     // proportional to a body that can be 20 MiB: it runs off the async worker, and
@@ -660,7 +700,16 @@ pub async fn ingest_pipeline(
         pipeline: Some(payload.pipeline.clone()),
         default_branch: payload.default_branch.clone(),
     };
-    let answer = accept_pipeline_report(state.pool(), &payload.repo, report, now).await?;
+    let answer = accept_pipeline_report(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        &repo_name,
+        report,
+        now,
+    )
+    .await?;
     Ok(accepted(answer))
 }
 
@@ -675,8 +724,20 @@ pub async fn ingest_pipeline(
     tag = "reports",
     responses((status = 200, body = ReportSummaryOut))
 )]
-pub async fn summary(State(state): State<AppState>) -> RouteResult<Json<ReportSummaryOut>> {
-    Ok(Json(report_summary(state.pool()).await?))
+pub async fn summary(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> RouteResult<Json<ReportSummaryOut>> {
+    let out = report_summary(state.pool(), &auth.caller.scope).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        None,
+        "read.reports",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(out))
 }
 
 /// The Report queue, newest first.
@@ -697,6 +758,7 @@ pub async fn summary(State(state): State<AppState>) -> RouteResult<Json<ReportSu
 )]
 pub async fn list_reports(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> RouteResult<Json<Vec<ReportOut>>> {
     if let Some(status) = &query.status
@@ -711,9 +773,22 @@ pub async fn list_reports(
         )
         .into());
     }
-    Ok(Json(
-        report_queue(state.pool(), query.status.as_deref(), query.limit).await?,
-    ))
+    let reports = report_queue(
+        state.pool(),
+        &auth.caller.scope,
+        query.status.as_deref(),
+        query.limit,
+    )
+    .await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        None,
+        "read.reports",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(reports))
 }
 
 /// One Report, by its id.
@@ -731,11 +806,23 @@ pub async fn list_reports(
 )]
 pub async fn get_report(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<ReportPath>,
 ) -> RouteResult<Json<ReportOut>> {
-    let stored = stored_report(state.pool(), path.report_id).await?;
+    let stored = stored_report(state.pool(), &auth.caller.scope, path.report_id).await?;
     match stored {
-        Some(stored) => Ok(Json(stored.into_out()?)),
+        Some(stored) => {
+            let out = stored.into_out()?;
+            audit::record_read(
+                state.pool(),
+                &auth.caller,
+                Some(&out.repo),
+                "read.reports",
+                state.clock().now(),
+            )
+            .await;
+            Ok(Json(out))
+        }
         None => Err(not_found()),
     }
 }
@@ -765,9 +852,32 @@ pub async fn get_report(
 )]
 pub async fn retry_report(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<ReportPath>,
 ) -> RouteResult<Json<ReportOut>> {
-    match retry_failed_report(state.pool(), path.report_id).await? {
+    if !auth.caller.access.can_write() {
+        audit::record_denied(
+            state.pool(),
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "report.retry",
+            None,
+            Some(&path.report_id.to_string()),
+            state.clock().now(),
+        )
+        .await;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into());
+    }
+    match retry_failed_report(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        path.report_id,
+        state.clock().now(),
+    )
+    .await?
+    {
         RetryAnswer::Retried(stored) => Ok(Json(stored.into_out()?)),
         RetryAnswer::NotFailed => {
             Err(ApiError::new(StatusCode::CONFLICT, "Only failed reports can be retried").into())
@@ -798,9 +908,32 @@ pub async fn retry_report(
 )]
 pub async fn delete_report(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<ReportPath>,
 ) -> RouteResult<StatusCode> {
-    match dismiss_failed_report(state.pool(), path.report_id).await? {
+    if !auth.caller.access.can_write() {
+        audit::record_denied(
+            state.pool(),
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "report.delete",
+            None,
+            Some(&path.report_id.to_string()),
+            state.clock().now(),
+        )
+        .await;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into());
+    }
+    match dismiss_failed_report(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        path.report_id,
+        state.clock().now(),
+    )
+    .await?
+    {
         DismissAnswer::Dismissed => Ok(StatusCode::NO_CONTENT),
         DismissAnswer::NotFailed => {
             Err(ApiError::new(StatusCode::CONFLICT, "Only failed reports can be deleted").into())

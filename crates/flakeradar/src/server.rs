@@ -263,13 +263,16 @@ impl Server {
         // start: this channel tells the bound when the signal came.
         let (signalled, shutdown_seen) = tokio::sync::oneshot::channel::<()>();
         let serve = async {
-            axum::serve(self.listener, self.app)
-                .with_graceful_shutdown(async move {
-                    shutdown.await;
-                    // A closed receiver means the drain already ended.
-                    let _ = signalled.send(());
-                })
-                .await
+            axum::serve(
+                self.listener,
+                self.app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                shutdown.await;
+                // A closed receiver means the drain already ended.
+                let _ = signalled.send(());
+            })
+            .await
         };
         tokio::pin!(serve);
         let worker_ended = self.worker.ended();

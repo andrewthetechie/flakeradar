@@ -107,8 +107,14 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                 ));
             };
             let scope = scope(repo, Some(args.project.as_str()))?;
-            let ids = reads::find_test_ids(server.pool(), &scope, name, args.classname.as_deref())
-                .await?;
+            let ids = reads::find_test_ids(
+                server.pool(),
+                &server.caller().scope,
+                &scope,
+                name,
+                args.classname.as_deref(),
+            )
+            .await?;
             only_id(
                 &ids,
                 "test",
@@ -123,6 +129,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         };
         let Some(history) = reads::get_test(
             server.pool(),
+            &server.caller().scope,
             test_id,
             &read_settings,
             args.executions_limit,
@@ -131,7 +138,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         else {
             return Err(ToolFailure::Tool(format!("No test with id {test_id}.")));
         };
-        let failure = reads::latest_failure(server.pool(), test_id).await?;
+        let failure = reads::latest_failure(server.pool(), &server.caller().scope, test_id).await?;
         ToolAnswer::shaped(
             LISTS,
             &TestDetail {

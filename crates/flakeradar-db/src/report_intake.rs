@@ -17,8 +17,14 @@
 
 use chrono::Utc;
 use flakeradar_core::{
-    dto::IngestAccepted, dto::PipelineReportIn, dto::ReportOut, dto::ReportSummaryOut,
-    helpers::body_digest, model::ReportKind, model::ReportStatus,
+    auth::{AuditOutcome, Caller, Scope as AccessScope},
+    dto::IngestAccepted,
+    dto::PipelineReportIn,
+    dto::ReportOut,
+    dto::ReportSummaryOut,
+    helpers::body_digest,
+    model::ReportKind,
+    model::ReportStatus,
 };
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
@@ -26,9 +32,11 @@ use sea_orm::{
     IntoActiveModel, JsonValue, Set, Statement, TransactionSession, TransactionTrait, Value,
 };
 
+use crate::audit::{self, AuditRecord};
 use crate::entities::reports;
 use crate::error::DbError;
 use crate::identity::{get_or_create_project, get_or_create_repo};
+use crate::reads::apply_access;
 use crate::sql::{Binds, ci_run_id, get, one, required_one, rows};
 
 /// The JUnit duplicate identity: a CI retry whose response was lost uploads the
@@ -223,13 +231,23 @@ pub async fn find_junit_duplicate(
 /// Returns [`DbError::Database`] when the transaction, a statement or the commit
 /// fails, and [`DbError::UnknownReportStatus`] when a duplicate's stored status is
 /// one this version does not write.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the accept names the Access Scope, Caller, IP, repo, project and clock"
+)]
 pub async fn accept_junit_report(
     db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     repo: &str,
     project: &str,
     candidate: NewJunitReport,
     now: DateTimeWithTimeZone,
 ) -> Result<IngestAccepted, DbError> {
+    if !access.contains(repo) {
+        return Err(out_of_scope());
+    }
     let transaction = db.begin().await?;
     let created = get_or_create_project(&transaction, repo, project, now).await?;
     let candidate = NewJunitReport {
@@ -241,8 +259,25 @@ pub async fn accept_junit_report(
         // A duplicate queues nothing, and the Repo and Project this call may have
         // created are not committed either.
         transaction.rollback().await?;
+        let report_id = i64::from(existing.id);
+        let audit_tx = db.begin().await?;
+        audit::record(
+            &audit_tx,
+            AuditRecord {
+                caller,
+                ip,
+                action: "report.upload",
+                repo: Some(repo),
+                target: Some(&report_id.to_string()),
+                outcome: AuditOutcome::Ok,
+                detail: None,
+                at: now,
+            },
+        )
+        .await?;
+        audit_tx.commit().await?;
         return Ok(IngestAccepted {
-            report_id: i64::from(existing.id),
+            report_id,
             status: report_status(&existing.status)?,
             duplicate: true,
         });
@@ -250,9 +285,24 @@ pub async fn accept_junit_report(
     let inserted = reports::Entity::insert(candidate.into_active_model(now))
         .exec_with_returning(&transaction)
         .await?;
+    let report_id = i64::from(inserted.id);
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "report.upload",
+            repo: Some(repo),
+            target: Some(&report_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await?;
     transaction.commit().await?;
     Ok(IngestAccepted {
-        report_id: i64::from(inserted.id),
+        report_id,
         status: ReportStatus::Pending,
         duplicate: false,
     })
@@ -271,10 +321,16 @@ pub async fn accept_junit_report(
 /// fails, which leaves neither the Repo nor the Report stored.
 pub async fn accept_pipeline_report(
     db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     repo: &str,
     report: NewPipelineReport,
     now: DateTimeWithTimeZone,
 ) -> Result<IngestAccepted, DbError> {
+    if !access.contains(repo) {
+        return Err(out_of_scope());
+    }
     let transaction = db.begin().await?;
     let created = get_or_create_repo(&transaction, repo, now).await?;
     let report = NewPipelineReport {
@@ -284,12 +340,34 @@ pub async fn accept_pipeline_report(
     let inserted = reports::Entity::insert(report.into_active_model(now))
         .exec_with_returning(&transaction)
         .await?;
+    let report_id = i64::from(inserted.id);
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "report.upload",
+            repo: Some(repo),
+            target: Some(&report_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await?;
     transaction.commit().await?;
     Ok(IngestAccepted {
-        report_id: i64::from(inserted.id),
+        report_id,
         status: ReportStatus::Pending,
         duplicate: false,
     })
+}
+
+/// The refusal an upload outside the Caller's Scope answers with.
+fn out_of_scope() -> DbError {
+    DbError::OutOfScope {
+        detail: "This credential does not cover that Repo.".to_owned(),
+    }
 }
 
 /// The stored body of a JUnit Report and the `line_base` it was parsed with.
@@ -440,6 +518,7 @@ impl StoredReport {
 /// Returns [`DbError::Database`] when the statement fails or a row cannot be read.
 pub async fn stored_report(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     report_id: i64,
 ) -> Result<Option<StoredReport>, DbError> {
     let sql = "SELECT reports.*, repos.name AS repo_name, projects.name AS project_name \
@@ -450,9 +529,13 @@ pub async fn stored_report(
     let Some(row) = one(db, sql, vec![Value::from(report_id)]).await? else {
         return Ok(None);
     };
+    let repo: String = get(&row, "repo_name")?;
+    if !access.contains(&repo) {
+        return Ok(None);
+    }
     Ok(Some(StoredReport {
         report: reports::Model::from_query_result(&row, "")?,
-        repo: get(&row, "repo_name")?,
+        repo,
         project: get(&row, "project_name")?,
     }))
 }
@@ -473,8 +556,12 @@ enum FailedGuard {
 /// Loads the Report `report_id` names and refuses what no manual write accepts:
 /// every status but Failed. This is the whole Failed guard; a caller who answers
 /// a refusal maps it to its own enum.
-async fn load_failed(db: &impl ConnectionTrait, report_id: i64) -> Result<FailedGuard, DbError> {
-    Ok(match stored_report(db, report_id).await? {
+async fn load_failed(
+    db: &impl ConnectionTrait,
+    access: &AccessScope,
+    report_id: i64,
+) -> Result<FailedGuard, DbError> {
+    Ok(match stored_report(db, access, report_id).await? {
         None => FailedGuard::NotFound,
         Some(stored) if stored.report.status == ReportStatus::Failed.as_str() => {
             FailedGuard::Failed(Box::new(stored))
@@ -517,16 +604,42 @@ pub enum DismissAnswer {
 ///
 /// Returns [`DbError::Database`] when the load or the write fails.
 pub async fn retry_failed_report(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     report_id: i64,
+    now: DateTimeWithTimeZone,
 ) -> Result<RetryAnswer, DbError> {
-    let mut stored = match load_failed(db, report_id).await? {
-        FailedGuard::NotFound => return Ok(RetryAnswer::NotFound),
-        FailedGuard::NotFailed => return Ok(RetryAnswer::NotFailed),
+    let transaction = db.begin().await?;
+    let mut stored = match load_failed(&transaction, access, report_id).await? {
+        FailedGuard::NotFound => {
+            transaction.rollback().await?;
+            return Ok(RetryAnswer::NotFound);
+        }
+        FailedGuard::NotFailed => {
+            transaction.rollback().await?;
+            return Ok(RetryAnswer::NotFailed);
+        }
         FailedGuard::Failed(stored) => stored,
     };
     reset_for_retry(&mut stored.report);
-    write_report(&stored.report, db).await?;
+    write_report(&stored.report, &transaction).await?;
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "report.retry",
+            repo: Some(&stored.repo),
+            target: Some(&report_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(RetryAnswer::Retried(stored))
 }
 
@@ -537,15 +650,41 @@ pub async fn retry_failed_report(
 ///
 /// Returns [`DbError::Database`] when the load or the delete fails.
 pub async fn dismiss_failed_report(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     report_id: i64,
+    now: DateTimeWithTimeZone,
 ) -> Result<DismissAnswer, DbError> {
-    let id = match load_failed(db, report_id).await? {
-        FailedGuard::NotFound => return Ok(DismissAnswer::NotFound),
-        FailedGuard::NotFailed => return Ok(DismissAnswer::NotFailed),
-        FailedGuard::Failed(stored) => stored.report.id,
+    let transaction = db.begin().await?;
+    let (id, repo) = match load_failed(&transaction, access, report_id).await? {
+        FailedGuard::NotFound => {
+            transaction.rollback().await?;
+            return Ok(DismissAnswer::NotFound);
+        }
+        FailedGuard::NotFailed => {
+            transaction.rollback().await?;
+            return Ok(DismissAnswer::NotFailed);
+        }
+        FailedGuard::Failed(stored) => (stored.report.id, stored.repo),
     };
-    reports::Entity::delete_by_id(id).exec(db).await?;
+    reports::Entity::delete_by_id(id).exec(&transaction).await?;
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "report.delete",
+            repo: Some(&repo),
+            target: Some(&report_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(DismissAnswer::Dismissed)
 }
 
@@ -557,20 +696,21 @@ pub async fn dismiss_failed_report(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
-pub async fn report_summary(db: &impl ConnectionTrait) -> Result<ReportSummaryOut, DbError> {
-    let sql = "SELECT count(*) FILTER (WHERE status = $1) AS pending, \
-                      count(*) FILTER (WHERE status = $2) AS failed \
-                 FROM reports";
-    let row = required_one(
-        db,
-        sql,
-        vec![
-            Value::from(ReportStatus::Pending.as_str()),
-            Value::from(ReportStatus::Failed.as_str()),
-        ],
-        "report summary",
-    )
-    .await?;
+pub async fn report_summary(
+    db: &impl ConnectionTrait,
+    access: &AccessScope,
+) -> Result<ReportSummaryOut, DbError> {
+    let mut binds = Binds::new();
+    let pending = binds.bind(Value::from(ReportStatus::Pending.as_str()));
+    let failed = binds.bind(Value::from(ReportStatus::Failed.as_str()));
+    apply_access(access, "repos.name", &mut binds);
+    let sql = format!(
+        "SELECT count(*) FILTER (WHERE reports.status = {pending}) AS pending, \
+                count(*) FILTER (WHERE reports.status = {failed}) AS failed \
+           FROM reports JOIN repos ON reports.repo_id = repos.id{}",
+        binds.suffix()
+    );
+    let row = required_one(db, sql, binds.into_values(), "report summary").await?;
     Ok(ReportSummaryOut {
         pending: get(&row, "pending")?,
         failed: get(&row, "failed")?,
@@ -586,11 +726,13 @@ pub async fn report_summary(db: &impl ConnectionTrait) -> Result<ReportSummaryOu
 /// Returns [`DbError::Database`] when the statement fails or a row cannot be read.
 pub async fn list_reports(
     db: &impl ConnectionTrait,
+    access: &AccessScope,
     status: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ReportOut>, DbError> {
     let mut sql = QUEUE_SELECT.to_owned();
     let mut binds = Binds::new();
+    apply_access(access, "repos.name", &mut binds);
     if let Some(status) = status {
         binds.eq("reports.status", Value::from(status));
     }

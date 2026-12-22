@@ -26,6 +26,8 @@ rust-version = "1.100"
 # `dep.workspace = true`. Features are enabled per member, so one crate's
 # convenience feature is not silently forced on the rest (M-CARGO-WORKSPACE).
 anyhow = { version = "1", default-features = false }
+argon2 = { version = "0.5", default-features = false }
+base64 = { version = "0.22", default-features = false }
 axum = { version = "0.8", default-features = false }
 chrono = { version = "0.4", default-features = false }
 clap = { version = "4", default-features = false }
@@ -41,6 +43,7 @@ form_urlencoded = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 # `flakeradar-db` names this because sea-orm's statement-logging level is a
 # `log::LevelFilter`, and that is the one place that sets it.
+ipnet = { version = "2", default-features = false }
 log = { version = "0.4", default-features = false }
 # `flakeradar`'s multipart reader finds a boundary in a 20 MiB body with this,
 # whose `memmem` search is linear in the haystack whatever the needle looks like.
@@ -50,7 +53,9 @@ mimalloc = { version = "0.1", default-features = false }
 regex = { version = "1", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "3", default-features = false }
+rand = { version = "0.8", default-features = false }
 roxmltree = { version = "0.21", default-features = false }
+rpassword = { version = "7", default-features = false }
 rust-embed = { version = "8", default-features = false }
 sea-orm = { version = "2", default-features = false }
 sea-orm-migration = { version = "2", default-features = false }

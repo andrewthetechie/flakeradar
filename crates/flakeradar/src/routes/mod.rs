@@ -8,6 +8,7 @@
 
 // Rust guideline compliant 2026-07-21
 
+pub mod accounts;
 pub mod admin;
 pub mod issues;
 pub mod ops;
@@ -48,6 +49,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(reads::router(state.clone()))
         .merge(issues::router(state.clone()))
         .merge(admin::router(state.clone()))
+        .merge(accounts::router())
         .merge(mcp::router(state));
     docs::router(router)
 }

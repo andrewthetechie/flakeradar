@@ -11,9 +11,12 @@ publish = false
 workspace = true
 
 [dependencies]
+argon2 = { workspace = true, features = ["alloc", "password-hash", "rand"] }
+base64 = { workspace = true, features = ["std"] }
 chrono = { workspace = true, features = ["clock", "std"] }
 flakeradar-core.workspace = true
 log.workspace = true
+rand = { workspace = true, features = ["std", "std_rng"] }
 sea-orm = { workspace = true, features = [
   "macros",
   "runtime-tokio-rustls",
@@ -27,6 +30,7 @@ sea-orm-migration = { workspace = true, features = [
 ] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2.workspace = true
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }

@@ -132,6 +132,12 @@ pub enum DbError {
         /// The decision it named the row for.
         decision: &'static str,
     },
+    /// The Caller's Scope does not cover the Repo the write named.
+    #[error("{detail}")]
+    OutOfScope {
+        /// The sentence the upload route publishes.
+        detail: String,
+    },
     /// The driver rejected a statement or could not reach the server.
     #[error(transparent)]
     Database(#[from] sea_orm::DbErr),

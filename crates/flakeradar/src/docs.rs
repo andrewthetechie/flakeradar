@@ -14,15 +14,49 @@ use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use flakeradar_core::{
-    dto::AcknowledgeIn, dto::CiRunFailedJobOut, dto::CiRunFailuresOut, dto::CiRunTestFailureOut,
-    dto::DeletedCountsOut, dto::ExecutionOut, dto::ExplainingJobOut, dto::ExplainingTestOut,
-    dto::HistoryOut, dto::IngestAccepted, dto::IssueLinkIn, dto::JobExecutionOut,
-    dto::JobHistoryOut, dto::JobOut, dto::JobPage, dto::JobResultIn, dto::JobSummaryOut,
-    dto::LocSegment, dto::LocationOut, dto::PipelineReportIn, dto::ProjectDeleteOut,
-    dto::ProjectOut, dto::QuarantineIn, dto::QuarantineItem, dto::ReadinessOut, dto::RepoDeleteOut,
-    dto::RepoOut, dto::ReportCountsOut, dto::ReportOut, dto::ReportSummaryOut, dto::RunnerStatOut,
-    dto::ScorePointOut, dto::SummaryOut, dto::TestJobLinkOut, dto::TestOut, dto::TestPage,
-    dto::ValidationIssue, model::JobStatus,
+    auth::{
+        AccessLevel, ApiTokenCreatedOut, ApiTokenListOut, ApiTokenOut, ApiTokenSecretOut,
+        AuditEventListOut, AuditEventOut, AuditOutcome, AuditReadCountOut, AuditReadListOut,
+        CallerKind, TokenStatus, UserListOut, UserOut,
+    },
+    dto::AcknowledgeIn,
+    dto::CiRunFailedJobOut,
+    dto::CiRunFailuresOut,
+    dto::CiRunTestFailureOut,
+    dto::DeletedCountsOut,
+    dto::ExecutionOut,
+    dto::ExplainingJobOut,
+    dto::ExplainingTestOut,
+    dto::HistoryOut,
+    dto::IngestAccepted,
+    dto::IssueLinkIn,
+    dto::JobExecutionOut,
+    dto::JobHistoryOut,
+    dto::JobOut,
+    dto::JobPage,
+    dto::JobResultIn,
+    dto::JobSummaryOut,
+    dto::LocSegment,
+    dto::LocationOut,
+    dto::PipelineReportIn,
+    dto::ProjectDeleteOut,
+    dto::ProjectOut,
+    dto::QuarantineIn,
+    dto::QuarantineItem,
+    dto::ReadinessOut,
+    dto::RepoDeleteOut,
+    dto::RepoOut,
+    dto::ReportCountsOut,
+    dto::ReportOut,
+    dto::ReportSummaryOut,
+    dto::RunnerStatOut,
+    dto::ScorePointOut,
+    dto::SummaryOut,
+    dto::TestJobLinkOut,
+    dto::TestOut,
+    dto::TestPage,
+    dto::ValidationIssue,
+    model::JobStatus,
 };
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
@@ -30,7 +64,7 @@ use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
 use crate::routes::ops::{self, HealthOut};
-use crate::routes::{admin, issues, reads, reports};
+use crate::routes::{accounts, admin, issues, reads, reports};
 
 /// Where the browser bundle is served from, under `/docs`.
 pub const REDOC_SCRIPT_PATH: &str = "/docs/redoc.standalone.js";
@@ -73,7 +107,25 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         issues::link_job,
         issues::unlink_job,
         admin::delete_repo,
-        admin::delete_project
+        admin::delete_project,
+        accounts::list_users,
+        accounts::create_user,
+        accounts::get_user,
+        accounts::update_user,
+        accounts::delete_user,
+        accounts::disable_user,
+        accounts::enable_user,
+        accounts::reset_password,
+        accounts::reset_totp,
+        accounts::list_tokens,
+        accounts::create_token,
+        accounts::get_token,
+        accounts::update_token,
+        accounts::rotate_token,
+        accounts::revoke_token,
+        accounts::list_audit,
+        accounts::list_audit_reads,
+        accounts::export_audit_csv
     ),
     components(schemas(
         HealthOut,
@@ -114,7 +166,21 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         CiRunTestFailureOut,
         CiRunFailedJobOut,
         CiRunFailuresOut,
-        IssueLinkIn
+        IssueLinkIn,
+        AccessLevel,
+        UserOut,
+        UserListOut,
+        ApiTokenSecretOut,
+        ApiTokenOut,
+        ApiTokenCreatedOut,
+        ApiTokenListOut,
+        TokenStatus,
+        AuditEventOut,
+        AuditEventListOut,
+        AuditReadCountOut,
+        AuditReadListOut,
+        CallerKind,
+        AuditOutcome
     ))
 )]
 pub struct ApiDoc;

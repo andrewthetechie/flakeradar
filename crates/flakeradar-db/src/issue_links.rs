@@ -32,12 +32,18 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use flakeradar_core::{
-    dto::JobOut, dto::MAX_ISSUE_NUMBER, dto::TestOut, helpers::issue_url, model::EntityKind,
+    auth::{AuditOutcome, Caller, Scope as AccessScope},
+    dto::JobOut,
+    dto::MAX_ISSUE_NUMBER,
+    dto::TestOut,
+    helpers::issue_url,
+    model::EntityKind,
     text::strip_wire_whitespace,
 };
 use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionSession, TransactionTrait, Value};
 use serde::Serialize;
 
+use crate::audit::{self, AuditRecord};
 use crate::entity::{EntityOut, entity, entity_out, locked_entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
@@ -266,8 +272,15 @@ async fn finish_locked<Txn: ConnectionTrait + TransactionSession>(
 ///
 /// Returns [`LinkError::Refused`] for a 404, 409 or 422 the rules produce, and
 /// [`LinkError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the write names the Access Scope, Caller, IP, target, issue and read settings"
+)]
 pub async fn link_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     target: EntityKind,
     target_id: i64,
     number: i64,
@@ -277,6 +290,10 @@ pub async fn link_issue(
 ) -> Result<LinkedOut, LinkError> {
     let (transaction, row) = lock_or_not_found(db, target, target_id, settings).await?;
     let repo: String = get(&row, "repo_name")?;
+    if !access.contains(&repo) {
+        transaction.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    }
     if github_provider_only(target) {
         let provider: String = get(&row, "provider")?;
         if provider != "github" {
@@ -306,6 +323,21 @@ pub async fn link_issue(
         }
     };
     write_link(&transaction, target, target_id, stored).await?;
+    let audit_target = format!("{}:{target_id}", target.as_str());
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "issue.link",
+            repo: Some(&repo),
+            target: Some(&audit_target),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: settings.clock.now(),
+        },
+    )
+    .await?;
     // The answer is the row as it now stands, read under the lock the
     // transaction still holds, so it is never a patched copy of the old one.
     let out = finish_locked(transaction, target, target_id, settings).await?;
@@ -329,12 +361,19 @@ pub async fn link_issue(
 /// [`LinkError::Database`] when a statement fails.
 pub async fn unlink_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     target: EntityKind,
     target_id: i64,
     settings: &ReadSettings,
 ) -> Result<LinkedOut, LinkError> {
     let (transaction, row) = lock_or_not_found(db, target, target_id, settings).await?;
     let repo: String = get(&row, "repo_name")?;
+    if !access.contains(&repo) {
+        transaction.rollback().await?;
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    }
     let previous = link_state(&row)?.number;
     // Both halves go unconditionally: with no number there is nothing for the
     // rotation to look up, so a stamp left behind only misleads.
@@ -345,6 +384,21 @@ pub async fn unlink_issue(
         fixed_noted_at: None,
     };
     write_link(&transaction, target, target_id, cleared).await?;
+    let audit_target = format!("{}:{target_id}", target.as_str());
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "issue.unlink",
+            repo: Some(&repo),
+            target: Some(&audit_target),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: settings.clock.now(),
+        },
+    )
+    .await?;
     // The answer is the row as it now stands, read under the lock the
     // transaction still holds, so it is never a patched copy of the old one.
     let out = finish_locked(transaction, target, target_id, settings).await?;

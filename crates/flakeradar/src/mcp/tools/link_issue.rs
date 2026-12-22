@@ -95,6 +95,9 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let (kind, id) = one_target(args.test_id, args.job_id)?;
         let linked = issue_links::link_issue(
             server.pool(),
+            &server.caller().scope,
+            server.caller(),
+            server.client_ip(),
             kind,
             id,
             args.number,

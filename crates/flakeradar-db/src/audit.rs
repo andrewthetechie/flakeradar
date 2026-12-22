@@ -1,0 +1,420 @@
+//! The Audit log: write entries, daily read counts and retention pruning.
+//!
+//! A write's entry is inserted in the same transaction as the change it records,
+//! so a change whose entry cannot be written rolls back. A read count is best
+//! effort and never fails the read it counts.
+
+// Rust guideline compliant 2026-07-21
+
+use chrono::{DateTime, NaiveDate, Utc};
+use flakeradar_core::auth::{AuditEventOut, AuditOutcome, AuditReadCountOut, Caller, CallerKind};
+use sea_orm::entity::prelude::DateTimeWithTimeZone;
+use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
+use serde_json::Value as JsonValue;
+
+use crate::error::DbError;
+use crate::sql::{Binds, bigint_array, get, required_one, rows, timestamp};
+
+/// One audited write's facts, all safe to store in the Audit log.
+#[derive(Debug)]
+pub struct AuditRecord<'a> {
+    /// The Caller that acted.
+    pub caller: &'a Caller,
+    /// The client's IP address, when known.
+    pub ip: Option<&'a str>,
+    /// The action name, such as `token.create`.
+    pub action: &'a str,
+    /// The Repo the action named, when it named one.
+    pub repo: Option<&'a str>,
+    /// The target id or name, when the action had one.
+    pub target: Option<&'a str>,
+    /// Whether the action succeeded, was refused or failed.
+    pub outcome: AuditOutcome,
+    /// Extra structured facts that hold no secret.
+    pub detail: Option<JsonValue>,
+    /// When the action happened.
+    pub at: DateTimeWithTimeZone,
+}
+
+/// Inserts one Audit log entry on `db`, usually the caller's transaction.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the insert fails.
+pub async fn record(db: &impl ConnectionTrait, entry: AuditRecord<'_>) -> Result<(), DbError> {
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO audit_events \
+         (at, caller_kind, caller_id, caller_name, client_name, secret_id, action, repo, target, outcome, ip, detail) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        vec![
+            Value::from(entry.at),
+            Value::from(entry.caller.kind.as_str().to_owned()),
+            entry.caller.id.map_or(Value::BigInt(None), Value::from),
+            Value::from(entry.caller.name.clone()),
+            entry
+                .caller
+                .client_name
+                .clone()
+                .map_or(Value::String(None), Value::from),
+            entry
+                .caller
+                .secret_id
+                .map_or(Value::BigInt(None), Value::from),
+            Value::from(entry.action.to_owned()),
+            entry
+                .repo
+                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            entry
+                .target
+                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::from(entry.outcome.as_str().to_owned()),
+            entry
+                .ip
+                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::Json(entry.detail.map(Box::new)),
+        ],
+    );
+    db.execute_raw(statement).await?;
+    Ok(())
+}
+
+/// Records a denied request without failing the response that is already going
+/// to be refused.
+pub async fn record_denied(
+    db: &impl ConnectionTrait,
+    caller: &Caller,
+    ip: Option<&str>,
+    action: &str,
+    repo: Option<&str>,
+    target: Option<&str>,
+    at: DateTimeWithTimeZone,
+) {
+    let result = record(
+        db,
+        AuditRecord {
+            caller,
+            ip,
+            action,
+            repo,
+            target,
+            outcome: AuditOutcome::Denied,
+            detail: None,
+            at,
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            name: "audit.record_denied.failed",
+            error = %error,
+            action,
+            "writing a denied Audit entry failed; the refusal still stands",
+        );
+    }
+}
+
+/// Adds one to the day's read count for a Caller, Repo and action.
+///
+/// A failed count is logged and never fails the read it counts.
+pub async fn record_read(
+    db: &impl ConnectionTrait,
+    caller: &Caller,
+    repo: Option<&str>,
+    action: &str,
+    now: DateTimeWithTimeZone,
+) {
+    let result = upsert_read_count(db, caller, repo, action, now).await;
+    if let Err(error) = result {
+        tracing::warn!(
+            name: "audit.read_count.failed",
+            error = %error,
+            action,
+            "counting a read failed; the read still answers",
+        );
+    }
+}
+
+/// The comment read count of a known Caller and `now`.
+pub(crate) async fn upsert_read_count(
+    db: &impl ConnectionTrait,
+    caller: &Caller,
+    repo: Option<&str>,
+    action: &str,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    let day: NaiveDate = now.date_naive();
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO audit_read_counts \
+         (day, caller_kind, caller_id, caller_name, client_name, secret_id, repo, action, count) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1) \
+         ON CONFLICT ON CONSTRAINT uq_audit_read_counts DO UPDATE \
+         SET count = audit_read_counts.count + 1",
+        vec![
+            Value::from(day),
+            Value::from(caller.kind.as_str().to_owned()),
+            caller.id.map_or(Value::BigInt(None), Value::from),
+            Value::from(caller.name.clone()),
+            caller
+                .client_name
+                .clone()
+                .map_or(Value::String(None), Value::from),
+            caller.secret_id.map_or(Value::BigInt(None), Value::from),
+            repo.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::from(action.to_owned()),
+        ],
+    );
+    db.execute_raw(statement).await?;
+    Ok(())
+}
+
+/// The filters an Audit or read-count listing takes.
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// Only entries from this kind of Caller.
+    pub caller_kind: Option<CallerKind>,
+    /// Only entries by this User or token id.
+    pub caller_id: Option<i64>,
+    /// Only entries naming this Repo.
+    pub repo: Option<String>,
+    /// Only entries for this action.
+    pub action: Option<String>,
+    /// Only entries with this outcome.
+    pub outcome: Option<AuditOutcome>,
+    /// Only entries at or after this instant.
+    pub from: Option<DateTime<Utc>>,
+    /// Only entries at or before this instant.
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// The SQL conditions one [`AuditFilter`] adds over the `audit_events` columns.
+fn event_conditions(filter: &AuditFilter, binds: &mut Binds) {
+    if let Some(kind) = filter.caller_kind {
+        binds.eq("caller_kind", Value::from(kind.as_str().to_owned()));
+    }
+    if let Some(caller_id) = filter.caller_id {
+        binds.eq("caller_id", Value::from(caller_id));
+    }
+    if let Some(repo) = &filter.repo {
+        binds.eq("repo", Value::from(repo.clone()));
+    }
+    if let Some(action) = &filter.action {
+        binds.eq("action", Value::from(action.clone()));
+    }
+    if let Some(outcome) = filter.outcome {
+        binds.eq("outcome", Value::from(outcome.as_str().to_owned()));
+    }
+    if let Some(from) = filter.from {
+        let placeholder = binds.bind(Value::from(from));
+        binds.raw(format!("at >= {placeholder}"));
+    }
+    if let Some(to) = filter.to {
+        let placeholder = binds.bind(Value::from(to));
+        binds.raw(format!("at <= {placeholder}"));
+    }
+}
+
+/// Lists Audit entries, newest first, with the matching total.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails or a row holds a
+/// spelling this version does not recognise.
+pub async fn list_events(
+    db: &impl ConnectionTrait,
+    filter: &AuditFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<AuditEventOut>, i64), DbError> {
+    let mut count_binds = Binds::new();
+    event_conditions(filter, &mut count_binds);
+    let count_sql = format!(
+        "SELECT count(*) AS total FROM audit_events{}",
+        count_binds.suffix()
+    );
+    let row = required_one(db, count_sql, count_binds.into_values(), "Audit count").await?;
+    let total: i64 = get(&row, "total")?;
+    let mut binds = Binds::new();
+    event_conditions(filter, &mut binds);
+    let limit_placeholder = binds.bind(Value::from(limit));
+    let offset_placeholder = binds.bind(Value::from(offset));
+    let sql = format!(
+        "SELECT id, at, caller_kind, caller_id, caller_name, client_name, secret_id, \
+                action, repo, target, outcome, ip, detail \
+           FROM audit_events{} ORDER BY at DESC, id DESC \
+          LIMIT {limit_placeholder} OFFSET {offset_placeholder}",
+        binds.suffix()
+    );
+    let mut items = Vec::new();
+    for row in rows(db, sql, binds.into_values()).await? {
+        items.push(event_out(&row)?);
+    }
+    Ok((items, total))
+}
+
+/// One stored Audit row as its response shape.
+fn event_out(row: &sea_orm::QueryResult) -> Result<AuditEventOut, DbError> {
+    let kind_text: String = get(row, "caller_kind")?;
+    let outcome_text: String = get(row, "outcome")?;
+    Ok(AuditEventOut {
+        id: get::<i64>(row, "id")?,
+        at: timestamp(row, "at")?,
+        caller_kind: CallerKind::from_wire(&kind_text).ok_or_else(|| {
+            DbError::UnusableStoredValue {
+                column: "caller_kind",
+                what: "a known Caller kind",
+                detail: format!("got '{kind_text}'"),
+            }
+        })?,
+        caller_id: get(row, "caller_id")?,
+        caller_name: get(row, "caller_name")?,
+        client_name: get(row, "client_name")?,
+        secret_id: get(row, "secret_id")?,
+        action: get(row, "action")?,
+        repo: get(row, "repo")?,
+        target: get(row, "target")?,
+        outcome: AuditOutcome::from_wire(&outcome_text).ok_or_else(|| {
+            DbError::UnusableStoredValue {
+                column: "outcome",
+                what: "one of ok, denied or failed",
+                detail: format!("got '{outcome_text}'"),
+            }
+        })?,
+        ip: get(row, "ip")?,
+        detail: get(row, "detail")?,
+    })
+}
+
+/// The SQL conditions one [`AuditFilter`] adds over the read-count columns.
+fn read_conditions(filter: &AuditFilter, binds: &mut Binds) {
+    if let Some(kind) = filter.caller_kind {
+        binds.eq("caller_kind", Value::from(kind.as_str().to_owned()));
+    }
+    if let Some(caller_id) = filter.caller_id {
+        binds.eq("caller_id", Value::from(caller_id));
+    }
+    if let Some(repo) = &filter.repo {
+        binds.eq("repo", Value::from(repo.clone()));
+    }
+    if let Some(action) = &filter.action {
+        binds.eq("action", Value::from(action.clone()));
+    }
+    if let Some(from) = filter.from {
+        let placeholder = binds.bind(Value::from(from.date_naive()));
+        binds.raw(format!("day >= {placeholder}"));
+    }
+    if let Some(to) = filter.to {
+        let placeholder = binds.bind(Value::from(to.date_naive()));
+        binds.raw(format!("day <= {placeholder}"));
+    }
+}
+
+/// Lists daily read counts, newest day first, with the matching total.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails or a row holds a
+/// spelling this version does not recognise.
+pub async fn list_reads(
+    db: &impl ConnectionTrait,
+    filter: &AuditFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<AuditReadCountOut>, i64), DbError> {
+    let mut count_binds = Binds::new();
+    read_conditions(filter, &mut count_binds);
+    let count_sql = format!(
+        "SELECT count(*) AS total FROM audit_read_counts{}",
+        count_binds.suffix()
+    );
+    let row = required_one(db, count_sql, count_binds.into_values(), "Audit count").await?;
+    let total: i64 = get(&row, "total")?;
+    let mut binds = Binds::new();
+    read_conditions(filter, &mut binds);
+    let limit_placeholder = binds.bind(Value::from(limit));
+    let offset_placeholder = binds.bind(Value::from(offset));
+    let sql = format!(
+        "SELECT day, caller_kind, caller_id, caller_name, client_name, secret_id, \
+                repo, action, count \
+           FROM audit_read_counts{} ORDER BY day DESC, action, caller_name, repo NULLS FIRST \
+          LIMIT {limit_placeholder} OFFSET {offset_placeholder}",
+        binds.suffix()
+    );
+    let mut items = Vec::new();
+    for row in rows(db, sql, binds.into_values()).await? {
+        let kind_text: String = get(&row, "caller_kind")?;
+        items.push(AuditReadCountOut {
+            day: get(&row, "day")?,
+            caller_kind: CallerKind::from_wire(&kind_text).ok_or_else(|| {
+                DbError::UnusableStoredValue {
+                    column: "caller_kind",
+                    what: "a known Caller kind",
+                    detail: format!("got '{kind_text}'"),
+                }
+            })?,
+            caller_id: get(&row, "caller_id")?,
+            caller_name: get(&row, "caller_name")?,
+            client_name: get(&row, "client_name")?,
+            secret_id: get(&row, "secret_id")?,
+            repo: get(&row, "repo")?,
+            action: get(&row, "action")?,
+            count: get(&row, "count")?,
+        });
+    }
+    Ok((items, total))
+}
+
+/// What one prune removed from the Audit tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrunedAudit {
+    /// Audit events deleted.
+    pub events: u64,
+    /// Daily read-count rows deleted.
+    pub read_counts: u64,
+}
+
+/// Deletes one batch of Audit entries and read counts older than `cutoff`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a delete statement fails.
+pub async fn prune(
+    db: &impl ConnectionTrait,
+    cutoff: DateTimeWithTimeZone,
+    batch: u64,
+) -> Result<PrunedAudit, DbError> {
+    let mut ids: Vec<i64> = Vec::new();
+    for row in rows(
+        db,
+        "SELECT id FROM audit_events WHERE at < $1 ORDER BY id ASC LIMIT $2",
+        vec![Value::from(cutoff), Value::from(batch)],
+    )
+    .await?
+    {
+        ids.push(get(&row, "id")?);
+    }
+    let events = if ids.is_empty() {
+        0
+    } else {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM audit_events WHERE id = ANY($1::BIGINT[])",
+            vec![bigint_array(&ids)],
+        ))
+        .await?
+        .rows_affected()
+    };
+    let read_counts = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM audit_read_counts WHERE day < $1",
+            vec![Value::from(cutoff.date_naive())],
+        ))
+        .await?
+        .rows_affected();
+    Ok(PrunedAudit {
+        events,
+        read_counts,
+    })
+}

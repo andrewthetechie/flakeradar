@@ -21,6 +21,7 @@ use flakeradar_db::ProjectDelete;
 use serde::Deserialize;
 
 use crate::app::AppState;
+use crate::caller::Auth;
 use crate::error::{ApiError, RouteResult, identity_error};
 use crate::extract::ApiPath;
 use crate::middleware::require_token;
@@ -81,11 +82,23 @@ pub struct ProjectPath {
 )]
 pub async fn delete_repo(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<RepoPath>,
 ) -> RouteResult<Json<RepoDeleteOut>> {
+    require_delete_admin(&auth)?;
     let name = normalize_repo(&format!("{}/{}", path.owner, path.name))
         .map_err(|error| identity_error(&error))?;
-    let Some(deleted) = flakeradar_db::delete_repo(state.pool(), &name).await? else {
+    let now = state.clock().now().with_timezone(&chrono::Utc);
+    let Some(deleted) = flakeradar_db::delete_repo(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        now,
+        &name,
+    )
+    .await?
+    else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Repo not found").into());
     };
     let _ = crate::github::close_issues_after_removal(
@@ -122,12 +135,25 @@ pub async fn delete_repo(
 )]
 pub async fn delete_project(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<ProjectPath>,
 ) -> RouteResult<Json<ProjectDeleteOut>> {
+    require_delete_admin(&auth)?;
     let repo = normalize_repo(&format!("{}/{}", path.owner, path.name))
         .map_err(|error| identity_error(&error))?;
     let project = normalize_project(Some(&path.project)).map_err(|error| identity_error(&error))?;
-    let deleted = match flakeradar_db::delete_project(state.pool(), &repo, &project).await? {
+    let now = state.clock().now().with_timezone(&chrono::Utc);
+    let deleted = match flakeradar_db::delete_project(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        &repo,
+        &project,
+        now,
+    )
+    .await?
+    {
         ProjectDelete::Deleted(deleted) => deleted,
         ProjectDelete::RepoNotFound => {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "Repo not found").into());
@@ -143,4 +169,19 @@ pub async fn delete_project(
     )
     .await;
     Ok(Json(deleted.out))
+}
+
+/// Allows an admin User session or the legacy shared token these delete routes
+/// accepted before PR 4 removes it. A new API token is never an admin.
+fn require_delete_admin(auth: &Auth) -> Result<(), ApiError> {
+    use flakeradar_core::auth::CallerKind;
+    if auth.caller.is_admin_session()
+        || (auth.caller.kind == CallerKind::ApiToken && auth.caller.id.is_none())
+    {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "An admin User session is required",
+    ))
 }

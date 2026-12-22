@@ -46,6 +46,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0007_digest_state",
         include_str!("../migrations/0007_digest_state.sql"),
     ),
+    ("0008_auth", include_str!("../migrations/0008_auth.sql")),
 ];
 
 /// One [`SqlMigration`] per `(name, SQL)` entry, in the order the list gives.

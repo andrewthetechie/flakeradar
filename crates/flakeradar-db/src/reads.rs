@@ -17,8 +17,9 @@
 
 use chrono::NaiveDate;
 use flakeradar_core::{
-    defaults, dto::ExecutionOut, dto::ScorePointOut, identity::IdentityError,
-    identity::normalize_project, identity::normalize_repo, model::EntityKind,
+    auth::Scope as AccessScope, defaults, dto::ExecutionOut, dto::ScorePointOut,
+    identity::IdentityError, identity::normalize_project, identity::normalize_repo,
+    model::EntityKind,
 };
 use sea_orm::{QueryResult, Value};
 
@@ -26,7 +27,7 @@ use crate::clock::SharedClock;
 use crate::entity::{Entity, stored_category};
 use crate::error::DbError;
 use crate::score_history;
-use crate::sql::{Binds, Fragment, ci_run_id, execution_status, get, timestamp};
+use crate::sql::{Binds, Fragment, ci_run_id, execution_status, get, text_array, timestamp};
 
 mod board;
 mod ci_runs;
@@ -275,6 +276,22 @@ fn scope_conditions(scope: &Scope, repo_column: &str, project_column: &str, filt
     }
     if let Some(project) = scope.project() {
         filter.eq(project_column, Value::from(project.to_owned()));
+    }
+}
+
+/// Adds the Caller's Access Scope filter against `repo_column`.
+///
+/// An all-Repos Scope adds nothing. A named Scope binds its normalized names as
+/// one `TEXT[]`, and an empty named Scope adds `FALSE` so it sees nothing.
+pub(crate) fn apply_access(access: &AccessScope, repo_column: &str, filter: &mut Binds) {
+    match access {
+        AccessScope::All => {}
+        AccessScope::Repos(names) if names.is_empty() => filter.raw("FALSE"),
+        AccessScope::Repos(names) => {
+            let list: Vec<String> = names.iter().cloned().collect();
+            let placeholder = filter.bind(text_array(&list));
+            filter.raw(format!("{repo_column} = ANY({placeholder})"));
+        }
     }
 }
 
