@@ -389,6 +389,36 @@ async fn an_https_instance_sets_a_secure_host_cookie() {
 }
 
 #[tokio::test]
+async fn a_mixed_case_or_default_port_public_url_is_https_everywhere() {
+    for url in [
+        "HTTPS://Flake.Example.com",
+        "https://flake.example.com:443",
+        "HTTPS://Flake.Example.com:443",
+    ] {
+        let site = site(&[("FLAKERADAR_PUBLIC_URL", url)]).await;
+        site.user("ada", AccessLevel::Read, false).await;
+        let reply = site.login("ada", PASSWORD).await;
+        assert_eq!(reply.status, StatusCode::OK, "{url}: {}", reply.text());
+        let header = reply.header("set-cookie").expect("a cookie");
+        assert!(
+            header.starts_with("__Host-flakeradar_session="),
+            "{url}: {header}"
+        );
+        assert!(header.ends_with("; Secure"), "{url}: {header}");
+        let state = site.get("/api/auth/state", None).await.json();
+        assert_eq!(state["captcha_available"], true, "{url}");
+        for attempt in 1..=3 {
+            let refused = site.login("ada", "wrong-password-1!").await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{url}");
+            assert_eq!(refused.json()["captcha_required"], attempt == 3, "{url}");
+        }
+        let challenged = site.login("ada", PASSWORD).await;
+        assert_eq!(challenged.status, StatusCode::UNAUTHORIZED, "{url}");
+        assert_eq!(challenged.json()["captcha_required"], true, "{url}");
+    }
+}
+
+#[tokio::test]
 async fn unknown_wrong_and_disabled_answer_alike_and_are_audited_without_secrets() {
     let site = site(&[]).await;
     site.user("ada", AccessLevel::Read, false).await;

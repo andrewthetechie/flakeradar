@@ -23,6 +23,7 @@ use flakeradar_core::lax::text_int;
 use flakeradar_core::notify::WebhookFormat;
 use serde_json::Value;
 use thiserror::Error;
+use url::Url;
 
 use crate::totp_key::{TotpKeyError, TotpKeys};
 
@@ -66,6 +67,81 @@ impl Secret {
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(..)")
+    }
+}
+
+/// The public URL setting, parsed once into a normalized origin.
+///
+/// The scheme and host are compared in lower case and a default port is dropped,
+/// so `HTTPS://Flake.Example.com:443` has the same origin as
+/// `https://flake.example.com`. The original text stays for links.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublicUrl {
+    text: String,
+    parsed: Option<Url>,
+}
+
+impl PublicUrl {
+    /// Parses `value` after trimming surrounding whitespace.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        let text = value.trim().to_owned();
+        let parsed = Url::parse(&text).ok();
+        Self { text, parsed }
+    }
+
+    /// The setting as written, without surrounding whitespace.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the setting is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The normalized origin, with no path, query or fragment.
+    #[must_use]
+    pub fn origin(&self) -> Option<String> {
+        self.parsed
+            .as_ref()
+            .map(|url| url.origin().ascii_serialization())
+    }
+
+    /// Whether the setting names an HTTPS origin.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.parsed
+            .as_ref()
+            .is_some_and(|url| url.scheme() == "https" && url.host().is_some())
+    }
+
+    /// The OAuth issuer this setting names, when it can be one.
+    ///
+    /// It can when it is an `https` URL, or an `http` URL of the local host,
+    /// with no path, query or user information. The answer has no trailing slash.
+    #[must_use]
+    pub fn issuer(&self) -> Option<String> {
+        let url = self.parsed.as_ref()?;
+        let secure = match url.scheme() {
+            "https" => url.host().is_some(),
+            "http" => crate::oauth::redirect::is_loopback(url),
+            _ => false,
+        };
+        let bare = url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none();
+        (secure && bare).then(|| url.origin().ascii_serialization())
+    }
+}
+
+impl fmt::Display for PublicUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
@@ -498,7 +574,7 @@ pub struct Settings {
     /// refiled; `0` disables reopening. Defaults to `defaults::GITHUB_REOPEN_DAYS`.
     pub github_reopen_days: i64,
     /// The public base URL of this instance, used for deep links. Empty means none.
-    pub public_url: String,
+    pub public_url: PublicUrl,
     /// Comma-separated IP addresses or CIDRs whose forwarded client IP headers
     /// are trusted. Empty means no proxy is trusted.
     pub trusted_proxies: String,
@@ -594,7 +670,7 @@ impl Default for Settings {
             github_fixed_streak: 0,
             github_close_fixed: false,
             github_reopen_days: defaults::GITHUB_REOPEN_DAYS,
-            public_url: String::new(),
+            public_url: PublicUrl::default(),
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),
             oauth_client_metadata: true,
@@ -691,7 +767,10 @@ impl Settings {
         set_if_some(&mut settings.broken_streak, raw.whole("BROKEN_STREAK")?);
         set_if_some(&mut settings.new_test_days, raw.whole("NEW_TEST_DAYS")?);
         read_github(&mut settings, &raw)?;
-        set_if_some(&mut settings.public_url, raw.text("PUBLIC_URL"));
+        set_if_some(
+            &mut settings.public_url,
+            raw.text("PUBLIC_URL").map(|text| PublicUrl::parse(&text)),
+        );
         settings.totp_keys = TotpKeys::from_map(values)?;
         set_if_some(&mut settings.trusted_proxies, raw.text("TRUSTED_PROXIES"));
         set_if_some(

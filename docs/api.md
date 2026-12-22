@@ -13,7 +13,7 @@ defines the Callers, Access levels, Scopes, and response rules.
 
 - A **User** signs in with a password and receives the session cookie
   `flakeradar_session`, or `__Host-flakeradar_session` when
-  `FLAKERADAR_PUBLIC_URL` starts with `https://`. The dashboard UI, `/account`,
+  `FLAKERADAR_PUBLIC_URL` is an `https` origin. The dashboard UI, `/account`,
   and the admin endpoints need a User session. MCP clients sign in as Users
   through [OAuth](mcp.md).
 - Send an **API token** in the `X-API-Key` header, or in `Authorization:
@@ -215,7 +215,7 @@ delete tool. Deleting data is an admin task.
 |---|---|---|
 | `GET /.well-known/oauth-protected-resource` | open | Protected Resource Metadata for `/mcp/`. The `/mcp` suffix form also answers. |
 | `GET /.well-known/oauth-authorization-server` | open | Authorization Server Metadata for the issuer. |
-| `POST /oauth/register` | open | Dynamic Client Registration for a public client. Rate limited. |
+| `POST /oauth/register` | open | Dynamic Client Registration for a public client. The body is JSON (`Content-Type: application/json`). Rate limited. |
 | `POST /oauth/token` | open | Exchange an authorization code with PKCE, or rotate a refresh token. Form encoded. |
 | `POST /oauth/revoke` | open | Revoke an OAuth access or refresh token. Form encoded. |
 | `GET /api/oauth/authorize` | User session | Read one authorization request for the approval page. The page shows its `400` detail and never redirects. |

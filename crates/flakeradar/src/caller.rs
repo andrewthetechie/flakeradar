@@ -342,7 +342,7 @@ pub(crate) fn bearer_token(value: &str) -> Option<String> {
 
 /// Whether this instance is reached over HTTPS.
 pub(crate) fn is_https(settings: &Settings) -> bool {
-    settings.public_url.trim().starts_with("https://")
+    settings.public_url.is_https()
 }
 
 /// The name of this instance's session cookie.
@@ -398,9 +398,10 @@ fn origin_matches_settings(headers: &HeaderMap, settings: &Settings) -> bool {
     if origin.is_empty() || origin == "null" {
         return false;
     }
-    let public_url = settings.public_url.trim();
-    if !public_url.is_empty() {
-        return url_origin(public_url)
+    if !settings.public_url.is_empty() {
+        return settings
+            .public_url
+            .origin()
             .is_some_and(|expected| expected.eq_ignore_ascii_case(origin));
     }
     let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
@@ -408,14 +409,6 @@ fn origin_matches_settings(headers: &HeaderMap, settings: &Settings) -> bool {
     };
     origin.eq_ignore_ascii_case(&format!("http://{host}"))
         || origin.eq_ignore_ascii_case(&format!("https://{host}"))
-}
-
-/// The scheme and authority of an absolute URL.
-fn url_origin(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")?;
-    let rest = url.get(scheme_end + 3..)?;
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    url.get(..scheme_end + 3 + authority_end)
 }
 
 /// The client IP from the socket peer, trusting `X-Forwarded-For` only when the
@@ -482,10 +475,8 @@ mod tests {
     use flakeradar_core::auth::{AccessLevel, Caller, Scope};
     use ipnet::IpNet;
 
-    use super::{
-        Auth, bearer_token, client_ip, origin_matches_settings, session_cookie, url_origin,
-    };
-    use crate::settings::Settings;
+    use super::{Auth, bearer_token, client_ip, origin_matches_settings, session_cookie};
+    use crate::settings::{PublicUrl, Settings};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -554,18 +545,24 @@ mod tests {
     }
 
     #[test]
-    fn a_public_url_origin_drops_its_path() {
-        assert_eq!(
-            url_origin("https://flake.example.com/app?x=1"),
-            Some("https://flake.example.com")
-        );
-        assert_eq!(url_origin("not a url"), None);
+    fn a_public_url_origin_drops_its_path_and_normalizes_scheme_host_and_port() {
+        for url in [
+            "https://flake.example.com/app?x=1",
+            "HTTPS://Flake.Example.com:443/app?x=1",
+        ] {
+            assert_eq!(
+                PublicUrl::parse(url).origin().as_deref(),
+                Some("https://flake.example.com"),
+                "{url}"
+            );
+        }
+        assert_eq!(PublicUrl::parse("not a url").origin(), None);
     }
 
     #[test]
     fn an_origin_must_match_the_host_public_url_or_configured_origins() {
         let settings = Settings {
-            public_url: "https://flake.example.com/app".to_owned(),
+            public_url: PublicUrl::parse("https://flake.example.com/app"),
             cors_origins: "http://localhost:5173".to_owned(),
             ..Settings::default()
         };
@@ -608,7 +605,7 @@ mod tests {
             &settings
         ));
         let no_public = Settings {
-            public_url: String::new(),
+            public_url: PublicUrl::default(),
             ..Settings::default()
         };
         assert!(
@@ -621,7 +618,7 @@ mod tests {
     fn the_cookie_header_parser_skips_other_cookies_and_broken_values() {
         let http = Settings::default();
         let https = Settings {
-            public_url: "https://flake.example.com".to_owned(),
+            public_url: PublicUrl::parse("https://flake.example.com"),
             ..Settings::default()
         };
         assert_eq!(

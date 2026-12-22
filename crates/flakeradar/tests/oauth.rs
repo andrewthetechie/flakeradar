@@ -22,7 +22,9 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::BoxFuture;
 use flakeradar::app::{AppState, build_app};
-use flakeradar::oauth::metadata::{Fetched, MetadataClient, MetadataError, Resolve, Transport};
+use flakeradar::oauth::metadata::{
+    FETCHES, Fetched, MetadataClient, MetadataError, Resolve, Transport,
+};
 use flakeradar_core::auth::{AccessLevel, Caller};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
@@ -70,6 +72,30 @@ impl Resolve for PublicHost {
     }
 }
 
+/// A resolver that never answers for `slow*` hosts and answers `93.184.216.34`
+/// for every other host.
+#[derive(Debug)]
+struct HangingResolver {
+    started: Arc<AtomicUsize>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Resolve for HangingResolver {
+    fn resolve<'a>(&'a self, host: &'a str, _port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+        if host.starts_with("slow") {
+            let started = Arc::clone(&self.started);
+            let wake = Arc::clone(&self.wake);
+            Box::pin(async move {
+                let _ = started.fetch_add(1, Ordering::SeqCst);
+                wake.notify_one();
+                std::future::pending().await
+            })
+        } else {
+            Box::pin(async { Ok(vec![IpAddr::from([93, 184, 216, 34])]) })
+        }
+    }
+}
+
 /// A transport that answers one document and counts the fetches.
 #[derive(Debug, Default)]
 struct Document(Arc<AtomicUsize>);
@@ -77,12 +103,12 @@ struct Document(Arc<AtomicUsize>);
 impl Transport for Document {
     fn get<'a>(
         &'a self,
-        _url: &'a Url,
+        url: &'a Url,
         _address: SocketAddr,
     ) -> BoxFuture<'a, Result<Fetched, MetadataError>> {
         let _ = self.0.fetch_add(1, Ordering::SeqCst);
         let body = json!({
-            "client_id": CIMD_ID,
+            "client_id": url.as_str(),
             "client_name": "Cursor",
             "client_uri": "https://client.example",
             "redirect_uris": [CIMD_REDIRECT, MCP_REDIRECT_URI],
@@ -106,23 +132,41 @@ struct Site {
     fetches: Arc<AtomicUsize>,
 }
 
-fn app_over(db: &TestDb, clock: &StepClock, pairs: &[(&str, &str)]) -> (Router, Arc<AtomicUsize>) {
+fn app_with_resolver(
+    db: &TestDb,
+    clock: &StepClock,
+    pairs: &[(&str, &str)],
+    resolver: Arc<dyn Resolve>,
+) -> (Router, Arc<AtomicUsize>) {
     let document = Document::default();
     let fetches = Arc::clone(&document.0);
     let state = AppState::new(db.connection().clone(), Arc::new(settings(pairs)))
         .expect("the app state builds")
         .with_clock(Arc::new(clock.clone()))
-        .with_metadata_client(MetadataClient::new(
-            Arc::new(PublicHost),
-            Arc::new(document),
-        ));
+        .with_metadata_client(MetadataClient::new(resolver, Arc::new(document)));
     (build_app(state), fetches)
+}
+
+fn app_over(db: &TestDb, clock: &StepClock, pairs: &[(&str, &str)]) -> (Router, Arc<AtomicUsize>) {
+    app_with_resolver(db, clock, pairs, Arc::new(PublicHost))
 }
 
 async fn site_with(pairs: &[(&str, &str)]) -> Site {
     let db = TestDb::new().await.expect("a test database");
     let clock = StepClock::new();
     let (app, fetches) = app_over(&db, &clock, pairs);
+    Site {
+        db,
+        clock,
+        app,
+        fetches,
+    }
+}
+
+async fn site_with_resolver(pairs: &[(&str, &str)], resolver: Arc<dyn Resolve>) -> Site {
+    let db = TestDb::new().await.expect("a test database");
+    let clock = StepClock::new();
+    let (app, fetches) = app_with_resolver(&db, &clock, pairs, resolver);
     Site {
         db,
         clock,
@@ -281,6 +325,32 @@ impl Site {
         let headers = [("content-type", "application/json")];
         self.request(Method::POST, "/oauth/register", &headers, body.to_string())
             .await
+    }
+
+    async fn register_from_with(
+        &self,
+        address: &str,
+        content_type: Option<&str>,
+        origin: Option<&str>,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header("x-forwarded-for", address);
+        if let Some(content_type) = content_type {
+            builder = builder.header("content-type", content_type);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        let mut request = builder
+            .body(Body::from(
+                json!({"redirect_uris": [MCP_REDIRECT_URI]}).to_string(),
+            ))
+            .expect("the request builds");
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 1));
+        let _ = request.extensions_mut().insert(ConnectInfo(proxy));
+        send(&self.app, request).await
     }
 
     async fn client(&self) -> String {
@@ -465,7 +535,7 @@ async fn without_a_usable_public_url_every_sign_in_endpoint_is_404() {
         let origin = if url.is_empty() {
             "http://localhost:5173".to_owned()
         } else {
-            url.split('/').take(3).collect::<Vec<_>>().join("/")
+            Url::parse(url).map_or_default(|parsed| parsed.origin().ascii_serialization())
         };
         for (method, path) in [
             (Method::GET, "/.well-known/oauth-protected-resource"),
@@ -1257,6 +1327,50 @@ async fn an_access_token_is_revoked_alone_and_only_by_its_client() {
 }
 
 #[tokio::test]
+async fn registration_needs_json_content_type_without_spending_an_allowance() {
+    let site = site_with(&[
+        ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ])
+    .await;
+    for (content_type, origin) in [
+        (None, Some("https://evil.example")),
+        (Some("text/plain"), Some("https://evil.example")),
+        (Some("application/x-www-form-urlencoded"), None),
+    ] {
+        let reply = site
+            .register_from_with("192.0.2.1", content_type, origin)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{content_type:?} {origin:?}"
+        );
+        assert_eq!(
+            field(&reply, "error"),
+            "invalid_request",
+            "{content_type:?} {origin:?}"
+        );
+    }
+    for n in 1..=100_u32 {
+        let address = Ipv4Addr::from(0x0a00_0000 + n).to_string();
+        let reply = site
+            .register_from_with(&address, Some("text/plain"), Some("https://evil.example"))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{n}");
+    }
+    assert_eq!(site.count("oauth_clients").await, 0);
+    let allowed = site
+        .register_from_with(
+            "192.0.2.101",
+            Some("application/json; charset=utf-8"),
+            Some("https://claude.ai"),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::CREATED, "{}", allowed.text());
+}
+
+#[tokio::test]
 async fn registration_accepts_public_clients_within_limits() {
     let site = site().await;
     let many: Vec<String> = (0..11).map(|i| format!("https://a.example/{i}")).collect();
@@ -1446,6 +1560,52 @@ async fn one_network_at_its_limit_never_uses_up_everybodys_registrations() {
         site.clock.advance(Duration::seconds(5));
     }
     assert!(accepted > 0, "the limited network is slowed, not shut out");
+}
+
+#[tokio::test]
+async fn a_resolver_that_never_answers_does_not_hold_the_fetch_permits() {
+    let resolver = Arc::new(HangingResolver {
+        started: Arc::default(),
+        wake: Arc::default(),
+    });
+    let started = Arc::clone(&resolver.started);
+    let wake = Arc::clone(&resolver.wake);
+    let site = site_with_resolver(&[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)], resolver).await;
+    let (_, first) = site.user("ada", AccessLevel::Read, &[]).await;
+    let (_, second) = site.user("bob", AccessLevel::Read, &[]).await;
+    let (_, healthy) = site.user("cam", AccessLevel::Read, &[]).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (cookie, prefix) in [(&first, "slow-a"), (&second, "slow-b")] {
+        for n in 0..4 {
+            let app = site.app.clone();
+            let cookie = cookie.clone();
+            let client_id = format!("https://{prefix}-{n}.example/client.json");
+            let _ = tasks.spawn(async move {
+                let request = Request::builder()
+                    .method(Method::GET)
+                    .uri(query(&client_id, CIMD_REDIRECT, &[]))
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .expect("the request builds");
+                send(&app, request).await
+            });
+        }
+    }
+    while started.load(Ordering::SeqCst) < FETCHES {
+        wake.notified().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    while let Some(reply) = tasks.join_next().await {
+        let reply = reply.expect("the request runs");
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    }
+    tokio::time::resume();
+    let healthy_id = "https://healthy.example/client.json";
+    let shown = site
+        .get(&query(healthy_id, CIMD_REDIRECT, &[]), &healthy)
+        .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.text());
 }
 
 #[tokio::test]

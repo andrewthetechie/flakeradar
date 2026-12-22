@@ -70,18 +70,7 @@ pub(crate) async fn known_client_name(state: &AppState, client_id: &str) -> Opti
 /// path, query or user information. The answer has no trailing slash.
 #[must_use]
 pub fn issuer(settings: &Settings) -> Option<String> {
-    let url = Url::parse(settings.public_url.trim()).ok()?;
-    let secure = match url.scheme() {
-        "https" => url.host().is_some(),
-        "http" => redirect::is_loopback(&url),
-        _ => false,
-    };
-    let bare = url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && url.username().is_empty()
-        && url.password().is_none();
-    (secure && bare).then(|| url.origin().ascii_serialization())
+    settings.public_url.issuer()
 }
 
 /// The URL of the MCP endpoint, which every access token is bound to.
