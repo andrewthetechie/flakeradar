@@ -962,7 +962,7 @@ fn warn_removed_settings(values: &BTreeMap<String, String>) {
         return;
     }
     let variables = present.join(", ");
-    tracing::warn!(name: "settings.removed", variables = %variables, REMOVED_SETTINGS_WARNING);
+    tracing::warn!(name: "settings.removed", variables = %variables, message = REMOVED_SETTINGS_WARNING);
 }
 
 /// The variables from the `.env` file at `path` overlaid with `process`.

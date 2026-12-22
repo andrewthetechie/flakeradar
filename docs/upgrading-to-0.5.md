@@ -22,7 +22,7 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
 
    Variable names in the CI configs do not change. `FLAKERADAR_TOKEN`, `FR_TOKEN`, and similar names keep their names. You change only the secret value.
 
-3. Decide the public HTTPS origin. MCP sign-in needs `FLAKERADAR_PUBLIC_URL` set to an `https://` URL, or an `http://` URL on localhost only. If the install is reachable beyond loopback, arrange TLS on the proxy now. Note the proxy IP address or CIDR for `FLAKERADAR_TRUSTED_PROXIES`.
+3. Decide the public HTTPS origin. MCP sign-in needs `FLAKERADAR_PUBLIC_URL` set to an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. If the install is reachable beyond loopback, arrange TLS on the proxy now. Note the proxy IP address or CIDR for `FLAKERADAR_TRUSTED_PROXIES`.
 
 4. Decide on 2FA, which is optional per User. Generate the encryption key now if Users should enroll after the upgrade:
 
@@ -136,7 +136,7 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
 - `403` with `This credential does not cover that Repo.`: the token's Scope is too narrow. Widen it on `/admin/tokens` with `Edit`, or use the token for that Repo.
 - `404` for a Repo that exists: the Repo is outside the Caller's Scope. Use the same fix.
 - `403` with `An admin User session is required`: admin endpoints take a signed-in admin, not an API token. Sign in as an admin on `/admin/users`.
-- MCP clients cannot connect: `FLAKERADAR_PUBLIC_URL` is unset, or it is not HTTPS (or HTTP on localhost). Set it and restart.
+- MCP clients cannot connect: `FLAKERADAR_PUBLIC_URL` is unset, or it is not HTTPS (or HTTP on a loopback host). Set it and restart.
 - `flakeradar admin create admin` says the username exists: sign in with that User, create another username, or reset its password with `flakeradar admin reset-password <username>`.
 
 ### Roll back to 0.4

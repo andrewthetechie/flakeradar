@@ -79,8 +79,8 @@ trap cleanup EXIT
 #    credentials are bootstrapped below.
 port=$((20000 + (RANDOM % 20000)))
 base_url="http://127.0.0.1:$port"
-# MCP sign-in needs a public URL, and accepts http on localhost only.
-public_url="http://localhost:$port"
+# MCP sign-in needs a public URL, and accepts http on a loopback host only.
+public_url="$base_url"
 note "starting $binary on $base_url"
 # Started from the temporary directory, in this shell, so `wait` sees it as a
 # child and its exit status is the one the shutdown check reads.
@@ -122,7 +122,7 @@ note "ready: $ready"
 
 # 2b. Bootstrap authentication: the first admin, a sign-in, and one API token.
 #     The secret arrives on stdout and stays in this shell.
-secret="$("$script_dir/scripts/bootstrap-auth.sh" --base-url "$base_url" \
+secret="$("$script_dir/bootstrap-auth.sh" --base-url "$base_url" \
   --binary "$binary" --database-url "$database_url" \
   --admin-password-file "$workdir/admin-password.txt" \
   --token-name smoke --access write)" || died "bootstrap-auth.sh failed"
@@ -148,7 +148,8 @@ note "queued Report $report_id"
 status=""
 for _ in $(seq 1 60); do
   kill -0 "$pid" 2>/dev/null || died "the binary exited while a Report was pending"
-  body="$(curl -sS --max-time 5 "$base_url/api/reports/$report_id" || true)"
+  body="$(curl -sS --max-time 5 -H "X-API-Key: $secret" \
+    "$base_url/api/reports/$report_id" || true)"
   status="$(printf '%s' "$body" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
   case "$status" in
     processed) break ;;

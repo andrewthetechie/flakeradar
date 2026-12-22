@@ -99,7 +99,7 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
         .await
         .context("checking whether any User exists")?
     {
-        tracing::warn!(name: "server.no_users", NO_USERS_WARNING);
+        tracing::warn!(name: "server.no_users", message = NO_USERS_WARNING);
     }
     if settings
         .public_url
@@ -110,7 +110,7 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
     {
         tracing::warn!(
             name: "server.trusted_proxies_missing",
-            SHARED_ADDRESS_WARNING
+            message = SHARED_ADDRESS_WARNING
         );
     }
     Ok(())
