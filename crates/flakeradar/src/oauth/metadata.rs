@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use reqwest::Url;
 use reqwest::header::{ACCEPT, CACHE_CONTROL};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::BoxFuture;
 use crate::oauth::{address, redirect};
@@ -28,6 +29,10 @@ pub const DOCUMENT_MAX: usize = 64 * 1024;
 
 /// How long the lookup and the fetch may take together.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Documents looked up and fetched at once, so a client naming slow hosts
+/// holds only this many threads and connections.
+pub const FETCHES: usize = 8;
 
 /// The longest `client_id` URL.
 pub const CLIENT_ID_MAX: usize = 512;
@@ -59,6 +64,9 @@ pub enum MetadataError {
     /// The host did not answer in time.
     #[error("the document could not be fetched in time")]
     Timeout,
+    /// [`FETCHES`] other fetches are under way.
+    #[error("too many documents are being fetched")]
+    Busy,
     /// The connection or the response failed.
     #[error("the document could not be fetched")]
     Unreachable,
@@ -79,15 +87,28 @@ pub trait Resolve: fmt::Debug + Send + Sync {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>>;
 }
 
-/// The system's resolver.
+/// The system's resolver, on a thread of its own for each lookup.
+///
+/// A name server that never answers holds its thread for as long as the system
+/// waits, so lookups stay off the blocking threads password hashing needs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolve;
 
 impl Resolve for SystemResolve {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
         Box::pin(async move {
-            let found = tokio::net::lookup_host((host, port)).await?;
-            Ok(found.map(|address| address.ip()).collect())
+            let name = (host.to_owned(), port);
+            let (answer, found) = tokio::sync::oneshot::channel();
+            let _thread = std::thread::Builder::new()
+                .name("client-metadata-dns".to_owned())
+                .spawn(move || {
+                    let found = name
+                        .to_socket_addrs()
+                        .map(|found| found.map(|address| address.ip()).collect());
+                    // Nobody waits any more once the fetch has timed out.
+                    drop(answer.send(found));
+                })?;
+            found.await.map_err(io::Error::other)?
         })
     }
 }
@@ -181,6 +202,7 @@ pub struct MetadataClient {
     resolver: Arc<dyn Resolve>,
     transport: Arc<dyn Transport>,
     cache: Mutex<HashMap<String, (DateTime<FixedOffset>, Client)>>,
+    fetching: Arc<Semaphore>,
 }
 
 impl fmt::Debug for MetadataClient {
@@ -206,6 +228,7 @@ impl MetadataClient {
             resolver,
             transport,
             cache: Mutex::default(),
+            fetching: Arc::new(Semaphore::new(FETCHES)),
         }
     }
 
@@ -226,7 +249,10 @@ impl MetadataClient {
         {
             return Ok(client.clone());
         }
-        let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.fetch(&url))
+        let permit = Arc::clone(&self.fetching)
+            .try_acquire_owned()
+            .map_err(|_full| MetadataError::Busy)?;
+        let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.fetch(&url, permit))
             .await
             .map_err(|_elapsed| MetadataError::Timeout)??;
         if fetched.status != 200 {
@@ -250,6 +276,12 @@ impl MetadataClient {
         Ok(client)
     }
 
+    /// Whether the document of `client_id` can be answered without a fetch.
+    #[must_use]
+    pub fn is_remembered(&self, client_id: &str, now: DateTime<FixedOffset>) -> bool {
+        self.remembered_name(client_id, now).is_some()
+    }
+
     /// The name in the remembered document of `client_id`, if there is one.
     #[must_use]
     pub fn remembered_name(&self, client_id: &str, now: DateTime<FixedOffset>) -> Option<String> {
@@ -265,17 +297,28 @@ impl MetadataClient {
     }
 
     /// Looks the host up once, checks every address, then connects to one.
-    async fn fetch(&self, url: &Url) -> Result<Fetched, MetadataError> {
+    async fn fetch(
+        &self,
+        url: &Url,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Fetched, MetadataError> {
         let port = url.port_or_known_default().ok_or(MetadataError::Url)?;
         let host = url.host_str().ok_or(MetadataError::Url)?;
         let literal = host.trim_start_matches('[').trim_end_matches(']');
-        let mut addresses = match literal.parse::<IpAddr>() {
-            Ok(address) => vec![address],
-            Err(_) => self
-                .resolver
-                .resolve(host, port)
-                .await
-                .map_err(|_error| MetadataError::Unreachable)?,
+        let (mut addresses, _permit) = if let Ok(address) = literal.parse::<IpAddr>() {
+            (vec![address], permit)
+        } else {
+            // A task of its own: giving up on a lookup does not end it, so its
+            // permit is held until it ends.
+            let resolver = Arc::clone(&self.resolver);
+            let name = host.to_owned();
+            let lookup = tokio::spawn(async move {
+                let found = resolver.resolve(&name, port).await;
+                (found, permit)
+            });
+            let (found, permit) = lookup.await.map_err(|_error| MetadataError::Unreachable)?;
+            let found = found.map_err(|_error| MetadataError::Unreachable)?;
+            (found, permit)
         };
         if addresses.is_empty() || !addresses.iter().copied().all(address::is_public) {
             return Err(MetadataError::Address);
@@ -305,6 +348,8 @@ fn document_url(client_id: &str) -> Result<Url, MetadataError> {
     let usable = client_id.len() <= CLIENT_ID_MAX
         && url.scheme() == "https"
         && url.as_str() == client_id
+        // Only the HTTPS port, so the server cannot be aimed at other services.
+        && url.port().is_none()
         && url.path() != "/"
         && url.fragment().is_none()
         && url.username().is_empty()

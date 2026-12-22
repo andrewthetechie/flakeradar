@@ -17,8 +17,8 @@ use chrono::{DateTime, FixedOffset};
 use flakeradar::BoxFuture;
 use flakeradar::oauth::address::is_public;
 use flakeradar::oauth::metadata::{
-    DOCUMENT_MAX, Fetched, HttpTransport, MetadataClient, MetadataError, Resolve, SystemResolve,
-    Transport, display_name, home_page,
+    DOCUMENT_MAX, FETCHES, Fetched, HttpTransport, MetadataClient, MetadataError, Resolve,
+    SystemResolve, Transport, display_name, home_page,
 };
 use flakeradar::oauth::redirect;
 use reqwest::Url;
@@ -621,4 +621,36 @@ async fn the_http_transport_reports_a_dead_host_an_endless_body_and_the_cache_he
         .await;
     let fetched = get_pinned(&stub, "/x").await.expect("an answer");
     assert_eq!(fetched.cache_control.as_deref(), Some("max-age=7"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_requests_at_once_start_only_a_few_fetches() {
+    let names = Names::new(&vec![&[PUBLIC][..]; 100]);
+    let server = Server::silent();
+    let resolver: Arc<dyn Resolve> = names;
+    let transport: Arc<dyn Transport> = Arc::<Server>::clone(&server) as _;
+    let client = Arc::new(MetadataClient::new(resolver, transport));
+    let mut fetches = tokio::task::JoinSet::new();
+    for n in 0..100 {
+        let client = Arc::clone(&client);
+        let _ = fetches.spawn(async move {
+            let now = DateTime::UNIX_EPOCH.fixed_offset();
+            client.client(&format!("{ID}{n}"), now).await.map(|_| ())
+        });
+    }
+    let mut busy = 0;
+    while let Some(answer) = fetches.join_next().await {
+        busy += usize::from(answer.expect("the fetch runs") == Err(MetadataError::Busy));
+    }
+    assert_eq!(server.asked().len(), FETCHES);
+    assert_eq!(busy, 100 - FETCHES);
+}
+
+#[tokio::test]
+async fn only_port_443_is_fetched_from() {
+    let names = Names::new(&vec![&[PUBLIC][..]; 100]);
+    let server = Server::answering(200, document(&json!({})));
+    let answer = fetch(&names, &server, "https://client.example:8443/client.json").await;
+    assert_eq!(answer, Err(MetadataError::Url));
+    assert_eq!(server.asked(), Vec::<SocketAddr>::new());
 }

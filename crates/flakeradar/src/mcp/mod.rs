@@ -258,6 +258,16 @@ impl ToolAnswer {
             Self::Object { text, value: json }
         })
     }
+
+    /// The Repo an answer about one thing names.
+    fn repo(&self) -> Option<&str> {
+        match self {
+            Self::Object { value, .. } => ["/repo", "/test/repo", "/job/repo"]
+                .iter()
+                .find_map(|path| value.pointer(path).and_then(Value::as_str)),
+            Self::List { .. } => None,
+        }
+    }
 }
 
 /// The MCP server over one connection pool.
@@ -338,6 +348,14 @@ impl McpServer {
         let Some(spec) = tools::named(name) else {
             return Err(ToolFailure::UnknownTool(name.to_owned()));
         };
+        let named = |key: &str| arguments.get(key).and_then(Value::as_i64);
+        let target = named("job_id")
+            .map(|id| (true, id))
+            .or_else(|| named("test_id").map(|id| (false, id)));
+        let asked = arguments
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let write_action = match name {
             "link_issue" => Some("issue.link"),
             "unlink_issue" => Some("issue.unlink"),
@@ -346,18 +364,22 @@ impl McpServer {
         if let Some(action) = write_action
             && !self.caller().access.can_write()
         {
-            self.refused(action, AuditOutcome::Denied).await;
+            self.refused(action, AuditOutcome::Denied, target).await;
             return Err(ToolFailure::Tool("This credential cannot write".to_owned()));
         }
         let outcome = (spec.call)(self, arguments).await;
         if let (Some(action), Err(ToolFailure::Tool(_))) = (write_action, &outcome) {
-            self.refused(action, AuditOutcome::Failed).await;
+            self.refused(action, AuditOutcome::Failed, target).await;
         }
-        if outcome.is_ok() && write_action.is_none() {
+        if let Ok(answer) = &outcome
+            && write_action.is_none()
+        {
+            // The Repo of the one thing answered, else the one asked for.
+            let repo = answer.repo().map(str::to_owned).or(asked);
             flakeradar_db::audit::record_read(
                 self.pool(),
                 self.caller(),
-                None,
+                repo.as_deref(),
                 "read.mcp",
                 self.clock.now(),
             )
@@ -367,13 +389,20 @@ impl McpServer {
     }
 
     /// Records a write the server refused; the refusal stands either way.
-    async fn refused(&self, action: &str, outcome: AuditOutcome) {
+    async fn refused(&self, action: &str, outcome: AuditOutcome, target: Option<(bool, i64)>) {
+        let repo = match target {
+            Some((job, id)) => flakeradar_db::audit::target_repo(self.pool(), job, id)
+                .await
+                .unwrap_or_default(),
+            None => None,
+        };
+        let target = target.map(|(_, id)| id.to_string());
         let entry = AuditRecord {
             caller: self.caller(),
             ip: self.client_ip(),
             action,
-            repo: None,
-            target: None,
+            repo: repo.as_deref(),
+            target: target.as_deref(),
             outcome,
             detail: None,
             at: self.clock.now(),

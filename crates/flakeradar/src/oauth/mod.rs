@@ -13,7 +13,9 @@ use reqwest::Url;
 
 use crate::app::AppState;
 use crate::login_guard::LoginGuard;
-use crate::oauth::limit::RegistrationLimit;
+use crate::oauth::limit::{
+    ADDRESS_REGISTRATIONS, NETWORK_REGISTRATIONS, RegistrationLimit, USER_FETCHES,
+};
 use crate::oauth::metadata::MetadataClient;
 use crate::settings::Settings;
 
@@ -24,7 +26,7 @@ pub const SCOPE_READ: &str = "mcp:read";
 pub const SCOPE_WRITE: &str = "mcp:write";
 
 /// What one process keeps for MCP sign-in.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OAuthServices {
     /// Fetches Client ID Metadata Documents.
     pub metadata: MetadataClient,
@@ -32,6 +34,19 @@ pub struct OAuthServices {
     pub registrations: LoginGuard,
     /// The limit on `/oauth/register` across all addresses.
     pub all_registrations: RegistrationLimit,
+    /// The per-User limit on metadata fetches.
+    pub fetches: LoginGuard,
+}
+
+impl Default for OAuthServices {
+    fn default() -> Self {
+        Self {
+            metadata: MetadataClient::default(),
+            registrations: LoginGuard::with_quotas(ADDRESS_REGISTRATIONS, NETWORK_REGISTRATIONS),
+            all_registrations: RegistrationLimit::default(),
+            fetches: LoginGuard::with_quotas(USER_FETCHES, USER_FETCHES),
+        }
+    }
 }
 
 /// The name of the client `client_id` names, when this server knows it. Nothing
@@ -47,28 +62,6 @@ pub(crate) async fn known_client_name(state: &AppState, client_id: &str) -> Opti
             .metadata
             .remembered_name(client_id, state.clock().now())
     })
-}
-
-/// Records a refused token request or Bearer token, at most once a minute for
-/// each address and reason. A failure to record is logged, and the refusal that
-/// is being answered stands.
-pub(crate) async fn record_refusal(
-    state: &AppState,
-    action: &str,
-    reason: &str,
-    client_name: Option<&str>,
-    ip: Option<&str>,
-) {
-    let now = state.clock().now();
-    let recorded = store::record_refusal(state.pool(), action, reason, client_name, ip, now).await;
-    if let Err(error) = recorded {
-        tracing::warn!(
-            name: "oauth.audit_refusal.failed",
-            action,
-            error = %error,
-            "a refused request could not be recorded",
-        );
-    }
 }
 
 /// The issuer this instance is, when `FLAKERADAR_PUBLIC_URL` can be one.

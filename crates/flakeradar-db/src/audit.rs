@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use flakeradar_core::auth::{AuditEventOut, AuditOutcome, AuditReadCountOut, Caller, CallerKind};
+use flakeradar_core::identity::normalize_repo;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 use serde_json::Value as JsonValue;
@@ -42,11 +43,24 @@ pub struct AuditRecord<'a> {
 ///
 /// Returns [`DbError::Database`] when the insert fails.
 pub async fn record(db: &impl ConnectionTrait, entry: AuditRecord<'_>) -> Result<(), DbError> {
+    let _ = record_returning_id(db, entry).await?;
+    Ok(())
+}
+
+/// [`record`], answering the new entry's id.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the insert fails.
+pub async fn record_returning_id(
+    db: &impl ConnectionTrait,
+    entry: AuditRecord<'_>,
+) -> Result<i64, DbError> {
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "INSERT INTO audit_events \
          (at, caller_kind, caller_id, caller_name, client_name, secret_id, action, repo, target, outcome, ip, detail) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
         vec![
             Value::from(entry.at),
             Value::from(entry.caller.kind.as_str().to_owned()),
@@ -74,6 +88,31 @@ pub async fn record(db: &impl ConnectionTrait, entry: AuditRecord<'_>) -> Result
                 .map_or(Value::String(None), |s| Value::from(s.to_owned())),
             Value::Json(entry.detail.map(Box::new)),
         ],
+    );
+    let row = db.query_one_raw(statement).await?.ok_or_else(|| {
+        DbError::Database(sea_orm::DbErr::RecordNotFound(
+            "the Audit entry answered no id".to_owned(),
+        ))
+    })?;
+    get(&row, "id")
+}
+
+/// Adds `count` to the refusals an entry stands for besides its own.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn add_suppressed(
+    db: &impl ConnectionTrait,
+    entry: i64,
+    count: i64,
+) -> Result<(), DbError> {
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE audit_events SET detail = jsonb_set(detail, '{suppressed}', \
+                to_jsonb((detail->>'suppressed')::bigint + $2)) \
+          WHERE id = $1",
+        vec![Value::from(entry), Value::from(count)],
     );
     db.execute_raw(statement).await?;
     Ok(())
@@ -114,7 +153,59 @@ pub async fn record_denied(
     }
 }
 
+/// The stored name of the Repo a read named, when the Caller may see it.
+async fn counted_repo(
+    db: &impl ConnectionTrait,
+    caller: &Caller,
+    named: &str,
+) -> Result<Option<String>, DbError> {
+    let Ok(name) = normalize_repo(named) else {
+        return Ok(None);
+    };
+    if !caller.scope.contains(&name) {
+        return Ok(None);
+    }
+    let found = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT name FROM repos WHERE name = $1",
+            vec![Value::from(name)],
+        ))
+        .await?;
+    found.map(|row| get(&row, "name")).transpose()
+}
+
+/// The Repo a Test or a Job belongs to, when it exists.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn target_repo(
+    db: &impl ConnectionTrait,
+    job: bool,
+    id: i64,
+) -> Result<Option<String>, DbError> {
+    let sql = if job {
+        "SELECT r.name FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
+         JOIN repos r ON r.id = p.repo_id WHERE j.id = $1"
+    } else {
+        "SELECT r.name FROM test_cases t JOIN projects p ON p.id = t.project_id \
+         JOIN repos r ON r.id = p.repo_id WHERE t.id = $1"
+    };
+    let found = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            vec![Value::from(id)],
+        ))
+        .await?;
+    found.map(|row| get(&row, "name")).transpose()
+}
+
 /// Adds one to the day's read count for a Caller, Repo and action.
+///
+/// The count goes under the Repo's stored name. A read that names a Repo which is
+/// unknown, or outside the Caller's Scope, is not counted.
 ///
 /// A failed count is logged and never fails the read it counts.
 pub async fn record_read(
@@ -124,7 +215,17 @@ pub async fn record_read(
     action: &str,
     now: DateTimeWithTimeZone,
 ) {
-    let result = upsert_read_count(db, caller, repo, action, now).await;
+    let result = async {
+        let stored = match repo {
+            Some(named) => match counted_repo(db, caller, named).await? {
+                Some(stored) => Some(stored),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        upsert_read_count(db, caller, stored.as_deref(), action, now).await
+    }
+    .await;
     if let Err(error) = result {
         tracing::warn!(
             name: "audit.read_count.failed",

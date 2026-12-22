@@ -591,7 +591,8 @@ pub async fn activity(
     offset: i64,
 ) -> Result<(Vec<AuditEventOut>, i64), DbError> {
     const MINE: &str = "caller_kind = 'user' AND caller_id = $1 AND action IN \
-        ('login', 'login.challenge_failed', 'logout', 'mcp.approve', 'mcp.disconnect')";
+        ('login', 'login.second_factor_required', 'login.challenge_failed', 'logout', \
+         'mcp.approve', 'mcp.disconnect')";
     let count = required_one(
         db,
         format!("SELECT count(*) AS total FROM audit_events WHERE {MINE}"),

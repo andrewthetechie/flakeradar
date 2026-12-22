@@ -47,6 +47,7 @@ pub mod open;
 pub mod password;
 pub mod password_gate;
 pub mod queue;
+mod refusals;
 pub mod routes;
 pub mod server;
 pub mod settings;

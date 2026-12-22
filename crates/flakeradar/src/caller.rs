@@ -6,20 +6,24 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
-use flakeradar_core::auth::Caller;
+use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_db::audit;
-use flakeradar_db::auth::{SECURE_SESSION_COOKIE, SESSION_COOKIE, resolve_session, resolve_token};
+use flakeradar_db::auth::{
+    SECURE_SESSION_COOKIE, SESSION_COOKIE, resolve_session, resolve_token, token_of_secret,
+};
 use ipnet::IpNet;
 
 use crate::app::AppState;
 use crate::error::ApiError;
 use crate::middleware::{API_KEY_HEADER, AUTHENTICATION_REQUIRED};
+use crate::refusals::{self, AUTH_REFUSED};
 use crate::settings::Settings;
 
 /// A resolved Caller with the request facts its Audit entries carry.
@@ -189,16 +193,15 @@ pub async fn resolve_request(
         .map(|value| value.to_str().map(str::to_owned));
     let cookie = session_cookie(headers, state.settings());
 
-    let token_presented = api_key.is_some() || authorization.is_some();
-    if token_presented {
+    if api_key.is_some() || authorization.is_some() {
         let raw = match (&api_key, &authorization) {
-            (Some(Ok(value)), _) if !value.is_empty() => value.clone(),
-            (None, Some(Ok(value))) => bearer_token(value).ok_or_else(authentication_required)?,
-            _ => return Err(authentication_required()),
+            (Some(Ok(value)), _) => Some(value.clone()),
+            (None, Some(Ok(value))) => bearer_token(value),
+            _ => None,
         };
-        if raw.is_empty() {
-            return Err(authentication_required());
-        }
+        let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+            return Err(refuse_credential(state, "invalid_token", client_ip.as_deref()).await);
+        };
         match resolve_token(state.pool(), &raw, now).await {
             Ok(Some(found)) => {
                 return Ok(Auth {
@@ -213,7 +216,9 @@ pub async fn resolve_request(
                     via_cookie: false,
                 });
             }
-            Ok(None) => return Err(authentication_required()),
+            Ok(None) => {
+                return Err(refuse_token(state, &raw, client_ip.as_deref()).await);
+            }
             Err(error) => return Err(internal(&error)),
         }
     }
@@ -224,10 +229,28 @@ pub async fn resolve_request(
         }
         let session = match resolve_session(state.pool(), &raw, now).await {
             Ok(Some(session)) => session,
-            Ok(None) => return Err(authentication_required()),
+            Ok(None) => {
+                return Err(
+                    refuse_credential(state, "invalid_session", client_ip.as_deref()).await,
+                );
+            }
             Err(error) => return Err(internal(&error)),
         };
         if is_write(method) && !origin_matches(headers, state) {
+            let user = Caller::user(
+                session.user.id,
+                session.user.username,
+                session.access,
+                session.scope,
+            );
+            refusals::record(
+                state,
+                AUTH_REFUSED,
+                "foreign_origin",
+                Some(&user),
+                client_ip.as_deref(),
+            )
+            .await;
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "A cookie-authenticated write needs a matching Origin",
@@ -246,6 +269,32 @@ pub async fn resolve_request(
     }
 
     Err(authentication_required())
+}
+
+/// The 401 of a credential that was presented and refused, after auditing it.
+async fn refuse_credential(state: &AppState, reason: &'static str, ip: Option<&str>) -> ApiError {
+    refusals::record(state, AUTH_REFUSED, reason, None, ip).await;
+    authentication_required()
+}
+
+/// [`refuse_credential`] for an API token, naming the token when the secret is
+/// one of a token that is revoked, expired or rotated away.
+async fn refuse_token(state: &AppState, secret: &str, ip: Option<&str>) -> ApiError {
+    let known = match token_of_secret(state.pool(), secret).await {
+        Ok(known) => known,
+        Err(error) => return internal(&error),
+    };
+    let known = known.map(|(id, name, secret_id)| {
+        Caller::api_token(
+            id,
+            name,
+            AccessLevel::Read,
+            Scope::Repos(BTreeSet::new()),
+            secret_id,
+        )
+    });
+    refusals::record(state, AUTH_REFUSED, "invalid_token", known.as_ref(), ip).await;
+    authentication_required()
 }
 
 /// The one 401 a missing or invalid credential answers with.
