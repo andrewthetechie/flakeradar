@@ -45,7 +45,7 @@ runs:
           --env "POSTGRES_USER=$PG_USER" \
           --env "POSTGRES_PASSWORD=$PG_PASSWORD" \
           --env "POSTGRES_DB=$PG_DATABASE" \
-          --publish "$PG_PORT:5432" \
+          --publish "127.0.0.1:${PG_PORT}:5432" \
           "postgres:${PG_MAJOR}-alpine"
         for _ in {1..30}; do
           if docker exec flakeradar-smoke-postgres pg_isready -h 127.0.0.1 -U "$PG_USER" -d "$PG_DATABASE"; then
