@@ -291,7 +291,7 @@ fn internal(error: &impl std::fmt::Display) -> ApiError {
 }
 
 /// The credentials of an `Authorization: Bearer …` header.
-fn bearer_token(value: &str) -> Option<String> {
+pub(crate) fn bearer_token(value: &str) -> Option<String> {
     let (scheme, token) = value.split_once(' ')?;
     scheme
         .eq_ignore_ascii_case("bearer")

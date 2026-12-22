@@ -22,8 +22,11 @@
     reason = "a test that cannot complete the handshake or a tool call has failed"
 )]
 
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::entities::test_cases;
-use flakeradar_test_support::{TestDb, app, make_project, make_test_case};
+use flakeradar_test_support::{
+    MCP_PUBLIC_URL, TestDb, app, make_project, make_test_case, mcp_sign_in,
+};
 
 use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject};
@@ -34,7 +37,6 @@ use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
 use serde_json::{Value, json};
 
 /// The token the client presents as its bearer token.
-const TOKEN: &str = "mcp-client-token";
 
 /// One Project named `frontend` with one Test named `renders`, and that Test's id.
 async fn seed(db: &TestDb) -> i64 {
@@ -60,7 +62,10 @@ async fn seed(db: &TestDb) -> i64 {
 /// the answer and sends `notifications/initialized`, so a server that cannot
 /// complete the protocol fails here rather than at the first tool call.
 async fn connect(db: &TestDb) -> (RunningService<RoleClient, ()>, tokio::task::JoinHandle<()>) {
-    let app = app(db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = app(db, &[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)]);
+    let token = mcp_sign_in(&app, db, "agent", AccessLevel::Write, &[])
+        .await
+        .access_token;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -69,7 +74,7 @@ async fn connect(db: &TestDb) -> (RunningService<RoleClient, ()>, tokio::task::J
         let _ = axum::serve(listener, app).await;
     });
     let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{address}/mcp/"))
-        .auth_header(TOKEN);
+        .auth_header(token);
     let client = rmcp::serve_client((), StreamableHttpClientTransport::from_config(config))
         .await
         .expect("the initialize handshake completes");

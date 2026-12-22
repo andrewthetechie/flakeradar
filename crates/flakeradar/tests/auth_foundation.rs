@@ -998,7 +998,7 @@ async fn scoped_tokens_decisions_and_issue_links() {
 }
 
 #[tokio::test]
-async fn mcp_tools_answer_only_inside_the_token_scope() {
+async fn mcp_tools_answer_only_inside_the_users_scope() {
     let db = TestDb::new().await.expect("a test database");
     let one = make_project()
         .repo("acme/one")
@@ -1012,12 +1012,19 @@ async fn mcp_tools_answer_only_inside_the_token_scope() {
         .await;
     make_test_case(&one).name("one_test").create(&db).await;
     make_test_case(&two).name("two_test").create(&db).await;
-    let token = seed_token(&db, "mcp", AccessLevel::Read, false, &["acme/one"], None).await;
-    let app = app_at(&db, &[], instant());
+    let public = [(
+        "FLAKERADAR_PUBLIC_URL",
+        flakeradar_test_support::MCP_PUBLIC_URL,
+    )];
+    let app = flakeradar_test_support::app(&db, &public);
+    let token =
+        flakeradar_test_support::mcp_sign_in(&app, &db, "reader", AccessLevel::Read, &["acme/one"])
+            .await
+            .access_token;
 
     let reply = flakeradar_test_support::mcp_call(
         &app,
-        &token.secret,
+        &token,
         "tools/call",
         Some("list_repos"),
         json!({"name": "list_repos", "arguments": {}}),
@@ -1031,7 +1038,7 @@ async fn mcp_tools_answer_only_inside_the_token_scope() {
 
     let reply = flakeradar_test_support::mcp_call(
         &app,
-        &token.secret,
+        &token,
         "tools/call",
         Some("list_projects"),
         json!({"name": "list_projects", "arguments": {"repo": "acme/two"}}),
@@ -1045,7 +1052,7 @@ async fn mcp_tools_answer_only_inside_the_token_scope() {
 
     let reply = flakeradar_test_support::mcp_call(
         &app,
-        &token.secret,
+        &token,
         "tools/call",
         Some("link_issue"),
         json!({"name": "link_issue", "arguments": {"test_id": 1, "number": 1}}),

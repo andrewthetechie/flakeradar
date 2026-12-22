@@ -42,6 +42,7 @@ pub mod login_guard;
 pub mod mcp;
 pub mod middleware;
 pub mod multipart;
+pub mod oauth;
 pub mod password;
 pub mod password_gate;
 pub mod queue;

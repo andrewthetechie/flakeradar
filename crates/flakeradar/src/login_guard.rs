@@ -73,6 +73,8 @@ pub enum Route {
     Account,
     /// Making a captcha challenge.
     Captcha,
+    /// Registering an MCP client.
+    Register,
 }
 
 /// What one attempt is spent from.

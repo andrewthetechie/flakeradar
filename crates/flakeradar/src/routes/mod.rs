@@ -13,6 +13,7 @@ pub mod accounts;
 pub mod admin;
 pub mod issues;
 pub mod login;
+pub mod oauth;
 pub mod ops;
 pub mod reads;
 pub mod reports;
@@ -54,6 +55,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(accounts::router())
         .merge(account::router())
         .merge(login::router())
+        .merge(oauth::router())
         .merge(mcp::router(state));
     docs::router(router)
 }

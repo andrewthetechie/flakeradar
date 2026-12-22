@@ -61,6 +61,9 @@ use flakeradar_core::{
     dto::TestPage,
     dto::ValidationIssue,
     model::JobStatus,
+    oauth::{
+        AuthorizeClientOut, AuthorizeOut, DecisionOut, McpAccess, McpClientListOut, McpClientOut,
+    },
 };
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
@@ -68,7 +71,7 @@ use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
 use crate::routes::ops::{self, HealthOut};
-use crate::routes::{account, accounts, admin, issues, login, reads, reports};
+use crate::routes::{account, accounts, admin, issues, login, oauth, reads, reports};
 
 /// Where the browser bundle is served from, under `/docs`.
 pub const REDOC_SCRIPT_PATH: &str = "/docs/redoc.standalone.js";
@@ -124,7 +127,16 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         account::sessions,
         account::end_session,
         account::activity,
-                accounts::admin_users::list_users,
+        oauth::protected_resource,
+        oauth::authorization_server,
+        oauth::register,
+        oauth::token,
+        oauth::revoke,
+        oauth::authorize,
+        oauth::decide,
+        oauth::mcp_clients,
+        oauth::disconnect,
+        accounts::admin_users::list_users,
         accounts::admin_users::create_user,
         accounts::admin_users::get_user,
         accounts::admin_users::update_user,
@@ -153,6 +165,12 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         SessionListOut,
         SessionOut,
         TotpStartOut,
+        AuthorizeClientOut,
+        McpAccess,
+        AuthorizeOut,
+        DecisionOut,
+        McpClientOut,
+        McpClientListOut,
         HealthOut,
         ReadinessOut,
         LocSegment,
