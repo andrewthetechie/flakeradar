@@ -249,28 +249,33 @@ fn client_caller(user_id: i64, username: &str, client_name: &str) -> Caller {
     caller
 }
 
-/// Records one `mcp.*` entry.
-async fn record(
-    db: &impl ConnectionTrait,
-    caller: &Caller,
-    ip: Option<&str>,
-    action: &str,
+/// One `mcp.*` entry.
+struct Entry<'a> {
+    caller: &'a Caller,
+    ip: Option<&'a str>,
+    action: &'a str,
     grant_id: Option<i64>,
     outcome: AuditOutcome,
     detail: JsonValue,
+}
+
+/// Records one `mcp.*` entry.
+async fn record(
+    db: &impl ConnectionTrait,
+    entry: Entry<'_>,
     at: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
-    let target = grant_id.map(|id| id.to_string());
+    let target = entry.grant_id.map(|id| id.to_string());
     audit::record(
         db,
         AuditRecord {
-            caller,
-            ip,
-            action,
+            caller: entry.caller,
+            ip: entry.ip,
+            action: entry.action,
             repo: None,
             target: target.as_deref(),
-            outcome,
-            detail: Some(detail),
+            outcome: entry.outcome,
+            detail: Some(entry.detail),
             at,
         },
     )
@@ -403,6 +408,81 @@ pub async fn store_request(
     Ok(secret)
 }
 
+/// Creates the grant and the code an approved `request` asks for, records
+/// `mcp.approve` and answers the code.
+async fn approve(
+    db: &impl ConnectionTrait,
+    request: &QueryResult,
+    caller: &Caller,
+    level: &str,
+    decision: &Decision<'_>,
+    now: DateTimeWithTimeZone,
+) -> Result<String, DbError> {
+    let client_id: String = get(request, "client_id")?;
+    let client_name: String = get(request, "client_name")?;
+    let redirect_uri: String = get(request, "redirect_uri")?;
+    let writes: bool = get(request, "write_requested")?;
+    let can_write = AccessLevel::from_wire(level).is_some_and(AccessLevel::can_write);
+    let read_only = decision.read_only || !writes || !can_write;
+    let resource: String = get(request, "resource")?;
+    let grant = one(
+        db,
+        "INSERT INTO oauth_grants (user_id, client_id, client_name, resource, read_only, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
+            .to_owned(),
+        vec![
+            Value::from(decision.user_id),
+            Value::from(client_id.clone()),
+            Value::from(client_name),
+            Value::from(resource),
+            Value::from(read_only),
+            Value::from(now),
+        ],
+    )
+    .await?
+    .ok_or_else(|| {
+        DbError::Database(sea_orm::DbErr::RecordNotFound(
+            "the created grant answered no id".to_owned(),
+        ))
+    })?;
+    let grant_id: i64 = get(&grant, "id")?;
+    let code = random_secret();
+    let challenge: String = get(request, "code_challenge")?;
+    let _ = exec(
+        db,
+        "INSERT INTO oauth_codes (secret_hash, grant_id, redirect_uri, code_challenge, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+        vec![
+            Value::from(hash_secret(&code)),
+            Value::from(grant_id),
+            Value::from(redirect_uri.clone()),
+            Value::from(challenge),
+            Value::from(now + Duration::seconds(CODE_SECONDS)),
+        ],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "UPDATE oauth_clients SET used_at = $2 WHERE client_id = $1",
+        vec![Value::from(client_id.clone()), Value::from(now)],
+    )
+    .await?;
+    record(
+        db,
+        Entry {
+            caller,
+            ip: decision.ip,
+            action: "mcp.approve",
+            grant_id: Some(grant_id),
+            outcome: AuditOutcome::Ok,
+            detail: json!({ "client_id": client_id, "read_only": read_only }),
+        },
+        now,
+    )
+    .await?;
+    Ok(code)
+}
+
 /// Spends an authorization request, creating the grant and its code when the
 /// User approved, and records `mcp.approve`.
 ///
@@ -465,12 +545,14 @@ pub async fn decide(
     if !decision.approve {
         record(
             &transaction,
-            &caller,
-            decision.ip,
-            "mcp.approve",
-            None,
-            AuditOutcome::Denied,
-            json!({ "client_id": client_id }),
+            Entry {
+                caller: &caller,
+                ip: decision.ip,
+                action: "mcp.approve",
+                grant_id: None,
+                outcome: AuditOutcome::Denied,
+                detail: json!({ "client_id": client_id }),
+            },
             now,
         )
         .await?;
@@ -481,63 +563,7 @@ pub async fn decide(
             code: None,
         }));
     }
-    let writes: bool = get(&request, "write_requested")?;
-    let can_write = AccessLevel::from_wire(&level).is_some_and(AccessLevel::can_write);
-    let read_only = decision.read_only || !writes || !can_write;
-    let resource: String = get(&request, "resource")?;
-    let grant = one(
-        &transaction,
-        "INSERT INTO oauth_grants (user_id, client_id, client_name, resource, read_only, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
-            .to_owned(),
-        vec![
-            Value::from(decision.user_id),
-            Value::from(client_id.clone()),
-            Value::from(client_name),
-            Value::from(resource),
-            Value::from(read_only),
-            Value::from(now),
-        ],
-    )
-    .await?
-    .ok_or_else(|| {
-        DbError::Database(sea_orm::DbErr::RecordNotFound(
-            "the created grant answered no id".to_owned(),
-        ))
-    })?;
-    let grant_id: i64 = get(&grant, "id")?;
-    let code = random_secret();
-    let challenge: String = get(&request, "code_challenge")?;
-    let _ = exec(
-        &transaction,
-        "INSERT INTO oauth_codes (secret_hash, grant_id, redirect_uri, code_challenge, expires_at) \
-         VALUES ($1, $2, $3, $4, $5)",
-        vec![
-            Value::from(hash_secret(&code)),
-            Value::from(grant_id),
-            Value::from(redirect_uri.clone()),
-            Value::from(challenge),
-            Value::from(now + Duration::seconds(CODE_SECONDS)),
-        ],
-    )
-    .await?;
-    let _ = exec(
-        &transaction,
-        "UPDATE oauth_clients SET used_at = $2 WHERE client_id = $1",
-        vec![Value::from(client_id.clone()), Value::from(now)],
-    )
-    .await?;
-    record(
-        &transaction,
-        &caller,
-        decision.ip,
-        "mcp.approve",
-        Some(grant_id),
-        AuditOutcome::Ok,
-        json!({ "client_id": client_id, "read_only": read_only }),
-        now,
-    )
-    .await?;
+    let code = approve(&transaction, &request, &caller, &level, &decision, now).await?;
     transaction.commit().await?;
     Ok(Some(Decided {
         redirect_uri,
@@ -593,12 +619,14 @@ async fn end_grant(
     let caller = client_caller(grant.user_id, &grant.username, &grant.client_name);
     record(
         db,
-        &caller,
-        ip,
-        "mcp.disconnect",
-        Some(grant.id),
-        outcome,
-        json!({ "reason": reason }),
+        Entry {
+            caller: &caller,
+            ip,
+            action: "mcp.disconnect",
+            grant_id: Some(grant.id),
+            outcome,
+            detail: json!({ "reason": reason }),
+        },
         now,
     )
     .await
@@ -985,12 +1013,14 @@ pub async fn disconnect(
     caller.client_name = Some(get(&row, "client_name")?);
     record(
         &transaction,
-        &caller,
-        ip,
-        "mcp.disconnect",
-        Some(grant_id),
-        AuditOutcome::Ok,
-        json!({ "reason": "disconnected_by_user" }),
+        Entry {
+            caller: &caller,
+            ip,
+            action: "mcp.disconnect",
+            grant_id: Some(grant_id),
+            outcome: AuditOutcome::Ok,
+            detail: json!({ "reason": "disconnected_by_user" }),
+        },
         now,
     )
     .await?;

@@ -106,7 +106,7 @@ async fn handle_mcp(
     );
     let caller = match authenticate(&state, request.headers(), client_ip.as_deref()).await {
         Ok(caller) => caller,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let request = match require_json_body(request).await {
         Ok(request) => request,
@@ -170,9 +170,9 @@ async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     client_ip: Option<&str>,
-) -> Result<Caller, Response> {
+) -> Result<Caller, Box<Response>> {
     let Some(issuer) = oauth::issuer(state.settings()) else {
-        return Err(unauthorized(None, false));
+        return Err(Box::new(unauthorized(None, false)));
     };
     let Some(token) = headers
         .get(header::AUTHORIZATION)
@@ -180,14 +180,14 @@ async fn authenticate(
         .and_then(bearer_token)
         .filter(|token| !token.is_empty())
     else {
-        return Err(unauthorized(Some(&issuer), false));
+        return Err(Box::new(unauthorized(Some(&issuer), false)));
     };
     let now = state.clock().now();
     let found = store::authenticate(state.pool(), &token, &oauth::resource(&issuer), now)
         .await
-        .map_err(|error| internal(&error).into_response())?;
+        .map_err(|error| Box::new(internal(&error).into_response()))?;
     let Some(access) = found.filter(|access| !access.disabled) else {
-        return Err(unauthorized(Some(&issuer), true));
+        return Err(Box::new(unauthorized(Some(&issuer), true)));
     };
     // A grant never lets a client administer, whatever its User may do.
     let level = if access.level.can_write() && !access.read_only {
@@ -208,14 +208,15 @@ async fn authenticate(
             now,
         )
         .await;
-        return Err((
+        let refusal = (
             StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({
                 "detail": "Change your password first.",
                 "code": "password_change_required",
             })),
         )
-            .into_response());
+            .into_response();
+        return Err(Box::new(refusal));
     }
     Ok(caller)
 }
@@ -223,18 +224,20 @@ async fn authenticate(
 /// The 401 a missing or unusable token is answered with, naming where to sign
 /// in when this instance has an issuer.
 fn unauthorized(issuer: Option<&str>, presented: bool) -> Response {
-    let mut challenge = "Bearer".to_owned();
-    if let Some(issuer) = issuer {
-        let error = if presented {
-            "error=\"invalid_token\", "
-        } else {
-            ""
-        };
-        challenge = format!(
-            "Bearer {error}resource_metadata=\"{issuer}/.well-known/oauth-protected-resource/mcp\", \
-             scope=\"{SCOPE_READ} {SCOPE_WRITE}\""
-        );
-    }
+    let challenge = issuer.map_or_else(
+        || "Bearer".to_owned(),
+        |issuer| {
+            let error = if presented {
+                "error=\"invalid_token\", "
+            } else {
+                ""
+            };
+            format!(
+                "Bearer {error}resource_metadata=\"{issuer}/.well-known/oauth-protected-resource/mcp\", \
+                 scope=\"{SCOPE_READ} {SCOPE_WRITE}\""
+            )
+        },
+    );
     let mut response = StatusCode::UNAUTHORIZED.into_response();
     // The issuer is a serialized URL origin, so it is always a header value.
     if let Ok(value) = HeaderValue::from_str(&challenge) {

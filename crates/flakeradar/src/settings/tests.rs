@@ -171,6 +171,14 @@ fn every_setting_defaults_to_the_documented_value() {
     assert_eq!(Settings::from_map(&BTreeMap::new()).ok(), Some(settings));
 }
 
+/// The settings of the web layer hold what the full fixture set.
+fn assert_web_settings(settings: &Settings) {
+    assert_eq!(settings.public_url, "https://flake.example.com");
+    assert_eq!(settings.trusted_proxies, "127.0.0.1,10.0.0.0/8");
+    assert_eq!(settings.audit_retention_days, 30);
+    assert!(!settings.oauth_client_metadata);
+}
+
 #[test]
 fn every_setting_can_be_set_from_its_variable() {
     let values = map(&[
@@ -242,10 +250,7 @@ fn every_setting_can_be_set_from_its_variable() {
     assert_eq!(settings.github_fixed_streak, 11);
     assert!(settings.github_close_fixed);
     assert_eq!(settings.github_reopen_days, 7);
-    assert_eq!(settings.public_url, "https://flake.example.com");
-    assert_eq!(settings.trusted_proxies, "127.0.0.1,10.0.0.0/8");
-    assert!(!settings.oauth_client_metadata);
-    assert_eq!(settings.audit_retention_days, 30);
+    assert_web_settings(&settings);
     assert_eq!(settings.flake_threshold, 0.5);
     assert_eq!(settings.recover_threshold, 0.1);
     assert_eq!(settings.infra_fail_share, 0.9);
