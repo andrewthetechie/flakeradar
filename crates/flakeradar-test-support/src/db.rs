@@ -180,12 +180,18 @@ impl Drop for TestDb {
 ///
 /// # Errors
 ///
-/// Returns [`TestError`] when the thread or its runtime cannot be created, the
-/// pool cannot be opened, `run` fails, or the pool cannot be closed.
+/// Returns [`TestError`] when the pool cannot be opened, `run` fails, or the pool
+/// cannot be closed.
 ///
 /// # Panics
 ///
-/// A panic inside `run` is resumed on the calling thread.
+/// When the thread cannot be spawned or its runtime cannot be built, as the
+/// call then has nothing to run `run` on. A panic inside `run` is resumed on
+/// the calling thread.
+#[expect(
+    clippy::expect_used,
+    reason = "without its runtime the helper can only panic"
+)]
 pub fn block_on_db<T, F, Fut>(url: &str, run: F) -> Result<T, TestError>
 where
     F: FnOnce(DatabaseConnection) -> Fut + Send + 'static,
@@ -196,31 +202,21 @@ where
     // A socket and a timer progress only while the runtime that created them is
     // driven. The caller blocks its own runtime here, so a connection opened on
     // that runtime would never finish connecting, nor time out.
-    let worker = std::thread::Builder::new()
-        .name("test-db".to_owned())
-        .spawn(move || {
-            let runtime = Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| {
-                    TestError::Fixture(format!(
-                        "the database thread's runtime did not build: {error}"
-                    ))
-                })?;
-            runtime.block_on(async move {
-                let db = connect(&url, 1).await?;
-                let outcome = run(db.clone()).await;
-                let closed = db.close().await.map_err(TestError::from);
-                let value = outcome?;
-                closed.map(|()| value)
-            })
+    std::thread::spawn(move || {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime with all drivers builds");
+        runtime.block_on(async move {
+            let db = connect(&url, 1).await?;
+            let outcome = run(db.clone()).await;
+            let closed = db.close().await.map_err(TestError::from);
+            let value = outcome?;
+            closed.map(|()| value)
         })
-        .map_err(|error| {
-            TestError::Fixture(format!("the database thread did not start: {error}"))
-        })?;
-    worker
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+    .join()
+    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 /// Creates the template database, with the baseline schema migrated into it.
