@@ -83,14 +83,14 @@ pub fn sign_in(db: &TestDb, access: AccessLevel, repos: Option<&[&str]>) -> Sign
         let now = Utc::now().fixed_offset();
         let user = db_auth::create_user(&connection, &new_user, &Caller::cli(), None, now)
             .await
-            .map_err(|error| TestError::Fixture(error.to_string()))?;
+            .expect("the test User is created");
         let (_session_id, secret) = db_auth::create_session(&connection, user.id, now, None, None)
             .await
-            .map_err(|error| TestError::Fixture(error.to_string()))?;
+            .expect("the test session is created");
         let token = db_auth::create_token(&connection, &new_token, &Caller::cli(), None, now)
             .await
-            .map_err(|error| TestError::Fixture(error.to_string()))?;
-        Ok((user.id, secret, token.secret))
+            .expect("the test API token is created");
+        Ok::<_, TestError>((user.id, secret, token.secret))
     })
     .expect("the test caller is created");
     SignedIn {

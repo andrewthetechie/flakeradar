@@ -58,12 +58,7 @@ pub fn is_open(state: &AppState, _method: &Method, path: &str) -> bool {
     if path == "/" || path == "/index.html" || path.starts_with("/assets/") || path == "/assets" {
         return true;
     }
-    if let Some(relative) = path.strip_prefix('/')
-        && (crate::app::is_ui_page(relative)
-            || relative
-                .strip_suffix('/')
-                .is_some_and(crate::app::is_ui_page))
-    {
+    if crate::app::is_ui_page(path.trim_start_matches('/').trim_end_matches('/')) {
         return true;
     }
     crate::app::serves_asset(state.assets(), path)
@@ -77,7 +72,7 @@ mod tests {
     fn every_open_path_is_an_absolute_route() {
         for path in OPEN_PATHS {
             assert!(path.starts_with('/'), "{path}");
-            assert!(!path.ends_with('/') || *path == "/", "{path}");
+            assert!(!path.ends_with('/'), "{path}");
         }
     }
 }

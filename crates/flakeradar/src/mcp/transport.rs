@@ -53,16 +53,24 @@ tokio::task_local! {
 
 /// The MCP router: the transport at [`MCP_PATH`], and the 307 a client that
 /// drops the trailing slash is sent.
+///
+/// # Panics
+///
+/// Panics only if the transport service is asked to build a server outside the
+/// request scope [`handle_mcp`] sets, which the router never does.
+#[expect(
+    clippy::expect_used,
+    reason = "the transport closure only runs inside the task-local Caller scope handle_mcp sets"
+)]
 pub fn router(state: AppState) -> Router<AppState> {
     let pool = state.pool().clone();
     let settings = Arc::new(state.settings().clone());
     let clock = Arc::clone(state.clock());
     let service: Transport = Arc::new(StreamableHttpService::new(
         move || {
-            let (caller, client_ip) =
-                CURRENT_CALLER.try_with(Clone::clone).map_err(|_missing| {
-                    std::io::Error::other("MCP request arrived without a resolved Caller")
-                })?;
+            let (caller, client_ip) = CURRENT_CALLER
+                .try_with(Clone::clone)
+                .expect("the MCP transport runs inside the request's Caller scope");
             Ok(
                 McpServer::new(pool.clone(), Arc::clone(&settings), caller, client_ip)
                     .with_clock(Arc::clone(&clock)),

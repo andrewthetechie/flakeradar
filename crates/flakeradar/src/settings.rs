@@ -951,6 +951,8 @@ pub const REMOVED_VARIABLES: [&str; 2] = ["FLAKERADAR_API_TOKEN", "FLAKERADAR_AL
 /// The variable names are logged, never their values: `FLAKERADAR_API_TOKEN`
 /// held a secret. Startup continues because the new authentication path needs no
 /// migration and refusing to start would strand an upgrade.
+const REMOVED_SETTINGS_WARNING: &str = "removed authentication settings are ignored; use Users and API tokens instead (see docs/upgrading-to-0.5.md)";
+
 fn warn_removed_settings(values: &BTreeMap<String, String>) {
     let present: Vec<&str> = REMOVED_VARIABLES
         .into_iter()
@@ -962,7 +964,7 @@ fn warn_removed_settings(values: &BTreeMap<String, String>) {
     tracing::warn!(
         name: "settings.removed",
         variables = %present.join(", "),
-        "removed authentication settings are ignored; use Users and API tokens instead (see docs/upgrading-to-0.5.md)",
+        REMOVED_SETTINGS_WARNING
     );
 }
 

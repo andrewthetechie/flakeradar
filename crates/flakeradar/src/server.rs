@@ -90,15 +90,16 @@ fn digest_task(
 /// there is no default account and every closed route answers 401. An HTTPS
 /// public URL with no trusted proxy shares one client address between every
 /// client for the login limits, which would let one address throttle all logins.
+const NO_USERS_WARNING: &str =
+    "no User exists yet; create the first admin with: flakeradar admin create <username>";
+const SHARED_ADDRESS_WARNING: &str = "PUBLIC_URL is https and TRUSTED_PROXIES is empty; every client shares one address for the login limits";
+
 async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow::Result<()> {
     if flakeradar_db::login::setup_required(pool)
         .await
         .context("checking whether any User exists")?
     {
-        tracing::warn!(
-            name: "server.no_users",
-            "no User exists yet; create the first admin with: flakeradar admin create <username>",
-        );
+        tracing::warn!(name: "server.no_users", NO_USERS_WARNING);
     }
     if settings
         .public_url
@@ -109,7 +110,7 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
     {
         tracing::warn!(
             name: "server.trusted_proxies_missing",
-            "PUBLIC_URL is https and TRUSTED_PROXIES is empty; every client shares one address for the login limits",
+            SHARED_ADDRESS_WARNING
         );
     }
     Ok(())

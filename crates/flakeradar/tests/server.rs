@@ -125,6 +125,22 @@ async fn start_up_warns_when_no_user_or_no_trusted_proxy_exists() {
         logged.contains("TRUSTED_PROXIES is empty"),
         "https without a trusted proxy warns about the shared login address: {logged}"
     );
+    let db = TestDb::empty().await.expect("a test database is available");
+    let mut settings = settings_for(&db);
+    settings.public_url = "https://flake.example.com".to_owned();
+    settings.trusted_proxies = "127.0.0.1".to_owned();
+    settings.trusted_proxy_ranges = vec!["127.0.0.1/32".parse().expect("a trusted proxy")];
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings))
+            .await
+            .expect("the server starts");
+        drop(server);
+    })
+    .await;
+    assert!(
+        !logged.contains("TRUSTED_PROXIES is empty"),
+        "a configured trusted proxy silences the shared-address warning: {logged}"
+    );
 }
 
 #[tokio::test]
