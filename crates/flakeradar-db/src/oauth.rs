@@ -1258,11 +1258,22 @@ pub async fn prune(
     let tokens = delete_batch(
         db,
         "DELETE FROM oauth_tokens WHERE id IN \
-         (SELECT id FROM oauth_tokens WHERE expires_at <= $1 LIMIT $2)",
+         (SELECT id FROM oauth_tokens WHERE kind = 'refresh' AND expires_at <= $1 LIMIT $2)",
         now,
         batch,
     )
     .await?;
+    // An access token stays while its client could still renew, so that one
+    // coming back late is told apart from a token that was never issued.
+    let tokens = tokens
+        + delete_batch(
+            db,
+            "DELETE FROM oauth_tokens WHERE id IN \
+             (SELECT id FROM oauth_tokens WHERE kind = 'access' AND expires_at <= $1 LIMIT $2)",
+            now - Duration::days(REFRESH_DAYS),
+            batch.saturating_sub(tokens),
+        )
+        .await?;
     let grants = delete_batch(
         db,
         "DELETE FROM oauth_grants WHERE id IN (SELECT g.id FROM oauth_grants g \
@@ -1315,6 +1326,46 @@ async fn delete_batch(
     exec(db, sql, vec![Value::from(cutoff), Value::from(batch)]).await
 }
 
+/// Whether `token` is an access token that was issued and has run out.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn is_expired_access(
+    db: &impl ConnectionTrait,
+    token: &str,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, DbError> {
+    let found = count(
+        db,
+        "SELECT count(*) AS total FROM oauth_tokens \
+         WHERE secret_hash = $1 AND kind = 'access' AND expires_at <= $2",
+        vec![Value::from(hash_secret(token)), Value::from(now)],
+    )
+    .await?;
+    Ok(found > 0)
+}
+
+/// The name a registration or a grant holds for `client_id`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn client_name(
+    db: &impl ConnectionTrait,
+    client_id: &str,
+) -> Result<Option<String>, DbError> {
+    let row = one(
+        db,
+        "SELECT client_name FROM oauth_clients WHERE client_id = $1 \
+         UNION ALL SELECT client_name FROM oauth_grants WHERE client_id = $1 LIMIT 1"
+            .to_owned(),
+        vec![Value::from(client_id.to_owned())],
+    )
+    .await?;
+    row.map(|row| get(&row, "client_name")).transpose()
+}
+
 /// Records a refused request as `action`, outcome `denied`.
 ///
 /// One entry covers a source and a reason for a minute, and counts in
@@ -1328,6 +1379,7 @@ pub async fn record_refusal(
     db: &(impl ConnectionTrait + TransactionTrait),
     action: &str,
     reason: &str,
+    client_name: Option<&str>,
     ip: Option<&str>,
     now: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
@@ -1359,10 +1411,12 @@ pub async fn record_refusal(
     )
     .await?;
     if counted == 0 {
+        let mut caller = nobody();
+        caller.client_name = client_name.map(str::to_owned);
         audit::record(
             &transaction,
             AuditRecord {
-                caller: &nobody(),
+                caller: &caller,
                 ip,
                 action,
                 repo: None,

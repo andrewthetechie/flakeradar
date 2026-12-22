@@ -250,6 +250,15 @@ impl MetadataClient {
         Ok(client)
     }
 
+    /// The name in the remembered document of `client_id`, if there is one.
+    #[must_use]
+    pub fn remembered_name(&self, client_id: &str, now: DateTime<FixedOffset>) -> Option<String> {
+        self.cache()
+            .get(client_id)
+            .filter(|(until, _)| *until > now)
+            .map(|(_, client)| client.name.clone())
+    }
+
     /// The remembered documents.
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, (DateTime<FixedOffset>, Client)>> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)

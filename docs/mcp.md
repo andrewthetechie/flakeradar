@@ -65,7 +65,8 @@ Ending a session does not disconnect a client. If someone else used your
 session, check the connected clients on your account page too.
 
 The Audit log also records refused token requests (`mcp.token`) and refused
-access tokens (`read.mcp`). One entry covers an address and a reason for one
+access tokens (`read.mcp`). An access token that only expired is normal and
+gets no entry. One entry covers an address and a reason for one
 minute. Its `suppressed` field counts the further refusals.
 
 ## Connect an MCP client
