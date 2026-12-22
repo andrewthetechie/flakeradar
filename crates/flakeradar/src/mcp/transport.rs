@@ -57,7 +57,7 @@ tokio::task_local! {
 /// # Panics
 ///
 /// Panics only if the transport service is asked to build a server outside the
-/// request scope [`handle_mcp`] sets, which the router never does.
+/// request scope the MCP handler sets, which the router never does.
 #[expect(
     clippy::expect_used,
     reason = "the transport closure only runs inside the task-local Caller scope handle_mcp sets"
