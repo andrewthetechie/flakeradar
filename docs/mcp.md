@@ -54,7 +54,7 @@ Your account page lists the connected clients, and you can disconnect each one.
 These actions end a sign-in:
 
 - You disconnect the client.
-- The user's password changes or is reset.
+- The user turns on 2FA or changes the password.
 - An admin disables or deletes the user.
 - An admin, or `flakeradar admin reset-password --clear-2fa`, resets the user's
   2FA.
@@ -63,8 +63,8 @@ A client must also sign in again after 30 days without use, or after
 `FLAKERADAR_PUBLIC_URL` changes.
 
 The Audit log records each approval and disconnection. Each entry for a client's
-action names the client. A password change or reset, a disable, a delete and a
-2FA reset record the number of ended sign-ins in `mcp_grants_ended`.
+action names the client. Turning on 2FA, a password change or reset, a disable, a
+delete and a 2FA reset record the number of ended sign-ins in `mcp_grants_ended`.
 
 Ending a session does not disconnect a client. If someone else used your
 session, check the connected clients on your account page too.

@@ -75,7 +75,7 @@ A session ends at once when:
 
 - the User signs out, or clicks `End` on the session at `/account`.
 - the User changes the password. Other sessions end, and the current session stays.
-- the User turns on 2FA. Other sessions end, and the current session stays. MCP clients stay connected.
+- the User turns on 2FA. Other sessions and MCP clients end, and the current session stays.
 - an admin sets the password, or the CLI resets the password. All sessions end.
 - an admin resets the User's 2FA, or the CLI resets the password with `--clear-2fa`. All sessions end.
 - an admin disables or deletes the User. All sessions end.

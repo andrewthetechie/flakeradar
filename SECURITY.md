@@ -36,7 +36,7 @@ or invalid credential answers `401`. A known Caller that may not act answers
   client address. After 3 failures, login needs an ALTCHA proof of work, which
   needs HTTPS. A forwarded client address counts only from a configured
   `FLAKERADAR_TRUSTED_PROXIES` peer. The server limits wrong 2FA codes too.
-  Turning on 2FA ends the User's other sessions.
+  Turning on 2FA ends the User's other sessions and MCP grants.
 - **Refused credentials.** The Audit log records them. An in-memory limit runs
   before the database, so a flood writes few entries.
 - **Browser protections.** HTML pages refuse framing and carry a Content

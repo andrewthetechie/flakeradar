@@ -184,9 +184,8 @@ pub async fn start(
 ///
 /// `sealed` must still be the stored ciphertext, so a code proved against one
 /// secret cannot confirm a later one. Every session of the User ends except the
-/// one `proof` keeps, while MCP grants stay. The `totp.enable` entry commits
-/// with the change. Answers `false`
-/// when the pending secret is gone or replaced.
+/// one `proof` keeps, and every MCP grant ends. The `totp.enable` entry commits
+/// with the change. Answers `false` when the pending secret is gone or replaced.
 ///
 /// # Errors
 ///
@@ -200,6 +199,10 @@ pub async fn confirm(
     now: DateTimeWithTimeZone,
 ) -> Result<bool, DbError> {
     let transaction = db.begin().await?;
+    // Lock the User first, as sign-in, password change and reset do, and end
+    // grants before touching user_totp so every path locks in the same order.
+    crate::login::lock_user(&transaction, sealed.user_id).await?;
+    let ended = oauth::end_grants(&transaction, sealed.user_id, now).await?;
     let changed = exec(
         &transaction,
         "UPDATE user_totp SET confirmed_at = $3, last_step = $4 \
@@ -246,14 +249,17 @@ pub async fn confirm(
         actor,
         ip,
         now,
-        None,
+        Some(serde_json::json!({ "mcp_grants_ended": ended })),
     )
     .await?;
     transaction.commit().await?;
     Ok(true)
 }
 
-/// Takes `step` as used, refusing it and every earlier step afterwards.
+/// Takes `step` as used for the currently stored secret.
+///
+/// `ciphertext` must be the secret the code was checked against, so a code for
+/// a replaced secret cannot sign in.
 ///
 /// # Errors
 ///
@@ -262,13 +268,18 @@ pub async fn claim_step(
     db: &impl ConnectionTrait,
     user_id: i64,
     step: i64,
+    ciphertext: &[u8],
 ) -> Result<bool, DbError> {
     let changed = exec(
         db,
         "UPDATE user_totp SET last_step = $2 \
-         WHERE user_id = $1 AND confirmed_at IS NOT NULL \
+         WHERE user_id = $1 AND ciphertext = $3 AND confirmed_at IS NOT NULL \
            AND (last_step IS NULL OR last_step < $2)",
-        vec![Value::from(user_id), Value::from(step)],
+        vec![
+            Value::from(user_id),
+            Value::from(step),
+            Value::from(ciphertext.to_vec()),
+        ],
     )
     .await?;
     Ok(changed == 1)
@@ -442,6 +453,7 @@ pub async fn disable(
     now: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
     let transaction = db.begin().await?;
+    crate::login::lock_user(&transaction, user_id).await?;
     remove(&transaction, user_id).await?;
     record(&transaction, "totp.disable", user_id, actor, ip, now, None).await?;
     transaction.commit().await?;

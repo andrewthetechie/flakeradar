@@ -53,7 +53,8 @@ function Disabled({ onEnabled }: { onEnabled: () => void }) {
     return (
       <div className="mt-3">
         <p role="status" className="mb-2 text-sm text-good">
-          Two-factor authentication is on. Your other sessions have ended; this one stays signed in.
+          Two-factor authentication is on. Your other sessions and MCP clients have
+          ended; this one stays signed in.
         </p>
         <SecretOnce
           title="Recovery codes"
@@ -86,7 +87,7 @@ function Disabled({ onEnabled }: { onEnabled: () => void }) {
     <div className="mt-2">
       <p className="text-sm text-text-2">
         Codes from an authenticator app, with ten recovery codes. Not required today. Turning on 2FA
-        signs out your other sessions.
+        signs out your other sessions and disconnects your MCP clients.
       </p>
       <StartForm onStart={setSetup} onError={setError} />
       {error && (
