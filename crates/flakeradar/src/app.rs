@@ -8,6 +8,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tokio::sync::Notify;
 
@@ -70,6 +71,7 @@ pub struct AppState {
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
+    forwarded_peer_warned: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -97,6 +99,7 @@ impl AppState {
             request_signal: None,
             signin: Arc::default(),
             oauth: Arc::default(),
+            forwarded_peer_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -207,6 +210,13 @@ impl AppState {
         self
     }
 
+    /// Claims the single untrusted-forwarded-peer warning for this start.
+    pub(crate) fn claim_forwarded_peer_warning(&self) -> bool {
+        !self
+            .forwarded_peer_warned
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Fires `signal` when a request enters the app, for the one test that must
     /// know a body is being read.
     ///
@@ -247,6 +257,10 @@ pub fn build_app(state: AppState) -> Router {
     with_common_layers(router, &settings)
         .layer(axum::middleware::map_response(deny_framing))
         .layer(axum::middleware::map_response(no_store))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::warn_untrusted_forwarded_peer,
+        ))
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival
         // is reported even for a request the body limit or the CORS policy refuses

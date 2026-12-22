@@ -8,6 +8,9 @@
     reason = "a test fails loudly when the app answers something else"
 )]
 
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
 use axum::http::{Method, StatusCode};
 use flakeradar::app::AppState;
 use flakeradar::app::build_app;
@@ -359,4 +362,66 @@ async fn a_trailing_slash_redirect_never_leaves_the_origin() {
         );
         assert_eq!(reply.header("location"), None, "{path} set a Location");
     }
+}
+
+#[tokio::test]
+async fn x_forwarded_for_from_an_untrusted_peer_warns_once_per_start() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let first_app = app(&db, &[]);
+    let peer: SocketAddr = "198.51.100.2:1234".parse().expect("a peer address");
+    let make = |peer| {
+        let mut request = axum::http::Request::builder()
+            .uri("/api/health")
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(axum::body::Body::empty())
+            .expect("the fixture request builds");
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    };
+    let captured = CapturedLog::install();
+    let first = send(&first_app, make(peer)).await;
+    let second = send(&first_app, make(peer)).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(second.status, StatusCode::OK);
+    let warnings = captured.lines_holding("X-Forwarded-For came from a peer outside");
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one warning per start: {warnings:?}\n{}",
+        captured.lines()
+    );
+    assert!(warnings[0].contains("198.51.100.2"), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("FLAKERADAR_TRUSTED_PROXIES"),
+        "{}",
+        warnings[0]
+    );
+
+    // A new app (a new start) warns once of its own.
+    let restarted = app(&db, &[]);
+    let third = send(&restarted, make(peer)).await;
+    let fourth = send(&restarted, make(peer)).await;
+    assert_eq!(third.status, StatusCode::OK);
+    assert_eq!(fourth.status, StatusCode::OK);
+    assert_eq!(
+        captured
+            .lines_holding("X-Forwarded-For came from a peer outside")
+            .len(),
+        2,
+        "{}",
+        captured.lines()
+    );
+
+    // A configured trusted proxy never warns for its own forwarded traffic.
+    let trusted = app(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "198.51.100.2")]);
+    let fifth = send(&trusted, make(peer)).await;
+    assert_eq!(fifth.status, StatusCode::OK);
+    assert_eq!(
+        captured
+            .lines_holding("X-Forwarded-For came from a peer outside")
+            .len(),
+        2,
+        "{}",
+        captured.lines()
+    );
 }
