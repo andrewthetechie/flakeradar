@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // APIs jsdom lacks; the login tests exercise the wiring around it.
 vi.mock("altcha", () => ({}));
 import { LoginPage } from "./LoginPage";
-import { jsonResponse } from "../test/authStub";
+import { jsonResponse, unmatched } from "../test/authStub";
 
 type Call = { url: string; body: unknown };
 
@@ -20,6 +20,8 @@ function stubByCall(replies: Array<(call: Call) => Response>) {
     vi.fn((url: string, init?: RequestInit) => {
       const call: Call = { url, body: init?.body ? JSON.parse(String(init.body)) : null };
       const reply = replies[Math.min(calls.length, replies.length - 1)];
+      // The replies are sign-in answers, so nothing else gets one.
+      if (!url.startsWith("/api/auth/login")) return unmatched(url);
       calls.push(call);
       return Promise.resolve(reply(call));
     }),
@@ -130,6 +132,9 @@ describe("password step", () => {
       expect(screen.getByRole("alert")).toHaveTextContent("Try again in 3 seconds"),
     );
     expect(screen.getByRole("button", { name: /Wait 3s/ })).toBeDisabled();
+    // The countdown starts in an effect, which can run after the render above.
+    // Time advanced before its interval exists would not be counted.
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
     act(() => {
       vi.advanceTimersByTime(3000);
     });

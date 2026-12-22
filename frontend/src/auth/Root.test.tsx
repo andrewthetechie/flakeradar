@@ -103,7 +103,7 @@ describe("the shell", () => {
     ]);
     render(<Root />);
     await wait(() => expect(screen.getByText(/Create the first admin/)).toBeInTheDocument());
-    expect(window.location.pathname).toBe("/setup");
+    await wait(() => expect(window.location.pathname).toBe("/setup"));
     // No dashboard call was made: the only request so far is the state call.
     expect(urls).toEqual(["/api/auth/state"]);
   });
@@ -151,8 +151,10 @@ describe("the shell", () => {
       expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
     );
     // The whole path and query, ready to come back after signing in.
-    expect(window.location.pathname + window.location.search).toBe(
-      "/login?next=%2F%3Frepo%3Ddemo%2Fshop%26view%3Djobs%26test%3D9",
+    await wait(() =>
+      expect(window.location.pathname + window.location.search).toBe(
+        "/login?next=%2F%3Frepo%3Ddemo%2Fshop%26view%3Djobs%26test%3D9",
+      ),
     );
     // Nothing of the dashboard was requested: only the state call.
     expect(urls).toEqual(["/api/auth/state"]);
@@ -163,7 +165,7 @@ describe("the shell", () => {
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
     render(<Root />);
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
-    expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx");
+    await wait(() => expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx"));
   });
 
   it("must_change_password shows the gate, not the dashboard", async () => {
@@ -268,6 +270,6 @@ describe("the shell", () => {
     await user.click(screen.getByRole("menuitem", { name: "Log out" }));
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(signedOut).toBe(true);
-    expect(window.location.pathname).toBe("/login");
+    await wait(() => expect(window.location.pathname).toBe("/login"));
   });
 });

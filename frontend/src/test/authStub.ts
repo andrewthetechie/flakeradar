@@ -3,7 +3,8 @@
 // prefix first), record every URL, answer anything unmatched with `{}`. The
 // builders mirror the wire shapes of auth/api.ts so a test names only the
 // fields its assertions care about.
-import { vi } from "vitest";
+import { cleanup } from "@testing-library/react";
+import { afterEach, expect, vi } from "vitest";
 import type { AuthState, Me } from "../auth/api";
 
 /** A signed-in user with every field neutral; overrides name what matters. */
@@ -38,10 +39,28 @@ const json = (status = 200, body: unknown = {}, headers?: Record<string, string>
     headers: { "Content-Type": "application/json", ...headers },
   });
 
+const unanswered: string[] = [];
+
+// Registered on import, for every file that uses these stubs. It unmounts first,
+// so no component is left to ask for something after the check.
+afterEach(() => {
+  cleanup();
+  expect(unanswered.splice(0), "requests no stub answers").toEqual([]);
+});
+
+/**
+ * The answer of a stub to a request it was not told about: a failed request,
+ * and a failed test even when the component swallows that failure. Never a
+ * success, whose made-up body the component would render.
+ */
+export function unmatched(url: string): Promise<Response> {
+  unanswered.push(url);
+  return Promise.reject(new Error(`no stub answers ${url}`));
+}
+
 /**
  * Stubs fetch to answer by URL prefix, in order, and records every URL. The
- * reply returns a fresh Response each call. Unmatched URLs answer `{}`
- * (and are still recorded, so an assertion on the calls can catch one).
+ * reply returns a fresh Response each call. An unmatched URL fails the test.
  */
 export function stubAuthFetch(
   routes: Array<[prefix: string, reply: () => Response | Promise<Response>]>,
@@ -52,7 +71,7 @@ export function stubAuthFetch(
     vi.fn((url: string) => {
       urls.push(url);
       for (const [prefix, reply] of routes) if (url.startsWith(prefix)) return reply();
-      return json(200, {});
+      return unmatched(url);
     }),
   );
   return urls;
