@@ -66,6 +66,24 @@ describe("McpClientsSection", () => {
     await vi.waitFor(() => expect(screen.getByText("No connected clients.")).toBeInTheDocument());
   });
 
+  it("keeps the client when the confirmation is cancelled", async () => {
+    const user = userEvent.setup();
+    const fetch = vi.fn().mockResolvedValue(jsonResponse(200, { items: [aClient()] }));
+    vi.stubGlobal("fetch", fetch);
+    render(<McpClientsSection />);
+    await user.click(await screen.findByRole("button", { name: "Disconnect Cursor" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("Cursor")).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces a read that never reached the server", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue("offline"));
+    render(<McpClientsSection />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+  });
+
   it("says why MCP sign-in is unavailable when the endpoint answers 404", async () => {
     stubAuthFetch([["/api/account/mcp-clients", () => jsonResponse(404, {})]]);
     render(<McpClientsSection />);

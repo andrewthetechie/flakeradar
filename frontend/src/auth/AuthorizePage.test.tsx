@@ -1,7 +1,7 @@
 // The MCP approval page: what it shows, what it refuses, and the one-decision
 // rule. `assign` is a mock — jsdom cannot navigate — while the scheme
 // predicates run their real logic.
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const assign = vi.fn();
@@ -267,6 +267,70 @@ describe("AuthorizePage", () => {
     const name = await screen.findByText(/a-very-long-client-name-without-spaces/);
     expect(name.className).toContain("line-clamp-2");
     expect(name.className).toContain("[overflow-wrap:anywhere]");
+  });
+});
+
+describe("AuthorizePage failures", () => {
+  it.each([
+    ["an error", new Error("connection refused"), "connection refused"],
+    ["any other rejection", "offline", "offline"],
+  ])("says that the API is unreachable after %s", async (_kind, rejection, shown) => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(rejection));
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      `Could not reach the FlakeRadar API (${shown}).`,
+    );
+  });
+
+  it.each([
+    ["answers", () => Promise.resolve(jsonResponse(200, okAnswer()))],
+    ["fails", () => Promise.reject(new Error("late"))],
+  ])("ignores a request that %s after the page is gone", async (_kind, settle) => {
+    const errors = vi.spyOn(console, "error");
+    let release = () => {};
+    const held = new Promise<void>((done) => (release = done));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => held.then(settle)),
+    );
+    renderPage().unmount();
+    await act(async () => release());
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it("sends one decision when the button is clicked twice before it redraws", async () => {
+    const { posts } = stubAuthorize(() => okAnswer());
+    renderPage();
+    await screen.findByText("Cursor");
+    const approve = screen.getByRole("button", { name: "Approve" });
+    await act(async () => {
+      approve.click();
+      approve.click();
+    });
+    expect(posts).toHaveLength(1);
+  });
+
+  it("shows a network failure of the decision and allows a retry", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) =>
+        init?.method === "POST"
+          ? Promise.reject("offline")
+          : Promise.resolve(jsonResponse(200, okAnswer())),
+      ),
+    );
+    renderPage();
+    await screen.findByText("Cursor");
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
+
+  it("has words for a 400 that gives none", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(400, {})));
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("The sign-in request is not valid.");
   });
 });
 
