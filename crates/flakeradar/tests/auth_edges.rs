@@ -8,6 +8,7 @@
     reason = "a test fails loudly when a fixture or an answer is not what it should be"
 )]
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -448,7 +449,11 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     let write_token = seed_token(&db, "write", AccessLevel::Write, false, &["acme/one"]).await;
     let empty_token = seed_token(&db, "empty", AccessLevel::Read, false, &[]).await;
     let app = app(&db);
-    let admin_write = [("cookie", admin_cookie.as_str()), ("origin", ORIGIN)];
+    let admin_write = [
+        ("cookie", admin_cookie.as_str()),
+        ("origin", ORIGIN),
+        ("host", "localhost:5173"),
+    ];
 
     // POST with explicit null expiry takes the Never arm.
     let reply = send_json(
@@ -466,7 +471,11 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     // tokens and non-admin sessions.
     for headers in [
         vec![("x-api-key", write_token.as_str())],
-        vec![("cookie", reader_cookie.as_str()), ("origin", ORIGIN)],
+        vec![
+            ("cookie", reader_cookie.as_str()),
+            ("origin", ORIGIN),
+            ("host", "localhost:5173"),
+        ],
     ] {
         let reply = send_json(&app, Method::DELETE, "/api/repos/acme/app", &headers, None).await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{headers:?}");
@@ -534,7 +543,11 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         &app,
         Method::POST,
         &format!("/api/tests/{}/quarantine", test_two.id),
-        &[("cookie", writer_cookie.as_str()), ("origin", ORIGIN)],
+        &[
+            ("cookie", writer_cookie.as_str()),
+            ("origin", ORIGIN),
+            ("host", "localhost:5173"),
+        ],
         Some(json!({"quarantined": true})),
     )
     .await;
@@ -812,7 +825,6 @@ async fn cli_reset_failures_name_no_secret() {
             command.env("LLVM_PROFILE_FILE", profile);
         }
         let mut child = command.spawn().expect("the binary runs");
-        use std::io::Write as _;
         child
             .stdin
             .as_mut()
@@ -838,7 +850,6 @@ async fn cli_reset_failures_name_no_secret() {
         command.env("LLVM_PROFILE_FILE", profile);
     }
     let mut child = command.spawn().expect("binary");
-    use std::io::Write as _;
     child
         .stdin
         .as_mut()

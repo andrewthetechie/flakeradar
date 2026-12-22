@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
-    PasswordError, Scope, TokenStatus, UserOut, validate_password,
+    PASSWORD_MAX_CHARS, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
 use rand::RngCore as _;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -79,7 +79,7 @@ impl From<sea_orm::DbErr> for AuthError {
 }
 
 /// The fields of a new User an admin or the CLI creates.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NewUser {
     /// The username as typed.
     pub username: String,
@@ -95,6 +95,20 @@ pub struct NewUser {
     pub must_change_password: bool,
     /// Who created the User.
     pub created_by: String,
+}
+
+impl std::fmt::Debug for NewUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewUser")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("access_level", &self.access_level)
+            .field("all_repos", &self.all_repos)
+            .field("repos", &self.repos)
+            .field("must_change_password", &self.must_change_password)
+            .field("created_by", &self.created_by)
+            .finish()
+    }
 }
 
 /// The fields of a new API token an admin creates.
@@ -191,6 +205,22 @@ pub fn verify_password(password: &str, encoded: &str) -> Result<bool, AuthError>
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok())
+}
+
+/// Hashes a password on a blocking thread so Argon2 never stalls the runtime.
+async fn hash_password_off_thread(password: String) -> Result<String, AuthError> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|error| AuthError::Invalid(format!("password hashing did not finish: {error}")))?
+}
+
+/// Verifies a password on a blocking thread so Argon2 never stalls the runtime.
+async fn verify_password_off_thread(password: String, encoded: String) -> Result<bool, AuthError> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
+        .await
+        .map_err(|error| {
+            AuthError::Invalid(format!("password verification did not finish: {error}"))
+        })?
 }
 
 /// The lowercase hexadecimal SHA-256 digest of `secret`.
@@ -290,6 +320,16 @@ async fn owner_repos(
         repos.push(get::<String>(&row, "repo_name")?);
     }
     Ok(repos)
+}
+
+/// Turns the JSON array of Repo names in one resolving query into a list.
+fn repos_from_json(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Replaces the Repo rows one owner holds.
@@ -396,7 +436,7 @@ pub async fn create_user(
     let scope = scope_of(new.all_repos, &new.repos, force_all)?;
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
-    let password_hash = hash_password(&new.password)?;
+    let password_hash = hash_password_off_thread(new.password.clone()).await?;
     let transaction = db.begin().await?;
     let exists = one(
         &transaction,
@@ -516,33 +556,30 @@ pub async fn find_user_by_username(
     load_user_by_key(db, &username_key(username)).await
 }
 
-/// The number of other active admins besides `user_id`.
-async fn other_active_admins(db: &impl ConnectionTrait, user_id: i64) -> Result<i64, AuthError> {
-    let row = one(
+/// Locks every active admin row in the transaction so concurrent admin
+/// changes serialize and cannot remove the last active admin together.
+async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<i64>, AuthError> {
+    let mut ids = Vec::new();
+    for row in rows(
         db,
-        "SELECT count(*) AS total FROM users \
-         WHERE access_level = 'admin' AND disabled_at IS NULL AND id <> $1"
+        "SELECT id FROM users WHERE access_level = 'admin' AND disabled_at IS NULL \
+         ORDER BY id FOR UPDATE"
             .to_owned(),
-        vec![Value::from(user_id)],
+        Vec::new(),
     )
-    .await?;
-    Ok(match row {
-        Some(row) => get(&row, "total")?,
-        None => 0,
-    })
+    .await?
+    {
+        ids.push(get(&row, "id")?);
+    }
+    Ok(ids)
 }
 
 /// Refuses a change that would leave no active admin.
-async fn guard_last_admin(
-    db: &impl ConnectionTrait,
-    target: &UserOut,
-    now: DateTimeWithTimeZone,
-) -> Result<(), AuthError> {
+fn guard_last_admin(active_admins: &[i64], target: &UserOut) -> Result<(), AuthError> {
     if target.access_level.is_admin()
         && target.disabled_at.is_none()
-        && other_active_admins(db, target.id).await? == 0
+        && !active_admins.iter().any(|id| *id != target.id)
     {
-        let _ = now;
         return Err(AuthError::Conflict(
             "cannot remove, disable or demote the last active admin".to_owned(),
         ));
@@ -566,13 +603,14 @@ pub async fn update_user(
     now: DateTimeWithTimeZone,
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
+    let active_admins = lock_active_admins(&transaction).await?;
     let Some(current) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     let new_access = patch.access_level.unwrap_or(current.access_level);
-    if current.access_level.is_admin() && current.disabled_at.is_none() && !new_access.is_admin() {
-        guard_last_admin(&transaction, &current, now).await?;
+    if !new_access.is_admin() {
+        guard_last_admin(&active_admins, &current)?;
     }
     let new_all = patch.all_repos.unwrap_or(current.all_repos) || new_access.is_admin();
     let source_repos = match &patch.repos {
@@ -636,12 +674,13 @@ pub async fn disable_user(
     now: DateTimeWithTimeZone,
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
+    let active_admins = lock_active_admins(&transaction).await?;
     let Some(current) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     if current.disabled_at.is_none() {
-        guard_last_admin(&transaction, &current, now).await?;
+        guard_last_admin(&active_admins, &current)?;
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
@@ -739,11 +778,12 @@ pub async fn delete_user(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
+    let active_admins = lock_active_admins(&transaction).await?;
     let Some(current) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
-    guard_last_admin(&transaction, &current, now).await?;
+    guard_last_admin(&active_admins, &current)?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -787,7 +827,7 @@ pub async fn set_password(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     validate_password(password)?;
-    let hash = hash_password(password)?;
+    let hash = hash_password_off_thread(password.to_owned()).await?;
     let transaction = db.begin().await?;
     let Some(_) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
@@ -840,7 +880,7 @@ pub async fn mark_password_changed(
     password: &str,
 ) -> Result<(), AuthError> {
     validate_password(password)?;
-    let hash = hash_password(password)?;
+    let hash = hash_password_off_thread(password.to_owned()).await?;
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE users SET password_hash = $2, must_change_password = FALSE WHERE id = $1",
@@ -867,12 +907,14 @@ pub async fn verify_login(
     let Some(row) = one(db, sql, vec![Value::from(key)]).await? else {
         // Hash a dummy value at the same cost so an unknown username takes about
         // as long as a wrong password.
-        let _ = hash_password(password);
+        let _ = hash_password_off_thread(password.chars().take(PASSWORD_MAX_CHARS).collect()).await;
         return Ok(None);
     };
     let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
     let hash: String = get(&row, "password_hash")?;
-    let matches = verify_password(password, &hash).unwrap_or(false);
+    let matches = verify_password_off_thread(password.to_owned(), hash)
+        .await
+        .unwrap_or(false);
     if !matches || disabled {
         return Ok(None);
     }
@@ -961,7 +1003,9 @@ pub async fn resolve_session(
     let created_cutoff = now - Duration::days(SESSION_TOTAL_DAYS);
     let idle_cutoff = now - Duration::days(SESSION_IDLE_DAYS);
     let sql = format!(
-        "SELECT s.id AS session_id, s.last_seen_at AS session_last_seen_at, {USER_COLUMNS_NEW} \
+        "SELECT s.id AS session_id, s.last_seen_at AS session_last_seen_at, {USER_COLUMNS_NEW}, \
+                COALESCE((SELECT json_agg(repo_name ORDER BY repo_name) FROM user_repos \
+                           WHERE user_id = u.id), '[]'::json) AS repos \
            FROM sessions s JOIN users u ON u.id = s.user_id \
           WHERE s.secret_hash = $1 AND s.created_at > $2 AND s.last_seen_at > $3 \
             AND s.user_id = u.id AND u.disabled_at IS NULL"
@@ -980,8 +1024,8 @@ pub async fn resolve_session(
         return Ok(None);
     };
     let session_id: i64 = get(&row, "session_id")?;
-    let user_id: i64 = get(&row, "id")?;
-    let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
+    let stored_repos: serde_json::Value = get(&row, "repos")?;
+    let repos = repos_from_json(&stored_repos);
     let user = user_out(&row, repos)?;
     let last_seen: DateTimeWithTimeZone = get(&row, "session_last_seen_at")?;
     if last_seen <= now - Duration::minutes(1) {
@@ -1221,6 +1265,17 @@ pub async fn get_token(
     load_token(db, token_id, now).await
 }
 
+/// Locks one token row for a write, answering `None` when it does not exist.
+async fn lock_token(db: &impl ConnectionTrait, token_id: i64) -> Result<Option<()>, AuthError> {
+    Ok(one(
+        db,
+        "SELECT id FROM api_tokens WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(token_id)],
+    )
+    .await?
+    .map(|_| ()))
+}
+
 /// Updates an API token, auditing `token.update`.
 ///
 /// # Errors
@@ -1235,6 +1290,10 @@ pub async fn update_token(
     now: DateTimeWithTimeZone,
 ) -> Result<ApiTokenOut, AuthError> {
     let transaction = db.begin().await?;
+    if lock_token(&transaction, token_id).await?.is_none() {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("Token not found".to_owned()));
+    }
     let Some(current) = load_token(&transaction, token_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("Token not found".to_owned()));
@@ -1329,6 +1388,10 @@ pub async fn rotate_token(
         )));
     }
     let transaction = db.begin().await?;
+    if lock_token(&transaction, token_id).await?.is_none() {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("Token not found".to_owned()));
+    }
     let Some(current) = load_token(&transaction, token_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("Token not found".to_owned()));
@@ -1398,6 +1461,10 @@ pub async fn revoke_token(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
+    if lock_token(&transaction, token_id).await?.is_none() {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("Token not found".to_owned()));
+    }
     let Some(current) = load_token(&transaction, token_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("Token not found".to_owned()));
@@ -1442,7 +1509,9 @@ pub async fn resolve_token(
 ) -> Result<Option<ResolvedToken>, AuthError> {
     let hash = hash_secret(secret);
     let sql = "SELECT t.id AS token_id, t.name AS token_name, t.access_level, \
-                      t.all_repos, s.id AS secret_id, s.last_used_at \
+                      t.all_repos, s.id AS secret_id, s.last_used_at, \
+                      COALESCE((SELECT json_agg(repo_name ORDER BY repo_name) \
+                                  FROM api_token_repos WHERE token_id = t.id), '[]'::json) AS repos \
                  FROM api_token_secrets s JOIN api_tokens t ON t.id = s.token_id \
                 WHERE s.secret_hash = $1 \
                   AND t.revoked_at IS NULL \
@@ -1468,7 +1537,8 @@ pub async fn resolve_token(
         })
     })?;
     let all_repos: bool = get(&row, "all_repos")?;
-    let repos = owner_repos(db, "api_token_repos", "token_id", token_id).await?;
+    let stored_repos: serde_json::Value = get(&row, "repos")?;
+    let repos = repos_from_json(&stored_repos);
     let scope = scope_of(all_repos, &repos, false)?;
     let last_used: Option<DateTimeWithTimeZone> = get(&row, "last_used_at")?;
     if last_used.is_none_or(|at| at <= now - Duration::minutes(1)) {

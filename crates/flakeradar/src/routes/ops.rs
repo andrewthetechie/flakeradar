@@ -104,7 +104,7 @@ pub async fn ready(State(state): State<AppState>) -> ApiResult<Response> {
     responses((status = 200, body = String, content_type = "text/plain"), (status = 503, description = "The database does not answer"))
 )]
 pub async fn metrics(State(state): State<AppState>, auth: Auth) -> Response {
-    if let Err(error) = auth.require_all_repos() {
+    if let Err(error) = auth.require_all_repos_for(&state, "read.metrics").await {
         return error.into_response();
     }
     match collect(state.pool()).await {

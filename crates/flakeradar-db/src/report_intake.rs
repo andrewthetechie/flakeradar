@@ -246,6 +246,20 @@ pub async fn accept_junit_report(
     now: DateTimeWithTimeZone,
 ) -> Result<IngestAccepted, DbError> {
     if !access.contains(repo) {
+        let _ = audit::record(
+            db,
+            AuditRecord {
+                caller,
+                ip,
+                action: "report.upload",
+                repo: Some(repo),
+                target: None,
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: now,
+            },
+        )
+        .await;
         return Err(out_of_scope());
     }
     let transaction = db.begin().await?;
@@ -329,6 +343,20 @@ pub async fn accept_pipeline_report(
     now: DateTimeWithTimeZone,
 ) -> Result<IngestAccepted, DbError> {
     if !access.contains(repo) {
+        let _ = audit::record(
+            db,
+            AuditRecord {
+                caller,
+                ip,
+                action: "report.upload",
+                repo: Some(repo),
+                target: None,
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: now,
+            },
+        )
+        .await;
         return Err(out_of_scope());
     }
     let transaction = db.begin().await?;
@@ -511,14 +539,9 @@ impl StoredReport {
     }
 }
 
-/// The stored Report `report_id` names, with its Repo and Project names.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when the statement fails or a row cannot be read.
-pub async fn stored_report(
+/// The stored Report `report_id` names, regardless of the Access Scope.
+async fn stored_report_unscoped(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     report_id: i64,
 ) -> Result<Option<StoredReport>, DbError> {
     let sql = "SELECT reports.*, repos.name AS repo_name, projects.name AS project_name \
@@ -530,14 +553,26 @@ pub async fn stored_report(
         return Ok(None);
     };
     let repo: String = get(&row, "repo_name")?;
-    if !access.contains(&repo) {
-        return Ok(None);
-    }
     Ok(Some(StoredReport {
         report: reports::Model::from_query_result(&row, "")?,
         repo,
         project: get(&row, "project_name")?,
     }))
+}
+
+/// The stored Report `report_id` names, with its Repo and Project names.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails or a row cannot be read.
+pub async fn stored_report(
+    db: &impl ConnectionTrait,
+    access: &AccessScope,
+    report_id: i64,
+) -> Result<Option<StoredReport>, DbError> {
+    Ok(stored_report_unscoped(db, report_id)
+        .await?
+        .filter(|stored| access.contains(&stored.repo)))
 }
 
 /// How the Failed guard found the Report a write was asked to change.
@@ -547,6 +582,8 @@ pub async fn stored_report(
 enum FailedGuard {
     /// No Report has this id.
     NotFound,
+    /// The Report exists, but its Repo is outside the Caller's Scope.
+    OutOfScope(Box<StoredReport>),
     /// The Report exists and holds some other status.
     NotFailed,
     /// The Report, loaded and Failed.
@@ -561,8 +598,9 @@ async fn load_failed(
     access: &AccessScope,
     report_id: i64,
 ) -> Result<FailedGuard, DbError> {
-    Ok(match stored_report(db, access, report_id).await? {
+    Ok(match stored_report_unscoped(db, report_id).await? {
         None => FailedGuard::NotFound,
+        Some(stored) if !access.contains(&stored.repo) => FailedGuard::OutOfScope(Box::new(stored)),
         Some(stored) if stored.report.status == ReportStatus::Failed.as_str() => {
             FailedGuard::Failed(Box::new(stored))
         }
@@ -617,6 +655,24 @@ pub async fn retry_failed_report(
             transaction.rollback().await?;
             return Ok(RetryAnswer::NotFound);
         }
+        FailedGuard::OutOfScope(stored) => {
+            transaction.rollback().await?;
+            let _ = audit::record(
+                db,
+                AuditRecord {
+                    caller,
+                    ip,
+                    action: "report.retry",
+                    repo: Some(&stored.repo),
+                    target: Some(&report_id.to_string()),
+                    outcome: AuditOutcome::Denied,
+                    detail: None,
+                    at: now,
+                },
+            )
+            .await;
+            return Ok(RetryAnswer::NotFound);
+        }
         FailedGuard::NotFailed => {
             transaction.rollback().await?;
             return Ok(RetryAnswer::NotFailed);
@@ -661,6 +717,24 @@ pub async fn dismiss_failed_report(
     let (id, repo) = match load_failed(&transaction, access, report_id).await? {
         FailedGuard::NotFound => {
             transaction.rollback().await?;
+            return Ok(DismissAnswer::NotFound);
+        }
+        FailedGuard::OutOfScope(stored) => {
+            transaction.rollback().await?;
+            let _ = audit::record(
+                db,
+                AuditRecord {
+                    caller,
+                    ip,
+                    action: "report.delete",
+                    repo: Some(&stored.repo),
+                    target: Some(&report_id.to_string()),
+                    outcome: AuditOutcome::Denied,
+                    detail: None,
+                    at: now,
+                },
+            )
+            .await;
             return Ok(DismissAnswer::NotFound);
         }
         FailedGuard::NotFailed => {

@@ -487,19 +487,8 @@ pub async fn ingest(
     let project_name =
         normalize_project(query.project.as_deref()).map_err(|error| identity_error(&error))?;
     let root = normalize_root(query.root.as_deref()).map_err(|error| identity_error(&error))?;
-    if let Err(error) = auth.require_write(&repo_name) {
-        audit::record_denied(
-            state.pool(),
-            &auth.caller,
-            auth.client_ip.as_deref(),
-            "report.upload",
-            Some(&repo_name),
-            None,
-            state.clock().now(),
-        )
-        .await;
-        return Err(error.into());
-    }
+    auth.require_write_for(&state, "report.upload", None, &repo_name)
+        .await?;
     let line_base = query.line_base;
     parse_report_body(content.clone(), line_base).await?;
     // The number `validate` already accepted, or nothing at all: a value past the
@@ -666,19 +655,8 @@ pub async fn ingest_pipeline(
     ApiJson(payload): ApiJson<PipelineReportIn>,
 ) -> RouteResult<Response> {
     let repo_name = normalize_repo(&payload.repo).map_err(|error| identity_error(&error))?;
-    if let Err(error) = auth.require_write(&repo_name) {
-        audit::record_denied(
-            state.pool(),
-            &auth.caller,
-            auth.client_ip.as_deref(),
-            "report.upload",
-            Some(&repo_name),
-            None,
-            state.clock().now(),
-        )
-        .await;
-        return Err(error.into());
-    }
+    auth.require_write_for(&state, "report.upload", None, &repo_name)
+        .await?;
     let now = state.clock().now();
     // The stored body is the whole Report as canonical JSON, which is CPU work
     // proportional to a body that can be 20 MiB: it runs off the async worker, and
@@ -855,19 +833,13 @@ pub async fn retry_report(
     auth: Auth,
     ApiPath(path): ApiPath<ReportPath>,
 ) -> RouteResult<Json<ReportOut>> {
-    if !auth.caller.access.can_write() {
-        audit::record_denied(
-            state.pool(),
-            &auth.caller,
-            auth.client_ip.as_deref(),
-            "report.retry",
-            None,
-            Some(&path.report_id.to_string()),
-            state.clock().now(),
-        )
-        .await;
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into());
-    }
+    auth.require_write_level_for(
+        &state,
+        "report.retry",
+        None,
+        Some(&path.report_id.to_string()),
+    )
+    .await?;
     match retry_failed_report(
         state.pool(),
         &auth.caller.scope,
@@ -911,19 +883,13 @@ pub async fn delete_report(
     auth: Auth,
     ApiPath(path): ApiPath<ReportPath>,
 ) -> RouteResult<StatusCode> {
-    if !auth.caller.access.can_write() {
-        audit::record_denied(
-            state.pool(),
-            &auth.caller,
-            auth.client_ip.as_deref(),
-            "report.delete",
-            None,
-            Some(&path.report_id.to_string()),
-            state.clock().now(),
-        )
-        .await;
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into());
-    }
+    auth.require_write_level_for(
+        &state,
+        "report.delete",
+        None,
+        Some(&path.report_id.to_string()),
+    )
+    .await?;
     match dismiss_failed_report(
         state.pool(),
         &auth.caller.scope,

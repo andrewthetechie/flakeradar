@@ -8,7 +8,6 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::routing::put;
 use axum::{Router, middleware};
 use flakeradar_core::dto::lax_bool;
@@ -19,11 +18,10 @@ use serde::Deserialize;
 
 use crate::app::AppState;
 use crate::caller::Auth;
-use crate::error::{ApiError, ApiResult, RouteResult};
+use crate::error::{ApiResult, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate};
 use crate::middleware::require_token;
 use crate::routes::{JobPath, TestPath};
-use flakeradar_db::audit;
 
 /// The two Issue link routes of a Test or a Job.
 pub fn router(state: AppState) -> Router<AppState> {
@@ -106,19 +104,8 @@ async fn write_link(
     body: &IssueLinkIn,
     replace: Option<bool>,
 ) -> RouteResult<Json<LinkedOut>> {
-    if !auth.caller.access.can_write() {
-        audit::record_denied(
-            state.pool(),
-            &auth.caller,
-            auth.client_ip.as_deref(),
-            "issue.link",
-            None,
-            Some(&id.to_string()),
-            state.clock().now(),
-        )
-        .await;
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into());
-    }
+    auth.require_write_level_for(state, "issue.link", None, Some(&id.to_string()))
+        .await?;
     let out = issue_links::link_issue(
         state.pool(),
         &auth.caller.scope,
@@ -168,19 +155,8 @@ async fn clear_link(
     kind: EntityKind,
     id: i64,
 ) -> RouteResult<Json<LinkedOut>> {
-    if !auth.caller.access.can_write() {
-        audit::record_denied(
-            state.pool(),
-            &auth.caller,
-            auth.client_ip.as_deref(),
-            "issue.unlink",
-            None,
-            Some(&id.to_string()),
-            state.clock().now(),
-        )
-        .await;
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into());
-    }
+    auth.require_write_level_for(state, "issue.unlink", None, Some(&id.to_string()))
+        .await?;
     let out = issue_links::unlink_issue(
         state.pool(),
         &auth.caller.scope,

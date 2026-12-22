@@ -292,6 +292,21 @@ pub async fn link_issue(
     let repo: String = get(&row, "repo_name")?;
     if !access.contains(&repo) {
         transaction.rollback().await?;
+        let audit_target = format!("{}:{target_id}", target.as_str());
+        let _ = audit::record(
+            db,
+            AuditRecord {
+                caller,
+                ip,
+                action: "issue.link",
+                repo: Some(&repo),
+                target: Some(&audit_target),
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: settings.clock.now(),
+            },
+        )
+        .await;
         return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
     }
     if github_provider_only(target) {
@@ -372,6 +387,21 @@ pub async fn unlink_issue(
     let repo: String = get(&row, "repo_name")?;
     if !access.contains(&repo) {
         transaction.rollback().await?;
+        let audit_target = format!("{}:{target_id}", target.as_str());
+        let _ = audit::record(
+            db,
+            AuditRecord {
+                caller,
+                ip,
+                action: "issue.unlink",
+                repo: Some(&repo),
+                target: Some(&audit_target),
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: settings.clock.now(),
+            },
+        )
+        .await;
         return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
     }
     let previous = link_state(&row)?.number;

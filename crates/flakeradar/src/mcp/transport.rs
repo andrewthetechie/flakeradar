@@ -39,6 +39,11 @@ pub fn router(state: AppState) -> Router<AppState> {
 }
 
 /// The transport's configuration: stateless, JSON responses, no host check.
+///
+/// `json_response` answers a single request with `application/json` instead of
+/// an event stream, which every MCP client accepts. The Host allow-list is
+/// disabled because FlakeRadar is self-hosted under arbitrary names, so no fixed
+/// host name would be right.
 fn server_config() -> StreamableHttpServerConfig {
     StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -63,7 +68,9 @@ async fn handle_mcp(State(state): State<AppState>, request: Request) -> Response
             .await
         {
             Ok(auth) if auth.presented => auth,
-            Ok(_) | Err(_) => return unauthorized(),
+            Ok(_) => return unauthorized(),
+            Err(error) if error.status() == StatusCode::UNAUTHORIZED => return unauthorized(),
+            Err(error) => return error.into_response(),
         };
     let request = match require_json_body(request).await {
         Ok(request) => request,
@@ -91,6 +98,13 @@ async fn handle_mcp(State(state): State<AppState>, request: Request) -> Response
 
 /// Reads a POST's body, and answers a body that is not JSON with HTTP 400 and
 /// JSON-RPC `-32700`.
+///
+/// rmcp answers 415 with a plain-text body when it cannot deserialize one, which
+/// is not the shape the protocol defines. A body that is not JSON answers 400 with
+/// `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error:
+/// <message>"}}`, and the message after the prefix is `serde`'s own text.
+/// The body is put back for the transport to read; a request that is not a POST
+/// passes through untouched, and so does one whose body reads to a JSON value.
 #[expect(
     clippy::result_large_err,
     reason = "the error is the HTTP response the body refusal answers with"

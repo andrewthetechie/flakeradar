@@ -347,6 +347,10 @@ pub enum DecisionOut {
     clippy::too_many_arguments,
     reason = "the write names the Access Scope, Caller, IP, target, decision and read settings"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the transactional write names every check, statement and Audit entry in order"
+)]
 pub async fn set_decision(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -403,6 +407,21 @@ pub async fn set_decision(
     let repo: String = get(&row, "repo_name")?;
     if !access.contains(&repo) {
         transaction.rollback().await?;
+        let target = entity_id.to_string();
+        let _ = audit::record(
+            db,
+            AuditRecord {
+                caller,
+                ip,
+                action,
+                repo: Some(&repo),
+                target: Some(&target),
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: now,
+            },
+        )
+        .await;
         return Ok(None);
     }
     // One bind holder for the statement: the id first, so the `SET` placeholders

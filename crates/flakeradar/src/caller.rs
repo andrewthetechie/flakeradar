@@ -14,6 +14,7 @@ use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, USER_AGENT};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use flakeradar_core::auth::Caller;
+use flakeradar_db::audit;
 use flakeradar_db::auth::{SECURE_SESSION_COOKIE, SESSION_COOKIE, resolve_session, resolve_token};
 use ipnet::IpNet;
 
@@ -36,80 +37,106 @@ pub struct Auth {
 }
 
 impl Auth {
-    /// Refuses a Caller that may not read `repo`, answering the 404 a Repo
-    /// outside the Scope gets.
-    ///
-    /// # Errors
-    ///
-    /// Returns the 404 [`ApiError`] when the Repo is outside the Scope.
-    pub fn require_read(&self, repo: &str) -> Result<(), ApiError> {
-        if self.caller.can_read(repo) {
-            return Ok(());
-        }
-        if !self.caller.scope.contains(repo) {
-            return Err(ApiError::new(StatusCode::NOT_FOUND, "Repo not found"));
-        }
-        Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden"))
-    }
-
-    /// Refuses a Caller that may not write `repo`; an upload outside the Scope
-    /// answers the one published detail.
+    /// Refuses a Caller that may not write `repo`, recording the denial.
     ///
     /// # Errors
     ///
     /// Returns the 403 [`ApiError`] when the Caller may not write there.
-    pub fn require_write(&self, repo: &str) -> Result<(), ApiError> {
+    pub async fn require_write_for(
+        &self,
+        state: &AppState,
+        action: &str,
+        target: Option<&str>,
+        repo: &str,
+    ) -> Result<(), ApiError> {
         if self.caller.can_write(repo) {
             return Ok(());
         }
-        if !self.caller.scope.contains(repo) {
-            return Err(ApiError::new(
+        let error = if self.caller.scope.contains(repo) {
+            ApiError::new(StatusCode::FORBIDDEN, "Forbidden")
+        } else {
+            ApiError::new(
                 StatusCode::FORBIDDEN,
                 "This credential does not cover that Repo.",
-            ));
+            )
+        };
+        self.record_denial(state, action, Some(repo), target).await;
+        Err(error)
+    }
+
+    /// Refuses a Caller whose Access level is below write, recording the denial.
+    ///
+    /// # Errors
+    ///
+    /// Returns 403 when the Caller cannot write.
+    pub async fn require_write_level_for(
+        &self,
+        state: &AppState,
+        action: &str,
+        repo: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(), ApiError> {
+        if self.caller.access.can_write() {
+            return Ok(());
         }
+        self.record_denial(state, action, repo, target).await;
         Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden"))
     }
 
-    /// Refuses a write only a User may make, such as a quarantine.
+    /// Refuses a write only a User may make, recording the denial.
     ///
     /// # Errors
     ///
     /// Returns 403 when the Caller is a new API token.
-    pub fn require_human_write(&self) -> Result<(), ApiError> {
+    pub async fn require_human_write_for(
+        &self,
+        state: &AppState,
+        action: &str,
+        repo: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(), ApiError> {
         if self.caller.can_make_human_write() {
             return Ok(());
         }
+        self.record_denial(state, action, repo, target).await;
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "This credential cannot make that decision",
         ))
     }
 
-    /// Refuses a Caller whose Scope is not all Repos.
+    /// Refuses a Caller whose Scope is not all Repos, recording the denial.
     ///
     /// # Errors
     ///
     /// Returns 403 when the Scope is limited.
-    pub fn require_all_repos(&self) -> Result<(), ApiError> {
+    pub async fn require_all_repos_for(
+        &self,
+        state: &AppState,
+        action: &str,
+    ) -> Result<(), ApiError> {
         if self.caller.covers_all_repos() {
             return Ok(());
         }
+        self.record_denial(state, action, None, None).await;
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "This endpoint requires a Scope of all Repos",
         ))
     }
 
-    /// Refuses a request that is not an admin User session.
-    ///
-    /// A missing credential is a 401, a known Caller that is not an admin is a
-    /// 403.
+    /// Refuses a request that is not an admin User session, recording the
+    /// denial.
     ///
     /// # Errors
     ///
     /// Returns the 401 or 403 [`ApiError`].
-    pub fn require_admin_session(&self) -> Result<(), ApiError> {
+    pub async fn require_admin_session_for(
+        &self,
+        state: &AppState,
+        action: &str,
+        target: Option<&str>,
+    ) -> Result<(), ApiError> {
         if self.caller.is_admin_session() {
             return Ok(());
         }
@@ -119,10 +146,31 @@ impl Auth {
                 "Authentication required",
             ));
         }
+        self.record_denial(state, action, None, target).await;
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "An admin User session is required",
         ))
+    }
+
+    /// Records one denied request in the Audit log, best effort.
+    pub async fn record_denial(
+        &self,
+        state: &AppState,
+        action: &str,
+        repo: Option<&str>,
+        target: Option<&str>,
+    ) {
+        audit::record_denied(
+            state.pool(),
+            &self.caller,
+            self.client_ip.as_deref(),
+            action,
+            repo,
+            target,
+            state.clock().now(),
+        )
+        .await;
     }
 }
 
@@ -140,7 +188,7 @@ pub async fn resolve_request(
 ) -> Result<Auth, ApiError> {
     let now = state.clock().now();
     let proxies = state.settings().trusted_proxy_nets();
-    let client_ip = client_ip(peer, headers, &proxies);
+    let client_ip = client_ip(peer, headers, proxies);
 
     let api_key = headers
         .get(API_KEY_HEADER)
@@ -290,25 +338,16 @@ fn origin_matches_settings(headers: &HeaderMap, settings: &Settings) -> bool {
     if origin.is_empty() || origin == "null" {
         return false;
     }
-    if let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok())
-        && (origin.eq_ignore_ascii_case(&format!("http://{host}"))
-            || origin.eq_ignore_ascii_case(&format!("https://{host}")))
-    {
-        return true;
-    }
     let public_url = settings.public_url.trim();
     if !public_url.is_empty() {
-        let origin_of_public = url_origin(public_url);
-        if origin_of_public.is_some_and(|expected| expected.eq_ignore_ascii_case(origin)) {
-            return true;
-        }
+        return url_origin(public_url)
+            .is_some_and(|expected| expected.eq_ignore_ascii_case(origin));
     }
-    settings.cors_origin_list().iter().any(|allowed| {
-        allowed
-            .trim()
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(origin)
-    })
+    let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    origin.eq_ignore_ascii_case(&format!("http://{host}"))
+        || origin.eq_ignore_ascii_case(&format!("https://{host}"))
 }
 
 /// The scheme and authority of an absolute URL.
@@ -484,7 +523,7 @@ mod tests {
             &headers(&[("origin", "https://flake.example.com")]),
             &settings
         ));
-        assert!(origin_matches_settings(
+        assert!(!origin_matches_settings(
             &headers(&[("origin", "http://localhost:5173")]),
             &settings
         ));
@@ -523,12 +562,20 @@ mod tests {
         assert_eq!(bearer_token("abc"), None);
     }
 
-    #[test]
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "one test covers every Auth policy helper and its refusal branches"
     )]
-    fn auth_helpers_enforce_read_write_human_all_and_admin_rules() {
+    async fn auth_helpers_enforce_read_write_human_all_and_admin_rules() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let state = crate::app::AppState::new(
+            db.connection().clone(),
+            std::sync::Arc::new(Settings::default()),
+        )
+        .expect("the app state builds");
         let read_limited = Auth {
             caller: Caller::user(
                 1,
@@ -540,14 +587,6 @@ mod tests {
             presented: true,
             via_cookie: true,
         };
-        read_limited.require_read("acme/app").expect("read");
-        assert_eq!(
-            read_limited
-                .require_read("acme/other")
-                .expect_err("outside")
-                .status(),
-            StatusCode::NOT_FOUND
-        );
         let write_on_read_scope = Auth {
             caller: Caller::api_token(
                 2,
@@ -560,31 +599,47 @@ mod tests {
             presented: true,
             via_cookie: false,
         };
-        write_on_read_scope
-            .require_write("acme/app")
-            .expect("write");
-        assert_eq!(
-            write_on_read_scope
-                .require_write("acme/other")
-                .expect_err("outside")
-                .status(),
-            StatusCode::FORBIDDEN
-        );
         let read_only = Auth {
             caller: Caller::api_token(3, "ci", AccessLevel::Read, Scope::all(), 1),
             client_ip: None,
             presented: true,
             via_cookie: false,
         };
+        write_on_read_scope
+            .require_write_for(&state, "report.upload", None, "acme/app")
+            .await
+            .expect("write in scope");
+        assert_eq!(
+            write_on_read_scope
+                .require_write_for(&state, "report.upload", None, "acme/other")
+                .await
+                .expect_err("outside scope")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(
             read_only
-                .require_write("acme/app")
+                .require_write_for(&state, "report.upload", None, "acme/app")
+                .await
+                .expect_err("read only")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        write_on_read_scope
+            .require_write_level_for(&state, "report.retry", None, None)
+            .await
+            .expect("write level");
+        assert_eq!(
+            read_only
+                .require_write_level_for(&state, "report.retry", None, None)
+                .await
                 .expect_err("read only")
                 .status(),
             StatusCode::FORBIDDEN
         );
         read_limited
-            .require_human_write()
+            .require_human_write_for(&state, "test.quarantine", None, Some("1"))
+            .await
             .expect("a User may make a human write");
         let token_human_refusal = Auth {
             caller: Caller::api_token(5, "ci", AccessLevel::Write, Scope::all(), 2),
@@ -594,23 +649,32 @@ mod tests {
         };
         assert_eq!(
             token_human_refusal
-                .require_human_write()
+                .require_human_write_for(&state, "test.quarantine", None, Some("1"))
+                .await
                 .expect_err("token")
                 .status(),
             StatusCode::FORBIDDEN
         );
-        human_admin().require_human_write().expect("human");
-        read_only.require_all_repos().expect("all repos");
+        human_admin()
+            .require_human_write_for(&state, "test.quarantine", None, None)
+            .await
+            .expect("legacy may still make a human write");
+        read_only
+            .require_all_repos_for(&state, "read.metrics")
+            .await
+            .expect("all repos");
         assert_eq!(
             write_on_read_scope
-                .require_all_repos()
+                .require_all_repos_for(&state, "read.metrics")
+                .await
                 .expect_err("limited")
                 .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
             read_only
-                .require_admin_session()
+                .require_admin_session_for(&state, "user.create", None)
+                .await
                 .expect_err("not admin")
                 .status(),
             StatusCode::FORBIDDEN
@@ -623,7 +687,8 @@ mod tests {
         };
         assert_eq!(
             anonymous
-                .require_admin_session()
+                .require_admin_session_for(&state, "user.create", None)
+                .await
                 .expect_err("missing")
                 .status(),
             StatusCode::UNAUTHORIZED
@@ -636,17 +701,11 @@ mod tests {
         };
         assert_eq!(
             anonymous_presented
-                .require_admin_session()
+                .require_admin_session_for(&state, "user.create", None)
+                .await
                 .expect_err("anonymous")
                 .status(),
             StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            read_limited
-                .require_admin_session()
-                .expect_err("not admin")
-                .status(),
-            StatusCode::FORBIDDEN
         );
         let admin = Auth {
             caller: Caller::user(4, "root", AccessLevel::Admin, Scope::all()),
@@ -654,6 +713,9 @@ mod tests {
             presented: true,
             via_cookie: true,
         };
-        admin.require_admin_session().expect("admin");
+        admin
+            .require_admin_session_for(&state, "user.create", None)
+            .await
+            .expect("admin");
     }
 }

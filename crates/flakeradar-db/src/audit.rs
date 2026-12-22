@@ -253,6 +253,43 @@ pub async fn list_events(
     Ok((items, total))
 }
 
+/// Lists one keyset page of Audit entries, newest first, without a count.
+///
+/// `after` is the last `(at, id)` of the previous page. The CSV export streams
+/// pages of this query so it never materialises the whole result.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails or a row holds a
+/// spelling this version does not recognise.
+pub async fn list_events_batch(
+    db: &impl ConnectionTrait,
+    filter: &AuditFilter,
+    after: Option<(DateTime<Utc>, i64)>,
+    limit: i64,
+) -> Result<Vec<AuditEventOut>, DbError> {
+    let mut binds = Binds::new();
+    event_conditions(filter, &mut binds);
+    if let Some((at, id)) = after {
+        let at_placeholder = binds.bind(Value::from(at.fixed_offset()));
+        let id_placeholder = binds.bind(Value::from(id));
+        binds.raw(format!("(at, id) < ({at_placeholder}, {id_placeholder})"));
+    }
+    let limit_placeholder = binds.bind(Value::from(limit));
+    let sql = format!(
+        "SELECT id, at, caller_kind, caller_id, caller_name, client_name, secret_id, \
+                action, repo, target, outcome, ip, detail \
+           FROM audit_events{} ORDER BY at DESC, id DESC \
+          LIMIT {limit_placeholder}",
+        binds.suffix()
+    );
+    let mut items = Vec::new();
+    for row in rows(db, sql, binds.into_values()).await? {
+        items.push(event_out(&row)?);
+    }
+    Ok(items)
+}
+
 /// One stored Audit row as its response shape.
 fn event_out(row: &sea_orm::QueryResult) -> Result<AuditEventOut, DbError> {
     let kind_text: String = get(row, "caller_kind")?;

@@ -131,7 +131,11 @@ async fn send_json(
 
 /// A Cookie header plus the matching Origin for a cookie-authenticated write.
 fn cookie_write(cookie: &str) -> Vec<(&str, &str)> {
-    vec![("cookie", cookie), ("origin", ORIGIN)]
+    vec![
+        ("cookie", cookie),
+        ("origin", ORIGIN),
+        ("host", "localhost:5173"),
+    ]
 }
 
 #[tokio::test]

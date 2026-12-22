@@ -7,6 +7,7 @@
 // Rust guideline compliant 2026-07-21
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -286,7 +287,7 @@ fn parse_bound(text: &str, end_of_day: bool) -> Result<DateTime<Utc>, ApiError> 
 }
 
 /// The create User request body.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserBody {
     /// The username.
@@ -301,6 +302,18 @@ pub struct CreateUserBody {
     /// The Repo names in a limited Scope.
     #[serde(default)]
     pub repos: Vec<String>,
+}
+
+impl std::fmt::Debug for CreateUserBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateUserBody")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("access_level", &self.access_level)
+            .field("all_repos", &self.all_repos)
+            .field("repos", &self.repos)
+            .finish()
+    }
 }
 
 impl FromJsonObject for CreateUserBody {
@@ -331,11 +344,19 @@ impl FromJsonObject for PatchUserBody {
 }
 
 /// The admin password reset body.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResetPasswordBody {
     /// The new temporary password.
     pub new_password: String,
+}
+
+impl std::fmt::Debug for ResetPasswordBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetPasswordBody")
+            .field("new_password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl FromJsonObject for ResetPasswordBody {
@@ -558,9 +579,14 @@ fn parse_instant(text: &str) -> Result<DateTime<Utc>, ApiError> {
         .map_err(|_error| invalid_body("expires_at must be an RFC 3339 timestamp or null"))
 }
 
-/// Requires an admin User session for one route.
-fn admin(auth: &Auth) -> Result<(), ApiError> {
-    auth.require_admin_session()
+/// Requires an admin User session for one route, recording a denial.
+async fn admin(
+    state: &AppState,
+    auth: &Auth,
+    action: &str,
+    target: Option<&str>,
+) -> Result<(), ApiError> {
+    auth.require_admin_session_for(state, action, target).await
 }
 
 /// Lists Users.
@@ -574,7 +600,7 @@ pub async fn list_users(
     auth: Auth,
     ApiQuery(page): ApiQuery<PageQuery>,
 ) -> RouteResult<Json<UserListOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.update", None).await?;
     let (limit, offset) = page.bounds();
     let (items, total) = auth::list_users(state.pool(), limit, offset).await?;
     Ok(Json(UserListOut { items, total }))
@@ -591,7 +617,7 @@ pub async fn create_user(
     auth: Auth,
     ApiJson(body): ApiJson<CreateUserBody>,
 ) -> RouteResult<(StatusCode, Json<UserOut>)> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.create", None).await?;
     let new = NewUser {
         username: body.username,
         password: body.password,
@@ -623,7 +649,7 @@ pub async fn get_user(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<Json<UserOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
     match auth::get_user(state.pool(), path.id).await? {
         Some(user) => Ok(Json(user)),
         None => Err(RouteError::NotFound("User not found".to_owned())),
@@ -644,7 +670,7 @@ pub async fn update_user(
     ApiPath(path): ApiPath<AdminIdPath>,
     ApiJson(body): ApiJson<PatchUserBody>,
 ) -> RouteResult<Json<UserOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
     let change = UserPatch {
         access_level: body.access_level,
         all_repos: body.all_repos,
@@ -673,7 +699,7 @@ pub async fn delete_user(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<StatusCode> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.delete", Some(&path.id.to_string())).await?;
     auth::delete_user(
         state.pool(),
         path.id,
@@ -696,7 +722,7 @@ pub async fn disable_user(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<Json<UserOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.disable", Some(&path.id.to_string())).await?;
     let user = auth::disable_user(
         state.pool(),
         path.id,
@@ -719,7 +745,7 @@ pub async fn enable_user(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<Json<UserOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "user.enable", Some(&path.id.to_string())).await?;
     let user = auth::enable_user(
         state.pool(),
         path.id,
@@ -743,7 +769,7 @@ pub async fn reset_password(
     ApiPath(path): ApiPath<AdminIdPath>,
     ApiJson(body): ApiJson<ResetPasswordBody>,
 ) -> RouteResult<StatusCode> {
-    admin(&auth)?;
+    admin(&state, &auth, "password.reset", Some(&path.id.to_string())).await?;
     auth::set_password(
         state.pool(),
         path.id,
@@ -768,24 +794,10 @@ pub async fn reset_totp(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<StatusCode> {
-    admin(&auth)?;
+    admin(&state, &auth, "totp.disable", Some(&path.id.to_string())).await?;
     if auth::get_user(state.pool(), path.id).await?.is_none() {
         return Err(RouteError::NotFound("User not found".to_owned()));
     }
-    audit::record(
-        state.pool(),
-        AuditRecord {
-            caller: &auth.caller,
-            ip: auth.client_ip.as_deref(),
-            action: "totp.disable",
-            repo: None,
-            target: Some(&path.id.to_string()),
-            outcome: AuditOutcome::Ok,
-            detail: None,
-            at: state.clock().now(),
-        },
-    )
-    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -800,7 +812,7 @@ pub async fn list_tokens(
     auth: Auth,
     ApiQuery(page): ApiQuery<PageQuery>,
 ) -> RouteResult<Json<ApiTokenListOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "token.update", None).await?;
     let (limit, offset) = page.bounds();
     let (items, total) =
         auth::list_tokens(state.pool(), limit, offset, state.clock().now()).await?;
@@ -818,7 +830,7 @@ pub async fn create_token(
     auth: Auth,
     ApiJson(body): ApiJson<CreateTokenBody>,
 ) -> RouteResult<(StatusCode, Json<ApiTokenCreatedOut>)> {
-    admin(&auth)?;
+    admin(&state, &auth, "token.create", None).await?;
     let now = state.clock().now();
     let expires_at = match body.expires_at {
         ExpiryInput::Default => Some(default_token_expiry(now)),
@@ -854,7 +866,7 @@ pub async fn get_token(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<Json<ApiTokenOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "token.update", Some(&path.id.to_string())).await?;
     match auth::get_token(state.pool(), path.id, state.clock().now()).await? {
         Some(token) => Ok(Json(token)),
         None => Err(RouteError::NotFound("Token not found".to_owned())),
@@ -873,7 +885,7 @@ pub async fn update_token(
     ApiPath(path): ApiPath<AdminIdPath>,
     ApiJson(body): ApiJson<PatchTokenBody>,
 ) -> RouteResult<Json<ApiTokenOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "token.update", Some(&path.id.to_string())).await?;
     let change = TokenPatch {
         name: body.name,
         access_level: body.access_level,
@@ -905,7 +917,7 @@ pub async fn rotate_token(
     ApiPath(path): ApiPath<AdminIdPath>,
     ApiJson(body): ApiJson<RotateTokenBody>,
 ) -> RouteResult<Json<ApiTokenCreatedOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "token.rotate", Some(&path.id.to_string())).await?;
     let overlap = body.overlap_seconds.unwrap_or(86_400);
     if !(0..=auth::ROTATION_OVERLAP_MAX_SECONDS).contains(&overlap) {
         return Err(ApiError::new(
@@ -940,7 +952,7 @@ pub async fn revoke_token(
     auth: Auth,
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<StatusCode> {
-    admin(&auth)?;
+    admin(&state, &auth, "token.revoke", Some(&path.id.to_string())).await?;
     auth::revoke_token(
         state.pool(),
         path.id,
@@ -963,7 +975,7 @@ pub async fn list_audit(
     auth: Auth,
     ApiQuery(query): ApiQuery<AuditQuery>,
 ) -> RouteResult<Json<AuditEventListOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "audit.export", None).await?;
     let filter = query.filter()?;
     let (limit, offset) = query.bounds();
     let (items, total) = audit::list_events(state.pool(), &filter, limit, offset).await?;
@@ -981,7 +993,7 @@ pub async fn list_audit_reads(
     auth: Auth,
     ApiQuery(query): ApiQuery<AuditQuery>,
 ) -> RouteResult<Json<AuditReadListOut>> {
-    admin(&auth)?;
+    admin(&state, &auth, "audit.export", None).await?;
     let filter = query.filter()?;
     let (limit, offset) = query.bounds();
     let (items, total) = audit::list_reads(state.pool(), &filter, limit, offset).await?;
@@ -999,9 +1011,8 @@ pub async fn export_audit_csv(
     auth: Auth,
     ApiQuery(query): ApiQuery<CsvAuditQuery>,
 ) -> RouteResult<Response> {
-    admin(&auth)?;
+    admin(&state, &auth, "audit.export", None).await?;
     let filter = query.filter()?;
-    let (items, _total) = audit::list_events(state.pool(), &filter, i64::MAX, 0).await?;
     audit::record(
         state.pool(),
         AuditRecord {
@@ -1016,29 +1027,46 @@ pub async fn export_audit_csv(
         },
     )
     .await?;
-    let mut body = String::from(
-        "id,at,caller_kind,caller_id,caller_name,client_name,secret_id,action,repo,target,outcome,ip,detail\n",
-    );
-    for item in items {
-        let cells = [
-            item.id.to_string(),
-            item.at.to_rfc3339(),
-            item.caller_kind.as_str().to_owned(),
-            item.caller_id.map_or_default(|id| id.to_string()),
-            item.caller_name,
-            item.client_name.unwrap_or_default(),
-            item.secret_id.map_or_default(|id| id.to_string()),
-            item.action,
-            item.repo.unwrap_or_default(),
-            item.target.unwrap_or_default(),
-            item.outcome.as_str().to_owned(),
-            item.ip.unwrap_or_default(),
-            item.detail.map_or_default(|detail| detail.to_string()),
-        ];
-        let line: Vec<String> = cells.iter().map(|cell| csv_cell(cell)).collect();
-        body.push_str(&line.join(","));
-        body.push('\n');
-    }
+    let initial = CsvState {
+        pool: state.pool().clone(),
+        filter,
+        after: None,
+        first: true,
+        done: false,
+    };
+    let stream = futures_util::stream::unfold(initial, |mut csv| async move {
+        if csv.done {
+            return None;
+        }
+        let mut out = String::new();
+        if csv.first {
+            out.push_str(
+                "id,at,caller_kind,caller_id,caller_name,client_name,secret_id,action,repo,target,outcome,ip,detail\n",
+            );
+            csv.first = false;
+        }
+        let batch = match audit::list_events_batch(&csv.pool, &csv.filter, csv.after, 500).await {
+            Ok(batch) => batch,
+            Err(error) => {
+                csv.done = true;
+                return Some((Err(std::io::Error::other(error.to_string())), csv));
+            }
+        };
+        if batch.is_empty() {
+            csv.done = true;
+        } else {
+            if let Some(last) = batch.last() {
+                csv.after = Some((last.at, last.id));
+            }
+            if batch.len() < 500 {
+                csv.done = true;
+            }
+            for item in batch {
+                out.push_str(&csv_row(&item));
+            }
+        }
+        Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), csv))
+    });
     Ok((
         StatusCode::OK,
         [
@@ -1048,9 +1076,41 @@ pub async fn export_audit_csv(
                 "attachment; filename=\"audit.csv\"",
             ),
         ],
-        body,
+        Body::from_stream(stream),
     )
         .into_response())
+}
+
+/// The paging state of the Audit CSV stream.
+struct CsvState {
+    pool: sea_orm::DatabaseConnection,
+    filter: AuditFilter,
+    after: Option<(DateTime<Utc>, i64)>,
+    first: bool,
+    done: bool,
+}
+
+/// One Audit entry as a CSV line.
+fn csv_row(item: &flakeradar_core::auth::AuditEventOut) -> String {
+    let cells = [
+        item.id.to_string(),
+        item.at.to_rfc3339(),
+        item.caller_kind.as_str().to_owned(),
+        item.caller_id.map_or_default(|id| id.to_string()),
+        item.caller_name.clone(),
+        item.client_name.clone().unwrap_or_default(),
+        item.secret_id.map_or_default(|id| id.to_string()),
+        item.action.clone(),
+        item.repo.clone().unwrap_or_default(),
+        item.target.clone().unwrap_or_default(),
+        item.outcome.as_str().to_owned(),
+        item.ip.clone().unwrap_or_default(),
+        item.detail
+            .clone()
+            .map_or_default(|detail| detail.to_string()),
+    ];
+    let line: Vec<String> = cells.iter().map(|cell| csv_cell(cell)).collect();
+    format!("{}\n", line.join(","))
 }
 
 /// One CSV cell, quoted and with a leading formula character escaped.

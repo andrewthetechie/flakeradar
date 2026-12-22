@@ -225,31 +225,14 @@ impl From<AuthError> for RouteError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 error.to_string(),
             )),
-            AuthError::Invalid(detail)
-            | AuthError::NotFound(detail)
-            | AuthError::Conflict(detail) => match detail_status(&detail) {
-                StatusCode::NOT_FOUND => Self::NotFound(detail),
-                StatusCode::CONFLICT => Self::Rejected(ApiError::new(StatusCode::CONFLICT, detail)),
-                _ => Self::Rejected(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, detail)),
-            },
+            AuthError::Invalid(detail) => {
+                Self::Rejected(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, detail))
+            }
+            AuthError::NotFound(detail) => Self::NotFound(detail),
+            AuthError::Conflict(detail) => {
+                Self::Rejected(ApiError::new(StatusCode::CONFLICT, detail))
+            }
         }
-    }
-}
-
-/// The status an [`AuthError`] message earns by kind.
-fn detail_status(detail: &str) -> StatusCode {
-    if detail.starts_with("cannot remove, disable")
-        || detail.contains("already exists")
-        || detail.contains("cannot be rotated")
-    {
-        StatusCode::CONFLICT
-    } else if detail.ends_with("not found")
-        || detail == "User not found"
-        || detail == "Token not found"
-    {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::UNPROCESSABLE_ENTITY
     }
 }
 

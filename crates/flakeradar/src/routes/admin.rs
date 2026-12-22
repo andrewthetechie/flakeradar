@@ -85,9 +85,9 @@ pub async fn delete_repo(
     auth: Auth,
     ApiPath(path): ApiPath<RepoPath>,
 ) -> RouteResult<Json<RepoDeleteOut>> {
-    require_delete_admin(&auth)?;
     let name = normalize_repo(&format!("{}/{}", path.owner, path.name))
         .map_err(|error| identity_error(&error))?;
+    require_delete_admin(&state, &auth, "repo.delete", &name).await?;
     let now = state.clock().now().with_timezone(&chrono::Utc);
     let Some(deleted) = flakeradar_db::delete_repo(
         state.pool(),
@@ -138,10 +138,10 @@ pub async fn delete_project(
     auth: Auth,
     ApiPath(path): ApiPath<ProjectPath>,
 ) -> RouteResult<Json<ProjectDeleteOut>> {
-    require_delete_admin(&auth)?;
     let repo = normalize_repo(&format!("{}/{}", path.owner, path.name))
         .map_err(|error| identity_error(&error))?;
     let project = normalize_project(Some(&path.project)).map_err(|error| identity_error(&error))?;
+    require_delete_admin(&state, &auth, "project.delete", &repo).await?;
     let now = state.clock().now().with_timezone(&chrono::Utc);
     let deleted = match flakeradar_db::delete_project(
         state.pool(),
@@ -173,13 +173,20 @@ pub async fn delete_project(
 
 /// Allows an admin User session or the legacy shared token these delete routes
 /// accepted before PR 4 removes it. A new API token is never an admin.
-fn require_delete_admin(auth: &Auth) -> Result<(), ApiError> {
+async fn require_delete_admin(
+    state: &AppState,
+    auth: &Auth,
+    action: &str,
+    repo: &str,
+) -> Result<(), ApiError> {
     use flakeradar_core::auth::CallerKind;
     if auth.caller.is_admin_session()
         || (auth.caller.kind == CallerKind::ApiToken && auth.caller.id.is_none())
     {
         return Ok(());
     }
+    auth.record_denial(state, action, Some(repo), Some(repo))
+        .await;
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         "An admin User session is required",

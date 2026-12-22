@@ -203,6 +203,36 @@ fn out_of_range(field: &str, value: impl fmt::Display, expected: &str) -> Settin
     }
 }
 
+/// Parses `FLAKERADAR_TRUSTED_PROXIES` once, refusing an entry that is not an
+/// IP address or CIDR range.
+fn parse_trusted_proxies(raw: &str) -> Result<Vec<ipnet::IpNet>, SettingsError> {
+    let mut ranges = Vec::new();
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let parsed = entry
+            .parse::<ipnet::IpNet>()
+            .ok()
+            .or_else(|| {
+                entry
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(ipnet::IpNet::from)
+            })
+            .ok_or_else(|| {
+                out_of_range(
+                    "TRUSTED_PROXIES",
+                    entry,
+                    "a comma-separated list of IP addresses or CIDR ranges",
+                )
+            })?;
+        ranges.push(parsed);
+    }
+    Ok(ranges)
+}
+
 /// The raw `FLAKERADAR_*` values, before they are parsed into [`Settings`].
 struct Raw<'a> {
     values: &'a BTreeMap<String, String>,
@@ -481,6 +511,8 @@ pub struct Settings {
     /// Comma-separated IP addresses or CIDRs whose forwarded client IP headers
     /// are trusted. Empty means no proxy is trusted.
     pub trusted_proxies: String,
+    /// The parsed form of [`Self::trusted_proxies`], built once at start-up.
+    pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
     /// How many days Audit log entries and daily read counts are kept.
     pub audit_retention_days: i64,
     /// The Flakiness score at or above which a Test or Job counts as flaky.
@@ -568,6 +600,7 @@ impl Default for Settings {
             github_reopen_days: defaults::GITHUB_REOPEN_DAYS,
             public_url: String::new(),
             trusted_proxies: String::new(),
+            trusted_proxy_ranges: Vec::new(),
             audit_retention_days: defaults::AUDIT_RETENTION_DAYS,
             flake_threshold: defaults::FLAKE_THRESHOLD,
             recover_threshold: defaults::RECOVER_THRESHOLD,
@@ -729,6 +762,7 @@ impl Settings {
         set_if_some(&mut settings.host, raw.text("HOST"));
         set_if_some(&mut settings.port, raw.port("PORT")?);
         settings.validate()?;
+        settings.trusted_proxy_ranges = parse_trusted_proxies(&settings.trusted_proxies)?;
         settings.check_database_url()?;
         Ok(settings)
     }
@@ -816,21 +850,7 @@ impl Settings {
             &0,
         )?;
         at_least("AUDIT_RETENTION_DAYS", &self.audit_retention_days, &0)?;
-        for entry in self
-            .trusted_proxies
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-        {
-            if entry.parse::<ipnet::IpNet>().is_err() && entry.parse::<std::net::IpAddr>().is_err()
-            {
-                return Err(out_of_range(
-                    "TRUSTED_PROXIES",
-                    entry,
-                    "a comma-separated list of IP addresses or CIDR ranges",
-                ));
-            }
-        }
+        let _ = parse_trusted_proxies(&self.trusted_proxies)?;
         at_least("PRUNE_BATCH", &self.prune_batch, &1)?;
         wait_of("PRUNE_TIME_BUDGET_SECONDS", self.prune_time_budget_seconds)?;
         Ok(())
@@ -905,20 +925,8 @@ impl Settings {
 
     /// The trusted proxy addresses and ranges the client IP rule reads.
     #[must_use]
-    pub fn trusted_proxy_nets(&self) -> Vec<ipnet::IpNet> {
-        self.trusted_proxies
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .filter_map(|entry| {
-                entry.parse::<ipnet::IpNet>().ok().or_else(|| {
-                    entry
-                        .parse::<std::net::IpAddr>()
-                        .ok()
-                        .map(ipnet::IpNet::from)
-                })
-            })
-            .collect()
+    pub fn trusted_proxy_nets(&self) -> &[ipnet::IpNet] {
+        &self.trusted_proxy_ranges
     }
 
     /// The CORS origins, split on commas.

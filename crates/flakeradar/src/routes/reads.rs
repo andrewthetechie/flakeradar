@@ -658,8 +658,20 @@ pub async fn quarantine_test(
     ApiPath(path): ApiPath<TestPath>,
     ApiJson(body): ApiJson<QuarantineIn>,
 ) -> RouteResult<Json<DecisionOut>> {
-    auth.require_human_write()?;
-    authorize_write(&state, &auth, "test.quarantine", None).await?;
+    auth.require_human_write_for(
+        &state,
+        "test.quarantine",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
+    auth.require_write_level_for(
+        &state,
+        "test.quarantine",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
     let stored = decision::set_decision(
         state.pool(),
         &auth.caller.scope,
@@ -701,8 +713,20 @@ pub async fn acknowledge_test(
     ApiPath(path): ApiPath<TestPath>,
     ApiJson(body): ApiJson<AcknowledgeIn>,
 ) -> RouteResult<Json<DecisionOut>> {
-    auth.require_human_write()?;
-    authorize_write(&state, &auth, "test.acknowledge", None).await?;
+    auth.require_human_write_for(
+        &state,
+        "test.acknowledge",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
+    auth.require_write_level_for(
+        &state,
+        "test.acknowledge",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
     write_acknowledge(
         &state,
         &auth,
@@ -956,8 +980,20 @@ pub async fn acknowledge_job(
     ApiPath(path): ApiPath<JobPath>,
     ApiJson(body): ApiJson<AcknowledgeIn>,
 ) -> RouteResult<Json<DecisionOut>> {
-    auth.require_human_write()?;
-    authorize_write(&state, &auth, "job.acknowledge", None).await?;
+    auth.require_human_write_for(
+        &state,
+        "job.acknowledge",
+        None,
+        Some(&path.job_id.to_string()),
+    )
+    .await?;
+    auth.require_write_level_for(
+        &state,
+        "job.acknowledge",
+        None,
+        Some(&path.job_id.to_string()),
+    )
+    .await?;
     write_acknowledge(
         &state,
         &auth,
@@ -1042,28 +1078,4 @@ pub async fn ci_run(
 /// names one, for the Audit read count.
 fn count_repo(raw: Option<&str>) -> Option<&str> {
     raw
-}
-
-/// Refuses a write by a Caller whose Access level is below write, recording the
-/// refusal in the Audit log.
-async fn authorize_write(
-    state: &AppState,
-    auth: &Auth,
-    action: &str,
-    repo: Option<&str>,
-) -> RouteResult<()> {
-    if auth.caller.access.can_write() {
-        return Ok(());
-    }
-    audit::record_denied(
-        state.pool(),
-        &auth.caller,
-        auth.client_ip.as_deref(),
-        action,
-        repo,
-        None,
-        state.clock().now(),
-    )
-    .await;
-    Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden").into())
 }

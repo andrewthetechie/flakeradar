@@ -670,7 +670,11 @@ async fn admin_validation_branches_refuse_bad_input() {
     let (_admin, cookie) = seed_admin(&db).await;
     let app = app_at(&db, &[]);
     let get_headers = [("cookie", cookie.as_str())];
-    let write_headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    let write_headers = [
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("host", "localhost:5173"),
+    ];
     for uri in [
         "/api/admin/users?limit=0",
         "/api/admin/users?limit=201",
@@ -941,7 +945,11 @@ async fn failed_reports_respect_write_access_and_scope() {
         &app,
         Method::POST,
         &format!("/api/tests/{}/quarantine", test.id),
-        &[("cookie", cookie.as_str()), ("origin", ORIGIN)],
+        &[
+            ("cookie", cookie.as_str()),
+            ("origin", ORIGIN),
+            ("host", "localhost:5173"),
+        ],
         Some(json!({"quarantined": true})),
     )
     .await;

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller};
+use flakeradar_core::auth::{AccessLevel, Caller, PASSWORD_MAX_CHARS};
 use flakeradar_db::clock::{Clock as _, SystemClock};
 use reqwest::StatusCode;
 
@@ -156,7 +156,7 @@ pub fn read_password() -> anyhow::Result<String> {
         return Ok(first);
     }
     let mut line = String::new();
-    let mut stdin = std::io::stdin();
+    let mut stdin = std::io::stdin().take((PASSWORD_MAX_CHARS as u64) + 2);
     let _ = stdin
         .read_to_string(&mut line)
         .context("reading the password from standard input")?;
@@ -228,22 +228,7 @@ pub async fn admin_reset_password(
     flakeradar_db::auth::set_password(&pool, user.id, password, false, &Caller::cli(), None, now)
         .await
         .with_context(|| format!("resetting the password for '{username}'"))?;
-    if clear_2fa {
-        flakeradar_db::audit::record(
-            &pool,
-            flakeradar_db::audit::AuditRecord {
-                caller: &Caller::cli(),
-                ip: None,
-                action: "totp.disable",
-                repo: None,
-                target: Some(&user.id.to_string()),
-                outcome: AuditOutcome::Ok,
-                detail: None,
-                at: now,
-            },
-        )
-        .await
-        .context("recording the second-factor reset")?;
-    }
+    // `--clear-2fa` is accepted now and becomes a change once PR 2 adds TOTP.
+    let _ = clear_2fa;
     Ok(())
 }
