@@ -41,7 +41,8 @@ docker compose run --rm flakeradar admin create admin
 
 The last command prompts for the first admin's password. The app, the API and
 the MCP server are on `http://localhost:8000`. Compose publishes the port on
-`127.0.0.1` only.
+`127.0.0.1` only. For a scripted first admin and token, see
+[Scripted bootstrap](access.md#scripted-bootstrap).
 
 Compose runs two services:
 

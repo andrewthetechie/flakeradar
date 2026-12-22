@@ -93,7 +93,7 @@ python samples/simulate_ci.py http://localhost:8000 "<the token secret>"
 Then open `http://localhost:8000/?repo=demo/shop`.
 
 [Users, tokens and Scopes](docs/access.md) covers the first admin on a bare
-binary or plain Docker, Users, 2FA, and the Audit log.
+binary or plain Docker, the scripted bootstrap, Users, 2FA, and the Audit log.
 [docs/upgrading-to-0.5.md](docs/upgrading-to-0.5.md) covers an older install.
 
 To run the release binary without Docker, or to build from source, see

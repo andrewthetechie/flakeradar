@@ -2,6 +2,8 @@
 status: accepted
 ---
 
+**Status:** partly superseded by [ADR 0015](0015-every-read-needs-a-caller.md): every request for Repo data needs a Caller.
+
 # Replace the Python backend with one Rust binary, cut over by fresh install
 
 **Update (2026-11-30):** The cutover is complete. The suite that replayed the Python server's recorded answers, the check of the schema against that server's dump, and the support for its `postgresql+asyncpg://` URL are removed. The binary still refuses a database that holds FlakeRadar table names and no `seaql_migrations` table, which covers a database the Python server created. The answers that outside readers depend on are now pinned by snapshots of this server's own output.

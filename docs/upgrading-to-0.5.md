@@ -28,9 +28,31 @@ All commands assume Docker Compose from this repository's root, with the `.env` 
    openssl rand -base64 32
    ```
 
+5. Save a copy of the old `.env` outside the repository. Rollback needs its `FLAKERADAR_API_TOKEN`:
+
+   ```bash
+   cp .env ~/flakeradar-env-before-0.5
+   ```
+
 ## The upgrade, in order
 
-1. Update `.env`. Delete `FLAKERADAR_API_TOKEN` and `FLAKERADAR_ALLOW_INSECURE`. Set the new settings with the full variable names:
+1. Stop the old server container. Leave the database container running for the backup:
+
+   ```bash
+   docker compose stop flakeradar
+   ```
+
+2. Mandatory backup. Run this after the server stops and before 0.5 starts. The command writes the dump to a file on the host:
+
+   ```bash
+   mkdir -p ~/flakeradar-backup
+   docker compose exec -T db sh -c 'pg_dump -U flakeradar -d "$POSTGRES_DB" --clean --if-exists' > ~/flakeradar-backup/before-0.5.sql
+   test -s ~/flakeradar-backup/before-0.5.sql
+   ```
+
+   If `test -s` fails, the file is empty. Do not continue. Keep the backup file until 0.5 runs as expected.
+
+3. Update `.env`. Delete `FLAKERADAR_API_TOKEN` and `FLAKERADAR_ALLOW_INSECURE`. Set the new settings with the full variable names:
 
    ```bash
    # in .env
@@ -39,13 +61,13 @@ All commands assume Docker Compose from this repository's root, with the `.env` 
    FLAKERADAR_TOTP_KEY=PASTE_BASE64_KEY_HERE        # optional, enables 2FA
    ```
 
-2. Stop the old containers:
+4. Stop the old containers:
 
    ```bash
    docker compose down
    ```
 
-3. Start the new version. Download the tags and build:
+5. Start the new version. Download the tags and build:
 
    ```bash
    git fetch --tags
@@ -55,19 +77,19 @@ All commands assume Docker Compose from this repository's root, with the `.env` 
 
    The database schema migrates itself on the first start. Until the first admin exists, protected routes answer `401` and the web UI shows the `Set up FlakeRadar` page at `/setup`.
 
-4. Create the first admin. The CLI prompts for the password twice, or reads one line from standard input:
+6. Create the first admin. The CLI prompts for the password twice, or reads one line from standard input:
 
    ```bash
    docker compose run --rm flakeradar admin create admin
    ```
 
-   Sign in at `https://flakeradar.example.com` with the username and password. Check that the dashboard opens.
+   Sign in at `https://flakeradar.example.com` with the username and password. Check that the dashboard opens. For a scripted install, `scripts/bootstrap-auth.sh` creates the admin and one token in one run. See [Scripted bootstrap](access.md#scripted-bootstrap).
 
-5. Create the per-CI-system tokens. Open `/admin/tokens` and click `Create token` for each CI system. Choose `read` or `write`, set the Scope to the Repos that system needs, and copy the secret shown once.
+7. Create the per-CI-system tokens. Open `/admin/tokens` and click `Create token` for each CI system. Choose `read` or `write`, set the Scope to the Repos that system needs, and copy the secret shown once.
 
    For a scripted install, the API endpoint also creates a token from an admin User session. The [API reference](api.md) lists it.
 
-6. Create the Prometheus token and point Prometheus at it. On `/admin/tokens`, create a token with `read` access and a Scope of all Repos. Write its secret to a file that only Prometheus can read, and add the bearer file to the scrape job ([Monitoring](monitoring.md#metrics)):
+8. Create the Prometheus token and point Prometheus at it. On `/admin/tokens`, create a token with `read` access and a Scope of all Repos. Write its secret to a file that only Prometheus can read, and add the bearer file to the scrape job ([Monitoring](monitoring.md#metrics)):
 
    ```bash
    install -m 600 /dev/stdin /etc/prometheus/flakeradar-token <<'EOF'
@@ -85,19 +107,57 @@ All commands assume Docker Compose from this repository's root, with the `.env` 
          - targets: ["flakeradar.internal:8000"]
    ```
 
-7. Update each CI system's secret with its new `flkr_…` value. Then watch the next uploads on `/admin/audit` with Action set to `report.upload`, or view the Reports in the dashboard.
+9. Update each CI system's secret with its new `flkr_…` value. Then watch the next uploads on `/admin/audit` with Action set to `report.upload`, or view the Reports in the dashboard.
 
-8. Have each MCP client sign in again, once. The old shared token no longer opens `/mcp/`. Each client goes through the browser sign-in in [MCP server for agents](mcp.md) as a User. Approve the client on `/oauth/authorize`, and choose read-only when the client only needs to read. Connected clients and `Disconnect` are on `/account`.
+10. Have each MCP client sign in again, once. The old shared token no longer opens `/mcp/`. Each client goes through the browser sign-in in [MCP server for agents](mcp.md) as a User. Approve the client on `/oauth/authorize`, and choose read-only when the client only needs to read. Connected clients and `Disconnect` are on `/account`.
 
-9. Optionally, ask Users to enroll 2FA on `/account`. See [Turn on 2FA](access.md#turn-on-2fa).
+11. Optionally, ask Users to enroll 2FA on `/account`. See [Turn on 2FA](access.md#turn-on-2fa).
 
 ## If something goes wrong
 
 - `401` on API calls after the upgrade: the request has no valid credential. Send `X-API-Key` with a token, or sign in.
-- `/setup` remains visible: no User exists yet. Run step 4.
+- `/setup` remains visible: no User exists yet. Run step 6.
 - `403` with `This credential does not cover that Repo.`: the token's Scope is too narrow. Widen it on `/admin/tokens` with `Edit`, or use the token for that Repo.
 - `404` for a Repo that exists: the Repo is outside the Caller's Scope. Use the same fix.
 - `403` with `An admin User session is required`: admin endpoints take a signed-in admin, not an API token. Sign in as an admin on `/admin/users`.
 - MCP clients cannot connect: `FLAKERADAR_PUBLIC_URL` is unset, or it is not HTTPS (or HTTP on localhost). Set it and restart.
 - `flakeradar admin create admin` says the username exists: sign in with that User, create another username, or reset its password with `flakeradar admin reset-password <username>`.
-- Rolling back: `git checkout v0.4.0 && docker compose up --build -d` brings the old version back on the same database. The 0.5 schema migration is additive and loses no data. Put `FLAKERADAR_API_TOKEN` back in `.env`. The tokens minted under 0.5 mean nothing to 0.4.
+### Roll back to 0.4
+
+v0.4.0 cannot start on a database that 0.5 migrated. It refuses the database because `seaql_migrations` names migrations such as `0008_auth` that its code does not have. Restore the backup from step 2 into an empty database, then start v0.4.0 with the old `.env`.
+
+Reports received after the upgrade are lost. Tests, Jobs, Users, tokens and Audit entries created after the backup are lost too. The backup holds only the state at the time of the dump.
+
+1. Stop the 0.5 containers:
+
+   ```bash
+   docker compose down
+   ```
+
+2. Start only the database container:
+
+   ```bash
+   docker compose up -d db
+   ```
+
+3. Replace the database with an empty database and restore the backup:
+
+   ```bash
+   docker compose exec -T db sh -c 'psql -U flakeradar -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE);" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER flakeradar;"'
+   docker compose exec -T db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < ~/flakeradar-backup/before-0.5.sql
+   ```
+
+4. Put the old `.env` back. It holds `FLAKERADAR_API_TOKEN`:
+
+   ```bash
+   cp ~/flakeradar-env-before-0.5 .env
+   ```
+
+5. Check out v0.4.0 and start it:
+
+   ```bash
+   git checkout v0.4.0
+   docker compose up --build -d
+   ```
+
+The tokens minted under 0.5 mean nothing to 0.4.

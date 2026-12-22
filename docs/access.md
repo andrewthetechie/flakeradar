@@ -91,6 +91,21 @@ printf '%s\n' "$ADMIN_PASSWORD" | docker run --rm -i \
 
 Use a database URL that the container can reach. `-i` keeps standard input open for the password. `-it` allocates a terminal for the prompt.
 
+### Scripted bootstrap
+
+`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password.
+
+With `--admin-password-file FILE`, the script reads FILE when it exists. When FILE does not exist, the script generates a password, writes it to FILE with mode 0600, and refuses to overwrite an existing file. Without the option, the file is `flakeradar-admin-password.txt` in the current directory, and the script uses or creates it in the same way. `.gitignore` excludes that name. The script names the file on standard error.
+
+```bash
+scripts/bootstrap-auth.sh --base-url https://flakeradar.example.com \
+  --container-cmd "docker compose exec -T flakeradar /flakeradar" \
+  --admin-password-file /path/to/admin-password.txt \
+  --token-name ci --access write --repo acme/app
+```
+
+The container image has no shell and its entrypoint is `/flakeradar`. `docker compose exec` does not apply the entrypoint, so the `--container-cmd` prefix must end in `/flakeradar`. For a local binary, use `--binary ./flakeradar --database-url ...` instead of `--container-cmd`. In CI, put the password file in `$RUNNER_TEMP` and do not upload it.
+
 ### Add a second admin
 
 Run `admin create <username>` again with another username. An existing admin can also open `/admin/users` and click `Create user`.

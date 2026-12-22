@@ -150,7 +150,7 @@ issue that you linked.
 
 ```bash
 curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
-  -H "X-API-Key: $FLAKERADAR_API_TOKEN" -H "Content-Type: application/json" \
+  -H "X-API-Key: $FLAKERADAR_TOKEN" -H "Content-Type: application/json" \
   -d '{"number": 123, "url": "https://github.com/owner/name/issues/123"}'
 ```
 
