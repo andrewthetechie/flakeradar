@@ -270,6 +270,67 @@ describe("UsersPage", () => {
     await vi.waitFor(() => expect(posts).toContain("/api/admin/users/2/totp/reset"));
   });
 
+  it("an admin user is editable and can be demoted", async () => {
+    const user = userEvent.setup();
+    let patched: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/3" && init?.method === "PATCH") {
+          patched = JSON.parse(String(init.body));
+          return Promise.resolve(jsonResponse(200, aUser()));
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [
+              aUser({ id: 3, username: "root", access_level: "admin", all_repos: true, repos: [] }),
+            ],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage();
+    const row = await screen.findByText("root");
+    expect(row).toBeInTheDocument();
+    // The admin row has an Edit button (how the last-admin lockout is recovered).
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit root" });
+    expect(within(dialog).getByText("An admin always has all repos.")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText(/All repos/)).toBeNull();
+    await user.click(within(dialog).getByRole("radio", { name: "write" }));
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(patched).not.toBeNull());
+    expect(patched).toEqual({ access_level: "write", all_repos: true, repos: [] });
+  });
+
+  it("pages the list like the audit page does, keeping the page in the URL", async () => {
+    const user = userEvent.setup();
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        calls.push(url);
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [aUser({ id: 99, username: "overflow" })],
+            total: 30,
+          }),
+        );
+      }),
+    );
+    renderPage();
+    await screen.findByText("overflow");
+    expect(calls[0]).toContain("limit=25");
+    expect(calls[0]).toContain("offset=0");
+    await user.click(screen.getByRole("button", { name: "Next ›" }));
+    await vi.waitFor(() => expect(window.location.search).toBe("?page=2"));
+    expect(calls.at(-1)).toContain("offset=25");
+    expect(screen.getByRole("navigation", { name: "Leaderboard pages" })).toHaveTextContent(
+      "Page 2 of 2",
+    );
+  });
+
   it("shows a failed list read as the page's error line", async () => {
     stubAuthFetch([["/api/admin/users", () => jsonResponse(500, { detail: "db down" })]]);
     renderPage();

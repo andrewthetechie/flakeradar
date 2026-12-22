@@ -4,7 +4,9 @@
 // mostly — announces the server's detail in place.
 import { useCallback, useEffect, useState } from "react";
 import { Overlay } from "../../components/Overlay";
+import { Pagination } from "../../components/Pagination";
 import { formatWhen } from "../../format";
+import { useQueryState } from "../../urlState";
 import { AdminNav } from "./AdminNav";
 import { AccessPill, AdminError, AdminSection } from "./pieces";
 import { scopeSentence } from "./scopeSentence";
@@ -17,6 +19,7 @@ import {
   deleteUser,
   fetchUsers,
   updateUser,
+  createdBy,
   type AdminUser,
   type UserPage,
 } from "../adminApi";
@@ -28,9 +31,26 @@ import { useConfirmAction } from "../useConfirmAction";
 import { ScopeEditor } from "../ScopeEditor";
 
 const LEVELS: readonly AccessLevel[] = ["read", "write", "admin"];
+const PAGE_SIZE = 25;
+
+/** The page number, kept in the URL as the audit page keeps its filters.
+ *  The state is a one-field record: `useQueryState`'s patch merges objects. */
+interface ListUrl {
+  page: number;
+}
+
+function parseListUrl(search: string): ListUrl {
+  const raw = new URLSearchParams(search).get("page");
+  return { page: /^\d+$/.test(raw ?? "") && Number(raw) >= 1 ? Number(raw) : 1 };
+}
+
+function serializeListUrl(s: ListUrl): string {
+  return s.page === 1 ? "" : `page=${s.page}`;
+}
 
 export function UsersPage() {
   const { me } = useAuth();
+  const [{ page: pageNumber }, setPageNumber] = useQueryState(parseListUrl, serializeListUrl);
   const [page, setPage] = useState<UserPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -43,12 +63,12 @@ export function UsersPage() {
 
   const reload = useCallback(async () => {
     try {
-      setPage(await fetchUsers());
+      setPage(await fetchUsers(PAGE_SIZE, (pageNumber - 1) * PAGE_SIZE));
       setError(null);
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.detail : String(e));
     }
-  }, []);
+  }, [pageNumber]);
 
   useEffect(() => {
     void reload();
@@ -104,7 +124,12 @@ export function UsersPage() {
               <tbody>
                 {page.items.map((user) => (
                   <tr key={user.id} className="border-b border-line/60 align-top">
-                    <td className="px-4 py-1.5 font-medium">{user.username}</td>
+                    <td className="px-4 py-1.5 font-medium">
+                      {user.username}
+                      <div className="text-[11px] font-normal text-muted">
+                        by {createdBy(user) || "—"}, {formatWhen(user.created_at)}
+                      </div>
+                    </td>
                     <td className="px-4 py-1.5">
                       <AccessPill level={user.access_level} />
                     </td>
@@ -124,11 +149,9 @@ export function UsersPage() {
                     </td>
                     <td className="px-4 py-1.5">
                       <div className="flex flex-wrap justify-end gap-1">
-                        {user.access_level !== "admin" && (
-                          <button type="button" className="btn" onClick={() => setEditing(user)}>
-                            Edit
-                          </button>
-                        )}
+                        <button type="button" className="btn" onClick={() => setEditing(user)}>
+                          Edit
+                        </button>
                         {user.disabled_at ? (
                           <button
                             type="button"
@@ -174,6 +197,14 @@ export function UsersPage() {
               </tbody>
             </table>
           </div>
+        )}
+        {page && page.total > PAGE_SIZE && (
+          <Pagination
+            page={pageNumber}
+            pageSize={PAGE_SIZE}
+            total={page.total}
+            onPage={(p) => setPageNumber({ page: p })}
+          />
         )}
       </AdminSection>
 
@@ -360,7 +391,8 @@ function UserFormDialog({
           </>
         ) : (
           <p className="text-sm text-text-2">
-            Editing <strong>{user.username}</strong>. The username never changes.
+            Editing <strong>{user.username}</strong>. The username never changes. An admin can be
+            demoted here, unless they are the last active one.
           </p>
         )}
         <fieldset>

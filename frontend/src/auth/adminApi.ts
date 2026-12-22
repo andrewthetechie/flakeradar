@@ -19,9 +19,14 @@ export interface AdminUser {
   totp_enabled: boolean;
   disabled_at: string | null;
   created_at: string;
+  /** The primary spelling; `created_by` covers a server that omits the suffix. */
   created_by_name: string;
+  created_by?: string;
   last_login_at: string | null;
 }
+
+/** The creator's name, whichever of the two spellings the server sent. */
+export const createdBy = (user: AdminUser): string => user.created_by_name ?? user.created_by ?? "";
 
 export interface UserPage {
   items: AdminUser[];
@@ -36,7 +41,8 @@ export interface NewUser {
   repos: string[];
 }
 
-export const fetchUsers = () => request<UserPage>("GET", "/api/admin/users") as Promise<UserPage>;
+export const fetchUsers = (limit: number, offset: number) =>
+  request<UserPage>("GET", `/api/admin/users?limit=${limit}&offset=${offset}`) as Promise<UserPage>;
 
 export const createUser = (user: NewUser) =>
   request<AdminUser>("POST", "/api/admin/users", user) as Promise<AdminUser>;
@@ -109,8 +115,11 @@ export interface TokenIssued {
   secret: string;
 }
 
-export const fetchTokens = () =>
-  request<TokenPage>("GET", "/api/admin/tokens") as Promise<TokenPage>;
+export const fetchTokens = (limit: number, offset: number) =>
+  request<TokenPage>(
+    "GET",
+    `/api/admin/tokens?limit=${limit}&offset=${offset}`,
+  ) as Promise<TokenPage>;
 
 export const createToken = (token: NewToken) =>
   request<TokenIssued>("POST", "/api/admin/tokens", token) as Promise<TokenIssued>;
