@@ -1,6 +1,7 @@
 // The captcha field's own wiring: the widget is loaded lazily, a verified
 // statechange lifts the payload, an error clears it, and unmount clears it too.
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CaptchaField, type WidgetLoader } from "./CaptchaField";
 
@@ -42,6 +43,23 @@ describe("CaptchaField", () => {
     fire(el, { state: "verified" });
     // A verified state without a payload is still nothing to submit.
     expect(onPayload).toHaveBeenLastCalledWith(null);
+  });
+
+  it("announces a failed load and offers a retry that loads again", async () => {
+    let attempts = 0;
+    const loader: WidgetLoader = () => {
+      attempts++;
+      return attempts === 1 ? Promise.reject(new TypeError("chunk gone")) : Promise.resolve({});
+    };
+    const onPayload = vi.fn();
+    render(<CaptchaField onPayload={onPayload} loadWidget={loader} />);
+    const alert = await vi.waitFor(() => screen.getByRole("alert"));
+    expect(alert).toHaveTextContent("The challenge failed to load.");
+    expect(screen.queryByText("Loading challenge…")).toBeNull();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    const el = await widget();
+    expect(el.tagName).toBe("ALTCHA-WIDGET");
+    expect(attempts).toBe(2);
   });
 
   it("clears the payload on unmount", async () => {

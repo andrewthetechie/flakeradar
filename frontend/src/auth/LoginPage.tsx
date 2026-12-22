@@ -25,16 +25,23 @@ export function LoginPage({
   const [password, setPassword] = useState("");
   const [captchaRequired, setCaptchaRequired] = useState(false);
   const [captchaPayload, setCaptchaPayload] = useState<string | null>(null);
+  // Incremented on every failed attempt that asked for the captcha: the field
+  // remounts, fetches a fresh challenge, and the old proof is not resent.
+  const [captchaRound, setCaptchaRound] = useState(0);
   const [code, setCode] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [working, setWorking] = useState(false);
-  // The heading takes focus on a step change, so screen readers announce the
-  // new step and keyboard users start from the top of the form.
-  const headingRef = useRef<HTMLHeadingElement>(null);
+  // The username box takes focus on first load, and the code box takes it on
+  // the step change, so keyboard users start where they type next.
+  const usernameRef = useRef<HTMLInputElement>(null);
+  const codeRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    headingRef.current?.focus();
+    usernameRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (step.kind === "totp") codeRef.current?.focus();
   }, [step.kind]);
 
   // The 429 wait counts down once, on the wall clock, and disables the form
@@ -59,7 +66,13 @@ export function LoginPage({
         return;
       case "invalid":
         setError(outcome.detail);
-        if (outcome.captchaRequired) setCaptchaRequired(true);
+        if (outcome.captchaRequired) {
+          setCaptchaRequired(true);
+          // A proof the server refused must not be sent again: a fresh
+          // challenge, a fresh solve.
+          setCaptchaPayload(null);
+          setCaptchaRound((r) => r + 1);
+        }
         return;
       case "rate_limited":
         setError(
@@ -78,6 +91,9 @@ export function LoginPage({
     try {
       const outcome = await login(username.trim(), password, captchaPayload ?? undefined);
       await apply(outcome);
+    } catch {
+      // No response at all (network down, the server gone): announce it.
+      setError("Could not reach the FlakeRadar API. Check your connection and try again.");
     } finally {
       setWorking(false);
     }
@@ -93,22 +109,26 @@ export function LoginPage({
         useRecovery ? { recovery_code: code.trim() } : { code: code.trim() },
       );
       await apply(outcome);
+    } catch {
+      setError("Could not reach the FlakeRadar API. Check your connection and try again.");
     } finally {
       setWorking(false);
     }
   };
 
   const waiting = waitSeconds > 0;
+  // A captcha proof is required only when the server asks for one and can
+  // serve one; without the endpoint the message below explains the gap.
   const passwordReady =
     username.trim() !== "" &&
     password !== "" &&
     !waiting &&
-    (!captchaRequired || captchaPayload != null);
+    (!captchaRequired || !captchaAvailable || captchaPayload != null);
 
   return (
     <Centered>
       <main>
-        <h1 ref={headingRef} tabIndex={-1} className="text-base font-semibold">
+        <h1 className="text-base font-semibold">
           {step.kind === "password" ? "Sign in" : "Two-factor authentication"}
         </h1>
         <p className="mt-1 text-xs text-muted">
@@ -138,6 +158,7 @@ export function LoginPage({
               <label className="block text-xs text-text-2">
                 Username
                 <input
+                  ref={usernameRef}
                   className="control mt-1 w-full"
                   value={username}
                   autoComplete="username"
@@ -156,7 +177,9 @@ export function LoginPage({
                   onChange={(e) => setPassword(e.target.value)}
                 />
               </label>
-              {captchaRequired && <CaptchaField onPayload={setCaptchaPayload} />}
+              {captchaRequired && captchaAvailable && (
+                <CaptchaField key={captchaRound} onPayload={setCaptchaPayload} />
+              )}
               <button
                 type="submit"
                 className="btn mt-1 py-1.5 text-sm"
@@ -170,6 +193,7 @@ export function LoginPage({
               <label className="block text-xs text-text-2">
                 {useRecovery ? "Recovery code" : "Authenticator code"}
                 <input
+                  ref={codeRef}
                   className="control mt-1 w-full font-mono"
                   value={code}
                   autoComplete={useRecovery ? "off" : "one-time-code"}

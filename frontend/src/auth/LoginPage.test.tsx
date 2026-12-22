@@ -137,8 +137,77 @@ describe("password step", () => {
   });
 });
 
+describe("failure handling", () => {
+  it("announces a network failure instead of staying silent", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new TypeError("network down"))),
+    );
+    renderLogin();
+    await fillPassword(user);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not reach the FlakeRadar API"),
+    );
+  });
+
+  it("does not wait for a captcha payload the server cannot serve", async () => {
+    // captcha_available false, yet the login refuses with captcha_required.
+    render(<LoginPage captchaAvailable={false} onSignedIn={vi.fn(async () => {})} />);
+    const user = userEvent.setup();
+    stubByCall([() => jsonResponse(401, { detail: "prove it", captcha_required: true })]);
+    await fillPassword(user);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    // The widget is not rendered (nothing to serve), and sign-in stays possible.
+    expect(screen.queryByTestId("captcha")).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
+  it("starts a fresh captcha round after a failed attempt", async () => {
+    const user = userEvent.setup();
+    stubByCall([
+      () => jsonResponse(401, { detail: "nope", captcha_required: true }),
+      () => jsonResponse(401, { detail: "nope", captcha_required: true }),
+    ]);
+    renderLogin();
+    await fillPassword(user);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await act(async () => {});
+    const firstWidget = await vi.waitFor(() => {
+      const el = screen.getByTestId("captcha").firstElementChild as HTMLElement;
+      expect(el.tagName).toBe("ALTCHA-WIDGET");
+      return el;
+    });
+    fireEvent(
+      firstWidget,
+      new CustomEvent("statechange", { detail: { state: "verified", payload: "proof-1" } }),
+    );
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+
+    // The retried attempt is refused again: the field remounts with a fresh
+    // widget (the same payload is never resent), and sign-in is blocked until
+    // the new challenge is solved.
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("nope"));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeDisabled();
+    const secondWidget = await vi.waitFor(() => {
+      const el = screen.getByTestId("captcha").firstElementChild as HTMLElement;
+      expect(el.tagName).toBe("ALTCHA-WIDGET");
+      return el;
+    });
+    expect(secondWidget).not.toBe(firstWidget);
+  });
+});
+
 describe("totp step", () => {
-  it("moves to the code step with focus on the heading, then signs in with the code", async () => {
+  it("focuses the username box on first load", () => {
+    renderLogin();
+    expect(screen.getByLabelText("Username")).toHaveFocus();
+  });
+
+  it("moves to the code step with focus on the code box, then signs in with the code", async () => {
     const user = userEvent.setup();
     const calls = stubByCall([
       () => totpRequired(),
@@ -147,8 +216,8 @@ describe("totp step", () => {
     const { onSignedIn } = renderLogin();
     await fillPassword(user);
     await user.click(screen.getByRole("button", { name: "Sign in" }));
-    const heading = await screen.findByRole("heading", { name: "Two-factor authentication" });
-    expect(heading).toHaveFocus();
+    await screen.findByRole("heading", { name: "Two-factor authentication" });
+    expect(screen.getByLabelText("Authenticator code")).toHaveFocus();
     await user.type(screen.getByLabelText("Authenticator code"), "123456");
     await user.click(screen.getByRole("button", { name: "Verify" }));
     expect(calls[1].body).toEqual({ ticket: "ticket-1", code: "123456" });
