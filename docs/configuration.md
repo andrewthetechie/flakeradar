@@ -18,7 +18,7 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `API_TOKEN` | `changeme` | The token for CI uploads (`X-API-Key`) and for MCP (`Authorization: Bearer`). The server does not start with `changeme` unless `FLAKERADAR_ALLOW_INSECURE=1`. Generate a token with `openssl rand -base64 32`. |
+| `API_TOKEN` | `changeme` | The token for CI uploads (`X-API-Key`). It does not work for [MCP](mcp.md), where clients sign in as a user. The server does not start with `changeme` unless `FLAKERADAR_ALLOW_INSECURE=1`. Generate a token with `openssl rand -base64 32`. |
 | `ALLOW_INSECURE` | not set | `1` lets the server start with the default token, for a local demo only. FlakeRadar reads it from the process environment only, so a value in `.env` has no effect for the binary. Docker Compose passes `.env` to the container as its environment. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | The address that the binary binds. The container image sets `FLAKERADAR_HOST=0.0.0.0`. |
