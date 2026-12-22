@@ -141,8 +141,9 @@ impl std::fmt::Debug for PasswordBody {
 ///
 /// # Errors
 ///
-/// Answers a password that breaks the policy, or a database failure.
-#[utoipa::path(post, path = "/api/account/password", tag = "account", responses((status = 204, description = "Changed"), (status = 403, description = "The current password is wrong")),
+/// Answers 422 for a password that breaks the policy or matches the current
+/// one, 403 for a wrong current password, or a database failure.
+#[utoipa::path(post, path = "/api/account/password", tag = "account", responses((status = 204, description = "Changed"), (status = 403, description = "The current password is wrong"), (status = 422, description = "The new password breaks the policy or matches the current one")),
     security(("session" = []))
 )]
 pub(crate) async fn change_password(
@@ -154,6 +155,13 @@ pub(crate) async fn change_password(
     bounded(&body.new_password)?;
     validate_password(&body.new_password)
         .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    if body.new_password == body.current_password {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The new password must differ from the current password",
+        )
+        .into());
+    }
     let user =
         match confirm_password(&state, &signed, body.current_password, "password.change").await? {
             Ok(user) => user,

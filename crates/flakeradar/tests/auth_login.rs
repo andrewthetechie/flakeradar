@@ -1221,6 +1221,26 @@ async fn an_admin_set_password_must_be_changed_before_anything_else() {
         .post(
             "/api/account/password",
             Some(&cookie),
+            change(PASSWORD, PASSWORD),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        site.get("/api/tests", Some(&cookie)).await.status,
+        StatusCode::FORBIDDEN,
+        "the forced-change gate stays closed after the same password"
+    );
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&cookie),
             change(PASSWORD, NEW_PASSWORD),
         )
         .await;
@@ -1500,6 +1520,55 @@ async fn account_routes_refuse_a_token_and_each_wrong_step() {
     let wrong = json!({"current_password": "wrong-password-1!"});
     let reply = site.post("/api/account/totp/disable", cookie, wrong).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_new_password_must_differ_from_the_current_one() {
+    let site = site(&[]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let same = json!({"current_password": PASSWORD, "new_password": PASSWORD});
+    let reply = site
+        .post("/api/account/password", Some(&cookie), same.clone())
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(site.login("ada", PASSWORD).await.status, StatusCode::OK);
+
+    site.user("bob", AccessLevel::Read, true).await;
+    let forced = site.signed_in("bob").await;
+    let reply = site
+        .post("/api/account/password", Some(&forced), same)
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    let state = site.get("/api/auth/state", Some(&forced)).await.json();
+    assert_eq!(state["user"]["must_change_password"], true);
+    assert_eq!(
+        site.get("/api/tests", Some(&forced)).await.status,
+        StatusCode::FORBIDDEN,
+        "the forced-change gate stays closed"
+    );
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&forced),
+            json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 }
 
 #[tokio::test]
