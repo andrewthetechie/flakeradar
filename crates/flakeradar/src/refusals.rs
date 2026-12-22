@@ -90,8 +90,9 @@ struct Window {
     suppressed: i64,
     /// The IPv6 /48 of the source.
     network: Option<String>,
-    /// Whether background work for this window is still running.
-    in_flight: bool,
+    /// The tickets whose entry is neither written nor given up, by the id a
+    /// by-id miss named.
+    pending: Vec<Option<i64>>,
 }
 
 #[derive(Debug, Default)]
@@ -129,6 +130,8 @@ impl State {
 pub(crate) struct Ticket {
     key: Key,
     now: DateTime<FixedOffset>,
+    /// The id of a by-id miss, which may turn out not to exist.
+    id: Option<i64>,
 }
 
 /// One by-id miss waiting for its Repo lookup and Audit entry.
@@ -163,6 +166,52 @@ impl RefusalLimit {
     /// Counts one refusal, and answers a [`Ticket`] when it is due an entry.
     fn admit(
         &self,
+        action: &'static str,
+        reason: &'static str,
+        repo: Option<&str>,
+        caller: Option<&Caller>,
+        ip: Option<&str>,
+        now: DateTime<FixedOffset>,
+    ) -> Option<Ticket> {
+        self.admit_as(None, action, reason, repo, caller, ip, now)
+    }
+
+    /// [`RefusalLimit::admit`] for a by-id miss, whose target may not exist.
+    ///
+    /// A pending ticket may end without an entry, so until the window has one,
+    /// a miss of another id gets a ticket of its own. Otherwise a probe of a
+    /// missing id would hide the real one behind it. A repeat of a pending id
+    /// has the same answer, so it is only counted.
+    fn admit_miss(
+        &self,
+        action: &'static str,
+        reason: &'static str,
+        caller: Option<&Caller>,
+        ip: Option<&str>,
+        now: DateTime<FixedOffset>,
+        id: i64,
+    ) -> Option<Ticket> {
+        self.admit_as(Some(id), action, reason, None, caller, ip, now)
+    }
+
+    /// Whether `ticket` still has to write; if another did, counts it there.
+    fn claim(&self, ticket: &Ticket) -> bool {
+        match self.state().windows.get_mut(&ticket.key) {
+            Some(window) if window.opened == ticket.now && window.entry.is_some() => {
+                window.suppressed += 1;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the key of a refusal, its time and the id it named"
+    )]
+    fn admit_as(
+        &self,
+        id: Option<i64>,
         action: &'static str,
         reason: &'static str,
         repo: Option<&str>,
@@ -214,10 +263,18 @@ impl RefusalLimit {
         let State { windows, settled } = &mut *state;
         match windows.get_mut(&key) {
             Some(window) if now - window.opened < WINDOW => {
-                if window.entry.is_none() && !window.in_flight {
-                    window.opened = now;
-                    window.in_flight = true;
-                    return Some(Ticket { key, now });
+                let another = id.is_some() && !window.pending.contains(&id);
+                if window.entry.is_none() && (window.pending.is_empty() || another) {
+                    if window.pending.is_empty() {
+                        window.opened = now;
+                    }
+                    window.pending.push(id);
+                    let opened = window.opened;
+                    return Some(Ticket {
+                        key,
+                        now: opened,
+                        id,
+                    });
                 }
                 window.suppressed += 1;
                 None
@@ -230,9 +287,9 @@ impl RefusalLimit {
                     entry: None,
                     suppressed: carried,
                     network: network.filter(|network| *network != key.source),
-                    in_flight: true,
+                    pending: vec![id],
                 };
-                Some(Ticket { key, now })
+                Some(Ticket { key, now, id })
             }
             None => {
                 let _ = windows.insert(
@@ -243,10 +300,10 @@ impl RefusalLimit {
                         suppressed: 0,
                         // The shared entry of a network is not one of its own entries.
                         network: network.filter(|network| *network != key.source),
-                        in_flight: true,
+                        pending: vec![id],
                     },
                 );
-                Some(Ticket { key, now })
+                Some(Ticket { key, now, id })
             }
         }
     }
@@ -256,7 +313,7 @@ impl RefusalLimit {
             && window.opened == ticket.now
         {
             window.entry = Some(entry);
-            window.in_flight = false;
+            window.pending.clear();
         }
     }
 
@@ -264,9 +321,8 @@ impl RefusalLimit {
     fn abandon(&self, ticket: &Ticket) {
         if let Some(window) = self.state().windows.get_mut(&ticket.key)
             && window.opened == ticket.now
-            && window.entry.is_none()
         {
-            window.in_flight = false;
+            window.pending.retain(|id| *id != ticket.id);
             window.suppressed += 1;
         }
     }
@@ -278,10 +334,9 @@ impl RefusalLimit {
             && window.opened == ticket.now
             && window.entry.is_none()
         {
-            if window.suppressed == 0 {
+            window.pending.retain(|id| *id != ticket.id);
+            if window.pending.is_empty() && window.suppressed == 0 {
                 let _ = state.windows.remove(&ticket.key);
-            } else {
-                window.in_flight = false;
             }
         }
     }
@@ -505,7 +560,7 @@ pub(crate) fn deny_miss(
     target: Target,
     id: i64,
 ) {
-    let Some(ticket) = refusals.admit(action, OUTSIDE_SCOPE, None, Some(caller), ip, now) else {
+    let Some(ticket) = refusals.admit_miss(action, OUTSIDE_SCOPE, Some(caller), ip, now, id) else {
         return;
     };
     let caller = caller.clone();
@@ -559,7 +614,7 @@ impl RefusalLimit {
             };
             let repo = audit::target_repo_of(&job.pool, job.target, job.id).await;
             match repo {
-                Ok(Some(repo)) => {
+                Ok(Some(repo)) if self.claim(&job.ticket) => {
                     write_on(
                         &job.pool,
                         &self,
@@ -572,6 +627,7 @@ impl RefusalLimit {
                     )
                     .await;
                 }
+                Ok(Some(_)) => {}
                 Ok(None) => self.cancel(&job.ticket),
                 Err(error) => {
                     warn(&error);
@@ -669,5 +725,27 @@ mod tests {
         let ticket = admit(CAPACITY * 5, now + Duration::minutes(1)).expect("room again");
         assert_ne!(ticket.key.source, OTHER_SOURCES);
         assert_eq!(limit.state().windows.len(), 1);
+    }
+
+    #[test]
+    fn a_pending_miss_does_not_hide_the_one_after_it() {
+        let limit = RefusalLimit::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        let admit = |id| limit.admit_miss("a", "r", None, Some("192.0.2.1"), now, id);
+        let missing = admit(999).expect("the first miss is looked up");
+        let real = admit(1).expect("the one behind a pending lookup is too");
+        let other = admit(2).expect("and so is another id");
+        assert!(
+            admit(1).is_none(),
+            "a repeat of a pending id is only counted"
+        );
+
+        limit.cancel(&missing);
+        assert!(limit.claim(&real), "the real miss is written");
+        limit.written(&real, 7);
+
+        assert!(!limit.claim(&other), "one entry for the window");
+        assert!(admit(3).is_none(), "no lookup once the entry exists");
+        assert_eq!(limit.take_counts(true).get(&7), Some(&3));
     }
 }
