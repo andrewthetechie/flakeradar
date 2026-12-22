@@ -246,3 +246,70 @@ export const fetchActivity = (limit: number, offset: number) =>
     "GET",
     `/api/account/activity?limit=${limit}&offset=${offset}`,
   ) as Promise<EventPage>;
+
+// --- MCP sign-in (PR 3) ----------------------------------------------------
+
+/** GET /api/oauth/authorize?<the client's query>, with the user session. The
+ *  400 (a bad or expired request) and the 404 (MCP sign-in unavailable — no
+ *  usable PUBLIC_URL) are answers the page shows, not errors it throws, so
+ *  this fetcher resolves all three shapes. */
+export type AuthorizeAnswer =
+  | {
+      kind: "ok";
+      request_id: string;
+      client: {
+        name: string;
+        id: string;
+        uri: string | null;
+        redirect_host: string;
+        verified_by_metadata: boolean;
+      };
+      requested: "read" | "write";
+      can_write: boolean;
+    }
+  | { kind: "invalid"; detail: string }
+  | { kind: "unavailable" };
+
+export async function fetchAuthorize(query: string): Promise<AuthorizeAnswer> {
+  const resp = await fetch(`/api/oauth/authorize${query ? `?${query}` : ""}`);
+  if (resp.ok) {
+    // The wire carries no discriminator: a 200 IS the ok shape.
+    const data = (await resp.json()) as Omit<Extract<AuthorizeAnswer, { kind: "ok" }>, "kind">;
+    return { kind: "ok", ...data };
+  }
+  if (resp.status === 404) return { kind: "unavailable" };
+  if (resp.status === 401) witnessUnauthorized();
+  const parsed = await parseBody(resp);
+  return { kind: "invalid", detail: parsed?.detail ?? "The sign-in request is not valid." };
+}
+
+/** POST /api/oauth/authorize — the one-shot decision. `request_id` is
+ *  single-use and session-bound, so the page sends it at most once. */
+export function postAuthorizeDecision(
+  requestId: string,
+  decision: "approve" | "deny",
+  readOnly: boolean,
+): Promise<{ redirect_to: string }> {
+  return request<{ redirect_to: string }>("POST", "/api/oauth/authorize", {
+    request_id: requestId,
+    decision,
+    read_only: readOnly,
+  }) as Promise<{ redirect_to: string }>;
+}
+
+/** One grant, one row: ends at disconnect, password change, disable, delete. */
+export interface McpClient {
+  id: number;
+  client_name: string;
+  read_only: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export const fetchMcpClients = () =>
+  request<{ items: McpClient[] }>("GET", "/api/account/mcp-clients") as Promise<{
+    items: McpClient[];
+  }>;
+
+export const disconnectMcpClient = (id: number) =>
+  request<void>("DELETE", `/api/account/mcp-clients/${id}`);
