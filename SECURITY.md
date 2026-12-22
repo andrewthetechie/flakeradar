@@ -8,37 +8,66 @@ issue. We aim to acknowledge reports within a few days.
 
 ## Trust model
 
-FlakeRadar's security posture is deliberate and documented:
+Every request for Repo data needs a **Caller**. The server denies the request by
+default unless the route is explicitly open. A Caller is a signed-in User with a
+session cookie, or an API token with a read or write Access level and a Scope.
+A Repo outside the Scope answers `404`, the same as a missing Repo. A missing
+or invalid credential answers `401`. A known Caller that may not act answers
+`403`. See [ADR 0015](docs/adr/0015-every-read-needs-a-caller.md) and
+[docs/access-reference.md](docs/access-reference.md) for the model.
 
-- **Write path is token-gated.** `POST /api/ingest`, `POST /api/ingest/pipeline`,
-  `GET /api/quarantine`, the Issue link endpoints, the admin Repo/Project
-  delete and the MCP server at `/mcp/` require the token — `X-API-Key`, or
-  `Authorization: Bearer` for MCP — compared in constant time. These are the
-  endpoints external CI and agents call. An empty `FLAKERADAR_API_TOKEN` makes
-  the comparison match an absent header, so set a real one.
-- **Read/dashboard APIs are open by design.** They are expected to sit on a
-  private network or behind an authenticating reverse proxy. Do not expose the
-  dashboard directly to the public internet.
-- **The quarantine toggle (`POST /api/tests/{id}/quarantine`) is an
-  intentionally open *write*.** It is a dashboard action (internal origin), so
-  it shares the dashboard's trust boundary rather than the token-gated CI path.
-  Anyone who can reach the dashboard can quarantine/un-quarantine a test — the
-  same trust level under which they can already read every result. Gate it at
-  the reverse proxy if your dashboard is not on a trusted network.
-- **Secrets** (`FLAKERADAR_API_TOKEN`, `FLAKERADAR_GITHUB_TOKEN`,
-  `FLAKERADAR_WEBHOOK_URLS`, and `FLAKERADAR_DATABASE_URL`, whose password is a
-  credential) live only in `.env`, which is git-ignored. Never commit them.
-  Rotate the API token if it is ever exposed. The binary **refuses to start** on
-  the shipped default token (`changeme`) unless `FLAKERADAR_ALLOW_INSECURE=1` is
-  set, and no secret reaches a log line or a `Debug` print: those four settings
-  print redacted in every struct that holds them, an error about a refused
-  setting names the `FLAKERADAR_*` variable and never a secret's value, and an
-  error about a malformed `.env` names the file and the line number and never
-  the line. A database URL the driver cannot parse is echoed with its password
-  replaced by `***`.
-- **A setting outside what its field means refuses to start** (exit status 1)
-  rather than scoring wrong: a NaN or out-of-range `FLAKERADAR_SCORE_DECAY`
-  would otherwise mark every Test flaky.
-- **The database is trusted.** The binary creates its schema and refuses a
-  database another tool made; it needs a role that can create tables on first
-  start.
+- **Open routes.** The health checks, sign-in and captcha routes, API
+  documentation, and OAuth discovery and protocol endpoints are open. The web UI
+  pages, assets, first-run page and login page are also open. Every other route
+  needs a Caller.
+- **Admin actions need an admin User session.** API tokens never pass as an
+  admin. User and token management, the Audit log, and Repo or Project deletion
+  require a signed-in admin User. Quarantine and acknowledge changes need a User
+  with write access, not an API token.
+- **Writes with a cookie need a matching Origin.** A browser write that uses the
+  session cookie must carry a matching Origin. The Origin must match
+  `FLAKERADAR_PUBLIC_URL`, or the request Host when that setting is empty. Only
+  configured `FLAKERADAR_CORS_ORIGINS` origins receive CORS response headers.
+  Those responses carry no credentials. Session cookies are `HttpOnly`, `SameSite=Lax`,
+  and `Secure` with the `__Host-` name when `FLAKERADAR_PUBLIC_URL` is an
+  `https://` URL. A session ends after 7 idle days or 30 days in total. A
+  User's password change, disable or deletion also ends the session.
+- **Login protection.** The server limits login attempts per username and per
+  client address. After 3 failures, login needs an ALTCHA proof of work, which
+  needs HTTPS. A forwarded client address counts only from a configured
+  `FLAKERADAR_TRUSTED_PROXIES` peer. The server limits wrong 2FA codes too.
+- **MCP clients.** `/mcp/` accepts OAuth access tokens from the FlakeRadar
+  authorization server and acts for the User who approved the client. The MCP
+  endpoint refuses API tokens. Sign-in needs `FLAKERADAR_PUBLIC_URL` set to an
+  `https://` URL or an `http://` URL on a loopback host. Without a usable value
+  the OAuth endpoints answer `404` and `/mcp/` refuses every request.
+- **API tokens.** Each token has an Access level and a Scope. A new token
+  expires after 365 days when its creation request names no expiry. A token can
+  also have a chosen expiry or no expiry. The server stores only a hash of the
+  secret and shows the secret once. The token and session rules in
+  [docs/access-reference.md](docs/access-reference.md) state how revocation and
+  rotation take effect.
+- **Secrets.** `FLAKERADAR_TOTP_KEY` and its `_FILE` form, `FLAKERADAR_GITHUB_TOKEN`,
+  `FLAKERADAR_WEBHOOK_URLS`, and `FLAKERADAR_DATABASE_URL` are credentials. Keep
+  them out of the repository, logs and issue reports. The server hashes User
+  passwords with Argon2id, and stores session, API token and OAuth secrets as
+  SHA-256 hashes. `Debug` output redacts every secret. A log line or error names
+  the setting or file, never a secret value.
+- **Retired settings.** `FLAKERADAR_API_TOKEN` and `FLAKERADAR_ALLOW_INSECURE`
+  no longer configure the server. If either is present at start-up, the server
+  logs one warning with the variable names and continues with the new
+  authentication path. `docs/upgrading-to-0.5.md` describes the replacement.
+- **Settings validation.** A setting outside what its field means stops start-up
+  with exit status 1 instead of scoring wrongly. A NaN or out-of-range
+  `FLAKERADAR_SCORE_DECAY` would otherwise mark every Test flaky.
+- **Database trust.** The database holds password hashes, token hashes and
+  encrypted 2FA secrets. The CLI can create an admin with only the database URL.
+  Restrict network access to PostgreSQL, publish its port on loopback only when
+  it runs on the same host, and give it a generated password. The binary
+  creates its schema and refuses a database another tool made. It needs a role
+  that can create tables on first start.
+
+The Audit log records the Caller, Repo, action and outcome of the events listed
+in [docs/access-reference.md](docs/access-reference.md). The server keeps read
+counts per Caller, Repo and action. The CSV export escapes cells that a
+spreadsheet would treat as a formula.
