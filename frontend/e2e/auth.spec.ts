@@ -142,6 +142,7 @@ test.describe("auth: login flows", () => {
       { match: /^\/api\/tests$/, body: emptyTestsPage },
       { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
       { match: /^\/api\/jobs\/summary$/, body: zeroJobSummary },
+      { match: /^\/api\/account\/mcp-clients$/, body: { items: [] } },
       { match: /^\/api\/jobs$/, body: emptyJobsPage },
       { match: /^\/api\/account\/sessions$/, body: { items: [] } },
       { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
