@@ -15,7 +15,7 @@ const CLASSES: Record<(typeof VARIANTS)[number], { scrim: string; panel: string 
   modal: {
     scrim: "fixed inset-0 z-30 bg-scrim",
     panel:
-      "fixed inset-x-4 top-1/2 z-31 mx-auto w-full max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-5 shadow-2xl",
+      "fixed left-1/2 top-1/2 z-31 max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg border border-line bg-surface p-5 shadow-2xl outline-none",
   },
 };
 
@@ -90,5 +90,23 @@ describe("Overlay", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(drawer).toHaveBeenCalledTimes(1);
     expect(modal).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves focus into a modal when it opens, and nowhere on a drawer", () => {
+    const { rerender } = render(
+      <Overlay variant="modal" label="Rename" onClose={() => {}}>
+        <input aria-label="Name" />
+      </Overlay>,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(document.activeElement).toBe(dialog);
+    expect(dialog).toHaveAttribute("tabindex", "-1");
+
+    rerender(
+      <Overlay variant="drawer" label="Detail" onClose={() => {}}>
+        <input aria-label="Name" />
+      </Overlay>,
+    );
+    expect(document.activeElement).not.toBe(screen.getByRole("dialog"));
   });
 });

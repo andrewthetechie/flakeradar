@@ -28,10 +28,13 @@ export function SecretOnce({
     : null;
   return (
     <div
-      role="alert"
+      role="group"
+      aria-labelledby="secret-once-title"
       className="rounded-lg border border-signal/60 bg-signal/10 px-3.5 py-3 text-[13px]"
     >
-      <h3 className="font-semibold">{title}</h3>
+      <h3 id="secret-once-title" className="font-semibold">
+        {title}
+      </h3>
       <p className="mt-0.5 text-xs text-text-2">
         Shown once. Store it now — it cannot be displayed again.
       </p>
