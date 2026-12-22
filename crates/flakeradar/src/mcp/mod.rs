@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use flakeradar_core::{
-    classify::FailureCategory, dto::ScorePointOut, identity::DEFAULT_PROJECT, lax,
+    auth::Caller, classify::FailureCategory, dto::ScorePointOut, identity::DEFAULT_PROJECT, lax,
     model::EntityKind, text::TRUNCATION_MARKER, text::strip_wire_whitespace,
 };
 use flakeradar_db::issue_links::LinkError;
@@ -261,6 +261,10 @@ pub struct McpServer {
     settings: Arc<Settings>,
     /// Where a tool that needs the current instant reads it.
     clock: SharedClock,
+    /// The Caller the request resolved to, whose Scope every tool enforces.
+    caller: Caller,
+    /// The client IP the request carried, for audit entries.
+    client_ip: Option<String>,
 }
 
 impl McpServer {
@@ -271,7 +275,27 @@ impl McpServer {
             pool,
             settings,
             clock: Arc::new(SystemClock),
+            caller: Caller::unauthenticated_unrestricted(),
+            client_ip: None,
         }
+    }
+
+    /// Sets the resolved Caller and client IP for this request's tools.
+    #[must_use]
+    pub fn with_caller(mut self, caller: Caller, client_ip: Option<String>) -> Self {
+        self.caller = caller;
+        self.client_ip = client_ip;
+        self
+    }
+
+    /// The Caller whose Scope every tool enforces.
+    pub(crate) fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
+    /// The client IP the request carried.
+    pub(crate) fn client_ip(&self) -> Option<&str> {
+        self.client_ip.as_deref()
     }
 
     /// Reads `clock` for every instant a tool needs, instead of the system clock.
@@ -309,7 +333,21 @@ impl McpServer {
         let Some(spec) = tools::named(name) else {
             return Err(ToolFailure::UnknownTool(name.to_owned()));
         };
-        (spec.call)(self, arguments).await
+        if matches!(name, "link_issue" | "unlink_issue") && !self.caller.access.can_write() {
+            return Err(ToolFailure::Tool("This credential cannot write".to_owned()));
+        }
+        let outcome = (spec.call)(self, arguments).await;
+        if outcome.is_ok() && !matches!(name, "link_issue" | "unlink_issue") {
+            flakeradar_db::audit::record_read(
+                self.pool(),
+                &self.caller,
+                None,
+                "read.mcp",
+                self.clock.now(),
+            )
+            .await;
+        }
+        outcome
     }
 }
 
@@ -544,9 +582,12 @@ fn missing_field(message: &str) -> Option<&str> {
     rest.split_once('`').map(|(field, _)| field)
 }
 
-/// The scope a Repo and an optional Project name.
-fn scope(repo: &str, project: Option<&str>) -> Result<Scope, ToolFailure> {
-    args::scope(Some(repo), project).map_err(|refusal| ToolFailure::Tool(refusal.to_string()))
+/// The scope a Repo and an optional Project name, carrying the Caller's Access
+/// Scope.
+fn scope(server: &McpServer, repo: &str, project: Option<&str>) -> Result<Scope, ToolFailure> {
+    args::scope(Some(repo), project)
+        .map(|scope| scope.with_access(server.caller().scope.clone()))
+        .map_err(|refusal| ToolFailure::Tool(refusal.to_string()))
 }
 
 /// The sentence a range refusal becomes in a tool's answer: the bound the rule

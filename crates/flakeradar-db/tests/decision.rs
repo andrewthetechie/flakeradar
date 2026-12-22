@@ -91,10 +91,19 @@ fn settings() -> ReadSettings {
 
 /// The shared write, for either scored entity, answered in the row's own shape.
 async fn write(db: &TestDb, kind: EntityKind, id: i32, decision: Decision) -> DecisionOut {
-    set_decision(db.connection(), kind, i64::from(id), decision, &settings())
-        .await
-        .expect("the write")
-        .expect("the row exists")
+    set_decision(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        kind,
+        i64::from(id),
+        decision,
+        &settings(),
+    )
+    .await
+    .expect("the write")
+    .expect("the row exists")
 }
 
 /// The shared write where only the storing is the point: the test reads the row
@@ -912,6 +921,9 @@ async fn a_quarantine_named_for_a_job_is_refused() {
 
     let refused = set_decision(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Job,
         i64::from(job.id),
         quarantine(Some("flaky on arm runners"), Some(3)),
@@ -970,6 +982,9 @@ async fn a_refused_update_surfaces_as_a_database_error() {
 
     let refused = set_decision(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         quarantine(Some("flaky on arm runners"), Some(3)),
@@ -1011,6 +1026,9 @@ async fn a_decision_for_a_deleted_test_answers_none() {
 
     let answer = set_decision(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         quarantine(Some("flaky on arm runners"), Some(3)),
@@ -1049,6 +1067,9 @@ async fn a_read_the_database_refuses_surfaces_as_a_database_error() {
 
     let refused = set_decision(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         quarantine(Some("flaky on arm runners"), Some(3)),
@@ -1100,6 +1121,9 @@ async fn a_stored_status_this_version_does_not_write_is_reported() {
 
     let refused = set_decision(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         quarantine(Some("flaky on arm runners"), Some(3)),
@@ -1151,6 +1175,9 @@ async fn a_read_back_the_database_refuses_surfaces_as_a_database_error() {
 
     let refused = set_decision(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         EntityKind::Test,
         i64::from(test.id),
         quarantine(Some("flaky on arm runners"), Some(3)),

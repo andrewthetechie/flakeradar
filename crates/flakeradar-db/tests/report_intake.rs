@@ -625,14 +625,32 @@ async fn a_duplicate_accept_commits_nothing() {
     // the stored duplicate and rolls back the rows its own get-or-create made, so
     // one Report, one Repo and one Project survive both calls.
     let db = TestDb::new().await.expect("a migrated test database");
-    let first = accept_junit_report(db.connection(), "acme/app", "default", identity(), at())
-        .await
-        .expect("the upload is accepted");
+    let first = accept_junit_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        "acme/app",
+        "default",
+        identity(),
+        at(),
+    )
+    .await
+    .expect("the upload is accepted");
     assert!(!first.duplicate);
     assert_eq!(first.status, ReportStatus::Pending);
-    let second = accept_junit_report(db.connection(), "acme/app", "default", identity(), at())
-        .await
-        .expect("the repeat upload is accepted");
+    let second = accept_junit_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        "acme/app",
+        "default",
+        identity(),
+        at(),
+    )
+    .await
+    .expect("the repeat upload is accepted");
     assert!(second.duplicate);
     assert_eq!(second.report_id, first.report_id);
     assert_eq!(second.status, ReportStatus::Pending);
@@ -646,9 +664,18 @@ async fn a_duplicate_accept_commits_nothing() {
         .execute_unprepared("UPDATE reports SET status = 'failed'")
         .await
         .expect("the stored Report is failed");
-    let third = accept_junit_report(db.connection(), "acme/app", "default", identity(), at())
-        .await
-        .expect("the third upload is accepted");
+    let third = accept_junit_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        "acme/app",
+        "default",
+        identity(),
+        at(),
+    )
+    .await
+    .expect("the third upload is accepted");
     assert!(third.duplicate);
     assert_eq!(third.status, ReportStatus::Failed);
     assert_eq!(row_counts(&db).await, (1, 1, 1));
@@ -664,9 +691,18 @@ async fn a_failed_accept_leaves_no_repo_or_project() {
         .execute_unprepared("ALTER TABLE reports ADD CONSTRAINT intake_always_fails CHECK (false)")
         .await
         .expect("the fixture constraint is installed");
-    let error = accept_junit_report(db.connection(), "acme/app", "default", identity(), at())
-        .await
-        .expect_err("the insert is refused");
+    let error = accept_junit_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        "acme/app",
+        "default",
+        identity(),
+        at(),
+    )
+    .await
+    .expect_err("the insert is refused");
     assert!(matches!(error, DbError::Database(_)), "{error}");
     assert_eq!(row_counts(&db).await, (0, 0, 0));
 }
@@ -678,6 +714,9 @@ async fn a_pipeline_accept_commits_its_repo_and_report() {
     let db = TestDb::new().await.expect("a migrated test database");
     let accepted = accept_pipeline_report(
         db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
         "acme/app",
         NewPipelineReport {
             repo_id: 0,
@@ -778,9 +817,16 @@ async fn a_manual_retry_persists_the_transition() {
     let loaded = stored.clone();
     mark_failed(&db, &mut stored).await;
 
-    let answer = retry_failed_report(db.connection(), i64::from(stored.id))
-        .await
-        .expect("the retry runs");
+    let answer = retry_failed_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the retry runs");
     let RetryAnswer::Retried(retried) = answer else {
         panic!("the failed Report is retried, got {answer:?}");
     };
@@ -810,24 +856,52 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
     let project = project(&db).await;
     let stored = seed(&db, with_project(&project, identity())).await;
 
-    let retried = retry_failed_report(db.connection(), i64::from(stored.id))
-        .await
-        .expect("the retry query runs");
+    let retried = retry_failed_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the retry query runs");
     assert!(matches!(retried, RetryAnswer::NotFailed), "{retried:?}");
-    let dismissed = dismiss_failed_report(db.connection(), i64::from(stored.id))
-        .await
-        .expect("the dismiss query runs");
+    let dismissed = dismiss_failed_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the dismiss query runs");
     assert_eq!(dismissed, DismissAnswer::NotFailed);
     assert_eq!(report_ids(&db).await, vec![stored.id]);
 
     for report_id in [999_999_i64, 0] {
-        let retried = retry_failed_report(db.connection(), report_id)
-            .await
-            .expect("the retry query runs");
+        let retried = retry_failed_report(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::legacy_token(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+        .expect("the retry query runs");
         assert!(matches!(retried, RetryAnswer::NotFound), "{retried:?}");
-        let dismissed = dismiss_failed_report(db.connection(), report_id)
-            .await
-            .expect("the dismiss query runs");
+        let dismissed = dismiss_failed_report(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::legacy_token(),
+            None,
+            report_id,
+            at(),
+        )
+        .await
+        .expect("the dismiss query runs");
         assert_eq!(dismissed, DismissAnswer::NotFound);
     }
     assert_eq!(report_ids(&db).await, vec![stored.id]);
@@ -840,9 +914,16 @@ async fn a_dismiss_removes_a_failed_report() {
     let mut stored = seed(&db, with_project(&project, identity())).await;
     mark_failed(&db, &mut stored).await;
 
-    let dismissed = dismiss_failed_report(db.connection(), i64::from(stored.id))
-        .await
-        .expect("the dismiss runs");
+    let dismissed = dismiss_failed_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::legacy_token(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the dismiss runs");
     assert_eq!(dismissed, DismissAnswer::Dismissed);
     assert_eq!(
         reports::Entity::find_by_id(stored.id)

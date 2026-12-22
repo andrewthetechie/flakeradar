@@ -48,6 +48,13 @@ pub(super) fn annotations() -> ToolAnnotations {
 pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolResult> {
     Box::pin(async move {
         no_arguments(&arguments)?;
-        ToolAnswer::shaped(LISTS, &reads::list_repos(server.pool()).await?)
+        ToolAnswer::shaped(
+            LISTS,
+            &reads::list_repos(
+                server.pool(),
+                &reads::Scope::for_access(server.caller().scope.clone()),
+            )
+            .await?,
+        )
     })
 }

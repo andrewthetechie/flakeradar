@@ -19,10 +19,13 @@ dotenvy.workspace = true
 flakeradar-core.workspace = true
 flakeradar-db.workspace = true
 form_urlencoded.workspace = true
+futures-util.workspace = true
+ipnet = { workspace = true, features = ["std"] }
 memchr = { workspace = true, features = ["std"] }
 mime_guess.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+rpassword.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed"] }
 sea-orm.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -33,6 +36,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower-http = { workspace = true, features = ["cors", "trace"] }
 tokio-util.workspace = true
+tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 utoipa = { workspace = true, features = ["macros"] }

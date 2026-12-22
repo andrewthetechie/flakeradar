@@ -53,6 +53,9 @@ pub async fn ci_run_failures(
     let Some(name) = scope.repo() else {
         return Err(ReadError::NotFound("Repo not found".to_owned()));
     };
+    if !scope.access().contains(name) {
+        return Err(ReadError::NotFound("Repo not found".to_owned()));
+    }
     let Some(repo_row) = one(
         db,
         "SELECT id, name FROM repos WHERE name = $1".to_owned(),

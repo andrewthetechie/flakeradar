@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -28,29 +28,33 @@ pub const API_KEY_HEADER: &str = "x-api-key";
 /// What a request with a missing or wrong token is told.
 pub const INVALID_TOKEN_DETAIL: &str = "Invalid or missing X-API-Key";
 
-/// Refuses a request whose `X-API-Key` is not the configured token.
+/// Refuses a request that presents no valid credential.
 ///
-/// The comparison does not stop at the first differing byte and does not depend
-/// on where the difference is, so the time a rejection takes says nothing about
-/// the token. A route group attaches this with
+/// The legacy shared token, a live API token and a live User session all pass.
+/// The resolver's `Auth` is attached to the request so the handler does not look
+/// the Caller up twice. A route group attaches this with
 /// `.route_layer(axum::middleware::from_fn_with_state(state, require_token))`.
 pub async fn require_token(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
-    let presented = request
-        .headers()
-        .get(API_KEY_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if !constant_time_eq(
-        presented.as_bytes(),
-        state.settings().api_token.expose().as_bytes(),
-    ) {
-        return ApiError::new(StatusCode::UNAUTHORIZED, INVALID_TOKEN_DETAIL).into_response();
-    }
-    next.run(request).await
+    let (mut parts, body) = request.into_parts();
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    let auth = match crate::caller::resolve_request(&state, &parts.headers, &parts.method, peer)
+        .await
+    {
+        Ok(auth) if auth.presented => auth,
+        Ok(_) => {
+            return ApiError::new(StatusCode::UNAUTHORIZED, INVALID_TOKEN_DETAIL).into_response();
+        }
+        Err(error) => return error.into_response(),
+    };
+    parts.extensions.insert(auth);
+    next.run(Request::from_parts(parts, body)).await
 }
 
 /// Reports to the state that one request has entered the app.

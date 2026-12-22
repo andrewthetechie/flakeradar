@@ -17,6 +17,7 @@ use flakeradar_db::issue_links::{self, LinkedOut};
 use serde::Deserialize;
 
 use crate::app::AppState;
+use crate::caller::Auth;
 use crate::error::{ApiResult, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate};
 use crate::middleware::require_token;
@@ -73,11 +74,20 @@ impl Validate for LinkQuery {
 )]
 pub async fn link_test(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<TestPath>,
     ApiQuery(query): ApiQuery<LinkQuery>,
     ApiJson(body): ApiJson<IssueLinkIn>,
 ) -> RouteResult<Json<LinkedOut>> {
-    write_link(&state, EntityKind::Test, path.test_id, &body, query.replace).await
+    write_link(
+        &state,
+        &auth,
+        EntityKind::Test,
+        path.test_id,
+        &body,
+        query.replace,
+    )
+    .await
 }
 
 /// The two link routes' one write: the kind and the id name the row, and the answer
@@ -88,13 +98,19 @@ pub async fn link_test(
 /// MCP tools answer with this file's text.
 async fn write_link(
     state: &AppState,
+    auth: &Auth,
     kind: EntityKind,
     id: i64,
     body: &IssueLinkIn,
     replace: Option<bool>,
 ) -> RouteResult<Json<LinkedOut>> {
+    auth.require_write_level_for(state, "issue.link", None, Some(&id.to_string()))
+        .await?;
     let out = issue_links::link_issue(
         state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
         kind,
         id,
         body.number,
@@ -126,14 +142,31 @@ async fn write_link(
 )]
 pub async fn unlink_test(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<TestPath>,
 ) -> RouteResult<Json<LinkedOut>> {
-    clear_link(&state, EntityKind::Test, path.test_id).await
+    clear_link(&state, &auth, EntityKind::Test, path.test_id).await
 }
 
 /// The two unlink routes' one write, for the same reason [`write_link`] is one.
-async fn clear_link(state: &AppState, kind: EntityKind, id: i64) -> RouteResult<Json<LinkedOut>> {
-    let out = issue_links::unlink_issue(state.pool(), kind, id, &state.reads()).await?;
+async fn clear_link(
+    state: &AppState,
+    auth: &Auth,
+    kind: EntityKind,
+    id: i64,
+) -> RouteResult<Json<LinkedOut>> {
+    auth.require_write_level_for(state, "issue.unlink", None, Some(&id.to_string()))
+        .await?;
+    let out = issue_links::unlink_issue(
+        state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        kind,
+        id,
+        &state.reads(),
+    )
+    .await?;
     Ok(Json(out))
 }
 
@@ -163,11 +196,20 @@ async fn clear_link(state: &AppState, kind: EntityKind, id: i64) -> RouteResult<
 )]
 pub async fn link_job(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<JobPath>,
     ApiQuery(query): ApiQuery<LinkQuery>,
     ApiJson(body): ApiJson<IssueLinkIn>,
 ) -> RouteResult<Json<LinkedOut>> {
-    write_link(&state, EntityKind::Job, path.job_id, &body, query.replace).await
+    write_link(
+        &state,
+        &auth,
+        EntityKind::Job,
+        path.job_id,
+        &body,
+        query.replace,
+    )
+    .await
 }
 
 /// Removes a Job's Issue link.
@@ -190,7 +232,8 @@ pub async fn link_job(
 )]
 pub async fn unlink_job(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<JobPath>,
 ) -> RouteResult<Json<LinkedOut>> {
-    clear_link(&state, EntityKind::Job, path.job_id).await
+    clear_link(&state, &auth, EntityKind::Job, path.job_id).await
 }

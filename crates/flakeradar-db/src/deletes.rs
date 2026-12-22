@@ -16,13 +16,19 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar_core::{dto::DeletedCountsOut, dto::ProjectDeleteOut, dto::RepoDeleteOut};
+use flakeradar_core::{
+    auth::{AuditOutcome, Caller, Scope as AccessScope},
+    dto::DeletedCountsOut,
+    dto::ProjectDeleteOut,
+    dto::RepoDeleteOut,
+};
 use sea_orm::sqlx::error::Error as SqlxError;
 use sea_orm::{
     ConnectionTrait, DbBackend, DbErr, RuntimeErr, Statement, TransactionSession, TransactionTrait,
     Value,
 };
 
+use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
 use crate::sql::{get, one};
 
@@ -80,6 +86,10 @@ pub struct DeletedProject {
 /// a lock cycle, and [`DeleteError::Database`] when another statement fails.
 pub async fn delete_repo(
     db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
+    now: sea_orm::entity::prelude::DateTimeWithTimeZone,
     repo: &str,
 ) -> Result<Option<DeletedRepo>, DeleteError> {
     let transaction = db.begin().await?;
@@ -95,9 +105,31 @@ pub async fn delete_repo(
     };
     let repo_id: i32 = get(&row, "id")?;
     let repo_name: String = get(&row, "name")?;
+    if !access.contains(&repo_name) {
+        transaction.rollback().await?;
+        return Ok(None);
+    }
     let deleted = repo_counts(&transaction, repo_id).await?;
     let (numbers, filed) = repo_issue_numbers(&transaction, repo_id).await?;
     delete_row(&transaction, "repos", repo_id).await?;
+    if let Err(error) = audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "repo.delete",
+            repo: Some(&repo_name),
+            target: Some(&repo_name),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await
+    {
+        transaction.rollback().await?;
+        return Err(DeleteError::Database(error));
+    }
     transaction.commit().await.map_err(commit_failure)?;
     Ok(Some(DeletedRepo {
         out: RepoDeleteOut {
@@ -117,8 +149,12 @@ pub async fn delete_repo(
 /// a lock cycle, and [`DeleteError::Database`] when another statement fails.
 pub async fn delete_project(
     db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     repo: &str,
     project: &str,
+    now: sea_orm::entity::prelude::DateTimeWithTimeZone,
 ) -> Result<ProjectDelete, DeleteError> {
     let transaction = db.begin().await?;
     let repo_row = one(
@@ -133,6 +169,10 @@ pub async fn delete_project(
     };
     let repo_id: i32 = get(&row, "id")?;
     let repo_name: String = get(&row, "name")?;
+    if !access.contains(&repo_name) {
+        transaction.rollback().await?;
+        return Ok(ProjectDelete::RepoNotFound);
+    }
     let project_row = one(
         &transaction,
         "SELECT id, name FROM projects WHERE repo_id = $1 AND name = $2 FOR UPDATE".to_owned(),
@@ -148,6 +188,24 @@ pub async fn delete_project(
     let deleted = project_counts(&transaction, project_id).await?;
     let (numbers, filed) = project_issue_numbers(&transaction, project_id).await?;
     delete_row(&transaction, "projects", project_id).await?;
+    if let Err(error) = audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action: "project.delete",
+            repo: Some(&repo_name),
+            target: Some(&project_name),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await
+    {
+        transaction.rollback().await?;
+        return Err(DeleteError::Database(error));
+    }
     transaction.commit().await.map_err(commit_failure)?;
     Ok(ProjectDelete::Deleted(Box::new(DeletedProject {
         out: ProjectDeleteOut {
@@ -281,9 +339,9 @@ async fn project_counts(
 
 /// One `count(*)` statement.
 async fn count(db: &impl ConnectionTrait, sql: &str, parameter: i32) -> Result<i64, DeleteError> {
-    let Some(row) = one(db, sql, vec![Value::from(parameter)]).await? else {
-        return Ok(0);
-    };
+    let row = crate::sql::required_one(db, sql, vec![Value::from(parameter)], "delete count")
+        .await
+        .map_err(DeleteError::Database)?;
     let value: i64 = get(&row, "value")?;
     Ok(value)
 }
@@ -330,10 +388,7 @@ async fn issue_numbers(
 ) -> Result<Vec<i32>, DeleteError> {
     let mut numbers: Vec<i32> = Vec::new();
     for sql in statements {
-        let Some(rows) = one_many(db, sql, parameter).await? else {
-            continue;
-        };
-        numbers.extend(rows);
+        numbers.extend(one_many(db, sql, parameter).await?);
     }
     numbers.sort_unstable();
     numbers.dedup();
@@ -345,7 +400,7 @@ async fn one_many(
     db: &impl ConnectionTrait,
     sql: &str,
     parameter: i32,
-) -> Result<Option<Vec<i32>>, DeleteError> {
+) -> Result<Vec<i32>, DeleteError> {
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -359,7 +414,7 @@ async fn one_many(
         let number: i32 = get(&row, "number")?;
         numbers.push(number);
     }
-    Ok(Some(numbers))
+    Ok(numbers)
 }
 
 #[cfg(test)]

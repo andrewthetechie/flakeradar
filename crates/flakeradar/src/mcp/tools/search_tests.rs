@@ -80,7 +80,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let args: SearchTestsArgs = parse(arguments)?;
         check_limit(args.limit)?;
         let query = checked_query(&args.query)?;
-        let scope = scope(&args.repo, args.project.as_deref())?;
+        let scope = scope(server, &args.repo, args.project.as_deref())?;
         let found = reads::search_tests(
             server.pool(),
             &scope,

@@ -64,9 +64,10 @@ pub(super) fn annotations() -> ToolAnnotations {
 pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolResult> {
     Box::pin(async move {
         let ListProjectsArgs { repo } = parse(arguments)?;
-        let scope = scope(&repo, None)?;
+        let scope = scope(server, &repo, None)?;
         let name = scope.repo().unwrap_or_default();
-        for found in reads::list_repos(server.pool()).await? {
+        let list_scope = reads::Scope::for_access(server.caller().scope.clone());
+        for found in reads::list_repos(server.pool(), &list_scope).await? {
             if found.name == name {
                 return ToolAnswer::shaped(LISTS, &found.projects);
             }

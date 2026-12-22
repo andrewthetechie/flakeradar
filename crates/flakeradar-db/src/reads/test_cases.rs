@@ -17,10 +17,12 @@ use sea_orm::{ConnectionTrait, QueryResult, Value};
 use crate::entity::{entity, impact_since, row_prefix, test_out};
 use crate::error::DbError;
 use crate::score_history;
-use crate::sql::{Binds, get, id, one, placeholder_list, rows, score};
+use crate::sql::{Binds, get, id, one, rows, score};
 
 use super::board::{read_items, score_order};
-use super::{EXECUTION_WITH_RUN, ReadSettings, Scope, apply_scope, execution_out, score_point};
+use super::{
+    EXECUTION_WITH_RUN, ReadSettings, Scope, apply_access, apply_scope, execution_out, score_point,
+};
 
 /// One Test's detail page.
 ///
@@ -29,11 +31,12 @@ use super::{EXECUTION_WITH_RUN, ReadSettings, Scope, apply_scope, execution_out,
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn get_test(
     db: &impl ConnectionTrait,
+    query_scope: &Scope,
     test_id: i64,
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let Some(row) = test_row(db, test_id, settings).await? else {
+    let Some(row) = test_row(db, query_scope, test_id, settings).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -49,12 +52,13 @@ pub async fn get_test(
     let (executions, ci_job_ids) = executions_out(db, stored_id, executions_limit).await?;
     // The stored name arrived normalized at intake, so a refusal here means the
     // row holds a name this version never wrote.
-    let link_scope =
-        Scope::for_repo(Some(test.repo.clone())).map_err(|error| DbError::UnusableStoredValue {
+    let link_scope = Scope::for_repo(Some(test.repo.clone()))
+        .map_err(|error| DbError::UnusableStoredValue {
             column: "name",
             what: "a lowercase owner/name",
             detail: error.to_string(),
-        })?;
+        })?
+        .with_access(query_scope.access().clone());
     let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
     let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
@@ -77,17 +81,22 @@ pub async fn get_test(
 /// The Test's header row: the shared entity columns plus its Repo's `root`.
 async fn test_row(
     db: &impl ConnectionTrait,
+    scope: &Scope,
     test_id: i64,
     settings: &ReadSettings,
 ) -> Result<Option<QueryResult>, DbError> {
+    let mut conditions = Binds::new();
+    apply_access(scope.access(), "r.name", &mut conditions);
+    let id_placeholder = conditions.bind(Value::from(test_id));
+    conditions.raw(format!("t.id = {id_placeholder}"));
     let mut prefix = row_prefix(
         EntityKind::Test,
         impact_since(settings),
         ", p.root AS project_root",
     );
-    let id_placeholder = prefix.bind(Value::from(test_id));
+    let filter = prefix.embed(conditions.into_fragment());
     let (sql, values) = prefix.into_parts();
-    one(db, format!("{sql}WHERE t.id = {id_placeholder}"), values).await
+    one(db, format!("{sql}{filter}"), values).await
 }
 
 /// The newest Executions of one Test and the `ci_job_id`s they ran under.
@@ -171,21 +180,25 @@ pub async fn test_job_links(
     if ci_job_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let wanted: Vec<String> = ci_job_ids.iter().cloned().collect();
-    let placeholders = placeholder_list(2, wanted.len());
+    let mut binds = Binds::new();
+    apply_access(scope.access(), "ro.name", &mut binds);
+    binds.eq("ro.name", Value::from(repo.to_owned()));
+    let placeholders: Vec<String> = ci_job_ids
+        .iter()
+        .map(|ci_job_id| binds.bind(Value::from(ci_job_id.clone())))
+        .collect();
+    binds.raw(format!("e.ci_job_id IN ({})", placeholders.join(", ")));
     let sql = format!(
         "SELECT DISTINCT j.id AS job_id, p.name AS pipeline, j.name AS name \
            FROM job_executions e \
            JOIN jobs j ON j.id = e.job_id \
            JOIN pipelines p ON p.id = j.pipeline_id \
-           JOIN repos ro ON ro.id = p.repo_id \
-          WHERE ro.name = $1 AND e.ci_job_id IN ({placeholders}) \
-          ORDER BY j.name, j.id"
+           JOIN repos ro ON ro.id = p.repo_id{} \
+          ORDER BY j.name, j.id",
+        binds.suffix()
     );
-    let mut values = vec![Value::from(repo.to_owned())];
-    values.extend(wanted.into_iter().map(Value::from));
     let mut links = Vec::new();
-    for row in rows(db, sql, values).await? {
+    for row in rows(db, sql, binds.into_values()).await? {
         links.push(TestJobLinkOut {
             job_id: id(get(&row, "job_id")?),
             pipeline: get(&row, "pipeline")?,
@@ -207,14 +220,23 @@ pub async fn test_job_links(
 /// Returns [`DbError::Database`] when the statement fails.
 pub async fn latest_failure(
     db: &impl ConnectionTrait,
+    scope: &Scope,
     test_id: i64,
 ) -> Result<Option<ExecutionOut>, DbError> {
+    let mut binds = Binds::new();
+    apply_access(scope.access(), "ro.name", &mut binds);
+    let id_placeholder = binds.bind(Value::from(test_id));
+    binds.raw(format!(
+        "e.test_case_id = {id_placeholder} AND e.status IN ('failed', 'error')"
+    ));
     let sql = format!(
         "{EXECUTION_WITH_RUN} \
-         WHERE e.test_case_id = $1 AND e.status IN ('failed', 'error') \
-         ORDER BY e.id DESC LIMIT 1"
+         JOIN projects p ON p.id = r.project_id \
+         JOIN repos ro ON ro.id = p.repo_id{} \
+         ORDER BY e.id DESC LIMIT 1",
+        binds.suffix()
     );
-    let Some(row) = one(db, sql, vec![Value::from(test_id)]).await? else {
+    let Some(row) = one(db, sql, binds.into_values()).await? else {
         return Ok(None);
     };
     Ok(Some(execution_out(&row)?))

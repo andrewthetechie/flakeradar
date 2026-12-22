@@ -114,7 +114,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         if let Some(days) = args.new_within_days {
             check_new_within_days(days)?;
         }
-        let scope = scope(&args.repo, args.project.as_deref())?;
+        let scope = scope(server, &args.repo, args.project.as_deref())?;
         // The tool offers `file` and `category` and nothing else, so the arms it
         // does not offer are the defaults of the Tests listing.
         let filters = EntityFilters::Test(TestListFilters {

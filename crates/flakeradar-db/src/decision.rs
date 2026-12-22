@@ -34,17 +34,21 @@
 
 use chrono::Duration;
 use flakeradar_core::{
+    auth::{AuditOutcome, Caller, Scope as AccessScope},
     dto::{AcknowledgeIn, JobOut, QuarantineIn, TestOut},
     model::EntityKind,
 };
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
-use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
+use sea_orm::{
+    ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
+};
 use serde::Serialize;
 
+use crate::audit::{self, AuditRecord};
 use crate::entity::{EntityOut, entity, entity_out, entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
-use crate::sql::Fragment;
+use crate::sql::{Fragment, get};
 
 /// Which of a human's two decisions a value carries: whose columns the write
 /// stores it in.
@@ -339,8 +343,19 @@ pub enum DecisionOut {
 /// for the decision — a quarantine named for a Job — before any statement runs,
 /// so the refused pairing stores nothing. Returns [`DbError::Database`] when a
 /// statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the write names the Access Scope, Caller, IP, target, decision and read settings"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the transactional write names every check, statement and Audit entry in order"
+)]
 pub async fn set_decision(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
     kind: EntityKind,
     entity_id: i64,
     decision: Decision,
@@ -348,7 +363,31 @@ pub async fn set_decision(
 ) -> Result<Option<DecisionOut>, DbError> {
     let table = entity(kind).table;
     let which = decision.kind();
-    let values = decision.values(settings.clock.now());
+    let action = match (&decision, kind) {
+        (Decision::SetQuarantine { .. }, _) => "test.quarantine",
+        (
+            Decision::Clear {
+                kind: DecisionKind::Quarantine,
+            },
+            _,
+        ) => "test.unquarantine",
+        (Decision::SetAcknowledge { .. }, EntityKind::Test) => "test.acknowledge",
+        (Decision::SetAcknowledge { .. }, EntityKind::Job) => "job.acknowledge",
+        (
+            Decision::Clear {
+                kind: DecisionKind::Acknowledge,
+            },
+            EntityKind::Test,
+        ) => "test.unacknowledge",
+        (
+            Decision::Clear {
+                kind: DecisionKind::Acknowledge,
+            },
+            EntityKind::Job,
+        ) => "job.unacknowledge",
+    };
+    let now = settings.clock.now();
+    let values = decision.values(now);
     // Both refusals of a pairing the descriptor does not state — no columns at
     // all, or not one column per stored value — arrive here, before the first
     // statement, so a refused write stores nothing.
@@ -358,9 +397,31 @@ pub async fn set_decision(
             entity: table,
             decision: which.as_str(),
         })?;
-    // A decision for a row that is gone answers `None`: this read is what states
-    // whether there is a row to store a decision for.
-    if entity_row(db, kind, entity_id, settings).await?.is_none() {
+    let transaction = db.begin().await?;
+    // A decision for a row that is gone or outside the Access Scope answers
+    // `None`: this read is what states whether there is a row to store it for.
+    let Some(row) = entity_row(&transaction, kind, entity_id, settings).await? else {
+        transaction.rollback().await?;
+        return Ok(None);
+    };
+    let repo: String = get(&row, "repo_name")?;
+    if !access.contains(&repo) {
+        transaction.rollback().await?;
+        let target = entity_id.to_string();
+        let _ = audit::record(
+            db,
+            AuditRecord {
+                caller,
+                ip,
+                action,
+                repo: Some(&repo),
+                target: Some(&target),
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: now,
+            },
+        )
+        .await;
         return Ok(None);
     }
     // One bind holder for the statement: the id first, so the `SET` placeholders
@@ -377,19 +438,38 @@ pub async fn set_decision(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("UPDATE {table} SET {set} WHERE id = {id}");
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        binds.values().to_vec(),
-    ))
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            binds.values().to_vec(),
+        ))
+        .await?;
+    let target = entity_id.to_string();
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller,
+            ip,
+            action,
+            repo: Some(&repo),
+            target: Some(&target),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
     .await?;
-    let Some(row) = entity_row(db, kind, entity_id, settings).await? else {
+    let Some(row) = entity_row(&transaction, kind, entity_id, settings).await? else {
+        transaction.commit().await?;
         return Ok(None);
     };
-    Ok(Some(match entity_out(&row, kind, settings)? {
+    let out = match entity_out(&row, kind, settings)? {
         EntityOut::Test(test) => DecisionOut::Test(test),
         EntityOut::Job(job) => DecisionOut::Job(job),
-    }))
+    };
+    transaction.commit().await?;
+    Ok(Some(out))
 }
 
 /// Clears every decision of one kind whose human-set expiry has passed, all in

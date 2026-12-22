@@ -177,6 +177,15 @@ pub fn bigint_array(ids: &[i64]) -> Value {
     )
 }
 
+/// `names` as one `TEXT[]` bind, for a statement that scopes by Repo names.
+#[must_use]
+pub fn text_array(names: &[String]) -> Value {
+    Value::Array(
+        sea_orm::sea_query::ArrayType::String,
+        Some(Box::new(names.iter().cloned().map(Value::from).collect())),
+    )
+}
+
 /// The `$n` placeholders from `start`, one per bind: `$3, $4, $5`.
 #[must_use]
 pub fn placeholder_list(start: usize, count: usize) -> String {

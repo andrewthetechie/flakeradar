@@ -20,6 +20,7 @@ use super::{
 /// documentation tests compare themselves against.
 const VARIABLES: &[&str] = &[
     "API_TOKEN",
+    "AUDIT_RETENTION_DAYS",
     "BROKEN_STREAK",
     "CORS_ORIGINS",
     "DATABASE_URL",
@@ -52,6 +53,7 @@ const VARIABLES: &[&str] = &[
     "SCORE_DECAY",
     "SCORE_HISTORY_RETENTION_DAYS",
     "SCORE_WINDOW",
+    "TRUSTED_PROXIES",
     "WEBHOOK_FORMAT",
     "WEBHOOK_URLS",
     "WORKER_POLL_SECONDS",
@@ -142,6 +144,8 @@ fn every_setting_defaults_to_the_documented_value() {
     assert!(!settings.github_close_fixed);
     assert_eq!(settings.github_reopen_days, 30);
     assert_eq!(settings.public_url, "");
+    assert_eq!(settings.trusted_proxies, "");
+    assert_eq!(settings.audit_retention_days, 90);
     assert_eq!(settings.flake_threshold, 0.30);
     assert_eq!(settings.recover_threshold, 0.20);
     assert_eq!(settings.infra_fail_share, 0.8);
@@ -183,6 +187,8 @@ fn every_setting_can_be_set_from_its_variable() {
         ("FLAKERADAR_GITHUB_CLOSE_FIXED", "true"),
         ("FLAKERADAR_GITHUB_REOPEN_DAYS", "7"),
         ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8"),
+        ("FLAKERADAR_AUDIT_RETENTION_DAYS", "30"),
         ("FLAKERADAR_FLAKE_THRESHOLD", "0.5"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "0.1"),
         ("FLAKERADAR_INFRA_FAIL_SHARE", "0.9"),
@@ -234,6 +240,8 @@ fn every_setting_can_be_set_from_its_variable() {
     assert!(settings.github_close_fixed);
     assert_eq!(settings.github_reopen_days, 7);
     assert_eq!(settings.public_url, "https://flake.example.com");
+    assert_eq!(settings.trusted_proxies, "127.0.0.1,10.0.0.0/8");
+    assert_eq!(settings.audit_retention_days, 30);
     assert_eq!(settings.flake_threshold, 0.5);
     assert_eq!(settings.recover_threshold, 0.1);
     assert_eq!(settings.infra_fail_share, 0.9);
@@ -398,6 +406,22 @@ fn a_document_that_omits_a_variable_names_it_and_the_file() {
         report.contains("docs/configuration.md"),
         "the report names the file: {report}"
     );
+}
+
+#[test]
+fn a_trusted_proxy_must_be_an_ip_address_or_cidr_range() {
+    for value in ["not-an-ip", "10.0.0.0/33", "1.2.3.4 extra"] {
+        let error = Settings::from_map(&map(&[("FLAKERADAR_TRUSTED_PROXIES", value)]))
+            .expect_err("an invalid trusted proxy is refused");
+        assert!(matches!(error, SettingsError::OutOfRange { .. }));
+        assert!(error.to_string().contains("TRUSTED_PROXIES"), "{error}");
+    }
+    let settings = Settings::from_map(&map(&[(
+        "FLAKERADAR_TRUSTED_PROXIES",
+        "127.0.0.1, 10.0.0.0/8, ,::1",
+    )]))
+    .expect("valid proxies");
+    assert_eq!(settings.trusted_proxy_nets().len(), 3);
 }
 
 #[test]

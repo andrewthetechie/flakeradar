@@ -76,8 +76,16 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
     Box::pin(async move {
         let args: UnlinkIssueArgs = parse(arguments)?;
         let (kind, id) = one_target(args.test_id, args.job_id)?;
-        let linked =
-            issue_links::unlink_issue(server.pool(), kind, id, &server.read_settings()).await?;
+        let linked = issue_links::unlink_issue(
+            server.pool(),
+            &server.caller().scope,
+            server.caller(),
+            server.client_ip(),
+            kind,
+            id,
+            &server.read_settings(),
+        )
+        .await?;
         ToolAnswer::shaped(LISTS, &linked)
     })
 }

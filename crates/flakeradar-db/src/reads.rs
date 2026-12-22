@@ -17,8 +17,9 @@
 
 use chrono::NaiveDate;
 use flakeradar_core::{
-    defaults, dto::ExecutionOut, dto::ScorePointOut, identity::IdentityError,
-    identity::normalize_project, identity::normalize_repo, model::EntityKind,
+    auth::Scope as AccessScope, defaults, dto::ExecutionOut, dto::ScorePointOut,
+    identity::IdentityError, identity::normalize_project, identity::normalize_repo,
+    model::EntityKind,
 };
 use sea_orm::{QueryResult, Value};
 
@@ -26,7 +27,7 @@ use crate::clock::SharedClock;
 use crate::entity::{Entity, stored_category};
 use crate::error::DbError;
 use crate::score_history;
-use crate::sql::{Binds, Fragment, ci_run_id, execution_status, get, timestamp};
+use crate::sql::{Binds, Fragment, ci_run_id, execution_status, get, text_array, timestamp};
 
 mod board;
 mod ci_runs;
@@ -187,6 +188,7 @@ impl ReadSettings {
 pub struct Scope {
     repo: Option<String>,
     project: Option<String>,
+    access: AccessScope,
 }
 
 impl Scope {
@@ -213,7 +215,11 @@ impl Scope {
         if project.is_some() && repo.is_none() {
             return Err(ScopeError::ProjectWithoutRepo);
         }
-        Ok(Self { repo, project })
+        Ok(Self {
+            repo,
+            project,
+            access: AccessScope::All,
+        })
     }
 
     /// A scope that names a Repo and never a Project, which is the shape every
@@ -237,6 +243,30 @@ impl Scope {
     #[must_use]
     pub fn project(&self) -> Option<&str> {
         self.project.as_deref()
+    }
+
+    /// A query scope carrying only an Access Scope and no Repo or Project
+    /// filter, for reads that name a row by id.
+    #[must_use]
+    pub fn for_access(access: AccessScope) -> Self {
+        Self {
+            repo: None,
+            project: None,
+            access,
+        }
+    }
+
+    /// Replaces the Access Scope this query enforces.
+    #[must_use]
+    pub fn with_access(mut self, access: AccessScope) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// The Access Scope every query built from this value enforces.
+    #[must_use]
+    pub fn access(&self) -> &AccessScope {
+        &self.access
     }
 }
 
@@ -278,11 +308,28 @@ fn scope_conditions(scope: &Scope, repo_column: &str, project_column: &str, filt
     }
 }
 
+/// Adds the Caller's Access Scope filter against `repo_column`.
+///
+/// An all-Repos Scope adds nothing. A named Scope binds its normalized names as
+/// one `TEXT[]`, and an empty named Scope adds `FALSE` so it sees nothing.
+pub(crate) fn apply_access(access: &AccessScope, repo_column: &str, filter: &mut Binds) {
+    match access {
+        AccessScope::All => {}
+        AccessScope::Repos(names) if names.is_empty() => filter.raw("FALSE"),
+        AccessScope::Repos(names) => {
+            let list: Vec<String> = names.iter().cloned().collect();
+            let placeholder = filter.bind(text_array(&list));
+            filter.raw(format!("{repo_column} = ANY({placeholder})"));
+        }
+    }
+}
+
 /// Adds the Scope's conditions for one entity, naming the columns its descriptor
 /// holds: the Repo always, and the Project only when the entity's statements have
 /// a Project column to bind. A Jobs statement names none, because its `p` is the
 /// pipelines table.
 pub(crate) fn apply_scope(scope: &Scope, descriptor: &Entity, filter: &mut Binds) {
+    apply_access(&scope.access, descriptor.scope_repo, filter);
     if let Some(repo) = scope.repo() {
         filter.eq(descriptor.scope_repo, Value::from(repo.to_owned()));
     }

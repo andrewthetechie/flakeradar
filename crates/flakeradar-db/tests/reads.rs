@@ -340,10 +340,14 @@ async fn latest_failure_is_the_newest_failing_execution() {
     let project = make_project().create(&db).await;
     let test = make_test_case(&project).create(&db).await;
     assert!(
-        latest_failure(db.connection(), i64::from(test.id))
-            .await
-            .expect("the lookup")
-            .is_none()
+        latest_failure(
+            db.connection(),
+            &Scope::for_access(flakeradar_core::auth::Scope::all()),
+            i64::from(test.id)
+        )
+        .await
+        .expect("the lookup")
+        .is_none()
     );
     let run = make_run(&project).create(&db).await;
     make_execution(&test, &run)
@@ -357,10 +361,14 @@ async fn latest_failure_is_the_newest_failing_execution() {
         .create(&db)
         .await;
     make_execution(&test, &run).create(&db).await;
-    let failure = latest_failure(db.connection(), i64::from(test.id))
-        .await
-        .expect("the lookup")
-        .expect("a failure");
+    let failure = latest_failure(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(test.id),
+    )
+    .await
+    .expect("the lookup")
+    .expect("a failure");
     assert_eq!(failure.message, "second");
 }
 
@@ -868,10 +876,16 @@ async fn the_impact_window_counts_runs_branches_and_time_lost() {
 
     // The detail and the search answer the same three values: every select that
     // feeds the mapper carries the impact rule.
-    let detail = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect("the detail")
-        .expect("the Test has a detail");
+    let detail = get_test(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the detail")
+    .expect("the Test has a detail");
     assert_eq!(detail.test.impacted_runs, 2);
     assert_eq!(detail.test.impacted_branches, 2);
     assert_eq!(detail.test.time_lost_seconds, 5.0);
@@ -988,10 +1002,16 @@ async fn the_impact_window_counts_unexplained_job_failures() {
     assert_eq!(listed.items[0].time_lost_seconds, 100.0);
 
     // The Job's detail answer carries the same three values.
-    let detail = flakeradar_db::reads::get_job(db.connection(), i64::from(job.id), &settings(), 60)
-        .await
-        .expect("the detail")
-        .expect("the Job has a detail");
+    let detail = flakeradar_db::reads::get_job(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(job.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the detail")
+    .expect("the Job has a detail");
     assert_eq!(detail.job.impacted_runs, 4);
     assert_eq!(detail.job.impacted_branches, 1);
     assert_eq!(detail.job.time_lost_seconds, 100.0);
@@ -1485,9 +1505,15 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         .expect("the job summary still answers");
     assert_eq!(jobs.total_jobs, 1);
     // A read that does name one now fails, so the rename really bit.
-    let _ = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect_err("a renamed table makes the detail read fail");
+    let _ = get_test(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect_err("a renamed table makes the detail read fail");
 }
 
 #[tokio::test]
@@ -1515,16 +1541,28 @@ async fn a_summary_ignores_a_category_the_enum_does_not_know() {
 async fn an_unknown_test_has_no_detail() {
     let db = TestDb::new().await.expect("a test database");
     assert!(
-        get_test(db.connection(), 9999, &settings(), 60)
-            .await
-            .expect("the lookup")
-            .is_none()
+        get_test(
+            db.connection(),
+            &Scope::for_access(flakeradar_core::auth::Scope::all()),
+            9999,
+            &settings(),
+            60
+        )
+        .await
+        .expect("the lookup")
+        .is_none()
     );
     assert!(
-        flakeradar_db::reads::get_job(db.connection(), 9999, &settings(), 60)
-            .await
-            .expect("the lookup")
-            .is_none()
+        flakeradar_db::reads::get_job(
+            db.connection(),
+            &Scope::for_access(flakeradar_core::auth::Scope::all()),
+            9999,
+            &settings(),
+            60
+        )
+        .await
+        .expect("the lookup")
+        .is_none()
     );
 }
 
@@ -1541,9 +1579,15 @@ async fn a_stored_repo_name_the_identity_rule_refuses_is_reported() {
         .create(&db)
         .await;
 
-    let refused = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect_err("the stored Repo name is not a lowercase owner/name");
+    let refused = get_test(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect_err("the stored Repo name is not a lowercase owner/name");
 
     assert!(
         matches!(
@@ -1566,10 +1610,16 @@ async fn an_execution_with_no_ci_job_id_names_no_job() {
     let run = make_run(&project).ci_job_id("").create(&db).await;
     let test = make_test_case(&project).name("no_job").create(&db).await;
     make_execution(&test, &run).create(&db).await;
-    let detail = get_test(db.connection(), i64::from(test.id), &settings(), 60)
-        .await
-        .expect("the detail")
-        .expect("the Test has a detail");
+    let detail = get_test(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(test.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the detail")
+    .expect("the Test has a detail");
     assert_eq!(detail.executions.len(), 1, "the Execution is listed");
     assert!(
         detail.jobs.is_empty(),
@@ -1639,11 +1689,16 @@ async fn a_skipped_job_execution_has_the_skipped_outcome() {
         .ci_job_id("J-S")
         .create(&db)
         .await;
-    let history =
-        flakeradar_db::reads::get_job(db.connection(), i64::from(job.id), &settings(), 60)
-            .await
-            .expect("the history")
-            .expect("a Job");
+    let history = flakeradar_db::reads::get_job(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(job.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the history")
+    .expect("a Job");
     assert_eq!(
         history.executions[0].outcome,
         flakeradar_core::model::JobOutcome::Skipped
@@ -1672,9 +1727,14 @@ async fn runner_statistics_break_ties_by_labels_then_name() {
             .create(&db)
             .await;
     }
-    let stats = flakeradar_db::reads::runner_stats(db.connection(), job.id, 50)
-        .await
-        .expect("the statistics");
+    let stats = flakeradar_db::reads::runner_stats(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        job.id,
+        50,
+    )
+    .await
+    .expect("the statistics");
     assert_eq!(stats.len(), 3);
     // Worst rate first, then the execution count, then the label set, then the name.
     assert_eq!(stats[0].labels, ["gamma"]);
@@ -1727,10 +1787,16 @@ async fn a_tests_tier_reads_the_stored_flaky_state() {
         .flaky_since(Some(FIXTURE_INSTANT.fixed_offset()))
         .create(&db)
         .await;
-    let detail = get_test(db.connection(), i64::from(flaky.id), &settings(), 60)
-        .await
-        .expect("the lookup")
-        .expect("the Test");
+    let detail = get_test(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(flaky.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the lookup")
+    .expect("the Test");
     assert_eq!(detail.test.tier, Tier::Flaky);
     // Above the Flake threshold, but not flaky while nothing is stored.
     let suspect = make_test_case(&project)
@@ -1739,10 +1805,16 @@ async fn a_tests_tier_reads_the_stored_flaky_state() {
         .flaky_since(None)
         .create(&db)
         .await;
-    let detail = get_test(db.connection(), i64::from(suspect.id), &settings(), 60)
-        .await
-        .expect("the lookup")
-        .expect("the Test");
+    let detail = get_test(
+        db.connection(),
+        &Scope::for_access(flakeradar_core::auth::Scope::all()),
+        i64::from(suspect.id),
+        &settings(),
+        60,
+    )
+    .await
+    .expect("the lookup")
+    .expect("the Test");
     assert_eq!(detail.test.tier, Tier::Suspect);
 }
 

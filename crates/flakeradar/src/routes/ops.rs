@@ -22,7 +22,9 @@ use serde::Serialize;
 use utoipa::ToSchema;
 
 use crate::app::AppState;
+use crate::caller::Auth;
 use crate::error::ApiResult;
+use flakeradar_db::audit;
 
 /// The media type of the Prometheus text exposition format, version 0.0.4.
 pub const PROMETHEUS_MEDIA_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -101,13 +103,26 @@ pub async fn ready(State(state): State<AppState>) -> ApiResult<Response> {
     tag = "ops",
     responses((status = 200, body = String, content_type = "text/plain"), (status = 503, description = "The database does not answer"))
 )]
-pub async fn metrics(State(state): State<AppState>) -> Response {
+pub async fn metrics(State(state): State<AppState>, auth: Auth) -> Response {
+    if let Err(error) = auth.require_all_repos_for(&state, "read.metrics").await {
+        return error.into_response();
+    }
     match collect(state.pool()).await {
-        Ok(snapshot) => (
-            [(header::CONTENT_TYPE, PROMETHEUS_MEDIA_TYPE)],
-            render(&snapshot),
-        )
-            .into_response(),
+        Ok(snapshot) => {
+            audit::record_read(
+                state.pool(),
+                &auth.caller,
+                None,
+                "read.metrics",
+                state.clock().now(),
+            )
+            .await;
+            (
+                [(header::CONTENT_TYPE, PROMETHEUS_MEDIA_TYPE)],
+                render(&snapshot),
+            )
+                .into_response()
+        }
         Err(error) => {
             // The empty body keeps a scrape failing rather than reporting zeros, and
             // the error is the only thing that says why the scrape failed.

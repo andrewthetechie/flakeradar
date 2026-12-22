@@ -16,6 +16,7 @@ use axum::Json;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use flakeradar_core::dto::ValidationIssue;
+use flakeradar_db::auth::AuthError;
 use flakeradar_db::issue_links::IssueLinkError;
 use flakeradar_db::{DbError, DeleteError, issue_links::LinkError, reads::ReadError};
 use serde::Serialize;
@@ -207,7 +208,31 @@ impl From<ApiError> for RouteError {
 
 impl From<DbError> for RouteError {
     fn from(error: DbError) -> Self {
-        Self::Internal(error)
+        match error {
+            DbError::OutOfScope { detail } => {
+                Self::Rejected(ApiError::new(StatusCode::FORBIDDEN, detail))
+            }
+            other => Self::Internal(other),
+        }
+    }
+}
+
+impl From<AuthError> for RouteError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Database(error) => Self::from(error),
+            AuthError::Password(error) => Self::Rejected(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error.to_string(),
+            )),
+            AuthError::Invalid(detail) => {
+                Self::Rejected(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, detail))
+            }
+            AuthError::NotFound(detail) => Self::NotFound(detail),
+            AuthError::Conflict(detail) => {
+                Self::Rejected(ApiError::new(StatusCode::CONFLICT, detail))
+            }
+        }
     }
 }
 

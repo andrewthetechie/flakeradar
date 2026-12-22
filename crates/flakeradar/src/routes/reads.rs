@@ -47,10 +47,12 @@ use serde_json::Value as JsonValue;
 
 use crate::app::AppState;
 use crate::args;
+use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, query_loc};
 use crate::middleware::require_token;
 use crate::routes::{JobPath, TestPath};
+use flakeradar_db::audit;
 
 /// The dashboard's read routes.
 ///
@@ -241,9 +243,16 @@ impl Validate for ScopeQuery {
     }
 }
 
-/// Builds the Scope a query names, normalizing both names.
-fn scope_of(repo: Option<&str>, project: Option<&str>) -> RouteResult<Scope> {
-    args::scope(repo, project).map_err(|refusal| detail_error(refusal.to_string()).into())
+/// Builds the Scope a query names, normalizing both names and carrying the
+/// Caller's Access Scope.
+fn scope_of(
+    access: &flakeradar_core::auth::Scope,
+    repo: Option<&str>,
+    project: Option<&str>,
+) -> RouteResult<Scope> {
+    args::scope(repo, project)
+        .map(|scope| scope.with_access(access.clone()))
+        .map_err(|refusal| detail_error(refusal.to_string()).into())
 }
 
 /// The query parameters of `GET /api/tests`.
@@ -473,8 +482,18 @@ impl Validate for QuarantineQuery {
     tag = "reads",
     responses((status = 200, body = Vec<RepoOut>))
 )]
-pub async fn repos(State(state): State<AppState>) -> RouteResult<Json<Vec<RepoOut>>> {
-    Ok(Json(list_repos(state.pool()).await?))
+pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Json<Vec<RepoOut>>> {
+    let query_scope = Scope::for_access(auth.caller.scope.clone());
+    let repos = list_repos(state.pool(), &query_scope).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        None,
+        "read.repos",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(repos))
 }
 
 /// The Tests leaderboard.
@@ -507,18 +526,30 @@ pub async fn repos(State(state): State<AppState>) -> RouteResult<Json<Vec<RepoOu
 )]
 pub async fn tests(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<TestsQuery>,
 ) -> RouteResult<Json<ListingPage>> {
-    let scope = scope_of(query.repo.as_deref(), query.project.as_deref())?;
+    let scope = scope_of(
+        &auth.caller.scope,
+        query.repo.as_deref(),
+        query.project.as_deref(),
+    )?;
     let (filters, options) = query.parts();
     let listing = Listing {
         scope,
         options,
         filters,
     };
-    Ok(Json(
-        list(state.pool(), &listing, &read_settings(&state)).await?,
-    ))
+    let page = list(state.pool(), &listing, &read_settings(&state)).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        query.repo.as_deref(),
+        "read.tests",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(page))
 }
 
 /// The dashboard's headline counts.
@@ -538,12 +569,24 @@ pub async fn tests(
 )]
 pub async fn test_summary(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<ScopeQuery>,
 ) -> RouteResult<Json<SummaryOut>> {
-    let scope = scope_of(query.repo.as_deref(), query.project.as_deref())?;
-    Ok(Json(
-        summary(state.pool(), &scope, &read_settings(&state)).await?,
-    ))
+    let scope = scope_of(
+        &auth.caller.scope,
+        query.repo.as_deref(),
+        query.project.as_deref(),
+    )?;
+    let out = summary(state.pool(), &scope, &read_settings(&state)).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        query.repo.as_deref(),
+        "read.summary",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(out))
 }
 
 /// One Test's detail page.
@@ -567,18 +610,31 @@ pub async fn test_summary(
 )]
 pub async fn test_history(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<TestPath>,
     ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> RouteResult<Json<HistoryOut>> {
+    let query_scope = Scope::for_access(auth.caller.scope.clone());
     let history = get_test(
         state.pool(),
+        &query_scope,
         path.test_id,
         &read_settings(&state),
         query.executions_limit(),
     )
     .await?;
     match history {
-        Some(history) => Ok(Json(history)),
+        Some(history) => {
+            audit::record_read(
+                state.pool(),
+                &auth.caller,
+                Some(&history.test.repo),
+                "read.tests",
+                state.clock().now(),
+            )
+            .await;
+            Ok(Json(history))
+        }
         None => Err(RouteError::NotFound("Test not found".to_owned())),
     }
 }
@@ -603,11 +659,29 @@ pub async fn test_history(
 )]
 pub async fn quarantine_test(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<TestPath>,
     ApiJson(body): ApiJson<QuarantineIn>,
 ) -> RouteResult<Json<DecisionOut>> {
+    auth.require_human_write_for(
+        &state,
+        "test.quarantine",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
+    auth.require_write_level_for(
+        &state,
+        "test.quarantine",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
     let stored = decision::set_decision(
         state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
         EntityKind::Test,
         path.test_id,
         decision::decision(body),
@@ -640,11 +714,27 @@ pub async fn quarantine_test(
 )]
 pub async fn acknowledge_test(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<TestPath>,
     ApiJson(body): ApiJson<AcknowledgeIn>,
 ) -> RouteResult<Json<DecisionOut>> {
+    auth.require_human_write_for(
+        &state,
+        "test.acknowledge",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
+    auth.require_write_level_for(
+        &state,
+        "test.acknowledge",
+        None,
+        Some(&path.test_id.to_string()),
+    )
+    .await?;
     write_acknowledge(
         &state,
+        &auth,
         EntityKind::Test,
         path.test_id,
         body,
@@ -661,6 +751,7 @@ pub async fn acknowledge_test(
 /// entity descriptor's.
 async fn write_acknowledge(
     state: &AppState,
+    auth: &Auth,
     kind: EntityKind,
     id: i64,
     body: AcknowledgeIn,
@@ -668,6 +759,9 @@ async fn write_acknowledge(
 ) -> RouteResult<Json<DecisionOut>> {
     let stored = decision::set_decision(
         state.pool(),
+        &auth.caller.scope,
+        &auth.caller,
+        auth.client_ip.as_deref(),
         kind,
         id,
         decision::decision(body),
@@ -699,17 +793,26 @@ async fn write_acknowledge(
 )]
 pub async fn quarantine(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<QuarantineQuery>,
 ) -> RouteResult<Json<Vec<QuarantineItem>>> {
     // This door spells its own `default` Project: an omitted or blank `?project=`
     // means that one Project, not the whole Repo a `None` would name.
     let scope = scope_of(
+        &auth.caller.scope,
         Some(&query.repo),
         Some(query.project.as_deref().unwrap_or(DEFAULT_PROJECT)),
     )?;
-    Ok(Json(
-        quarantine::quarantine_list(state.pool(), &scope).await?,
-    ))
+    let items = quarantine::quarantine_list(state.pool(), &scope).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        Some(&query.repo),
+        "read.quarantine",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(items))
 }
 
 /// The Jobs leaderboard.
@@ -742,20 +845,28 @@ pub async fn quarantine(
 )]
 pub async fn jobs(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<JobsQuery>,
 ) -> RouteResult<Json<ListingPage>> {
     let (filters, options) = query.parts();
     // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
     // scope: with no Project named, the scope names nothing this read cannot bind.
-    let scope = scope_of(query.repo.as_deref(), None)?;
+    let scope = scope_of(&auth.caller.scope, query.repo.as_deref(), None)?;
     let listing = Listing {
         scope,
         options,
         filters,
     };
-    Ok(Json(
-        list(state.pool(), &listing, &read_settings(&state)).await?,
-    ))
+    let page = list(state.pool(), &listing, &read_settings(&state)).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        query.repo.as_deref(),
+        "read.jobs",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(page))
 }
 
 /// The Jobs dashboard's headline counts.
@@ -772,14 +883,22 @@ pub async fn jobs(
 )]
 pub async fn jobs_summary(
     State(state): State<AppState>,
+    auth: Auth,
     ApiQuery(query): ApiQuery<ScopeQuery>,
 ) -> RouteResult<Json<JobSummaryOut>> {
     // Repo only, exactly as today: this read takes no Project, so a stray
     // `?project=` stays ignored rather than starting to answer a 422.
-    let scope = scope_of(query.repo.as_deref(), None)?;
-    Ok(Json(
-        job_summary(state.pool(), &scope, &read_settings(&state)).await?,
-    ))
+    let scope = scope_of(&auth.caller.scope, query.repo.as_deref(), None)?;
+    let out = job_summary(state.pool(), &scope, &read_settings(&state)).await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        query.repo.as_deref(),
+        "read.summary",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(out))
 }
 
 /// One Job's detail page.
@@ -803,18 +922,31 @@ pub async fn jobs_summary(
 )]
 pub async fn job_history(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<JobPath>,
     ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> RouteResult<Json<JobHistoryOut>> {
+    let query_scope = Scope::for_access(auth.caller.scope.clone());
     let history = get_job(
         state.pool(),
+        &query_scope,
         path.job_id,
         &read_settings(&state),
         query.executions_limit(),
     )
     .await?;
     match history {
-        Some(history) => Ok(Json(history)),
+        Some(history) => {
+            audit::record_read(
+                state.pool(),
+                &auth.caller,
+                Some(&history.job.repo),
+                "read.jobs",
+                state.clock().now(),
+            )
+            .await;
+            Ok(Json(history))
+        }
         None => Err(RouteError::NotFound("Job not found".to_owned())),
     }
 }
@@ -839,10 +971,33 @@ pub async fn job_history(
 )]
 pub async fn acknowledge_job(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<JobPath>,
     ApiJson(body): ApiJson<AcknowledgeIn>,
 ) -> RouteResult<Json<DecisionOut>> {
-    write_acknowledge(&state, EntityKind::Job, path.job_id, body, "Job not found").await
+    auth.require_human_write_for(
+        &state,
+        "job.acknowledge",
+        None,
+        Some(&path.job_id.to_string()),
+    )
+    .await?;
+    auth.require_write_level_for(
+        &state,
+        "job.acknowledge",
+        None,
+        Some(&path.job_id.to_string()),
+    )
+    .await?;
+    write_acknowledge(
+        &state,
+        &auth,
+        EntityKind::Job,
+        path.job_id,
+        body,
+        "Job not found",
+    )
+    .await
 }
 
 /// The failing Tests and failed Jobs of one CI run attempt.
@@ -867,6 +1022,7 @@ pub async fn acknowledge_job(
 )]
 pub async fn ci_run(
     State(state): State<AppState>,
+    auth: Auth,
     ApiPath(path): ApiPath<CiRunPath>,
     ApiQuery(query): ApiQuery<CiRunFailuresQuery>,
 ) -> RouteResult<Json<CiRunFailuresOut>> {
@@ -891,16 +1047,23 @@ pub async fn ci_run(
             .into(),
         );
     };
-    let scope = scope_of(Some(&query.repo), None)?;
-    Ok(Json(
-        ci_run_failures(
-            state.pool(),
-            &scope,
-            &ci_run_id,
-            query.ci_run_attempt,
-            &read_settings(&state),
-            FAILURES_LIMIT,
-        )
-        .await?,
-    ))
+    let scope = scope_of(&auth.caller.scope, Some(&query.repo), None)?;
+    let out = ci_run_failures(
+        state.pool(),
+        &scope,
+        &ci_run_id,
+        query.ci_run_attempt,
+        &read_settings(&state),
+        FAILURES_LIMIT,
+    )
+    .await?;
+    audit::record_read(
+        state.pool(),
+        &auth.caller,
+        Some(&query.repo),
+        "read.ci_runs",
+        state.clock().now(),
+    )
+    .await;
+    Ok(Json(out))
 }

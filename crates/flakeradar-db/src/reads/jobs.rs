@@ -31,7 +31,8 @@ use crate::sql::{
 use super::board::{RunnerCounts, headline_counts, new_flaky_count, read_items, window_sums};
 use super::test_cases::{find_ids, search};
 use super::{
-    EXPLAINED_TESTS_MAX, RUNNER_STATS_LIMIT, ReadSettings, Scope, apply_scope, score_point,
+    EXPLAINED_TESTS_MAX, RUNNER_STATS_LIMIT, ReadSettings, Scope, apply_access, apply_scope,
+    score_point,
 };
 
 /// One Job's detail page.
@@ -41,14 +42,19 @@ use super::{
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn get_job(
     db: &impl ConnectionTrait,
+    query_scope: &Scope,
     job_id: i64,
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<JobHistoryOut>, DbError> {
+    let mut conditions = Binds::new();
+    apply_access(query_scope.access(), "r.name", &mut conditions);
+    let id_placeholder = conditions.bind(Value::from(job_id));
+    conditions.raw(format!("j.id = {id_placeholder}"));
     let mut prefix = row_prefix(EntityKind::Job, impact_since(settings), "");
-    let id_placeholder = prefix.bind(Value::from(job_id));
+    let filter = prefix.embed(conditions.into_fragment());
     let (sql, values) = prefix.into_parts();
-    let Some(row) = one(db, format!("{sql}WHERE j.id = {id_placeholder}"), values).await? else {
+    let Some(row) = one(db, format!("{sql}{filter}"), values).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -75,7 +81,7 @@ pub async fn get_job(
         .map(|row| get::<String>(row, "ci_job_id"))
         .collect::<Result<_, _>>()?;
     let explained = explained_ci_job_ids(db, repo_id, &ci_job_ids).await?;
-    let runners = runner_stats(db, stored_id, settings.score_window).await?;
+    let runners = runner_stats(db, query_scope, stored_id, settings.score_window).await?;
 
     let mut histories = job_executions_out(&exec_rows, &explained)?;
     if !histories.failed_ci_to_exec.is_empty() {
@@ -207,6 +213,10 @@ fn runner_labels(row: &QueryResult) -> Result<Vec<String>, DbError> {
 }
 
 /// The failing Tests that explain each failed Job execution, capped per execution.
+#[expect(
+    clippy::expect_used,
+    reason = "the SQL selects only the ci_job_ids the maps were built from"
+)]
 async fn explaining_tests(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -233,12 +243,12 @@ async fn explaining_tests(
         .collect();
     for row in rows(db, sql, values).await? {
         let ci_job_id: String = get(&row, "ci_job_id")?;
-        let Some(exec_id) = failed_ci_to_exec.get(&ci_job_id) else {
-            continue;
-        };
-        let Some(found) = by_exec.get_mut(exec_id) else {
-            continue;
-        };
+        let exec_id = failed_ci_to_exec
+            .get(&ci_job_id)
+            .expect("the SQL selected only requested ci_job_ids");
+        let found = by_exec
+            .get_mut(exec_id)
+            .expect("by_exec was built from failed_ci_to_exec values");
         if found.len() >= EXPLAINED_TESTS_MAX {
             continue;
         }
@@ -288,24 +298,34 @@ impl RunnerStat {
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn runner_stats(
     db: &impl ConnectionTrait,
+    scope: &Scope,
     job_id: i32,
     window: usize,
 ) -> Result<Vec<RunnerStatOut>, DbError> {
+    let mut binds = Binds::new();
+    let _ = binds.bind(int_array(&[job_id]));
+    let _ = binds.bind(Value::from(i32::try_from(window).unwrap_or(i32::MAX)));
+    apply_access(scope.access(), "repos.name", &mut binds);
+    let filter = binds.suffix();
+    let filter = filter.trim_start_matches(" WHERE ");
+    let extra = if filter.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {filter}")
+    };
     let sql = format!(
         "SELECT job_executions.runner_name, job_executions.runner_labels, \
                 job_executions.status, {} AS explained \
            FROM job_executions \
            JOIN jobs ON jobs.id = job_executions.job_id \
            JOIN pipelines ON pipelines.id = jobs.pipeline_id \
-          WHERE job_executions.id IN (SELECT w.id FROM ({}) AS w)",
+           JOIN repos ON repos.id = pipelines.repo_id \
+          WHERE job_executions.id IN (SELECT w.id FROM ({}) AS w){}",
         job_execution_explained_sql(),
-        job_window_ids_overall_sql()
+        job_window_ids_overall_sql(),
+        extra
     );
-    let values = vec![
-        int_array(&[job_id]),
-        Value::from(i32::try_from(window).unwrap_or(i32::MAX)),
-    ];
-    let rows = rows(db, sql, values).await?;
+    let rows = rows(db, sql, binds.into_values()).await?;
     let mut stats = tally_runners(&rows)?;
     rank_runners(&mut stats);
     Ok(stats

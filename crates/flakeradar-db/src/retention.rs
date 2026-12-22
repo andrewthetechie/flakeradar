@@ -25,6 +25,7 @@ use sea_orm::{
 };
 use tracing::info;
 
+use crate::audit;
 use crate::clock::MonotonicClock;
 use crate::decision::{self, DecisionKind};
 use crate::entities::{reports, test_executions, test_runs};
@@ -54,6 +55,8 @@ pub struct RetentionSettings {
     pub execution_days: i64,
     /// How many days a Score history row is kept.
     pub history_days: i64,
+    /// How many days Audit entries and daily read counts are kept.
+    pub audit_days: i64,
     /// How many rows one round deletes per table.
     pub batch: i64,
     /// How long one run may keep pruning before the next interval takes over.
@@ -67,6 +70,7 @@ impl Default for RetentionSettings {
             failed_report_days: defaults::FAILED_REPORT_RETENTION_DAYS,
             execution_days: defaults::EXECUTION_RETENTION_DAYS,
             history_days: defaults::SCORE_HISTORY_RETENTION_DAYS,
+            audit_days: defaults::AUDIT_RETENTION_DAYS,
             batch: defaults::PRUNE_BATCH,
             time_budget_seconds: defaults::PRUNE_TIME_BUDGET_SECONDS,
         }
@@ -99,6 +103,10 @@ pub struct PruneResult {
     /// A prune is not news, so these Notifications are never sent (ADR 0009);
     /// the count is the only record that a change was dropped at all.
     pub notifications_dropped: u64,
+    /// Audit log entries deleted.
+    pub audit_events: u64,
+    /// Daily read-count rows deleted.
+    pub audit_read_counts: u64,
 }
 
 impl PruneResult {
@@ -120,6 +128,8 @@ impl PruneResult {
         self.expired_quarantines += round.expired_quarantines;
         self.expired_acknowledgements += round.expired_acknowledgements;
         self.notifications_dropped += round.notifications_dropped;
+        self.audit_events += round.audit_events;
+        self.audit_read_counts += round.audit_read_counts;
     }
 
     /// Whether one of this round's tables deleted a full batch, so more may remain.
@@ -135,6 +145,7 @@ impl PruneResult {
             self.job_executions,
             self.test_score_history,
             self.job_score_history,
+            self.audit_events,
         ]
         .into_iter()
         .any(|count| count == batch)
@@ -248,6 +259,8 @@ pub async fn prune(
         }
     }
 
+    let audit = audit::prune(db, cutoff(now, retention.audit_days), batch).await?;
+
     Ok(PruneResult {
         reports,
         failed_reports,
@@ -259,6 +272,8 @@ pub async fn prune(
         expired_quarantines,
         expired_acknowledgements,
         notifications_dropped,
+        audit_events: audit.events,
+        audit_read_counts: audit.read_counts,
     })
 }
 
@@ -541,6 +556,8 @@ pub async fn run_prune(
     let expired_quarantines = totals.expired_quarantines;
     let expired_acknowledgements = totals.expired_acknowledgements;
     let notifications_dropped = totals.notifications_dropped;
+    let audit_events = totals.audit_events;
+    let audit_read_counts = totals.audit_read_counts;
     info!(
         name: "retention.prune.finished",
         reports,
@@ -552,6 +569,8 @@ pub async fn run_prune(
         expired_quarantines,
         expired_acknowledgements,
         notifications_dropped,
+        audit_events,
+        audit_read_counts,
         "Retention prune finished",
     );
     Ok(totals)

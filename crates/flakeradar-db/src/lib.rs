@@ -22,6 +22,8 @@
 
 pub mod acknowledge;
 mod attribution;
+pub mod audit;
+pub mod auth;
 mod batching;
 pub mod clock;
 mod connect;

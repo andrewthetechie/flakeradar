@@ -88,7 +88,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         if strip_wire_whitespace(&args.ci_run_id).is_empty() {
             return Err(ToolFailure::Tool("ci_run_id must not be empty".to_owned()));
         }
-        let scope = scope(&args.repo, None)?;
+        let scope = scope(server, &args.repo, None)?;
         // An id past the column's bound names no CI run, so it is refused with the
         // same message an unknown one is, not with a new one.
         let Ok(ci_run_id) = CiRunId::new(&args.ci_run_id) else {

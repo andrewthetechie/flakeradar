@@ -203,6 +203,36 @@ fn out_of_range(field: &str, value: impl fmt::Display, expected: &str) -> Settin
     }
 }
 
+/// Parses `FLAKERADAR_TRUSTED_PROXIES` once, refusing an entry that is not an
+/// IP address or CIDR range.
+fn parse_trusted_proxies(raw: &str) -> Result<Vec<ipnet::IpNet>, SettingsError> {
+    let mut ranges = Vec::new();
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let parsed = entry
+            .parse::<ipnet::IpNet>()
+            .ok()
+            .or_else(|| {
+                entry
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(ipnet::IpNet::from)
+            })
+            .ok_or_else(|| {
+                out_of_range(
+                    "TRUSTED_PROXIES",
+                    entry,
+                    "a comma-separated list of IP addresses or CIDR ranges",
+                )
+            })?;
+        ranges.push(parsed);
+    }
+    Ok(ranges)
+}
+
 /// The raw `FLAKERADAR_*` values, before they are parsed into [`Settings`].
 struct Raw<'a> {
     values: &'a BTreeMap<String, String>,
@@ -478,6 +508,13 @@ pub struct Settings {
     pub github_reopen_days: i64,
     /// The public base URL of this instance, used for deep links. Empty means none.
     pub public_url: String,
+    /// Comma-separated IP addresses or CIDRs whose forwarded client IP headers
+    /// are trusted. Empty means no proxy is trusted.
+    pub trusted_proxies: String,
+    /// The parsed form of [`Self::trusted_proxies`], built once at start-up.
+    pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
+    /// How many days Audit log entries and daily read counts are kept.
+    pub audit_retention_days: i64,
     /// The Flakiness score at or above which a Test or Job counts as flaky.
     pub flake_threshold: f64,
     /// The Flakiness score below which a Test or Job that is flaky recovers.
@@ -562,6 +599,9 @@ impl Default for Settings {
             github_close_fixed: false,
             github_reopen_days: defaults::GITHUB_REOPEN_DAYS,
             public_url: String::new(),
+            trusted_proxies: String::new(),
+            trusted_proxy_ranges: Vec::new(),
+            audit_retention_days: defaults::AUDIT_RETENTION_DAYS,
             flake_threshold: defaults::FLAKE_THRESHOLD,
             recover_threshold: defaults::RECOVER_THRESHOLD,
             infra_fail_share: defaults::INFRA_FAIL_SHARE,
@@ -658,6 +698,11 @@ impl Settings {
         set_if_some(&mut settings.new_test_days, raw.whole("NEW_TEST_DAYS")?);
         read_github(&mut settings, &raw)?;
         set_if_some(&mut settings.public_url, raw.text("PUBLIC_URL"));
+        set_if_some(&mut settings.trusted_proxies, raw.text("TRUSTED_PROXIES"));
+        set_if_some(
+            &mut settings.audit_retention_days,
+            raw.whole("AUDIT_RETENTION_DAYS")?,
+        );
         set_if_some(&mut settings.flake_threshold, raw.float("FLAKE_THRESHOLD")?);
         set_if_some(
             &mut settings.recover_threshold,
@@ -717,6 +762,7 @@ impl Settings {
         set_if_some(&mut settings.host, raw.text("HOST"));
         set_if_some(&mut settings.port, raw.port("PORT")?);
         settings.validate()?;
+        settings.trusted_proxy_ranges = parse_trusted_proxies(&settings.trusted_proxies)?;
         settings.check_database_url()?;
         Ok(settings)
     }
@@ -803,6 +849,8 @@ impl Settings {
             &self.score_history_retention_days,
             &0,
         )?;
+        at_least("AUDIT_RETENTION_DAYS", &self.audit_retention_days, &0)?;
+        let _ = parse_trusted_proxies(&self.trusted_proxies)?;
         at_least("PRUNE_BATCH", &self.prune_batch, &1)?;
         wait_of("PRUNE_TIME_BUDGET_SECONDS", self.prune_time_budget_seconds)?;
         Ok(())
@@ -834,6 +882,7 @@ impl Settings {
             failed_report_days: self.failed_report_retention_days,
             execution_days: self.execution_retention_days,
             history_days: self.score_history_retention_days,
+            audit_days: self.audit_retention_days,
             batch: self.prune_batch,
             time_budget_seconds: self.prune_time_budget_seconds,
         }
@@ -872,6 +921,12 @@ impl Settings {
     /// command timeout is not a positive number of seconds.
     pub fn database_settings(&self) -> Result<flakeradar_db::DbSettings, flakeradar_db::DbError> {
         flakeradar_db::DbSettings::new(self.db_command_timeout_seconds)
+    }
+
+    /// The trusted proxy addresses and ranges the client IP rule reads.
+    #[must_use]
+    pub fn trusted_proxy_nets(&self) -> &[ipnet::IpNet] {
+        &self.trusted_proxy_ranges
     }
 
     /// The CORS origins, split on commas.

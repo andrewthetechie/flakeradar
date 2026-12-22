@@ -275,13 +275,38 @@ fn static_response(
     if !is_inside_root(&path) {
         return Some(ApiError::new(StatusCode::NOT_FOUND, "Not Found").into_response());
     }
-    let (asset, name) = lookup(source, &path)?;
+    let (asset, name) = match lookup(source, &path) {
+        Some(found) => found,
+        None if is_ui_page(&path) => {
+            let asset = source.get("index.html")?;
+            (asset, "index.html".to_owned())
+        }
+        None => return None,
+    };
     if !matches!(*method, Method::GET | Method::HEAD) {
         // A frontend path answers every method but GET and HEAD with this 405,
         // and names the two it serves.
         return Some(method_not_allowed_body(Some("GET, HEAD")));
     }
     Some(asset_response(&asset, &name, method, headers))
+}
+
+/// The browser paths the built frontend owns, served `index.html` on a full
+/// page load.
+const UI_PATHS: [&str; 8] = [
+    "login",
+    "setup",
+    "account",
+    "admin/users",
+    "admin/tokens",
+    "admin/audit",
+    "admin/repos",
+    "oauth/authorize",
+];
+
+/// Whether a request path is one of the single-page application's own pages.
+fn is_ui_page(path: &str) -> bool {
+    UI_PATHS.contains(&path)
 }
 
 /// The path inside the frontend's root that a request path names.

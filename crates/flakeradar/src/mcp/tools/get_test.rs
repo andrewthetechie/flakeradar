@@ -106,7 +106,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                     "Pass test_id, or repo + name (+ project, classname).".to_owned(),
                 ));
             };
-            let scope = scope(repo, Some(args.project.as_str()))?;
+            let scope = scope(server, repo, Some(args.project.as_str()))?;
             let ids = reads::find_test_ids(server.pool(), &scope, name, args.classname.as_deref())
                 .await?;
             only_id(
@@ -121,8 +121,10 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                 "classname",
             )?
         };
+        let id_scope = reads::Scope::for_access(server.caller().scope.clone());
         let Some(history) = reads::get_test(
             server.pool(),
+            &id_scope,
             test_id,
             &read_settings,
             args.executions_limit,
@@ -131,7 +133,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         else {
             return Err(ToolFailure::Tool(format!("No test with id {test_id}.")));
         };
-        let failure = reads::latest_failure(server.pool(), test_id).await?;
+        let failure = reads::latest_failure(server.pool(), &id_scope, test_id).await?;
         ToolAnswer::shaped(
             LISTS,
             &TestDetail {

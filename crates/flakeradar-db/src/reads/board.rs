@@ -30,8 +30,8 @@ use crate::sql::{Binds, get, one, required_one, rows, score};
 use crate::tier;
 
 use super::{
-    DEFAULT_PAGE, NEW_FLAKY_DAYS, ReadSettings, SUMMARY_WINDOW_DAYS, Scope, apply_scope,
-    newest_history_join, scope_conditions,
+    DEFAULT_PAGE, NEW_FLAKY_DAYS, ReadSettings, SUMMARY_WINDOW_DAYS, Scope, apply_access,
+    apply_scope, newest_history_join, scope_conditions,
 };
 
 /// The sort orders both leaderboards share.
@@ -408,12 +408,17 @@ fn page_bounds(options: &ListOptions, binds: &mut Binds) -> Result<PageBounds, D
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
-pub async fn list_repos(db: &impl ConnectionTrait) -> Result<Vec<RepoOut>, DbError> {
-    let sql = "SELECT r.name AS repo, p.name AS project, p.root AS root \
-                 FROM projects p JOIN repos r ON r.id = p.repo_id \
-                ORDER BY r.name, p.name";
+pub async fn list_repos(db: &impl ConnectionTrait, scope: &Scope) -> Result<Vec<RepoOut>, DbError> {
+    let mut binds = Binds::new();
+    apply_access(scope.access(), "r.name", &mut binds);
+    let sql = format!(
+        "SELECT r.name AS repo, p.name AS project, p.root AS root \
+           FROM projects p JOIN repos r ON r.id = p.repo_id{} \
+          ORDER BY r.name, p.name",
+        binds.suffix()
+    );
     let mut repos: Vec<RepoOut> = Vec::new();
-    for row in rows(db, sql, Vec::new()).await? {
+    for row in rows(db, sql, binds.into_values()).await? {
         let repo: String = get(&row, "repo")?;
         let project = flakeradar_core::dto::ProjectOut {
             name: get(&row, "project")?,
@@ -824,6 +829,7 @@ async fn test_counts(db: &impl ConnectionTrait, scope: &Scope) -> Result<TestCou
     })
     .await?;
     let mut runs = Binds::new();
+    apply_access(scope.access(), "trr.name", &mut runs);
     scope_conditions(scope, "trr.name", "tp.name", &mut runs);
     let runs_sql = format!(
         "SELECT count(*) AS total FROM test_runs tr \
