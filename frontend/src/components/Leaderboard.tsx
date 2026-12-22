@@ -26,6 +26,7 @@ export function Leaderboard({
   selectedId,
   onSelect,
   onToggleQuarantine,
+  canWrite = true,
 }: {
   tests: TestCase[];
   scope: Scope;
@@ -36,6 +37,10 @@ export function Leaderboard({
   selectedId: number | null;
   onSelect: (id: number) => void;
   onToggleQuarantine: (t: TestCase) => void;
+  /** False for a read-only User: the Quarantine column and its buttons are
+   *  hidden, not disabled (issue 430, story 27). Only the dashboard passes
+   *  this; the default keeps today's controls for a bare test render. */
+  canWrite?: boolean;
 }) {
   if (tests.length === 0) {
     return (
@@ -64,7 +69,7 @@ export function Leaderboard({
           <th className={`col-proof ${th}`}>Proof</th>
           <th className={`col-impact ${th}`}>Impact</th>
           <th className={`col-status ${th}`}>Last status</th>
-          <th className={`col-actions ${th} text-right`}>Quarantine</th>
+          {canWrite && <th className={`col-actions ${th} text-right`}>Quarantine</th>}
         </tr>
       </thead>
       <tbody>
@@ -111,18 +116,20 @@ export function Leaderboard({
                 issueUrl={t.github_issue_url}
                 issueClosed={t.github_issue_closed}
               />
-              <td className="col-actions px-4 py-2.5 text-right align-top">
-                <button
-                  type="button"
-                  className="btn whitespace-nowrap"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleQuarantine(t);
-                  }}
-                >
-                  {t.quarantined ? "Un-quarantine" : "Quarantine"}
-                </button>
-              </td>
+              {canWrite && (
+                <td className="col-actions px-4 py-2.5 text-right align-top">
+                  <button
+                    type="button"
+                    className="btn whitespace-nowrap"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleQuarantine(t);
+                    }}
+                  >
+                    {t.quarantined ? "Un-quarantine" : "Quarantine"}
+                  </button>
+                </td>
+              )}
             </tr>
           );
         })}

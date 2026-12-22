@@ -30,6 +30,7 @@ export function JobDrawer({
   onOpenJob,
   onOpenCiRun,
   onAcknowledge,
+  canWrite = true,
 }: {
   jobId: number;
   history: JobHistory | null;
@@ -38,6 +39,10 @@ export function JobDrawer({
   onOpenJob: (jobId: number) => void;
   onOpenCiRun: (repo: string, ciRun: string, attempt: number | null) => void;
   onAcknowledge: (job: Job) => void;
+  /** False for a read-only User: the Acknowledge button is hidden (issue 430,
+   *  story 27). Only the dashboard passes this; the default keeps today's
+   *  controls for a bare test render. */
+  canWrite?: boolean;
 }) {
   const loaded = history != null && history.job.id === jobId;
   const job = history?.job;
@@ -69,9 +74,11 @@ export function JobDrawer({
             )}
           </div>
           <div className="mb-4 flex justify-end">
-            <button type="button" className="btn" onClick={() => onAcknowledge(job)}>
-              {isAcknowledged(job.acknowledged_until) ? "Clear acknowledgement" : "Acknowledge"}
-            </button>
+            {canWrite && (
+              <button type="button" className="btn" onClick={() => onAcknowledge(job)}>
+                {isAcknowledged(job.acknowledged_until) ? "Clear acknowledgement" : "Acknowledge"}
+              </button>
+            )}
           </div>
           {isAcknowledged(job.acknowledged_until) && (
             <div className="-mt-2 mb-4 text-xs text-muted [overflow-wrap:anywhere]">
