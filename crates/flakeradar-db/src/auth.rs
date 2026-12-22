@@ -1456,8 +1456,8 @@ pub async fn rotate_token(
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE api_token_secrets SET valid_until = $2 \
-             WHERE token_id = $1 AND valid_until IS NULL",
+            "UPDATE api_token_secrets SET valid_until = LEAST(valid_until, $2) \
+             WHERE token_id = $1 AND (valid_until IS NULL OR valid_until > $2)",
             vec![Value::from(token_id), Value::from(until)],
         ))
         .await?;

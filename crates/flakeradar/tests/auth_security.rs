@@ -542,3 +542,81 @@ async fn rotating_an_expired_token_issues_a_secret_that_stays_expired() {
         "an expired token's rotated secret is still expired"
     );
 }
+
+#[tokio::test]
+async fn rotating_with_no_overlap_ends_every_earlier_secret() {
+    let db = TestDb::new().await.expect("a test database");
+    let created = db_auth::create_token(
+        db.connection(),
+        &NewToken {
+            name: "ci".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            expires_at: None,
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the token is created");
+    let first = created.secret;
+    let second = db_auth::rotate_token(
+        db.connection(),
+        created.token.id,
+        7 * 24 * 60 * 60,
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the first rotation runs")
+    .secret;
+    let third = db_auth::rotate_token(
+        db.connection(),
+        created.token.id,
+        0,
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the second rotation runs")
+    .secret;
+    for (label, secret) in [("first", &first), ("second", &second)] {
+        assert!(
+            db_auth::resolve_token(db.connection(), secret, instant())
+                .await
+                .expect("the lookup runs")
+                .is_none(),
+            "the {label} secret is ended by the no-overlap rotation"
+        );
+    }
+    let app = app_at(&db);
+    for secret in [&first, &second] {
+        let reply = send_json(
+            &app,
+            Method::GET,
+            "/api/repos",
+            &[("x-api-key", secret)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "an ended secret answers 401: {}",
+            reply.text()
+        );
+    }
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[("x-api-key", &third)],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
