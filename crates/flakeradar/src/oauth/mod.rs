@@ -37,7 +37,7 @@ pub struct OAuthServices {
 /// The name of the client `client_id` names, when this server knows it. Nothing
 /// is fetched to find out.
 pub(crate) async fn known_client_name(state: &AppState, client_id: &str) -> Option<String> {
-    if client_id.len() > metadata::CLIENT_ID_MAX || client_id.contains(char::is_control) {
+    if client_id.len() > metadata::CLIENT_ID_MAX {
         return None;
     }
     let stored = store::client_name(state.pool(), client_id).await;

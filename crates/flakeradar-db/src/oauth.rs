@@ -181,8 +181,8 @@ pub struct CodeExchange<'a> {
     pub redirect_uri: &'a str,
     /// The S256 challenge of the presented verifier.
     pub challenge: &'a str,
-    /// The resource the client named, if any.
-    pub resource: Option<&'a str>,
+    /// The resource this server is now; a grant for another one is refused.
+    pub resource: &'a str,
     /// The client's address.
     pub ip: Option<&'a str>,
 }
@@ -202,8 +202,8 @@ pub struct Refresh<'a> {
     pub client_id: &'a str,
     /// Whether the new access token should write; `None` keeps the grant's.
     pub write: Option<bool>,
-    /// The resource the client named, if any.
-    pub resource: Option<&'a str>,
+    /// The resource this server is now; a grant for another one is refused.
+    pub resource: &'a str,
     /// The client's address.
     pub ip: Option<&'a str>,
 }
@@ -826,10 +826,7 @@ pub async fn exchange_code(
         return Ok(Err(Refusal::Grant));
     }
     // The code is good: a wrong resource leaves it for a corrected request.
-    if exchange
-        .resource
-        .is_some_and(|resource| resource != grant.resource)
-    {
+    if exchange.resource != grant.resource {
         return Ok(Err(Refusal::Target));
     }
     let _ = exec(
@@ -946,10 +943,7 @@ pub async fn refresh(
     if timestamp(&token, "expires_at")? <= now.to_utc() || grant.blocked {
         return Ok(Err(Refusal::Grant));
     }
-    if refresh
-        .resource
-        .is_some_and(|resource| resource != grant.resource)
-    {
+    if refresh.resource != grant.resource {
         return Ok(Err(Refusal::Target));
     }
     if refresh.write == Some(true) && grant.read_only {

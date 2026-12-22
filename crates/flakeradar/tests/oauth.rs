@@ -1865,7 +1865,7 @@ fn the_secret_bearing_values_print_nothing() {
                 client_id: secret,
                 redirect_uri: secret,
                 challenge: secret,
-                resource: None,
+                resource: secret,
                 ip: None,
             }
         ),
@@ -1875,7 +1875,7 @@ fn the_secret_bearing_values_print_nothing() {
                 token: secret,
                 client_id: secret,
                 write: None,
-                resource: None,
+                resource: secret,
                 ip: None,
             }
         ),
@@ -2142,4 +2142,75 @@ async fn a_broken_store_is_a_server_error_and_never_a_sign_in() {
         site.mcp_status(&held.access).await,
         StatusCode::INTERNAL_SERVER_ERROR
     );
+}
+
+#[tokio::test]
+async fn a_read_only_grant_renews_as_read_only_and_a_writer_may_ask_for_write() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let held = site.connected(&cookie).await;
+    let wide = site.refresh(&held, &[("scope", "mcp:write")]).await;
+    assert_eq!(field(&wide, "scope"), "mcp:read mcp:write");
+    let client_id = site.client().await;
+    let shown = site
+        .get(&query(&client_id, MCP_REDIRECT_URI, &[]), &cookie)
+        .await;
+    let approved = site
+        .decide(&cookie, &field(&shown, "request_id"), "approve", true)
+        .await;
+    let code = parameter(&field(&approved, "redirect_to"), "code").expect("a code");
+    let reading = tokens(&site.exchange(&client_id, &code, &[]).await, &client_id);
+
+    let renewed = site.refresh(&reading, &[]).await;
+
+    assert_eq!(field(&renewed, "scope"), "mcp:read");
+}
+
+#[tokio::test]
+async fn a_parameter_may_repeat_only_as_the_same_resource() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let asked = query(&client_id, MCP_REDIRECT_URI, &[]);
+    for (extra, status) in [
+        (format!("resource={RESOURCE}"), StatusCode::OK),
+        (
+            "resource=https://other/mcp/".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("a%0Ab=1".to_owned(), StatusCode::BAD_REQUEST),
+    ] {
+        let reply = site.get(&format!("{asked}&{extra}"), &cookie).await;
+        assert_eq!(reply.status, status, "{extra}: {}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_ended_meanwhile_decides_nothing() {
+    let site = site().await;
+    let (user_id, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let shown = site
+        .get(&query(&client_id, MCP_REDIRECT_URI, &[]), &cookie)
+        .await;
+    let request_id = field(&shown, "request_id");
+
+    // The route checks the session first; this is the session ending just after.
+    let decided = flakeradar_db::oauth::decide(
+        site.db.connection(),
+        flakeradar_db::oauth::Decision {
+            request_id: &request_id,
+            session_id: i64::MAX,
+            user_id,
+            approve: true,
+            read_only: false,
+            ip: None,
+        },
+        site.clock.now(),
+    )
+    .await
+    .expect("the statements run");
+
+    assert!(decided.is_none(), "{decided:?}");
+    assert_eq!(site.count("oauth_grants").await, 0);
 }

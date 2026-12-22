@@ -386,7 +386,7 @@ async fn issue_tokens(
                 client_id,
                 redirect_uri,
                 challenge: &challenge,
-                resource: Some(&resource),
+                resource: &resource,
                 ip,
             };
             store::exchange_code(state.pool(), exchange, now).await?
@@ -407,7 +407,7 @@ async fn issue_tokens(
                 token,
                 client_id,
                 write,
-                resource: Some(&resource),
+                resource: &resource,
                 ip,
             };
             store::refresh(state.pool(), refresh, now).await?
