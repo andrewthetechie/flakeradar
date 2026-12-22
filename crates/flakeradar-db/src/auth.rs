@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
-    PASSWORD_MAX_CHARS, PasswordError, Scope, TokenStatus, UserOut, validate_password,
+    PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
 use rand::RngCore as _;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -952,7 +952,12 @@ pub async fn verify_login(
     let Some(row) = one(db, sql, vec![Value::from(key)]).await? else {
         // Hash a dummy value at the same cost so an unknown username takes about
         // as long as a wrong password.
-        let _ = hash_password_off_thread(password.chars().take(PASSWORD_MAX_CHARS).collect()).await;
+        let mut end = password.len().min(PASSWORD_MAX_BYTES);
+        while !password.is_char_boundary(end) {
+            end -= 1;
+        }
+        let bounded = password.get(..end).unwrap_or_default().to_owned();
+        let _ = hash_password_off_thread(bounded).await;
         return Ok(None);
     };
     let disabled = optional_timestamp(&row, "disabled_at")?.is_some();

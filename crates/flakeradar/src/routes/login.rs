@@ -18,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use flakeradar_core::account::{AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut};
-use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, CallerKind, Scope};
+use flakeradar_core::auth::{
+    AccessLevel, AuditOutcome, Caller, CallerKind, PASSWORD_MAX_BYTES, Scope,
+};
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::auth::{
     self, SESSION_TOTAL_DAYS, random_secret, username_key, validate_username,
@@ -34,7 +36,6 @@ use crate::app::AppState;
 use crate::caller::{client_ip, is_https, origin_matches, session_cookie, session_cookie_name};
 use crate::error::{ApiError, RouteError, RouteResult};
 use crate::login_guard::{Key, Limit, Route, Throttled};
-use crate::password::PASSWORD_MAX_BYTES;
 use crate::totp;
 
 /// The largest body a sign-in or account request needs; a captcha payload is

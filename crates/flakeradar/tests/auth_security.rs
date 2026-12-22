@@ -719,3 +719,56 @@ async fn a_session_cookie_works_behind_a_basic_auth_proxy_but_a_wrong_bearer_fai
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
     assert_eq!(reply.json()["code"], "password_change_required");
 }
+
+#[tokio::test]
+async fn a_password_over_the_byte_maximum_is_refused_when_created() {
+    let db = TestDb::new().await.expect("a test database");
+    let admin = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let admin_cookie = cookie(&db, admin.id).await;
+    let app = app_at(&db);
+    let headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ];
+    let over = format!("{}1!", "é".repeat(512));
+    assert!(over.chars().count() <= 1024 && over.len() > 1024);
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        &headers,
+        Some(json!({
+            "username": "bob",
+            "password": over,
+            "access_level": "read",
+            "all_repos": true,
+            "repos": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+
+    let exact = format!("{}1!", "é".repeat(511));
+    assert_eq!(exact.len(), 1024);
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        &headers,
+        Some(json!({
+            "username": "carol",
+            "password": exact,
+            "access_level": "read",
+            "all_repos": true,
+            "repos": []
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+}
