@@ -22,6 +22,7 @@ use flakeradar_test_support::{
     FixedClock, Reply, TestDb, make_job, make_junit, make_pipeline, make_project, make_report,
     make_run, make_test_case, mcp_call, post, send, settings,
 };
+use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
@@ -489,4 +490,40 @@ async fn every_read_area_records_a_read_count_including_anonymous() {
 
 fn db_url(db: &TestDb) -> String {
     db.url().to_owned()
+}
+
+#[tokio::test]
+async fn audit_csv_streams_multiple_keyset_pages_without_a_count() {
+    let db = TestDb::new().await.expect("a test database");
+    let admin = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let admin_cookie = seed_session(&db, admin.id).await;
+    // The export records its own audit.export entry before streaming, so 499
+    // pre-existing entries make exactly two pages: 500 then empty.
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO audit_events (at, caller_kind, caller_name, action, outcome) \
+             SELECT now(), 'system', 'system', 'test.csv', 'ok' FROM generate_series(1, 498)",
+        )
+        .await
+        .expect("fixture events");
+    let app = app(&db);
+    let headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ];
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/admin/audit.csv?limit=1&offset=9",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(
+        reply.text().lines().count(),
+        501,
+        "header plus all 500 events"
+    );
 }

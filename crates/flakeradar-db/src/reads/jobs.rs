@@ -213,6 +213,10 @@ fn runner_labels(row: &QueryResult) -> Result<Vec<String>, DbError> {
 }
 
 /// The failing Tests that explain each failed Job execution, capped per execution.
+#[expect(
+    clippy::expect_used,
+    reason = "the SQL selects only the ci_job_ids the maps were built from"
+)]
 async fn explaining_tests(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -239,12 +243,12 @@ async fn explaining_tests(
         .collect();
     for row in rows(db, sql, values).await? {
         let ci_job_id: String = get(&row, "ci_job_id")?;
-        let Some(exec_id) = failed_ci_to_exec.get(&ci_job_id) else {
-            continue;
-        };
-        let Some(found) = by_exec.get_mut(exec_id) else {
-            continue;
-        };
+        let exec_id = failed_ci_to_exec
+            .get(&ci_job_id)
+            .expect("the SQL selected only requested ci_job_ids");
+        let found = by_exec
+            .get_mut(exec_id)
+            .expect("by_exec was built from failed_ci_to_exec values");
         if found.len() >= EXPLAINED_TESTS_MAX {
             continue;
         }

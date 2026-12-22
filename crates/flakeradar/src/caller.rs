@@ -525,6 +525,14 @@ mod tests {
             &headers(&[("origin", "http://localhost:5173")]),
             &settings
         ));
+        let no_public = Settings {
+            public_url: String::new(),
+            ..Settings::default()
+        };
+        assert!(
+            !origin_matches_settings(&headers(&[("origin", "http://localhost:5173")]), &no_public),
+            "an Origin without a Host or public URL is not a same-origin write"
+        );
     }
 
     #[test]

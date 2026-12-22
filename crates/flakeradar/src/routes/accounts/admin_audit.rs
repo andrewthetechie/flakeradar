@@ -105,14 +105,15 @@ pub async fn export_audit_csv(
         if batch.is_empty() {
             csv.done = true;
         } else {
-            if let Some(last) = batch.last() {
-                csv.after = Some((last.at, last.id));
-            }
-            if batch.len() < 500 {
-                csv.done = true;
-            }
+            let full_page = batch.len() >= 500;
+            let mut next_after = None;
             for item in batch {
+                next_after = Some((item.at, item.id));
                 out.push_str(&csv_row(&item));
+            }
+            csv.after = next_after;
+            if !full_page {
+                csv.done = true;
             }
         }
         Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), csv))

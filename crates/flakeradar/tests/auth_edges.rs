@@ -860,3 +860,60 @@ async fn cli_reset_failures_name_no_secret() {
     assert!(!output.status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cli_terminal_prompt_reads_a_password_and_refuses_mismatch() {
+    let db = TestDb::new().await.expect("a test database");
+    let dir = std::env::temp_dir().join(format!("flakeradar-pty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let profile = std::env::var("LLVM_PROFILE_FILE").ok();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let run = |args: &str, input: &str| {
+        let command = format!("{} {args}", env!("CARGO_BIN_EXE_flakeradar"));
+        let mut cmd = std::process::Command::new("script");
+        cmd.args(["-qec", &command, "/dev/null"])
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", &path)
+            .env("FLAKERADAR_DATABASE_URL", db.url())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(profile) = &profile {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        let mut child = cmd.spawn().expect("script runs");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write input");
+        child.wait_with_output().expect("exit")
+    };
+    let output = run(
+        "admin create ptyadmin",
+        "correct-horse-1!\ncorrect-horse-1!\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        db_auth::find_user_by_username(db.connection(), "ptyadmin")
+            .await
+            .expect("query")
+            .is_some()
+    );
+    let output = run(
+        "admin reset-password ptyadmin",
+        "correct-horse-1!\nother-pass-2!\n",
+    );
+    assert!(
+        !output.status.success(),
+        "mismatched confirmation is refused"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

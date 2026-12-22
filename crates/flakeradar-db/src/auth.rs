@@ -1117,13 +1117,15 @@ async fn token_secrets(
     Ok(secrets)
 }
 
-/// Loads one token by id.
-async fn load_token(
+/// Loads one token by id, optionally locking its row for a write.
+async fn load_token_with(
     db: &impl ConnectionTrait,
     token_id: i64,
     now: DateTimeWithTimeZone,
+    lock: bool,
 ) -> Result<Option<ApiTokenOut>, AuthError> {
-    let sql = format!("SELECT {TOKEN_COLUMNS} FROM api_tokens WHERE id = $1");
+    let suffix = if lock { " FOR UPDATE" } else { "" };
+    let sql = format!("SELECT {TOKEN_COLUMNS} FROM api_tokens WHERE id = $1{suffix}");
     let Some(row) = one(db, sql, vec![Value::from(token_id)]).await? else {
         return Ok(None);
     };
@@ -1265,15 +1267,22 @@ pub async fn get_token(
     load_token(db, token_id, now).await
 }
 
-/// Locks one token row for a write, answering `None` when it does not exist.
-async fn lock_token(db: &impl ConnectionTrait, token_id: i64) -> Result<Option<()>, AuthError> {
-    Ok(one(
-        db,
-        "SELECT id FROM api_tokens WHERE id = $1 FOR UPDATE".to_owned(),
-        vec![Value::from(token_id)],
-    )
-    .await?
-    .map(|_| ()))
+/// Loads one token by id.
+async fn load_token(
+    db: &impl ConnectionTrait,
+    token_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<ApiTokenOut>, AuthError> {
+    load_token_with(db, token_id, now, false).await
+}
+
+/// Loads one token by id, locking its row for the rest of the transaction.
+async fn load_token_locked(
+    db: &impl ConnectionTrait,
+    token_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<ApiTokenOut>, AuthError> {
+    load_token_with(db, token_id, now, true).await
 }
 
 /// Updates an API token, auditing `token.update`.
@@ -1290,11 +1299,7 @@ pub async fn update_token(
     now: DateTimeWithTimeZone,
 ) -> Result<ApiTokenOut, AuthError> {
     let transaction = db.begin().await?;
-    if lock_token(&transaction, token_id).await?.is_none() {
-        transaction.rollback().await?;
-        return Err(AuthError::NotFound("Token not found".to_owned()));
-    }
-    let Some(current) = load_token(&transaction, token_id, now).await? else {
+    let Some(current) = load_token_locked(&transaction, token_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("Token not found".to_owned()));
     };
@@ -1388,11 +1393,7 @@ pub async fn rotate_token(
         )));
     }
     let transaction = db.begin().await?;
-    if lock_token(&transaction, token_id).await?.is_none() {
-        transaction.rollback().await?;
-        return Err(AuthError::NotFound("Token not found".to_owned()));
-    }
-    let Some(current) = load_token(&transaction, token_id, now).await? else {
+    let Some(current) = load_token_locked(&transaction, token_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("Token not found".to_owned()));
     };
@@ -1461,11 +1462,7 @@ pub async fn revoke_token(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
-    if lock_token(&transaction, token_id).await?.is_none() {
-        transaction.rollback().await?;
-        return Err(AuthError::NotFound("Token not found".to_owned()));
-    }
-    let Some(current) = load_token(&transaction, token_id, now).await? else {
+    let Some(current) = load_token_locked(&transaction, token_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("Token not found".to_owned()));
     };
