@@ -8,7 +8,7 @@ import { AuthContext } from "./auth/AuthContext";
 import type { AuthInfo } from "./auth/AuthContext";
 import { History, TestCase, TestPage } from "./api";
 import { aTest } from "./test/fixtures";
-import { aMe } from "./test/authStub";
+import { aMe, unmatched } from "./test/authStub";
 
 function renderAs(access_level: "read" | "write") {
   const info: AuthInfo = {
@@ -81,7 +81,10 @@ function stubReads(h: History) {
             ? h
             : url.startsWith("/api/tests")
               ? page([testRow()])
-              : { pending: 0, failed: 0 };
+              : url.startsWith("/api/reports/summary")
+                ? { pending: 0, failed: 0 }
+                : undefined;
+      if (body === undefined) return unmatched(url);
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
     }),
   );
