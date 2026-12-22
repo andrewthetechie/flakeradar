@@ -1288,6 +1288,46 @@ async fn pipeline_ingest_cuts_off_an_oversized_body() {
 }
 
 #[tokio::test]
+async fn refused_uploads_answer_before_reading_the_body() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let read_only = sign_in(&db, AccessLevel::Read, None).token;
+    let out_of_scope = sign_in(&db, AccessLevel::Write, Some(&["acme/other"])).token;
+    let failing = || {
+        futures_util::stream::iter(vec![Err::<axum::body::Bytes, _>(std::io::Error::other(
+            "the body was read",
+        ))])
+    };
+
+    for token in [&read_only, &out_of_scope] {
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(ingest_uri(&[("repo", "acme/app")]))
+            .header("x-api-key", token.as_str())
+            .header("content-type", "application/xml")
+            .body(Body::from_stream(failing()))
+            .expect("the fixture request builds");
+        let reply = send(&app.app, request).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    }
+
+    let request = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/ingest/pipeline")
+        .header("x-api-key", read_only.as_str())
+        .header("content-type", "application/json")
+        .body(Body::from_stream(failing()))
+        .expect("the fixture request builds");
+    let reply = send(&app.app, request).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::FORBIDDEN,
+        "the pipeline upload refuses a read-only token before the body: {}",
+        reply.text()
+    );
+}
+
+#[tokio::test]
 async fn ingest_answers_a_body_that_fails_while_it_is_read() {
     // A client that goes away mid-upload is not a size problem, so it must not be
     // reported as one.
