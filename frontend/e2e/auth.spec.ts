@@ -452,6 +452,7 @@ test.describe("auth: the account page", () => {
         match: /^\/api\/account\/sessions$/,
         bodyFn: () => ({ items: sessionsCalls === 0 ? sessions : sessions.slice(1) }),
       },
+      { match: /^\/api\/account\/mcp-clients$/, body: { items: [] } },
       {
         match: /^\/api\/account\/activity/,
         body: {
@@ -548,6 +549,7 @@ test.describe("auth: the account page", () => {
       },
       { match: /^\/api\/account\/sessions$/, body: { items: [] } },
       { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
+      { match: /^\/api\/account\/mcp-clients$/, body: { items: [] } },
     ]);
     await page.goto("/account");
     await expect(
@@ -1001,3 +1003,280 @@ test.describe("auth: what the signed-in user sees", () => {
     mocks.assertNoUnmocked();
   });
 });
+
+test.describe("auth: MCP sign-in (PR 3)", () => {
+  const authorizeQuery =
+    "response_type=code&client_id=cursor-1&scope=mcp%3Awrite&code_challenge=abc";
+
+  function authorizeMocks(signedIn: () => boolean): Mock[] {
+    return [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () =>
+          signedIn()
+            ? { setup_required: false, user: writer, totp_available: true, captcha_available: true }
+            : { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "GET",
+        bodyFn: () => ({
+          request_id: "req-9",
+          client: {
+            name: "Cursor",
+            id: "cursor-1",
+            uri: "https://cursor.example/download",
+            redirect_host: "cursor://ide.cursor.sh/callback",
+            verified_by_metadata: false,
+          },
+          requested: "write",
+          can_write: true,
+        }),
+      },
+    ];
+  }
+
+  test("login first, back to the exact query, then the approval page with its warnings", async ({
+    page,
+    apiFailures,
+  }) => {
+    let signedIn = false;
+    const gets: string[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      ...authorizeMocks(() => signedIn),
+      {
+        match: /^\/api\/auth\/login$/,
+        status: 200,
+        onCall: () => {
+          signedIn = true;
+        },
+        bodyFn: () => ({ status: "ok", user: writer }),
+      },
+    ]);
+    // The client's query arrives percent-encoded (mcp%3Awrite) and must come
+    // back through login untouched.
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Authorize client" })).toBeVisible();
+    expect(decodeURIComponent(page.url())).toContain(
+      "/oauth/authorize?response_type=code&client_id=cursor-1&scope=mcp:write",
+    );
+    // Who is signed in, the client, its redirect host.
+    // The UI shows the server's identity for the session, whatever name was typed.
+    await expect(page.getByText(/Signed in as/)).toContainText("ada");
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    await expect(page.getByText("cursor://ide.cursor.sh/callback")).toBeVisible();
+    // The name is unverified: the plain warning shows.
+    await expect(page.getByText(/name is unverified/)).toBeVisible();
+    // Write requested and possible: Read only is offered, off by default.
+    await expect(page.getByRole("checkbox", { name: /Read only/ })).not.toBeChecked();
+    await expect(page.getByText(/read access, plus MCP write tools/)).toBeVisible();
+    await shot(page, "12-oauth-authorize");
+    void gets;
+    mocks.assertNoUnmocked();
+  });
+
+  test("a 400 is shown and never redirected", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "GET",
+        status: 400,
+        body: { detail: "redirect_uri does not match the client's registration" },
+      },
+    ]);
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText("redirect_uri does not match");
+    await expect(page.getByText(/Nothing was approved/)).toBeVisible();
+    // Never redirected: no decision button exists to send.
+    await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    expect(page.url()).toContain("/oauth/authorize");
+    mocks.assertNoUnmocked();
+  });
+
+  test("approve sends one decision and the browser goes to the redirect", async ({
+    page,
+    apiFailures,
+  }) => {
+    const posts: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      ...authorizeMocks(() => true),
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "POST",
+        onCall: (req) => posts.push(req.postDataJSON()),
+        // An https redirect: the browser navigates, and the route below
+        // catches it so the test can see the destination.
+        bodyFn: () => ({ redirect_to: "https://app.example/callback?code=xyz" }),
+      },
+    ]);
+    await page.route("https://app.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: "<html><body>app</body></html>",
+      }),
+    );
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    await page.getByRole("button", { name: "Approve" }).click();
+    // The browser was handed to the redirect the server answered with.
+    await page.waitForURL("https://app.example/callback?code=xyz");
+    expect(posts).toEqual([{ request_id: "req-9", decision: "approve", read_only: false }]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("a deny sends read_only and an app scheme says the page can be closed", async ({
+    page,
+    apiFailures,
+  }) => {
+    const posts: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      // The specific answer first: mockApi keeps the first matching entry.
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "GET",
+        bodyFn: () => ({
+          request_id: "req-9",
+          client: {
+            name: "Cursor",
+            id: "cursor-1",
+            uri: null,
+            redirect_host: "cursor://ide.cursor.sh/callback",
+            verified_by_metadata: true,
+          },
+          requested: "read",
+          can_write: true,
+        }),
+      },
+      ...authorizeMocks(() => true),
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "POST",
+        onCall: (req) => posts.push(req.postDataJSON()),
+        bodyFn: () => ({ redirect_to: "cursor://ide.cursor.sh/callback?denied=1" }),
+      },
+    ]);
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    // Read was requested: Read only is forced on and explained.
+    await expect(page.getByRole("checkbox", { name: /Read only/ })).toBeChecked();
+    await expect(page.getByRole("checkbox", { name: /Read only/ })).toBeDisabled();
+    await expect(page.getByText(/asked only for read access/)).toBeVisible();
+    await page.getByRole("button", { name: "Deny" }).click();
+    expect(posts).toEqual([{ request_id: "req-9", decision: "deny", read_only: true }]);
+    // The app scheme hands off to the OS and leaves this page open.
+    await expect(page.getByText(/This page can be closed/)).toBeVisible();
+    await shot(page, "13-oauth-handed-off");
+    mocks.assertNoUnmocked();
+  });
+
+  test("double submission is impossible while the decision is in flight", async ({
+    page,
+    apiFailures,
+  }) => {
+    const posts: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      ...authorizeMocks(() => true),
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "POST",
+        onCall: (req) => posts.push(req.postDataJSON()),
+        // Held long enough that the in-flight state is the whole test.
+        delayMs: 30_000,
+        body: { redirect_to: "cursor://ide.cursor.sh/callback" },
+      },
+    ]);
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    await page.getByRole("button", { name: "Approve" }).click();
+    await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
+    await page.getByRole("button", { name: "Deny" }).click({ force: true });
+    expect(posts.length).toBe(1);
+    mocks.assertNoUnmocked();
+  });
+
+  test("the account page lists MCP clients and disconnects with a confirmation", async ({
+    page,
+    apiFailures,
+  }) => {
+    let disconnected = 0;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/account\/mcp-clients\/1$/,
+        status: 204,
+        onCall: () => {
+          disconnected++;
+        },
+      },
+      {
+        match: /^\/api\/account\/mcp-clients$/,
+        bodyFn: () =>
+          disconnected === 0
+            ? {
+                items: [
+                  {
+                    id: 1,
+                    client_name: "Cursor",
+                    read_only: true,
+                    created_at: "2026-07-20T08:00:00Z",
+                    last_used_at: "2026-07-21T09:00:00Z",
+                  },
+                ],
+              }
+            : { items: [] },
+      },
+      { match: /^\/api\/account\/sessions$/, body: { items: [] } },
+      { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: writer,
+          totp_available: true,
+          captcha_available: true,
+        },
+      },
+    ]);
+    await page.goto("/account");
+    const section = page.getByRole("region", { name: "MCP clients" });
+    await expect(section.getByText("Cursor")).toBeVisible();
+    await expect(section.getByText("read-only")).toBeVisible();
+    await section.getByRole("button", { name: "Disconnect Cursor" }).click();
+    const dialog = page.getByRole("dialog", { name: "Disconnect Cursor" });
+    await dialog.getByRole("button", { name: "Disconnect" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(section.getByText("No connected clients.")).toBeVisible();
+    expect(disconnected).toBe(1);
+    await shot(page, "14-account-mcp");
+    mocks.assertNoUnmocked();
+  });
+
+  test("MCP sign-in unavailable says PUBLIC_URL must be https", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/account\/mcp-clients$/, status: 404, body: {} },
+      { match: /^\/api\/account\/sessions$/, body: { items: [] } },
+      { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: writer,
+          totp_available: true,
+          captcha_available: true,
+        },
+      },
+    ]);
+    await page.goto("/account");
+    await expect(
+      page.getByText(/MCP sign-in is unavailable: PUBLIC_URL must be set to an https URL/),
+    ).toBeVisible();
+    mocks.assertNoUnmocked();
+  });
+});
+
+const authorizeQuery = "response_type=code&client_id=cursor-1&scope=mcp%3Awrite";
