@@ -47,6 +47,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0007_digest_state.sql"),
     ),
     ("0008_auth", include_str!("../migrations/0008_auth.sql")),
+    ("0009_login", include_str!("../migrations/0009_login.sql")),
 ];
 
 /// One [`SqlMigration`] per `(name, SQL)` entry, in the order the list gives.
@@ -241,9 +242,9 @@ fn skip_line_comment(chars: &mut std::str::CharIndices<'_>) {
 
 /// Appends `script[start..end]` unless it holds no SQL.
 fn push_statement<'a>(script: &'a str, start: usize, end: usize, out: &mut Vec<&'a str>) {
-    if let Some(statement) = script.get(start..end)
-        && !is_only_comments(statement)
-    {
+    // The bounds come from the scan, and an empty slice is skipped like comments.
+    let statement = script.get(start..end).unwrap_or_default();
+    if !is_only_comments(statement) {
         out.push(statement);
     }
 }

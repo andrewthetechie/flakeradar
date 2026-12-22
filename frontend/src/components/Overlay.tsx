@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, type ReactNode } from "react";
 
 /** Class strings of the two placements, exactly as the overlays spelled them before
  *  the shell existed. Drawers anchor right on z-tier 20/21; the centred dialog sits
@@ -12,7 +12,7 @@ const PLACEMENT = {
   modal: {
     scrim: "fixed inset-0 z-30 bg-scrim",
     panel:
-      "fixed inset-x-4 top-1/2 z-31 mx-auto w-full max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-5 shadow-2xl",
+      "fixed left-1/2 top-1/2 z-31 max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg border border-line bg-surface p-5 shadow-2xl outline-none",
   },
 } as const;
 
@@ -52,10 +52,26 @@ export function Overlay({
   // Drawers are `<aside>`s and the dialog a `<div>`; both take the same chrome.
   const Panel = variant === "drawer" ? "aside" : "div";
 
+  // A modal moves focus into itself when it opens: keyboard and screen-reader
+  // users start inside the dialog, not behind it. The panel is outline-none so
+  // the programmatic focus draws no ring (everything inside is tabbable).
+  const panelRef = useRef<HTMLElement | null>(null);
+  const setPanel = useCallback((node: HTMLElement | null) => {
+    panelRef.current = node;
+    if (node != null) node.focus();
+  }, []);
+
   return (
     <>
       <div className={cls.scrim} onClick={onClose} aria-hidden />
-      <Panel className={cls.panel} role="dialog" aria-modal="true" aria-label={label}>
+      <Panel
+        ref={variant === "modal" ? setPanel : undefined}
+        tabIndex={variant === "modal" ? -1 : undefined}
+        className={cls.panel}
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+      >
         {variant === "drawer" && (
           <div className="mb-2 flex items-start justify-between gap-3">
             <div className="text-xs text-link [overflow-wrap:anywhere]">{breadcrumb}</div>

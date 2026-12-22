@@ -521,3 +521,39 @@ export function useViewState(): [ViewState, (patch: Partial<ViewState>) => void]
 
   return [view, update];
 }
+
+/** One route outside the dashboard needs its query-string state too — the audit
+ *  log's filters (issue 430: "audit filters kept in the URL"). `parse` reads a
+ *  search string into the state, `serialize` spells it back; `patch` merges a
+ *  change and pushes it, so every filter is bookmarkable and Back restores it.
+ *  The dashboard keeps `useViewState` (its table-driven ViewState); this is the
+ *  plain-record cousin for pages whose state is a handful of scalar filters. */
+export function useQueryState<S>(
+  parse: (search: string) => S,
+  serialize: (state: S) => string,
+): [S, (patch: Partial<S>) => void] {
+  const [state, setState] = useState<S>(() => parse(window.location.search));
+  const ref = useRef(state);
+
+  useEffect(() => {
+    const onPop = () => {
+      ref.current = parse(window.location.search);
+      setState(ref.current);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+    // parse and serialize are module-level constants at every call site.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const patch = useCallback((p: Partial<S>) => {
+    const next = { ...ref.current, ...p };
+    ref.current = next;
+    const search = serialize(next);
+    window.history.pushState(null, "", search ? `?${search}` : window.location.pathname);
+    setState(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return [state, patch];
+}

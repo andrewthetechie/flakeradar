@@ -171,9 +171,33 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The one 401 witness for every signed-in call, registered by the auth shell
+ * (auth/Root.tsx): a session that dies mid-use redirects to /login with the
+ * current page as the return target. The login endpoints do not use it — their
+ * 401 is the flow's own answer, not a lost session — which is why auth/api.ts
+ * keeps its own request style and only borrows this hook.
+ */
+export type UnauthorizedHandler = () => void;
+let onUnauthorized: UnauthorizedHandler | null = null;
+
+/** The shell registers its redirect here; pages never see the hook. */
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  onUnauthorized = handler;
+}
+
+/** Fires the registered handler, if one is set. Every 401 this module or the
+ *  auth module sees goes through here, once. */
+export function witnessUnauthorized(): void {
+  onUnauthorized?.();
+}
+
 async function getJson<T>(url: string): Promise<T> {
   const resp = await fetch(url);
-  if (!resp.ok) throw new ApiError(`${url} -> ${resp.status}`, resp.status);
+  if (!resp.ok) {
+    if (resp.status === 401) witnessUnauthorized();
+    throw new ApiError(`${url} -> ${resp.status}`, resp.status);
+  }
   return resp.json() as Promise<T>;
 }
 
@@ -418,7 +442,10 @@ export async function setQuarantine(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!resp.ok) throw new ApiError(`quarantine ${id} -> ${resp.status}`, resp.status);
+  if (!resp.ok) {
+    if (resp.status === 401) witnessUnauthorized();
+    throw new ApiError(`quarantine ${id} -> ${resp.status}`, resp.status);
+  }
   return resp.json() as Promise<TestCase>;
 }
 
@@ -438,7 +465,10 @@ export async function setAcknowledge(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!resp.ok) throw new ApiError(`acknowledge ${kind} ${id} -> ${resp.status}`, resp.status);
+  if (!resp.ok) {
+    if (resp.status === 401) witnessUnauthorized();
+    throw new ApiError(`acknowledge ${kind} ${id} -> ${resp.status}`, resp.status);
+  }
   return resp.json() as Promise<TestCase | Job>;
 }
 

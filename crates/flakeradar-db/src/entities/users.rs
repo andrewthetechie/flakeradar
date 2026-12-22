@@ -23,10 +23,30 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::login_tickets::Entity")]
+    LoginTickets,
+    #[sea_orm(has_many = "super::recovery_codes::Entity")]
+    RecoveryCodes,
     #[sea_orm(has_many = "super::sessions::Entity")]
     Sessions,
+    #[sea_orm(has_many = "super::totp_failures::Entity")]
+    TotpFailures,
     #[sea_orm(has_many = "super::user_repos::Entity")]
     UserRepos,
+    #[sea_orm(has_one = "super::user_totp::Entity")]
+    UserTotp,
+}
+
+impl Related<super::login_tickets::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::LoginTickets.def()
+    }
+}
+
+impl Related<super::recovery_codes::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::RecoveryCodes.def()
+    }
 }
 
 impl Related<super::sessions::Entity> for Entity {
@@ -35,9 +55,21 @@ impl Related<super::sessions::Entity> for Entity {
     }
 }
 
+impl Related<super::totp_failures::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::TotpFailures.def()
+    }
+}
+
 impl Related<super::user_repos::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::UserRepos.def()
+    }
+}
+
+impl Related<super::user_totp::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserTotp.def()
     }
 }
 

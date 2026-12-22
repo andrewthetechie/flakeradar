@@ -75,13 +75,14 @@ export default defineConfig({
   projects: [
     {
       name: "ui",
-      testMatch: /ui\.spec\.ts/,
+      testMatch: /(^|\/)(ui|auth)\.spec\.ts$/,
       use: { baseURL: `http://127.0.0.1:${UI_PORT}` },
     },
     {
       name: "e2e",
       testMatch: /e2e\.spec\.ts/,
-      use: { baseURL: `http://127.0.0.1:${E2E_PORT}` },
+      // The install's public origin, which a signed-in write must match.
+      use: { baseURL: `http://localhost:${E2E_PORT}` },
     },
   ],
 });

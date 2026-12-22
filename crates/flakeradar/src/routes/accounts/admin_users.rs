@@ -6,8 +6,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 
-use flakeradar_core::auth::{UserListOut, UserOut};
-use flakeradar_db::auth::{self, NewUser, UserPatch};
+use flakeradar_core::auth::{UserListOut, UserOut, validate_password};
+use flakeradar_db::auth::{self, AuthError, NewUser, UserPatch};
+use flakeradar_db::totp;
 
 use super::{
     AdminIdPath, ApiJson, ApiPath, ApiQuery, AppState, Auth, CreateUserBody, PageQuery,
@@ -27,8 +28,24 @@ pub async fn list_users(
 ) -> RouteResult<Json<UserListOut>> {
     admin(&state, &auth, "user.update", None).await?;
     let (limit, offset) = page.bounds();
-    let (items, total) = auth::list_users(state.pool(), limit, offset).await?;
+    let (mut items, total) = auth::list_users(state.pool(), limit, offset).await?;
+    for user in &mut items {
+        mark_blocked(&state, user).await?;
+    }
     Ok(Json(UserListOut { items, total }))
+}
+
+/// Says whether the User's authenticator codes are blocked for now.
+async fn mark_blocked(state: &AppState, user: &mut UserOut) -> RouteResult<()> {
+    let now = state.clock().now();
+    user.second_factor_blocked = totp::codes_blocked(state.pool(), user.id, now).await?;
+    Ok(())
+}
+
+/// The admin User item for `user`.
+async fn marked(state: &AppState, mut user: UserOut) -> RouteResult<Json<UserOut>> {
+    mark_blocked(state, &mut user).await?;
+    Ok(Json(user))
 }
 
 /// Creates a User.
@@ -52,9 +69,13 @@ pub async fn create_user(
         must_change_password: true,
         created_by: auth.caller.name.clone(),
     };
-    let user = auth::create_user(
+    // Checked first, so a refused password is never hashed.
+    validate_password(&new.password).map_err(AuthError::from)?;
+    let hash = state.signin().passwords.hash(new.password.clone()).await?;
+    let user = auth::create_user_hashed(
         state.pool(),
         &new,
+        hash,
         &auth.caller,
         auth.client_ip.as_deref(),
         state.clock().now(),
@@ -76,7 +97,7 @@ pub async fn get_user(
 ) -> RouteResult<Json<UserOut>> {
     admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
     match auth::get_user(state.pool(), path.id).await? {
-        Some(user) => Ok(Json(user)),
+        Some(user) => marked(&state, user).await,
         None => Err(RouteError::NotFound("User not found".to_owned())),
     }
 }
@@ -108,7 +129,7 @@ pub async fn update_user(
         state.clock().now(),
     )
     .await?;
-    Ok(Json(user))
+    marked(&state, user).await
 }
 
 /// Deletes a User.
@@ -154,7 +175,7 @@ pub async fn disable_user(
         state.clock().now(),
     )
     .await?;
-    Ok(Json(user))
+    marked(&state, user).await
 }
 
 /// Enables a User.
@@ -177,7 +198,7 @@ pub async fn enable_user(
         state.clock().now(),
     )
     .await?;
-    Ok(Json(user))
+    marked(&state, user).await
 }
 
 /// Resets a User's password.
@@ -193,10 +214,12 @@ pub async fn reset_password(
     ApiJson(body): ApiJson<ResetPasswordBody>,
 ) -> RouteResult<StatusCode> {
     admin(&state, &auth, "password.reset", Some(&path.id.to_string())).await?;
-    auth::set_password(
+    validate_password(&body.new_password).map_err(AuthError::from)?;
+    let hash = state.signin().passwords.hash(body.new_password).await?;
+    auth::set_password_hash(
         state.pool(),
         path.id,
-        &body.new_password,
+        hash,
         true,
         &auth.caller,
         auth.client_ip.as_deref(),
@@ -221,5 +244,13 @@ pub async fn reset_totp(
     if auth::get_user(state.pool(), path.id).await?.is_none() {
         return Err(RouteError::NotFound("User not found".to_owned()));
     }
+    totp::reset(
+        state.pool(),
+        path.id,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

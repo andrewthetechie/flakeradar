@@ -15,6 +15,7 @@ export function TestDrawer({
   onToggleAcknowledge,
   onOpenJob,
   onOpenCiRun,
+  canWrite = true,
 }: {
   testId: number;
   history: History | null;
@@ -23,6 +24,10 @@ export function TestDrawer({
   onToggleAcknowledge: (t: TestCase) => void;
   onOpenJob: (jobId: number) => void;
   onOpenCiRun: (repo: string, ciRun: string, attempt: number | null) => void;
+  /** False for a read-only User: the Quarantine and Acknowledge buttons are
+   *  hidden, not disabled (issue 430, story 27). Only the dashboard passes
+   *  this; the default keeps today's controls for a bare test render. */
+  canWrite?: boolean;
 }) {
   const loaded = history != null && history.test.id === testId;
   const loc = history?.location;
@@ -80,22 +85,26 @@ export function TestDrawer({
               )}
             </div>
             <div className="flex gap-2">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onToggleQuarantine(history.test)}
-              >
-                {history.test.quarantined ? "Un-quarantine" : "Quarantine"}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onToggleAcknowledge(history.test)}
-              >
-                {isAcknowledged(history.test.acknowledged_until)
-                  ? "Clear acknowledgement"
-                  : "Acknowledge"}
-              </button>
+              {canWrite && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onToggleQuarantine(history.test)}
+                >
+                  {history.test.quarantined ? "Un-quarantine" : "Quarantine"}
+                </button>
+              )}
+              {canWrite && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onToggleAcknowledge(history.test)}
+                >
+                  {isAcknowledged(history.test.acknowledged_until)
+                    ? "Clear acknowledgement"
+                    : "Acknowledge"}
+                </button>
+              )}
             </div>
           </div>
           {history.test.quarantined && (

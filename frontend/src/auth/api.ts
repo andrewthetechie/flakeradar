@@ -1,0 +1,248 @@
+// The auth contract with the Rust backend (issue 430, contract.md). Every type
+// mirrors a wire shape; every fetcher throws `ApiRequestError` carrying the
+// server's `{"detail": ...}` message, so the pages show the server's own words.
+//
+// Two request styles, on purpose:
+//  - `request` (below) feeds every signed-in call. A 401 it sees is a session
+//    that died mid-use, so it calls the module's unauthorized hook — the shell
+//    registers a redirect to /login with the current path as the return target —
+//    and then throws.
+//  - `login`/`loginTotp` use their own `postLoginJson`: their 401s are the
+//    login flow's ordinary answers (wrong password, captcha now required), never
+//    a lost session, so they parse the body and hand it to the page as a value.
+//    Nothing here reads the body twice (a consumed body reads as empty).
+
+export type AccessLevel = "read" | "write" | "admin";
+
+/** The signed-in user the API answers with (`Me` in the contract). */
+export interface Me {
+  id: number;
+  username: string;
+  access_level: AccessLevel;
+  all_repos: boolean;
+  repos: string[];
+  must_change_password: boolean;
+  totp_enabled: boolean;
+}
+
+export interface AuthWarning {
+  code: "totp_key_unreadable";
+  /** How many Users have secrets the current key cannot decrypt. */
+  affected: number;
+}
+
+/** GET /api/auth/state — the page's first call, open and unauthenticated. */
+export interface AuthState {
+  setup_required: boolean;
+  user: Me | null;
+  totp_available: boolean;
+  captcha_available: boolean;
+  /** Admins only; absent otherwise. */
+  warnings?: AuthWarning[];
+}
+
+/** `{"detail": "..."}` is the error shape today; `code` carries the machine tag
+ *  (`password_change_required`) some 403s add. */
+interface ErrorBody {
+  detail?: string;
+  code?: string;
+}
+
+/** A failed request that carries the server's detail: pages render `detail`
+ *  rather than the `"<url> -> <status>"` wording the dashboard's ApiError uses. */
+export class ApiRequestError extends Error {
+  constructor(
+    readonly status: number,
+    readonly detail: string,
+    /** The machine tag, when the body carried one (`password_change_required`). */
+    readonly code?: string,
+  ) {
+    super(detail);
+    this.name = "ApiRequestError";
+  }
+}
+
+// The 401 witness lives in the lowest-level module (../api) so the dashboard's
+// own fetchers reach it too; this module re-exports the setter for the shell.
+import {
+  setUnauthorizedHandler as setSharedUnauthorizedHandler,
+  witnessUnauthorized,
+} from "../api";
+export const setUnauthorizedHandler = setSharedUnauthorizedHandler;
+
+async function parseBody(resp: Response): Promise<ErrorBody | null> {
+  try {
+    return (await resp.json()) as ErrorBody;
+  } catch {
+    // Non-JSON error body (a proxy page, an empty 500): the status is the message.
+    return null;
+  }
+}
+
+function detailOf(url: string, status: number, body: ErrorBody | null): string {
+  return body?.detail ?? `${url} -> ${status}`;
+}
+
+/** One JSON request of the signed-in API: 2xx answers parsed (204 → undefined),
+ *  a 401 calls the unauthorized hook first, any failure throws ApiRequestError. */
+export async function request<T>(
+  method: "GET" | "POST" | "PATCH" | "DELETE",
+  url: string,
+  body?: unknown,
+): Promise<T | undefined> {
+  const resp = await fetch(url, {
+    method,
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (resp.ok) {
+    if (resp.status === 204) return undefined;
+    const type = resp.headers.get("Content-Type") ?? "";
+    if (!type.includes("json")) return undefined;
+    return (await resp.json()) as T;
+  }
+  if (resp.status === 401) witnessUnauthorized();
+  const parsed = await parseBody(resp);
+  throw new ApiRequestError(resp.status, detailOf(url, resp.status, parsed), parsed?.code);
+}
+
+export const fetchAuthState = () =>
+  request<AuthState>("GET", "/api/auth/state") as Promise<AuthState>;
+
+// --- Login (its own request style; see the file comment) -------------------
+
+/** What one login step came back as. The union is the page's whole branch table:
+ *  `invalid` renders the detail (and the captcha when asked), `rate_limited`
+ *  starts the wait. A 401 here is a wrong password, not a lost session. */
+export type LoginOutcome =
+  | { kind: "ok"; user: Me }
+  | { kind: "totp_required"; ticket: string }
+  | { kind: "invalid"; detail: string; captchaRequired: boolean }
+  | { kind: "rate_limited"; retryAfterSeconds: number };
+
+function retryAfterSeconds(resp: Response): number {
+  const raw = Number(resp.headers.get("Retry-After"));
+  return Number.isFinite(raw) && raw >= 0 ? raw : 0;
+}
+
+async function postLoginJson(url: string, body: unknown): Promise<LoginOutcome> {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (resp.ok) {
+    const data = (await resp.json()) as { status: string; user?: Me; ticket?: string };
+    return data.status === "ok" && data.user
+      ? { kind: "ok", user: data.user }
+      : { kind: "totp_required", ticket: data.ticket ?? "" };
+  }
+  const parsed = await parseBody(resp);
+  if (resp.status === 429)
+    return { kind: "rate_limited", retryAfterSeconds: retryAfterSeconds(resp) };
+  return {
+    kind: "invalid",
+    detail: parsed?.detail ?? `${url} -> ${resp.status}`,
+    captchaRequired: (parsed as { captcha_required?: boolean } | null)?.captcha_required === true,
+  };
+}
+
+/** POST /api/auth/login {username, password, captcha?}. `captcha` is the solved
+ *  ALTCHA payload string, sent only when the widget produced one. */
+export function login(username: string, password: string, captcha?: string): Promise<LoginOutcome> {
+  return postLoginJson("/api/auth/login", {
+    username,
+    password,
+    ...(captcha === undefined ? {} : { captcha }),
+  });
+}
+
+/** POST /api/auth/login/totp — a TOTP code or a recovery code, under the ticket
+ *  the password step handed out. */
+export function loginTotp(
+  ticket: string,
+  answer: { code?: string; recovery_code?: string },
+): Promise<LoginOutcome> {
+  return postLoginJson("/api/auth/login/totp", { ticket, ...answer });
+}
+
+/** POST /api/auth/logout — 204; the caller then re-reads /api/auth/state. */
+export const logout = () => request<void>("POST", "/api/auth/logout");
+
+// --- Account ---------------------------------------------------------------
+
+export interface TotpSetup {
+  secret: string;
+  otpauth_uri: string;
+  /** The QR code as a self-contained SVG document; the page shows it as an
+   *  img data URI and never as raw HTML. */
+  qr_svg: string;
+}
+
+export const startTotp = (currentPassword: string) =>
+  request<TotpSetup>("POST", "/api/account/totp/start", {
+    current_password: currentPassword,
+  }) as Promise<TotpSetup>;
+
+/** 200 {recovery_codes:[10]} — shown once. */
+export const confirmTotp = (code: string) =>
+  request<{ recovery_codes: string[] }>("POST", "/api/account/totp/confirm", {
+    code,
+  }) as Promise<{ recovery_codes: string[] }>;
+
+export const disableTotp = (currentPassword: string) =>
+  request<void>("POST", "/api/account/totp/disable", { current_password: currentPassword });
+
+/** 204; every other session of this user ends too. */
+export const changePassword = (currentPassword: string, newPassword: string) =>
+  request<void>("POST", "/api/account/password", {
+    current_password: currentPassword,
+    new_password: newPassword,
+  });
+
+export interface SessionInfo {
+  id: number;
+  created_at: string;
+  last_seen_at: string;
+  ip: string | null;
+  user_agent: string | null;
+  current: boolean;
+}
+
+export const fetchSessions = () =>
+  request<{ items: SessionInfo[] }>("GET", "/api/account/sessions") as Promise<{
+    items: SessionInfo[];
+  }>;
+
+export const endSession = (id: number) => request<void>("DELETE", `/api/account/sessions/${id}`);
+
+// --- Own activity ----------------------------------------------------------
+
+/** One audit entry, the shape /api/admin/audit answers with too (`audit.ts`). */
+export interface AuditEvent {
+  id: number;
+  at: string;
+  caller_kind: "user" | "api_token" | "cli" | "system" | "anonymous";
+  caller_id: number | null;
+  caller_name: string;
+  client_name: string | null;
+  secret_id: number | null;
+  action: string;
+  repo: string | null;
+  target: string | null;
+  outcome: "ok" | "denied" | "failed";
+  ip: string | null;
+  detail: Record<string, unknown> | null;
+}
+
+export interface EventPage {
+  items: AuditEvent[];
+  total: number;
+}
+
+/** The user's own login and MCP audit entries. */
+export const fetchActivity = (limit: number, offset: number) =>
+  request<EventPage>(
+    "GET",
+    `/api/account/activity?limit=${limit}&offset=${offset}`,
+  ) as Promise<EventPage>;

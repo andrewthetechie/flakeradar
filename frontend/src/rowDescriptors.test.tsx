@@ -194,7 +194,7 @@ describe("row descriptor slot", () => {
     // The one context: the open row, its data, and App's whole handler set —
     // which the entry picks apart for its own drawer's props.
     expect(lastRender()?.kind).toBe("alpha");
-    expect(lastRender()?.ctx).toEqual({ id: 501, data: "alpha-501", handlers });
+    expect(lastRender()?.ctx).toEqual({ id: 501, data: "alpha-501", handlers, canWrite: true });
     expect(screen.queryByTestId("drawer-omega")).toBeNull();
   });
 
@@ -542,29 +542,35 @@ describe("the production row table", () => {
 
   it("hands each drawer its own payload, and nothing when the payload is the other kind's", () => {
     // The Tests entry with a Test history: the drawer reads it.
-    render(<div>{testsRow?.render({ id: 7, data: aTestHistory(7), handlers })}</div>);
+    render(
+      <div>{testsRow?.render({ id: 7, data: aTestHistory(7), handlers, canWrite: true })}</div>,
+    );
     expect(screen.getByText("test-7")).toBeInTheDocument();
 
     // A Job history under the same id is not this entry's payload — the slot's
     // data is untyped, because the table is heterogeneous — so the entry passes
     // null and the drawer shows its Loading arm rather than a wrong-payload read.
     cleanup();
-    render(<div>{testsRow?.render({ id: 7, data: aJobHistory(7), handlers })}</div>);
+    render(
+      <div>{testsRow?.render({ id: 7, data: aJobHistory(7), handlers, canWrite: true })}</div>,
+    );
     expect(screen.getByText("Loading…")).toBeInTheDocument();
     expect(screen.queryByText("job-7")).toBeNull();
 
     // The Jobs entry, the mirror image: its own payload reads, a Test's does not.
     cleanup();
-    render(<div>{jobsRow?.render({ id: 3, data: aJobHistory(3), handlers })}</div>);
+    render(<div>{jobsRow?.render({ id: 3, data: aJobHistory(3), handlers, canWrite: true })}</div>);
     expect(screen.getByText("job-3")).toBeInTheDocument();
     cleanup();
-    render(<div>{jobsRow?.render({ id: 3, data: aTestHistory(3), handlers })}</div>);
+    render(
+      <div>{jobsRow?.render({ id: 3, data: aTestHistory(3), handlers, canWrite: true })}</div>,
+    );
     expect(screen.getByText("Loading…")).toBeInTheDocument();
     expect(screen.queryByText("test-3")).toBeNull();
 
     // A payload for another row of the same kind is equally unreadable.
     cleanup();
-    render(<div>{jobsRow?.render({ id: 3, data: aJobHistory(4), handlers })}</div>);
+    render(<div>{jobsRow?.render({ id: 3, data: aJobHistory(4), handlers, canWrite: true })}</div>);
     expect(screen.getByText("Loading…")).toBeInTheDocument();
   });
 
@@ -581,7 +587,11 @@ describe("the production row table", () => {
       openCiRun,
     };
 
-    render(<div>{testsRow?.render({ id: 7, data: aTestHistory(7), handlers: testHandlers })}</div>);
+    render(
+      <div>
+        {testsRow?.render({ id: 7, data: aTestHistory(7), handlers: testHandlers, canWrite: true })}
+      </div>,
+    );
     const test = aTestHistory(7).test;
     // Each entry names its own kind and decision: the control passes only its row.
     fireEvent.click(screen.getByRole("button", { name: "Quarantine" }));
@@ -609,6 +619,7 @@ describe("the production row table", () => {
           id: 3,
           data: aJobHistory(3),
           handlers: { ...handlers, openTest, openSiblingJob, toggleDecision },
+          canWrite: true,
         })}
       </div>,
     );

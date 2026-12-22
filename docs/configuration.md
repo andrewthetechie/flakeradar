@@ -42,6 +42,10 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `WEBHOOK_FORMAT` | `json` | `json` posts a list of event objects. `slack` posts `{"text": ...}` with one line for each event. |
 | `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. |
 | `TRUSTED_PROXIES` | empty | A comma-separated list of IP addresses or CIDR ranges whose `X-Forwarded-For` header is trusted for the client IP in sessions and the Audit log. Empty trusts no proxy, so the socket peer is the client. |
+| `TOTP_KEY` | empty (2FA not offered) | The key that encrypts two-factor secrets: 32 bytes in base64, for example from `openssl rand -base64 32`. See [Two-factor key](#two-factor-key). |
+| `TOTP_KEY_FILE` | empty | A file that holds `TOTP_KEY`. Setting both stops the start-up. |
+| `TOTP_KEY_PREVIOUS` | empty | The key that a key change moves away from. |
+| `TOTP_KEY_PREVIOUS_FILE` | empty | A file that holds `TOTP_KEY_PREVIOUS`. Setting both stops the start-up. |
 | `AUDIT_RETENTION_DAYS` | 90 | How many days Audit log entries and daily read counts are kept. The existing retention prune deletes older rows. |
 | `WORKER_POLL_SECONDS` | `1.0` | How often the report processor checks an empty queue. |
 | `MAX_REPORT_RETRIES` | `3` | How many times FlakeRadar processes a report again after a transient failure. |
@@ -53,6 +57,60 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `PRUNE_BATCH` | `5000` | How many rows one retention round deletes from each table. |
 | `PRUNE_TIME_BUDGET_SECONDS` | `60` | The time limit of one retention run. The next run continues from where the last run stopped. |
 | `CORS_ORIGINS` | `http://localhost:5173` | The origin of the frontend dev server. |
+
+## Two-factor key
+
+Without `TOTP_KEY`, users cannot turn on 2FA. A user who has 2FA on is always
+asked for the second step, also when the key is missing or wrong.
+
+To change the key, set the new one as `TOTP_KEY` and the old one as
+`TOTP_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret again at
+start-up, so nobody enrolls again. After that start you can remove
+`TOTP_KEY_PREVIOUS`.
+
+With more than one server, do not remove the old key after a rolling restart. A
+server that still has only the old key can turn on 2FA with it after the other
+servers have encrypted the secrets again. Do these steps:
+
+1. Restart all servers with both keys.
+2. When no server with only the old key runs, restart all servers one more time
+   with both keys.
+3. Remove `TOTP_KEY_PREVIOUS`, then restart.
+
+If FlakeRadar cannot read stored secrets, it logs an error with the number of
+users, shows admins a warning and sets the
+`flakeradar_totp_unreadable_secrets` metric. Recovery codes still work. To
+repair it, give the right key back. If the key is lost, reset 2FA for each user
+on the admin page, or with `flakeradar admin reset-password <name> --clear-2fa`.
+
+## Login limits
+
+FlakeRadar limits password, code and recovery code attempts for each client
+address, and for each username from one address. Over a limit it answers `429`
+with `Retry-After`. The sign-in password, authenticator codes, recovery codes
+and the account pages each have their own limits. IPv6 clients are counted by
+their /64, and each /48 has a second, higher limit. Making a captcha challenge
+is limited by address too.
+
+No limit for a username alone blocks anyone, so one client cannot lock another
+out. After 3 failures for a username or an address, a login also needs a
+proof-of-work captcha. The captcha needs HTTPS, so it is used only when
+`PUBLIC_URL` starts with `https://`. On plain HTTP the address limits are the
+only limits, and guesses from many addresses add up.
+
+After 20 wrong authenticator codes for one user in 24 hours, FlakeRadar checks
+no more codes for that user until the window passes. A recovery code still
+works, sessions that are open stay open, and an admin 2FA reset lifts the block.
+The admin page's user data shows it as `second_factor_blocked`, and the Audit
+log records `totp.blocked`. This count is in the database.
+
+A server hashes at most 4 passwords at once and holds a short queue. When the
+queue is full it answers `503` with `Retry-After`. Captcha challenges have the
+same bound.
+
+The other limits are held in memory in each process and start empty after a
+restart. Behind a reverse proxy, set `TRUSTED_PROXIES`, or all users share one
+address limit.
 
 ## Logs
 

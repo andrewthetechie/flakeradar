@@ -2,8 +2,9 @@
 // Postgres container whose image tag comes from `.github/postgres-version`, the
 // real `flakeradar` binary with the built dashboard embedded, and the data
 // `samples/simulate_ci.py` seeds. Nothing here reaches outside the machine — no
-// GitHub token, so no issue filing; no Webhook URL, so no Notifications; no
-// public origin.
+// GitHub token, so no issue filing; no Webhook URL, so no Notifications. The
+// public origin is the localhost URL the browser uses, and the TOTP key is a
+// fixed test value. It makes no User: `e2e/auth-e2e.spec.ts` starts from none.
 //
 // Playwright calls the default export as `globalSetup`, so the install is up and
 // FULLY SEEDED before the first test navigates: the seeder posts 44 Reports and
@@ -36,6 +37,8 @@ const PORT = Number(process.env.E2E_CORE_PORT ?? 8543);
 const PG_PORT = Number(process.env.E2E_PG_PORT ?? 15432);
 const HOST = "127.0.0.1";
 const TOKEN = "e2e-install-token";
+/** Thirty-two "A"s: a TOTP key for a throwaway database. */
+const TOTP_KEY = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
 const PG_CONTAINER = "fr-e2e-pg";
 // The supported major is stated once, in the file the whole stack reads; this
 // script derives its image tag from it rather than naming a version of its own.
@@ -166,6 +169,9 @@ async function seeded() {
 export default async function startMockInstall() {
   const bin = requireInstall();
   await startPostgres();
+  // What the specs' `flakeradar admin create` runs against.
+  process.env.E2E_BIN = bin;
+  process.env.E2E_CLI_DATABASE_URL = databaseUrl();
 
   const core = spawn(bin, [], {
     cwd: ROOT,
@@ -175,6 +181,8 @@ export default async function startMockInstall() {
       FLAKERADAR_API_TOKEN: TOKEN,
       FLAKERADAR_HOST: HOST,
       FLAKERADAR_PORT: String(PORT),
+      FLAKERADAR_PUBLIC_URL: `http://localhost:${PORT}`,
+      FLAKERADAR_TOTP_KEY: TOTP_KEY,
       // No token, so no GitHub task; no Webhook URL, so no Notifications. Both
       // are left unset rather than set to nothing, so this install cannot reach
       // the network — and it needs no `FLAKERADAR_ALLOW_INSECURE`, because the

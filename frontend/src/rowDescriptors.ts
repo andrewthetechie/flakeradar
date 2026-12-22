@@ -74,6 +74,8 @@ export interface DrawerContext {
    *  narrows it with its drawer's id guard; see `isTestHistory`. */
   data: unknown;
   handlers: DrawerHandlers;
+  /** False for a read-only User: the drawer hides its decision buttons. */
+  canWrite: boolean;
 }
 
 /** The reversible human decisions the dashboard knows, and their names. */
@@ -173,7 +175,7 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
     rowId: (view) => view.test,
     load: (rowId, guard, request) =>
       rowId == null ? Promise.resolve(null) : loadTestHistory(rowId, guard, request),
-    render: ({ id, data, handlers }) =>
+    render: ({ id, data, handlers, canWrite }) =>
       createElement(TestDrawer, {
         testId: id,
         history: isTestHistory(data, id) ? data : null,
@@ -182,6 +184,7 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
         onToggleAcknowledge: (t) => void handlers.toggleDecision("tests", "acknowledge", t),
         onOpenJob: handlers.openJobFromTest,
         onOpenCiRun: handlers.openCiRun,
+        canWrite,
       }),
     decisions: {
       // The facts App spells today at its three confirmed-decision declarations
@@ -230,7 +233,7 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
     rowId: (view) => view.job,
     load: (rowId, guard, request) =>
       rowId == null ? Promise.resolve(null) : loadJobHistory(rowId, guard, request),
-    render: ({ id, data, handlers }) =>
+    render: ({ id, data, handlers, canWrite }) =>
       createElement(JobDrawer, {
         jobId: id,
         history: isJobHistory(data, id) ? data : null,
@@ -239,6 +242,7 @@ export const ROW_DESCRIPTORS: RowDescriptor<RowKind>[] = [
         onOpenJob: handlers.openSiblingJob,
         onOpenCiRun: handlers.openCiRun,
         onAcknowledge: (j) => void handlers.toggleDecision("jobs", "acknowledge", j),
+        canWrite,
       }),
     decisions: {
       // Acknowledge only: a Job has no Quarantine — the Tests entry above has it,
@@ -283,6 +287,9 @@ export interface RowDrawerSlotOptions<K extends string> {
   /** Every error write, mirrored onto the surface shared with the list load. */
   onErrorChange?: (message: string | null) => void;
   handlers: DrawerHandlers;
+  /** False for a read-only User: the drawers hide quarantine, acknowledge and
+   *  issue controls. */
+  canWrite?: boolean;
 }
 
 /**
@@ -298,7 +305,16 @@ export interface RowDrawerSlotOptions<K extends string> {
 export function useRowDrawerSlot<K extends string = RowKind>(
   options: RowDrawerSlotOptions<K>,
 ): { data: unknown; node: ReactNode } {
-  const { table, view, pageNumber, refresh, registry, onErrorChange, handlers } = options;
+  const {
+    table,
+    view,
+    pageNumber,
+    refresh,
+    registry,
+    onErrorChange,
+    handlers,
+    canWrite = true,
+  } = options;
   // The declaration this view displays, and the row it displays. Both are
   // derived from the view on every render, exactly as the two option pairs this
   // replaces were spelled out per kind.
@@ -332,7 +348,9 @@ export function useRowDrawerSlot<K extends string = RowKind>(
   return {
     data: load.data,
     node:
-      open == null || rowId == null ? null : open.render({ id: rowId, data: load.data, handlers }),
+      open == null || rowId == null
+        ? null
+        : open.render({ id: rowId, data: load.data, handlers, canWrite }),
   };
 }
 

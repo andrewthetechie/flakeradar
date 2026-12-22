@@ -401,6 +401,70 @@
         ],
         "type": "object"
       },
+      "AuthStateOut": {
+        "description": "What the web UI asks first.",
+        "properties": {
+          "captcha_available": {
+            "description": "Whether this instance can ask for a captcha.",
+            "type": "boolean"
+          },
+          "setup_required": {
+            "description": "No User exists yet.",
+            "type": "boolean"
+          },
+          "totp_available": {
+            "description": "Whether 2FA can be turned on.",
+            "type": "boolean"
+          },
+          "user": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MeOut",
+                "description": "The signed-in User, or null."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warnings": {
+            "description": "Problems, sent to admins only.",
+            "items": {
+              "$ref": "#/components/schemas/AuthWarningOut"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "setup_required",
+          "totp_available",
+          "captcha_available"
+        ],
+        "type": "object"
+      },
+      "AuthWarningOut": {
+        "description": "A problem an admin should see.",
+        "properties": {
+          "affected": {
+            "description": "How many Users it affects.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "code": {
+            "description": "The problem, such as `totp_key_unreadable`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "affected"
+        ],
+        "type": "object"
+      },
       "CallerKind": {
         "description": "The kind of Caller an Audit event records.",
         "enum": [
@@ -1535,6 +1599,116 @@
         ],
         "type": "object"
       },
+      "LoginOut": {
+        "description": "What a sign-in step answers.",
+        "oneOf": [
+          {
+            "description": "Signed in; the response sets the session cookie.",
+            "properties": {
+              "status": {
+                "enum": [
+                  "ok"
+                ],
+                "type": "string"
+              },
+              "user": {
+                "$ref": "#/components/schemas/MeOut",
+                "description": "The signed-in User."
+              }
+            },
+            "required": [
+              "user",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The password was right and a code is needed.",
+            "properties": {
+              "status": {
+                "enum": [
+                  "totp_required"
+                ],
+                "type": "string"
+              },
+              "ticket": {
+                "description": "The single-use ticket for the second step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "ticket",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "LoginRefusedOut": {
+        "description": "Why a sign-in step was refused.",
+        "properties": {
+          "captcha_required": {
+            "description": "Whether the next password attempt needs a captcha.",
+            "type": "boolean"
+          },
+          "detail": {
+            "description": "The message.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail",
+          "captcha_required"
+        ],
+        "type": "object"
+      },
+      "MeOut": {
+        "description": "The signed-in User.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "What the User may do."
+          },
+          "all_repos": {
+            "description": "Whether the Scope covers every Repo.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The User's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "must_change_password": {
+            "description": "Whether the User must choose a new password before anything else.",
+            "type": "boolean"
+          },
+          "repos": {
+            "description": "The Repos of a limited Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "totp_enabled": {
+            "description": "Whether signing in needs a second step.",
+            "type": "boolean"
+          },
+          "username": {
+            "description": "The username.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "access_level",
+          "all_repos",
+          "repos",
+          "must_change_password",
+          "totp_enabled"
+        ],
+        "type": "object"
+      },
       "PipelineReportIn": {
         "description": "One attempt of one Pipeline run.",
         "properties": {
@@ -1763,6 +1937,22 @@
           "processor_leader",
           "pending_reports",
           "oldest_pending_age_seconds"
+        ],
+        "type": "object"
+      },
+      "RecoveryCodesOut": {
+        "description": "The recovery codes, shown once.",
+        "properties": {
+          "recovery_codes": {
+            "description": "Ten codes, each valid once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "recovery_codes"
         ],
         "type": "object"
       },
@@ -2044,6 +2234,67 @@
           "confirmed_flake_count",
           "executions",
           "failures"
+        ],
+        "type": "object"
+      },
+      "SessionListOut": {
+        "description": "The User's live sessions.",
+        "properties": {
+          "items": {
+            "description": "Newest activity first.",
+            "items": {
+              "$ref": "#/components/schemas/SessionOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "SessionOut": {
+        "description": "One of the User's live sessions.",
+        "properties": {
+          "created_at": {
+            "description": "When it began.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "current": {
+            "description": "Whether it is the session asking.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The session's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "ip": {
+            "description": "The address it began from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen_at": {
+            "description": "When it last made a request.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "user_agent": {
+            "description": "The browser it began with.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "last_seen_at",
+          "current"
         ],
         "type": "object"
       },
@@ -2423,6 +2674,29 @@
         ],
         "type": "string"
       },
+      "TotpStartOut": {
+        "description": "What an authenticator app needs.",
+        "properties": {
+          "otpauth_uri": {
+            "description": "The `otpauth://` URI.",
+            "type": "string"
+          },
+          "qr_svg": {
+            "description": "The URI as an SVG QR code.",
+            "type": "string"
+          },
+          "secret": {
+            "description": "The secret in base32.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret",
+          "otpauth_uri",
+          "qr_svg"
+        ],
+        "type": "object"
+      },
       "Trend": {
         "description": "The direction a score moved over the last [`TREND_DAYS`](crate::helpers::TREND_DAYS) days.",
         "enum": [
@@ -2506,6 +2780,10 @@
             },
             "type": "array"
           },
+          "second_factor_blocked": {
+            "description": "Whether wrong authenticator codes have blocked further ones for now, so\nonly a recovery code or a 2FA reset signs the User in.",
+            "type": "boolean"
+          },
           "totp_enabled": {
             "description": "Whether the User has second-factor codes enrolled; false until PR 2.",
             "type": "boolean"
@@ -2523,6 +2801,7 @@
           "repos",
           "must_change_password",
           "totp_enabled",
+          "second_factor_blocked",
           "created_at",
           "created_by_name"
         ],
@@ -2577,6 +2856,165 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/account/activity": {
+      "get": {
+        "description": "# Errors\n\nAnswers a bad page or a database failure.",
+        "operationId": "activity",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEventListOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lists the User's own logins and MCP connections.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/password": {
+      "post": {
+        "description": "# Errors\n\nAnswers a password that breaks the policy, or a database failure.",
+        "operationId": "change_password",
+        "responses": {
+          "204": {
+            "description": "Changed"
+          },
+          "403": {
+            "description": "The current password is wrong"
+          }
+        },
+        "summary": "Changes the User's password and ends their other sessions.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/sessions": {
+      "get": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "sessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionListOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lists the User's live sessions.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/sessions/{id}": {
+      "delete": {
+        "description": "# Errors\n\nAnswers 404 for a session that is not the User's, or a database failure.",
+        "operationId": "end_session",
+        "parameters": [
+          {
+            "description": "The session's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "404": {
+            "description": "Session not found"
+          }
+        },
+        "summary": "Ends one of the User's sessions.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/totp/confirm": {
+      "post": {
+        "description": "# Errors\n\nAnswers 409 with no enrollment under way, or a database failure.",
+        "operationId": "totp_confirm",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryCodesOut"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Wrong code"
+          },
+          "409": {
+            "description": "No enrollment under way"
+          }
+        },
+        "summary": "Turns 2FA on once the User's app shows a right code.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/totp/disable": {
+      "post": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "totp_disable",
+        "responses": {
+          "204": {
+            "description": "2FA is off"
+          },
+          "403": {
+            "description": "The current password is wrong"
+          }
+        },
+        "summary": "Turns the User's own 2FA off.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/totp/start": {
+      "post": {
+        "description": "# Errors\n\nAnswers 409 when no key is configured or 2FA is already on, or a database\nfailure.",
+        "operationId": "totp_start",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpStartOut"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "2FA is not available or already on"
+          }
+        },
+        "summary": "Begins a 2FA enrollment with a new secret.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
     "/api/admin/audit": {
       "get": {
         "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
@@ -3077,6 +3515,136 @@
         "summary": "Clears a User's second factor.",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/api/auth/captcha": {
+      "get": {
+        "description": "# Errors\n\nAnswers 500 when no challenge can be made.\nAn address over its limit gets 429 and a full work queue 503.",
+        "operationId": "captcha",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "An ALTCHA challenge"
+          },
+          "429": {
+            "description": "Too many attempts"
+          },
+          "503": {
+            "description": "The server is busy"
+          }
+        },
+        "summary": "A new proof-of-work challenge.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "description": "# Errors\n\nAnswers a foreign Origin, an over-long password or a database failure.",
+        "operationId": "sign_in",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRefusedOut"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "summary": "Checks a username and password.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/login/totp": {
+      "post": {
+        "description": "# Errors\n\nAnswers a foreign Origin, a body naming neither or both codes, or a database\nfailure.",
+        "operationId": "second_step",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginRefusedOut"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "summary": "Exchanges a login ticket and a code for a session.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "description": "# Errors\n\nAnswers 403 for a cookie without this instance's Origin, or a database\nfailure.",
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Signed out"
+          }
+        },
+        "summary": "Ends the session the cookie names.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/state": {
+      "get": {
+        "description": "# Errors\n\nAnswers 500 when the database does not.",
+        "operationId": "auth_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthStateOut"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Says who is signed in and what this instance offers.",
+        "tags": [
+          "auth"
         ]
       }
     },

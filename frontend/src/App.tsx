@@ -22,12 +22,20 @@ import { ThemeToggle } from "./components/ThemeToggle";
 import { ViewToggle } from "./components/ViewToggle";
 import { createRowReloadRegistry, useListLoad, type GuardedLoader } from "./guardedLoad";
 import { ROW_DESCRIPTORS, useRowDecisions, useRowDrawerSlot } from "./rowDescriptors";
+import { UserMenu } from "./auth/UserMenu";
+import { useAuthOrNull } from "./auth/AuthContext";
 import { isNarrowed, listFilterSlice, useViewState } from "./urlState";
 import { loadViewBundle, type CiRunLoad, type ViewBundle } from "./viewData";
 import { APP_VERSION } from "./version";
 
 export default function App() {
   const [view, setView] = useViewState();
+  // The signed-in user, from the shell's provider. Null only when App renders
+  // without the shell — which is what its own tests do — and then the access
+  // gate is not active: today's controls stay. The shell only ever mounts App
+  // with a user.
+  const auth = useAuthOrNull();
+  const canWrite = auth?.me.access_level !== "read";
   const [repos, setRepos] = useState<RepoInfo[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [jobSummary, setJobSummary] = useState<JobSummary | null>(null);
@@ -169,6 +177,7 @@ export default function App() {
     refresh,
     registry,
     onErrorChange: setError,
+    canWrite,
     handlers: {
       close: closeDrawer,
       openTest: openTestFromJob,
@@ -202,6 +211,7 @@ export default function App() {
           />
           {repo && <CiRunForm repo={repo} onOpen={(ciRun) => openCiRun(repo, ciRun, null)} />}
           <ThemeToggle />
+          {auth && <UserMenu me={auth.me} onSignOut={() => void auth.signOut()} />}
         </div>
       </header>
 
@@ -274,6 +284,7 @@ export default function App() {
                 selectedId={view.test}
                 onSelect={(id) => setView({ test: id })}
                 onToggleQuarantine={(t) => void decisions.toggle("tests", "quarantine", t)}
+                canWrite={canWrite}
               />
             )}
           </div>

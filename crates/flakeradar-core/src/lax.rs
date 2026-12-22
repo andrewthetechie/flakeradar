@@ -178,9 +178,7 @@ fn integer_from_number(
     let Some(float) = number.as_f64() else {
         return Err(Box::new(ValidationIssue::int_type(loc, value.clone())));
     };
-    if !float.is_finite() {
-        return Err(Box::new(ValidationIssue::int_type(loc, value.clone())));
-    }
+    // A JSON number is finite, so only its fraction and size are left to check.
     if float.fract() != 0.0 {
         return Err(Box::new(ValidationIssue::int_from_float(
             loc,
@@ -589,5 +587,15 @@ pub fn recorded<T>(
             issues.push(*issue);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalised_timestamp;
+
+    #[test]
+    fn a_text_too_short_to_hold_an_offset_is_left_alone() {
+        assert_eq!(normalised_timestamp("1z"), "1Z");
     }
 }

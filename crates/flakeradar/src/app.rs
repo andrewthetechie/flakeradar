@@ -21,10 +21,13 @@ use sea_orm::DatabaseConnection;
 
 use crate::assets::{Asset, AssetSource, NoAssets};
 use crate::error::ApiError;
+use crate::gate::Gate;
 use crate::github::Api;
 use crate::middleware::{cors_layer, report_arrival, request_log_layer};
+use crate::password::Passwords;
 use crate::routes;
 use crate::settings::Settings;
+use crate::signin::SignInServices;
 
 /// The largest JSON request body the app accepts unless a route says otherwise.
 ///
@@ -62,6 +65,7 @@ pub struct AppState {
     assets: Arc<dyn AssetSource>,
     clock: SharedClock,
     request_signal: Option<Arc<Notify>>,
+    signin: Arc<SignInServices>,
 }
 
 impl AppState {
@@ -87,6 +91,7 @@ impl AppState {
             assets: Arc::new(NoAssets),
             clock: Arc::new(SystemClock),
             request_signal: None,
+            signin: Arc::default(),
         })
     }
 
@@ -96,6 +101,38 @@ impl AppState {
     pub fn with_clock(mut self, clock: SharedClock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Sets how much work a captcha asks for, so a test can solve one quickly.
+    #[must_use]
+    pub fn with_captcha_work(mut self, cost: u32, counters: u32) -> Self {
+        self.signin = Arc::new(SignInServices {
+            captcha: crate::captcha::Captcha::with_work(cost, counters),
+            ..SignInServices::default()
+        });
+        self
+    }
+
+    /// Sets how much hashing and captcha work may run or wait at once, so a
+    /// test can fill the queues. Call it after [`AppState::with_captcha_work`].
+    #[must_use]
+    pub fn with_sign_in_capacity(mut self, capacity: usize) -> Self {
+        if let Some(signin) = Arc::get_mut(&mut self.signin) {
+            signin.passwords = Passwords::with_capacity(capacity);
+            signin.captcha_gate = Gate::with_capacity(capacity);
+        }
+        self
+    }
+
+    /// The sign-in services, for work that outlives its request.
+    pub(crate) fn shared_signin(&self) -> Arc<SignInServices> {
+        Arc::clone(&self.signin)
+    }
+
+    /// The hashing limit, attempt limits and captcha.
+    #[must_use]
+    pub fn signin(&self) -> &SignInServices {
+        &self.signin
     }
 
     /// The clock every handler reads the current instant from.
@@ -176,7 +213,11 @@ pub fn build_app(state: AppState) -> Router {
     let router = Router::new()
         .merge(routes::router(state.clone()))
         .fallback(not_found)
-        .method_not_allowed_fallback(method_not_allowed);
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::password_gate::enforce,
+        ));
     with_common_layers(router, &settings)
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival

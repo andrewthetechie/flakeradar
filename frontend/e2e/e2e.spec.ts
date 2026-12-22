@@ -5,8 +5,9 @@
 // `samples/simulate_ci.py`. Every number below is that seed's answer: the seeder
 // draws from `random.Random(42)`, so the same 14 CI runs of demo/shop are
 // replayed on every machine and the scores, streaks and counts are fixed.
-import { expect, type Locator, type Page } from "@playwright/test";
+import { expect, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { answerFields, fixtureFields } from "./fixtures";
+import { ORIGIN, signInAsAdmin } from "./install";
 import { test } from "./sharedFixture";
 
 const REPO = "demo/shop";
@@ -39,6 +40,19 @@ const statValue = (drawer: Locator, label: string): Locator =>
   drawer.getByText(label, { exact: true }).locator("xpath=../div[2]");
 
 test.describe("e2e: the shipped dashboard on a mock install", () => {
+  // One sign-in for the file: the dashboard is behind it, and repeating it in
+  // every test would run into the login limits.
+  let session: Awaited<ReturnType<BrowserContext["cookies"]>> = [];
+  test.beforeAll(async ({ browser }) => {
+    const context = await browser.newContext({ baseURL: ORIGIN });
+    await signInAsAdmin(context);
+    session = await context.cookies();
+    await context.close();
+  });
+  test.beforeEach(async ({ context }) => {
+    await context.addCookies(session);
+  });
+
   test("the tiles show the seeded counts and the leaderboard lists worst first", async ({
     page,
   }) => {

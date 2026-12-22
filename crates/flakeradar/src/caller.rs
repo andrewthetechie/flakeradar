@@ -196,7 +196,7 @@ pub async fn resolve_request(
     let authorization = headers
         .get(AUTHORIZATION)
         .map(|value| value.to_str().map(str::to_owned));
-    let cookie = session_cookie(headers);
+    let cookie = session_cookie(headers, state.settings());
 
     let token_presented = api_key.is_some() || authorization.is_some();
     if token_presented {
@@ -298,8 +298,26 @@ fn bearer_token(value: &str) -> Option<String> {
         .then(|| token.trim().to_owned())
 }
 
+/// Whether this instance is reached over HTTPS.
+pub(crate) fn is_https(settings: &Settings) -> bool {
+    settings.public_url.trim().starts_with("https://")
+}
+
+/// The name of this instance's session cookie.
+///
+/// Only an HTTPS instance uses the `__Host-` name, which no other host or path
+/// can set.
+pub(crate) fn session_cookie_name(settings: &Settings) -> &'static str {
+    if is_https(settings) {
+        SECURE_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
+
 /// The session cookie's value from every `Cookie` header.
-fn session_cookie(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn session_cookie(headers: &HeaderMap, settings: &Settings) -> Option<String> {
+    let expected = session_cookie_name(settings);
     for value in headers.get_all(COOKIE) {
         let Ok(text) = value.to_str() else {
             continue;
@@ -308,7 +326,7 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            if name == SESSION_COOKIE || name == SECURE_SESSION_COOKIE {
+            if name == expected {
                 return Some(value.trim().to_owned());
             }
         }
@@ -322,7 +340,7 @@ fn is_write(method: &Method) -> bool {
 }
 
 /// Whether the `Origin` header matches this instance or the configured origins.
-fn origin_matches(headers: &HeaderMap, state: &AppState) -> bool {
+pub(crate) fn origin_matches(headers: &HeaderMap, state: &AppState) -> bool {
     origin_matches_settings(headers, state.settings())
 }
 
@@ -362,23 +380,38 @@ fn url_origin(url: &str) -> Option<&str> {
 /// peer is one of the configured trusted proxies.
 #[must_use]
 pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &[IpNet]) -> Option<String> {
-    let peer = peer?;
+    // A dual-stack socket names an IPv4 peer `::ffff:a.b.c.d`.
+    let peer = peer?.to_canonical();
     if !proxies.iter().any(|net| net.contains(&peer)) {
         return Some(peer.to_string());
     }
-    let forwarded: Vec<IpAddr> = headers
+    let forwarded: Vec<&str> = headers
         .get_all("x-forwarded-for")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|text| text.split(','))
-        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
         .collect();
-    for address in forwarded.iter().rev() {
-        if !proxies.iter().any(|net| net.contains(address)) {
+    for entry in forwarded.iter().rev() {
+        // What is left of an unreadable entry came through it, so none of it is
+        // believed.
+        let Some(address) = forwarded_address(entry) else {
+            break;
+        };
+        if !proxies.iter().any(|net| net.contains(&address)) {
             return Some(address.to_string());
         }
     }
     Some(peer.to_string())
+}
+
+/// The address of one `X-Forwarded-For` entry, which may carry a port.
+fn forwarded_address(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    entry
+        .parse::<IpAddr>()
+        .or_else(|_| entry.parse::<SocketAddr>().map(|socket| socket.ip()))
+        .ok()
+        .map(|address| address.to_canonical())
 }
 
 impl FromRequestParts<AppState> for Auth {
@@ -472,6 +505,22 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_mapped_addresses_are_read_as_ipv4() {
+        let proxies = vec!["10.0.0.0/8".parse::<IpNet>().expect("a CIDR")];
+        let forwarded = headers(&[("x-forwarded-for", "::ffff:198.51.100.7, ::ffff:10.1.2.3")]);
+        let peer: IpAddr = "::ffff:10.0.0.5".parse().expect("an address");
+        assert_eq!(
+            client_ip(Some(peer), &forwarded, &proxies),
+            Some("198.51.100.7".to_owned())
+        );
+        let direct: IpAddr = "::ffff:203.0.113.9".parse().expect("an address");
+        assert_eq!(
+            client_ip(Some(direct), &forwarded, &proxies),
+            Some("203.0.113.9".to_owned())
+        );
+    }
+
+    #[test]
     fn a_public_url_origin_drops_its_path() {
         assert_eq!(
             url_origin("https://flake.example.com/app?x=1"),
@@ -537,19 +586,27 @@ mod tests {
 
     #[test]
     fn the_cookie_header_parser_skips_other_cookies_and_broken_values() {
+        let http = Settings::default();
+        let https = Settings {
+            public_url: "https://flake.example.com".to_owned(),
+            ..Settings::default()
+        };
         assert_eq!(
-            session_cookie(&headers(&[(
-                "cookie",
-                "a=1; flakeradar_session=secret; b=2"
-            )])),
+            session_cookie(
+                &headers(&[("cookie", "a=1; flakeradar_session=secret; b=2")]),
+                &http
+            ),
             Some("secret".to_owned())
         );
         assert_eq!(
-            session_cookie(&headers(&[("cookie", "__Host-flakeradar_session=secure")])),
+            session_cookie(
+                &headers(&[("cookie", "__Host-flakeradar_session=secure")]),
+                &https
+            ),
             Some("secure".to_owned())
         );
         assert_eq!(
-            session_cookie(&headers(&[("cookie", "broken; =; other=1")])),
+            session_cookie(&headers(&[("cookie", "broken; =; other=1")]), &http),
             None
         );
         let mut with_bad = HeaderMap::new();
@@ -557,7 +614,7 @@ mod tests {
             "cookie",
             HeaderValue::from_bytes(b"\xFF").expect("a header"),
         );
-        assert_eq!(session_cookie(&with_bad), None);
+        assert_eq!(session_cookie(&with_bad, &http), None);
     }
 
     #[test]

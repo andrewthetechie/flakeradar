@@ -138,6 +138,9 @@ impl Server {
         flakeradar_db::run_migrations(&pool)
             .await
             .context("migrating the database")?;
+        crate::totp::prepare(&pool, &settings.totp_keys)
+            .await
+            .context("checking the stored 2FA secrets")?;
         let mut state = AppState::new(pool.clone(), Arc::new(settings.clone()))?
             .with_assets(crate::assets::embedded());
         if let Some(signal) = signal {
