@@ -17,8 +17,8 @@ use chrono::{DateTime, FixedOffset};
 use flakeradar::BoxFuture;
 use flakeradar::oauth::address::is_public;
 use flakeradar::oauth::metadata::{
-    DOCUMENT_MAX, Fetched, HttpTransport, MetadataClient, MetadataError, Resolve, Transport,
-    display_name,
+    DOCUMENT_MAX, Fetched, HttpTransport, MetadataClient, MetadataError, Resolve, SystemResolve,
+    Transport, display_name, home_page,
 };
 use flakeradar::oauth::redirect;
 use reqwest::Url;
@@ -243,6 +243,7 @@ async fn only_an_exact_https_url_with_a_path_is_looked_up() {
         "https://client.example",
         "https://client.example/",
         "https://user@client.example/client.json",
+        "https://:pass@client.example/client.json",
         "https://client.example/a/../client.json",
         "https://client.example/client.json#x",
         "https://CLIENT.example/client.json",
@@ -368,6 +369,7 @@ fn redirect_uris_are_limited_to_safe_schemes() {
         "http://attacker.example/cb",
         "http://127.0.0.1.attacker.example/cb",
         "https://user:pass@a.example/cb",
+        "https://:pass@a.example/cb",
         "https://a.example/cb#x",
         "myapp://callback",
         "cursor:callback",
@@ -411,4 +413,212 @@ fn a_display_name_keeps_no_format_characters() {
                   \u{e0001}\u{e0041}\u{e007f}";
     assert_eq!(display_name(&format!("Cla{hidden}ude Code")), "Claude Code");
     assert_eq!(display_name("Zoë 編集 ✨"), "Zoë 編集 ✨");
+}
+
+#[test]
+fn a_home_page_is_a_short_https_url() {
+    let long = format!("https://a.example/{}", "a".repeat(2048));
+    assert_eq!(
+        home_page(Some("https://a.example/")),
+        Some("https://a.example/".to_owned())
+    );
+    for refused in [
+        &long,
+        "https://a.example/\n",
+        "http://a.example/",
+        "nonsense",
+    ] {
+        assert_eq!(home_page(Some(refused)), None, "{refused}");
+    }
+    assert_eq!(display_name("Cla\u{7}ude"), "Claude");
+    assert_eq!(redirect::display_host("not a uri"), "");
+}
+
+/// Answers every request with one `Cache-Control`, or never connects.
+#[derive(Debug)]
+struct Caching {
+    cache_control: Option<&'static str>,
+    reachable: bool,
+    fetches: Mutex<usize>,
+}
+
+impl Transport for Caching {
+    fn get<'a>(
+        &'a self,
+        url: &'a Url,
+        _address: SocketAddr,
+    ) -> BoxFuture<'a, Result<Fetched, MetadataError>> {
+        *self.fetches.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        let answer = if self.reachable {
+            Ok(Fetched {
+                status: 200,
+                cache_control: self.cache_control.map(str::to_owned),
+                body: document(&json!({"client_id": url.as_str()})),
+            })
+        } else {
+            Err(MetadataError::Unreachable)
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+fn caching(cache_control: Option<&'static str>, reachable: bool) -> Arc<Caching> {
+    Arc::new(Caching {
+        cache_control,
+        reachable,
+        fetches: Mutex::default(),
+    })
+}
+
+fn client_over(server: &Arc<Caching>, names: &Arc<Names>) -> MetadataClient {
+    let transport: Arc<dyn Transport> = Arc::<Caching>::clone(server);
+    let resolver: Arc<dyn Resolve> = Arc::<Names>::clone(names);
+    MetadataClient::new(resolver, transport)
+}
+
+#[tokio::test]
+async fn a_document_is_remembered_only_as_long_as_it_allows() {
+    let later = |seconds| now() + chrono::Duration::seconds(seconds);
+    for (cache_control, remembered_for) in [
+        (Some("no-store"), 0),
+        (Some("private, No-Cache"), 0),
+        (Some("max-age=nonsense"), 0),
+        (Some("public, max-age=60"), 60),
+        (Some("max-age=86400"), 300),
+        (None, 300),
+    ] {
+        let server = caching(cache_control, true);
+        let client = client_over(&server, &Names::new(&[&[PUBLIC]]));
+        let _ = client.client(ID, now()).await.expect("a client");
+        let kept = client.remembered_name(ID, later(remembered_for - 1));
+        assert_eq!(
+            kept.as_deref(),
+            (remembered_for > 0).then_some("Example"),
+            "{cache_control:?}"
+        );
+        assert_eq!(client.remembered_name(ID, later(remembered_for)), None);
+        let _ = client
+            .client(ID, later((remembered_for - 1).max(0)))
+            .await
+            .expect("a client");
+        let _ = client
+            .client(ID, later(remembered_for))
+            .await
+            .expect("a client");
+        let fetches = *server
+            .fetches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            fetches,
+            if remembered_for > 0 { 2 } else { 3 },
+            "{cache_control:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_full_memory_of_documents_is_forgotten_at_once() {
+    let server = caching(None, true);
+    let client = client_over(&server, &Names::new(&[&[PUBLIC]]));
+    let id = |n| format!("https://client.example/{n}.json");
+    for n in 0..=256 {
+        let _ = client.client(&id(n), now()).await.expect("a client");
+    }
+    assert_eq!(client.remembered_name(&id(0), now()), None);
+    assert!(client.remembered_name(&id(256), now()).is_some());
+    assert!(format!("{client:?}").starts_with("MetadataClient"));
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_be_looked_up_or_reached_is_unreachable() {
+    #[derive(Debug)]
+    struct NoName;
+    impl Resolve for NoName {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+            Box::pin(async { Err(io::Error::other("no such name")) })
+        }
+    }
+    let server = caching(None, false);
+    let transport: Arc<dyn Transport> = Arc::<Caching>::clone(&server);
+    let unnamed = MetadataClient::new(Arc::new(NoName), transport);
+    assert_eq!(
+        unnamed.client(ID, now()).await.map(|client| client.name),
+        Err(MetadataError::Unreachable)
+    );
+
+    let both = Names::new(&[&["2606:4700::1111", PUBLIC]]);
+    assert_eq!(
+        client_over(&server, &both)
+            .client(ID, now())
+            .await
+            .map(|client| client.name),
+        Err(MetadataError::Unreachable)
+    );
+    let fetches = *server
+        .fetches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(fetches, 2, "every address is tried");
+}
+
+#[tokio::test]
+async fn the_system_resolver_finds_the_local_host() {
+    let found = SystemResolve
+        .resolve("localhost", 443)
+        .await
+        .expect("localhost resolves");
+    assert_ne!(found, [] as [IpAddr; 0]);
+    assert!(found.iter().all(IpAddr::is_loopback), "{found:?}");
+}
+
+#[tokio::test]
+async fn the_http_transport_reports_a_dead_host_an_endless_body_and_the_cache_header() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let dead = closed.local_addr().expect("an address");
+    drop(closed);
+    let url = Url::parse("http://pinned.invalid/x").expect("a URL");
+    let status = |answer: Result<Fetched, MetadataError>| answer.map(|fetched| fetched.status);
+    assert_eq!(
+        status(HttpTransport.get(&url, dead).await),
+        Err(MetadataError::Unreachable)
+    );
+    let hostless = Url::parse("data:text/plain,x").expect("a URL");
+    assert_eq!(
+        status(HttpTransport.get(&hostless, dead).await),
+        Err(MetadataError::Url)
+    );
+
+    // No Content-Length: the limit has to hold while the body arrives.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let endless = listener.local_addr().expect("an address");
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        let _ = stream.read(&mut [0; 1024]).await;
+        let head = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(head).await;
+        let _ = stream.write_all(&vec![b'a'; DOCUMENT_MAX + 1]).await;
+        let _ = stream.shutdown().await;
+    });
+    assert_eq!(
+        status(HttpTransport.get(&url, endless).await),
+        Err(MetadataError::TooLarge)
+    );
+    server.await.expect("the server ends");
+
+    let stub = MockServer::start().await;
+    let answer = ResponseTemplate::new(200).insert_header("cache-control", "max-age=7");
+    Mock::given(method("GET"))
+        .respond_with(answer)
+        .mount(&stub)
+        .await;
+    let fetched = get_pinned(&stub, "/x").await.expect("an answer");
+    assert_eq!(fetched.cache_control.as_deref(), Some("max-age=7"));
 }
