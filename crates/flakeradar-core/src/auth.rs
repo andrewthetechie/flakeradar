@@ -465,6 +465,10 @@ pub fn validate_password(password: &str) -> Result<(), PasswordError> {
 
 /// A User as an admin route serves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the admin User item's wire shape; each flag is its own JSON field"
+)]
 pub struct UserOut {
     /// The User's id.
     pub id: i64,
@@ -480,6 +484,9 @@ pub struct UserOut {
     pub must_change_password: bool,
     /// Whether the User has second-factor codes enrolled; false until PR 2.
     pub totp_enabled: bool,
+    /// Whether wrong authenticator codes have blocked further ones for now, so
+    /// only a recovery code or a 2FA reset signs the User in.
+    pub second_factor_blocked: bool,
     /// When an admin disabled the User, or `None` while active.
     pub disabled_at: Option<DateTime<Utc>>,
     /// When the User was created.

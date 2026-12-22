@@ -380,6 +380,8 @@ fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, A
         },
         must_change_password: get(row, "must_change_password")?,
         totp_enabled: get(row, "totp_enabled")?,
+        // The server fills this in: it depends on the server's clock.
+        second_factor_blocked: false,
         disabled_at: optional_timestamp(row, "disabled_at")?,
         created_at: timestamp(row, "created_at")?,
         created_by_name: get(row, "created_by_name")?,
@@ -1615,6 +1617,7 @@ mod tests {
             repos: vec!["acme/app".to_owned()],
             must_change_password: false,
             totp_enabled: false,
+            second_factor_blocked: false,
             disabled_at: None,
             created_at: chrono::Utc::now(),
             created_by_name: String::new(),

@@ -97,6 +97,24 @@ async fn exec(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Resul
     Ok(db.execute_raw(statement).await?.rows_affected())
 }
 
+/// Locks a User's row until the transaction ends.
+///
+/// The second step takes this first, so its attempts run one at a time and lock
+/// rows in the order a disable or password change does.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn lock_user(transaction: &impl ConnectionTrait, user_id: i64) -> Result<(), DbError> {
+    let _ = one(
+        transaction,
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Reads what a password check needs, by username key or id.
 async fn credentials(
     db: &impl ConnectionTrait,

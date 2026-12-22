@@ -1,4 +1,4 @@
-//! Stored TOTP secrets and recovery codes.
+//! Stored TOTP secrets, recovery codes and the budget of wrong codes.
 //!
 //! The server encrypts and decrypts; this module only moves the sealed bytes.
 //! Every single-use rule is one conditional statement, so two requests that race
@@ -6,6 +6,7 @@
 
 // Rust guideline compliant 2026-07-21
 
+use chrono::Duration;
 use flakeradar_core::auth::{AuditOutcome, Caller};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
@@ -15,6 +16,15 @@ use sea_orm::{
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
 use crate::sql::{get, one, rows};
+
+/// Wrong authenticator codes one User may send within [`FAILED_CODES_HOURS`].
+///
+/// Six digits with a step of tolerance either side leave about a 1 in 333,000
+/// chance per guess, so this caps a year of guessing near 2%.
+pub const FAILED_CODES_MAX: i64 = 20;
+
+/// How long a wrong code counts against the budget, in hours.
+pub const FAILED_CODES_HOURS: i64 = 24;
 
 /// One User's sealed TOTP secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -246,6 +256,88 @@ pub async fn claim_recovery_code(
     Ok(changed == 1)
 }
 
+/// The instant at or before which a wrong code no longer counts.
+fn window_start(now: DateTimeWithTimeZone) -> DateTimeWithTimeZone {
+    now - Duration::hours(FAILED_CODES_HOURS)
+}
+
+/// The wrong codes of a User that still count.
+async fn failures(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<(i64, bool), DbError> {
+    let sql = "SELECT count(*) AS total, coalesce(bool_or(reached_limit), FALSE) AS reached \
+               FROM totp_failures WHERE user_id = $1 AND failed_at > $2"
+        .to_owned();
+    let values = vec![Value::from(user_id), Value::from(window_start(now))];
+    match one(db, sql, values).await? {
+        Some(row) => Ok((get(&row, "total")?, get(&row, "reached")?)),
+        None => Ok((0, false)),
+    }
+}
+
+/// Whether a User has used up their wrong codes, so none is checked for now.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn codes_blocked(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, DbError> {
+    Ok(failures(db, user_id, now).await?.0 >= FAILED_CODES_MAX)
+}
+
+/// Counts one wrong code, auditing `totp.blocked` when it uses up the budget.
+///
+/// Run it on a transaction that holds the User's row lock, so that racing
+/// requests cannot overrun the budget. At most one entry is written per window.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn count_wrong_code(
+    transaction: &impl ConnectionTrait,
+    user_id: i64,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    let _ = exec(
+        transaction,
+        "DELETE FROM totp_failures WHERE user_id = $1 AND failed_at <= $2",
+        vec![Value::from(user_id), Value::from(window_start(now))],
+    )
+    .await?;
+    let (before, reached) = failures(transaction, user_id, now).await?;
+    let blocks = !reached && before + 1 >= FAILED_CODES_MAX;
+    let _ = exec(
+        transaction,
+        "INSERT INTO totp_failures (user_id, failed_at, reached_limit) VALUES ($1, $2, $3)",
+        vec![Value::from(user_id), Value::from(now), Value::from(blocks)],
+    )
+    .await?;
+    if blocks {
+        audit::record(
+            transaction,
+            AuditRecord {
+                caller: actor,
+                ip,
+                action: "totp.blocked",
+                repo: None,
+                target: Some(&user_id.to_string()),
+                outcome: AuditOutcome::Denied,
+                detail: None,
+                at: now,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Removes a User's secret and recovery codes on `db`, usually a transaction.
 async fn remove(db: &impl ConnectionTrait, user_id: i64) -> Result<(), DbError> {
     for table in ["user_totp", "recovery_codes", "login_tickets"] {
@@ -315,6 +407,13 @@ pub async fn reset(
 ) -> Result<(), DbError> {
     let transaction = db.begin().await?;
     remove(&transaction, user_id).await?;
+    // Only this reset lifts a block early; turning 2FA off oneself does not.
+    let _ = exec(
+        &transaction,
+        "DELETE FROM totp_failures WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    )
+    .await?;
     let _ = exec(
         &transaction,
         "DELETE FROM sessions WHERE user_id = $1",
