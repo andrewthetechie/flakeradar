@@ -427,6 +427,21 @@ impl McpServer {
             let kind = if job { Target::Job } else { Target::Test };
             (kind, id)
         });
+        if outcome == AuditOutcome::Denied {
+            let target = target.map(|(kind, id)| kind.audit_target(id));
+            refusals::record_known_on(
+                self.pool(),
+                &self.refusals,
+                self.clock.now(),
+                self.caller(),
+                self.client_ip(),
+                action,
+                None,
+                target.as_deref(),
+            )
+            .await;
+            return;
+        }
         let repo = match target {
             Some((kind, id)) => {
                 flakeradar_db::audit::target_repo(self.pool(), kind == Target::Job, id)
@@ -436,20 +451,6 @@ impl McpServer {
             None => None,
         };
         let target = target.map(|(kind, id)| kind.audit_target(id));
-        if outcome == AuditOutcome::Denied {
-            refusals::record_known_on(
-                self.pool(),
-                &self.refusals,
-                self.clock.now(),
-                self.caller(),
-                self.client_ip(),
-                action,
-                repo.as_deref(),
-                target.as_deref(),
-            )
-            .await;
-            return;
-        }
         let entry = AuditRecord {
             caller: self.caller(),
             ip: self.client_ip(),

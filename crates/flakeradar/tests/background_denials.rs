@@ -1213,6 +1213,36 @@ async fn a_flood_of_repo_names_writes_at_most_nine_entries_when_memory_is_full()
 }
 
 #[tokio::test]
+async fn a_denied_mcp_write_skips_the_repo_lookup_and_names_the_target() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let client = mcp_sign_in(app, db, "readonly", AccessLevel::Read, &["acme/one"]).await;
+    for (id, peer) in [
+        (site.job_id, "192.0.2.17:4000"),
+        (999_999, "192.0.2.18:4000"),
+    ] {
+        let reply = mcp_from_peer(
+            app,
+            &client.access_token,
+            "link_issue",
+            json!({"job_id": id, "number": 1}),
+            peer,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.text().contains("\"isError\":true"));
+    }
+    for id in [site.job_id, 999_999] {
+        let entry = format!(
+            "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
+             AND repo IS NULL AND target = 'job:{id}'"
+        );
+        assert_eq!(count(db, &entry).await, 1, "{entry}");
+    }
+}
+
+#[tokio::test]
 async fn a_denied_job_link_names_the_job_target() {
     let site = outside().await;
     let db = &site.db;
