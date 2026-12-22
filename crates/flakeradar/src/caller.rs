@@ -362,7 +362,8 @@ fn url_origin(url: &str) -> Option<&str> {
 /// peer is one of the configured trusted proxies.
 #[must_use]
 pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &[IpNet]) -> Option<String> {
-    let peer = peer?;
+    // A dual-stack socket names an IPv4 peer `::ffff:a.b.c.d`.
+    let peer = peer?.to_canonical();
     if !proxies.iter().any(|net| net.contains(&peer)) {
         return Some(peer.to_string());
     }
@@ -372,6 +373,7 @@ pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &[IpNet]) -
         .filter_map(|value| value.to_str().ok())
         .flat_map(|text| text.split(','))
         .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .map(|address| address.to_canonical())
         .collect();
     for address in forwarded.iter().rev() {
         if !proxies.iter().any(|net| net.contains(address)) {
@@ -468,6 +470,22 @@ mod tests {
         assert_eq!(
             client_ip(Some(peer), &bad, &proxies),
             Some(peer.to_string())
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_addresses_are_read_as_ipv4() {
+        let proxies = vec!["10.0.0.0/8".parse::<IpNet>().expect("a CIDR")];
+        let forwarded = headers(&[("x-forwarded-for", "::ffff:198.51.100.7, ::ffff:10.1.2.3")]);
+        let peer: IpAddr = "::ffff:10.0.0.5".parse().expect("an address");
+        assert_eq!(
+            client_ip(Some(peer), &forwarded, &proxies),
+            Some("198.51.100.7".to_owned())
+        );
+        let direct: IpAddr = "::ffff:203.0.113.9".parse().expect("an address");
+        assert_eq!(
+            client_ip(Some(direct), &forwarded, &proxies),
+            Some("203.0.113.9".to_owned())
         );
     }
 
