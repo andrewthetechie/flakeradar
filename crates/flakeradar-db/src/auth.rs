@@ -26,6 +26,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
+use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, rows, timestamp};
 
 /// How long a new API token lasts when the request names no expiry.
@@ -705,6 +706,7 @@ pub async fn disable_user(
     };
     if current.disabled_at.is_none() {
         guard_last_admin(&active_admins, &current)?;
+        let ended = oauth::end_grants(&transaction, user_id, now).await?;
         transaction
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
@@ -728,7 +730,7 @@ pub async fn disable_user(
                 repo: None,
                 target: Some(&user_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: None,
+                detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
                 at: now,
             },
         )
@@ -808,6 +810,7 @@ pub async fn delete_user(
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     guard_last_admin(&active_admins, &current)?;
+    let ended = oauth::end_grants(&transaction, user_id, now).await?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -824,7 +827,7 @@ pub async fn delete_user(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
             at: now,
         },
     )
@@ -874,6 +877,7 @@ pub async fn set_password_hash(
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
+    let ended = oauth::end_grants(&transaction, user_id, now).await?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -901,7 +905,7 @@ pub async fn set_password_hash(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
             at: now,
         },
     )

@@ -984,6 +984,41 @@ pub async fn list_grants(
     Ok(grants)
 }
 
+/// Ends every grant of a User and answers how many were connections: those with
+/// a token or a code that still worked.
+///
+/// Call it inside the transaction that changes or deletes the User, ahead of
+/// that statement, so the Audit entry of the change can carry the number. It
+/// locks the User's row, so no approval can add a grant in between.
+pub(crate) async fn end_grants(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<u64, DbError> {
+    let _ = exec(
+        db,
+        "SELECT 1 FROM users WHERE id = $1 FOR UPDATE",
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    let connected = exec(
+        db,
+        "DELETE FROM oauth_grants g WHERE g.user_id = $1 AND (EXISTS (SELECT 1 FROM oauth_tokens t \
+         WHERE t.grant_id = g.id AND t.used_at IS NULL AND t.expires_at > $2) \
+         OR EXISTS (SELECT 1 FROM oauth_codes c \
+         WHERE c.grant_id = g.id AND c.used_at IS NULL AND c.expires_at > $2))",
+        vec![Value::from(user_id), Value::from(now)],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "DELETE FROM oauth_grants WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    Ok(connected)
+}
+
 /// Ends one of the `actor` User's grants and records `mcp.disconnect`.
 ///
 /// Answers `false` when the User has no grant with that id.

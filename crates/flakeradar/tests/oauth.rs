@@ -1350,3 +1350,58 @@ async fn an_approval_racing_a_password_change_leaves_no_grant() {
     );
     assert_eq!(site.count("oauth_grants").await, 0);
 }
+
+#[tokio::test]
+async fn the_entry_that_ends_grants_says_how_many() {
+    let site = site().await;
+    let _ = site.user("root", AccessLevel::Admin, &[]).await;
+    let (user_id, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let ended = |action: &str, count: u8| {
+        format!(
+            "audit_events WHERE action = '{action}' AND target = '{user_id}' \
+             AND detail->>'mcp_grants_ended' = '{count}'"
+        )
+    };
+    // A grant that idled out is no longer a connection, so it is not counted.
+    let _ = site.connected(&cookie).await;
+    site.clock.advance(Duration::days(31));
+    let cookie = site.login("ada").await;
+    let admin = site.login("root").await;
+
+    let _ = site.connected(&cookie).await;
+    let client_id = site.client().await;
+    // An approval whose code is not exchanged yet counts.
+    let _ = site.code(&cookie, &client_id).await;
+    let body = json!({"current_password": MCP_PASSWORD, "new_password": MCP_PASSWORD});
+    let changed = site
+        .write(Method::POST, "/api/account/password", &cookie, body)
+        .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.text());
+    assert_eq!(site.count(&ended("password.change", 2)).await, 1);
+
+    let user = format!("/api/admin/users/{user_id}");
+    let _ = site.connected(&site.login("ada").await).await;
+    let body = json!({"new_password": MCP_PASSWORD});
+    let path = format!("{user}/password");
+    let reply = site.write(Method::POST, &path, &admin, body).await;
+    assert!(reply.status.is_success(), "{}", reply.text());
+    assert_eq!(site.count(&ended("password.reset", 1)).await, 1);
+    site.run("UPDATE users SET must_change_password = FALSE")
+        .await;
+
+    let _ = site.connected(&site.login("ada").await).await;
+    let path = format!("{user}/disable");
+    let reply = site.write(Method::POST, &path, &admin, json!({})).await;
+    assert!(reply.status.is_success(), "{}", reply.text());
+    assert_eq!(site.count(&ended("user.disable", 1)).await, 1);
+
+    let reply = site.write(Method::DELETE, &user, &admin, json!(null)).await;
+    assert!(reply.status.is_success(), "{}", reply.text());
+    assert_eq!(site.count(&ended("user.delete", 0)).await, 1);
+    assert_eq!(
+        site.count("audit_events WHERE action = 'mcp.disconnect'")
+            .await,
+        0,
+        "no entry for each grant"
+    );
+}
