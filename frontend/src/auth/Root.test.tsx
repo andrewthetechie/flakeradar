@@ -78,7 +78,7 @@ describe("the shell", () => {
 
   it("setup_required shows /setup, whichever path was typed", async () => {
     at("/account");
-    stubAuthFetch([
+    const urls = stubAuthFetch([
       [
         "/api/auth/state",
         () => jsonResponse(200, anAuthState({ setup_required: true, user: null })),
@@ -87,7 +87,8 @@ describe("the shell", () => {
     render(<Root />);
     await wait(() => expect(screen.getByText(/Create the first admin/)).toBeInTheDocument());
     expect(window.location.pathname).toBe("/setup");
-    // No dashboard call was made: only the state call so far.
+    // No dashboard call was made: the only request so far is the state call.
+    expect(urls).toEqual(["/api/auth/state"]);
   });
 
   it("no user shows /login; a signed-in-path deep link becomes the return target", async () => {
@@ -96,6 +97,23 @@ describe("the shell", () => {
     render(<Root />);
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount");
+  });
+
+  it("a signed-out dashboard deep link becomes the return target, query included", async () => {
+    at("/?repo=demo/shop&view=jobs&test=9");
+    const urls = stubAuthFetch([
+      ["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))],
+    ]);
+    render(<Root />);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
+    );
+    // The whole path and query, ready to come back after signing in.
+    expect(window.location.pathname + window.location.search).toBe(
+      "/login?next=%2F%3Frepo%3Ddemo%2Fshop%26view%3Djobs%26test%3D9",
+    );
+    // Nothing of the dashboard was requested: only the state call.
+    expect(urls).toEqual(["/api/auth/state"]);
   });
 
   it("an explicit /login?next= keeps its own target", async () => {

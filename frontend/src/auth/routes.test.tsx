@@ -26,7 +26,17 @@ describe("safeReturnTarget", () => {
     expect(safeReturnTarget("https://evil.example/")).toBe("/");
     expect(safeReturnTarget("//evil.example")).toBe("/");
     expect(safeReturnTarget("/\\evil.example")).toBe("/");
-    expect(safeReturnTarget("account")).toBe("/");
+    // Control characters vanish inside the URL parser and can turn a path
+    // into a protocol-relative URL; they are refused before it runs.
+    expect(safeReturnTarget("/\t/evil.example")).toBe("/");
+    expect(safeReturnTarget("/\n/evil.example")).toBe("/");
+    expect(safeReturnTarget("/\r/evil.example")).toBe("/");
+  });
+
+  it("keeps a same-origin target as pathname + search + hash", () => {
+    // A bare relative word resolves against this origin, so it stays.
+    expect(safeReturnTarget("account")).toBe("/account");
+    expect(safeReturnTarget("/account#keys")).toBe("/account#keys");
   });
 });
 

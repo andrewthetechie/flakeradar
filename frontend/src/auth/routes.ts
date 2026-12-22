@@ -51,13 +51,14 @@ export function useLocation(): Location {
 
 // --- Paths -----------------------------------------------------------------
 
-/** The paths the web UI serves (the contract's list, PR 3 adds /oauth/authorize). */
+/** The paths the web UI serves (PR 3 adds /oauth/authorize). */
 export const UI_PATHS = [
   "/login",
   "/setup",
   "/account",
   "/admin/users",
   "/admin/tokens",
+  "/admin/repos",
   "/admin/audit",
 ] as const;
 
@@ -67,6 +68,7 @@ const SIGNED_IN_PATHS: readonly string[] = [
   "/account",
   "/admin/users",
   "/admin/tokens",
+  "/admin/repos",
   "/admin/audit",
 ];
 
@@ -81,17 +83,25 @@ export function isAuthPage(path: string): boolean {
 }
 
 /**
- * The return target a `?next=` may name: a same-origin path only. Anything
- * else — empty, relative-without-/, protocol-relative (//host), an absolute URL
- * pasted in, a backslash variant — falls back to "/". The value is a path and
- * its query ("/account", "/?repo=x&view=jobs"), never a scheme.
+ * The return target a `?next=` may name: a same-origin path only. The value is
+ * resolved against this origin with the URL parser itself, so `\t`, `\n` and
+ * backslash tricks cannot smuggle a protocol-relative or absolute URL past the
+ * check — anything that does not resolve to this origin, or carries control
+ * characters, falls back to "/". The result is pathname + search + hash.
  */
 export function safeReturnTarget(raw: string | null | undefined): string {
   if (!raw) return "/";
-  if (!raw.startsWith("/")) return "/";
-  if (raw.startsWith("//")) return "/";
   if (raw.includes("\\")) return "/";
-  return raw;
+  // Control characters disappear inside the URL parser and can turn a path
+  // into a protocol-relative URL, so they are refused before it runs.
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return "/";
+  try {
+    const url = new URL(raw, window.location.origin);
+    if (url.origin !== window.location.origin) return "/";
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return "/";
+  }
 }
 
 /** Reads and validates `?next=` out of a search string. */

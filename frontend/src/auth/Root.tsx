@@ -15,6 +15,7 @@ import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuditPage } from "./admin/AuditPage";
+import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
 import { UsersPage } from "./admin/UsersPage";
 import { ChangePasswordGate } from "./ChangePasswordGate";
@@ -24,7 +25,6 @@ import { UserMenu } from "./UserMenu";
 import {
   currentReturnTarget,
   isAuthPage,
-  isSignedInPath,
   loginUrlFor,
   navigate,
   returnTargetFrom,
@@ -109,12 +109,16 @@ export default function Root() {
   const me = state.user;
 
   // Signed out — by state or by a 401: only /login exists, carrying where the
-  // user was headed. A deep link the user followed before login becomes the
-  // return target; an explicit /login?next=… keeps the next it already carries.
+  // user was headed. Any path of the app is a return target, dashboard and its
+  // query included (`/?repo=x&test=9` comes back after login); /login and
+  // /setup keep the `?next=` they already carry.
   if (!me || lostSession) {
-    const target = isSignedInPath(location.path)
-      ? `${location.path}${location.search}`
-      : returnTargetFrom(location.search);
+    // Any path of the app is a return target, dashboard and its query included
+    // (`/?repo=x&test=9` comes back after login); /login and /setup keep the
+    // `?next=` they already carry.
+    const target = isAuthPage(location.path)
+      ? returnTargetFrom(location.search)
+      : `${location.path}${location.search}`;
     const onSignedIn = async () => {
       await refresh();
       navigate(target);
@@ -153,6 +157,8 @@ export default function Root() {
         return <UsersPage />;
       case "/admin/tokens":
         return <TokensPage />;
+      case "/admin/repos":
+        return <ReposPage />;
       case "/admin/audit":
         return <AuditPage />;
       default:

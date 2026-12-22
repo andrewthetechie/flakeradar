@@ -18,6 +18,16 @@ describe("password rules", () => {
     expect(passwordValid("Good-enough-1!")).toBe(true);
     expect(passwordValid("short1!")).toBe(false);
   });
+
+  it("accepts non-Latin letters and digits the server accepts", () => {
+    expect(passwordValid("Ñoño-correcto-3!")).toBe(true);
+    expect(passwordValid("とてもながいパスワード３！")).toBe(true);
+    expect(passwordValid("Σωστά-κωδικό-7?")).toBe(true);
+    // Arabic-Indic digits count as digits.
+    expect(PASSWORD_RULES.find((r) => r.label === "Contains a digit")?.met("٣٣٣٣٣٣٣٣٣٣٣٣!")).toBe(
+      true,
+    );
+  });
 });
 
 describe("svgDataUri", () => {
