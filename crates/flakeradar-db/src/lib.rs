@@ -38,6 +38,7 @@ pub mod issue_links;
 pub mod login;
 mod metrics;
 mod migration;
+pub mod oauth;
 pub mod processing;
 pub mod quarantine;
 pub mod reads;

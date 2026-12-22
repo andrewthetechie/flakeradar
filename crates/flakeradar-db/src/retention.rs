@@ -30,6 +30,7 @@ use crate::clock::MonotonicClock;
 use crate::decision::{self, DecisionKind};
 use crate::entities::{reports, test_executions, test_runs};
 use crate::error::DbError;
+use crate::oauth;
 use crate::processing::{ProcessingSettings, rescore};
 use crate::sql::{bigint_array, get, rows};
 
@@ -260,6 +261,7 @@ pub async fn prune(
     }
 
     let audit = audit::prune(db, cutoff(now, retention.audit_days), batch).await?;
+    oauth::prune(db, now, batch).await?;
 
     Ok(PruneResult {
         reports,
