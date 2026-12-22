@@ -53,7 +53,8 @@ or invalid credential answers `401`. A known Caller that may not act answers
   secret and shows the secret once. The token and session rules in
   [docs/access-reference.md](docs/access-reference.md) state how revocation and
   rotation take effect.
-- **Secrets.** `FLAKERADAR_TOTP_KEY` and its `_FILE` form, `FLAKERADAR_GITHUB_TOKEN`,
+- **Secrets.** `FLAKERADAR_ENCRYPTION_KEY` and its `_FILE` form (today they encrypt the
+  authenticator secrets), `FLAKERADAR_GITHUB_TOKEN`,
   `FLAKERADAR_WEBHOOK_URLS`, and `FLAKERADAR_DATABASE_URL` are credentials. Keep
   them out of the repository, logs and issue reports. The server hashes User
   passwords with Argon2id, and stores session, API token and OAuth secrets as

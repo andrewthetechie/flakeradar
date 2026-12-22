@@ -110,13 +110,13 @@ A `FLAKERADAR_TRUSTED_PROXIES` value controls which client address these limits 
 
 An enrollment starts with a pending secret. It turns on after the User enters one code from the authenticator app and the server accepts it. The server then stores ten recovery codes as SHA-256 hashes. Each recovery code works once. A recovery code ignores case, spaces, and dashes.
 
-The server encrypts the authenticator secret with AES-256-GCM under a key from `FLAKERADAR_TOTP_KEY` or `FLAKERADAR_TOTP_KEY_FILE`. It stores the random nonce and a key id with the ciphertext. The ciphertext is bound to the User id, so a row moved to another User does not open.
+The server encrypts the authenticator secret with AES-256-GCM under a key from `FLAKERADAR_ENCRYPTION_KEY` or `FLAKERADAR_ENCRYPTION_KEY_FILE`. Today this encryption key protects only authenticator secrets. The server stores the random nonce and a key id with the ciphertext. The ciphertext is bound to the User id, so a row moved to another User does not open.
 
 Without a key, the server does not offer 2FA. A User who has 2FA enabled still gets the second step when the key is missing or wrong. 2FA is never skipped because of a configuration error. A wrong or missing key refuses authenticator codes with `Authenticator codes cannot be checked on this server. Use a recovery code.` Recovery codes still work.
 
-`FLAKERADAR_TOTP_KEY_PREVIOUS` and `FLAKERADAR_TOTP_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `totp.secrets_unreadable` with the count and restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `totp.secrets_unreadable` with the count and restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
 
-To restore unreadable secrets, set `FLAKERADAR_TOTP_KEY` back to their key, or set the old key as `FLAKERADAR_TOTP_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
+To restore unreadable secrets, set `FLAKERADAR_ENCRYPTION_KEY` back to their key, or set the old key as `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
 
 ## Browser protections
 

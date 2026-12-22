@@ -20,8 +20,8 @@ The table gives each name without the `FLAKERADAR_` prefix.
 |---|---|---|
 | `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. Session cookies are `Secure` on an `https://` value and use the `__Host-` name. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. Behind an HTTPS proxy, an unset value leaves cookies without `Secure`, turns off the captcha and makes MCP sign-in answer `404`. Start-up logs a warning when the server listens beyond loopback without an `https://` value. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
 | `TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDR ranges of proxies in front of FlakeRadar. The server reads `X-Forwarded-For` only from a peer in this list. The client address feeds the Audit log `ip` field and the login rate limits. For Docker Compose with the proxy on the host, use the Compose bridge gateway: `172.18.0.1` on a host with only the default Docker network. A missing or wrong value makes every client share one login limit and one Audit log `ip`. The server logs one warning when `X-Forwarded-For` arrives from a peer outside the list. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
-| `TOTP_KEY` / `TOTP_KEY_FILE` | empty | The key that encrypts authenticator secrets: 32 bytes in base64, from `openssl rand -base64 32`, or a file that holds that key. Without one, Users are not offered two-factor authentication. Setting both the variable and its `_FILE` form stops start-up. |
-| `TOTP_KEY_PREVIOUS` / `TOTP_KEY_PREVIOUS_FILE` | empty | The old TOTP key during a key change. At start-up, FlakeRadar decrypts each stored secret with this key when the current key did not seal it. It encrypts that secret again under the current key. Setting both the variable and its `_FILE` form stops start-up. See [Two-factor authentication](access-reference.md#two-factor-authentication). |
+| `ENCRYPTION_KEY` / `ENCRYPTION_KEY_FILE` | empty | The key that encrypts stored secrets. Today it encrypts the authenticator secrets. It is 32 bytes in base64, from `openssl rand -base64 32`, or a file that holds that key. Without one, Users are not offered two-factor authentication. Setting both the variable and its `_FILE` form stops start-up. |
+| `ENCRYPTION_KEY_PREVIOUS` / `ENCRYPTION_KEY_PREVIOUS_FILE` | empty | The old encryption key during a key change. At start-up, FlakeRadar decrypts each stored secret with this key when the current key did not seal it. It encrypts that secret again under the current key. Setting both the variable and its `_FILE` form stops start-up. See [Two-factor authentication](access-reference.md#two-factor-authentication). |
 | `OAUTH_CLIENT_METADATA` | `true` | Allow an MCP client to identify itself with a Client ID Metadata Document at its `https://` `client_id`. `false` disables the outbound document fetch, and such clients must register dynamically. |
 | `AUDIT_RETENTION_DAYS` | `90` | How many days FlakeRadar keeps Audit log entries and daily read counts. The minimum is `1`. The retention prune deletes older rows. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
@@ -55,15 +55,15 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `PRUNE_TIME_BUDGET_SECONDS` | `60` | The time limit of one retention run. The next run continues from where the last run stopped. |
 | `CORS_ORIGINS` | `http://localhost:5173` | The origin of the frontend dev server. |
 
-## Two-factor key
+## Encryption key
 
-Without `FLAKERADAR_TOTP_KEY`, users cannot turn on 2FA. A user who has 2FA on
+Today the encryption key protects the authenticator secrets. Without `FLAKERADAR_ENCRYPTION_KEY`, users cannot turn on 2FA. A user who has 2FA on
 is always asked for the second step, also when the key is missing or wrong.
 
-To change the key, set the new one as `FLAKERADAR_TOTP_KEY` and the old one as
-`FLAKERADAR_TOTP_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret
+To change the key, set the new one as `FLAKERADAR_ENCRYPTION_KEY` and the old one as
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret
 again at start-up, so nobody enrolls again. After that start,
-`FLAKERADAR_TOTP_KEY_PREVIOUS` is no longer needed.
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is no longer needed.
 
 With more than one server, do not remove the old key after a rolling restart. A
 server that still has only the old key can turn on 2FA with it after the other
@@ -72,7 +72,7 @@ servers have encrypted the secrets again. Do these steps:
 1. Restart all servers with both keys.
 2. When no server with only the old key runs, restart all servers one more time
    with both keys.
-3. Remove `FLAKERADAR_TOTP_KEY_PREVIOUS`, then restart.
+3. Remove `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS`, then restart.
 
 If FlakeRadar cannot read stored secrets, it logs an error with the number of
 users, shows admins a warning and sets the

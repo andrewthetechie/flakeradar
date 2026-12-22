@@ -203,7 +203,7 @@ Signing out with `Log out` in the User menu ends the current session. A password
 
 ### Turn on 2FA
 
-1. Configure `FLAKERADAR_TOTP_KEY` or `FLAKERADAR_TOTP_KEY_FILE` on the server. Without a key, the section says 2FA is not available.
+1. Configure `FLAKERADAR_ENCRYPTION_KEY` or `FLAKERADAR_ENCRYPTION_KEY_FILE` on the server. Without a key, the section says 2FA is not available.
 2. At `/account`, enter your current password and click `Set up 2FA`.
 3. Scan the QR code with an authenticator app, or copy the manual key.
 4. Enter the `Code from the app` and click `Confirm`.

@@ -575,7 +575,7 @@ test.describe("auth: the account page", () => {
     ]);
     await page.goto("/account");
     await expect(
-      page.getByText(/Not available: the server has no TOTP encryption key configured/),
+      page.getByText(/Not available: the server has no encryption key configured/),
     ).toBeVisible();
     await expect(page.getByRole("button", { name: "Set up 2FA" })).toHaveCount(0);
     mocks.assertNoUnmocked();
@@ -947,7 +947,7 @@ test.describe("auth: what the signed-in user sees", () => {
     const banner = page.getByRole("alert");
     await expect(banner).toContainText("2FA secrets cannot be decrypted.");
     await expect(banner).toContainText("2 users have");
-    await expect(banner).toContainText("TOTP_KEY_PREVIOUS");
+    await expect(banner).toContainText("ENCRYPTION_KEY_PREVIOUS");
     await shot(page, "09-totp-banner");
     mocks.assertNoUnmocked();
   });

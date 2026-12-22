@@ -60,7 +60,7 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
    # in .env
    FLAKERADAR_PUBLIC_URL=https://flakeradar.example.com
    FLAKERADAR_TRUSTED_PROXIES=10.0.0.5              # your proxy IP or CIDR, if any
-   FLAKERADAR_TOTP_KEY=PASTE_BASE64_KEY_HERE        # optional, enables 2FA
+   FLAKERADAR_ENCRYPTION_KEY=PASTE_BASE64_KEY_HERE        # optional, encrypts authenticator secrets for 2FA
    ```
 
 4. Stop the old containers. The old `flakeradar-pg` volume stays untouched:

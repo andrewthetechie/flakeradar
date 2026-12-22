@@ -11,7 +11,7 @@ import type { AuthState, Me } from "./api";
 export interface AuthInfo {
   /** The signed-in user; the shell renders no signed-in page without one. */
   me: Me;
-  /** Whether the server offers 2FA at all (a TOTP key is configured). */
+  /** Whether the server offers 2FA at all (an encryption key is configured). */
   totpAvailable: boolean;
   /** Whether the server serves ALTCHA challenges. */
   captchaAvailable: boolean;

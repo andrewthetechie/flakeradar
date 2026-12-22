@@ -47,10 +47,10 @@ describe("SessionsSection and MCP clients", () => {
 });
 
 describe("TotpSection", () => {
-  it("collapses to one line with the reason when the server has no TOTP key", () => {
+  it("collapses to one line with the reason when the server has no encryption key", () => {
     renderTotp(authInfo({ totpAvailable: false }));
     expect(screen.getByText(/Not available/)).toHaveTextContent(
-      "FLAKERADAR_TOTP_KEY or FLAKERADAR_TOTP_KEY_FILE",
+      "FLAKERADAR_ENCRYPTION_KEY or FLAKERADAR_ENCRYPTION_KEY_FILE",
     );
     expect(screen.queryByLabelText("Current password")).toBeNull();
   });

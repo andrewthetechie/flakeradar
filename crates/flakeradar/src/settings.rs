@@ -96,7 +96,7 @@ pub enum SettingsError {
         /// What the field accepts, in words.
         expected: String,
     },
-    /// A TOTP key setting cannot be used.
+    /// An encryption key setting cannot be used.
     #[error(transparent)]
     TotpKey(#[from] TotpKeyError),
     /// The database URL is not a PostgreSQL URL.
@@ -506,8 +506,9 @@ pub struct Settings {
     pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
     /// Whether MCP sign-in fetches Client ID Metadata Documents.
     pub oauth_client_metadata: bool,
-    /// The keys that seal TOTP secrets, from `FLAKERADAR_TOTP_KEY`,
-    /// `FLAKERADAR_TOTP_KEY_PREVIOUS` or their `_FILE` forms.
+    /// The encryption keys, which today seal TOTP secrets, from
+    /// `FLAKERADAR_ENCRYPTION_KEY`, `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` or
+    /// their `_FILE` forms.
     pub totp_keys: TotpKeys,
     /// How many days Audit log entries and daily read counts are kept; at least 1.
     pub audit_retention_days: i64,

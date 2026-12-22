@@ -2,7 +2,7 @@
 // with a QR code (an img data URI — the server's SVG is never rendered as raw
 // HTML), the manual key, a confirm code, and the ten recovery codes shown once
 // with copy and download. On: disable with the current password. When the
-// server has no TOTP key, the whole section collapses to one line saying why.
+// server has no encryption key, the whole section collapses to one line saying why.
 import { useEffect, useRef, useState } from "react";
 import { breakable } from "../breakable";
 import { ApiRequestError, confirmTotp, disableTotp, startTotp, type TotpSetup } from "./api";
@@ -21,8 +21,8 @@ export function TotpSection() {
       >
         <h2 className="text-[15px] font-semibold">Two-factor authentication</h2>
         <p className="mt-1 text-sm text-text-2">
-          Not available: the server has no TOTP encryption key configured (FLAKERADAR_TOTP_KEY or
-          FLAKERADAR_TOTP_KEY_FILE), so authenticator secrets cannot be stored safely.
+          Not available: the server has no encryption key configured (FLAKERADAR_ENCRYPTION_KEY or
+          FLAKERADAR_ENCRYPTION_KEY_FILE), so it cannot store authenticator secrets safely.
         </p>
       </section>
     );

@@ -3,7 +3,7 @@
 // real `flakeradar` binary with the built dashboard embedded, and the data
 // `samples/simulate_ci.py` seeds. Nothing here reaches outside the machine — no
 // GitHub token, so no issue filing; no Webhook URL, so no Notifications. The
-// public origin is the localhost URL the browser uses, and the TOTP key is a
+// public origin is the localhost URL the browser uses, and the encryption key is a
 // fixed test value. It leaves no User: `e2e/auth-e2e.spec.ts` starts from none
 // and the seed data waits behind a write token whose temporary admin is removed.
 //
@@ -37,8 +37,8 @@ const ROOT = join(FRONTEND, "..");
 const PORT = Number(process.env.E2E_CORE_PORT ?? 8543);
 const PG_PORT = Number(process.env.E2E_PG_PORT ?? 15432);
 const HOST = "127.0.0.1";
-/** Thirty-two "A"s: a TOTP key for a throwaway database. */
-const TOTP_KEY = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
+/** Thirty-two "A"s: an encryption key for a throwaway database. */
+const ENCRYPTION_KEY = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
 /** The public origin the browser uses, and the issuer for MCP sign-in. */
 const PUBLIC_URL = `http://localhost:${PORT}`;
 const PG_CONTAINER = "fr-e2e-pg";
@@ -286,7 +286,7 @@ export default async function startMockInstall() {
       FLAKERADAR_HOST: HOST,
       FLAKERADAR_PORT: String(PORT),
       FLAKERADAR_PUBLIC_URL: PUBLIC_URL,
-      FLAKERADAR_TOTP_KEY: TOTP_KEY,
+      FLAKERADAR_ENCRYPTION_KEY: ENCRYPTION_KEY,
       // No GitHub token, so no issue filing; no Webhook URL, so no
       // Notifications — this install cannot reach the network.
       RUST_LOG: process.env.E2E_RUST_LOG ?? "warn",

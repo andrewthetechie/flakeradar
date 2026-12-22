@@ -231,8 +231,10 @@ describe("the shell", () => {
     const banner = await wait(() => screen.findByRole("alert"));
     expect(banner).toHaveTextContent("2FA secrets cannot be decrypted.");
     expect(banner).toHaveTextContent("3 users have");
-    expect(banner).toHaveTextContent("FLAKERADAR_TOTP_KEY (or FLAKERADAR_TOTP_KEY_FILE)");
-    expect(banner).toHaveTextContent("FLAKERADAR_TOTP_KEY_PREVIOUS");
+    expect(banner).toHaveTextContent(
+      "FLAKERADAR_ENCRYPTION_KEY (or FLAKERADAR_ENCRYPTION_KEY_FILE)",
+    );
+    expect(banner).toHaveTextContent("FLAKERADAR_ENCRYPTION_KEY_PREVIOUS");
   });
 
   it("a 401 from a signed-in call rewrites to /login with the current page as next", async () => {

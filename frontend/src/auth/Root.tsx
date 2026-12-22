@@ -265,12 +265,12 @@ export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) 
       className="mb-4 rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
     >
       <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
-      {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current TOTP key
-      cannot read; their second factor never verifies. Repair: set FLAKERADAR_TOTP_KEY (or
-      FLAKERADAR_TOTP_KEY_FILE) to the key those secrets were encrypted with; if the key was
-      replaced, also set the old key as FLAKERADAR_TOTP_KEY_PREVIOUS, so the next start re-encrypts
-      every secret under the new key. Each affected user can then turn 2FA off and on again, or an
-      admin resets it.
+      {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current encryption
+      key cannot read; their second factor never verifies. Repair: set FLAKERADAR_ENCRYPTION_KEY (or
+      FLAKERADAR_ENCRYPTION_KEY_FILE) to the key those secrets were encrypted with; if the key was
+      replaced, also set the old key as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start
+      re-encrypts every secret under the new key. Each affected user can then turn 2FA off and on
+      again, or an admin resets it.
     </div>
   );
 }
