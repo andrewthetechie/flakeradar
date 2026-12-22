@@ -64,8 +64,8 @@ upload.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /api/ingest?repo=&project=&root=&line_base=&commit_sha=&branch=&ci_run_id=&ci_run_attempt=&ci_job_id=&pipeline=&default_branch=` | `write` | Put a JUnit XML report in the queue. The body is the raw XML or a multipart `report` field, 20 MB maximum. Returns `202` with `{report_id, status, duplicate}`. `duplicate` is `true` when an identical upload with the same identity was already stored. The response then gives that report, and FlakeRadar stores no new one. See [Retried uploads](ci-integration.md#retried-uploads). |
-| `POST /api/ingest/pipeline` | `write` | Put a pipeline report (JSON) with `jobs` in the queue. Returns `202`. See [Other CI providers](ci-integration.md#other-ci-providers). |
+| `POST /api/ingest?repo=&project=&root=&line_base=&commit_sha=&branch=&ci_run_id=&ci_run_attempt=&ci_job_id=&pipeline=&default_branch=` | `write` | Put a JUnit XML report in the queue. The body is the raw XML or a multipart `report` field, 20 MB maximum. The server checks the credential, the Access level, and the Scope before it reads the body. Returns `202` with `{report_id, status, duplicate}`. `duplicate` is `true` when an identical upload with the same identity was already stored. The response then gives that report, and FlakeRadar stores no new one. See [Retried uploads](ci-integration.md#retried-uploads). |
+| `POST /api/ingest/pipeline` | `write` | Put a pipeline report (JSON) with `jobs` in the queue. The server checks the credential and Access level before it reads the body. Returns `202`. See [Other CI providers](ci-integration.md#other-ci-providers). |
 
 [CI integration](ci-integration.md#other-ci-systems) describes each ingest
 parameter.

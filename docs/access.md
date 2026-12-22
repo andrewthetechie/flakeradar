@@ -20,7 +20,7 @@ A Repo outside the Caller's Scope answers `404` on reads, as a missing Repo does
 
 A new install has no User and no default password. Until a User exists, the web UI shows the `Set up FlakeRadar` page at `/setup`. That page shows the command `flakeradar admin create <username>`, asks you to replace `<username>`, and has a `Go to sign in` link to `/login`.
 
-The CLI reads the password from a prompt or from standard input. It never takes a password as an argument. The password must have 12 to 1024 characters, with a letter, a digit, and a special character.
+The CLI reads the password from a prompt or from standard input. It never takes a password as an argument. The password must have at least 12 characters and at most 1,024 bytes, with a letter, a digit, and a special character.
 
 The command creates a User at `admin` access level with a Scope of all Repos. It runs migrations itself, so it can run before the server starts.
 
@@ -152,7 +152,7 @@ Only an admin User session can open `/admin/users`. The page has tabs `Users`, `
 1. Open `/admin/users` and click `Create user`.
 2. Enter `Username` and `Initial password`. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
 3. Choose `Access level`: `read`, `write`, or `admin`.
-4. Leave `All repos` selected, or clear it and add each Repo as `owner/name`.
+4. Select `All repos`, or add each Repo as `owner/name`. A new User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
 5. Click `Save`.
 
 A Repo in a Scope may have no data yet. The Scope covers it when its first Report arrives.
@@ -169,7 +169,7 @@ A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowerca
 
 ### Change access or Scope
 
-Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. The change applies to the next request of that User. The server refuses to demote the last active admin.
+Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. The change applies to the next request of that User. The server refuses to demote the last active admin. When you demote an admin, choose the new Scope.
 
 ### Disable and enable
 
@@ -193,11 +193,11 @@ Click `Delete`, type the username, and click `Delete user`. Delete clears the si
 
 Open `/account` from the User menu at the top right. The page has these sections:
 
-- `Password`: enter the current password, the new password, and the new password again, then click `Change password`. The password follows the same policy. The change ends every other session and keeps the current session.
+- `Password`: enter the current password, the new password, and the new password again, then click `Change password`. The password follows the same policy and must differ from the current one. The change ends every other session and keeps the current session.
 - `Two-factor authentication`: see [Turn on 2FA](#turn-on-2fa). With 2FA on, the section shows `On — codes required at sign-in.` and a `Turn off 2FA` button that asks for the current password.
 - `Sessions`: each live session shows when it signed in, when it was last seen, its IP address, and its user agent. The current session has `this session`. Click `End`, then click `End session` in the dialog. Ending the current session signs you out. A session ends after 7 days without use or 30 days in total.
 - `MCP clients`: each connected client shows its name, access (`read-only` or `read + write`), when the User approved it, and when it was last used. Click `Disconnect`, then click `Disconnect` in the dialog to end its access at once. This section needs a valid `FLAKERADAR_PUBLIC_URL`. Without one it shows that MCP sign-in is unavailable. See [MCP server for agents](mcp.md) for the client setup and the approval page.
-- `Your activity`: your sign-ins, failed sign-ins, sign-outs, and MCP approvals and disconnects, newest first.
+- `Your activity`: your sign-ins, correct passwords that waited for a second factor, failed sign-ins, sign-outs, and MCP approvals and disconnects, newest first.
 
 Signing out with `Log out` in the User menu ends the current session. A password change, an admin password reset, a 2FA reset, a disable, or a User delete ends other sessions as described in the [reference](access-reference.md#sessions).
 
@@ -208,6 +208,8 @@ Signing out with `Log out` in the User menu ends the current session. A password
 3. Scan the QR code with an authenticator app, or copy the manual key.
 4. Enter the `Code from the app` and click `Confirm`.
 5. Store the ten recovery codes shown under `Recovery codes`. Use `Copy to clipboard` or `Download`. Then click `I saved my codes`.
+
+When 2FA turns on, your other sessions end. This session and your MCP clients stay connected.
 
 FlakeRadar shows the recovery codes once, and each code works once. A recovery code ignores case, spaces, and dashes.
 
@@ -222,7 +224,7 @@ Create a separate API token for each CI system or script. Separate tokens limit 
 ### Create a token
 
 1. Open `/admin/tokens` and click `Create token`.
-2. Enter `Name`, choose `Access level` (`read` or `write`), and set `Scope` to `All repos` or a list of Repos.
+2. Enter `Name`, choose `Access level` (`read` or `write`), and set `Scope` to `All repos` or a list of Repos. A new token starts with `read` access and no Repo. Choose `write` for a system that uploads Reports.
 3. Choose `Expires`: `Never`, or `On date`. A new token dates to one year out unless you change it. The server uses 365 days when a request gives no expiry.
 4. Click `Create token`.
 
@@ -247,7 +249,7 @@ Create the token with the narrowest `Access level` and `Scope` that works. Click
 2. Choose how long the old secret stays valid under `Old secret stays valid for`: `No overlap`, `1 hour`, `24 hours` (the default), or `7 days`.
 3. Click `Rotate`. Copy the new secret shown once and store it in the CI system before the old secret expires.
 
-The token keeps both secrets during the overlap. Each token row shows its `token #N`. Each secret in the `Secrets` column shows its `secret #N`, its last four characters, its `valid until` time, and its `used` time. The old secret stops working at its `valid until` time or at revocation.
+The token keeps both secrets during the overlap. Each token row shows its `token #N`. Each secret in the `Secrets` column shows its `secret #N`, its last four characters, its `valid until` time, and its `used` time. The old secret stops working at its `valid until` time or at revocation. A rotation also shortens every older secret to the new overlap end. `No overlap` ends all older secrets at once.
 
 ### Find out who still uses the old secret
 
@@ -304,3 +306,4 @@ If the server refused a request by that token, the same filters with `Outcome` s
 - Set `Action` to `login` or `login.challenge_failed` and `Outcome` to `failed` to see failed sign-ins. `detail` holds the reason, such as `wrong_password`, `unknown_user`, `challenge`, or `throttled`.
 - Set `Caller kind` to `user` and leave `Action` empty to see the actions of a User, with the MCP client name in `Client`.
 - Set `Action` to `mcp.approve` or `mcp.disconnect` to see MCP client approvals and disconnects.
+- Set `Action` to `auth.refused` to see refused credentials. See [Refused credentials](access-reference.md#refused-credentials).

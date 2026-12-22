@@ -26,6 +26,11 @@ An MCP client signs in as a FlakeRadar user. You copy no token. Give the client
 the `/mcp/` URL. When your browser opens, log in to FlakeRadar and approve the
 client. The client then holds short-lived tokens.
 
+`Approve` and `Deny` stay disabled until the page has had focus for one second.
+The page must also see a pointer move or a key press. When the client can ask
+for write access, `Read only` is selected first. Choose `Full access` to let
+the client write.
+
 `/mcp/` does not accept `FLAKERADAR_API_TOKEN` or the API tokens from the admin
 page. Those tokens are for CI and scripts.
 
@@ -153,8 +158,13 @@ these conditions:
 - Anyone who can reach the server can register a client. A registration gives no
   access until a user approves it. FlakeRadar deletes an unused registration
   after 24 hours, and an approved one 30 days after its last use.
-- FlakeRadar limits registrations for each address and for all addresses
-  together. It keeps at most 1,000 unused registrations. When all of them are
+- FlakeRadar limits registrations. One address can register 10 clients at
+  once, then 1 each minute. One IPv6 /48 can register 20 at once, then 1 each
+  30 seconds. All addresses together can register 100 at once, then 1 each
+  6 seconds.
+- FlakeRadar reads a metadata document from port 443 only. It runs at most 8
+  fetches at once. One user can start 5 fetches at once, then 1 each 10 seconds.
+- FlakeRadar keeps at most 1,000 unused registrations. When all of them are
   less than one hour old, registration answers `503` with `Retry-After`. Clients
   that use a metadata document do not register, so a flood does not stop them.
 - One sign-in can renew its token 30 times an hour and 200 times a day. Over

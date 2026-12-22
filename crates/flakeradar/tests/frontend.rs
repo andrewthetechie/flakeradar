@@ -393,9 +393,8 @@ async fn every_response_is_hardened_and_no_html_page_can_be_framed() {
     for path in ["/", "/login", "/oauth/authorize", "/sub/", "/docs"] {
         let reply = get(&app, path).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}");
-        let csp = reply
-            .header("content-security-policy")
-            .unwrap_or_else(|| panic!("{path} has no CSP"));
+        let csp = reply.header("content-security-policy");
+        let csp = csp.expect("every HTML page has a CSP");
         assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
         assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
         assert!(csp.contains("script-src 'self'"), "{path}: {csp}");

@@ -36,6 +36,12 @@ or invalid credential answers `401`. A known Caller that may not act answers
   client address. After 3 failures, login needs an ALTCHA proof of work, which
   needs HTTPS. A forwarded client address counts only from a configured
   `FLAKERADAR_TRUSTED_PROXIES` peer. The server limits wrong 2FA codes too.
+  Turning on 2FA ends the User's other sessions.
+- **Refused credentials.** The Audit log records them. An in-memory limit runs
+  before the database, so a flood writes few entries.
+- **Browser protections.** HTML pages refuse framing and carry a Content
+  Security Policy. The API documentation page has a wider policy than the web
+  UI. FlakeRadar stores and serves only `http` and `https` CI job URLs.
 - **MCP clients.** `/mcp/` accepts OAuth access tokens from the FlakeRadar
   authorization server and acts for the User who approved the client. The MCP
   endpoint refuses API tokens. Sign-in needs `FLAKERADAR_PUBLIC_URL` set to an

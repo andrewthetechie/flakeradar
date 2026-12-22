@@ -325,6 +325,8 @@ Any CI can send the same JSON to `POST /api/ingest/pipeline`:
 ```
 
 Your reporter must convert each job status to `passed`, `failed` or `skipped`.
+FlakeRadar keeps a job `url` only when it is an absolute `http` or `https` URL.
+It drops any other value and keeps the report.
 FlakeRadar does not interpret provider-specific job results.
 
 ### GitLab
