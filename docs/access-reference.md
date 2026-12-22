@@ -164,7 +164,7 @@ A `user.*` or `token.*` entry names its target in `detail.name`. An update recor
 
 `login.second_factor_required` has outcome `ok`. It records a correct password that still needs the second factor.
 
-A read count uses the stored Repo name. The server does not count a read that names an unknown Repo or a Repo outside the Scope. An MCP read counts under the Repo that the tool asked for or answered. A refused MCP write records the Repo and the target.
+A read count uses the stored Repo name. The server does not count a read that names an unknown Repo or a Repo outside the Scope. An MCP read counts under the Repo that the tool asked for or answered.
 
 ### Refused credentials and requests
 

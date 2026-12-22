@@ -1034,7 +1034,7 @@ async fn every_request_reads_the_users_access_and_scope_again() {
     assert!(refused.contains("\"isError\":true"), "{refused}");
     let entry = format!(
         "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
-         AND client_name = 'Claude Code' AND repo = 'acme/other' AND target = '{theirs}'"
+         AND client_name = 'Claude Code' AND repo = 'acme/other' AND target = 'test:{theirs}'"
     );
     let site_ref = &site;
     wait_until("the outside-Scope link denial is audited", || {
