@@ -163,8 +163,8 @@ dialog lets you record an optional reason and when to look at the test again:
 Never, 7, 14 or 30 days.
 
 Before a run, your test runner gets the quarantine list for its repo and
-project (an API token with read access to the repo — see
-[Users, tokens and Scopes](access.md)):
+project. Use an API token with read access to the Repo. See
+[Users, tokens and Scopes](access.md):
 
 ```bash
 curl -sS "$FLAKERADAR_URL/api/quarantine?repo=$GITHUB_REPOSITORY&project=backend" \

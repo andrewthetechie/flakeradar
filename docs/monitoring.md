@@ -1,9 +1,10 @@
 # Monitoring
 
 FlakeRadar has two health endpoints and a Prometheus endpoint. The health
-endpoints are open. `/metrics` needs a credential like every other read: give
-Prometheus a dedicated **read** API token as a bearer token file, so no secret
-sits in the scrape configuration. See [Users, tokens and Scopes](access.md).
+endpoints are open. `/metrics` needs a credential. Create a dedicated **read**
+API token with a Scope of all Repos, and give Prometheus its secret in a bearer
+token file. No secret then sits in the scrape configuration. See
+[Users, tokens and Scopes](access.md).
 
 ## Health checks
 
@@ -18,8 +19,8 @@ sits in the scrape configuration. See [Users, tokens and Scopes](access.md).
 ## Metrics
 
 `GET /metrics` serves the Prometheus text format and needs an API token with
-read access, sent as `Authorization: Bearer <token>`. It has six gauge
-families.
+read access and a Scope of all Repos, sent as `Authorization: Bearer <token>`.
+It has six gauge families.
 FlakeRadar reads each value from the database, so each replica returns the same
 values.
 
@@ -50,9 +51,9 @@ These settings change the `/metrics` output:
 - `FLAKERADAR_REPORT_RETENTION_DAYS` sets when FlakeRadar deletes the processed
   reports that give the last-processed timestamp.
 
-A Prometheus scrape configuration. The token is a read API token minted on
-the server (e.g. with `scripts/bootstrap-auth.sh`), kept in a file whose only
-job is to hold it:
+A Prometheus scrape configuration. Create a read API token with a Scope of all
+Repos on `/admin/tokens`. Put its secret in a file whose only job is to hold
+it:
 
 ```yaml
 scrape_configs:

@@ -17,30 +17,31 @@ After you deploy, read [Configuration](configuration.md) and
 
 ## Network access
 
-Every request needs a credential — a signed-in User or an API token. Read
-[Users, tokens and Scopes](access.md) first: it explains the two Caller kinds,
-Access levels and Scopes, and how to mint tokens with
-`scripts/bootstrap-auth.sh`.
+Every request needs a credential: a signed-in User or an API token. Read
+[Users, tokens and Scopes](access.md) first. It explains how to create the
+first admin, Users, API tokens, and Scopes.
 
 The bare binary binds `127.0.0.1:8000`. Set `FLAKERADAR_HOST` and
 `FLAKERADAR_PORT` to change the address. The container image binds
 `0.0.0.0:8000`. When the install is reachable beyond loopback, set
-`PUBLIC_URL` to its https origin: cookies are only `Secure` when it is https,
-and MCP clients cannot sign in without it. Behind a proxy, also set
-`TRUSTED_PROXIES` so rate limits and audit entries see the real client
-addresses ([Configuration](configuration.md#trusted-proxies)).
+`FLAKERADAR_PUBLIC_URL` to its HTTPS origin. Cookies are `Secure` only when it
+is HTTPS, and MCP clients cannot sign in without it. Behind a proxy, also set
+`FLAKERADAR_TRUSTED_PROXIES` so rate limits and Audit entries see the real
+client addresses ([HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp)).
 
 ## Docker Compose
 
 Run these commands in a clone of this repository:
 
 ```bash
-cp .env.example .env   # set PUBLIC_URL and POSTGRES_PASSWORD
-docker compose up --build
+cp .env.example .env   # set FLAKERADAR_PUBLIC_URL and POSTGRES_PASSWORD
+docker compose up --build -d
+docker compose run --rm flakeradar admin create admin
 ```
 
-The app, the API and the MCP server are on `http://localhost:8000`. Compose
-publishes the port on `127.0.0.1` only.
+The last command prompts for the first admin's password. The app, the API and
+the MCP server are on `http://localhost:8000`. Compose publishes the port on
+`127.0.0.1` only.
 
 Compose runs two services:
 
@@ -53,23 +54,16 @@ Compose builds `FLAKERADAR_DATABASE_URL` from `POSTGRES_PASSWORD` and
 `POSTGRES_DB` in `.env`. It ignores a `FLAKERADAR_DATABASE_URL` in `.env`.
 `POSTGRES_DB` is `flakeradar` by default.
 
-To create the first admin and mint an API token, run the bootstrap script
-(needs curl and jq):
+To load demo data, sign in at `http://localhost:8000` and open `/admin/tokens`.
+Create a token with write access, then run the sample script with its secret
+(Python and the `httpx` package):
 
 ```bash
-scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
-  --container-cmd "docker compose exec -T flakeradar" --token-name demo
+python samples/simulate_ci.py http://localhost:8000 "<token secret>"
 ```
 
-The token secret is printed on standard output. To load demo data, run the
-sample script with it (Python and the `httpx` package):
-
-```bash
-python samples/simulate_ci.py http://localhost:8000 "$(cat demo-token.txt)"
-```
-
-The script sends 14 CI runs of the repo `demo/shop`. Sign in as the admin you
-created and open `http://localhost:8000/?repo=demo/shop` to see the result.
+The script sends 14 CI runs of the repo `demo/shop`. Open
+`http://localhost:8000/?repo=demo/shop` to see the result.
 
 ## The release binary
 
@@ -98,18 +92,16 @@ gh release download v0.4.0 --repo andrewthetechie/flakeradar \
   --pattern "flakeradar-0.4.0-$TARGET.tar.gz"
 tar -xzf "flakeradar-0.4.0-$TARGET.tar.gz"
 
-# 3. Run it. On first start it creates its whole schema. There is no token
-#    environment: create the admin and a token with the bootstrap script next.
+# 3. Create the first admin. The CLI connects to the database and applies
+#    migrations itself, so it can run before the server. It prompts for a
+#    password.
+FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+  ./flakeradar admin create admin
+
+# 4. Run it. The app, the API and the MCP server are on http://127.0.0.1:8000.
+#    Sign in and create API tokens on /admin/tokens.
 FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
   ./flakeradar
-# The app, the API and the MCP server are on http://127.0.0.1:8000.
-
-# 4. Create the first admin and one API token (curl and jq; the secret is
-#    printed on stdout):
-scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
-  --binary ./flakeradar \
-  --database-url postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
-  --token-name first
 ```
 
 ### Verify the download
@@ -155,7 +147,8 @@ docker run -d --name flakeradar-pg -p 5432:5432 \
 # The server embeds frontend/dist when it exists. Build the frontend first if
 # you want the binary to serve the dashboard.
 (cd frontend && npm install && npm run build)
-FLAKERADAR_ALLOW_INSECURE=1 \
+FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+  cargo run -p flakeradar -- admin create admin   # prompts for a password
 FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
   cargo run -p flakeradar     # http://127.0.0.1:8000
 

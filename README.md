@@ -77,21 +77,14 @@ FlakeRadar is one binary plus a PostgreSQL database. Docker Compose runs both.
 In a clone of this repository:
 
 ```bash
-cp .env.example .env      # set PUBLIC_URL and POSTGRES_PASSWORD
-docker compose up --build
+cp .env.example .env      # set FLAKERADAR_PUBLIC_URL and POSTGRES_PASSWORD
+docker compose up --build -d
+docker compose run --rm flakeradar admin create admin   # prompts for a password
 ```
 
-Create the first admin and one API token — the script prints the token secret
-on stdout and explains itself on stderr (curl and jq needed):
-
-```bash
-scripts/bootstrap-auth.sh --base-url http://localhost:8000 \
-  --container-cmd "docker compose exec -T flakeradar" --token-name demo
-```
-
-Sign in at `http://localhost:8000` with the admin (the password is in the
-bootstrap script's stderr flow — pass `--admin-user` to choose the name), then
-load demo data with the token secret. Python and `httpx` needed:
+Sign in at `http://localhost:8000` with that admin, then create an API token
+with write access on `/admin/tokens`. Load demo data with the token secret
+(Python and `httpx` needed):
 
 ```bash
 python samples/simulate_ci.py http://localhost:8000 "<the token secret>"
@@ -99,10 +92,9 @@ python samples/simulate_ci.py http://localhost:8000 "<the token secret>"
 
 Then open `http://localhost:8000/?repo=demo/shop`.
 
-Every request needs a credential — see
-[Users, tokens and Scopes](docs/access.md) for the model and
-[docs/upgrading-to-0.5.md](docs/upgrading-to-0.5.md) if you run an older
-install.
+[Users, tokens and Scopes](docs/access.md) covers the first admin on a bare
+binary or plain Docker, Users, 2FA, and the Audit log.
+[docs/upgrading-to-0.5.md](docs/upgrading-to-0.5.md) covers an older install.
 
 To run the release binary without Docker, or to build from source, see
 [Deploy FlakeRadar](docs/deployment.md).
@@ -137,6 +129,7 @@ has the full guide:
 |---|---|
 | [Deploy FlakeRadar](docs/deployment.md) | Docker Compose, the release binary, building from source, replicas. |
 | [Configuration](docs/configuration.md) | Each `FLAKERADAR_` setting and its default, and logging. |
+| [Users, tokens and Scopes](docs/access.md) | The first admin, Users, 2FA, API tokens, Scopes, and the Audit log. |
 | [Monitoring](docs/monitoring.md) | Health checks and Prometheus metrics. |
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |

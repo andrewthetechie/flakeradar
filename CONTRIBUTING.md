@@ -21,7 +21,8 @@ docker run -d --name flakeradar-pg -p 5432:5432 \
 # The server. The crate embeds frontend/dist when it exists, so build the
 # dashboard first if you want it served from the binary; `cargo` never runs npm.
 (cd frontend && npm ci && npm run build)
-FLAKERADAR_ALLOW_INSECURE=1 \
+FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+  cargo run -p flakeradar -- admin create admin   # prompts for a password
 FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
   cargo run -p flakeradar
 
@@ -307,11 +308,11 @@ npm: build the dashboard first, or let CI's `frontend-dist` artifact do it, as
   ([ADR 0010](docs/adr/0010-rust-rewrite.md)).
 - Every request needs a credential: a signed-in User or an API token
   ([Users, tokens and Scopes](docs/access.md)). Reads and the quarantine list
-  take read access, uploads and the Issue link endpoints (`PUT`/`DELETE
-  …/issue`) take write access, the admin endpoints need a signed-in admin,
-  and MCP takes OAuth only. When you work on the auth code, keep the contract
-  in mind: no password, code, token or cookie in logs, Debug output, errors
-  or audit entries.
+  take read access. Uploads and the Issue link endpoints (`PUT`/`DELETE
+  …/issue`) take write access. The admin endpoints need a signed-in admin.
+  MCP takes OAuth only. When you work on the auth code, keep the contract in
+  mind. Never log a password, code, token or cookie, and never include one in
+  Debug output, errors or audit entries.
 - The UI marks each Execution status with a shape (filled circle, filled
   square, filled diamond, hollow circle) as well as a color. Green and red are
   hard to tell apart with deuteranopia, so color never carries meaning alone.

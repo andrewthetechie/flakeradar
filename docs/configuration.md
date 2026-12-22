@@ -18,10 +18,12 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PUBLIC_URL` | empty | The base URL of this instance (`https://flakeradar.example.com`). Fixed-note comments and notification links use it; cookies are `Secure` only when it is https; and MCP clients cannot sign in unless it is set (https, or http on localhost only). See [Users, tokens and Scopes](access.md). |
-| `TOTP_KEY` / `TOTP_KEY_FILE` | empty | The key that encrypts authenticator secrets, base64 of 32 bytes (`openssl rand -base64 32`), or a file holding that key. Without one, Users are not offered two-factor authentication. Both a variable and its `_FILE` set at once is a start-up error. |
-| `TOTP_KEY_PREVIOUS` / `TOTP_KEY_PREVIOUS_FILE` | empty | The previous TOTP key. With a new key and the previous one set, start-up decrypts every stored secret with the old key and re-encrypts it under the new one, so nobody enrolls again. |
-| `TRUSTED_PROXIES` | empty | Comma-separated IPs or CIDRs of the proxies in front of FlakeRadar. A `Forwarded`/`X-Forwarded-For` client address counts only when the connection comes from one of these; otherwise the socket address is used. Feeds the audit log's `ip` and the login rate limits. |
+| `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. Session cookies are `Secure` on an `https://` value. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL or an `http://` URL on localhost. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
+| `TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDR ranges of proxies in front of FlakeRadar. The server reads `X-Forwarded-For` only from a peer in this list. The client address feeds the Audit log `ip` field and the login rate limits. See [Login protection and limits](access-reference.md#login-protection-and-limits). |
+| `TOTP_KEY` / `TOTP_KEY_FILE` | empty | The key that encrypts authenticator secrets: 32 bytes in base64, from `openssl rand -base64 32`, or a file that holds that key. Without one, Users are not offered two-factor authentication. Setting both the variable and its `_FILE` form stops start-up. |
+| `TOTP_KEY_PREVIOUS` / `TOTP_KEY_PREVIOUS_FILE` | empty | The old TOTP key during a key change. At start-up, FlakeRadar decrypts each stored secret with this key when the current key did not seal it. It encrypts that secret again under the current key. Setting both the variable and its `_FILE` form stops start-up. See [Two-factor authentication](access-reference.md#two-factor-authentication). |
+| `OAUTH_CLIENT_METADATA` | `true` | Allow an MCP client to identify itself with a Client ID Metadata Document at its `https://` `client_id`. `false` disables the outbound document fetch, and such clients must register dynamically. |
+| `AUDIT_RETENTION_DAYS` | `90` | How many days FlakeRadar keeps Audit log entries and daily read counts. The retention prune deletes older rows. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | The address that the binary binds. The container image sets `FLAKERADAR_HOST=0.0.0.0`. |
 | `DB_COMMAND_TIMEOUT_SECONDS` | `30` | The time that one SQL statement can run before PostgreSQL cancels it. |
@@ -42,14 +44,6 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `GITHUB_REOPEN_DAYS` | `30` | How many days a completed close is remembered: a flake within the window reopens the issue with a comment instead of filing a new one. `0` disables reopening. |
 | `WEBHOOK_URLS` | empty (disabled) | Comma-separated URLs that get [notifications](notifications.md). |
 | `WEBHOOK_FORMAT` | `json` | `json` posts a list of event objects. `slack` posts `{"text": ...}` with one line for each event. |
-| `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. [MCP sign-in](mcp.md) needs an `https://` URL, or `http://` on `localhost`, with no path. |
-| `OAUTH_CLIENT_METADATA` | `true` | Whether [MCP sign-in](mcp.md) reads a metadata document from the URL that a client sends as `client_id`. With `false`, clients can only register dynamically. Connected clients stay connected. |
-| `TRUSTED_PROXIES` | empty | A comma-separated list of IP addresses or CIDR ranges whose `X-Forwarded-For` header is trusted for the client IP in sessions and the Audit log. Empty trusts no proxy, so the socket peer is the client. |
-| `TOTP_KEY` | empty (2FA not offered) | The key that encrypts two-factor secrets: 32 bytes in base64, for example from `openssl rand -base64 32`. See [Two-factor key](#two-factor-key). |
-| `TOTP_KEY_FILE` | empty | A file that holds `TOTP_KEY`. Setting both stops the start-up. |
-| `TOTP_KEY_PREVIOUS` | empty | The key that a key change moves away from. |
-| `TOTP_KEY_PREVIOUS_FILE` | empty | A file that holds `TOTP_KEY_PREVIOUS`. Setting both stops the start-up. |
-| `AUDIT_RETENTION_DAYS` | 90 | How many days Audit log entries and daily read counts are kept. The existing retention prune deletes older rows. |
 | `WORKER_POLL_SECONDS` | `1.0` | How often the report processor checks an empty queue. |
 | `MAX_REPORT_RETRIES` | `3` | How many times FlakeRadar processes a report again after a transient failure. |
 | `REPORT_RETENTION_DAYS` | `7` | FlakeRadar deletes processed raw reports after this time. |

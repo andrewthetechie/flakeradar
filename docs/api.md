@@ -7,35 +7,65 @@ to this server. It has no interactive "try it" console.
 
 ## Authentication
 
-Every request needs a credential; there is no anonymous access. Two kinds of
-Caller exist — see [Users, tokens and Scopes](access.md) for the model:
+Every protected request needs a credential. [Who may do what](access.md#who-may-do-what)
+lists the open routes and each action by Caller kind. [Users, tokens and Scopes reference](access-reference.md)
+defines the Callers, Access levels, Scopes, and response rules.
 
-- A **User**, signed in with a session cookie (`flakeradar_session`). The
-  dashboard, `/account` and the admin endpoints are User-only; MCP clients
-  sign in as Users through [OAuth](mcp.md).
-- An **API token**, sent in the `X-API-Key` header (`Authorization: Bearer`
-  works too). An endpoint with `X-API-Key` in the Auth column takes an API
-  token with the access level that endpoint needs — read for the reads and
-  the quarantine list, write for ingest, report retry and the issue link
-  endpoints. Admin endpoints take a User session, never a token.
+- A **User** signs in with a password and receives the session cookie
+  `flakeradar_session`, or `__Host-flakeradar_session` when
+  `FLAKERADAR_PUBLIC_URL` starts with `https://`. The dashboard UI, `/account`,
+  and the admin endpoints need a User session. MCP clients sign in as Users
+  through [OAuth](mcp.md).
+- Send an **API token** in the `X-API-Key` header, or in `Authorization:
+  Bearer`. The Auth column states the minimum Access level. `read` needs a
+  Scope that contains the Repo. `write` needs `write` access and a Scope that
+  contains the Repo. API tokens never administer.
+- `/mcp/` accepts only an OAuth access token of a User. It refuses API tokens
+  and session cookies.
 
-Mint a token on the server, e.g. with `scripts/bootstrap-auth.sh`:
+Create an API token on `/admin/tokens`. See
+[API tokens](access.md#api-tokens). For example:
 
 ```bash
-scripts/bootstrap-auth.sh --base-url https://flakeradar.example.com \
-  --container-cmd "docker compose exec -T flakeradar" --token-name ci
+curl -H "X-API-Key: $FLAKERADAR_TOKEN" \
+  "https://flakeradar.example.com/api/quarantine?repo=acme/app&project=backend"
 ```
 
-Without a valid credential an endpoint answers `401`; with a credential that
-is not allowed there it answers `403`; outside the Caller's Scope a Repo
-answers `404`, exactly as a missing Repo does.
+Without a valid credential an endpoint answers `401`. A valid credential
+without the required level answers `403`. A Repo outside the Caller's Scope
+answers `404` on reads, exactly as a missing Repo does, and `403` on an
+upload.
+
+## Authentication, account and admin endpoints
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /api/auth/state` | open | The signed-in User, setup state, 2FA and captcha availability, and admin warnings |
+| `POST /api/auth/login` | open | Sign in with a username and password. Answers `totp_required` when the User has 2FA |
+| `POST /api/auth/login/totp` | open | Exchange a login ticket and an authenticator code or recovery code for a session |
+| `GET /api/auth/captcha` | open | An ALTCHA challenge after repeated failures on HTTPS |
+| `POST /api/auth/logout` | User session | End the current session |
+| `POST /api/account/password` | User session | Change the User's password and end other sessions |
+| `POST /api/account/totp/start`, `/confirm`, `/disable` | User session | Start, confirm, or turn off 2FA for the User |
+| `GET /api/account/sessions`, `DELETE /api/account/sessions/{id}` | User session | List or end the User's sessions |
+| `GET /api/account/activity` | User session | The User's sign-ins, sign-outs, and MCP events |
+| `GET /api/account/mcp-clients`, `DELETE /api/account/mcp-clients/{id}` | User session | List or disconnect the User's MCP clients |
+| `GET /api/admin/users`, `POST /api/admin/users` | admin User session | List or create Users |
+| `GET`, `PATCH`, `DELETE /api/admin/users/{id}` | admin User session | Read, update, or delete a User |
+| `POST /api/admin/users/{id}/disable`, `/enable` | admin User session | Disable or enable a User |
+| `POST /api/admin/users/{id}/password`, `/totp/reset` | admin User session | Set a User's password or reset their 2FA |
+| `GET /api/admin/tokens`, `POST /api/admin/tokens` | admin User session | List or create API tokens |
+| `GET`, `PATCH /api/admin/tokens/{id}` | admin User session | Read or update an API token |
+| `POST /api/admin/tokens/{id}/rotate`, `/revoke` | admin User session | Add a new token secret or revoke the token |
+| `GET /api/admin/audit`, `/api/admin/audit/reads` | admin User session | List Audit entries or daily read counts |
+| `GET /api/admin/audit.csv` | admin User session | Download matching Audit entries as CSV |
 
 ## Ingest
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /api/ingest?repo=&project=&root=&line_base=&commit_sha=&branch=&ci_run_id=&ci_run_attempt=&ci_job_id=&pipeline=&default_branch=` | `X-API-Key` | Put a JUnit XML report in the queue. The body is the raw XML or a multipart `report` field, 20 MB maximum. Returns `202` with `{report_id, status, duplicate}`. `duplicate` is `true` when an identical upload with the same identity was already stored. The response then gives that report, and FlakeRadar stores no new one. See [Retried uploads](ci-integration.md#retried-uploads). |
-| `POST /api/ingest/pipeline` | `X-API-Key` | Put a pipeline report (JSON) with `jobs` in the queue. Returns `202`. See [Other CI providers](ci-integration.md#other-ci-providers). |
+| `POST /api/ingest?repo=&project=&root=&line_base=&commit_sha=&branch=&ci_run_id=&ci_run_attempt=&ci_job_id=&pipeline=&default_branch=` | `write` | Put a JUnit XML report in the queue. The body is the raw XML or a multipart `report` field, 20 MB maximum. Returns `202` with `{report_id, status, duplicate}`. `duplicate` is `true` when an identical upload with the same identity was already stored. The response then gives that report, and FlakeRadar stores no new one. See [Retried uploads](ci-integration.md#retried-uploads). |
+| `POST /api/ingest/pipeline` | `write` | Put a pipeline report (JSON) with `jobs` in the queue. Returns `202`. See [Other CI providers](ci-integration.md#other-ci-providers). |
 
 [CI integration](ci-integration.md#other-ci-systems) describes each ingest
 parameter.
@@ -44,24 +74,24 @@ parameter.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/reports/{id}` | none | The status of one report (`pending`, `processed` or `failed`), its counts, and its error. |
-| `GET /api/reports?status=&limit=` | none | Recent reports, newest first. |
-| `GET /api/reports/summary` | none | `{pending, failed}` |
-| `POST /api/reports/{id}/retry` | `X-API-Key` | Put a failed report back in the queue with a new automatic-retry budget. `retry_count` goes back to `0`, whatever the earlier retries were. `409` for a report that has not failed. `404` when it does not exist. |
-| `DELETE /api/reports/{id}` | `X-API-Key` | Dismiss a failed report by deleting it. Returns `204`. `409` for a report that has not failed. `404` when it does not exist. |
+| `GET /api/reports/{id}` | `read` | The status of one report (`pending`, `processed` or `failed`), its counts, and its error. |
+| `GET /api/reports?status=&limit=` | `read` | Recent reports, newest first. |
+| `GET /api/reports/summary` | `read` | `{pending, failed}` |
+| `POST /api/reports/{id}/retry` | `write` | Put a failed report back in the queue with a new automatic-retry budget. `retry_count` goes back to `0`, whatever the earlier retries were. `409` for a report that has not failed. `404` when it does not exist. |
+| `DELETE /api/reports/{id}` | `write` | Dismiss a failed report by deleting it. Returns `204`. `409` for a report that has not failed. `404` when it does not exist. |
 
 ## Tests
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/tests?repo=&project=&include_stable=&sort=&page=&page_size=&file=&category=&q=&quarantined=&acknowledged=&has_issue=&new_within_days=&new=` | none | The paginated leaderboard. See [Leaderboard filters](#leaderboard-filters). |
-| `GET /api/tests/{id}/history?limit=` | none | One test: the location and permalink, the last failing commit, executions with failure details, the jobs that its runs came from, `score_history` (90 days), `clean_streak` and `trend`. |
-| `GET /api/summary?repo=&project=` | none | Dashboard tiles for tests. `executions_30d` and `failures_30d` are the sums of score history over the last 30 days. `total_runs` counts each CI run ingested. `category_counts` gives the number of flaky and suspect tests for each likely cause. |
-| `POST /api/tests/{id}/quarantine` | none | Set or clear quarantine. The body is `{"quarantined": bool, "reason"?: str (max 500), "expires_in_days"?: int (1 to 365)}`. The response is the test, with `quarantine_reason` and `quarantine_expires_at`. Removing the quarantine clears the reason and the expiry. |
-| `POST /api/tests/{id}/acknowledge` | none | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`; `days` is required when `acknowledged` is `true`, and `reason` and `days` are ignored when it is `false`. The response is the test, with `acknowledged_until` and `acknowledge_reason`; `acknowledged` `false` clears both. `404` for a test that does not exist. |
-| `GET /api/quarantine?repo=&project=` | `X-API-Key` | The quarantined tests of one repo and project, for the test runner. Each item has `reason` and `expires_at`. See [Quarantine](concepts.md#quarantine). |
-| `PUT /api/tests/{id}/issue?replace=` | `X-API-Key` | Link a GitHub issue filed elsewhere. The body is `{"number": int, "url"?: str}`. `409` when a different issue is linked and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
-| `DELETE /api/tests/{id}/issue` | `X-API-Key` | Remove the issue link of a test. |
+| `GET /api/tests?repo=&project=&include_stable=&sort=&page=&page_size=&file=&category=&q=&quarantined=&acknowledged=&has_issue=&new_within_days=&new=` | `read` | The paginated leaderboard. See [Leaderboard filters](#leaderboard-filters). |
+| `GET /api/tests/{id}/history?limit=` | `read` | One Test: its location, permalink, last failing commit, executions with failure details, jobs from its runs, `score_history` (90 days), `clean_streak` and `trend`. |
+| `GET /api/summary?repo=&project=` | `read` | Dashboard tiles for tests. `executions_30d` and `failures_30d` are the sums of score history over the last 30 days. `total_runs` counts each CI run ingested. `category_counts` gives the number of flaky and suspect tests for each likely cause. |
+| `POST /api/tests/{id}/quarantine` | `write`, User session | Set or clear quarantine. The body is `{"quarantined": bool, "reason"?: str (max 500), "expires_in_days"?: int (1 to 365)}`. The response is the test, with `quarantine_reason` and `quarantine_expires_at`. Removing the quarantine clears the reason and the expiry. |
+| `POST /api/tests/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the test, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a test that does not exist. |
+| `GET /api/quarantine?repo=&project=` | `read` | The quarantined tests of one repo and project, for the test runner. Each item has `reason` and `expires_at`. See [Quarantine](concepts.md#quarantine). |
+| `PUT /api/tests/{id}/issue?replace=` | `write` | Link a GitHub issue filed elsewhere. The body is `{"number": int, "url"?: str}`. The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
+| `DELETE /api/tests/{id}/issue` | `write` | Unlink the issue of a test. |
 
 Each test execution has `attempt` and `failure_category`. `attempt` is 0 for
 the first try in its run.
@@ -108,39 +138,35 @@ the three, because such a run is not the test's cost. `sort=impact` ranks by
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/jobs?repo=&include_stable=&sort=&page=&page_size=&q=&pipeline=&has_issue=&acknowledged=&new_within_days=` | none | The jobs leaderboard for a repo, worst first. `q` (200 characters maximum) filters by a literal substring of the job or pipeline name, and includes stable jobs. `pipeline` filters by the exact pipeline name. `has_issue` filters by linked GitHub issue. `acknowledged=true` lists each acknowledged job, including stable jobs; `acknowledged=false` lists jobs with no live acknowledgement. `new_within_days` (1 to 90) lists only new flaky jobs, which are jobs that became flaky in the last N days. It shows only flaky jobs. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the jobs that broke the most CI runs first. Every job answer also carries `impacted_runs`, `impacted_branches` and `time_lost_seconds`, defined as [for a test](#impact-fields) and counted over the last 30 days, but from the job's unexplained failed executions only: the same rule the job score uses, so a failure explained by a failing test costs the job nothing. Its `time_lost_seconds` sums `completed_at - started_at` over those executions that have both timestamps. |
-| `GET /api/jobs/summary?repo=` | none | Job summary tiles, and `pipelines`: the sorted, distinct pipeline names of the scope. The scope is that repo, or all repos without `repo`. `job_executions_30d` and `job_failures_30d` are the sums of job score history over the last 30 days. |
-| `GET /api/jobs/{id}/history?limit=` | none | One job: recent job executions, each marked `passed`, `failed`, `explained` or `skipped`, with the tests that explain them, `score_history` (90 days), `clean_streak` and `trend`. |
-| `POST /api/jobs/{id}/acknowledge` | none | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`; `days` is required when `acknowledged` is `true`, and `reason` and `days` are ignored when it is `false`. The response is the job, with `acknowledged_until` and `acknowledge_reason`; `acknowledged` `false` clears both. `404` for a job that does not exist. |
-| `PUT /api/jobs/{id}/issue?replace=`, `DELETE /api/jobs/{id}/issue` | `X-API-Key` | The same as for a test. GitHub pipelines only. |
+| `GET /api/jobs?repo=&include_stable=&sort=&page=&page_size=&q=&pipeline=&has_issue=&acknowledged=&new_within_days=` | `read` | The jobs leaderboard for a repo, worst first. `q` (200 characters maximum) filters by a literal substring of the job or pipeline name and includes stable jobs. `pipeline` filters by the exact pipeline name. `has_issue` filters by linked GitHub issue. `acknowledged=true` lists each acknowledged job, including stable jobs. `acknowledged=false` lists jobs with no live acknowledgement. `new_within_days` (1 to 90) lists only new flaky jobs, those that became flaky in the last N days. It shows only flaky jobs. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the jobs that broke the most CI runs first. Every job answer also carries `impacted_runs`, `impacted_branches` and `time_lost_seconds`, defined as [for a test](#impact-fields). The counts cover the last 30 days, from the job's unexplained failed executions only. That is the same rule the job score uses, so a failure that a failing test explains costs the job nothing. Its `time_lost_seconds` sums `completed_at - started_at` over those executions that have both timestamps. |
+| `GET /api/jobs/summary?repo=` | `read` | Job summary tiles, and `pipelines`: the sorted, distinct pipeline names of the scope. The scope is that repo, or all repos without `repo`. `job_executions_30d` and `job_failures_30d` are the sums of job score history over the last 30 days. |
+| `GET /api/jobs/{id}/history?limit=` | `read` | One job: recent job executions, each marked `passed`, `failed`, `explained` or `skipped`, with the tests that explain them, `score_history` (90 days), `clean_streak` and `trend`. |
+| `POST /api/jobs/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the job, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a job that does not exist. |
+| `PUT /api/jobs/{id}/issue?replace=`, `DELETE /api/jobs/{id}/issue` | `write` | The same as for a test. GitHub pipelines only. |
 
 ## CI runs
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/ci-runs/{ci_run_id}/failures?repo=&ci_run_attempt=` | none | The failing tests and failed jobs of one CI run attempt, with the current tier of each and the report counts of the attempt. See [Failures of one CI run](ci-integration.md#failures-of-one-ci-run). |
+| `GET /api/ci-runs/{ci_run_id}/failures?repo=&ci_run_attempt=` | `read` | The failing tests and failed jobs of one CI run attempt, with the current tier of each and the report counts of the attempt. See [Failures of one CI run](ci-integration.md#failures-of-one-ci-run). |
 
 ## Repos and admin
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/repos` | none | Repos with their projects. |
-| `DELETE /api/repos/{owner}/{name}` | `X-API-Key` | Delete a repo and all its data. See [Delete a repo or a project](#delete-a-repo-or-a-project). |
-| `DELETE /api/repos/{owner}/{name}/projects/{project}` | `X-API-Key` | Delete one project of a repo and its data. |
+| `GET /api/repos` | `read` | Repos with their projects. |
+| `DELETE /api/repos/{owner}/{name}` | admin User session | Delete a repo and all its data. See [Delete a repo or a project](#delete-a-repo-or-a-project). |
+| `DELETE /api/repos/{owner}/{name}/projects/{project}` | admin User session | Delete one project of a repo and its data. |
 
 ### Delete a repo or a project
 
-FlakeRadar creates a repo or a project on its first upload, and removes one
-only through these admin endpoints:
+FlakeRadar creates a repo or a project on its first upload, and deletes one
+only through these admin endpoints. They need an admin User session, never an
+API token. The admin UI at `/admin/repos` has a `Delete repo` button for each
+Repo and a `Delete project` button for each Project, each behind a typed
+confirmation.
 
-```bash
-curl -X DELETE -H "X-API-Key: $FLAKERADAR_API_TOKEN" \
-  https://flakeradar.example.com/api/repos/acme/app/projects/backend-tests
-curl -X DELETE -H "X-API-Key: $FLAKERADAR_API_TOKEN" \
-  https://flakeradar.example.com/api/repos/demo/shop
-```
-
-A repo delete removes these rows in one transaction:
+A repo delete clears these rows in one transaction:
 
 - all its projects, tests, runs, executions and score history.
 - its pipelines, jobs and job executions.
@@ -150,7 +176,7 @@ FlakeRadar normalizes the names, so `ACME/App` deletes `acme/app`. An unknown
 repo gives `404`. The response is
 `{repo, deleted: {tests, executions, jobs, reports}, github_issue_numbers}`.
 
-A project delete removes the tests, runs, executions, score history and
+A project delete clears the tests, runs, executions, score history and
 reports of that project, in any status. The repo, its other projects, and its
 pipelines and jobs stay. Thus `jobs` is always `0`, and
 `github_issue_numbers` lists only the issues of the deleted tests, never the
@@ -162,7 +188,7 @@ at. It is empty when the GitHub integration was never used. FlakeRadar treats
 the two kinds of link differently:
 
 - An issue that FlakeRadar filed would otherwise stay open, with permalinks
-  that now give 404. When the GitHub integration is configured, FlakeRadar
+  that now give 404. When the operator configures the GitHub integration, FlakeRadar
   comments on each of these issues and then closes it, after the delete
   commits. This is best effort. FlakeRadar logs a GitHub failure, does not
   report it, and does not change the response.
@@ -172,25 +198,19 @@ the two kinds of link differently:
 Without a GitHub token, FlakeRadar makes no GitHub calls. You must then close
 all the issues yourself, also the issues that FlakeRadar filed.
 
-The dashboard has no button for these deletes, and there is no MCP tool for
-them. Deleting data is an admin task, and the MCP server must not delete data.
+The admin UI at `/admin/repos` has the delete buttons. The MCP server has no
+delete tool. Deleting data is an admin task.
 
 ## Health and metrics
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/health` | none | Liveness check. |
-| `GET /api/health/ready` | none | Readiness. `200` with `{database, processor_leader, pending_reports, oldest_pending_age_seconds}` when `SELECT 1` succeeds. `503` with `{"database": false}` when the database is not available. A missing report processor leader shows in the body, not as `503`. |
-| `GET /metrics` | none | Prometheus gauges for the report queue, processor leadership, test and job tiers, and the last processed report. See [Monitoring](monitoring.md). |
+| `GET /api/health` | open | Liveness probe. |
+| `GET /api/health/ready` | open | Readiness. `200` with `{database, processor_leader, pending_reports, oldest_pending_age_seconds}` when `SELECT 1` succeeds. `503` with `{"database": false}` when the database is not available. A missing report processor leader shows in the body, not as `503`. |
+| `GET /metrics` | `read`, Scope all Repos | Prometheus gauges for the report queue, processor leadership, test and job tiers, and the last processed report. See [Monitoring](monitoring.md). |
 
 ## MCP
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `/mcp/` | Access token | The MCP server. See [MCP server for agents](mcp.md). |
-| `GET /.well-known/oauth-protected-resource` and `/mcp`, `GET /.well-known/oauth-authorization-server` | none | OAuth discovery. |
-| `POST /oauth/register`, `POST /oauth/token`, `POST /oauth/revoke` | none | Client registration, tokens and revocation. |
-| `GET`, `POST /api/oauth/authorize` | user session | What the approval page shows, and the decision. |
-| `GET /api/account/mcp-clients`, `DELETE /api/account/mcp-clients/{id}` | user session | The connected clients of the user. |
-
-The sign-in endpoints answer `404` without a usable `FLAKERADAR_PUBLIC_URL`.
+| `/mcp/` | OAuth access token | The MCP server. See [MCP server for agents](mcp.md). |
