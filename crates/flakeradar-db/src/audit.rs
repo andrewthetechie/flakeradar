@@ -135,7 +135,7 @@ pub async fn record_read(
     }
 }
 
-/// The comment read count of a known Caller and `now`.
+/// Adds one to the read count of a known Caller and `now`.
 pub(crate) async fn upsert_read_count(
     db: &impl ConnectionTrait,
     caller: &Caller,

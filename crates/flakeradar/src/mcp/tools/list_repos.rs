@@ -50,7 +50,11 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         no_arguments(&arguments)?;
         ToolAnswer::shaped(
             LISTS,
-            &reads::list_repos(server.pool(), &server.caller().scope).await?,
+            &reads::list_repos(
+                server.pool(),
+                &reads::Scope::for_access(server.caller().scope.clone()),
+            )
+            .await?,
         )
     })
 }

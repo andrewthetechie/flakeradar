@@ -15,14 +15,14 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar_core::{auth::Scope as AccessScope, dto::QuarantineItem, model::EntityKind};
+use flakeradar_core::{dto::QuarantineItem, model::EntityKind};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, Value};
 
 use crate::decision::ExpiredDecision;
 use crate::entity::entity;
 use crate::error::DbError;
-use crate::reads::{Scope, apply_access, apply_scope};
+use crate::reads::{Scope, apply_scope};
 use crate::sql::{Binds, fingerprint, get, id, optional_timestamp, rows};
 
 /// For test runners: the quarantined Tests to skip in one Repo and Project.
@@ -35,12 +35,10 @@ use crate::sql::{Binds, fingerprint, get, id, optional_timestamp, rows};
 /// Returns [`DbError::Database`] when the statement fails.
 pub async fn quarantine_list(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     scope: &Scope,
 ) -> Result<Vec<QuarantineItem>, DbError> {
     let mut filter = Binds::new();
     filter.raw("t.quarantined");
-    apply_access(access, "r.name", &mut filter);
     apply_scope(scope, entity(EntityKind::Test), &mut filter);
     let sql = format!(
         "SELECT t.* FROM test_cases t \

@@ -88,7 +88,7 @@ pub async fn delete_repo(
     let name = normalize_repo(&format!("{}/{}", path.owner, path.name))
         .map_err(|error| identity_error(&error))?;
     require_delete_admin(&state, &auth, "repo.delete", &name).await?;
-    let now = state.clock().now().with_timezone(&chrono::Utc);
+    let now = state.clock().now();
     let Some(deleted) = flakeradar_db::delete_repo(
         state.pool(),
         &auth.caller.scope,
@@ -142,7 +142,7 @@ pub async fn delete_project(
         .map_err(|error| identity_error(&error))?;
     let project = normalize_project(Some(&path.project)).map_err(|error| identity_error(&error))?;
     require_delete_admin(&state, &auth, "project.delete", &repo).await?;
-    let now = state.clock().now().with_timezone(&chrono::Utc);
+    let now = state.clock().now();
     let deleted = match flakeradar_db::delete_project(
         state.pool(),
         &auth.caller.scope,

@@ -652,12 +652,21 @@ async fn api_tokens_rotate_expire_revoke_and_never_show_the_secret_twice() {
     assert!(printed.contains("<redacted>"), "{printed}");
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario proves the whole contract in the order a client drives it"
-)]
-async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
+struct ScopedFixture {
+    _db: TestDb,
+    app: Router,
+    test_one: i64,
+    test_two: i64,
+    job_one: i64,
+    job_two: i64,
+    report_one: i64,
+    report_two: i64,
+    read_token: ApiTokenCreatedOut,
+    write_token: ApiTokenCreatedOut,
+    all_token: ApiTokenCreatedOut,
+}
+
+async fn scoped_fixture() -> ScopedFixture {
     let db = TestDb::new().await.expect("a test database");
     let one = make_project()
         .repo("acme/one")
@@ -699,7 +708,6 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
         .commit_sha("two")
         .create(&db)
         .await;
-    let _ = (test_one.id, test_two.id, job_one.id, job_two.id);
     let read_token = seed_token(&db, "reader", AccessLevel::Read, false, &["acme/one"], None).await;
     let write_token = seed_token(
         &db,
@@ -712,10 +720,33 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     .await;
     let all_token = seed_token(&db, "all", AccessLevel::Read, true, &[], None).await;
     let app = app_at(&db, &[], instant());
-    let read_headers = [("x-api-key", read_token.secret.as_str())];
-    let write_headers = [("x-api-key", write_token.secret.as_str())];
-    let all_headers = [("x-api-key", all_token.secret.as_str())];
 
+    ScopedFixture {
+        _db: db,
+        app,
+        test_one: i64::from(test_one.id),
+        test_two: i64::from(test_two.id),
+        job_one: i64::from(job_one.id),
+        job_two: i64::from(job_two.id),
+        report_one: i64::from(report_one.id),
+        report_two: i64::from(report_two.id),
+        read_token,
+        write_token,
+        all_token,
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one read-scope fixture covers every list, detail and summary route"
+)]
+async fn scoped_tokens_filter_reads_and_details() {
+    let fixture = scoped_fixture().await;
+    let app = fixture.app.clone();
+    let read_token = &fixture.read_token;
+    let read_headers = [("x-api-key", read_token.secret.as_str())];
+    let all_headers = [("x-api-key", fixture.all_token.secret.as_str())];
     // Lists and summaries mention only the allowed Repo.
     for uri in [
         "/api/repos",
@@ -760,7 +791,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::GET,
-        &format!("/api/tests/{}/history", test_two.id),
+        &format!("/api/tests/{}/history", fixture.test_two),
         &read_headers,
         None,
     )
@@ -769,7 +800,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::GET,
-        &format!("/api/tests/{}/history", test_one.id),
+        &format!("/api/tests/{}/history", fixture.test_one),
         &read_headers,
         None,
     )
@@ -778,7 +809,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::GET,
-        &format!("/api/jobs/{}/history", job_two.id),
+        &format!("/api/jobs/{}/history", fixture.job_two),
         &read_headers,
         None,
     )
@@ -787,7 +818,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::GET,
-        &format!("/api/reports/{}", report_two.id),
+        &format!("/api/reports/{}", fixture.report_two),
         &read_headers,
         None,
     )
@@ -796,7 +827,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::GET,
-        &format!("/api/reports/{}", report_one.id),
+        &format!("/api/reports/{}", fixture.report_one),
         &read_headers,
         None,
     )
@@ -821,7 +852,16 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.json()["total_jobs"], 0);
+}
 
+#[tokio::test]
+async fn scoped_tokens_metrics_and_uploads() {
+    let fixture = scoped_fixture().await;
+    let app = fixture.app.clone();
+    let read_token = &fixture.read_token;
+    let write_token = &fixture.write_token;
+    let read_headers = [("x-api-key", read_token.secret.as_str())];
+    let all_headers = [("x-api-key", fixture.all_token.secret.as_str())];
     // Metrics needs all Repos.
     let reply = send_json(&app, Method::GET, "/metrics", &read_headers, None).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
@@ -867,22 +907,31 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
 
+#[tokio::test]
+async fn scoped_tokens_decisions_and_issue_links() {
+    let fixture = scoped_fixture().await;
+    let app = fixture.app.clone();
+    let read_token = &fixture.read_token;
+    let write_token = &fixture.write_token;
+    let read_headers = [("x-api-key", read_token.secret.as_str())];
+    let write_headers = [("x-api-key", write_token.secret.as_str())];
     // Quarantine and acknowledge need a User, not an API token.
     for (method, uri, body) in [
         (
             Method::POST,
-            format!("/api/tests/{}/quarantine", test_one.id),
+            format!("/api/tests/{}/quarantine", fixture.test_one),
             json!({"quarantined": true, "reason": "owned"}),
         ),
         (
             Method::POST,
-            format!("/api/tests/{}/acknowledge", test_one.id),
+            format!("/api/tests/{}/acknowledge", fixture.test_one),
             json!({"acknowledged": true, "days": 3}),
         ),
         (
             Method::POST,
-            format!("/api/jobs/{}/acknowledge", job_one.id),
+            format!("/api/jobs/{}/acknowledge", fixture.job_one),
             json!({"acknowledged": true, "days": 3}),
         ),
     ] {
@@ -904,7 +953,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::PUT,
-        &format!("/api/tests/{}/issue", test_one.id),
+        &format!("/api/tests/{}/issue", fixture.test_one),
         &[
             ("x-api-key", read_token.secret.as_str()),
             ("content-type", "application/json"),
@@ -916,7 +965,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::PUT,
-        &format!("/api/tests/{}/issue", test_two.id),
+        &format!("/api/tests/{}/issue", fixture.test_two),
         &[
             ("x-api-key", write_token.secret.as_str()),
             ("content-type", "application/json"),
@@ -928,7 +977,7 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::PUT,
-        &format!("/api/tests/{}/issue", test_one.id),
+        &format!("/api/tests/{}/issue", fixture.test_one),
         &[
             ("x-api-key", write_token.secret.as_str()),
             ("content-type", "application/json"),
@@ -940,13 +989,12 @@ async fn scoped_tokens_filter_every_read_and_outside_ids_answer_404() {
     let reply = send_json(
         &app,
         Method::DELETE,
-        &format!("/api/tests/{}/issue", test_one.id),
+        &format!("/api/tests/{}/issue", fixture.test_one),
         &write_headers,
         None,
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-    let _ = report_two;
 }
 
 #[tokio::test]

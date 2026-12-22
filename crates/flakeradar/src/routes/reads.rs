@@ -243,9 +243,16 @@ impl Validate for ScopeQuery {
     }
 }
 
-/// Builds the Scope a query names, normalizing both names.
-fn scope_of(repo: Option<&str>, project: Option<&str>) -> RouteResult<Scope> {
-    args::scope(repo, project).map_err(|refusal| detail_error(refusal.to_string()).into())
+/// Builds the Scope a query names, normalizing both names and carrying the
+/// Caller's Access Scope.
+fn scope_of(
+    access: &flakeradar_core::auth::Scope,
+    repo: Option<&str>,
+    project: Option<&str>,
+) -> RouteResult<Scope> {
+    args::scope(repo, project)
+        .map(|scope| scope.with_access(access.clone()))
+        .map_err(|refusal| detail_error(refusal.to_string()).into())
 }
 
 /// The query parameters of `GET /api/tests`.
@@ -476,7 +483,8 @@ impl Validate for QuarantineQuery {
     responses((status = 200, body = Vec<RepoOut>))
 )]
 pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Json<Vec<RepoOut>>> {
-    let repos = list_repos(state.pool(), &auth.caller.scope).await?;
+    let query_scope = Scope::for_access(auth.caller.scope.clone());
+    let repos = list_repos(state.pool(), &query_scope).await?;
     audit::record_read(
         state.pool(),
         &auth.caller,
@@ -521,24 +529,22 @@ pub async fn tests(
     auth: Auth,
     ApiQuery(query): ApiQuery<TestsQuery>,
 ) -> RouteResult<Json<ListingPage>> {
-    let scope = scope_of(query.repo.as_deref(), query.project.as_deref())?;
+    let scope = scope_of(
+        &auth.caller.scope,
+        query.repo.as_deref(),
+        query.project.as_deref(),
+    )?;
     let (filters, options) = query.parts();
     let listing = Listing {
         scope,
         options,
         filters,
     };
-    let page = list(
-        state.pool(),
-        &auth.caller.scope,
-        &listing,
-        &read_settings(&state),
-    )
-    .await?;
+    let page = list(state.pool(), &listing, &read_settings(&state)).await?;
     audit::record_read(
         state.pool(),
         &auth.caller,
-        count_repo(query.repo.as_deref()),
+        query.repo.as_deref(),
         "read.tests",
         state.clock().now(),
     )
@@ -566,18 +572,16 @@ pub async fn test_summary(
     auth: Auth,
     ApiQuery(query): ApiQuery<ScopeQuery>,
 ) -> RouteResult<Json<SummaryOut>> {
-    let scope = scope_of(query.repo.as_deref(), query.project.as_deref())?;
-    let out = summary(
-        state.pool(),
+    let scope = scope_of(
         &auth.caller.scope,
-        &scope,
-        &read_settings(&state),
-    )
-    .await?;
+        query.repo.as_deref(),
+        query.project.as_deref(),
+    )?;
+    let out = summary(state.pool(), &scope, &read_settings(&state)).await?;
     audit::record_read(
         state.pool(),
         &auth.caller,
-        count_repo(query.repo.as_deref()),
+        query.repo.as_deref(),
         "read.summary",
         state.clock().now(),
     )
@@ -610,9 +614,10 @@ pub async fn test_history(
     ApiPath(path): ApiPath<TestPath>,
     ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> RouteResult<Json<HistoryOut>> {
+    let query_scope = Scope::for_access(auth.caller.scope.clone());
     let history = get_test(
         state.pool(),
-        &auth.caller.scope,
+        &query_scope,
         path.test_id,
         &read_settings(&state),
         query.executions_limit(),
@@ -794,10 +799,11 @@ pub async fn quarantine(
     // This door spells its own `default` Project: an omitted or blank `?project=`
     // means that one Project, not the whole Repo a `None` would name.
     let scope = scope_of(
+        &auth.caller.scope,
         Some(&query.repo),
         Some(query.project.as_deref().unwrap_or(DEFAULT_PROJECT)),
     )?;
-    let items = quarantine::quarantine_list(state.pool(), &auth.caller.scope, &scope).await?;
+    let items = quarantine::quarantine_list(state.pool(), &scope).await?;
     audit::record_read(
         state.pool(),
         &auth.caller,
@@ -845,23 +851,17 @@ pub async fn jobs(
     let (filters, options) = query.parts();
     // A Job belongs to its Repo through its Pipeline, so the Repo is the whole
     // scope: with no Project named, the scope names nothing this read cannot bind.
-    let scope = scope_of(query.repo.as_deref(), None)?;
+    let scope = scope_of(&auth.caller.scope, query.repo.as_deref(), None)?;
     let listing = Listing {
         scope,
         options,
         filters,
     };
-    let page = list(
-        state.pool(),
-        &auth.caller.scope,
-        &listing,
-        &read_settings(&state),
-    )
-    .await?;
+    let page = list(state.pool(), &listing, &read_settings(&state)).await?;
     audit::record_read(
         state.pool(),
         &auth.caller,
-        count_repo(query.repo.as_deref()),
+        query.repo.as_deref(),
         "read.jobs",
         state.clock().now(),
     )
@@ -888,18 +888,12 @@ pub async fn jobs_summary(
 ) -> RouteResult<Json<JobSummaryOut>> {
     // Repo only, exactly as today: this read takes no Project, so a stray
     // `?project=` stays ignored rather than starting to answer a 422.
-    let scope = scope_of(query.repo.as_deref(), None)?;
-    let out = job_summary(
-        state.pool(),
-        &auth.caller.scope,
-        &scope,
-        &read_settings(&state),
-    )
-    .await?;
+    let scope = scope_of(&auth.caller.scope, query.repo.as_deref(), None)?;
+    let out = job_summary(state.pool(), &scope, &read_settings(&state)).await?;
     audit::record_read(
         state.pool(),
         &auth.caller,
-        count_repo(query.repo.as_deref()),
+        query.repo.as_deref(),
         "read.summary",
         state.clock().now(),
     )
@@ -932,9 +926,10 @@ pub async fn job_history(
     ApiPath(path): ApiPath<JobPath>,
     ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> RouteResult<Json<JobHistoryOut>> {
+    let query_scope = Scope::for_access(auth.caller.scope.clone());
     let history = get_job(
         state.pool(),
-        &auth.caller.scope,
+        &query_scope,
         path.job_id,
         &read_settings(&state),
         query.executions_limit(),
@@ -1052,10 +1047,9 @@ pub async fn ci_run(
             .into(),
         );
     };
-    let scope = scope_of(Some(&query.repo), None)?;
+    let scope = scope_of(&auth.caller.scope, Some(&query.repo), None)?;
     let out = ci_run_failures(
         state.pool(),
-        &auth.caller.scope,
         &scope,
         &ci_run_id,
         query.ci_run_attempt,
@@ -1072,10 +1066,4 @@ pub async fn ci_run(
     )
     .await;
     Ok(Json(out))
-}
-
-/// The normalized Repo name a listing's `repo` query parameter names, when it
-/// names one, for the Audit read count.
-fn count_repo(raw: Option<&str>) -> Option<&str> {
-    raw
 }

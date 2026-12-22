@@ -104,25 +104,48 @@ async fn send_json(
     send(app, builder.body(body).expect("the request builds")).await
 }
 
+async fn seed_alice(db: &TestDb) -> UserOut {
+    db_auth::create_user(
+        db.connection(),
+        &NewUser {
+            username: "alice".to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Write,
+            all_repos: false,
+            repos: vec!["acme/app".to_owned()],
+            must_change_password: false,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the user is created")
+}
+
+async fn seed_ci_token(db: &TestDb) -> flakeradar_core::auth::ApiTokenCreatedOut {
+    db_auth::create_token(
+        db.connection(),
+        &NewToken {
+            name: "ci".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: false,
+            repos: vec!["acme/app".to_owned()],
+            expires_at: Some((instant() + Duration::days(1)).with_timezone(&Utc)),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("token")
+}
+
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario covers the module contract in the order it is reached"
-)]
-async fn database_auth_helpers_cover_every_crud_and_failure_path() {
+async fn database_auth_validates_names_and_passwords() {
     let db = TestDb::new().await.expect("a test database");
-    let new = NewUser {
-        username: "alice".to_owned(),
-        password: PASSWORD.to_owned(),
-        access_level: AccessLevel::Write,
-        all_repos: false,
-        repos: vec!["acme/app".to_owned()],
-        must_change_password: false,
-        created_by: "test".to_owned(),
-    };
-    let user = db_auth::create_user(db.connection(), &new, &Caller::cli(), None, instant())
-        .await
-        .expect("the user is created");
+    let _user = seed_alice(&db).await;
     let _ = db_auth::verify_password(PASSWORD, "not a hash").expect_err("a bad hash is refused");
     assert!(
         db_auth::verify_password(PASSWORD, &db_auth::hash_password(PASSWORD).expect("hash"))
@@ -196,7 +219,11 @@ async fn database_auth_helpers_cover_every_crud_and_failure_path() {
         .await,
         Err(AuthError::Invalid(_))
     ));
+}
 
+#[tokio::test]
+async fn database_auth_reports_missing_rows() {
+    let db = TestDb::new().await.expect("a test database");
     // Unknown ids are NotFound on every update and delete.
     for result in [
         db_auth::update_user(
@@ -259,7 +286,12 @@ async fn database_auth_helpers_cover_every_crud_and_failure_path() {
         db_auth::create_session(db.connection(), 9999, instant(), None, None).await,
         Err(AuthError::NotFound(_))
     ));
+}
 
+#[tokio::test]
+async fn database_auth_updates_partial_user_fields() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = seed_alice(&db).await;
     // Patch branches: no Repo list change, token name only, and expired null.
     let unchanged = db_auth::update_user(
         db.connection(),
@@ -276,6 +308,11 @@ async fn database_auth_helpers_cover_every_crud_and_failure_path() {
     .await
     .expect("update succeeds");
     assert_eq!(unchanged.repos, vec!["acme/app".to_owned()]);
+}
+
+#[tokio::test]
+async fn database_auth_updates_and_rotates_tokens() {
+    let db = TestDb::new().await.expect("a test database");
     let token = db_auth::create_token(
         db.connection(),
         &NewToken {
@@ -345,6 +382,13 @@ async fn database_auth_helpers_cover_every_crud_and_failure_path() {
         .await,
         Err(AuthError::Invalid(_))
     ));
+}
+
+#[tokio::test]
+async fn database_auth_resolves_and_expires_sessions_and_tokens() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = seed_alice(&db).await;
+    let token = seed_ci_token(&db).await;
     let (session_id, session_secret) =
         db_auth::create_session(db.connection(), user.id, instant(), None, Some("agent"))
             .await
@@ -401,7 +445,12 @@ async fn database_auth_helpers_cover_every_crud_and_failure_path() {
         .expect("query")
         .is_some()
     );
+}
 
+#[tokio::test]
+async fn database_auth_verifies_login_and_changes_passwords() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = seed_alice(&db).await;
     // Login verification and password change helpers.
     assert!(
         db_auth::verify_login(db.connection(), "nobody", PASSWORD)
@@ -1209,17 +1258,10 @@ async fn deletes_without_scope_or_audit_fail_cleanly() {
     let limited = AccessScope::from_repos(["other/repo".to_owned()]).expect("a limited scope");
     let cli = Caller::legacy_token();
     assert!(
-        delete_repo(
-            db.connection(),
-            &limited,
-            &cli,
-            None,
-            Utc::now(),
-            "acme/app"
-        )
-        .await
-        .expect("query")
-        .is_none()
+        delete_repo(db.connection(), &limited, &cli, None, instant(), "acme/app")
+            .await
+            .expect("query")
+            .is_none()
     );
     assert!(matches!(
         delete_project(
@@ -1229,7 +1271,7 @@ async fn deletes_without_scope_or_audit_fail_cleanly() {
             None,
             "acme/app",
             "backend",
-            Utc::now()
+            instant()
         )
         .await
         .expect("query"),
@@ -1245,7 +1287,7 @@ async fn deletes_without_scope_or_audit_fail_cleanly() {
         .await
         .expect("trigger");
     let all = AccessScope::all();
-    let now = instant().with_timezone(&Utc);
+    let now = instant();
     assert!(matches!(
         delete_repo(db.connection(), &all, &cli, None, now, "acme/app").await,
         Err(DeleteError::Database(_))

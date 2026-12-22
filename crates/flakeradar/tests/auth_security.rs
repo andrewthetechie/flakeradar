@@ -501,3 +501,48 @@ async fn concurrent_admin_demotions_leave_one_active_admin() {
         .count();
     assert_eq!(active_admins, 1);
 }
+
+#[tokio::test]
+async fn rotating_an_expired_token_issues_a_secret_that_stays_expired() {
+    let db = TestDb::new().await.expect("a test database");
+    let created = db_auth::create_token(
+        db.connection(),
+        &NewToken {
+            name: "expired".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            expires_at: Some((instant() - chrono::Duration::days(1)).with_timezone(&chrono::Utc)),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("expired token");
+    assert_eq!(
+        created.token.status,
+        flakeradar_core::auth::TokenStatus::Expired
+    );
+    let rotated = db_auth::rotate_token(
+        db.connection(),
+        created.token.id,
+        0,
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("an expired token rotates, and its expiry still applies");
+    assert_eq!(
+        rotated.token.status,
+        flakeradar_core::auth::TokenStatus::Expired
+    );
+    assert!(
+        db_auth::resolve_token(db.connection(), &rotated.secret, instant())
+            .await
+            .expect("lookup")
+            .is_none(),
+        "an expired token's rotated secret is still expired"
+    );
+}

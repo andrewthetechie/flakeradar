@@ -582,9 +582,12 @@ fn missing_field(message: &str) -> Option<&str> {
     rest.split_once('`').map(|(field, _)| field)
 }
 
-/// The scope a Repo and an optional Project name.
-fn scope(repo: &str, project: Option<&str>) -> Result<Scope, ToolFailure> {
-    args::scope(Some(repo), project).map_err(|refusal| ToolFailure::Tool(refusal.to_string()))
+/// The scope a Repo and an optional Project name, carrying the Caller's Access
+/// Scope.
+fn scope(server: &McpServer, repo: &str, project: Option<&str>) -> Result<Scope, ToolFailure> {
+    args::scope(Some(repo), project)
+        .map(|scope| scope.with_access(server.caller().scope.clone()))
+        .map_err(|refusal| ToolFailure::Tool(refusal.to_string()))
 }
 
 /// The sentence a range refusal becomes in a tool's answer: the bound the rule

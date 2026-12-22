@@ -89,7 +89,7 @@ pub async fn delete_repo(
     access: &AccessScope,
     caller: &Caller,
     ip: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: sea_orm::entity::prelude::DateTimeWithTimeZone,
     repo: &str,
 ) -> Result<Option<DeletedRepo>, DeleteError> {
     let transaction = db.begin().await?;
@@ -122,7 +122,7 @@ pub async fn delete_repo(
             target: Some(&repo_name),
             outcome: AuditOutcome::Ok,
             detail: None,
-            at: now.fixed_offset(),
+            at: now,
         },
     )
     .await
@@ -154,7 +154,7 @@ pub async fn delete_project(
     ip: Option<&str>,
     repo: &str,
     project: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: sea_orm::entity::prelude::DateTimeWithTimeZone,
 ) -> Result<ProjectDelete, DeleteError> {
     let transaction = db.begin().await?;
     let repo_row = one(
@@ -198,7 +198,7 @@ pub async fn delete_project(
             target: Some(&project_name),
             outcome: AuditOutcome::Ok,
             detail: None,
-            at: now.fixed_offset(),
+            at: now,
         },
     )
     .await

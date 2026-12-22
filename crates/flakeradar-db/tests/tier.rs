@@ -68,7 +68,7 @@ async fn list_tests(
         options: options.clone(),
         filters: EntityFilters::Test(filters.clone()),
     };
-    match list(db, &flakeradar_core::auth::Scope::all(), &listing, settings).await? {
+    match list(db, &listing, settings).await? {
         ListingPage::Test(page) => Ok(page),
         ListingPage::Job(_) => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
             "a Test listing answered Job rows".to_owned(),

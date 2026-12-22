@@ -641,15 +641,6 @@ pub struct AuditReadCountOut {
     pub count: i64,
 }
 
-/// A list of items with the total count, paged by `limit` and `offset`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct ListOut<T> {
-    /// The page's items.
-    pub items: Vec<T>,
-    /// The total number of matching items.
-    pub total: i64,
-}
-
 /// A page of Users.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UserListOut {

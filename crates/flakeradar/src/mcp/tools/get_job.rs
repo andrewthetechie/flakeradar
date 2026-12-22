@@ -101,15 +101,9 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                     "Pass job_id, or repo + name (+ pipeline when ambiguous).".to_owned(),
                 ));
             };
-            let scope = scope(repo, None)?;
-            let ids = reads::find_job_ids(
-                server.pool(),
-                &server.caller().scope,
-                &scope,
-                name,
-                args.pipeline.as_deref(),
-            )
-            .await?;
+            let scope = scope(server, repo, None)?;
+            let ids =
+                reads::find_job_ids(server.pool(), &scope, name, args.pipeline.as_deref()).await?;
             only_id(
                 &ids,
                 "job",
@@ -120,7 +114,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         };
         let Some(history) = reads::get_job(
             server.pool(),
-            &server.caller().scope,
+            &reads::Scope::for_access(server.caller().scope.clone()),
             job_id,
             &read_settings,
             args.executions_limit,

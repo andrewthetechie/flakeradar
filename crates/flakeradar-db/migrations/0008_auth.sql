@@ -114,7 +114,6 @@ ALTER TABLE ONLY public.api_token_secrets
 ALTER TABLE ONLY public.sessions
     ADD CONSTRAINT sessions_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
-CREATE INDEX ix_users_username_key ON public.users USING btree (username_key);
 CREATE INDEX ix_api_tokens_secrets_token_id ON public.api_token_secrets USING btree (token_id);
 CREATE INDEX ix_sessions_user_id ON public.sessions USING btree (user_id);
 CREATE INDEX ix_audit_events_at ON public.audit_events USING btree (at);

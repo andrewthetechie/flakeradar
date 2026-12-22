@@ -168,7 +168,7 @@ async fn requests(
             Candidate::Job(c) => {
                 let read = get_job(
                     db,
-                    &flakeradar_core::auth::Scope::all(),
+                    &flakeradar_db::reads::Scope::for_access(flakeradar_core::auth::Scope::all()),
                     i64::from(c.job.id),
                     &settings.reads(std::sync::Arc::clone(clock)),
                     BODY_EXECUTIONS,

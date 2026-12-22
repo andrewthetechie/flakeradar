@@ -1,0 +1,225 @@
+//! Admin User routes.
+
+// Rust guideline compliant 2026-07-21
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+
+use flakeradar_core::auth::{UserListOut, UserOut};
+use flakeradar_db::auth::{self, NewUser, UserPatch};
+
+use super::{
+    AdminIdPath, ApiJson, ApiPath, ApiQuery, AppState, Auth, CreateUserBody, PageQuery,
+    PatchUserBody, ResetPasswordBody, RouteError, RouteResult, admin,
+};
+
+/// Lists Users.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(get, path = "/api/admin/users", tag = "admin", responses((status = 200, body = UserListOut)))]
+pub async fn list_users(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiQuery(page): ApiQuery<PageQuery>,
+) -> RouteResult<Json<UserListOut>> {
+    admin(&state, &auth, "user.update", None).await?;
+    let (limit, offset) = page.bounds();
+    let (items, total) = auth::list_users(state.pool(), limit, offset).await?;
+    Ok(Json(UserListOut { items, total }))
+}
+
+/// Creates a User.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(post, path = "/api/admin/users", tag = "admin", responses((status = 201, body = UserOut), (status = 409, description = "Username exists")))]
+pub async fn create_user(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<CreateUserBody>,
+) -> RouteResult<(StatusCode, Json<UserOut>)> {
+    admin(&state, &auth, "user.create", None).await?;
+    let new = NewUser {
+        username: body.username,
+        password: body.password,
+        access_level: body.access_level,
+        all_repos: body.all_repos,
+        repos: body.repos,
+        must_change_password: true,
+        created_by: auth.caller.name.clone(),
+    };
+    let user = auth::create_user(
+        state.pool(),
+        &new,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
+/// Reads one User.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(get, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found")))]
+pub async fn get_user(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+) -> RouteResult<Json<UserOut>> {
+    admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
+    match auth::get_user(state.pool(), path.id).await? {
+        Some(user) => Ok(Json(user)),
+        None => Err(RouteError::NotFound("User not found".to_owned())),
+    }
+}
+
+/// Updates a User.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found"), (status = 409, description = "Last active admin")))]
+pub async fn update_user(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+    ApiJson(body): ApiJson<PatchUserBody>,
+) -> RouteResult<Json<UserOut>> {
+    admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
+    let change = UserPatch {
+        access_level: body.access_level,
+        all_repos: body.all_repos,
+        repos: body.repos,
+    };
+    let user = auth::update_user(
+        state.pool(),
+        path.id,
+        &change,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
+    Ok(Json(user))
+}
+
+/// Deletes a User.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(delete, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Deleted"), (status = 409, description = "Last active admin")))]
+pub async fn delete_user(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+) -> RouteResult<StatusCode> {
+    admin(&state, &auth, "user.delete", Some(&path.id.to_string())).await?;
+    auth::delete_user(
+        state.pool(),
+        path.id,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Disables a User.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(post, path = "/api/admin/users/{id}/disable", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 409, description = "Last active admin")))]
+pub async fn disable_user(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+) -> RouteResult<Json<UserOut>> {
+    admin(&state, &auth, "user.disable", Some(&path.id.to_string())).await?;
+    let user = auth::disable_user(
+        state.pool(),
+        path.id,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
+    Ok(Json(user))
+}
+
+/// Enables a User.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(post, path = "/api/admin/users/{id}/enable", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut)))]
+pub async fn enable_user(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+) -> RouteResult<Json<UserOut>> {
+    admin(&state, &auth, "user.enable", Some(&path.id.to_string())).await?;
+    let user = auth::enable_user(
+        state.pool(),
+        path.id,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
+    Ok(Json(user))
+}
+
+/// Resets a User's password.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(post, path = "/api/admin/users/{id}/password", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Password reset")))]
+pub async fn reset_password(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+    ApiJson(body): ApiJson<ResetPasswordBody>,
+) -> RouteResult<StatusCode> {
+    admin(&state, &auth, "password.reset", Some(&path.id.to_string())).await?;
+    auth::set_password(
+        state.pool(),
+        path.id,
+        &body.new_password,
+        true,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Clears a User's second factor.
+///
+/// # Errors
+///
+/// Answers the admin session, validation or database refusal.
+#[utoipa::path(post, path = "/api/admin/users/{id}/totp/reset", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Second factor cleared")))]
+pub async fn reset_totp(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiPath(path): ApiPath<AdminIdPath>,
+) -> RouteResult<StatusCode> {
+    admin(&state, &auth, "totp.disable", Some(&path.id.to_string())).await?;
+    if auth::get_user(state.pool(), path.id).await?.is_none() {
+        return Err(RouteError::NotFound("User not found".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

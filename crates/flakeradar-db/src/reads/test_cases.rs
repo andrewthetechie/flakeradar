@@ -8,9 +8,9 @@
 use std::collections::BTreeSet;
 
 use flakeradar_core::{
-    auth::Scope as AccessScope, dto::ExecutionOut, dto::HistoryOut, dto::LocationOut,
-    dto::TestJobLinkOut, dto::TestOut, helpers::LocationRef, helpers::permalink,
-    helpers::repo_path, helpers::trend_for, model::EntityKind,
+    dto::ExecutionOut, dto::HistoryOut, dto::LocationOut, dto::TestJobLinkOut, dto::TestOut,
+    helpers::LocationRef, helpers::permalink, helpers::repo_path, helpers::trend_for,
+    model::EntityKind,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
@@ -31,12 +31,12 @@ use super::{
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn get_test(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
+    query_scope: &Scope,
     test_id: i64,
     settings: &ReadSettings,
     executions_limit: i64,
 ) -> Result<Option<HistoryOut>, DbError> {
-    let Some(row) = test_row(db, access, test_id, settings).await? else {
+    let Some(row) = test_row(db, query_scope, test_id, settings).await? else {
         return Ok(None);
     };
     let stored_id: i32 = get(&row, "id")?;
@@ -52,13 +52,14 @@ pub async fn get_test(
     let (executions, ci_job_ids) = executions_out(db, stored_id, executions_limit).await?;
     // The stored name arrived normalized at intake, so a refusal here means the
     // row holds a name this version never wrote.
-    let link_scope =
-        Scope::for_repo(Some(test.repo.clone())).map_err(|error| DbError::UnusableStoredValue {
+    let link_scope = Scope::for_repo(Some(test.repo.clone()))
+        .map_err(|error| DbError::UnusableStoredValue {
             column: "name",
             what: "a lowercase owner/name",
             detail: error.to_string(),
-        })?;
-    let jobs = test_job_links(db, access, &link_scope, &ci_job_ids).await?;
+        })?
+        .with_access(query_scope.access().clone());
+    let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
     let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
 
@@ -80,12 +81,12 @@ pub async fn get_test(
 /// The Test's header row: the shared entity columns plus its Repo's `root`.
 async fn test_row(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
+    scope: &Scope,
     test_id: i64,
     settings: &ReadSettings,
 ) -> Result<Option<QueryResult>, DbError> {
     let mut conditions = Binds::new();
-    apply_access(access, "r.name", &mut conditions);
+    apply_access(scope.access(), "r.name", &mut conditions);
     let id_placeholder = conditions.bind(Value::from(test_id));
     conditions.raw(format!("t.id = {id_placeholder}"));
     let mut prefix = row_prefix(
@@ -170,7 +171,6 @@ fn location_out(test: &TestOut, root: &str, last_failing_sha: Option<&str>) -> O
 /// Returns [`DbError::Database`] when the statement fails.
 pub async fn test_job_links(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     scope: &Scope,
     ci_job_ids: &BTreeSet<String>,
 ) -> Result<Vec<TestJobLinkOut>, DbError> {
@@ -181,7 +181,7 @@ pub async fn test_job_links(
         return Ok(Vec::new());
     }
     let mut binds = Binds::new();
-    apply_access(access, "ro.name", &mut binds);
+    apply_access(scope.access(), "ro.name", &mut binds);
     binds.eq("ro.name", Value::from(repo.to_owned()));
     let placeholders: Vec<String> = ci_job_ids
         .iter()
@@ -220,11 +220,11 @@ pub async fn test_job_links(
 /// Returns [`DbError::Database`] when the statement fails.
 pub async fn latest_failure(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
+    scope: &Scope,
     test_id: i64,
 ) -> Result<Option<ExecutionOut>, DbError> {
     let mut binds = Binds::new();
-    apply_access(access, "ro.name", &mut binds);
+    apply_access(scope.access(), "ro.name", &mut binds);
     let id_placeholder = binds.bind(Value::from(test_id));
     binds.raw(format!(
         "e.test_case_id = {id_placeholder} AND e.status IN ('failed', 'error')"
@@ -256,7 +256,6 @@ pub async fn latest_failure(
 /// Returns [`DbError::Database`] when a statement fails.
 pub(super) async fn search(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     kind: EntityKind,
     scope: &Scope,
     query: &str,
@@ -265,7 +264,6 @@ pub(super) async fn search(
 ) -> Result<Vec<QueryResult>, DbError> {
     let mut binds = Binds::new();
     binds.condition((entity(kind).search)(query));
-    apply_access(access, entity(kind).scope_repo, &mut binds);
     apply_scope(scope, entity(kind), &mut binds);
     let limit_placeholder = binds.bind(Value::from(limit));
     let prefix = binds.embed(row_prefix(kind, impact_since(settings), ""));
@@ -284,13 +282,12 @@ pub(super) async fn search(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn search_tests(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     scope: &Scope,
     query: &str,
     settings: &ReadSettings,
     limit: i64,
 ) -> Result<Vec<TestOut>, DbError> {
-    let rows = search(db, access, EntityKind::Test, scope, query, settings, limit).await?;
+    let rows = search(db, EntityKind::Test, scope, query, settings, limit).await?;
     read_items(db, EntityKind::Test, &rows, settings, |row, trend| {
         test_out(row, settings, trend)
     })
@@ -302,7 +299,6 @@ pub async fn search_tests(
 /// descriptor names. `Binds` mints every placeholder, in this order.
 pub(super) async fn find_ids(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     kind: EntityKind,
     scope: &Scope,
     name: &str,
@@ -312,7 +308,6 @@ pub(super) async fn find_ids(
     let alias = descriptor.alias;
     let name_column = format!("{alias}.name");
     let mut binds = Binds::new();
-    apply_access(access, descriptor.scope_repo, &mut binds);
     apply_scope(scope, descriptor, &mut binds);
     binds.eq(name_column.as_str(), Value::from(name.to_owned()));
     if let Some(optional) = optional {
@@ -340,10 +335,9 @@ pub(super) async fn find_ids(
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn find_test_ids(
     db: &impl ConnectionTrait,
-    access: &AccessScope,
     scope: &Scope,
     name: &str,
     classname: Option<&str>,
 ) -> Result<Vec<i64>, DbError> {
-    find_ids(db, access, EntityKind::Test, scope, name, classname).await
+    find_ids(db, EntityKind::Test, scope, name, classname).await
 }

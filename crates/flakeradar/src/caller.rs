@@ -10,7 +10,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
-use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, USER_AGENT};
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use flakeradar_core::auth::Caller;
@@ -395,12 +395,7 @@ impl FromRequestParts<AppState> for Auth {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0.ip());
-        let auth = resolve_request(state, &parts.headers, &parts.method, peer).await?;
-        let _ = parts
-            .headers
-            .get(USER_AGENT)
-            .and_then(|value| value.to_str().ok());
-        Ok(auth)
+        resolve_request(state, &parts.headers, &parts.method, peer).await
     }
 }
 
@@ -512,13 +507,16 @@ mod tests {
             ]),
             &settings
         ));
-        assert!(origin_matches_settings(
-            &headers(&[
-                ("host", "flake.example.com"),
-                ("origin", "http://flake.example.com/")
-            ]),
-            &settings
-        ));
+        assert!(
+            !origin_matches_settings(
+                &headers(&[
+                    ("host", "flake.example.com"),
+                    ("origin", "http://flake.example.com/")
+                ]),
+                &settings
+            ),
+            "a public URL pins the scheme; plain HTTP is not the configured origin"
+        );
         assert!(origin_matches_settings(
             &headers(&[("origin", "https://flake.example.com")]),
             &settings
