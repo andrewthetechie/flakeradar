@@ -41,6 +41,32 @@ const listReply = (tokens: ApiToken[]) =>
 const inDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString();
 
 describe("TokensPage", () => {
+  it("shows the ids the Audit log names and links a token to its entries", async () => {
+    stubAuthFetch([["/api/admin/tokens", () => listReply([aToken()])]]);
+    render(<TokensPage />);
+    const row = (await screen.findByText("ci / acme-app")).closest("tr")!;
+    expect(row).toHaveTextContent("token #7");
+    expect(row).toHaveTextContent("secret #11");
+    expect(within(row).getByRole("link", { name: "Audit log for ci / acme-app" })).toHaveAttribute(
+      "href",
+      "/admin/audit?caller_kind=api_token&caller_id=7",
+    );
+  });
+
+  it("gives an expiry outside the current year its year", async () => {
+    const nextYear = new Date().getFullYear() + 1;
+    const secret = { ...aToken().secrets[0], valid_until: `${nextYear}-03-09T12:00:00Z` };
+    stubAuthFetch([
+      [
+        "/api/admin/tokens",
+        () => listReply([aToken({ expires_at: `${nextYear}-07-01T12:00:00Z`, secrets: [secret] })]),
+      ],
+    ]);
+    render(<TokensPage />);
+    const row = (await screen.findByText("ci / acme-app")).closest("tr")!;
+    expect(row.textContent!.match(new RegExp(String(nextYear), "g"))).toHaveLength(2);
+  });
+
   it("lists tokens with status, scope, expiry and secret hints", async () => {
     stubAuthFetch([
       [

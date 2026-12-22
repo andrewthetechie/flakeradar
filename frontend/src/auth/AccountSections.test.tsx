@@ -36,10 +36,22 @@ function renderTotp(info = authInfo()) {
 const QR_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="10"><rect width="10" height="10"/></svg>';
 
+describe("SessionsSection and MCP clients", () => {
+  it("says that ending a session leaves MCP clients connected, and where to end them", async () => {
+    stubAuthFetch([["/api/account/sessions", () => jsonResponse(200, { items: [] })]]);
+    render(<SessionsSection />);
+    expect(
+      await screen.findByText(/MCP clients stay connected\. Disconnect them under MCP clients/),
+    ).toBeInTheDocument();
+  });
+});
+
 describe("TotpSection", () => {
   it("collapses to one line with the reason when the server has no TOTP key", () => {
     renderTotp(authInfo({ totpAvailable: false }));
-    expect(screen.getByText(/Not available/)).toHaveTextContent("TOTP_KEY or TOTP_KEY_FILE");
+    expect(screen.getByText(/Not available/)).toHaveTextContent(
+      "FLAKERADAR_TOTP_KEY or FLAKERADAR_TOTP_KEY_FILE",
+    );
     expect(screen.queryByLabelText("Current password")).toBeNull();
   });
 

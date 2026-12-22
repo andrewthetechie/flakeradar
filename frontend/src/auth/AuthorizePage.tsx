@@ -119,7 +119,8 @@ export function AuthorizePage() {
             MCP sign-in unavailable
           </h1>
           <p className="mt-2 text-sm text-text-2">
-            MCP sign-in is unavailable: PUBLIC_URL must be set to an https URL.
+            MCP sign-in is unavailable: FLAKERADAR_PUBLIC_URL must be set to an https URL, or http
+            on localhost.
           </p>
         </main>
       </Centered>
@@ -177,6 +178,12 @@ export function AuthorizePage() {
               <h2 className="text-[15px] font-semibold leading-snug">
                 <span className="line-clamp-2 [overflow-wrap:anywhere]">{client.name}</span>
               </h2>
+              {client.verified_by_metadata && (
+                <p className="mt-1 text-xs text-muted [overflow-wrap:anywhere]">
+                  Published by <span className="font-mono text-text">{hostOf(client.id)}</span>. The
+                  client chose this name.
+                </p>
+              )}
               {!client.verified_by_metadata && (
                 <p className="mt-1 text-xs text-signal">
                   This client's name is unverified — it did not come from the client's metadata
@@ -277,6 +284,12 @@ export function AuthorizePage() {
       </main>
     </Centered>
   );
+}
+
+/** The host of a metadata client's `client_id`, which is its document's URL.
+ *  The URL parser spells a lookalike name in punycode. */
+function hostOf(clientId: string): string {
+  return URL.canParse(clientId) ? new URL(clientId).host : clientId;
 }
 
 function decisionSent(outcome: Outcome | null): boolean {

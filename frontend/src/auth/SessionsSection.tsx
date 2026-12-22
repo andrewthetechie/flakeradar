@@ -32,7 +32,8 @@ export function SessionsSection() {
     <section className="rounded-xl border border-line bg-surface px-4 py-4" aria-label="Sessions">
       <h2 className="text-[15px] font-semibold">Sessions</h2>
       <p className="mt-1 text-xs text-muted">
-        Browsers and agents signed in as you. Ending one signs it out.
+        Browsers and agents signed in as you. Ending one signs it out. Connected MCP clients stay
+        connected. Disconnect them under MCP clients below.
       </p>
       {error && (
         <p role="alert" className="mt-2 text-[13px] text-critical">

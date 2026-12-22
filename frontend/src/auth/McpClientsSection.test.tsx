@@ -69,7 +69,11 @@ describe("McpClientsSection", () => {
   it("says why MCP sign-in is unavailable when the endpoint answers 404", async () => {
     stubAuthFetch([["/api/account/mcp-clients", () => jsonResponse(404, {})]]);
     render(<McpClientsSection />);
-    expect(await screen.findByText(/PUBLIC_URL must be set to an https URL/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        /FLAKERADAR_PUBLIC_URL must be set to an https URL, or http on localhost/,
+      ),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("table")).toBeNull();
   });
 

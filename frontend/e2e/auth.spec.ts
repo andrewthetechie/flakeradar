@@ -1256,7 +1256,7 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     mocks.assertNoUnmocked();
   });
 
-  test("MCP sign-in unavailable says PUBLIC_URL must be https", async ({ page, apiFailures }) => {
+  test("MCP sign-in unavailable says which setting it needs", async ({ page, apiFailures }) => {
     const mocks = mockApi(page, apiFailures, [
       { match: /^\/api\/account\/mcp-clients$/, status: 404, body: {} },
       { match: /^\/api\/account\/sessions$/, body: { items: [] } },
@@ -1273,7 +1273,7 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     ]);
     await page.goto("/account");
     await expect(
-      page.getByText(/MCP sign-in is unavailable: PUBLIC_URL must be set to an https URL/),
+      page.getByText(/MCP sign-in is unavailable: FLAKERADAR_PUBLIC_URL must be set to an https URL/),
     ).toBeVisible();
     mocks.assertNoUnmocked();
   });
