@@ -4,16 +4,19 @@
 
 #![expect(clippy::expect_used, reason = "a test fails loudly")]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode};
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::{AccessLevel, Caller};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_test_support::{
-    MCP_PUBLIC_URL, SteppedClock, TestDb, mcp_call, request_with_headers, settings, sign_in,
+    MCP_PUBLIC_URL, SteppedClock, TestDb, mcp_call, request_with_headers, send, settings, sign_in,
 };
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::json;
@@ -219,4 +222,24 @@ async fn a_flood_of_refusals_leaves_the_pool_to_signed_in_reads() {
     while let Some(status) = flood.join_next().await {
         assert_eq!(status.expect("the request runs"), StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test]
+async fn a_bad_bearer_on_the_bare_mcp_path_is_recorded_with_its_address() {
+    let db = TestDb::new().await.expect("a test database");
+    let clock = SteppedClock::new(instant());
+    let app = app(&db, &clock);
+
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header("authorization", "Bearer unknown")
+        .body(Body::empty())
+        .expect("the request builds");
+    let peer = SocketAddr::from(([192, 0, 2, 7], 4000));
+    let _ = request.extensions_mut().insert(ConnectInfo(peer));
+    assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+
+    let entry = "audit_events WHERE ip = '192.0.2.7' AND detail->>'source' = '192.0.2.7'";
+    assert_eq!(count(&db, entry).await, 1);
 }
