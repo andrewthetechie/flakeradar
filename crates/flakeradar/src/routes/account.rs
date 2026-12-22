@@ -25,9 +25,7 @@ use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiPath, ApiQuery, Validate};
 use crate::login_guard::{Key, Limit, Route};
-use crate::routes::login::{
-    BODY_LIMIT, Client, SecretJson, bounded, internal, record, throttle, unhashed,
-};
+use crate::routes::login::{BODY_LIMIT, Client, SecretJson, bounded, internal, record, throttle};
 use crate::totp;
 
 /// The page size the activity list defaults to.
@@ -108,10 +106,7 @@ async fn confirm_password(
         }
     }
     let stored = Some(user.password_hash.clone());
-    let matches = match state.signin().passwords.verify(password, stored).await {
-        Ok(matches) => matches,
-        Err(error) => return unhashed(&error).map(Err),
-    };
+    let matches = state.signin().passwords.verify(password, stored).await?;
     if matches {
         return Ok(Ok(user));
     }
@@ -169,10 +164,7 @@ pub(crate) async fn change_password(
             Ok(user) => user,
             Err(response) => return Ok(response),
         };
-    let hash = match state.signin().passwords.hash(body.new_password).await {
-        Ok(hash) => hash,
-        Err(error) => return unhashed(&error),
-    };
+    let hash = state.signin().passwords.hash(body.new_password).await?;
     let changed = login::change_password(
         state.pool(),
         user.user_id,

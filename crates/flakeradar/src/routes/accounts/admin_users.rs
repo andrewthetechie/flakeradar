@@ -6,8 +6,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 
-use flakeradar_core::auth::{UserListOut, UserOut};
-use flakeradar_db::auth::{self, NewUser, UserPatch};
+use flakeradar_core::auth::{UserListOut, UserOut, validate_password};
+use flakeradar_db::auth::{self, AuthError, NewUser, UserPatch};
 use flakeradar_db::totp;
 
 use super::{
@@ -69,9 +69,13 @@ pub async fn create_user(
         must_change_password: true,
         created_by: auth.caller.name.clone(),
     };
-    let user = auth::create_user(
+    // Checked first, so a refused password is never hashed.
+    validate_password(&new.password).map_err(AuthError::from)?;
+    let hash = state.signin().passwords.hash(new.password.clone()).await?;
+    let user = auth::create_user_hashed(
         state.pool(),
         &new,
+        hash,
         &auth.caller,
         auth.client_ip.as_deref(),
         state.clock().now(),
@@ -210,10 +214,12 @@ pub async fn reset_password(
     ApiJson(body): ApiJson<ResetPasswordBody>,
 ) -> RouteResult<StatusCode> {
     admin(&state, &auth, "password.reset", Some(&path.id.to_string())).await?;
-    auth::set_password(
+    validate_password(&body.new_password).map_err(AuthError::from)?;
+    let hash = state.signin().passwords.hash(body.new_password).await?;
+    auth::set_password_hash(
         state.pool(),
         path.id,
-        &body.new_password,
+        hash,
         true,
         &auth.caller,
         auth.client_ip.as_deref(),

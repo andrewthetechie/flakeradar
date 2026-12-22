@@ -33,9 +33,8 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::caller::{client_ip, is_https, origin_matches, session_cookie, session_cookie_name};
 use crate::error::{ApiError, RouteError, RouteResult};
-use crate::gate::GateError;
 use crate::login_guard::{Key, Limit, Route, Throttled};
-use crate::password::{HashingError, PASSWORD_MAX_BYTES};
+use crate::password::PASSWORD_MAX_BYTES;
 use crate::totp;
 
 /// The largest body a sign-in or account request needs; a captcha payload is
@@ -169,28 +168,6 @@ pub(crate) fn too_many(throttled: Throttled) -> Response {
         Json(json!({ "detail": "Too many attempts; try again later." })),
     )
         .into_response()
-}
-
-/// Seconds a client refused for a full queue waits; a full queue clears in
-/// under this.
-const BUSY_RETRY_SECONDS: &str = "1";
-
-/// The 503 a full work queue answers.
-fn busy() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(RETRY_AFTER, BUSY_RETRY_SECONDS)],
-        Json(json!({ "detail": "The server is busy; try again shortly." })),
-    )
-        .into_response()
-}
-
-/// The answer to hashing that did not happen: 503 for a full queue, else 500.
-pub(crate) fn unhashed(error: &HashingError) -> RouteResult<Response> {
-    match error {
-        HashingError::Busy => Ok(busy()),
-        HashingError::Task | HashingError::Hash(_) => Err(internal(error)),
-    }
 }
 
 /// A 500 that says nothing, with the cause in the log.
@@ -378,18 +355,12 @@ pub(crate) async fn captcha(
         return Ok(too_many(throttled));
     }
     let signin = state.shared_signin();
-    let made = state
+    let challenge = state
         .signin()
         .captcha_gate
         .run(move || signin.captcha.challenge(now))
-        .await;
-    let challenge = match made {
-        Ok(challenge) => {
-            challenge.ok_or_else(|| internal(&"no captcha challenge could be made"))?
-        }
-        Err(GateError::Busy) => return Ok(busy()),
-        Err(GateError::Task) => return Err(internal(&"the captcha task did not finish")),
-    };
+        .await?
+        .ok_or_else(|| internal(&"no captcha challenge could be made"))?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(challenge)).into_response())
 }
 
@@ -442,12 +413,7 @@ pub(crate) async fn sign_in(
         .as_ref()
         .map_or(unknown, |user| user_caller(user.user_id, &user.username));
     let needs_captcha = || captcha_needed(&state, [address, username]);
-    let solved = || {
-        body.captcha
-            .as_deref()
-            .is_some_and(|payload| state.signin().captcha.accept(payload, state.clock().now()))
-    };
-    if needs_captcha() && !solved() {
+    if needs_captcha() && !solved(&state, body.captcha).await? {
         let detail = json!({ "challenge": "captcha" });
         record(
             &state,
@@ -461,10 +427,11 @@ pub(crate) async fn sign_in(
         return Ok(refused("Solve the captcha and try again", true));
     }
     let stored = found.as_ref().map(|user| user.password_hash.clone());
-    let matches = match state.signin().passwords.verify(body.password, stored).await {
-        Ok(matches) => matches,
-        Err(error) => return unhashed(&error),
-    };
+    let matches = state
+        .signin()
+        .passwords
+        .verify(body.password, stored)
+        .await?;
     let user = match found {
         Some(user) if matches && !user.disabled => user,
         other => {
@@ -523,6 +490,21 @@ fn captcha_needed(state: &AppState, keys: [Key<'_>; 2]) -> bool {
         && keys
             .into_iter()
             .any(|key| state.signin().guard.suspicious(key, now))
+}
+
+/// Whether `payload` solves a challenge, checked behind the captcha gate.
+async fn solved(state: &AppState, payload: Option<String>) -> RouteResult<bool> {
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let now = state.clock().now();
+    let signin = state.shared_signin();
+    let accepted = state
+        .signin()
+        .captcha_gate
+        .run(move || signin.captcha.accept(&payload, now))
+        .await?;
+    Ok(accepted)
 }
 
 /// Counts one failed proof against every key.

@@ -20,6 +20,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::app::{AppState, build_app};
+use flakeradar::login_guard::Key;
 use flakeradar::settings::Settings;
 use flakeradar_core::auth::{AccessLevel, Caller, UserOut};
 use flakeradar_db::auth::{self as db_auth, NewUser};
@@ -774,6 +775,49 @@ async fn a_forwarded_address_with_a_port_is_the_client() {
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{forwarded}");
         let found = format!("audit_events WHERE action = 'login' AND ip = '{seen}'");
         assert_eq!(site.count(&found).await, 1, "{forwarded}");
+    }
+}
+
+#[tokio::test]
+async fn admin_hashing_and_captcha_checks_wait_in_the_same_bounded_queues() {
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
+    let ada = site.user("ada", AccessLevel::Read, false).await;
+    site.user("Root", AccessLevel::Admin, false).await;
+    let admin = site.signed_in("root").await;
+    let state = AppState::new(
+        site.db.connection().clone(),
+        Arc::new(settings(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)])),
+    )
+    .expect("the app state builds")
+    .with_clock(Arc::new(site.clock.clone()))
+    .with_sign_in_capacity(0);
+    for _ in 0..3 {
+        state
+            .signin()
+            .guard
+            .fail(Key::Username("ada"), site.clock.now());
+    }
+    let full = build_app(state);
+    let user = json!({"username": "bob", "password": PASSWORD, "access_level": "read",
+                      "all_repos": true, "repos": []});
+    let password = format!("/api/admin/users/{}/password", ada.id);
+    let login = json!({"username": "ada", "password": PASSWORD, "captcha": "payload"});
+    for (uri, body) in [
+        ("/api/admin/users", user),
+        (password.as_str(), json!({"new_password": NEW_PASSWORD})),
+        ("/api/auth/login", login),
+    ] {
+        let reply = call_at(
+            &full,
+            SECURE_ORIGIN,
+            Method::POST,
+            uri,
+            Some(&admin),
+            Some(body),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(reply.header("retry-after").as_deref(), Some("1"), "{uri}");
     }
 }
 

@@ -420,6 +420,9 @@ async fn load_user_by_key(
 
 /// Creates a User and audits `user.create` in the same transaction.
 ///
+/// Hashes on the blocking pool with no bound of its own. A server, which must
+/// bound it, hashes first and calls [`create_user_hashed`].
+///
 /// # Errors
 ///
 /// Returns [`AuthError::Invalid`] for a bad name, password, level or Repo,
@@ -427,6 +430,25 @@ async fn load_user_by_key(
 pub async fn create_user(
     db: &(impl ConnectionTrait + TransactionTrait),
     new: &NewUser,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<UserOut, AuthError> {
+    validate_username(&new.username)?;
+    validate_password(&new.password)?;
+    let password_hash = hash_password_off_thread(new.password.clone()).await?;
+    create_user_hashed(db, new, password_hash, actor, ip, now).await
+}
+
+/// [`create_user`] with the hash of `new.password` already made.
+///
+/// # Errors
+///
+/// As [`create_user`].
+pub async fn create_user_hashed(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    new: &NewUser,
+    password_hash: String,
     actor: &Caller,
     ip: Option<&str>,
     now: DateTimeWithTimeZone,
@@ -439,7 +461,6 @@ pub async fn create_user(
     let scope = scope_of(new.all_repos, &new.repos, force_all)?;
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
-    let password_hash = hash_password_off_thread(new.password.clone()).await?;
     let transaction = db.begin().await?;
     let exists = one(
         &transaction,
@@ -831,6 +852,23 @@ pub async fn set_password(
 ) -> Result<(), AuthError> {
     validate_password(password)?;
     let hash = hash_password_off_thread(password.to_owned()).await?;
+    set_password_hash(db, user_id, hash, must_change_password, actor, ip, now).await
+}
+
+/// [`set_password`] with a hash already made; the caller checks the policy.
+///
+/// # Errors
+///
+/// Returns [`AuthError::NotFound`] or the database error.
+pub async fn set_password_hash(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    user_id: i64,
+    hash: String,
+    must_change_password: bool,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
     let Some(_) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;

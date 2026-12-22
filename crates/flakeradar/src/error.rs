@@ -21,6 +21,9 @@ use flakeradar_db::issue_links::IssueLinkError;
 use flakeradar_db::{DbError, DeleteError, issue_links::LinkError, reads::ReadError};
 use serde::Serialize;
 
+use crate::gate::GateError;
+use crate::password::HashingError;
+
 /// What a failed request says about itself.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -111,6 +114,8 @@ pub enum RouteError {
     Raced,
     /// A database call the route did not expect to fail.
     Internal(DbError),
+    /// The queue for hashing or captcha work is full.
+    Busy,
 }
 
 impl RouteError {
@@ -121,7 +126,7 @@ impl RouteError {
             Self::Rejected(error) => error.status(),
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Refused(error) => refused_status(error),
-            Self::Raced => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Raced | Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -135,6 +140,7 @@ impl fmt::Display for RouteError {
             Self::Refused(error) => f.write_str(error.detail()),
             Self::Raced => f.write_str("the delete raced the report processor"),
             Self::Internal(error) => write!(f, "{error}"),
+            Self::Busy => f.write_str("the work queue is full"),
         }
     }
 }
@@ -143,7 +149,9 @@ impl Error for RouteError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Internal(error) => Some(error),
-            Self::Rejected(_) | Self::NotFound(_) | Self::Refused(_) | Self::Raced => None,
+            Self::Rejected(_) | Self::NotFound(_) | Self::Refused(_) | Self::Raced | Self::Busy => {
+                None
+            }
         }
     }
 }
@@ -161,6 +169,14 @@ impl IntoResponse for RouteError {
                 "Delete raced with the report processor; retry.",
             )
             .into_response(),
+            Self::Busy => (
+                [(header::RETRY_AFTER, BUSY_RETRY_SECONDS)],
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The server is busy; try again shortly.",
+                ),
+            )
+                .into_response(),
             Self::Internal(error) => {
                 // A database error names a statement, never what a caller asked for.
                 tracing::error!(
@@ -175,6 +191,35 @@ impl IntoResponse for RouteError {
                 )
                     .into_response()
             }
+        }
+    }
+}
+
+/// Seconds a client refused for a full queue waits; a full queue clears in
+/// under this.
+const BUSY_RETRY_SECONDS: &str = "1";
+
+impl From<GateError> for RouteError {
+    fn from(error: GateError) -> Self {
+        match error {
+            GateError::Busy => Self::Busy,
+            GateError::Task => {
+                tracing::error!(name: "http.work.failed", "a blocking task did not finish");
+                Self::Rejected(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal Server Error",
+                ))
+            }
+        }
+    }
+}
+
+impl From<HashingError> for RouteError {
+    fn from(error: HashingError) -> Self {
+        match error {
+            HashingError::Busy => Self::Busy,
+            HashingError::Task => GateError::Task.into(),
+            HashingError::Hash(error) => error.into(),
         }
     }
 }

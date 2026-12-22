@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use flakeradar_core::auth::{AccessLevel, Caller, PASSWORD_MAX_CHARS};
+use flakeradar_core::auth::{AccessLevel, Caller, PASSWORD_MAX_CHARS, validate_password};
 use flakeradar_db::clock::{Clock as _, SystemClock};
 use reqwest::StatusCode;
 
+use crate::password::Passwords;
 use crate::settings::{DEFAULT_HOST, Settings};
 
 /// How long a `healthcheck` waits for its answer.
@@ -200,7 +201,9 @@ pub async fn admin_create(
         must_change_password: false,
         created_by: "cli".to_owned(),
     };
-    flakeradar_db::auth::create_user(&pool, &new, &Caller::cli(), None, now)
+    validate_password(password).with_context(|| format!("creating User '{username}'"))?;
+    let hash = Passwords::default().hash(password.to_owned()).await?;
+    flakeradar_db::auth::create_user_hashed(&pool, &new, hash, &Caller::cli(), None, now)
         .await
         .with_context(|| format!("creating User '{username}'"))?;
     Ok(())
@@ -225,7 +228,10 @@ pub async fn admin_reset_password(
         .await
         .context("looking up the User")?
         .ok_or_else(|| anyhow::anyhow!("no User named '{username}'"))?;
-    flakeradar_db::auth::set_password(&pool, user.id, password, false, &Caller::cli(), None, now)
+    validate_password(password)
+        .with_context(|| format!("resetting the password for '{username}'"))?;
+    let hash = Passwords::default().hash(password.to_owned()).await?;
+    flakeradar_db::auth::set_password_hash(&pool, user.id, hash, false, &Caller::cli(), None, now)
         .await
         .with_context(|| format!("resetting the password for '{username}'"))?;
     if clear_2fa {
