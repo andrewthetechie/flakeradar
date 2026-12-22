@@ -84,12 +84,12 @@ runs:
           echo "::error::env-name must name the environment variable to assign"
           exit 1
         fi
-        url="postgresql://${PG_USER}:${PG_PASSWORD}@localhost:${PG_PORT}/${PG_DATABASE}"
+        url="postgresql://${PG_USER}:${PG_PASSWORD}@127.0.0.1:${PG_PORT}/${PG_DATABASE}"
         container=$(docker run --detach --rm \
           --env "POSTGRES_USER=$PG_USER" \
           --env "POSTGRES_PASSWORD=$PG_PASSWORD" \
           --env "POSTGRES_DB=$PG_DATABASE" \
-          --publish "${PG_PORT}:5432" \
+          --publish "127.0.0.1:${PG_PORT}:5432" \
           --health-cmd "$PG_HEALTH_CMD" \
           --health-interval "$PG_HEALTH_INTERVAL" \
           --health-timeout "$PG_HEALTH_TIMEOUT" \

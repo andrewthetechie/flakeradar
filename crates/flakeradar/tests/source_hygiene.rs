@@ -915,8 +915,29 @@ fn no_request_handler_or_resolver_can_reach_caller_system() {
     );
 }
 
-/// Every Markdown file under the workspace, except dependency and build directories.
-fn markdown_files() -> Vec<(String, String)> {
+/// Whether `path` is one of the file kinds that may publish a database port.
+///
+/// Markdown documentation, shell scripts, GitHub workflows and actions, Compose
+/// files, and JavaScript or TypeScript sources are scanned.
+fn is_publish_scan_file(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|kind| kind.to_str())
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|file| file.to_str())
+        .unwrap_or_default();
+    matches!(
+        extension,
+        "md" | "sh" | "mjs" | "js" | "ts" | "tsx" | "yml" | "yaml"
+    ) || name.starts_with("docker-compose")
+        || name.starts_with("compose")
+}
+
+/// Every file under the workspace that may publish PostgreSQL, except build and
+/// dependency directories.
+fn publish_scan_files() -> Vec<(String, String)> {
     fn visit(directory: &Path, root: &Path, found: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(directory).expect("the tree is readable") {
             let path = entry.expect("a directory entry").path();
@@ -925,12 +946,20 @@ fn markdown_files() -> Vec<(String, String)> {
                 .and_then(|file| file.to_str())
                 .unwrap_or_default();
             if path.is_dir() {
-                if matches!(name, "target" | ".git" | "node_modules" | "dist") {
+                if matches!(
+                    name,
+                    "target"
+                        | ".git"
+                        | "node_modules"
+                        | "dist"
+                        | "test-results"
+                        | "playwright-report"
+                ) {
                     continue;
                 }
                 visit(&path, root, found);
-            } else if path.extension().is_some_and(|kind| kind == "md") {
-                let text = std::fs::read_to_string(&path).expect("a Markdown file is readable");
+            } else if is_publish_scan_file(&path) {
+                let text = std::fs::read_to_string(&path).expect("a scanned file is readable");
                 let relative = path
                     .strip_prefix(root)
                     .expect("the file sits under the workspace root")
@@ -947,47 +976,175 @@ fn markdown_files() -> Vec<(String, String)> {
     found
 }
 
-/// The loopback prefixes that make publishing PostgreSQL's port on the host safe.
-const DATABASE_LOOPBACK_PREFIXES: [&str; 3] = [
-    "127.0.0.1:5432:5432",
-    "localhost:5432:5432",
-    "[::1]:5432:5432",
-];
+/// The positions and lengths of `-p` and `--publish` flags in one line.
+fn publish_markers(line: &str) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for (needle, len) in [("--publish", "--publish".len()), ("-p", "-p".len())] {
+        let mut from = 0;
+        while let Some(offset) = line.get(from..).and_then(|rest| rest.find(needle)) {
+            let at = from + offset;
+            let before = line.get(..at).and_then(|text| text.chars().next_back());
+            let after = line.get(at + len..).and_then(|text| text.chars().next());
+            let before_ok = before
+                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '(' | '['));
+            let after_ok = after.is_none_or(|ch| {
+                ch.is_whitespace() || matches!(ch, '=' | '"' | '\'' | '`' | ',' | '\\')
+            });
+            if before_ok && after_ok {
+                found.push((at, len));
+            }
+            from = at + len;
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// The first argument after a flag, with surrounding quotes and punctuation removed.
+fn first_argument(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=').map_or(rest, str::trim_start);
+    let rest = rest.trim_start_matches(['"', '\'', '`', ',', ';']);
+    let spec = rest
+        .split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ',' | ';' | '\\' | ']' | ')')
+        })
+        .next()
+        .unwrap_or_default();
+    (!spec.is_empty()).then_some(spec)
+}
+
+/// The argument of a flag whose value sits on the next non-empty line.
+fn following_argument(lines: &[&str], start: usize) -> Option<String> {
+    for line in lines.iter().skip(start) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "\\" {
+            continue;
+        }
+        return first_argument(trimmed).map(str::to_owned);
+    }
+    None
+}
+
+/// Every `-p` or `--publish` argument in `text`, with its 1-based line number.
+fn publish_flag_specs(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        for (at, len) in publish_markers(line) {
+            let rest = line.get(at + len..).unwrap_or_default();
+            let spec = first_argument(rest)
+                .map(str::to_owned)
+                .or_else(|| following_argument(&lines, index + 1));
+            if let Some(spec) = spec {
+                found.push((index + 1, spec));
+            }
+        }
+    }
+    found
+}
+
+/// Every short-syntax port entry under a `ports:` key, with its 1-based line.
+fn compose_port_specs(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut ports_indent: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        if let Some(base) = ports_indent {
+            if indent <= base {
+                ports_indent = None;
+            } else {
+                if let Some(item) = trimmed.strip_prefix('-')
+                    && let Some(spec) = first_argument(item)
+                {
+                    found.push((index + 1, spec.to_owned()));
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("ports:") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                ports_indent = Some(indent);
+            } else if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                for part in inner.split(',') {
+                    if let Some(spec) = first_argument(part.trim()) {
+                        found.push((index + 1, spec.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether a publish spec names a loopback host.
+fn is_loopback_publish_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// Splits a Docker publish spec into its host IP and container port.
+fn publish_spec_host_and_port(spec: &str) -> Option<(Option<&str>, &str)> {
+    let spec = spec.split('/').next().unwrap_or(spec);
+    if let Some(rest) = spec.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        let (_host_port, container) = after.rsplit_once(':')?;
+        return Some((Some(host), container));
+    }
+    let mut parts = spec.rsplitn(3, ':');
+    let container = parts.next()?;
+    let second = parts.next();
+    let host = match (second, parts.next()) {
+        (None, _) | (Some(_), None) => None,
+        (Some(_), Some(host)) => Some(host),
+    };
+    Some((host, container))
+}
+
+/// Whether `spec` publishes PostgreSQL on every interface or a non-loopback host.
+fn publishes_postgres_without_loopback(spec: &str) -> bool {
+    let spec = spec.trim().trim_matches(['"', '\'', '`']);
+    // A bare `-p 8080` is another tool's port option; Docker's mapping has a colon.
+    if !spec.contains(':') {
+        return false;
+    }
+    let Some((host, container)) = publish_spec_host_and_port(spec) else {
+        return false;
+    };
+    let container = container.trim();
+    let postgres = container == "5432" || container == "5432-5432" || container.contains('$');
+    postgres && host.is_none_or(|host| !is_loopback_publish_host(host))
+}
 
 /// Lines of `text` that publish port 5432 without a loopback address.
 fn published_5432_without_loopback(name: &str, text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut specs = publish_flag_specs(text);
+    specs.extend(compose_port_specs(text));
+    specs.sort_by_key(|(line, _)| *line);
     let mut violations = Vec::new();
-    for (number, line) in text.lines().enumerate() {
-        for marker in ["-p ", "--publish "] {
-            let mut from = 0;
-            while let Some(offset) = line.get(from..).and_then(|rest| rest.find(marker)) {
-                let start = from + offset + marker.len();
-                let rest = line
-                    .get(start..)
-                    .unwrap_or_default()
-                    .trim_start_matches(['"', '\'']);
-                let spec = rest
-                    .split(|ch: char| ch.is_whitespace() || ch == '\\' || ch == '"' || ch == '\'')
-                    .next()
-                    .unwrap_or_default();
-                if spec.contains("5432:5432")
-                    && !DATABASE_LOOPBACK_PREFIXES
-                        .iter()
-                        .any(|prefix| spec.starts_with(prefix))
-                {
-                    violations.push(format!("{name}:{}: {}", number + 1, line.trim()));
-                }
-                from = start;
-            }
+    for (line_number, spec) in specs {
+        if publishes_postgres_without_loopback(&spec) {
+            let line = lines
+                .get(line_number.saturating_sub(1))
+                .copied()
+                .unwrap_or_default();
+            violations.push(format!("{name}:{line_number}: {}", line.trim()));
         }
     }
     violations
 }
 
-/// No Markdown document publishes PostgreSQL on every interface.
+/// No scanned document, script, workflow, action, Compose file or web source
+/// publishes PostgreSQL on every interface.
 #[test]
 fn published_database_ports_stay_on_loopback() {
-    let offenders: Vec<String> = markdown_files()
+    let offenders: Vec<String> = publish_scan_files()
         .into_iter()
         .flat_map(|(name, text)| published_5432_without_loopback(&name, &text))
         .collect();
@@ -996,28 +1153,91 @@ fn published_database_ports_stay_on_loopback() {
         "these published PostgreSQL ports are not on loopback:\n{}",
         offenders.join("\n")
     );
-    assert_eq!(
-        published_5432_without_loopback("docs/x.md", "docker run -p 5432:5432 postgres\n").len(),
-        1
-    );
-    assert_eq!(
-        published_5432_without_loopback(
-            "docs/x.md",
-            "docker run --publish 0.0.0.0:5432:5432 postgres\n"
-        )
-        .len(),
-        1
-    );
-    for safe in [
-        "docker run -p 127.0.0.1:5432:5432 postgres\n",
-        "docker run --publish [::1]:5432:5432 postgres\n",
-        "docker run -p localhost:5432:5432 postgres\n",
+}
+
+/// The publish scan covers scripts, workflows, actions, Compose files and web
+/// sources, and leaves unrelated files alone.
+#[test]
+fn publish_scan_covers_scripts_workflows_actions_compose_and_web_sources() {
+    for name in [
+        "scripts/smoke.sh",
+        ".github/workflows/ci.yml",
+        ".github/actions/test-postgres/action.yml",
+        "actions/report/action.yml",
+        "docker-compose.yml",
+        "compose.yaml",
+        "frontend/e2e/scripts/start-mock-install.mjs",
+        "frontend/playwright.config.ts",
+        "frontend/vite.config.js",
     ] {
         assert!(
-            published_5432_without_loopback("docs/x.md", safe).is_empty(),
-            "{safe} was reported"
+            is_publish_scan_file(Path::new(name)),
+            "{name} is not scanned"
         );
     }
+    for name in [
+        "crates/flakeradar/src/settings.rs",
+        "frontend/package.json",
+        "Cargo.lock",
+    ] {
+        assert!(!is_publish_scan_file(Path::new(name)), "{name} is scanned");
+    }
+}
+
+/// Every shape of a published database port that leaves loopback is reported.
+#[test]
+fn publish_flag_fixtures_are_reported() {
+    let cases: [(&str, usize); 12] = [
+        ("docker run -p 5432:5432 postgres\n", 1),
+        ("docker run --publish 0.0.0.0:5432:5432 postgres\n", 1),
+        ("docker run --publish=5432:5432 postgres\n", 1),
+        ("docker run -p ${PG_PORT}:5432 postgres\n", 1),
+        ("docker run --publish \"$PG_PORT:5432\" postgres\n", 1),
+        (
+            "docker run \\\n  -p \\\n  ${PG_PORT}:5432 \\\n  postgres\n",
+            1,
+        ),
+        ("docker run -p 127.0.0.1:${PG_PORT}:5432 postgres\n", 0),
+        (
+            "docker run --publish \"127.0.0.1:$PG_PORT:5432\" postgres\n",
+            0,
+        ),
+        ("docker run -p 127.0.0.1:5432:5432 postgres\n", 0),
+        ("docker run --publish [::1]:5432:5432 postgres\n", 0),
+        ("docker run -p localhost:5432:5432 postgres\n", 0),
+        ("docker run -p 8000:8000 app\n", 0),
+    ];
+    for (fixture, expected) in cases {
+        assert_eq!(
+            published_5432_without_loopback("scripts/x.sh", fixture).len(),
+            expected,
+            "{fixture:?} was not reported as {expected}"
+        );
+    }
+}
+
+/// A Compose `ports:` entry that leaves loopback is reported, and one on
+/// loopback is not.
+#[test]
+fn compose_port_fixtures_are_reported() {
+    let unsafe_compose =
+        "services:\n  db:\n    image: postgres\n    ports:\n      - \"${PG_PORT}:5432\"\n";
+    assert_eq!(
+        published_5432_without_loopback("docker-compose.yml", unsafe_compose).len(),
+        1,
+        "a Compose port entry without a loopback host is reported"
+    );
+    let inline = "services:\n  db:\n    ports: [\"5432:5432\"]\n";
+    assert_eq!(
+        published_5432_without_loopback("compose.yaml", inline).len(),
+        1,
+        "an inline Compose port entry without a loopback host is reported"
+    );
+    let safe_compose = "services:\n  db:\n    image: postgres\n    ports:\n      - \"127.0.0.1:${PG_PORT}:5432\"\n";
+    assert!(
+        published_5432_without_loopback("docker-compose.yml", safe_compose).is_empty(),
+        "a Compose port entry on loopback is reported"
+    );
 }
 
 /// The removed authentication settings are not named in the security policy.
