@@ -1,4 +1,7 @@
 //! The MCP tool list, caller matrix and Scope isolation for every read tool.
+//!
+//! Only an OAuth grant opens `/mcp/` (ADR 0016). API tokens, the shared token
+//! and session cookies are all refused there.
 
 // Rust guideline compliant 2026-07-21
 
@@ -15,14 +18,13 @@ use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::{AccessLevel, Caller};
-use flakeradar_db::auth::{self as db_auth, NewToken, NewUser};
+use flakeradar_db::auth::{self as db_auth, NewToken};
 use flakeradar_test_support::{
-    FixedClock, Reply, TestDb, make_job, make_job_execution, make_pipeline, make_project,
-    make_test_case, mcp_meta, mcp_post, settings,
+    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_job_execution, make_pipeline,
+    make_project, make_test_case, mcp_meta, mcp_post, mcp_sign_in, settings,
 };
 use serde_json::{Value, json};
 
-const PASSWORD: &str = "correct-horse-1!";
 const SHARED: &str = "mcp-matrix-token";
 
 fn instant() -> DateTime<FixedOffset> {
@@ -53,9 +55,10 @@ enum Who {
     WriteToken,
     ReadAllToken,
     Legacy,
-    ReadUser,
-    WriteUser,
-    AdminUser,
+    ReadSession,
+    ReadGrant,
+    WriteGrant,
+    AdminGrant,
 }
 
 impl Who {
@@ -66,9 +69,10 @@ impl Who {
             Self::WriteToken => "write token",
             Self::ReadAllToken => "read-all token",
             Self::Legacy => "legacy token",
-            Self::ReadUser => "read session",
-            Self::WriteUser => "write session",
-            Self::AdminUser => "admin session",
+            Self::ReadSession => "session cookie",
+            Self::ReadGrant => "read grant",
+            Self::WriteGrant => "write grant",
+            Self::AdminGrant => "admin grant",
         }
     }
 }
@@ -84,8 +88,9 @@ struct Fixture {
     write_token: String,
     all_token: String,
     read_cookie: String,
-    write_cookie: String,
-    admin_cookie: String,
+    read_grant: String,
+    write_grant: String,
+    admin_grant: String,
 }
 
 async fn seed_secret(
@@ -113,17 +118,6 @@ async fn seed_secret(
     .secret
 }
 
-async fn seed_session(db: &TestDb, user_id: i64) -> String {
-    let (_id, secret) = db_auth::create_session(db.connection(), user_id, instant(), None, None)
-        .await
-        .expect("session");
-    format!("flakeradar_session={secret}")
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "one fixture seeds every resource the MCP tool matrix drives"
-)]
 async fn fixture() -> Fixture {
     let db = TestDb::new().await.expect("a test database");
     let one = make_project()
@@ -175,70 +169,22 @@ async fn fixture() -> Fixture {
         .create(&db)
         .await;
 
-    let admin = db_auth::create_user(
-        db.connection(),
-        &NewUser {
-            username: "root".to_owned(),
-            password: PASSWORD.to_owned(),
-            access_level: AccessLevel::Admin,
-            all_repos: true,
-            repos: Vec::new(),
-            must_change_password: false,
-            created_by: "test".to_owned(),
-        },
-        &Caller::cli(),
-        None,
-        instant(),
-    )
-    .await
-    .expect("admin");
-    let reader = db_auth::create_user(
-        db.connection(),
-        &NewUser {
-            username: "reader".to_owned(),
-            password: PASSWORD.to_owned(),
-            access_level: AccessLevel::Read,
-            all_repos: false,
-            repos: vec!["acme/one".to_owned()],
-            must_change_password: false,
-            created_by: "test".to_owned(),
-        },
-        &Caller::cli(),
-        None,
-        instant(),
-    )
-    .await
-    .expect("reader");
-    let writer = db_auth::create_user(
-        db.connection(),
-        &NewUser {
-            username: "writer".to_owned(),
-            password: PASSWORD.to_owned(),
-            access_level: AccessLevel::Write,
-            all_repos: false,
-            repos: vec!["acme/one".to_owned()],
-            must_change_password: false,
-            created_by: "test".to_owned(),
-        },
-        &Caller::cli(),
-        None,
-        instant(),
-    )
-    .await
-    .expect("writer");
     let read_token = seed_secret(&db, "read", AccessLevel::Read, false, &["acme/one"]).await;
     let write_token = seed_secret(&db, "write", AccessLevel::Write, false, &["acme/one"]).await;
     let all_token = seed_secret(&db, "all", AccessLevel::Read, true, &[]).await;
-    let read_cookie = seed_session(&db, reader.id).await;
-    let write_cookie = seed_session(&db, writer.id).await;
-    let admin_cookie = seed_session(&db, admin.id).await;
     let state = AppState::new(
         db.connection().clone(),
-        Arc::new(settings(&[("FLAKERADAR_API_TOKEN", SHARED)])),
+        Arc::new(settings(&[
+            ("FLAKERADAR_API_TOKEN", SHARED),
+            ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ])),
     )
     .expect("app state")
     .with_clock(Arc::new(FixedClock::new(instant())));
     let app = build_app(state);
+    let read = mcp_sign_in(&app, &db, "reader", AccessLevel::Read, &["acme/one"]).await;
+    let write = mcp_sign_in(&app, &db, "writer", AccessLevel::Write, &["acme/one"]).await;
+    let admin = mcp_sign_in(&app, &db, "root", AccessLevel::Admin, &[]).await;
     Fixture {
         _db: db,
         app,
@@ -249,9 +195,10 @@ async fn fixture() -> Fixture {
         read_token,
         write_token,
         all_token,
-        read_cookie,
-        write_cookie,
-        admin_cookie,
+        read_cookie: read.cookie,
+        read_grant: read.access_token,
+        write_grant: write.access_token,
+        admin_grant: admin.access_token,
     }
 }
 
@@ -263,18 +210,13 @@ impl Fixture {
             Who::WriteToken => vec![("authorization", format!("Bearer {}", self.write_token))],
             Who::ReadAllToken => vec![("authorization", format!("Bearer {}", self.all_token))],
             Who::Legacy => vec![("authorization", format!("Bearer {SHARED}"))],
-            Who::ReadUser => vec![
+            Who::ReadSession => vec![
                 ("cookie", self.read_cookie.clone()),
-                ("origin", "http://localhost".to_owned()),
+                ("origin", MCP_PUBLIC_URL.to_owned()),
             ],
-            Who::WriteUser => vec![
-                ("cookie", self.write_cookie.clone()),
-                ("origin", "http://localhost".to_owned()),
-            ],
-            Who::AdminUser => vec![
-                ("cookie", self.admin_cookie.clone()),
-                ("origin", "http://localhost".to_owned()),
-            ],
+            Who::ReadGrant => vec![("authorization", format!("Bearer {}", self.read_grant))],
+            Who::WriteGrant => vec![("authorization", format!("Bearer {}", self.write_grant))],
+            Who::AdminGrant => vec![("authorization", format!("Bearer {}", self.admin_grant))],
         }
     }
 
@@ -342,15 +284,7 @@ async fn every_mcp_tool_has_a_rule_and_answers_every_caller_kind() {
     assert_eq!(tools.len(), 12, "{tools:?}");
     for tool in &tools {
         let rule = tool_rule(tool);
-        for who in [
-            Who::ReadToken,
-            Who::WriteToken,
-            Who::ReadAllToken,
-            Who::Legacy,
-            Who::ReadUser,
-            Who::WriteUser,
-            Who::AdminUser,
-        ] {
+        for who in [Who::ReadGrant, Who::WriteGrant, Who::AdminGrant] {
             let reply = fixture.call_tool(tool, fixture.arguments(tool), who).await;
             assert_eq!(
                 reply.status,
@@ -361,37 +295,38 @@ async fn every_mcp_tool_has_a_rule_and_answers_every_caller_kind() {
                 reply.text()
             );
             let error = tool_error_text(&reply);
-            match (rule, who) {
-                (ToolRule::Write, Who::ReadToken | Who::ReadAllToken | Who::ReadUser) => {
-                    let text = error.unwrap_or_else(|| {
-                        panic!("{tool} as {} should refuse: {}", who.label(), reply.text())
-                    });
-                    assert!(text.contains("cannot write"), "{tool}: {text}");
-                }
-                _ => {
-                    if let Some(text) = error {
-                        assert!(
-                            !text.contains("cannot write"),
-                            "{tool} as {} was refused as a write: {text}",
-                            who.label()
-                        );
-                    }
-                }
+            if (rule, matches!(who, Who::ReadGrant)) == (ToolRule::Write, true) {
+                let text = error.unwrap_or_else(|| {
+                    panic!("{tool} as {} should refuse: {}", who.label(), reply.text())
+                });
+                assert!(text.contains("cannot write"), "{tool}: {text}");
+            } else if let Some(text) = error {
+                assert!(
+                    !text.contains("cannot write"),
+                    "{tool} as {} was refused as a write: {text}",
+                    who.label()
+                );
             }
         }
-        let anonymous = fixture
-            .call_tool(tool, fixture.arguments(tool), Who::Anonymous)
-            .await;
-        assert_eq!(
-            anonymous.status,
-            StatusCode::UNAUTHORIZED,
-            "{tool} anonymous answered {}",
-            anonymous.status
-        );
-        assert_eq!(
-            anonymous.header("www-authenticate").as_deref(),
-            Some("Bearer")
-        );
+        for who in [
+            Who::Anonymous,
+            Who::ReadToken,
+            Who::WriteToken,
+            Who::ReadAllToken,
+            Who::Legacy,
+            Who::ReadSession,
+        ] {
+            let refused = fixture.call_tool(tool, fixture.arguments(tool), who).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::UNAUTHORIZED,
+                "{tool} as {} answered {}",
+                who.label(),
+                refused.status
+            );
+            let challenge = refused.header("www-authenticate").unwrap_or_default();
+            assert!(challenge.starts_with("Bearer "), "{challenge}");
+        }
     }
 }
 
@@ -400,9 +335,9 @@ fn result_text(reply: &Reply) -> String {
 }
 
 #[tokio::test]
-async fn every_mcp_read_tool_hides_the_other_repo_from_a_scoped_token() {
+async fn every_mcp_read_tool_hides_the_other_repo_from_a_scoped_grant() {
     let fixture = fixture().await;
-    let token = Who::ReadToken;
+    let token = Who::ReadGrant;
 
     let reply = fixture.call_tool("list_repos", json!({}), token).await;
     let text = result_text(&reply);
@@ -479,9 +414,9 @@ async fn every_mcp_read_tool_hides_the_other_repo_from_a_scoped_token() {
     let text = tool_error_text(&reply).expect("outside CI run is not found");
     assert_eq!(text, "Repo not found");
 
-    // The all-repos token still sees both Repos.
+    // An admin's all-repos grant still sees both Repos.
     let reply = fixture
-        .call_tool("list_repos", json!({}), Who::ReadAllToken)
+        .call_tool("list_repos", json!({}), Who::AdminGrant)
         .await;
     let text = result_text(&reply);
     assert!(

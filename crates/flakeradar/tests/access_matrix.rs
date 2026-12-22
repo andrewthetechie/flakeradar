@@ -142,6 +142,15 @@ fn rule(method: &str, path: &str) -> Rule {
         ("GET", "/api/auth/state" | "/api/auth/captcha")
         | ("POST", "/api/auth/login" | "/api/auth/login/totp" | "/api/auth/logout") => Rule::Open,
         _ if path.starts_with("/api/account/") => Rule::OwnAccount,
+        // Where an MCP client finds and uses the authorization server. The
+        // routes authenticate the client by what the request carries.
+        (
+            "GET",
+            "/.well-known/oauth-authorization-server" | "/.well-known/oauth-protected-resource",
+        )
+        | ("POST", "/oauth/register" | "/oauth/token" | "/oauth/revoke") => Rule::Open,
+        // Only a signed-in User approves a client.
+        ("GET" | "POST", "/api/oauth/authorize") => Rule::OwnAccount,
         ("GET", "/metrics") => Rule::Metrics,
         (
             "GET",
@@ -334,7 +343,11 @@ async fn fixture() -> Fixture {
     let read_cookie = make_cookie(&db, reader.id).await;
     let write_cookie = make_cookie(&db, writer.id).await;
     let admin_cookie = make_cookie(&db, admin.id).await;
-    let settings = settings(&[("FLAKERADAR_API_TOKEN", "shared-matrix-token")]);
+    let settings = settings(&[
+        ("FLAKERADAR_API_TOKEN", "shared-matrix-token"),
+        // MCP sign-in is on, so its routes enforce their rules.
+        ("FLAKERADAR_PUBLIC_URL", "http://localhost:5173"),
+    ]);
     let state = AppState::new(db.connection().clone(), Arc::new(settings))
         .expect("app state")
         .with_clock(Arc::new(FixedClock::new(instant())));

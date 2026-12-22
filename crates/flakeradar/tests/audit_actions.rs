@@ -19,8 +19,8 @@ use flakeradar_core::auth::{AccessLevel, Caller};
 use flakeradar_db::audit::{self, AuditFilter};
 use flakeradar_db::auth::{self as db_auth, NewToken, NewUser};
 use flakeradar_test_support::{
-    FixedClock, Reply, TestDb, make_job, make_junit, make_pipeline, make_project, make_report,
-    make_run, make_test_case, mcp_call, post, send, settings,
+    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_junit, make_pipeline, make_project,
+    make_report, make_run, make_test_case, mcp_call, mcp_sign_in, post, send, settings,
 };
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
@@ -33,12 +33,13 @@ fn instant() -> DateTime<FixedOffset> {
 }
 
 fn app(db: &TestDb) -> Router {
-    let state = AppState::new(
-        db.connection().clone(),
-        Arc::new(settings(&[("FLAKERADAR_API_TOKEN", SHARED)])),
-    )
-    .expect("app state")
-    .with_clock(Arc::new(FixedClock::new(instant())));
+    app_with(db, &[("FLAKERADAR_API_TOKEN", SHARED)])
+}
+
+fn app_with(db: &TestDb, values: &[(&str, &str)]) -> Router {
+    let state = AppState::new(db.connection().clone(), Arc::new(settings(values)))
+        .expect("app state")
+        .with_clock(Arc::new(FixedClock::new(instant())));
     build_app(state)
 }
 
@@ -423,7 +424,13 @@ async fn every_read_area_records_a_read_count_including_anonymous() {
     make_test_case(&project).name("one").create(&db).await;
     make_run(&project).ci_run_id("run-one").create(&db).await;
     let read_token = seed_token(&db, "read", AccessLevel::Read, &["acme/one"]).await;
-    let app = app(&db);
+    let app = app_with(
+        &db,
+        &[
+            ("FLAKERADAR_API_TOKEN", SHARED),
+            ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ],
+    );
     let headers = [("x-api-key", read_token.as_str())];
     for uri in [
         "/api/repos",
@@ -449,9 +456,10 @@ async fn every_read_area_records_a_read_count_including_anonymous() {
     // Anonymous metrics records a read with the anonymous Caller and empty name.
     let reply = send_json(&app, Method::GET, "/metrics", &[], None).await;
     assert_eq!(reply.status, StatusCode::OK);
+    let agent = mcp_sign_in(&app, &db, "agent", AccessLevel::Read, &["acme/one"]).await;
     let reply = mcp_call(
         &app,
-        &read_token,
+        &agent.access_token,
         "tools/call",
         Some("list_repos"),
         json!({"name": "list_repos", "arguments": {}}),

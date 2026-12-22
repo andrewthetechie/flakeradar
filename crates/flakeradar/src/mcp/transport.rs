@@ -102,7 +102,7 @@ async fn handle_mcp(
     let client_ip = client_ip(
         peer,
         request.headers(),
-        &state.settings().trusted_proxy_nets(),
+        state.settings().trusted_proxy_nets(),
     );
     let caller = match authenticate(&state, request.headers(), client_ip.as_deref()).await {
         Ok(caller) => caller,
