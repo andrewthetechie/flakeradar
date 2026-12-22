@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
 # Test scripts/bootstrap-auth.sh against a small stub that follows the auth
-# contract (issue 430): open readiness, login with a matching Origin and a
-# Set-Cookie, the forced password change, and a token mint that answers
-# {token, secret} once. The assertions cover the contract the script depends
-# on, and the guarantees the brief demands:
+# contract (issue 430): open readiness, login with a matching Origin, a
+# Set-Cookie, optional password change, and a token mint that answers
+# {token, secret} once. The assertions cover the contract and these guarantees:
 #
 #   - stdout is exactly one line, the flkr_ secret, nothing else
-#   - the generated passwords reach the CLI on standard input, never argv
-#   - no secret appears in the script's stderr or in any request URL
-#   - login carries a matching Origin; a mismatched Origin is refused
-#   - the forced password change sends the generated pair and re-logs in
+#   - the admin password reaches the CLI on standard input, never argv
+#   - the script creates the admin password file with mode 0600 or reuses it
+#   - no password or token secret appears in stderr, argv or a request URL
+#   - login carries a matching Origin and a mismatched Origin gets 403
+#   - a forced password change updates the password file and re-logs in
+#   - a normal CLI response with must_change_password false signs in once
+#   - container mode uses a command prefix that ends in /flakeradar
 #   - the token mint carries the cookie, the Origin, name, access and Repos
-#   - both modes work: a binary path and a container command
 #   - a dead install fails clearly
 #
-# Needs bash, curl, jq and python3 (the stub's standard-library server).
+# Needs bash, curl, jq, python3 (the stub's standard-library server) and the
+# usual POSIX tools.
 set -uo pipefail
 
-cd "$(dirname "$0")" || exit 1
-script="./bootstrap-auth.sh"
+script="$(cd "$(dirname "$0")" && pwd)/bootstrap-auth.sh"
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 server_pid=""
 cleanup() {
@@ -37,6 +39,9 @@ failures=0
 check() { # check <description> <expected> <actual>
   if [ "$2" = "$3" ]; then pass "$1"; else fail "$1: expected [$2], got [$3]"; fi
 }
+mode_of() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
 
 port=$((23456 + RANDOM % 2000))
 base_url="http://127.0.0.1:$port"
@@ -44,17 +49,36 @@ base_url="http://127.0.0.1:$port"
 # --- The stub: a python standard-library server following the contract -------
 python3 - "$port" "$work" <<'PY' &
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, work = int(sys.argv[1]), sys.argv[2]
-state = {"password_changed": False}
 
 def write_json(h, code, body):
     h.send_response(code)
     h.send_header("Content-Type", "application/json")
     h.end_headers()
     h.wfile.write(json.dumps(body).encode())
+
+def password_path(user, kind):
+    return os.path.join(work, f"{kind}-{user}")
+
+def expected_password(user):
+    current = password_path(user, "current-password")
+    if os.path.exists(current):
+        return open(current, encoding="utf-8").read().strip()
+    cli = password_path(user, "cli-password")
+    if os.path.exists(cli):
+        return open(cli, encoding="utf-8").read().strip()
+    return None
+
+def session_user(cookie):
+    for part in (cookie or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == "flakeradar_session" and value.startswith("sess-"):
+            return value[len("sess-"):]
+    return None
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # keep the run's output readable
@@ -74,44 +98,51 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
-        self.note(f"POST {self.path} Origin={self.headers.get('Origin')}")
-        with open(f"{work}/bodies.log", "a", encoding="utf-8") as f:
-            f.write(f"{self.path}\t{json.dumps(body)}\n")
+        username = body.get("username", "")
+        self.note(f"POST {self.path} Origin={self.headers.get('Origin')} user={username}")
         if not self.headers.get("Origin") == f"http://127.0.0.1:{port}":
             write_json(self, 403, {"detail": "cookie writes need a matching Origin"})
             return
         if self.path == "/api/auth/login":
-            cookie = "sess-after-change" if state["password_changed"] else "sess-first"
+            expected = expected_password(username)
+            if expected is None or body.get("password") != expected:
+                write_json(self, 401, {"detail": "Invalid username or password"})
+                return
+            force = os.path.exists(password_path(username, "force-change")) and not os.path.exists(password_path(username, "current-password"))
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             # Path=/ is what the real session cookie carries (the contract's
             # __Host- prefix form requires it); without it curl scopes the
             # cookie to /api/auth and the token mint would never see it.
-            self.send_header("Set-Cookie", f"flakeradar_session={cookie}; HttpOnly; Path=/")
+            self.send_header("Set-Cookie", f"flakeradar_session=sess-{username}; HttpOnly; Path=/")
             self.end_headers()
             self.wfile.write(json.dumps({
                 "status": "ok",
                 "user": {
-                    "id": 1, "username": body["username"],
+                    "id": 1, "username": username,
                     "access_level": "admin", "all_repos": True, "repos": [],
-                    "must_change_password": not state["password_changed"],
+                    "must_change_password": force,
                     "totp_enabled": False,
                 },
             }).encode())
         elif self.path == "/api/account/password":
-            marker = open(f"{work}/admin-password", encoding="utf-8").read().strip()
-            if body["current_password"] != marker:
+            user = session_user(self.headers.get("Cookie"))
+            expected = expected_password(user) if user else None
+            if expected is None or body.get("current_password") != expected:
                 write_json(self, 403, {"detail": "wrong current password"})
                 return
-            state["password_changed"] = True
-            open(f"{work}/new-password", "w", encoding="utf-8").write(body["new_password"])
+            with open(password_path(user, "current-password"), "w", encoding="utf-8") as f:
+                f.write(body["new_password"] + "\n")
+            with open(password_path(user, "new-password"), "w", encoding="utf-8") as f:
+                f.write(body["new_password"] + "\n")
             self.send_response(204)
             self.end_headers()
         elif self.path == "/api/admin/tokens":
             if "flakeradar_session=" not in (self.headers.get("Cookie") or ""):
                 write_json(self, 401, {"detail": "no valid credential"})
                 return
-            open(f"{work}/token-body.json", "w", encoding="utf-8").write(json.dumps(body))
+            with open(f"{work}/token-body.json", "w", encoding="utf-8") as f:
+                f.write(json.dumps(body))
             write_json(self, 200, {
                 "token": {"id": 7, "name": body["name"], "status": "active"},
                 "secret": "flkr_test_secret_0123456789abcdef",
@@ -124,95 +155,240 @@ PY
 server_pid=$!
 sleep 0.5
 
-# --- The fake binary: `admin create` records its stdin; bare invocation serves --
+# --- The fake binary: `admin create` records its stdin, and a bare invocation serves --
 fakebin="$work/flakeradar"
 cat >"$fakebin" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >>"$work/argv.log"
-case "\${1:-}" in
-  admin) cat >"$work/admin-password" ;;
-  *) sleep 300 ;;  # the "server": the bootstrap script backgrounds this
-esac
+printf '%s\\n' "\$*" >>"$work/argv.log"
+if [ "\${1:-}" = "admin" ]; then
+  last=""
+  for arg in "\$@"; do last="\$arg"; done
+  cat > "$work/cli-password-\$last"
+else
+  sleep 300
+fi
 EOF
 chmod +x "$fakebin"
 
-# --- The fake container command: a prefix that runs the CLI -------------------
+# --- The fake container command: exec does not apply ENTRYPOINT ---------------
+# The stand-in refuses a prefix that does not name /flakeradar, as docker exec
+# would fail to find an "admin" executable inside the distroless image.
 fakecontainer="$work/fake-docker"
 cat >"$fakecontainer" <<EOF
 #!/usr/bin/env bash
-# A stand-in for "docker compose exec -T app": the CLI invocation is what
-# follows the prefix — "admin create <user>" lands at the end of the args —
-# and standard input flows through. \$work is baked in at write time, since
-# the test's variable is not exported into this script.
-printf '%s\n' "\$*" >>"$work/container-argv.log"
-args=("\$@")
-last="\${args[\${#args[@]}-2]}"
-if [ "\$last" = "admin" ]; then cat >"$work/container-admin-password"; fi
+printf '%s\\n' "\$*" >>"$work/container-argv.log"
+while [ "\$#" -gt 0 ] && [ "\$1" != "/flakeradar" ]; do shift; done
+if [ "\${1:-}" != "/flakeradar" ]; then
+  printf 'exec: admin: executable file not found in \$PATH\\n' >&2
+  exit 127
+fi
+shift
+if [ "\${1:-}" != "admin" ] || [ "\${2:-}" != "create" ]; then
+  exit 1
+fi
+cat > "$work/cli-password-\${3:-unknown}"
 EOF
 chmod +x "$fakecontainer"
 
-# --- 1. Binary mode: bootstrap a fresh install --------------------------------
-out="$("$script" --base-url "$base_url" --binary "$fakebin" \
-  --database-url "postgresql://localhost/fr-test" \
-  --admin-user "bootstrap-admin" --token-name "ci" --access write 2>"$work/err.log")"
+# --- 1. Binary mode with the default password file and a forced change --------
+default_cwd="$work/default-cwd"
+mkdir -p "$default_cwd"
+touch "$work/force-change-force-admin"
+out="$(
+  cd "$default_cwd" || exit 1
+  "$script" --base-url "$base_url" --binary "$fakebin" \
+    --database-url "postgresql://localhost/fr-test" \
+    --admin-user "force-admin" --token-name "ci" --access write \
+    2>"$work/err-default.log"
+)"
 code=$?
 
 check "binary mode exits 0" "0" "$code"
 check "stdout is exactly the secret" "flkr_test_secret_0123456789abcdef" "$out"
 check "stdout carries exactly one line" "1" "$(printf '%s\n' "$out" | wc -l | tr -d '[:space:]')"
 
-# The generated admin password went to the CLI's stdin, never its argv.if [ -s "$work/admin-password" ]; then pass "the CLI received the generated password on stdin"; else fail "the CLI received no password on stdin"; fi
-if grep -qF "$(cat "$work/admin-password")" "$work/argv.log"; then
+default_file="$default_cwd/flakeradar-admin-password.txt"
+if [ -f "$default_file" ]; then
+  pass "the default admin password file exists in the current directory"
+else
+  fail "the default admin password file was not created"
+fi
+check "the default password file mode is 0600" "600" "$(mode_of "$default_file")"
+if [ -f "$work/current-password-force-admin" ]; then
+  pass "the forced password change happened"
+else
+  fail "no forced password change happened"
+fi
+if [ -f "$work/new-password-force-admin" ]; then
+  pass "the stub stored the new password"
+else
+  fail "the stub received no new password"
+fi
+if cmp -s "$default_file" "$work/current-password-force-admin"; then
+  pass "the password file holds the new password after the forced change"
+else
+  fail "the password file does not hold the new password"
+fi
+if cmp -s "$work/cli-password-force-admin" "$work/current-password-force-admin"; then
+  fail "the forced password change did not replace the initial password"
+else
+  pass "the forced password change replaced the initial password"
+fi
+if grep -qF "flakeradar-admin-password.txt" "$work/err-default.log"; then
+  pass "stderr names the default password file"
+else
+  fail "stderr did not name the default password file"
+fi
+
+# The initial generated password went to the CLI's stdin, never its argv.
+if [ -s "$work/cli-password-force-admin" ]; then
+  pass "the CLI received the generated password on stdin"
+else
+  fail "the CLI received no password on stdin"
+fi
+if grep -qF "$(cat "$work/cli-password-force-admin")" "$work/argv.log"; then
   fail "a generated password leaked into the CLI's argv"
 else
   pass "no generated password in the CLI's argv"
 fi
-if grep -q "admin create bootstrap-admin" "$work/argv.log"; then pass "the CLI created the requested admin"; else fail "the CLI never created the admin"; fi
-
-# No secret or password anywhere in stderr, in request URLs, or in paths.
-if grep -qF "$(cat "$work/admin-password")" "$work/err.log" "$work/requests.log"; then
-  fail "a generated password leaked to stderr or a request URL"
+if grep -q "admin create force-admin" "$work/argv.log"; then
+  pass "the CLI created the requested admin"
 else
-  pass "no generated password on stderr or in request URLs"
+  fail "the CLI never created the admin"
 fi
-if grep -qF "flkr_test_secret" "$work/err.log" "$work/requests.log"; then
-  fail "the token secret leaked to stderr or a request URL"
+# No secret or password in stderr, request URLs, or argv.
+leaked=0
+for secret in "$(cat "$work/cli-password-force-admin")" "$(cat "$work/current-password-force-admin")" "flkr_test_secret_0123456789abcdef"; do
+  if [ -n "$secret" ] && grep -qF "$secret" "$work/err-default.log" "$work/requests.log" "$work/argv.log"; then
+    leaked=1
+  fi
+done
+if [ "$leaked" -eq 0 ]; then
+  pass "no password or token secret in stderr, requests or argv"
 else
-  pass "the token secret is not on stderr or in request URLs"
+  fail "a password or token secret leaked to stderr, requests or argv"
 fi
+if grep -q "POST /api/auth/login Origin=http://127.0.0.1:$port user=force-admin" "$work/requests.log"; then
+  pass "login carries the matching Origin"
+else
+  fail "login did not carry the matching Origin"
+fi
+check "login ran twice for the forced change" "2" \
+  "$(grep -c 'POST /api/auth/login.*user=force-admin' "$work/requests.log")"
 
-# Login: matching Origin, then the forced password change with the same Origin.
-if grep -q "POST /api/auth/login Origin=http://127.0.0.1:$port" "$work/requests.log"; then pass "login carries the matching Origin"; else fail "login did not carry the matching Origin"; fi
-if [ -f "$work/new-password" ]; then pass "the forced password change sent a new password"; else fail "no forced password change happened"; fi
-check "login ran twice (after the password change)" "2" \
-  "$(grep -c 'POST /api/auth/login' "$work/requests.log")"
-
-# The token mint carried name, access, scope and the session cookie.
 token_body="$(cat "$work/token-body.json" 2>/dev/null || echo "{}")"
 check "the token name" "ci" "$(printf '%s' "$token_body" | jq -r .name)"
 check "the token access" "write" "$(printf '%s' "$token_body" | jq -r .access_level)"
 check "the token scope" "true" "$(printf '%s' "$token_body" | jq -r .all_repos)"
 
-# --- 2. Container mode: scoped token, stdin through the prefix ------------------
-out2="$("$script" --base-url "$base_url" --container-cmd "$fakecontainer compose exec -T app" \
-  --admin-user "bootstrap-admin" --token-name "smoke" --access read \
-  --repo "demo/shop" --repo "demo/other" 2>"$work/err2.log")"
+# --- 2. Container mode with an existing password file and no forced change ----
+existing_file="$work/existing-admin-password.txt"
+printf '%s\n' 'Existing-Pass-1!' > "$existing_file"
+chmod 600 "$existing_file"
+cp "$existing_file" "$work/existing-before.txt"
+out2="$("$script" --base-url "$base_url" \
+  --container-cmd "$fakecontainer compose exec -T flakeradar /flakeradar" \
+  --admin-user "container-admin" --token-name "smoke" --access read \
+  --repo "demo/shop" --repo "demo/other" \
+  --admin-password-file "$existing_file" 2>"$work/err-container.log")"
 code2=$?
 check "container mode exits 0" "0" "$code2"
 check "container mode mints the secret" "flkr_test_secret_0123456789abcdef" "$out2"
+if grep -qF "/flakeradar admin create container-admin" "$work/container-argv.log"; then
+  pass "container mode ran the CLI after /flakeradar in the prefix"
+else
+  fail "container mode never reached the CLI after /flakeradar"
+fi
+if cmp -s "$existing_file" "$work/existing-before.txt"; then
+  pass "the existing password file was not overwritten"
+else
+  fail "the existing password file changed"
+fi
+check "the existing password file keeps mode 0600" "600" "$(mode_of "$existing_file")"
+if cmp -s "$work/cli-password-container-admin" "$existing_file"; then
+  pass "the existing password reached the CLI on stdin"
+else
+  fail "the existing password did not reach the CLI"
+fi
+check "container mode signs in once with no forced change" "1" \
+  "$(grep -c 'POST /api/auth/login.*user=container-admin' "$work/requests.log")"
+check "only the forced case changed a password" "1" \
+  "$(grep -c 'POST /api/account/password' "$work/requests.log")"
 body2="$(cat "$work/token-body.json")"
 check "the scoped repos" '["demo/shop","demo/other"]' "$(printf '%s' "$body2" | jq -c .repos)"
 check "the scoped access" "read" "$(printf '%s' "$body2" | jq -r .access_level)"
-if grep -q "admin create bootstrap-admin" "$work/container-argv.log"; then pass "container mode ran the CLI through the prefix"; else fail "container mode never reached the CLI"; fi
+if grep -qF "Existing-Pass-1!" "$work/err-container.log" "$work/container-argv.log" "$work/requests.log"; then
+  fail "the existing password leaked to stderr, container argv or requests"
+else
+  pass "the existing password stayed out of stderr, container argv and requests"
+fi
 
-# --- 3. A dead install fails clearly, quickly -----------------------------------
-"$script" --base-url "http://127.0.0.1:1" --container-cmd "$fakecontainer x" \
-  --admin-user nobody --ready-timeout 2 >/dev/null 2>"$work/fail.log"
+# A prefix without /flakeradar fails, as docker exec would in the image.
+wrong_file="$work/wrong-prefix-password.txt"
+"$script" --base-url "$base_url" --container-cmd "$fakecontainer compose exec -T flakeradar" \
+  --admin-user "wrong-prefix-admin" --admin-password-file "$wrong_file" \
+  >/dev/null 2>"$work/err-wrong-prefix.log"
+wrong_code=$?
+if [ "$wrong_code" -ne 0 ]; then
+  pass "a container prefix without /flakeradar fails"
+else
+  fail "a container prefix without /flakeradar succeeded"
+fi
+if grep -qF "ends with /flakeradar" "$work/err-wrong-prefix.log"; then
+  pass "the failed prefix error names /flakeradar"
+else
+  fail "the failed prefix error does not name /flakeradar"
+fi
+
+# --- 3. Binary mode with a missing explicit password file ---------------------
+generated_dir="$work/generated-dir"
+mkdir -p "$generated_dir"
+generated_file="$generated_dir/admin-password.txt"
+out3="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "file-admin" --token-name "first" --access write \
+  --admin-password-file "$generated_file" 2>"$work/err-file.log")"
 code3=$?
-if [ "$code3" -ne 0 ]; then pass "a dead install exits non-zero"; else fail "a dead install exited 0"; fi
-if grep -q "FAIL" "$work/fail.log"; then pass "a dead install explains itself on stderr"; else fail "no clear error for a dead install"; fi
+check "explicit file mode exits 0" "0" "$code3"
+check "explicit file mode mints the secret" "flkr_test_secret_0123456789abcdef" "$out3"
+if [ -f "$generated_file" ]; then
+  pass "the explicit password file was created"
+else
+  fail "the explicit password file was not created"
+fi
+check "the explicit password file mode is 0600" "600" "$(mode_of "$generated_file")"
+if cmp -s "$generated_file" "$work/cli-password-file-admin"; then
+  pass "the explicit password file matches the password sent to the CLI"
+else
+  fail "the explicit password file does not match the CLI password"
+fi
+if grep -qF "$generated_file" "$work/err-file.log"; then
+  pass "stderr names the explicit password file"
+else
+  fail "stderr did not name the explicit password file"
+fi
+body3="$(cat "$work/token-body.json")"
+check "explicit file mode signs in once with no forced change" "1" \
+  "$(grep -c 'POST /api/auth/login.*user=file-admin' "$work/requests.log")"
+check "the explicit file token name" "first" "$(printf '%s' "$body3" | jq -r .name)"
+check "the explicit file token access" "write" "$(printf '%s' "$body3" | jq -r .access_level)"
 
-# --- 4. Origin enforcement is real: a mismatched Origin is refused ---------------
+if grep -qx 'flakeradar-admin-password.txt' "$repo_root/.gitignore"; then
+  pass ".gitignore names the default admin password file"
+else
+  fail ".gitignore does not name the default admin password file"
+fi
+
+# --- 4. A dead install fails clearly, quickly ---------------------------------
+"$script" --base-url "http://127.0.0.1:1" --container-cmd "$fakecontainer x" \
+  --admin-user nobody --ready-timeout 2 --admin-password-file "$work/dead-password.txt" \
+  >/dev/null 2>"$work/fail.log"
+code4=$?
+if [ "$code4" -ne 0 ]; then pass "a dead install exits non-zero"; else fail "a dead install exited 0"; fi
+if grep -q "FAIL" "$work/fail.log"; then pass "a dead install explains itself on stderr"; else fail "no clear error for a dead install"; fi
+if [ ! -e "$work/dead-password.txt" ]; then pass "a failed start creates no password file"; else fail "a failed start created a password file"; fi
+
+# --- 5. Origin enforcement is real: a mismatched Origin gets 403 -------------
 refused="$(printf '{"username":"x","password":"y"}' |
   curl -sS --max-time 5 -X POST "$base_url/api/auth/login" \
     -H "Origin: http://evil.example" -H "Content-Type: application/json" --data @- \
