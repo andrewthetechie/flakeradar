@@ -1425,19 +1425,16 @@ async fn request_bodies_and_the_ticket_answer_never_print_their_secrets() {
 
 #[tokio::test]
 async fn account_routes_refuse_a_token_and_each_wrong_step() {
-    let site = site(&[
-        ("FLAKERADAR_TOTP_KEY", KEY_A),
-        ("FLAKERADAR_API_TOKEN", "shared-token"),
-    ])
-    .await;
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
+    let token = flakeradar_test_support::sign_in(&site.db, AccessLevel::Read, None).token;
 
-    let token = Request::builder()
+    let request = Request::builder()
         .uri("/api/account/sessions")
-        .header("x-api-key", "shared-token")
+        .header("x-api-key", token)
         .body(Body::empty())
         .expect("the request builds");
-    assert_eq!(send(&site.app, token).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(send(&site.app, request).await.status, StatusCode::FORBIDDEN);
 
     let cookie = site.signed_in("ada").await;
     let cookie = Some(cookie.as_str());
