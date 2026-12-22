@@ -36,8 +36,6 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
 use serde_json::{Value, json};
 
-/// The token the client presents as its bearer token.
-
 /// One Project named `frontend` with one Test named `renders`, and that Test's id.
 async fn seed(db: &TestDb) -> i64 {
     let project = make_project()

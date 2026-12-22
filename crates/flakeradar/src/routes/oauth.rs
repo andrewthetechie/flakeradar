@@ -167,7 +167,7 @@ fn parameters(encoded: &[u8]) -> Result<BTreeMap<String, String>, String> {
 }
 
 /// The parameters of a form-encoded request.
-fn form(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<String, String>, Response> {
+fn form(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<String, String>, String> {
     let encoded = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -178,12 +178,9 @@ fn form(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<String, String>, R
                 .eq_ignore_ascii_case("application/x-www-form-urlencoded")
         });
     if !encoded {
-        return Err(oauth_error(
-            "invalid_request",
-            "Send application/x-www-form-urlencoded",
-        ));
+        return Err("Send application/x-www-form-urlencoded".to_owned());
     }
-    parameters(body).map_err(|description| oauth_error("invalid_request", &description))
+    parameters(body)
 }
 
 /// The body of `POST /oauth/register` (RFC 7591).
@@ -323,7 +320,7 @@ pub(crate) async fn token(
 ) -> RouteResult<Response> {
     let sent = match form(&headers, &body) {
         Ok(sent) => sent,
-        Err(response) => return Ok(response),
+        Err(description) => return Ok(oauth_error("invalid_request", &description)),
     };
     let field = |name: &str| sent.get(name).map(String::as_str).filter(|v| !v.is_empty());
     if field("resource").is_some_and(|named| !oauth::is_resource(named, &issuer)) {
@@ -390,17 +387,17 @@ pub(crate) async fn token(
         }
     };
     Ok(match outcome {
-        Ok(issued) => {
-            let scope = if issued.read_only {
+        Ok(tokens) => {
+            let scope = if tokens.read_only {
                 SCOPE_READ.to_owned()
             } else {
                 format!("{SCOPE_READ} {SCOPE_WRITE}")
             };
             no_store(Json(json!({
-                "access_token": issued.access_token,
+                "access_token": tokens.access_token,
                 "token_type": "Bearer",
                 "expires_in": store::ACCESS_SECONDS,
-                "refresh_token": issued.refresh_token,
+                "refresh_token": tokens.refresh_token,
                 "scope": scope,
             })))
         }
@@ -425,7 +422,7 @@ pub(crate) async fn revoke(
 ) -> RouteResult<Response> {
     let sent = match form(&headers, &body) {
         Ok(sent) => sent,
-        Err(response) => return Ok(response),
+        Err(description) => return Ok(oauth_error("invalid_request", &description)),
     };
     let (Some(token), Some(client_id)) = (sent.get("token"), sent.get("client_id")) else {
         return Ok(oauth_error("invalid_request", "Send token and client_id"));
@@ -446,7 +443,7 @@ pub(crate) async fn revoke(
 pub(crate) struct Session {
     auth: Auth,
     user_id: i64,
-    session_id: i64,
+    id: i64,
 }
 
 impl FromRequestParts<AppState> for Session {
@@ -480,7 +477,7 @@ impl FromRequestParts<AppState> for Session {
         Ok(Self {
             auth,
             user_id,
-            session_id,
+            id: session_id,
         })
     }
 }
@@ -585,7 +582,7 @@ pub(crate) async fn authorize(
     let request_id = store::store_request(
         state.pool(),
         store::NewRequest {
-            session_id: session.session_id,
+            session_id: session.id,
             user_id: session.user_id,
             client_id,
             client_name: &client.name,
@@ -646,7 +643,7 @@ pub(crate) async fn decide(
 ) -> RouteResult<Response> {
     let decision = store::Decision {
         request_id: &body.request_id,
-        session_id: session.session_id,
+        session_id: session.id,
         user_id: session.user_id,
         approve: matches!(body.decision, Choice::Approve),
         read_only: body.read_only,
