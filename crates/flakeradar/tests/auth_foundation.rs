@@ -208,6 +208,8 @@ async fn admin_users_require_a_session_and_protect_the_last_admin() {
     assert_eq!(alice["access_level"], "read");
     assert_eq!(alice["repos"], json!(["acme/app"]));
     assert_eq!(alice["must_change_password"], true);
+    assert_eq!(alice["totp_enabled"], false);
+    assert_eq!(alice["created_by_name"], "Root");
     let alice_id = alice["id"].as_i64().expect("an id");
 
     // Duplicate username ignoring case conflicts.
@@ -1099,6 +1101,32 @@ async fn audit_records_writes_reads_denials_and_rolls_back_when_it_cannot_write(
     )
     .await;
     assert!(reply.text().contains("denied"), "{}", reply.text());
+
+    // CSV ignores limit and offset and exports every matching row.
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/tokens",
+        &headers,
+        Some(json!({"name": "csv-second", "access_level": "read", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let csv_one = send_json(
+        &app,
+        Method::GET,
+        "/api/admin/audit.csv?action=token.create&limit=1&offset=1",
+        &[("cookie", &admin_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(csv_one.status, StatusCode::OK);
+    assert_eq!(
+        csv_one.text().lines().count(),
+        4,
+        "header plus all three matching entries despite limit=1 and offset=1: {}",
+        csv_one.text()
+    );
 
     // CSV cells that start with a spreadsheet formula are escaped.
     db.connection()

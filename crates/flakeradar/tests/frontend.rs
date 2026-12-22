@@ -62,6 +62,33 @@ async fn the_root_serves_the_dashboard() {
 }
 
 #[tokio::test]
+async fn every_ui_path_serves_the_index_page_on_a_full_page_load() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = app_serving(&db, FILES);
+    for path in [
+        "/login",
+        "/setup",
+        "/account",
+        "/admin/users",
+        "/admin/tokens",
+        "/admin/audit",
+        "/admin/repos",
+        "/oauth/authorize",
+    ] {
+        let reply = get(&app, path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert_eq!(reply.body, PAGE, "{path}");
+        assert_eq!(
+            reply.header("content-type").as_deref(),
+            Some("text/html; charset=utf-8"),
+            "{path}"
+        );
+    }
+    // Paths the frontend does not own stay the API 404.
+    assert_not_found(&get(&app, "/admin/other").await, "/admin/other");
+}
+
+#[tokio::test]
 async fn a_directory_serves_its_index_html() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_serving(&db, FILES);

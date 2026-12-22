@@ -339,9 +339,10 @@ fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, A
             repos
         },
         must_change_password: get(row, "must_change_password")?,
+        totp_enabled: false,
         disabled_at: optional_timestamp(row, "disabled_at")?,
         created_at: timestamp(row, "created_at")?,
-        created_by: get(row, "created_by_name")?,
+        created_by_name: get(row, "created_by_name")?,
         last_login_at: optional_timestamp(row, "last_login_at")?,
     })
 }
@@ -1544,9 +1545,10 @@ mod tests {
             all_repos: false,
             repos: vec!["acme/app".to_owned()],
             must_change_password: false,
+            totp_enabled: false,
             disabled_at: None,
             created_at: chrono::Utc::now(),
-            created_by: String::new(),
+            created_by_name: String::new(),
             last_login_at: None,
         };
         assert!(user_scope(&user).expect("admin scope").is_all());

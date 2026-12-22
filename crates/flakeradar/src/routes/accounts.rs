@@ -142,6 +142,13 @@ impl Validate for AuditQuery {
             offset: self.offset,
         };
         page.validate()?;
+        self.validate_filters()
+    }
+}
+
+impl AuditQuery {
+    /// Checks the filter values shared with the CSV export.
+    fn validate_filters(&self) -> crate::error::ApiResult<()> {
         if let Some(kind) = &self.caller_kind
             && CallerKind::from_wire(kind).is_none()
         {
@@ -160,9 +167,7 @@ impl Validate for AuditQuery {
         }
         Ok(())
     }
-}
 
-impl AuditQuery {
     /// Builds the filter this query describes.
     fn filter(&self) -> Result<AuditFilter, ApiError> {
         Ok(AuditFilter {
@@ -190,6 +195,67 @@ impl AuditQuery {
             self.limit.unwrap_or(ADMIN_LIMIT_DEFAULT),
             self.offset.unwrap_or(0),
         )
+    }
+}
+
+/// The Audit CSV query: the filters only, because CSV ignores paging.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CsvAuditQuery {
+    /// Filter by Caller kind.
+    #[serde(default)]
+    pub caller_kind: Option<String>,
+    /// Filter by Caller id.
+    #[serde(default, deserialize_with = "flakeradar_core::dto::lax_int::optional")]
+    pub caller_id: Option<i64>,
+    /// Filter by Repo name.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Filter by action.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Filter by outcome.
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// Filter from this instant or day.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Filter through this instant or day.
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+impl Validate for CsvAuditQuery {
+    fn validate(&self) -> crate::error::ApiResult<()> {
+        let query = AuditQuery {
+            caller_kind: self.caller_kind.clone(),
+            caller_id: self.caller_id,
+            repo: self.repo.clone(),
+            action: self.action.clone(),
+            outcome: self.outcome.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            limit: None,
+            offset: None,
+        };
+        query.validate_filters()
+    }
+}
+
+impl CsvAuditQuery {
+    /// Builds the filter these query parameters describe.
+    fn filter(&self) -> Result<AuditFilter, ApiError> {
+        AuditQuery {
+            caller_kind: self.caller_kind.clone(),
+            caller_id: self.caller_id,
+            repo: self.repo.clone(),
+            action: self.action.clone(),
+            outcome: self.outcome.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            limit: None,
+            offset: None,
+        }
+        .filter()
     }
 }
 
@@ -931,12 +997,11 @@ pub async fn list_audit_reads(
 pub async fn export_audit_csv(
     State(state): State<AppState>,
     auth: Auth,
-    ApiQuery(query): ApiQuery<AuditQuery>,
+    ApiQuery(query): ApiQuery<CsvAuditQuery>,
 ) -> RouteResult<Response> {
     admin(&auth)?;
     let filter = query.filter()?;
-    let (limit, offset) = query.bounds();
-    let (items, _total) = audit::list_events(state.pool(), &filter, limit, offset).await?;
+    let (items, _total) = audit::list_events(state.pool(), &filter, i64::MAX, 0).await?;
     audit::record(
         state.pool(),
         AuditRecord {

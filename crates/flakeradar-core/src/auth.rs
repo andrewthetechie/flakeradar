@@ -436,7 +436,7 @@ pub fn validate_password(password: &str) -> Result<(), PasswordError> {
     if !letter {
         return Err(PasswordError::MissingLetter);
     }
-    let digit = password.chars().any(|ch| ch.is_ascii_digit());
+    let digit = password.chars().any(char::is_numeric);
     if !digit {
         return Err(PasswordError::MissingDigit);
     }
@@ -464,12 +464,14 @@ pub struct UserOut {
     pub repos: Vec<String>,
     /// Whether the User must choose a new password before other routes answer.
     pub must_change_password: bool,
+    /// Whether the User has second-factor codes enrolled; false until PR 2.
+    pub totp_enabled: bool,
     /// When an admin disabled the User, or `None` while active.
     pub disabled_at: Option<DateTime<Utc>>,
     /// When the User was created.
     pub created_at: DateTime<Utc>,
     /// The username that created the User.
-    pub created_by: String,
+    pub created_by_name: String,
     /// When the User last signed in.
     pub last_login_at: Option<DateTime<Utc>>,
 }
@@ -793,6 +795,7 @@ mod tests {
             Err(PasswordError::MissingSpecial)
         );
         assert_eq!(validate_password("abcdefghij1!"), Ok(()));
+        assert_eq!(validate_password("éééééééééé١!"), Ok(()));
         assert_eq!(TokenStatus::Active.to_string(), "active");
     }
 }

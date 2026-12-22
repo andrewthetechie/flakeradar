@@ -2470,7 +2470,7 @@
             "format": "date-time",
             "type": "string"
           },
-          "created_by": {
+          "created_by_name": {
             "description": "The username that created the User.",
             "type": "string"
           },
@@ -2506,6 +2506,10 @@
             },
             "type": "array"
           },
+          "totp_enabled": {
+            "description": "Whether the User has second-factor codes enrolled; false until PR 2.",
+            "type": "boolean"
+          },
           "username": {
             "description": "The username as it was created.",
             "type": "string"
@@ -2518,8 +2522,9 @@
           "all_repos",
           "repos",
           "must_change_password",
+          "totp_enabled",
           "created_at",
-          "created_by"
+          "created_by_name"
         ],
         "type": "object"
       },
