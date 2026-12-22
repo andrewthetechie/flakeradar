@@ -153,7 +153,11 @@ test("2FA is set up once, then signs in with a code and with a recovery code", a
   const section = pat.getByRole("region", { name: "Two-factor authentication" });
   await section.getByLabel("Current password").fill(PAT.password);
   await section.getByRole("button", { name: "Set up 2FA" }).click();
-  await patiently(section.getByRole("img", { name: /QR code/ })).toBeVisible();
+  const qr = section.getByRole("img", { name: /QR code/ });
+  await patiently(qr).toBeVisible();
+  const qrSrc = await qr.getAttribute("src");
+  expect(qrSrc?.startsWith("blob:")).toBe(true);
+  expect(qrSrc).not.toContain("data:");
   patSecret = ((await section.locator("code").textContent()) ?? "").replace(/[^A-Z2-7]/g, "");
   await shot(pat, "06-2fa-setup");
   await section.getByLabel("Code from the app").fill(totp(patSecret));

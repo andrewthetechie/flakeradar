@@ -522,7 +522,9 @@ test.describe("auth: the account page", () => {
     const qr = page.getByRole("img", { name: /QR code/ });
     await expect(qr).toBeVisible();
     const src = await qr.getAttribute("src");
-    expect(src?.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    expect(src?.startsWith("blob:")).toBe(true);
+    expect(src).not.toContain("data:");
+    expect(src).not.toContain("ABCDEF234567");
     await expect(page.getByText("ABCDEF234567")).toBeVisible();
     await page.getByLabel("Code from the app").fill("987654");
     await page.getByRole("button", { name: "Confirm" }).click();
