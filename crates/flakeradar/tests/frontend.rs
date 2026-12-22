@@ -358,3 +358,23 @@ async fn the_embedded_frontend_is_in_the_binary() {
     );
     assert!(!reply.body.is_empty(), "{script}");
 }
+
+#[tokio::test]
+async fn no_html_page_can_be_framed() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = app_serving(&db, FILES);
+    for path in ["/", "/login", "/oauth/authorize", "/sub/", "/docs"] {
+        let reply = get(&app, path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            reply.header("content-security-policy").as_deref(),
+            Some("frame-ancestors 'none'"),
+            "{path}"
+        );
+        assert_eq!(
+            reply.header("x-frame-options").as_deref(),
+            Some("DENY"),
+            "{path}"
+        );
+    }
+}
