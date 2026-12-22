@@ -13,7 +13,9 @@ use sea_orm::{
 };
 
 use crate::audit::{self, AuditRecord};
-use crate::auth::{AuthError, SESSION_IDLE_DAYS, SESSION_TOTAL_DAYS, create_session, hash_secret};
+use crate::auth::{
+    AuthError, SESSION_IDLE_DAYS, SESSION_TOTAL_DAYS, create_session, hash_secret, random_secret,
+};
 use crate::error::DbError;
 use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
@@ -75,6 +77,30 @@ pub struct SessionRow {
     pub ip: Option<String>,
     /// The browser it began with.
     pub user_agent: Option<String>,
+}
+
+/// What starting a password-only sign-in answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Started {
+    /// A session was made; the value is its cookie secret.
+    SignedIn(String),
+    /// The password matched and confirmed 2FA is on; the value is the ticket
+    /// for the second step.
+    SecondStep(String),
+    /// The User was disabled, deleted or given another password.
+    Refused,
+}
+
+/// What checking a sign-in under the User's row lock answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verified {
+    /// The sign-in is allowed; the value is the new session's cookie secret.
+    SignedIn(String),
+    /// The password matched but confirmed 2FA is on and no second factor was
+    /// proved.
+    SecondStep,
+    /// The User was disabled, deleted or given another password.
+    Refused,
 }
 
 /// The facts a new session is made from.
@@ -181,10 +207,12 @@ pub async fn setup_required(db: &impl ConnectionTrait) -> Result<bool, DbError> 
     get(&row, "required")
 }
 
-/// Starts a session, records `login` and stamps the User's last login.
+/// Starts a password-only sign-in, records `login` and stamps the User's last login.
 ///
-/// Everything commits together. Answers `None` when the User was disabled,
-/// deleted or given another password since the sign-in was checked.
+/// Everything commits together. Answers [`Started::SecondStep`] with a fresh
+/// login ticket when confirmed 2FA is on, and [`Started::Refused`] when the
+/// User was disabled, deleted or given another password since the password was
+/// checked.
 ///
 /// # Errors
 ///
@@ -194,18 +222,36 @@ pub async fn sign_in(
     facts: SignIn<'_>,
     actor: &Caller,
     now: DateTimeWithTimeZone,
-) -> Result<Option<String>, AuthError> {
+) -> Result<Started, AuthError> {
     let transaction = db.begin().await?;
-    let secret = sign_in_on(&transaction, facts, actor, now).await?;
-    if secret.is_some() {
-        transaction.commit().await?;
-    } else {
+    let started = match sign_in_on(&transaction, facts, actor, now, false).await? {
+        Verified::SignedIn(secret) => Started::SignedIn(secret),
+        Verified::SecondStep => {
+            let ticket = random_secret();
+            create_ticket(
+                &transaction,
+                facts.user_id,
+                &ticket,
+                facts.password_hash,
+                now,
+            )
+            .await?;
+            Started::SecondStep(ticket)
+        }
+        Verified::Refused => Started::Refused,
+    };
+    if matches!(&started, Started::Refused) {
         transaction.rollback().await?;
+    } else {
+        transaction.commit().await?;
     }
-    Ok(secret)
+    Ok(started)
 }
 
 /// [`sign_in`] inside a transaction the caller commits.
+///
+/// `second_factor` says the caller already proved a confirmed authenticator code
+/// or recovery code, so confirmed 2FA does not stop the session.
 ///
 /// # Errors
 ///
@@ -215,21 +261,40 @@ pub async fn sign_in_on(
     facts: SignIn<'_>,
     actor: &Caller,
     now: DateTimeWithTimeZone,
-) -> Result<Option<String>, AuthError> {
-    // The row lock orders this against a concurrent disable or password change,
-    // each of which updates the User before it deletes their sessions.
+    second_factor: bool,
+) -> Result<Verified, AuthError> {
+    // Take the row lock first, then read the User and confirmed 2FA state in a
+    // fresh statement so a confirmation committed while this waited is seen.
+    let locked = one(
+        transaction,
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(facts.user_id)],
+    )
+    .await?;
+    if locked.is_none() {
+        return Ok(Verified::Refused);
+    }
     let current = one(
         transaction,
-        "SELECT password_hash FROM users WHERE id = $1 AND disabled_at IS NULL FOR UPDATE"
+        "SELECT password_hash, disabled_at, \
+                EXISTS (SELECT 1 FROM user_totp t \
+                        WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL) AS totp_enabled \
+           FROM users WHERE id = $1"
             .to_owned(),
         vec![Value::from(facts.user_id)],
     )
     .await?;
     let Some(row) = current else {
-        return Ok(None);
+        return Ok(Verified::Refused);
     };
+    if optional_timestamp(&row, "disabled_at")?.is_some() {
+        return Ok(Verified::Refused);
+    }
     if get::<String>(&row, "password_hash")? != facts.password_hash {
-        return Ok(None);
+        return Ok(Verified::Refused);
+    }
+    if get::<bool>(&row, "totp_enabled")? && !second_factor {
+        return Ok(Verified::SecondStep);
     }
     if let Some(previous) = facts.previous_secret {
         let _ = exec(
@@ -271,7 +336,7 @@ pub async fn sign_in_on(
         },
     )
     .await?;
-    Ok(Some(secret))
+    Ok(Verified::SignedIn(secret))
 }
 
 /// Stores a login ticket for the second step and drops expired ones.

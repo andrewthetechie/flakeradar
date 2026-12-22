@@ -492,7 +492,7 @@ pub(crate) async fn token(
             Some(client_id) => oauth::known_client_name(&state, &client_id).await,
             None => None,
         };
-        refusals::write(&state, ticket, None, name.as_deref(), ip).await;
+        refusals::write(&state, ticket, None, name.as_deref(), None, None, ip).await;
     }
     Ok(answer)
 }

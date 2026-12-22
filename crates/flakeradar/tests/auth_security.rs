@@ -21,8 +21,9 @@ use flakeradar_db::audit::{self, AuditFilter};
 use flakeradar_db::auth::{self as db_auth, AuthError, NewToken, NewUser};
 use flakeradar_test_support::{
     FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_junit, make_project, make_report,
-    make_test_case, mcp_meta, mcp_post, post, send, settings,
+    make_test_case, mcp_meta, mcp_post, post, send, settings, wait_until,
 };
+use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
@@ -109,6 +110,22 @@ async fn send_json(
         None => Body::empty(),
     };
     send(app, builder.body(body).expect("request")).await
+}
+
+async fn denied_entries(db: &TestDb, action: &str) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS total FROM audit_events \
+                 WHERE action = '{action}' AND outcome = 'denied'"
+            ),
+        ))
+        .await
+        .expect("the count runs")
+        .expect("one row");
+    row.try_get("", "total").expect("a total")
 }
 
 #[tokio::test]
@@ -257,6 +274,19 @@ async fn denied_requests_are_audited_everywhere() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    for action in [
+        "test.quarantine",
+        "report.retry",
+        "report.delete",
+        "issue.link",
+    ] {
+        let db_ref = &db;
+        wait_until("the outside-Scope write denial is audited", || async move {
+            denied_entries(db_ref, action).await >= 1
+        })
+        .await;
+    }
 
     let entries = audit::list_events(
         db.connection(),

@@ -209,7 +209,7 @@ Signing out with `Log out` in the User menu ends the current session. A password
 4. Enter the `Code from the app` and click `Confirm`.
 5. Store the ten recovery codes shown under `Recovery codes`. Use `Copy to clipboard` or `Download`. Then click `I saved my codes`.
 
-When 2FA turns on, your other sessions end. This session and your MCP clients stay connected.
+When 2FA turns on, your other sessions and MCP clients end. This session stays signed in.
 
 FlakeRadar shows the recovery codes once, and each code works once. A recovery code ignores case, spaces, and dashes.
 

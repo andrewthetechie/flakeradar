@@ -496,7 +496,7 @@ fn invalid_body(message: &str) -> ApiError {
 async fn admin(
     state: &AppState,
     auth: &Auth,
-    action: &str,
+    action: &'static str,
     target: Option<&str>,
 ) -> Result<(), ApiError> {
     auth.require_admin_session_for(state, action, target).await

@@ -1033,11 +1033,16 @@ async fn every_request_reads_the_users_access_and_scope_again() {
     let link = json!({"test_id": theirs, "number": 7});
     let refused = site.tool(&held.access, "link_issue", link).await;
     assert!(refused.contains("\"isError\":true"), "{refused}");
-    assert_eq!(
-        site.count("audit_events WHERE action = 'issue.link' AND outcome = 'failed' AND client_name = 'Claude Code'")
-            .await,
-        1
+    let entry = format!(
+        "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
+         AND client_name = 'Claude Code' AND repo = 'acme/other' AND target = '{theirs}'"
     );
+    let site_ref = &site;
+    wait_until("the outside-Scope link denial is audited", || {
+        let entry = entry.clone();
+        async move { site_ref.count(&entry).await == 1 }
+    })
+    .await;
 
     site.run(&format!(
         "UPDATE users SET access_level = 'read' WHERE id = {user_id}"

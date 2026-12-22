@@ -22,9 +22,7 @@ use flakeradar_core::auth::{
     AccessLevel, AuditOutcome, Caller, CallerKind, PASSWORD_MAX_BYTES, Scope,
 };
 use flakeradar_db::audit::{self, AuditRecord};
-use flakeradar_db::auth::{
-    self, SESSION_TOTAL_DAYS, random_secret, username_key, validate_username,
-};
+use flakeradar_db::auth::{self, SESSION_TOTAL_DAYS, username_key, validate_username};
 use flakeradar_db::login::{self, Credentials, SignIn, Ticket};
 use flakeradar_db::{DbError, totp as totp_store};
 use sea_orm::TransactionTrait as _;
@@ -468,44 +466,37 @@ pub(crate) async fn sign_in(
             return Ok(refused(BAD_LOGIN, needs_captcha()));
         }
     };
-    if user.totp_enabled {
-        let ticket = random_secret();
-        login::create_ticket(
-            state.pool(),
-            user.user_id,
-            &ticket,
-            &user.password_hash,
-            state.clock().now(),
-        )
-        .await?;
-        // The password was right: its owner should know if it was not them.
-        record(
-            &state,
-            &actor,
-            ip,
-            "login.second_factor_required",
-            AuditOutcome::Ok,
-            json!({}),
-        )
-        .await?;
-        return Ok((
-            [(CACHE_CONTROL, "no-store")],
-            Json(LoginOut::TotpRequired { ticket }),
-        )
-            .into_response());
-    }
-    let secret = login::sign_in(
+    let outcome = login::sign_in(
         state.pool(),
         facts(&user, &client),
         &actor,
         state.clock().now(),
     )
     .await?;
-    let Some(secret) = secret else {
-        return Ok(refused(BAD_LOGIN, false));
-    };
-    state.signin().guard.succeed(username);
-    signed_in(&state, user.user_id, &secret).await
+    match outcome {
+        login::Started::SignedIn(secret) => {
+            state.signin().guard.succeed(username);
+            signed_in(&state, user.user_id, &secret).await
+        }
+        login::Started::SecondStep(ticket) => {
+            // The password was right: its owner should know if it was not them.
+            record(
+                &state,
+                &actor,
+                ip,
+                "login.second_factor_required",
+                AuditOutcome::Ok,
+                json!({}),
+            )
+            .await?;
+            Ok((
+                [(CACHE_CONTROL, "no-store")],
+                Json(LoginOut::TotpRequired { ticket }),
+            )
+                .into_response())
+        }
+        login::Started::Refused => Ok(refused(BAD_LOGIN, false)),
+    }
 }
 
 /// Whether a password attempt must come with a solved captcha.
@@ -569,8 +560,9 @@ impl std::fmt::Debug for SecondStepBody {
 
 /// What the second step offers as proof.
 enum Proof {
-    /// A TOTP code, with the step it matched.
-    Step(Option<i64>),
+    /// A TOTP code: the step and sealed secret it matched, or `None` when it
+    /// matched no confirmed secret.
+    Step(Option<(i64, Vec<u8>)>),
     /// The hash of a recovery code.
     Recovery(String),
 }
@@ -585,23 +577,81 @@ async fn ticket_holder(state: &AppState, ticket: &Ticket) -> RouteResult<Option<
         }))
 }
 
-/// The time step a User's `code` matches, if any.
-///
-/// The outer `None` says their secret is stored and no configured key opens it.
+/// What checking `code` against a User's confirmed secret found.
+enum CodeStep {
+    /// No configured key opens the stored secret.
+    Unreadable,
+    /// No confirmed secret exists, or the code matched none.
+    Unmatched,
+    /// The code matched this step of the stored secret.
+    Matched {
+        /// The time step the code matched.
+        step: i64,
+        /// The sealed secret the code was checked against.
+        ciphertext: Vec<u8>,
+    },
+}
+
+/// The time step a User's `code` matches against their stored secret.
 async fn code_step(
     state: &AppState,
     user_id: i64,
     code: &str,
     unix_seconds: i64,
-) -> RouteResult<Option<Option<i64>>> {
+) -> RouteResult<CodeStep> {
     let Some(sealed) = totp_store::find(state.pool(), user_id)
         .await?
         .filter(|sealed| sealed.confirmed)
     else {
-        return Ok(Some(None));
+        return Ok(CodeStep::Unmatched);
     };
-    Ok(totp::open(&state.settings().totp_keys, &sealed)
-        .map(|secret| totp::matching_step(&secret, code, unix_seconds)))
+    let Some(secret) = totp::open(&state.settings().totp_keys, &sealed) else {
+        return Ok(CodeStep::Unreadable);
+    };
+    Ok(match totp::matching_step(&secret, code, unix_seconds) {
+        Some(step) => CodeStep::Matched {
+            step,
+            ciphertext: sealed.ciphertext,
+        },
+        None => CodeStep::Unmatched,
+    })
+}
+
+/// The proof one second-step body offers, or the response that refuses it.
+async fn second_proof(
+    state: &AppState,
+    actor: &Caller,
+    ip: Option<&str>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    user_id: i64,
+    unix_seconds: i64,
+) -> RouteResult<Result<(Proof, &'static str), Response>> {
+    match (code, recovery_code) {
+        (Some(code), _) => match code_step(state, user_id, &code, unix_seconds).await? {
+            CodeStep::Unreadable => {
+                let detail = json!({ "challenge": "totp", "reason": "key_unreadable" });
+                record(
+                    state,
+                    actor,
+                    ip,
+                    "login.challenge_failed",
+                    AuditOutcome::Failed,
+                    detail,
+                )
+                .await?;
+                Ok(Err(refused(CODES_UNREADABLE, false)))
+            }
+            CodeStep::Matched { step, ciphertext } => {
+                Ok(Ok((Proof::Step(Some((step, ciphertext))), "totp")))
+            }
+            CodeStep::Unmatched => Ok(Ok((Proof::Step(None), "totp"))),
+        },
+        (None, code) => Ok(Ok((
+            Proof::Recovery(totp::recovery_hash(&code.unwrap_or_default())),
+            "recovery_code",
+        ))),
+    }
 }
 
 /// Exchanges a login ticket and a code for a session.
@@ -677,27 +727,19 @@ pub(crate) async fn second_step(
     if let Some(response) = throttle(&state, route, limit, &actor, ip, action).await? {
         return Ok(response);
     }
-    let (proof, method) = match (body.code, body.recovery_code) {
-        (Some(code), _) => {
-            let Some(step) = code_step(&state, user.user_id, &code, now.timestamp()).await? else {
-                let detail = json!({ "challenge": "totp", "reason": "key_unreadable" });
-                record(
-                    &state,
-                    &actor,
-                    ip,
-                    "login.challenge_failed",
-                    AuditOutcome::Failed,
-                    detail,
-                )
-                .await?;
-                return Ok(refused(CODES_UNREADABLE, false));
-            };
-            (Proof::Step(step), "totp")
-        }
-        (None, code) => (
-            Proof::Recovery(totp::recovery_hash(&code.unwrap_or_default())),
-            "recovery_code",
-        ),
+    let (proof, method) = match second_proof(
+        &state,
+        &actor,
+        ip,
+        body.code,
+        body.recovery_code,
+        user.user_id,
+        now.timestamp(),
+    )
+    .await?
+    {
+        Ok(found) => found,
+        Err(response) => return Ok(response),
     };
     let attempt = Exchange {
         ticket_id: ticket.id,
@@ -761,8 +803,8 @@ async fn exchange(
     let had_ticket = proven;
     if proven {
         proven = match &attempt.proof {
-            Proof::Step(Some(step)) => {
-                totp_store::claim_step(&transaction, user.user_id, *step).await?
+            Proof::Step(Some((step, ciphertext))) => {
+                totp_store::claim_step(&transaction, user.user_id, *step, ciphertext).await?
             }
             Proof::Step(None) => false,
             Proof::Recovery(hash) => {
@@ -786,15 +828,16 @@ async fn exchange(
         )
         .await?;
     }
-    let secret = if proven {
-        login::sign_in_on(&transaction, facts(user, client), attempt.actor, now).await?
-    } else {
-        None
-    };
-    if let Some(secret) = secret {
-        transaction.commit().await?;
-        outer.commit().await?;
-        return Ok(Exchanged::SignedIn(secret));
+    if proven {
+        match login::sign_in_on(&transaction, facts(user, client), attempt.actor, now, true).await?
+        {
+            login::Verified::SignedIn(secret) => {
+                transaction.commit().await?;
+                outer.commit().await?;
+                return Ok(Exchanged::SignedIn(secret));
+            }
+            login::Verified::SecondStep | login::Verified::Refused => {}
+        }
     }
     transaction.rollback().await?;
     if by_code && had_ticket && !proven {

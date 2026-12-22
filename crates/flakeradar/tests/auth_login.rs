@@ -1608,7 +1608,7 @@ async fn a_new_password_must_differ_from_the_current_one() {
 }
 
 #[tokio::test]
-async fn enabling_2fa_ends_other_sessions_but_keeps_mcp_grants() {
+async fn enabling_2fa_ends_other_sessions_and_mcp_grants() {
     let public = flakeradar_test_support::MCP_PUBLIC_URL;
     let site = site(&[
         ("FLAKERADAR_ENCRYPTION_KEY", KEY_A),
@@ -1675,9 +1675,17 @@ async fn enabling_2fa_ends_other_sessions_but_keeps_mcp_grants() {
     .await;
     assert_eq!(
         mcp.status,
-        StatusCode::OK,
-        "the MCP grant stays: {}",
+        StatusCode::UNAUTHORIZED,
+        "the MCP grant ends: {}",
         mcp.text()
+    );
+    assert_eq!(
+        site.count(
+            "audit_events WHERE action = 'totp.enable' \
+             AND detail->>'mcp_grants_ended' = '1'"
+        )
+        .await,
+        1
     );
 }
 
@@ -1844,6 +1852,82 @@ async fn a_change_that_overtakes_a_sign_in_refuses_it() {
     let reply = overtaken(&site, password, site.login("bea", PASSWORD)).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "new password");
     assert_eq!(site.count("sessions").await, 1, "none for bea");
+}
+
+#[tokio::test]
+async fn a_2fa_confirmation_that_overtakes_a_password_sign_in_asks_for_the_second_step() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let start = site
+        .post(
+            "/api/account/totp/start",
+            Some(&cookie),
+            json!({"current_password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let secret = text_of(&start.json(), "secret");
+
+    // The held transaction takes the users row lock and confirms the pending
+    // secret, as another request can while this sign-in waits for the lock.
+    let confirm = "WITH locked AS (SELECT id FROM users WHERE username_key = 'ada' FOR UPDATE) \
+         UPDATE user_totp SET confirmed_at = now() FROM locked \
+         WHERE user_totp.user_id = locked.id";
+    let reply = overtaken(&site, confirm, site.login("ada", PASSWORD)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["status"], "totp_required");
+    assert!(reply.header("set-cookie").is_none(), "no session yet");
+    assert_eq!(
+        site.count("sessions").await,
+        1,
+        "the password step made no session"
+    );
+    assert_eq!(
+        site.count("audit_events WHERE action = 'login' AND outcome = 'failed'")
+            .await,
+        0,
+        "no failed password was counted"
+    );
+    assert_eq!(
+        site.count(
+            "audit_events WHERE action = 'login.second_factor_required' \
+             AND outcome = 'ok' AND caller_name = 'ada'"
+        )
+        .await,
+        1
+    );
+
+    let ticket = text_of(&reply.json(), "ticket");
+    let second = site
+        .second(json!({"ticket": ticket, "code": site.code(&secret)}))
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(site.count("sessions").await, 2, "the second step made one");
+}
+
+#[tokio::test]
+async fn a_code_checked_against_a_replaced_secret_makes_no_session() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let (secret, _) = site.enroll(&cookie).await;
+    let ticket = site.ticket("ada").await;
+
+    // The code is checked against the old secret, then the held transaction
+    // replaces the secret before the second step can take the users row lock.
+    let change = "WITH locked AS (SELECT id FROM users WHERE username_key = 'ada' FOR UPDATE) \
+         UPDATE user_totp SET ciphertext = '\\x00'::bytea FROM locked \
+         WHERE user_totp.user_id = locked.id";
+    let second = site.second(json!({"ticket": ticket, "code": site.code(&secret)}));
+    let reply = overtaken(&site, change, second).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], "Invalid code");
+    assert_eq!(
+        site.count("sessions").await,
+        1,
+        "only the session that enrolled"
+    );
 }
 
 #[tokio::test]

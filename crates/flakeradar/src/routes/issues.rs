@@ -12,7 +12,8 @@ use axum::extract::State;
 use axum::routing::put;
 use flakeradar_core::dto::lax_bool;
 use flakeradar_core::{dto::IssueLinkIn, dto::JobOut, dto::TestOut, model::EntityKind};
-use flakeradar_db::issue_links::{self, LinkedOut};
+use flakeradar_db::audit::Target;
+use flakeradar_db::issue_links::{self, IssueLinkError, LinkError, LinkedOut};
 
 use serde::Deserialize;
 
@@ -105,7 +106,7 @@ async fn write_link(
 ) -> RouteResult<Json<LinkedOut>> {
     auth.require_write_level_for(state, "issue.link", None, Some(&id.to_string()))
         .await?;
-    let out = issue_links::link_issue(
+    let out = match issue_links::link_issue(
         state.pool(),
         &auth.caller.scope,
         &auth.caller,
@@ -117,7 +118,22 @@ async fn write_link(
         replace.unwrap_or(false),
         &state.reads(),
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(LinkError::Refused(IssueLinkError::NotFound(detail))) => {
+            crate::refusals::deny_miss_on(
+                state,
+                &auth.caller,
+                auth.client_ip.as_deref(),
+                "issue.link",
+                Target::from(kind),
+                id,
+            );
+            return Err(crate::error::RouteError::NotFound(detail));
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok(Json(out))
 }
 
@@ -158,7 +174,7 @@ async fn clear_link(
 ) -> RouteResult<Json<LinkedOut>> {
     auth.require_write_level_for(state, "issue.unlink", None, Some(&id.to_string()))
         .await?;
-    let out = issue_links::unlink_issue(
+    let out = match issue_links::unlink_issue(
         state.pool(),
         &auth.caller.scope,
         &auth.caller,
@@ -167,7 +183,22 @@ async fn clear_link(
         id,
         &state.reads(),
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(LinkError::Refused(IssueLinkError::NotFound(detail))) => {
+            crate::refusals::deny_miss_on(
+                state,
+                &auth.caller,
+                auth.client_ip.as_deref(),
+                "issue.unlink",
+                Target::from(kind),
+                id,
+            );
+            return Err(crate::error::RouteError::NotFound(detail));
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok(Json(out))
 }
 
