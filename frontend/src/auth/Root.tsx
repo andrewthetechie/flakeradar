@@ -14,6 +14,7 @@ import { ThemeToggle } from "../components/ThemeToggle";
 import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me } from "./api";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
+import { AuthorizePage } from "./AuthorizePage";
 import { AuditPage } from "./admin/AuditPage";
 import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
@@ -151,6 +152,10 @@ export default function Root() {
 
   const page = (() => {
     switch (location.path) {
+      case "/oauth/authorize":
+        // The MCP approval page: the decision card, centered, with the
+        // provider above it.
+        return <AuthorizePage />;
       case "/account":
         return <AccountPage />;
       case "/admin/users":
