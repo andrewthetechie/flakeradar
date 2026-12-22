@@ -1,6 +1,6 @@
 # Upgrading to 0.5
 
-Version 0.5 makes every request need a credential. `FLAKERADAR_API_TOKEN` and `FLAKERADAR_ALLOW_INSECURE` no longer exist. MCP clients sign in through OAuth. An install that starts 0.5 with no User refuses protected requests until you create an admin. Follow the order below.
+Version 0.5 makes every request for Repo data need a credential. `FLAKERADAR_API_TOKEN` and `FLAKERADAR_ALLOW_INSECURE` no longer exist. MCP clients sign in through OAuth. An install that starts 0.5 with no User refuses protected requests until you create an admin. Follow the order below.
 
 All commands assume Docker Compose from this repository's root, with the `.env` from the previous install. The upgrade keeps the database: every Report, Test, Job and Repo survives.
 
@@ -22,7 +22,7 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
 
    Variable names in the CI configs do not change. `FLAKERADAR_TOKEN`, `FR_TOKEN`, and similar names keep their names. You change only the secret value.
 
-3. Decide the public HTTPS origin. MCP sign-in needs `FLAKERADAR_PUBLIC_URL` set to an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. If the install is reachable beyond loopback, arrange TLS on the proxy now. Note the proxy IP address or CIDR for `FLAKERADAR_TRUSTED_PROXIES`.
+3. Decide the public HTTPS origin. MCP sign-in needs `FLAKERADAR_PUBLIC_URL` set to an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. If the install is reachable beyond loopback, arrange TLS on the proxy now. Note the proxy IP address or CIDR for `FLAKERADAR_TRUSTED_PROXIES`. For Docker Compose with a proxy on the host, the peer is the Compose bridge gateway. That gateway is `172.18.0.1` on a host with only the default Docker network.
 
 4. Decide on 2FA, which is optional per User. Generate the encryption key now if Users should enroll after the upgrade:
 

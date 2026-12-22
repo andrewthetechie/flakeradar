@@ -96,7 +96,7 @@ After 20 wrong authenticator codes for one User in 24 hours, the server checks n
 
 The other sessions, wrong recovery codes, and sign-in steps do not share a limit with the sign-in password.
 
-A `TRUSTED_PROXIES` value controls which client address these limits and the Audit log see. The server reads the `X-Forwarded-For` header only when the TCP peer is an IP address or CIDR in `TRUSTED_PROXIES`. It reads the header from right to left, skips entries in `TRUSTED_PROXIES`, and uses the first other address. When an entry does not parse, the scan stops and the server keeps the peer address. The server does not read the `Forwarded` header.
+A `FLAKERADAR_TRUSTED_PROXIES` value controls which client address these limits and the Audit log see. The server reads the `X-Forwarded-For` header only when the TCP peer is an IP address or CIDR in `FLAKERADAR_TRUSTED_PROXIES`. It reads the header from right to left, skips entries in `FLAKERADAR_TRUSTED_PROXIES`, and uses the first other address. When an entry does not parse, the scan stops and the server keeps the peer address. The server does not read the `Forwarded` header.
 
 ## Two-factor authentication
 
@@ -129,7 +129,7 @@ One entry holds these fields. The CSV export uses the same field names.
 | `repo` | Repo name, when the action names one |
 | `target` | Target id or name, such as a Test id or a User id |
 | `outcome` | `ok`, `denied`, or `failed` |
-| `ip` | Client address after the `TRUSTED_PROXIES` rule |
+| `ip` | Client address after the `FLAKERADAR_TRUSTED_PROXIES` rule |
 | `detail` | Extra JSON facts, such as a refusal reason |
 
 No entry holds a password, authenticator code, recovery code, token secret, session cookie, or database URL.
@@ -158,7 +158,7 @@ Common actions:
 
 Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies lack `Secure` and the `__Host-` name. The captcha stays off, and MCP sign-in answers `404`. Set the variable to the public HTTPS origin.
 
-`FLAKERADAR_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDR ranges. A forwarded address in `X-Forwarded-For` counts only when the peer is in this list. In Docker Compose with the proxy on the host, the server sees the Compose bridge gateway as the peer. On a host with only Docker's default bridge network that gateway is `172.18.0.1`. Confirm the value with `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
+`FLAKERADAR_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDR ranges. A forwarded address in `X-Forwarded-For` counts only when the peer is in this list. In Docker Compose with the proxy on the host, the server sees the Compose bridge gateway as the peer. On a host with only Docker's default bridge network that gateway is `172.18.0.1`. Read the gateway with `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
 
 When `FLAKERADAR_TRUSTED_PROXIES` is missing or names the wrong peer, the server ignores `X-Forwarded-For` and treats every client as the proxy. All clients then share one login limit and one Audit log `ip`. Repeated failures from one client can then make every sign-in answer `429` or ask for a captcha. A list that names a client address also makes the server trust that client's `X-Forwarded-For`.
 

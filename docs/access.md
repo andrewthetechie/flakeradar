@@ -93,7 +93,7 @@ Use a database URL that the container can reach. `-i` keeps standard input open 
 
 ### Scripted bootstrap
 
-`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password. Name the Access level with `--access read` or `--access write`, and the Scope with `--all-repos` or one or more `--repo OWNER/NAME`. The token expires after 365 days unless `--token-expires DAYS` or `--token-expires never` sets another term.
+`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password. Name the Access level with `--access read` or `--access write`. Name the Scope with `--all-repos` or one or more `--repo OWNER/NAME`. The token expires after 365 days unless `--token-expires DAYS` or `--token-expires never` sets another term.
 
 With `--admin-password-file FILE`, the script reads FILE when it exists. When FILE does not exist, the script generates a password, writes it to FILE with mode 0600, and refuses to overwrite an existing file. Without the option, the file is `flakeradar-admin-password.txt` in the current directory, and the script uses or creates it in the same way. `.gitignore` excludes that name. The script names the file on standard error.
 
@@ -247,16 +247,14 @@ Create the token with the narrowest `Access level` and `Scope` that works. Click
 2. Choose how long the old secret stays valid under `Old secret stays valid for`: `No overlap`, `1 hour`, `24 hours` (the default), or `7 days`.
 3. Click `Rotate`. Copy the new secret shown once and store it in the CI system before the old secret expires.
 
-The token keeps both secrets during the overlap. The `Secrets` column lists each secret with its last four characters, its `valid until` time, and its `used` time. The old secret stops working at its `valid until` time or at revocation.
+The token keeps both secrets during the overlap. Each token row shows its `token #N`. Each secret in the `Secrets` column shows its `secret #N`, its last four characters, its `valid until` time, and its `used` time. The old secret stops working at its `valid until` time or at revocation.
 
 ### Find out who still uses the old secret
 
-1. On `/admin/tokens`, look at the `Secrets` cell of the rotated token. The old secret shows its `valid until` time and its last `used` time.
-2. Open `/admin/audit` and set `Caller kind` to `api_token`. Set `Repo` and `Action` to narrow the rows, for example Repo `acme/app` and Action `report.upload`.
-3. Look at the `Caller` column. It shows the token name and `secret #N`. Rows with the old secret id show that the old secret still sends requests. The `Client` and `IP` columns show where they come from.
+1. On `/admin/tokens`, look at the token row and its `Secrets` cell. Note the token's `token #N` and the old secret's `secret #N`. The old secret shows its `valid until` time and its last `used` time.
+2. Open `/admin/audit` and set `Caller kind` to `api_token` and `Caller id` to `N`. Set `Repo` and `Action` to narrow the rows, for example Repo `acme/app` and Action `report.upload`.
+3. Look at the `Caller` column. It shows the token name and `secret #N`. Rows with the old `secret #N` show that the old secret still sends requests. The `Client` and `IP` columns show where they come from.
 4. Replace that CI system's secret with the new `flkr_…` value, then check again. When the old secret's `used` time stops changing and its `valid until` time passes, the rotation is complete.
-
-If you know the token id, also set `Caller id` to that number. The API returns the token id on `/api/admin/tokens`.
 
 ### Revoke a token
 
@@ -280,9 +278,9 @@ FlakeRadar records no password, code, token secret, or cookie. It writes the ent
 
 ### Example: find the use of a token
 
-1. Open `/admin/audit` and stay on `Actions`.
-2. Set `Caller kind` to `api_token`.
-3. Optionally set `Repo` to `acme/app`, `Action` to `report.upload`, and the `From` and `To` dates.
+1. On `/admin/tokens`, note the token's `token #N` and the `secret #N` it used.
+2. Open `/admin/audit` and stay on `Actions`.
+3. Set `Caller kind` to `api_token` and `Caller id` to `N`. Optionally set `Repo` to `acme/app`, `Action` to `report.upload`, and the `From` and `To` dates.
 4. Read the rows. The `Caller` column names the token and `secret #N`. `Target` holds the Report id, `Outcome` shows `ok` or `denied`, and `IP` shows the source address.
 5. Repeat on the `Reads` tab to see how many read calls that token made for each Repo and action, per day.
 6. Click `Download CSV` for every matching row with all fields.

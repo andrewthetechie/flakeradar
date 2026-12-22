@@ -57,13 +57,13 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 ## Two-factor key
 
-Without `TOTP_KEY`, users cannot turn on 2FA. A user who has 2FA on is always
-asked for the second step, also when the key is missing or wrong.
+Without `FLAKERADAR_TOTP_KEY`, users cannot turn on 2FA. A user who has 2FA on
+is always asked for the second step, also when the key is missing or wrong.
 
-To change the key, set the new one as `TOTP_KEY` and the old one as
-`TOTP_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret again at
-start-up, so nobody enrolls again. After that start you can remove
-`TOTP_KEY_PREVIOUS`.
+To change the key, set the new one as `FLAKERADAR_TOTP_KEY` and the old one as
+`FLAKERADAR_TOTP_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret
+again at start-up, so nobody enrolls again. After that start,
+`FLAKERADAR_TOTP_KEY_PREVIOUS` is no longer needed.
 
 With more than one server, do not remove the old key after a rolling restart. A
 server that still has only the old key can turn on 2FA with it after the other
@@ -72,7 +72,7 @@ servers have encrypted the secrets again. Do these steps:
 1. Restart all servers with both keys.
 2. When no server with only the old key runs, restart all servers one more time
    with both keys.
-3. Remove `TOTP_KEY_PREVIOUS`, then restart.
+3. Remove `FLAKERADAR_TOTP_KEY_PREVIOUS`, then restart.
 
 If FlakeRadar cannot read stored secrets, it logs an error with the number of
 users, shows admins a warning and sets the
@@ -92,8 +92,8 @@ is limited by address too.
 No limit for a username alone blocks anyone, so one client cannot lock another
 out. After 3 failures for a username or an address, a login also needs a
 proof-of-work captcha. The captcha needs HTTPS, so it is used only when
-`PUBLIC_URL` starts with `https://`. On plain HTTP the address limits are the
-only limits, and guesses from many addresses add up.
+`FLAKERADAR_PUBLIC_URL` starts with `https://`. On plain HTTP the address
+limits are the only limits, and guesses from many addresses add up.
 
 After 20 wrong authenticator codes for one user in 24 hours, FlakeRadar checks
 no more codes for that user until the window passes. A recovery code still

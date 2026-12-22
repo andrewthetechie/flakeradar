@@ -28,10 +28,10 @@ The bare binary binds `127.0.0.1:8000`. Set `FLAKERADAR_HOST` and
 is HTTPS, and MCP clients cannot sign in without it. Behind a proxy, also set
 `FLAKERADAR_TRUSTED_PROXIES` so rate limits and Audit entries see the real
 client addresses. In Docker Compose with a proxy on the host, that peer is the
-Compose bridge gateway: `172.18.0.1` on a host with only the default Docker
-network. Without the right value, all clients share one login limit and one
-Audit log `ip`, so one client can make every sign-in answer `429` or ask for a
-captcha ([HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp)).
+Compose bridge gateway. On a host with only the default Docker network, the
+gateway is `172.18.0.1`. Without the right value, all clients share one login
+limit and one Audit log `ip`. One client can then make every sign-in answer
+`429` or ask for a captcha ([HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp)).
 
 ## Docker Compose
 

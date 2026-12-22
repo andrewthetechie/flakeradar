@@ -131,7 +131,7 @@ completed when it posts the comment. The next maintenance sync then clears the
 link as usual, and a later flake can open a new issue. See
 [Duplicate issues](#duplicate-issues).
 
-With `PUBLIC_URL` set, the comment also has a link to that test or job in the
+With `FLAKERADAR_PUBLIC_URL` set, the comment has a link to that test or job in the
 dashboard. Leave it empty to post only the sentence.
 
 ## Issues filed elsewhere

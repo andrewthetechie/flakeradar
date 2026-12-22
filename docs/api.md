@@ -209,6 +209,20 @@ delete tool. Deleting data is an admin task.
 | `GET /api/health/ready` | open | Readiness. `200` with `{database, processor_leader, pending_reports, oldest_pending_age_seconds}` when `SELECT 1` succeeds. `503` with `{"database": false}` when the database is not available. A missing report processor leader shows in the body, not as `503`. |
 | `GET /metrics` | `read`, Scope all Repos | Prometheus gauges for the report queue, processor leadership, test and job tiers, and the last processed report. See [Monitoring](monitoring.md). |
 
+## OAuth (MCP sign-in)
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /.well-known/oauth-protected-resource` | open | Protected Resource Metadata for `/mcp/`. The `/mcp` suffix form also answers. |
+| `GET /.well-known/oauth-authorization-server` | open | Authorization Server Metadata for the issuer. |
+| `POST /oauth/register` | open | Dynamic Client Registration for a public client. Rate limited. |
+| `POST /oauth/token` | open | Exchange an authorization code with PKCE, or rotate a refresh token. Form encoded. |
+| `POST /oauth/revoke` | open | Revoke an OAuth access or refresh token. Form encoded. |
+| `GET /api/oauth/authorize` | User session | Read one authorization request for the approval page. The page shows its `400` detail and never redirects. |
+| `POST /api/oauth/authorize` | User session | Approve or deny the request. The answer carries `{redirect_to}`. |
+
+These endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. See [MCP server for agents](mcp.md).
+
 ## MCP
 
 | Endpoint | Auth | Purpose |
