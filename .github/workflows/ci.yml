@@ -383,7 +383,7 @@ jobs:
             --binary "$RUNNER_TEMP/bin/flakeradar" \
             --database-url "$FLAKERADAR_DATABASE_URL" \
             --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
-            --token-name ci --access write)
+            --token-name ci --access write --all-repos)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
           curl -fsS http://127.0.0.1:8000/api/health/ready
@@ -506,7 +506,7 @@ jobs:
             --binary "$RUNNER_TEMP/bin/flakeradar" \
             --database-url "$FLAKERADAR_DATABASE_URL" \
             --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
-            --token-name ci --access write)
+            --token-name ci --access write --all-repos)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
           curl -fsS http://127.0.0.1:8000/api/health/ready
@@ -644,7 +644,7 @@ jobs:
             --binary "$RUNNER_TEMP/bin/flakeradar" \
             --database-url "$FLAKERADAR_DATABASE_URL" \
             --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
-            --token-name ci --access write)
+            --token-name ci --access write --all-repos)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
           curl -fsS "$FLAKERADAR_URL/api/health/ready"

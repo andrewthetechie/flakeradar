@@ -13,6 +13,8 @@
 #   - a normal CLI response with must_change_password false signs in once
 #   - container mode uses a command prefix that ends in /flakeradar
 #   - the token mint carries the cookie, the Origin, name, access and Repos
+#   - the token expires after 365 days by default, and accepts another term or never
+#   - --access and a Scope (--all-repos or --repo) must be given explicitly
 #   - a dead install fails clearly
 #
 # Needs bash, curl, jq, python3 (the stub's standard-library server) and the
@@ -198,7 +200,7 @@ out="$(
   cd "$default_cwd" || exit 1
   "$script" --base-url "$base_url" --binary "$fakebin" \
     --database-url "postgresql://localhost/fr-test" \
-    --admin-user "force-admin" --token-name "ci" --access write \
+    --admin-user "force-admin" --token-name "ci" --access write --all-repos \
     2>"$work/err-default.log"
 )"
 code=$?
@@ -280,6 +282,10 @@ token_body="$(cat "$work/token-body.json" 2>/dev/null || echo "{}")"
 check "the token name" "ci" "$(printf '%s' "$token_body" | jq -r .name)"
 check "the token access" "write" "$(printf '%s' "$token_body" | jq -r .access_level)"
 check "the token scope" "true" "$(printf '%s' "$token_body" | jq -r .all_repos)"
+check "the token repos are empty for all-repos" "[]" "$(printf '%s' "$token_body" | jq -c .repos)"
+expires_at="$(printf '%s' "$token_body" | jq -r .expires_at)"
+expiry_days="$(jq -rn --arg at "$expires_at" '(($at | fromdateiso8601) - now) / 86400 | round')"
+check "the default token expiry is 365 days" "365" "$expiry_days"
 
 # --- 2. Container mode with an existing password file and no forced change ----
 existing_file="$work/existing-admin-password.txt"
@@ -289,7 +295,7 @@ cp "$existing_file" "$work/existing-before.txt"
 out2="$("$script" --base-url "$base_url" \
   --container-cmd "$fakecontainer compose exec -T flakeradar /flakeradar" \
   --admin-user "container-admin" --token-name "smoke" --access read \
-  --repo "demo/shop" --repo "demo/other" \
+  --repo "demo/shop" --repo "demo/other" --token-expires 30 \
   --admin-password-file "$existing_file" 2>"$work/err-container.log")"
 code2=$?
 check "container mode exits 0" "0" "$code2"
@@ -317,6 +323,9 @@ check "only the forced case changed a password" "1" \
 body2="$(cat "$work/token-body.json")"
 check "the scoped repos" '["demo/shop","demo/other"]' "$(printf '%s' "$body2" | jq -c .repos)"
 check "the scoped access" "read" "$(printf '%s' "$body2" | jq -r .access_level)"
+body2_expiry="$(printf '%s' "$body2" | jq -r .expires_at)"
+body2_days="$(jq -rn --arg at "$body2_expiry" '(($at | fromdateiso8601) - now) / 86400 | round')"
+check "the chosen token expiry is 30 days" "30" "$body2_days"
 if grep -qF "Existing-Pass-1!" "$work/err-container.log" "$work/container-argv.log" "$work/requests.log"; then
   fail "the existing password leaked to stderr, container argv or requests"
 else
@@ -326,7 +335,7 @@ fi
 # A prefix without /flakeradar fails, as docker exec would in the image.
 wrong_file="$work/wrong-prefix-password.txt"
 "$script" --base-url "$base_url" --container-cmd "$fakecontainer compose exec -T flakeradar" \
-  --admin-user "wrong-prefix-admin" --admin-password-file "$wrong_file" \
+  --access write --all-repos --admin-user "wrong-prefix-admin" --admin-password-file "$wrong_file" \
   >/dev/null 2>"$work/err-wrong-prefix.log"
 wrong_code=$?
 if [ "$wrong_code" -ne 0 ]; then
@@ -346,7 +355,8 @@ mkdir -p "$generated_dir"
 generated_file="$generated_dir/admin-password.txt"
 out3="$("$script" --base-url "$base_url" --binary "$fakebin" \
   --database-url "postgresql://localhost/fr-test" \
-  --admin-user "file-admin" --token-name "first" --access write \
+  --admin-user "file-admin" --token-name "first" --access write --all-repos \
+  --token-expires never \
   --admin-password-file "$generated_file" 2>"$work/err-file.log")"
 code3=$?
 check "explicit file mode exits 0" "0" "$code3"
@@ -372,6 +382,33 @@ check "explicit file mode signs in once with no forced change" "1" \
   "$(grep -c 'POST /api/auth/login.*user=file-admin' "$work/requests.log")"
 check "the explicit file token name" "first" "$(printf '%s' "$body3" | jq -r .name)"
 check "the explicit file token access" "write" "$(printf '%s' "$body3" | jq -r .access_level)"
+check "a never-expiring token sends null" "null" "$(printf '%s' "$body3" | jq -c .expires_at)"
+
+# Options without a default fail before the server is touched.
+for case_args in \
+  "--all-repos:--access read|write is required" \
+  "--access write:--all-repos or --repo OWNER/NAME is required" \
+  "--access write --all-repos --repo demo/shop:give either --all-repos or --repo, not both" \
+  "--access write --all-repos --token-expires 0:--token-expires must be a positive number of days or never"; do
+  case_opts="${case_args%%:*}"
+  expected_text="${case_args#*:}"
+  # shellcheck disable=SC2086
+  "$script" --base-url "$base_url" --binary "$fakebin" \
+    --database-url "postgresql://localhost/fr-test" --admin-user "missing-admin" \
+    --admin-password-file "$work/missing-password.txt" $case_opts \
+    >/dev/null 2>"$work/err-missing.log"
+  missing_code=$?
+  if [ "$missing_code" -ne 0 ]; then
+    pass "a missing or invalid token option fails ($case_opts)"
+  else
+    fail "a missing or invalid token option succeeded ($case_opts)"
+  fi
+  if grep -qF -- "$expected_text" "$work/err-missing.log"; then
+    pass "the error names the required token option ($case_opts)"
+  else
+    fail "the error does not name the required token option ($case_opts)"
+  fi
+done
 
 if grep -qx 'flakeradar-admin-password.txt' "$repo_root/.gitignore"; then
   pass ".gitignore names the default admin password file"
@@ -381,7 +418,7 @@ fi
 
 # --- 4. A dead install fails clearly, quickly ---------------------------------
 "$script" --base-url "http://127.0.0.1:1" --container-cmd "$fakecontainer x" \
-  --admin-user nobody --ready-timeout 2 --admin-password-file "$work/dead-password.txt" \
+  --access write --all-repos --admin-user nobody --ready-timeout 2 --admin-password-file "$work/dead-password.txt" \
   >/dev/null 2>"$work/fail.log"
 code4=$?
 if [ "$code4" -ne 0 ]; then pass "a dead install exits non-zero"; else fail "a dead install exited 0"; fi

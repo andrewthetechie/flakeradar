@@ -125,7 +125,7 @@ note "ready: $ready"
 secret="$("$script_dir/bootstrap-auth.sh" --base-url "$base_url" \
   --binary "$binary" --database-url "$database_url" \
   --admin-password-file "$workdir/admin-password.txt" \
-  --token-name smoke --access write)" || died "bootstrap-auth.sh failed"
+  --token-name smoke --access write --all-repos)" || died "bootstrap-auth.sh failed"
 [ -n "$secret" ] || died "bootstrap-auth.sh returned no token secret"
 note "authentication bootstrapped (admin created, token minted)"
 

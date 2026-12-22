@@ -93,7 +93,7 @@ Use a database URL that the container can reach. `-i` keeps standard input open 
 
 ### Scripted bootstrap
 
-`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password.
+`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password. Name the Access level with `--access read` or `--access write`, and the Scope with `--all-repos` or one or more `--repo OWNER/NAME`. The token expires after 365 days unless `--token-expires DAYS` or `--token-expires never` sets another term.
 
 With `--admin-password-file FILE`, the script reads FILE when it exists. When FILE does not exist, the script generates a password, writes it to FILE with mode 0600, and refuses to overwrite an existing file. Without the option, the file is `flakeradar-admin-password.txt` in the current directory, and the script uses or creates it in the same way. `.gitignore` excludes that name. The script names the file on standard error.
 

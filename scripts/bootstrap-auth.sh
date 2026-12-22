@@ -4,6 +4,10 @@
 # one API token. Print only the token secret on standard output, so a caller
 # can do:  secret="$(scripts/bootstrap-auth.sh ...)"
 #
+# The API token needs an explicit --access level and a Scope: either --all-repos
+# or one or more --repo Repo names. The token expires after 365 days unless
+# --token-expires gives another number of days or never.
+#
 # The admin password does not appear on standard output, standard error, or in
 # process arguments. If --admin-password-file names an existing file, the script
 # uses that password. Otherwise it generates a password, writes it to the file
@@ -17,13 +21,14 @@
 #
 #   # A local build: starts the binary on 127.0.0.1:8000 and leaves it running.
 #   scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
-#     --binary ./target/release/flakeradar
+#     --binary ./target/release/flakeradar --access write --all-repos
 #
 #   # A compose install that is already up. The container image has no shell and
 #   # its entrypoint is /flakeradar. `exec` does not apply the entrypoint, so the
 #   # command prefix must end in /flakeradar:
 #   scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
 #     --container-cmd "docker compose exec -T flakeradar /flakeradar" \
+#     --access write --all-repos \
 #     --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt"
 #
 # Request bodies go to curl over standard input. Standard output carries exactly
@@ -38,8 +43,9 @@ set -euo pipefail
 usage() {
   cat >&2 <<'USAGE'
 usage: scripts/bootstrap-auth.sh --base-url URL (--binary PATH | --container-cmd CMD)
+                    --access read|write (--all-repos | --repo OWNER/NAME...)
                     [--database-url URL] [--admin-user NAME] [--token-name NAME]
-                    [--access read|write] [--all-repos] [--repo OWNER/NAME]...
+                    [--token-expires DAYS|never]
                     [--admin-password-file FILE]
                     [--pidfile PATH] [--ready-timeout SECONDS]
 
@@ -57,11 +63,13 @@ usage: scripts/bootstrap-auth.sh --base-url URL (--binary PATH | --container-cmd
   --database-url URL    Binary mode's database (default $FLAKERADAR_DATABASE_URL).
   --admin-user NAME     Admin username to create and sign in as (default: admin).
   --token-name NAME     The API token's name (default: bootstrap).
-  --access LEVEL        The API token's access level: read or write (default: write).
-  --all-repos           The token covers every Repo (default).
-  --repo OWNER/NAME     Scope the token to one Repo. The option is repeatable
-                        and implies a scoped token. --all-repos wins when both
-                        are given.
+  --access LEVEL        The API token's access level: read or write. Required.
+  --all-repos           The token covers every Repo. Give this or at least one
+                        --repo, not both.
+  --repo OWNER/NAME     Scope the token to one Repo. The option is repeatable.
+                        Give this or --all-repos, not both.
+  --token-expires DAYS|never
+                        Days until the token expires, or never (default: 365).
   --admin-password-file FILE
                         Read the admin password from FILE when it exists.
                         Otherwise generate a password and write it to FILE with
@@ -77,7 +85,8 @@ Example (CI):
   secret=$(scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
              --binary "$RUNNER_TEMP/bin/flakeradar" \
              --database-url "$FLAKERADAR_DATABASE_URL" \
-             --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt")
+             --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
+             --access read --all-repos)
   echo "::add-mask::$secret"
 USAGE
 }
@@ -99,9 +108,11 @@ container_cmd=""
 database_url="${FLAKERADAR_DATABASE_URL:-}"
 admin_user="admin"
 token_name="bootstrap"
-access="write"
-all_repos=true
+access=""
+all_repos=false
+scope_named=false
 repos=""
+token_expires="365"
 pidfile=""
 ready_timeout=120
 admin_password_file="flakeradar-admin-password.txt"
@@ -116,12 +127,13 @@ while [ "$#" -gt 0 ]; do
     --token-name) token_name="$2"; shift 2 ;;
     --admin-password-file) admin_password_file="$2"; shift 2 ;;
     --access) access="$2"; shift 2 ;;
-    --all-repos) all_repos=true; shift ;;
+    --all-repos) all_repos=true; scope_named=true; shift ;;
     --repo)
       if [ -n "$repos" ]; then repos="$repos,$2"; else repos="$2"; fi
-      all_repos=false
+      scope_named=true
       shift 2
       ;;
+    --token-expires) token_expires="$2"; shift 2 ;;
     --pidfile) pidfile="$2"; shift 2 ;;
     --ready-timeout) ready_timeout="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -131,13 +143,33 @@ done
 
 [ -n "$base_url" ] || fail "--base-url is required"
 [ -n "$admin_password_file" ] || fail "--admin-password-file needs a path"
+for tool in curl jq; do
+  command -v "$tool" >/dev/null 2>&1 || fail "$tool is required but not installed"
+done
 case "$base_url" in
   http://127.0.0.1:* | http://localhost:* | https://*) ;;
   *) fail "--base-url must be an http://127.0.0.1, http://localhost or https:// URL" ;;
 esac
 case "$access" in
   read | write) ;;
+  "") fail "--access read|write is required" ;;
   *) fail "--access must be read or write" ;;
+esac
+[ "$scope_named" = true ] || fail "--all-repos or --repo OWNER/NAME is required"
+if [ "$all_repos" = true ] && [ -n "$repos" ]; then
+  fail "give either --all-repos or --repo, not both"
+fi
+if [ "$all_repos" = false ] && [ -z "$repos" ]; then
+  fail "a scoped token needs at least one --repo"
+fi
+case "$token_expires" in
+  never) expires_at="never" ;;
+  *[!0-9]* | '') fail "--token-expires must be a positive number of days or never" ;;
+  *)
+    [ "$token_expires" -gt 0 ] || fail "--token-expires must be a positive number of days or never"
+    expires_at="$(jq -rn --argjson days "$token_expires" '(now + ($days * 86400)) | todateiso8601')" \
+      || fail "could not compute the token expiry"
+    ;;
 esac
 if [ -z "$binary" ] && [ -z "$container_cmd" ]; then
   fail "one of --binary or --container-cmd is required"
@@ -145,10 +177,6 @@ fi
 if [ -n "$binary" ] && [ -n "$container_cmd" ]; then
   fail "--binary and --container-cmd are mutually exclusive"
 fi
-
-for tool in curl jq; do
-  command -v "$tool" >/dev/null 2>&1 || fail "$tool is required but not installed"
-done
 
 # The Origin the server compares cookie writes against (contract: a cookie
 # write needs a matching Origin).
@@ -335,13 +363,18 @@ fi
 
 # --- Mint the API token ---------------------------------------------------------
 
-repos_json="$(printf '%s' "$repos" | awk -v RS=, '{ if (NR > 1) printf ","; printf "\042%s\042", $0 }')"
-token_body="$(printf '{"name":"%s","access_level":"%s","all_repos":%s,"repos":[%s],"expires_at":null}' \
-  "$token_name" "$access" "$all_repos" "$repos_json")"
-
-if [ "$all_repos" = "false" ] && [ -z "$repos" ]; then
-  fail "a scoped token needs at least one --repo"
-fi
+# --access and the Scope are required above, so the body cannot omit them.
+# An explicit --token-expires becomes an RFC 3339 instant; never becomes null.
+token_body="$(jq -cn \
+  --arg name "$token_name" \
+  --arg level "$access" \
+  --argjson all_repos "$all_repos" \
+  --arg repos "$repos" \
+  --arg expires_at "$expires_at" \
+  '{name: $name, access_level: $level, all_repos: $all_repos,
+    repos: ($repos | split(",") | map(select(length > 0))),
+    expires_at: (if $expires_at == "never" then null else $expires_at end)}')" \
+  || fail "could not build the token request"
 
 mint() {
   printf '%s' "$token_body" |
