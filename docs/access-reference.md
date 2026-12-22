@@ -122,7 +122,7 @@ To restore unreadable secrets, set `FLAKERADAR_TOTP_KEY` back to their key, or s
 
 Every response carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Every HTML page carries `X-Frame-Options: DENY` and a `Content-Security-Policy` that forbids framing.
 
-The policy of the web UI allows scripts, styles, workers, and connections from this instance. The API documentation page at `/docs` has a wider policy, because its renderer needs inline scripts and `eval`. That page also loads one logo image from `cdn.redoc.ly`.
+The policy of the web UI allows scripts, styles, fonts, and connections from this instance. It also allows inline styles, plus images and workers from `blob:` and images from `data:`. One inline script, which sets the theme, is allowed by its hash. The API documentation page at `/docs` has a wider policy, because its renderer needs inline scripts and `eval`. That page also loads one logo image from `cdn.redoc.ly`.
 
 A CI job URL is kept and served only when it is an absolute `http` or `https` URL.
 
