@@ -42,6 +42,10 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `WEBHOOK_FORMAT` | `json` | `json` posts a list of event objects. `slack` posts `{"text": ...}` with one line for each event. |
 | `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. |
 | `TRUSTED_PROXIES` | empty | A comma-separated list of IP addresses or CIDR ranges whose `X-Forwarded-For` header is trusted for the client IP in sessions and the Audit log. Empty trusts no proxy, so the socket peer is the client. |
+| `TOTP_KEY` | empty (2FA not offered) | The key that encrypts two-factor secrets: 32 bytes in base64, for example from `openssl rand -base64 32`. See [Two-factor key](#two-factor-key). |
+| `TOTP_KEY_FILE` | empty | A file that holds `TOTP_KEY`. Setting both stops the start-up. |
+| `TOTP_KEY_PREVIOUS` | empty | The key that a key change moves away from. |
+| `TOTP_KEY_PREVIOUS_FILE` | empty | A file that holds `TOTP_KEY_PREVIOUS`. Setting both stops the start-up. |
 | `AUDIT_RETENTION_DAYS` | 90 | How many days Audit log entries and daily read counts are kept. The existing retention prune deletes older rows. |
 | `WORKER_POLL_SECONDS` | `1.0` | How often the report processor checks an empty queue. |
 | `MAX_REPORT_RETRIES` | `3` | How many times FlakeRadar processes a report again after a transient failure. |
@@ -53,6 +57,31 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `PRUNE_BATCH` | `5000` | How many rows one retention round deletes from each table. |
 | `PRUNE_TIME_BUDGET_SECONDS` | `60` | The time limit of one retention run. The next run continues from where the last run stopped. |
 | `CORS_ORIGINS` | `http://localhost:5173` | The origin of the frontend dev server. |
+
+## Two-factor key
+
+Without `TOTP_KEY`, users cannot turn on 2FA. A user who has 2FA on is always
+asked for the second step, also when the key is missing or wrong.
+
+To change the key, set the new one as `TOTP_KEY` and the old one as
+`TOTP_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret again at
+start-up, so nobody enrolls again. After that start you can remove
+`TOTP_KEY_PREVIOUS`.
+
+If FlakeRadar cannot read stored secrets, it logs an error with the number of
+users, shows admins a warning and sets the
+`flakeradar_totp_unreadable_secrets` metric. Recovery codes still work. To
+repair it, give the right key back. If the key is lost, reset 2FA for each user
+on the admin page, or with `flakeradar admin reset-password <name> --clear-2fa`.
+
+## Login limits
+
+FlakeRadar limits password, code and recovery code attempts for each username
+and each client address, and answers `429` with `Retry-After` over the limit.
+After 3 failures, a login also needs a proof-of-work captcha. The captcha needs
+HTTPS, so it is used only when `PUBLIC_URL` starts with `https://`. The limits
+are held in memory in each process and start empty after a restart. Behind a
+reverse proxy, set `TRUSTED_PROXIES`, or all users share one address limit.
 
 ## Logs
 
