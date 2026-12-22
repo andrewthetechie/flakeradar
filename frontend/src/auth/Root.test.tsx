@@ -24,6 +24,7 @@ function stubSignedIn(user: Me) {
     ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
     ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
     ["/api/account/sessions", () => jsonResponse(200, { items: [] })],
+    ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
     ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
@@ -136,8 +137,10 @@ describe("the shell", () => {
     render(<Root />);
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     // The query round-trips exactly (the %-in-%3A is itself encoded in the URL).
-    expect(returnTargetFrom(window.location.search)).toBe(
-      "/oauth/authorize?response_type=code&client_id=c-1&scope=mcp%3Aread",
+    await wait(() =>
+      expect(returnTargetFrom(window.location.search)).toBe(
+        "/oauth/authorize?response_type=code&client_id=c-1&scope=mcp%3Aread",
+      ),
     );
   });
 
@@ -237,6 +240,7 @@ describe("the shell", () => {
     stubAuthFetch([
       ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
       ["/api/account/sessions", () => jsonResponse(401, { detail: "session gone" })],
+      ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
       ["/api/auth/state", () => jsonResponse(200, anAuthState())],
     ]);
     render(<Root />);
