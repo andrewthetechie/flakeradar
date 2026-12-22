@@ -16,7 +16,7 @@ The other endpoints need the API token (`FLAKERADAR_API_TOKEN`):
   `X-API-Key` header. These are the CI, admin, report retry, quarantine list
   and issue link endpoints.
 - The [MCP server](mcp.md) at `/mcp/` does not accept it. An MCP client signs
-  in as a user and sends its own access token.
+  in as a user and sends an access token.
 
 ## Ingest
 
@@ -179,6 +179,6 @@ them. Deleting data is an admin task, and the MCP server must not delete data.
 | `GET /.well-known/oauth-protected-resource` and `/mcp`, `GET /.well-known/oauth-authorization-server` | none | OAuth discovery. |
 | `POST /oauth/register`, `POST /oauth/token`, `POST /oauth/revoke` | none | Client registration, tokens and revocation. |
 | `GET`, `POST /api/oauth/authorize` | user session | What the approval page shows, and the decision. |
-| `GET /api/account/mcp-clients`, `DELETE /api/account/mcp-clients/{id}` | user session | Your connected clients. |
+| `GET /api/account/mcp-clients`, `DELETE /api/account/mcp-clients/{id}` | user session | The connected clients of the user. |
 
 The sign-in endpoints answer `404` without a usable `FLAKERADAR_PUBLIC_URL`.

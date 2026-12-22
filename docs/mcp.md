@@ -22,44 +22,48 @@ server.
 
 ## Sign-in
 
-An MCP client signs in as a FlakeRadar user. There is no token to copy: you
-give the client the `/mcp/` URL, your browser opens, you log in to FlakeRadar
-and you approve the client. The client then holds its own short-lived tokens.
+An MCP client signs in as a FlakeRadar user. You copy no token. Give the client
+the `/mcp/` URL. When your browser opens, log in to FlakeRadar and approve the
+client. The client then holds short-lived tokens.
 
-The API token and API tokens made on the admin page do not work on `/mcp/`.
-They are for CI and scripts.
+`/mcp/` does not accept `FLAKERADAR_API_TOKEN` or the API tokens from the admin
+page. Those tokens are for CI and scripts.
 
 ### Requirements
 
-- Set [`FLAKERADAR_PUBLIC_URL`](configuration.md) to the URL that clients use:
-  an `https://` URL, or `http://` on `localhost`, `127.0.0.1` or `[::1]`, with
-  no path. Without it, the sign-in endpoints answer `404` and `/mcp/` refuses
-  every request.
+- Set [`FLAKERADAR_PUBLIC_URL`](configuration.md) to the URL that clients use.
+  Use an `https://` URL, or `http://` on `localhost`, `127.0.0.1` or `[::1]`.
+  The URL must have no path. Without it, the sign-in endpoints answer `404` and
+  `/mcp/` refuses every request.
 - Each person needs a FlakeRadar user account.
 
 ### What a client can do
 
-A client acts for the user who approved it. It sees the repos that user sees,
-and it can link and unlink issues only if that user can write and you did not
-approve it as read-only. It can never administer. FlakeRadar reads the user's
-access again on every request, so a change applies at once. A user who must
-change their password gets `403` until they do.
+A client acts for the user who approved it, and sees the repos that user sees.
+It can link and unlink issues only if that user can write and the approval was
+not read-only. It can never administer. FlakeRadar reads the user's access again
+on each request, so a change applies at once. A user who must change their
+password gets `403` until they change it.
 
 Your account page lists the connected clients, and you can disconnect each one.
-Disconnecting, changing or resetting the password, disabling the user and
-deleting the user all end the sign-in. A client also has to sign in again after
-30 days without use, or after `FLAKERADAR_PUBLIC_URL` changes.
+These actions end a sign-in:
 
-The [Audit log](configuration.md) records each approval and disconnection, and
-names the client on everything it does. When a password change or reset, a
-disable or a delete ends sign-ins, that entry says how many in
-`mcp_grants_ended`.
+- You disconnect the client.
+- The user's password changes or is reset.
+- An admin disables or deletes the user.
+
+A client must also sign in again after 30 days without use, or after
+`FLAKERADAR_PUBLIC_URL` changes.
+
+The Audit log records each approval and disconnection. Each entry for a client's
+action names the client. A password change or reset, a disable and a delete
+record the number of ended sign-ins in `mcp_grants_ended`.
 
 ## Connect an MCP client
 
 Use the URL `https://<your-host>/mcp/` and the streamable HTTP transport. Do not
-set an `Authorization` header: a client that has one does not sign in. Remove
-the header from a configuration made for an earlier release.
+set an `Authorization` header, because a client that has one does not sign in.
+If an earlier release gave you that header, remove it from the configuration.
 
 ### Claude Code
 
@@ -68,7 +72,8 @@ claude mcp add --transport http flakeradar https://flakeradar.example.com/mcp/
 claude mcp login flakeradar
 ```
 
-Or run `/mcp` in a session, select `flakeradar` and follow the browser.
+You can also run `/mcp` in a session, select `flakeradar` and follow the
+instructions in the browser.
 
 ### Codex
 
@@ -86,7 +91,7 @@ url = "https://flakeradar.example.com/mcp/"
 
 ### Cursor
 
-In `~/.cursor/mcp.json`, or `.cursor/mcp.json` in a project:
+Add the server to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in a project:
 
 ```json
 {
@@ -96,7 +101,9 @@ In `~/.cursor/mcp.json`, or `.cursor/mcp.json` in a project:
 }
 ```
 
-Then open the MCP settings and select the sign-in button next to `flakeradar`.
+Cursor registers itself with FlakeRadar through dynamic client registration.
+When Cursor asks you to sign in to `flakeradar`, follow the instructions in the
+browser.
 
 ### VS Code
 
@@ -115,24 +122,29 @@ VS Code opens a browser on the first connection.
 ### Other clients
 
 FlakeRadar implements the MCP authorization specification of 2026-07-28, so a
-client finds everything from the `/mcp/` URL. It identifies itself with a
-[Client ID Metadata Document](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
-or with dynamic client registration. It must be a public client that uses PKCE
-`S256`. Its redirect URI must be `https`, `http` on the loopback host (any
-port), or a private scheme with a dot in it, or `cursor://`.
+client finds each sign-in endpoint from the `/mcp/` URL. A client must meet
+these conditions:
+
+- It identifies itself with a
+  [Client ID Metadata Document](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+  or with dynamic client registration.
+- It is a public client that uses PKCE `S256`.
+- Its redirect URI is `https`, `http` on the loopback host (any port),
+  `cursor://`, or a private scheme with a dot in it.
 
 ## Running it safely
 
 - In production, always use HTTPS.
-- To read a client's metadata document, FlakeRadar makes an outbound request to
-  a URL that the client names. It connects only to public addresses, follows no
-  redirect and reads at most 64 KiB. It uses no proxy, so where outbound traffic
-  must go through one, these clients register dynamically instead. Set
-  `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to make no such request.
-- Anyone who can reach the server can register a client. A registration gives
-  no access until a user approves it, and an unused one is deleted after 24
-  hours. The name on the approval page is what the client says about itself:
-  check the redirect address too.
+- To read a client's metadata document, FlakeRadar sends a request to a URL that
+  the client names. It connects only to public addresses, follows no redirect
+  and reads at most 64 KiB. It uses no proxy. If outbound traffic must go through
+  a proxy, these clients cannot use their metadata documents. Set
+  `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to stop these requests.
+- Anyone who can reach the server can register a client. A registration gives no
+  access until a user approves it. FlakeRadar deletes an unused registration
+  after 24 hours.
+- The client chooses the name on the approval page. Check the redirect address
+  too.
 - Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES`, or all clients share
   one registration limit.
 
