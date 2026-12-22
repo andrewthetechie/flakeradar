@@ -61,3 +61,20 @@ fn any_other_database_url_is_refused_with_the_documented_text() {
         );
     }
 }
+
+#[test]
+fn audit_retention_days_refuses_zero_with_a_clear_message() {
+    let error = read(&[("FLAKERADAR_AUDIT_RETENTION_DAYS", "0")])
+        .expect_err("zero would erase the whole Audit log at every prune");
+    assert!(matches!(error, SettingsError::OutOfRange { .. }));
+    assert_eq!(
+        error.to_string(),
+        "FLAKERADAR_AUDIT_RETENTION_DAYS: expected 1 or more, got '0'"
+    );
+    assert_eq!(
+        read(&[("FLAKERADAR_AUDIT_RETENTION_DAYS", "1")])
+            .expect("one day is the minimum")
+            .audit_retention_days,
+        1
+    );
+}

@@ -509,7 +509,7 @@ pub struct Settings {
     /// The keys that seal TOTP secrets, from `FLAKERADAR_TOTP_KEY`,
     /// `FLAKERADAR_TOTP_KEY_PREVIOUS` or their `_FILE` forms.
     pub totp_keys: TotpKeys,
-    /// How many days Audit log entries and daily read counts are kept.
+    /// How many days Audit log entries and daily read counts are kept; at least 1.
     pub audit_retention_days: i64,
     /// The Flakiness score at or above which a Test or Job counts as flaky.
     pub flake_threshold: f64,
@@ -848,7 +848,7 @@ impl Settings {
             &self.score_history_retention_days,
             &0,
         )?;
-        at_least("AUDIT_RETENTION_DAYS", &self.audit_retention_days, &0)?;
+        at_least("AUDIT_RETENTION_DAYS", &self.audit_retention_days, &1)?;
         let _ = parse_trusted_proxies(&self.trusted_proxies)?;
         at_least("PRUNE_BATCH", &self.prune_batch, &1)?;
         wait_of("PRUNE_TIME_BUDGET_SECONDS", self.prune_time_budget_seconds)?;
