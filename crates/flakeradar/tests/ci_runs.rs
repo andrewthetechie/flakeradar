@@ -1110,3 +1110,21 @@ async fn a_ci_run_id_over_two_hundred_and_fifty_five_characters_is_a_422() {
         json!(["path", "ci_run_id"])
     );
 }
+
+#[tokio::test]
+async fn stored_non_http_job_urls_are_filtered_from_failed_jobs() {
+    let db = TestDb::new().await.expect("a test database");
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    let job = make_job(&pipeline).name("e2e").create(&db).await;
+    make_job_execution(&job)
+        .status("failed")
+        .ci_job_id("J-E")
+        .ci_run_id("100")
+        .url("javascript:alert(1)")
+        .create(&db)
+        .await;
+    let body = get(&app(&db, &[]), &url("100", "acme/app", ""))
+        .await
+        .json();
+    assert_eq!(body["failed_jobs"][0]["url"], "");
+}

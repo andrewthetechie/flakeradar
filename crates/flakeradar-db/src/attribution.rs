@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::dto::ExplainingJobOut;
+use flakeradar_core::helpers::job_url;
 use flakeradar_core::types::CiRunAttempt;
 use sea_orm::{ConnectionTrait, Value};
 
@@ -318,7 +319,7 @@ pub async fn summary_explaining_siblings(
                 job_id: i64::from(get::<i32>(&row, "id")?),
                 pipeline: get(&row, "pipeline")?,
                 name: get(&row, "name")?,
-                url: get(&row, "url")?,
+                url: job_url(&get::<String>(&row, "url")?),
             });
         }
     }

@@ -1069,6 +1069,69 @@ async fn pipeline_ingest_strips_names() {
 }
 
 #[tokio::test]
+async fn non_http_job_urls_are_dropped_and_the_report_is_kept() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let reply = pipeline(
+        &test_app(&db),
+        &json!({
+            "jobs": [
+                {
+                    "ci_job_id": "1",
+                    "name": "script",
+                    "status": "passed",
+                    "url": "javascript:alert(1)"
+                },
+                {
+                    "ci_job_id": "2",
+                    "name": "data",
+                    "status": "passed",
+                    "url": "data:text/html,<script>alert(1)</script>"
+                },
+                {
+                    "ci_job_id": "3",
+                    "name": "relative",
+                    "status": "passed",
+                    "url": "//evil.example/job"
+                },
+                {
+                    "ci_job_id": "4",
+                    "name": "http",
+                    "status": "passed",
+                    "url": "http://ci.example/job/4"
+                },
+                {
+                    "ci_job_id": "5",
+                    "name": "https",
+                    "status": "passed",
+                    "url": "https://ci.example/job/5"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    let stored = stored_reports(&db).await;
+    let report = stored.first().expect("the Report is kept");
+    let body: Value = serde_json::from_slice(&report.body).expect("the stored Report body is JSON");
+    let urls: Vec<&str> = body["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .map(|job| job["url"].as_str().expect("a url"))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "",
+            "",
+            "",
+            "http://ci.example/job/4",
+            "https://ci.example/job/5"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn pipeline_ingest_requires_token() {
     let db = TestDb::new().await.expect("a test database is available");
     let reply = post(

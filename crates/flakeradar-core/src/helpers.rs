@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::model::{Tier, Trend};
+use crate::text::strip_wire_whitespace;
 use crate::types::Score;
 
 /// The age, in days, of the Score history point a trend is measured from.
@@ -31,6 +32,20 @@ pub const TREND_DAYS: i64 = 14;
 /// the smallest move worth an arrow. Raising it hides a Test getting worse;
 /// lowering it makes every arrow flicker between runs.
 pub const TREND_DELTA: f64 = 0.05;
+
+/// Returns `value` when it is an absolute `http` or `https` URL, otherwise empty.
+///
+/// A Job's CI URL is rendered as a link by the dashboard and returned to REST and
+/// MCP clients. Any other scheme, such as `javascript:` or `data:`, is dropped so
+/// the stored and served value can only be followed as a web link.
+#[must_use]
+pub fn job_url(value: &str) -> String {
+    let trimmed = strip_wire_whitespace(value);
+    match url::Url::parse(trimmed) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => trimmed.to_owned(),
+        _ => String::new(),
+    }
+}
 
 /// The Flakiness tier a row is in.
 ///
