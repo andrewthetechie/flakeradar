@@ -1856,7 +1856,7 @@ async fn a_change_that_overtakes_a_sign_in_refuses_it() {
 
 #[tokio::test]
 async fn a_2fa_confirmation_that_overtakes_a_password_sign_in_asks_for_the_second_step() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let start = site
@@ -1908,7 +1908,7 @@ async fn a_2fa_confirmation_that_overtakes_a_password_sign_in_asks_for_the_secon
 
 #[tokio::test]
 async fn a_code_checked_against_a_replaced_secret_makes_no_session() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let (secret, _) = site.enroll(&cookie).await;
