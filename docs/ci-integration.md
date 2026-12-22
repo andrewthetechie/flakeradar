@@ -37,7 +37,7 @@ date when the ingest API gets a new parameter.
 | Input | Required | Meaning |
 |---|---|---|
 | `url` | yes | Your FlakeRadar base URL, for example `https://flakeradar.example.com`. |
-| `token` | yes | Your FlakeRadar API token (`FLAKERADAR_API_TOKEN`). The action sends it as `X-API-Key` with each upload. |
+| `token` | yes | An API token with **write** access (uploads are writes), sent as `X-API-Key` with each upload. Mint one on the server, e.g. with `scripts/bootstrap-auth.sh`. |
 | `project` | no (`default`) | The test suite in the repo, for example `frontend`, `backend` or `e2e`. Use one step for each project. See [One project per variant](#one-project-per-variant) when a matrix leg should get its own project. |
 | `root` | no | The directory of the project in the repo, for example `backend`. FlakeRadar uses it to make file paths and permalinks. |
 | `files` | no (`junit.xml`) | Globs of the JUnit XML files to upload, relative to the workspace, one on each line. The action uploads each match as its own report, so one step covers the one-file-for-each-class output of Surefire or Gradle. When nothing matches, the step writes a warning and does not fail. |
@@ -440,7 +440,7 @@ outcome:
   uses: andrewthetechie/flakeradar/actions/summary@<ref>
   with:
     url: ${{ secrets.FLAKERADAR_URL }}     # required
-    token: ${{ secrets.FLAKERADAR_TOKEN }} # required; any token the instance accepts
+    token: ${{ secrets.FLAKERADAR_TOKEN }} # required; a read-access API token
     # Make sure only this job's failures are shown, not the whole run's.
     ci_job_id: ${{ job.check_run_id }}
     # repo, ci_run_id and ci_run_attempt default to the run's own values;
@@ -458,7 +458,7 @@ choice and not a second flag on the Test.
 | Input | Required | Meaning |
 |---|---|---|
 | `url` | yes | Your FlakeRadar base URL, for example `https://flakeradar.example.com`. |
-| `token` | yes | Your FlakeRadar API token (`FLAKERADAR_API_TOKEN`), sent as `X-API-Key`. The failures endpoint only reads, so any token that the instance accepts works. |
+| `token` | yes | An API token with **read** access, sent as `X-API-Key`. The failures endpoint only reads. Mint one on the server, e.g. with `scripts/bootstrap-auth.sh`. |
 | `repo` | no (the `GITHUB_REPOSITORY` of the run) | The `owner/name` of the repository. |
 | `ci_run_id` | no (the `GITHUB_RUN_ID` of the run) | The CI run id. |
 | `ci_run_attempt` | no (the `GITHUB_RUN_ATTEMPT` of the run, else 1) | The CI run attempt. |

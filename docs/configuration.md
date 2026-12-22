@@ -1,7 +1,7 @@
 # Configuration
 
 FlakeRadar reads its settings from environment variables. Each variable has the
-prefix `FLAKERADAR_`, for example `FLAKERADAR_API_TOKEN`. FlakeRadar also reads a
+prefix `FLAKERADAR_`, for example `FLAKERADAR_DATABASE_URL`. FlakeRadar also reads a
 `.env` file from the working directory. A variable in the process environment
 overrides the same variable in `.env`. A missing `.env` file is not an error.
 [`.env.example`](../.env.example) lists the common settings with comments.
@@ -18,8 +18,10 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `API_TOKEN` | `changeme` | The token for CI uploads (`X-API-Key`). It does not work for [MCP](mcp.md), where clients sign in as a user. The server does not start with `changeme` unless `FLAKERADAR_ALLOW_INSECURE=1`. Generate a token with `openssl rand -base64 32`. |
-| `ALLOW_INSECURE` | not set | `1` lets the server start with the default token, for a local demo only. FlakeRadar reads it from the process environment only, so a value in `.env` has no effect for the binary. Docker Compose passes `.env` to the container as its environment. |
+| `PUBLIC_URL` | empty | The base URL of this instance (`https://flakeradar.example.com`). Fixed-note comments and notification links use it; cookies are `Secure` only when it is https; and MCP clients cannot sign in unless it is set (https, or http on localhost only). See [Users, tokens and Scopes](access.md). |
+| `TOTP_KEY` / `TOTP_KEY_FILE` | empty | The key that encrypts authenticator secrets, base64 of 32 bytes (`openssl rand -base64 32`), or a file holding that key. Without one, Users are not offered two-factor authentication. Both a variable and its `_FILE` set at once is a start-up error. |
+| `TOTP_KEY_PREVIOUS` / `TOTP_KEY_PREVIOUS_FILE` | empty | The previous TOTP key. With a new key and the previous one set, start-up decrypts every stored secret with the old key and re-encrypts it under the new one, so nobody enrolls again. |
+| `TRUSTED_PROXIES` | empty | Comma-separated IPs or CIDRs of the proxies in front of FlakeRadar. A `Forwarded`/`X-Forwarded-For` client address counts only when the connection comes from one of these; otherwise the socket address is used. Feeds the audit log's `ip` and the login rate limits. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | The address that the binary binds. The container image sets `FLAKERADAR_HOST=0.0.0.0`. |
 | `DB_COMMAND_TIMEOUT_SECONDS` | `30` | The time that one SQL statement can run before PostgreSQL cancels it. |

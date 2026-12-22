@@ -7,16 +7,28 @@ to this server. It has no interactive "try it" console.
 
 ## Authentication
 
-The read APIs and the quarantine toggle have no authentication. Put the
-dashboard on a private network.
+Every request needs a credential; there is no anonymous access. Two kinds of
+Caller exist — see [Users, tokens and Scopes](access.md) for the model:
 
-The other endpoints need the API token (`FLAKERADAR_API_TOKEN`):
+- A **User**, signed in with a session cookie (`flakeradar_session`). The
+  dashboard, `/account` and the admin endpoints are User-only; MCP clients
+  sign in as Users through [OAuth](mcp.md).
+- An **API token**, sent in the `X-API-Key` header (`Authorization: Bearer`
+  works too). An endpoint with `X-API-Key` in the Auth column takes an API
+  token with the access level that endpoint needs — read for the reads and
+  the quarantine list, write for ingest, report retry and the issue link
+  endpoints. Admin endpoints take a User session, never a token.
 
-- An endpoint with `X-API-Key` in the Auth column needs the token in the
-  `X-API-Key` header. These are the CI, admin, report retry, quarantine list
-  and issue link endpoints.
-- The [MCP server](mcp.md) at `/mcp/` does not accept it. An MCP client signs
-  in as a user and sends an access token.
+Mint a token on the server, e.g. with `scripts/bootstrap-auth.sh`:
+
+```bash
+scripts/bootstrap-auth.sh --base-url https://flakeradar.example.com \
+  --container-cmd "docker compose exec -T flakeradar" --token-name ci
+```
+
+Without a valid credential an endpoint answers `401`; with a credential that
+is not allowed there it answers `403`; outside the Caller's Scope a Repo
+answers `404`, exactly as a missing Repo does.
 
 ## Ingest
 

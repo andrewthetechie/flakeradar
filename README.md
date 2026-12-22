@@ -77,22 +77,32 @@ FlakeRadar is one binary plus a PostgreSQL database. Docker Compose runs both.
 In a clone of this repository:
 
 ```bash
-cp .env.example .env
-# Set FLAKERADAR_API_TOKEN in .env. To make a token: openssl rand -base64 32
+cp .env.example .env      # set PUBLIC_URL and POSTGRES_PASSWORD
 docker compose up --build
 ```
 
-Open `http://localhost:8000`. The dashboard, the API and the MCP server are on
-this address.
-
-To load demo data, run the sample script. It needs Python and the `httpx`
-package:
+Create the first admin and one API token — the script prints the token secret
+on stdout and explains itself on stderr (curl and jq needed):
 
 ```bash
-python samples/simulate_ci.py http://localhost:8000 "<your FLAKERADAR_API_TOKEN>"
+scripts/bootstrap-auth.sh --base-url http://localhost:8000 \
+  --container-cmd "docker compose exec -T flakeradar" --token-name demo
+```
+
+Sign in at `http://localhost:8000` with the admin (the password is in the
+bootstrap script's stderr flow — pass `--admin-user` to choose the name), then
+load demo data with the token secret. Python and `httpx` needed:
+
+```bash
+python samples/simulate_ci.py http://localhost:8000 "<the token secret>"
 ```
 
 Then open `http://localhost:8000/?repo=demo/shop`.
+
+Every request needs a credential — see
+[Users, tokens and Scopes](docs/access.md) for the model and
+[docs/upgrading-to-0.5.md](docs/upgrading-to-0.5.md) if you run an older
+install.
 
 To run the release binary without Docker, or to build from source, see
 [Deploy FlakeRadar](docs/deployment.md).

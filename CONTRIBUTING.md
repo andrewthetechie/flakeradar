@@ -305,11 +305,13 @@ npm: build the dashboard first, or let CI's `frontend-dist` artifact do it, as
 - Webhook Notifications ([ADR 0009](docs/adr/0009-webhook-notifications.md)).
 - One Rust binary replaces the Python server
   ([ADR 0010](docs/adr/0010-rust-rewrite.md)).
-- The read APIs and the quarantine toggle are unauthenticated by design,
-  because the dashboard is expected to be on a private network. The CI
-  endpoints, the Issue link endpoints (`PUT`/`DELETE …/issue`), the admin
-  Repo/Project delete (`DELETE /api/repos/…`) and the MCP server need the
-  token.
+- Every request needs a credential: a signed-in User or an API token
+  ([Users, tokens and Scopes](docs/access.md)). Reads and the quarantine list
+  take read access, uploads and the Issue link endpoints (`PUT`/`DELETE
+  …/issue`) take write access, the admin endpoints need a signed-in admin,
+  and MCP takes OAuth only. When you work on the auth code, keep the contract
+  in mind: no password, code, token or cookie in logs, Debug output, errors
+  or audit entries.
 - The UI marks each Execution status with a shape (filled circle, filled
   square, filled diamond, hollow circle) as well as a color. Green and red are
   hard to tell apart with deuteranopia, so color never carries meaning alone.
