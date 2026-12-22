@@ -529,7 +529,7 @@ test.describe("auth: the account page", () => {
     await page.getByLabel("Code from the app").fill("987654");
     await page.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("Recovery codes")).toBeVisible();
-    await expect(page.getByText(/other sessions have ended/i)).toBeVisible();
+    await expect(page.getByText(/other sessions and MCP clients have ended/i)).toBeVisible();
     await expect(
       page.getByText("Shown once. Store it now — it cannot be displayed again."),
     ).toBeVisible();

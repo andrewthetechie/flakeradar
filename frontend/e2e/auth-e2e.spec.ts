@@ -163,7 +163,7 @@ test("2FA is set up once, then signs in with a code and with a recovery code", a
   await section.getByLabel("Code from the app").fill(totp(patSecret));
   await section.getByRole("button", { name: "Confirm" }).click();
   await patiently(section.getByRole("heading", { name: "Recovery codes" })).toBeVisible();
-  await patiently(section.getByText(/other sessions have ended/i)).toBeVisible();
+  await patiently(section.getByText(/other sessions and MCP clients have ended/i)).toBeVisible();
   recoveryCodes = (await section.locator("pre > div").allTextContents()).map((code) =>
     code.replace(/[^a-z0-9-]/g, ""),
   );
