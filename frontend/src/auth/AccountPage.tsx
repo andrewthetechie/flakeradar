@@ -1,6 +1,7 @@
 // The Account page (issue 430, stories 22-23, 30-32): the password, 2FA,
 // sessions and this user's own activity. One column of cards, phone-friendly.
 import { ActivitySection } from "./ActivitySection";
+import { McpClientsSection } from "./McpClientsSection";
 import { ChangePasswordForm } from "./ChangePasswordForm";
 import { SessionsSection } from "./SessionsSection";
 import { TotpSection } from "./TotpSection";
@@ -16,6 +17,7 @@ export function AccountPage() {
       </section>
       <TotpSection />
       <SessionsSection />
+      <McpClientsSection />
       <ActivitySection />
     </div>
   );
