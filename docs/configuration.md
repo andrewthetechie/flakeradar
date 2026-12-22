@@ -68,6 +68,15 @@ To change the key, set the new one as `TOTP_KEY` and the old one as
 start-up, so nobody enrolls again. After that start you can remove
 `TOTP_KEY_PREVIOUS`.
 
+With more than one server, do not remove the old key after a rolling restart. A
+server that still has only the old key can turn on 2FA with it after the other
+servers have encrypted the secrets again. Do these steps:
+
+1. Restart all servers with both keys.
+2. When no server with only the old key runs, restart all servers one more time
+   with both keys.
+3. Remove `TOTP_KEY_PREVIOUS`, then restart.
+
 If FlakeRadar cannot read stored secrets, it logs an error with the number of
 users, shows admins a warning and sets the
 `flakeradar_totp_unreadable_secrets` metric. Recovery codes still work. To
@@ -76,12 +85,32 @@ on the admin page, or with `flakeradar admin reset-password <name> --clear-2fa`.
 
 ## Login limits
 
-FlakeRadar limits password, code and recovery code attempts for each username
-and each client address, and answers `429` with `Retry-After` over the limit.
-After 3 failures, a login also needs a proof-of-work captcha. The captcha needs
-HTTPS, so it is used only when `PUBLIC_URL` starts with `https://`. The limits
-are held in memory in each process and start empty after a restart. Behind a
-reverse proxy, set `TRUSTED_PROXIES`, or all users share one address limit.
+FlakeRadar limits password, code and recovery code attempts for each client
+address, and for each username from one address. Over a limit it answers `429`
+with `Retry-After`. The sign-in password, authenticator codes, recovery codes
+and the account pages each have their own limits. IPv6 clients are counted by
+their /64, and each /48 has a second, higher limit. Making a captcha challenge
+is limited by address too.
+
+No limit for a username alone blocks anyone, so one client cannot lock another
+out. After 3 failures for a username or an address, a login also needs a
+proof-of-work captcha. The captcha needs HTTPS, so it is used only when
+`PUBLIC_URL` starts with `https://`. On plain HTTP the address limits are the
+only limits, and guesses from many addresses add up.
+
+After 20 wrong authenticator codes for one user in 24 hours, FlakeRadar checks
+no more codes for that user until the window passes. A recovery code still
+works, sessions that are open stay open, and an admin 2FA reset lifts the block.
+The admin page's user data shows it as `second_factor_blocked`, and the Audit
+log records `totp.blocked`. This count is in the database.
+
+A server hashes at most 4 passwords at once and holds a short queue. When the
+queue is full it answers `503` with `Retry-After`. Captcha challenges have the
+same bound.
+
+The other limits are held in memory in each process and start empty after a
+restart. Behind a reverse proxy, set `TRUSTED_PROXIES`, or all users share one
+address limit.
 
 ## Logs
 
