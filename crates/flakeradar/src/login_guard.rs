@@ -1,14 +1,17 @@
 //! In-memory limits on password, TOTP and recovery code attempts.
 //!
-//! Attempts are counted per username and per client address. Both are hashed
-//! into a fixed number of buckets, so memory stays bounded however many names or
-//! addresses a client invents. The counts are per process and start empty.
+//! The hard limits are per client address and per username-and-address, and each
+//! [`Route`] has its own, so no client can use up another's attempts. Failures
+//! are also counted per username alone, which never blocks and only asks for a
+//! captcha. Keys are hashed into a fixed number of buckets, so memory stays
+//! bounded however many names or addresses a client invents. The counts are per
+//! process and start empty.
 
 // Rust guideline compliant 2026-07-21
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher as _, RandomState};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -23,11 +26,11 @@ use governor::{Quota, RateLimiter};
 /// hash is seeded per process so a client cannot choose whom it collides with.
 const BUCKETS: u64 = 1 << 16;
 
-/// Attempts one username may make at once.
-const USERNAME_BURST: u32 = 10;
+/// Attempts one address may make at once on one username.
+const PAIR_BURST: u32 = 10;
 
-/// How long one username waits for one more attempt.
-const USERNAME_REFILL: Duration = Duration::from_secs(30);
+/// How long one address waits for one more attempt on one username.
+const PAIR_REFILL: Duration = Duration::from_secs(30);
 
 /// Attempts one address may make at once; higher, as a team can share one.
 const ADDRESS_BURST: u32 = 30;
@@ -35,19 +38,50 @@ const ADDRESS_BURST: u32 = 30;
 /// How long one address waits for one more attempt.
 const ADDRESS_REFILL: Duration = Duration::from_secs(5);
 
+/// Attempts one IPv6 /48 may make at once. A site is often given a whole /48,
+/// which holds 65,536 of the /64s the address limit counts.
+const NETWORK_BURST: u32 = 120;
+
+/// How long one IPv6 /48 waits for one more attempt.
+const NETWORK_REFILL: Duration = Duration::from_secs(1);
+
 /// Failures after which a login needs a captcha, as the PRD fixes.
 const CAPTCHA_AFTER: u32 = 3;
 
 /// How long after the last failure the count is forgotten.
 const FAILURE_MEMORY: chrono::Duration = chrono::Duration::minutes(15);
 
-/// What an attempt is counted against.
+/// What a failure is counted against, to decide whether to ask for a captcha.
 #[derive(Debug, Clone, Copy)]
 pub enum Key<'a> {
     /// A username key, known or not.
     Username(&'a str),
     /// A client address; `None` when the socket named none.
     Address(Option<&'a str>),
+}
+
+/// Which requests share a set of hard limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Route {
+    /// The password step of a sign-in.
+    Login,
+    /// The second step with an authenticator code.
+    Totp,
+    /// The second step with a recovery code.
+    Recovery,
+    /// The account routes of a signed-in User.
+    Account,
+    /// Making a captcha challenge.
+    Captcha,
+}
+
+/// What one attempt is spent from.
+#[derive(Debug, Clone, Copy)]
+pub enum Limit<'a> {
+    /// A client address, and its /48 when it is IPv6.
+    Address(Option<&'a str>),
+    /// One username key tried from one client address.
+    Pair(&'a str, Option<&'a str>),
 }
 
 /// An attempt over the limit.
@@ -59,16 +93,21 @@ pub struct Throttled {
     pub first: bool,
 }
 
-/// Which limiter a bucket belongs to.
+/// What a bucket counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Username,
     Address,
+    Network,
+    Pair,
 }
 
+/// One route's bucket of one kind.
+type Slot = (Route, u64);
+
 type Limiter = RateLimiter<
-    u64,
-    HashMapStateStore<u64>,
+    Slot,
+    HashMapStateStore<Slot>,
     FakeRelativeClock,
     NoOpMiddleware<governor::nanos::Nanos>,
 >;
@@ -77,10 +116,36 @@ struct State {
     /// Governor's clock, moved forward to each caller's instant.
     clock: FakeRelativeClock,
     epoch: Option<DateTime<FixedOffset>>,
-    usernames: Limiter,
+    pairs: Limiter,
     addresses: Limiter,
+    networks: Limiter,
     failures: HashMap<(Kind, u64), (u32, DateTime<FixedOffset>)>,
-    refused: HashSet<(Kind, u64)>,
+    refused: HashSet<(Kind, Slot)>,
+}
+
+impl State {
+    /// Spends one attempt from the `kind` limiter's `slot`.
+    fn spend(&mut self, kind: Kind, slot: Slot) -> Result<(), Throttled> {
+        let limiter = match kind {
+            Kind::Pair => &self.pairs,
+            Kind::Network => &self.networks,
+            Kind::Address | Kind::Username => &self.addresses,
+        };
+        match limiter.check_key(&slot) {
+            Ok(()) => {
+                let _ = self.refused.remove(&(kind, slot));
+                Ok(())
+            }
+            Err(not_until) => {
+                let wait = not_until.wait_time_from(self.clock.now());
+                let retry_after = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+                Err(Throttled {
+                    retry_after: retry_after.max(1),
+                    first: self.refused.insert((kind, slot)),
+                })
+            }
+        }
+    }
 }
 
 /// The attempt limits and failure counts.
@@ -110,8 +175,9 @@ impl Default for LoginGuard {
         Self {
             hasher: RandomState::new(),
             state: Mutex::new(State {
-                usernames: limiter(USERNAME_BURST, USERNAME_REFILL, &clock),
+                pairs: limiter(PAIR_BURST, PAIR_REFILL, &clock),
                 addresses: limiter(ADDRESS_BURST, ADDRESS_REFILL, &clock),
+                networks: limiter(NETWORK_BURST, NETWORK_REFILL, &clock),
                 clock,
                 epoch: None,
                 failures: HashMap::new(),
@@ -121,22 +187,34 @@ impl Default for LoginGuard {
     }
 }
 
+/// The text an address is counted by: an IPv6 client is counted by its /64,
+/// which one host can walk freely.
+fn client(address: Option<&str>) -> (Option<Ipv6Addr>, &str) {
+    let text = address.unwrap_or_default();
+    match text.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => (Some(v6), ""),
+        _ => (None, text),
+    }
+}
+
 impl LoginGuard {
-    /// The bucket a key falls in. An IPv6 client is counted by its /64, which
-    /// one host can walk freely.
+    /// The bucket of `value`.
+    fn hashed(&self, value: impl std::hash::Hash) -> u64 {
+        self.hasher.hash_one(value) % BUCKETS
+    }
+
+    /// The bucket a failure is counted in.
     fn bucket(&self, key: Key<'_>) -> (Kind, u64) {
-        let (kind, hash) = match key {
-            Key::Username(name) => (Kind::Username, self.hasher.hash_one(name)),
-            Key::Address(address) => {
-                let text = address.unwrap_or_default();
-                let hash = match text.parse::<IpAddr>() {
-                    Ok(IpAddr::V6(v6)) => self.hasher.hash_one(v6.segments().get(..4)),
-                    _ => self.hasher.hash_one(text),
-                };
-                (Kind::Address, hash)
-            }
-        };
-        (kind, hash % BUCKETS)
+        match key {
+            Key::Username(name) => (Kind::Username, self.hashed(name)),
+            Key::Address(address) => (Kind::Address, self.address_bucket(address)),
+        }
+    }
+
+    /// The bucket of one address or IPv6 /64.
+    fn address_bucket(&self, address: Option<&str>) -> u64 {
+        let (v6, text) = client(address);
+        self.hashed((v6.map(|v6| v6.segments().first_chunk::<4>().copied()), text))
     }
 
     /// The state; a panic elsewhere leaves counts that are still usable.
@@ -144,34 +222,35 @@ impl LoginGuard {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Spends one attempt for `key` at `now`.
+    /// Spends one attempt on `route` from `limit` at `now`.
     ///
     /// # Errors
     ///
-    /// Returns [`Throttled`] when the key is over its limit.
-    pub fn check(&self, key: Key<'_>, now: DateTime<FixedOffset>) -> Result<(), Throttled> {
-        let (kind, bucket) = self.bucket(key);
+    /// Returns [`Throttled`] when a limit is used up.
+    pub fn check(
+        &self,
+        route: Route,
+        limit: Limit<'_>,
+        now: DateTime<FixedOffset>,
+    ) -> Result<(), Throttled> {
         let mut state = self.state();
         let epoch = *state.epoch.get_or_insert(now);
         let target = (now - epoch).to_std().unwrap_or_default();
         let elapsed = Duration::from_nanos(state.clock.now().as_u64());
         state.clock.advance(target.saturating_sub(elapsed));
-        let limiter = match kind {
-            Kind::Username => &state.usernames,
-            Kind::Address => &state.addresses,
-        };
-        match limiter.check_key(&bucket) {
-            Ok(()) => {
-                let _ = state.refused.remove(&(kind, bucket));
-                Ok(())
+        match limit {
+            Limit::Pair(name, address) => {
+                let bucket = self.hashed((name, self.address_bucket(address)));
+                state.spend(Kind::Pair, (route, bucket))
             }
-            Err(not_until) => {
-                let wait = not_until.wait_time_from(state.clock.now());
-                let retry_after = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-                Err(Throttled {
-                    retry_after: retry_after.max(1),
-                    first: state.refused.insert((kind, bucket)),
-                })
+            Limit::Address(address) => {
+                let bucket = self.address_bucket(address);
+                state.spend(Kind::Address, (route, bucket))?;
+                let Some(v6) = client(address).0 else {
+                    return Ok(());
+                };
+                let network = self.hashed(v6.segments().first_chunk::<3>());
+                state.spend(Kind::Network, (route, network))
             }
         }
     }
@@ -201,5 +280,25 @@ impl LoginGuard {
             .failures
             .get(&bucket)
             .is_some_and(|&(count, last)| count >= CAPTCHA_AFTER && now - last < FAILURE_MEMORY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+
+    use super::{Limit, LoginGuard, NETWORK_BURST, Route};
+
+    #[test]
+    fn many_ipv6_subnets_of_one_48_share_a_coarser_limit() {
+        let guard = LoginGuard::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        let check =
+            |address: String| guard.check(Route::Login, Limit::Address(Some(&address)), now);
+        for subnet in 0..NETWORK_BURST {
+            check(format!("2001:db8:1:{subnet:x}::1")).expect("within the /48 limit");
+        }
+        check("2001:db8:1:ffff::1".to_owned()).expect_err("the /48 is used up");
+        check("2001:db8:2::1".to_owned()).expect("another /48 is not affected");
     }
 }

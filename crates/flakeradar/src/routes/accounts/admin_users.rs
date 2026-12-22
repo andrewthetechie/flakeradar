@@ -28,8 +28,24 @@ pub async fn list_users(
 ) -> RouteResult<Json<UserListOut>> {
     admin(&state, &auth, "user.update", None).await?;
     let (limit, offset) = page.bounds();
-    let (items, total) = auth::list_users(state.pool(), limit, offset).await?;
+    let (mut items, total) = auth::list_users(state.pool(), limit, offset).await?;
+    for user in &mut items {
+        mark_blocked(&state, user).await?;
+    }
     Ok(Json(UserListOut { items, total }))
+}
+
+/// Says whether the User's authenticator codes are blocked for now.
+async fn mark_blocked(state: &AppState, user: &mut UserOut) -> RouteResult<()> {
+    let now = state.clock().now();
+    user.second_factor_blocked = totp::codes_blocked(state.pool(), user.id, now).await?;
+    Ok(())
+}
+
+/// The admin User item for `user`.
+async fn marked(state: &AppState, mut user: UserOut) -> RouteResult<Json<UserOut>> {
+    mark_blocked(state, &mut user).await?;
+    Ok(Json(user))
 }
 
 /// Creates a User.
@@ -77,7 +93,7 @@ pub async fn get_user(
 ) -> RouteResult<Json<UserOut>> {
     admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
     match auth::get_user(state.pool(), path.id).await? {
-        Some(user) => Ok(Json(user)),
+        Some(user) => marked(&state, user).await,
         None => Err(RouteError::NotFound("User not found".to_owned())),
     }
 }
@@ -109,7 +125,7 @@ pub async fn update_user(
         state.clock().now(),
     )
     .await?;
-    Ok(Json(user))
+    marked(&state, user).await
 }
 
 /// Deletes a User.
@@ -155,7 +171,7 @@ pub async fn disable_user(
         state.clock().now(),
     )
     .await?;
-    Ok(Json(user))
+    marked(&state, user).await
 }
 
 /// Enables a User.
@@ -178,7 +194,7 @@ pub async fn enable_user(
         state.clock().now(),
     )
     .await?;
-    Ok(Json(user))
+    marked(&state, user).await
 }
 
 /// Resets a User's password.

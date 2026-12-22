@@ -35,6 +35,7 @@ pub mod digest;
 pub mod docs;
 pub mod error;
 pub mod extract;
+pub mod gate;
 pub mod github;
 pub mod github_worker;
 pub mod login_guard;

@@ -9,20 +9,21 @@
 use std::sync::{Arc, OnceLock};
 
 use flakeradar_db::auth::{AuthError, hash_password, random_secret, verify_password};
-use tokio::sync::Semaphore;
+
+use crate::gate::{Gate, GateError};
 
 /// The longest password that is ever hashed, in bytes.
 ///
 /// No password manager makes one near this, and hashing time grows with input.
 pub const PASSWORD_MAX_BYTES: usize = 1024;
 
-/// How many Argon2 runs may happen at once: about 80 MiB at the peak.
-const CONCURRENT_HASHES: usize = 4;
-
 /// Why a password could not be hashed or checked.
 #[derive(Debug, thiserror::Error)]
 pub enum HashingError {
-    /// The blocking task died or the limit was closed.
+    /// Too much hashing is already queued.
+    #[error("too much password work is queued")]
+    Busy,
+    /// The blocking task died.
     #[error("the password task did not finish")]
     Task,
     /// Argon2 refused.
@@ -30,41 +31,32 @@ pub enum HashingError {
     Hash(#[from] AuthError),
 }
 
-/// Hashes and checks passwords with a concurrency limit.
-#[derive(Debug, Clone)]
+/// Hashes and checks passwords, a few at a time with a bounded queue.
+#[derive(Debug, Clone, Default)]
 pub struct Passwords {
-    permits: Arc<Semaphore>,
+    gate: Gate,
     /// The hash an unknown username is checked against, at the same cost.
     dummy: Arc<OnceLock<String>>,
 }
 
-impl Default for Passwords {
-    fn default() -> Self {
+impl Passwords {
+    /// Passwords that admit `capacity` pieces of work, running or waiting.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(CONCURRENT_HASHES)),
+            gate: Gate::with_capacity(capacity),
             dummy: Arc::default(),
         }
     }
-}
 
-impl Passwords {
-    /// Runs `work` on the blocking pool while holding a permit.
+    /// Runs `work` behind the gate.
     async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, HashingError> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_closed| HashingError::Task)?;
-        tokio::task::spawn_blocking(move || {
-            // The permit travels with the work, so a dropped request does not
-            // free it while its hash is still running.
-            let _permit = permit;
-            work()
+        self.gate.run(work).await.map_err(|error| match error {
+            GateError::Busy => HashingError::Busy,
+            GateError::Task => HashingError::Task,
         })
-        .await
-        .map_err(|_join| HashingError::Task)
     }
 
     /// Whether `password` matches `stored`.
@@ -74,7 +66,8 @@ impl Passwords {
     ///
     /// # Errors
     ///
-    /// Returns [`HashingError`] when the work does not finish.
+    /// Returns [`HashingError`] when the queue is full or the work does not
+    /// finish.
     pub async fn verify(
         &self,
         password: String,
@@ -95,7 +88,8 @@ impl Passwords {
     ///
     /// # Errors
     ///
-    /// Returns [`HashingError`] when Argon2 refuses or the work does not finish.
+    /// Returns [`HashingError`] when the queue is full, Argon2 refuses or the
+    /// work does not finish.
     pub async fn hash(&self, password: String) -> Result<String, HashingError> {
         Ok(self.blocking(move || hash_password(&password)).await??)
     }

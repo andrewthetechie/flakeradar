@@ -34,8 +34,9 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::caller::{client_ip, origin_matches, session_cookie};
 use crate::error::{ApiError, RouteError, RouteResult};
-use crate::login_guard::{Key, Throttled};
-use crate::password::PASSWORD_MAX_BYTES;
+use crate::gate::GateError;
+use crate::login_guard::{Key, Limit, Route, Throttled};
+use crate::password::{HashingError, PASSWORD_MAX_BYTES};
 use crate::totp;
 
 /// The largest body a sign-in or account request needs; a captcha payload is
@@ -47,6 +48,9 @@ const BAD_LOGIN: &str = "Invalid username or password";
 
 /// What a failed second step is told.
 const BAD_CODE: &str = "Invalid code";
+
+/// What a code is told once the User's budget of wrong codes is used up.
+const CODES_BLOCKED: &str = "Too many wrong codes. Use a recovery code.";
 
 /// What a dead ticket is told.
 const BAD_TICKET: &str = "Sign in again";
@@ -168,6 +172,28 @@ pub(crate) fn too_many(throttled: Throttled) -> Response {
         .into_response()
 }
 
+/// Seconds a client refused for a full queue waits; a full queue clears in
+/// under this.
+const BUSY_RETRY_SECONDS: &str = "1";
+
+/// The 503 a full work queue answers.
+fn busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(RETRY_AFTER, BUSY_RETRY_SECONDS)],
+        Json(json!({ "detail": "The server is busy; try again shortly." })),
+    )
+        .into_response()
+}
+
+/// The answer to hashing that did not happen: 503 for a full queue, else 500.
+pub(crate) fn unhashed(error: &HashingError) -> RouteResult<Response> {
+    match error {
+        HashingError::Busy => Ok(busy()),
+        HashingError::Task | HashingError::Hash(_) => Err(internal(error)),
+    }
+}
+
 /// A 500 that says nothing, with the cause in the log.
 pub(crate) fn internal(error: &dyn std::fmt::Display) -> RouteError {
     tracing::error!(name: "auth.route.failed", error = %error, "an auth route failed");
@@ -221,17 +247,22 @@ pub(crate) async fn record(
     .await
 }
 
-/// Spends one attempt for `key`, recording the first refusal of a run.
+/// Spends one attempt on `route` from `limit`, recording the first refusal of a run.
 ///
 /// Later refusals are not recorded, so a flood cannot fill the Audit log.
 pub(crate) async fn throttle(
     state: &AppState,
-    key: Key<'_>,
+    route: Route,
+    limit: Limit<'_>,
     actor: &Caller,
     ip: Option<&str>,
     action: &str,
 ) -> RouteResult<Option<Response>> {
-    let Err(throttled) = state.signin().guard.check(key, state.clock().now()) else {
+    let Err(throttled) = state
+        .signin()
+        .guard
+        .check(route, limit, state.clock().now())
+    else {
         return Ok(None);
     };
     if throttled.first {
@@ -340,13 +371,30 @@ pub(crate) async fn auth_state(
 /// # Errors
 ///
 /// Answers 500 when no challenge can be made.
-#[utoipa::path(get, path = "/api/auth/captcha", tag = "auth", responses((status = 200, description = "An ALTCHA challenge", body = Object)))]
-pub async fn captcha(State(state): State<AppState>) -> RouteResult<Response> {
-    let challenge = state
+/// An address over its limit gets 429 and a full work queue 503.
+#[utoipa::path(get, path = "/api/auth/captcha", tag = "auth", responses((status = 200, description = "An ALTCHA challenge", body = Object), (status = 429, description = "Too many attempts"), (status = 503, description = "The server is busy")))]
+pub(crate) async fn captcha(
+    State(state): State<AppState>,
+    client: Client,
+) -> RouteResult<Response> {
+    let now = state.clock().now();
+    let limit = Limit::Address(client.ip.as_deref());
+    if let Err(throttled) = state.signin().guard.check(Route::Captcha, limit, now) {
+        return Ok(too_many(throttled));
+    }
+    let signin = state.shared_signin();
+    let made = state
         .signin()
-        .captcha
-        .challenge(state.clock().now())
-        .ok_or_else(|| internal(&"no captcha challenge could be made"))?;
+        .captcha_gate
+        .run(move || signin.captcha.challenge(now))
+        .await;
+    let challenge = match made {
+        Ok(challenge) => {
+            challenge.ok_or_else(|| internal(&"no captcha challenge could be made"))?
+        }
+        Err(GateError::Busy) => return Ok(busy()),
+        Err(GateError::Task) => return Err(internal(&"the captcha task did not finish")),
+    };
     Ok(([(CACHE_CONTROL, "no-store")], Json(challenge)).into_response())
 }
 
@@ -383,8 +431,9 @@ pub(crate) async fn sign_in(
     let address = Key::Address(ip);
     let username = Key::Username(&name);
     let unknown = anonymous(body.username.trim());
-    for key in [address, username] {
-        if let Some(response) = throttle(&state, key, &unknown, ip, "login").await? {
+    for limit in [Limit::Address(ip), Limit::Pair(&name, ip)] {
+        if let Some(response) = throttle(&state, Route::Login, limit, &unknown, ip, "login").await?
+        {
             return Ok(response);
         }
     }
@@ -416,15 +465,11 @@ pub(crate) async fn sign_in(
         .await?;
         return Ok(refused("Solve the captcha and try again", true));
     }
-    let matches = state
-        .signin()
-        .passwords
-        .verify(
-            body.password,
-            found.as_ref().map(|user| user.password_hash.clone()),
-        )
-        .await
-        .map_err(|error| internal(&error))?;
+    let stored = found.as_ref().map(|user| user.password_hash.clone());
+    let matches = match state.signin().passwords.verify(body.password, stored).await {
+        Ok(matches) => matches,
+        Err(error) => return unhashed(&error),
+    };
     let user = match found {
         Some(user) if matches && !user.disabled => user,
         other => {
@@ -581,8 +626,16 @@ pub(crate) async fn second_step(
     let guard = &state.signin().guard;
     let address = Key::Address(ip);
     let nobody = anonymous("");
-    if let Some(response) = throttle(&state, address, &nobody, ip, "login.challenge_failed").await?
-    {
+    // Recovery codes keep their own limits, so wrong authenticator codes never
+    // use them up.
+    let route = if body.code.is_some() {
+        Route::Totp
+    } else {
+        Route::Recovery
+    };
+    let limit = Limit::Address(ip);
+    let action = "login.challenge_failed";
+    if let Some(response) = throttle(&state, route, limit, &nobody, ip, action).await? {
         return Ok(response);
     }
     let now = state.clock().now();
@@ -616,8 +669,8 @@ pub(crate) async fn second_step(
     let actor = user_caller(user.user_id, &user.username);
     let name = username_key(&user.username);
     let username = Key::Username(&name);
-    if let Some(response) = throttle(&state, username, &actor, ip, "login.challenge_failed").await?
-    {
+    let limit = Limit::Pair(&name, ip);
+    if let Some(response) = throttle(&state, route, limit, &actor, ip, action).await? {
         return Ok(response);
     }
     let (proof, method) = match (body.code, body.recovery_code) {
@@ -648,19 +701,15 @@ pub(crate) async fn second_step(
         proof,
         actor: &actor,
     };
-    let Some(secret) = exchange(&state, attempt, &client).await? else {
-        count_failure(&state, [address, username]);
-        let detail = json!({ "challenge": method });
-        record(
-            &state,
-            &actor,
-            ip,
-            "login.challenge_failed",
-            AuditOutcome::Failed,
-            detail,
-        )
-        .await?;
-        return Ok(refused(BAD_CODE, false));
+    let secret = match exchange(&state, attempt, &client).await? {
+        Exchanged::SignedIn(secret) => secret,
+        Exchanged::Blocked => return Ok(refused(CODES_BLOCKED, false)),
+        Exchanged::Refused => {
+            count_failure(&state, [address, username]);
+            let detail = json!({ "challenge": method });
+            record(&state, &actor, ip, action, AuditOutcome::Failed, detail).await?;
+            return Ok(refused(BAD_CODE, false));
+        }
     };
     state.signin().guard.succeed(username);
     signed_in(&state, user.user_id, &secret).await
@@ -674,19 +723,38 @@ struct Exchange<'a> {
     actor: &'a Caller,
 }
 
+/// How a second step ended.
+enum Exchanged {
+    /// A session with this secret was made.
+    SignedIn(String),
+    /// The ticket or the code was spent already, or the code is wrong.
+    Refused,
+    /// No authenticator code of this User is checked for now.
+    Blocked,
+}
+
 /// Spends the ticket and the code and makes the session, all or nothing.
 ///
-/// Answers `None` when either was already spent or the code is wrong, so a race
-/// for one of them has one winner and a loser spends nothing.
+/// A race for either has one winner and a loser spends nothing. A wrong
+/// authenticator code is counted against the User's budget.
 async fn exchange(
     state: &AppState,
     attempt: Exchange<'_>,
     client: &Client,
-) -> RouteResult<Option<String>> {
+) -> RouteResult<Exchanged> {
     let now = state.clock().now();
     let user = attempt.user;
-    let transaction = state.pool().begin().await?;
+    let outer = state.pool().begin().await?;
+    login::lock_user(&outer, user.user_id).await?;
+    let by_code = matches!(attempt.proof, Proof::Step(_));
+    if by_code && totp_store::codes_blocked(&outer, user.user_id, now).await? {
+        outer.rollback().await?;
+        return Ok(Exchanged::Blocked);
+    }
+    // Nested, so a failure undoes what it spent and can still be counted.
+    let transaction = outer.begin().await?;
     let mut proven = login::consume_ticket(&transaction, attempt.ticket_id, now).await?;
+    let had_ticket = proven;
     if proven {
         proven = match &attempt.proof {
             Proof::Step(Some(step)) => {
@@ -719,12 +787,18 @@ async fn exchange(
     } else {
         None
     };
-    if secret.is_some() {
+    if let Some(secret) = secret {
         transaction.commit().await?;
-    } else {
-        transaction.rollback().await?;
+        outer.commit().await?;
+        return Ok(Exchanged::SignedIn(secret));
     }
-    Ok(secret)
+    transaction.rollback().await?;
+    if by_code && had_ticket && !proven {
+        let ip = client.ip.as_deref();
+        totp_store::count_wrong_code(&outer, user.user_id, attempt.actor, ip, now).await?;
+    }
+    outer.commit().await?;
+    Ok(Exchanged::Refused)
 }
 
 /// Ends the session the cookie names.

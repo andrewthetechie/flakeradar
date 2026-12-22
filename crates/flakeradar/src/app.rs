@@ -21,8 +21,10 @@ use sea_orm::DatabaseConnection;
 
 use crate::assets::{Asset, AssetSource, NoAssets};
 use crate::error::ApiError;
+use crate::gate::Gate;
 use crate::github::Api;
 use crate::middleware::{cors_layer, report_arrival, request_log_layer};
+use crate::password::Passwords;
 use crate::routes;
 use crate::settings::Settings;
 use crate::signin::SignInServices;
@@ -109,6 +111,22 @@ impl AppState {
             ..SignInServices::default()
         });
         self
+    }
+
+    /// Sets how much hashing and captcha work may run or wait at once, so a
+    /// test can fill the queues. Call it after [`AppState::with_captcha_work`].
+    #[must_use]
+    pub fn with_sign_in_capacity(mut self, capacity: usize) -> Self {
+        if let Some(signin) = Arc::get_mut(&mut self.signin) {
+            signin.passwords = Passwords::with_capacity(capacity);
+            signin.captcha_gate = Gate::with_capacity(capacity);
+        }
+        self
+    }
+
+    /// The sign-in services, for work that outlives its request.
+    pub(crate) fn shared_signin(&self) -> Arc<SignInServices> {
+        Arc::clone(&self.signin)
     }
 
     /// The hashing limit, attempt limits and captcha.

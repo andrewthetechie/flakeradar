@@ -24,8 +24,10 @@ use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiPath, ApiQuery, Validate};
-use crate::login_guard::Key;
-use crate::routes::login::{BODY_LIMIT, Client, SecretJson, bounded, internal, record, throttle};
+use crate::login_guard::{Key, Limit, Route};
+use crate::routes::login::{
+    BODY_LIMIT, Client, SecretJson, bounded, internal, record, throttle, unhashed,
+};
 use crate::totp;
 
 /// The page size the activity list defaults to.
@@ -98,17 +100,18 @@ async fn confirm_password(
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authentication required"))?;
     let ip = signed.client_ip.as_deref();
     let name = flakeradar_db::auth::username_key(&user.username);
-    for key in [Key::Address(ip), Key::Username(&name)] {
-        if let Some(response) = throttle(state, key, &signed.caller, ip, action).await? {
+    for limit in [Limit::Address(ip), Limit::Pair(&name, ip)] {
+        if let Some(response) =
+            throttle(state, Route::Account, limit, &signed.caller, ip, action).await?
+        {
             return Ok(Err(response));
         }
     }
-    let matches = state
-        .signin()
-        .passwords
-        .verify(password, Some(user.password_hash.clone()))
-        .await
-        .map_err(|error| internal(&error))?;
+    let stored = Some(user.password_hash.clone());
+    let matches = match state.signin().passwords.verify(password, stored).await {
+        Ok(matches) => matches,
+        Err(error) => return unhashed(&error).map(Err),
+    };
     if matches {
         return Ok(Ok(user));
     }
@@ -166,12 +169,10 @@ pub(crate) async fn change_password(
             Ok(user) => user,
             Err(response) => return Ok(response),
         };
-    let hash = state
-        .signin()
-        .passwords
-        .hash(body.new_password)
-        .await
-        .map_err(|error| internal(&error))?;
+    let hash = match state.signin().passwords.hash(body.new_password).await {
+        Ok(hash) => hash,
+        Err(error) => return unhashed(&error),
+    };
     let changed = login::change_password(
         state.pool(),
         user.user_id,
@@ -275,8 +276,17 @@ pub(crate) async fn totp_confirm(
     let address = Key::Address(ip);
     let name = flakeradar_db::auth::username_key(&signed.caller.name);
     let username = Key::Username(&name);
-    for key in [address, username] {
-        if let Some(response) = throttle(&state, key, &signed.caller, ip, "totp.enable").await? {
+    for limit in [Limit::Address(ip), Limit::Pair(&name, ip)] {
+        if let Some(response) = throttle(
+            &state,
+            Route::Account,
+            limit,
+            &signed.caller,
+            ip,
+            "totp.enable",
+        )
+        .await?
+        {
             return Ok(response);
         }
     }

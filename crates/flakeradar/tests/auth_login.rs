@@ -8,11 +8,13 @@
 )]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use altcha::{Challenge, Payload, SolveChallengeOptions, solve_challenge};
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -219,6 +221,20 @@ fn text_of(body: &Value, field: &str) -> String {
         .and_then(Value::as_str)
         .expect("a string field")
         .to_owned()
+}
+
+/// A JSON request as the client at `peer` would send it.
+async fn from(app: &Router, peer: &str, method: Method, uri: &str, body: Value) -> Reply {
+    let peer: SocketAddr = format!("{peer}:40000").parse().expect("an address");
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("origin", ORIGIN)
+        .header("content-type", "application/json")
+        .extension(ConnectInfo(peer))
+        .body(Body::from(body.to_string()))
+        .expect("the request builds");
+    send(app, request).await
 }
 
 async fn call(
@@ -459,6 +475,204 @@ async fn one_address_is_limited_across_usernames() {
     }
     let reply = site.login("another", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+const ATTACKER: &str = "198.51.100.66";
+const OWNER: &str = "203.0.113.5";
+
+#[tokio::test]
+async fn one_address_cannot_stop_a_login_from_another_over_http() {
+    let site = site(&[]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let attempt = |peer, password: &str| {
+        let body = json!({"username": "ada", "password": password});
+        from(&site.app, peer, Method::POST, "/api/auth/login", body)
+    };
+    let mut last = StatusCode::OK;
+    for _ in 0..12 {
+        last = attempt(ATTACKER, "wrong-password-1!").await.status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "the attacker is held");
+    let reply = attempt(OWNER, PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn one_address_cannot_stop_a_login_from_another_over_https() {
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let attempt = |peer, body| from(&site.app, peer, Method::POST, "/api/auth/login", body);
+    let wrong = json!({"username": "ada", "password": "wrong-password-1!"});
+    for _ in 0..12 {
+        let _ = attempt(ATTACKER, wrong.clone()).await;
+    }
+    assert_eq!(
+        attempt(ATTACKER, wrong).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let plain = json!({"username": "ada", "password": PASSWORD});
+    let reply = attempt(OWNER, plain).await;
+    assert_eq!(reply.json()["captcha_required"], true, "{}", reply.text());
+    let body = json!({"username": "ada", "password": PASSWORD, "captcha": solved(&site).await});
+    let reply = attempt(OWNER, body).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn the_second_step_and_account_routes_have_their_own_limits() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let (_, codes) = site.enroll(&cookie).await;
+    let ticket = site.ticket("ada").await;
+    for _ in 0..12 {
+        let _ = site.login("ada", "wrong-password-1!").await;
+    }
+    let reply = site.login("ada", PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    let reply = site
+        .second(json!({"ticket": ticket, "recovery_code": codes.first()}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&cookie),
+            json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let reply = site.login("ada", NEW_PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn twenty_wrong_codes_block_codes_but_not_recovery_codes() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("Root", AccessLevel::Admin, false).await;
+    let ada = site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let (secret, codes) = site.enroll(&cookie).await;
+    let admin = site.signed_in("root").await;
+    let item = format!("/api/admin/users/{}", ada.id);
+    let blocked =
+        async || site.get(&item, Some(&admin)).await.json()["second_factor_blocked"] == true;
+
+    // Spread over time, so only the stored budget can stop them.
+    for wrong in 0..20 {
+        assert!(!blocked().await, "after {wrong}");
+        site.clock.advance(Duration::minutes(5));
+        let ticket = site.ticket("ada").await;
+        let reply = site.second(json!({"ticket": ticket, "code": "x"})).await;
+        assert_eq!(reply.json()["detail"], "Invalid code", "{wrong}");
+    }
+    assert!(blocked().await);
+    let list = site.get("/api/admin/users", Some(&admin)).await.json();
+    let flags: Vec<_> = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|user| user["second_factor_blocked"] == true)
+        .collect();
+    assert_eq!(flags.iter().filter(|flag| **flag).count(), 1);
+
+    for _ in 0..2 {
+        site.clock.advance(Duration::minutes(5));
+        let ticket = site.ticket("ada").await;
+        let right = json!({"ticket": ticket, "code": site.code(&secret)});
+        let reply = site.second(right).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert!(reply.text().contains("recovery code"), "{}", reply.text());
+    }
+    assert_eq!(
+        site.count("audit_events WHERE action = 'totp.blocked'")
+            .await,
+        1
+    );
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&cookie))
+            .await
+            .status,
+        StatusCode::OK,
+        "open sessions keep working"
+    );
+    let ticket = site.ticket("ada").await;
+    let recovery = json!({"ticket": ticket, "recovery_code": codes.first()});
+    assert_eq!(site.second(recovery).await.status, StatusCode::OK);
+
+    site.clock.advance(Duration::hours(24));
+    let admin = site.signed_in("root").await;
+    let reply = site.get(&item, Some(&admin)).await.json();
+    assert_eq!(reply["second_factor_blocked"], false, "the window passed");
+    let ticket = site.ticket("ada").await;
+    let right = json!({"ticket": ticket, "code": site.code(&secret)});
+    assert_eq!(site.second(right).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_admin_reset_lifts_a_block() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("Root", AccessLevel::Admin, false).await;
+    let ada = site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let _ = site.enroll(&cookie).await;
+    let admin = site.signed_in("root").await;
+    for _ in 0..19 {
+        site.clock.advance(Duration::minutes(5));
+        let ticket = site.ticket("ada").await;
+        let _ = site.second(json!({"ticket": ticket, "code": "x"})).await;
+    }
+    // Two requests race for the last guess; only one is checked.
+    site.clock.advance(Duration::minutes(5));
+    let (first, second) = (site.ticket("ada").await, site.ticket("ada").await);
+    let _ = tokio::join!(
+        site.second(json!({"ticket": first, "code": "x"})),
+        site.second(json!({"ticket": second, "code": "x"})),
+    );
+    assert_eq!(site.count("totp_failures").await, 20);
+    let reset = format!("/api/admin/users/{}/totp/reset", ada.id);
+    let reply = site.send(Method::POST, &reset, Some(&admin), None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(site.count("totp_failures").await, 0);
+}
+
+#[tokio::test]
+async fn captcha_challenges_are_limited_by_address() {
+    let site = site(&[]).await;
+    let challenge = |peer| {
+        from(
+            &site.app,
+            peer,
+            Method::GET,
+            "/api/auth/captcha",
+            Value::Null,
+        )
+    };
+    for _ in 0..30 {
+        assert_eq!(challenge(ATTACKER).await.status, StatusCode::OK);
+    }
+    let reply = challenge(ATTACKER).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(reply.header("retry-after").is_some());
+    assert_eq!(challenge(OWNER).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_full_work_queue_answers_503_with_retry_after() {
+    let db = TestDb::new().await.expect("a test database");
+    let state = AppState::new(db.connection().clone(), Arc::new(settings(&[])))
+        .expect("the app state builds")
+        .with_sign_in_capacity(0);
+    let app = build_app(state);
+    let login = json!({"username": "ada", "password": PASSWORD});
+    for (method, uri, body) in [
+        (Method::POST, "/api/auth/login", login),
+        (Method::GET, "/api/auth/captcha", Value::Null),
+    ] {
+        let reply = from(&app, OWNER, method, uri, body).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(reply.header("retry-after").as_deref(), Some("1"), "{uri}");
+    }
 }
 
 /// Fetches a challenge and answers it as the widget would.
