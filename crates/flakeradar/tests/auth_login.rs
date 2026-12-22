@@ -28,7 +28,7 @@ use flakeradar_core::account::{LoginOut, MeOut};
 use flakeradar_core::auth::{AccessLevel, Caller, UserOut};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
-use flakeradar_test_support::{Reply, TestDb, send, settings};
+use flakeradar_test_support::{Reply, TestDb, send, settings, sign_in};
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
 use totp_rs::{Builder, Secret};
@@ -1425,16 +1425,15 @@ async fn request_bodies_and_the_ticket_answer_never_print_their_secrets() {
 
 #[tokio::test]
 async fn account_routes_refuse_a_token_and_each_wrong_step() {
-    let site = site(&[
-        ("FLAKERADAR_TOTP_KEY", KEY_A),
-        ("FLAKERADAR_API_TOKEN", "shared-token"),
-    ])
-    .await;
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
 
     let token = Request::builder()
         .uri("/api/account/sessions")
-        .header("x-api-key", "shared-token")
+        .header(
+            "x-api-key",
+            sign_in(&site.db, AccessLevel::Write, None).token,
+        )
         .body(Body::empty())
         .expect("the request builds");
     assert_eq!(send(&site.app, token).await.status, StatusCode::FORBIDDEN);
