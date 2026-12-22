@@ -8,7 +8,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,9 +90,30 @@ fn digest_task(
 /// there is no default account and every closed route answers 401. An HTTPS
 /// public URL with no trusted proxy shares one client address between every
 /// client for the login limits, which would let one address throttle all logins.
+/// A listener beyond loopback without an HTTPS public URL leaves the session
+/// cookie without `Secure` and turns the login captcha off.
 const NO_USERS_WARNING: &str =
     "no User exists yet; create the first admin with: flakeradar admin create <username>";
 const SHARED_ADDRESS_WARNING: &str = "PUBLIC_URL is https and TRUSTED_PROXIES is empty; every client shares one address for the login limits";
+const NON_LOOPBACK_HTTP_WARNING: &str = "the server listens on more than loopback and PUBLIC_URL is not https; the session cookie is not Secure and the login captcha is off; set PUBLIC_URL to this instance's https:// URL";
+
+/// Whether a bind host listens only on loopback.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether `settings` names an HTTPS public URL.
+fn has_https_public_url(settings: &Settings) -> bool {
+    settings
+        .public_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+}
 
 async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow::Result<()> {
     if flakeradar_db::login::setup_required(pool)
@@ -101,16 +122,17 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
     {
         tracing::warn!(name: "server.no_users", message = NO_USERS_WARNING);
     }
-    if settings
-        .public_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("https://")
-        && settings.trusted_proxy_nets().is_empty()
-    {
+    if has_https_public_url(settings) && settings.trusted_proxy_nets().is_empty() {
         tracing::warn!(
             name: "server.trusted_proxies_missing",
             message = SHARED_ADDRESS_WARNING
+        );
+    }
+    if !is_loopback_host(&settings.host) && !has_https_public_url(settings) {
+        tracing::warn!(
+            name: "server.non_loopback_without_https",
+            host = %settings.host,
+            message = NON_LOOPBACK_HTTP_WARNING
         );
     }
     Ok(())
