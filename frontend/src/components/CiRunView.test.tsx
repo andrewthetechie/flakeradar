@@ -206,7 +206,9 @@ describe("CiRunView", () => {
     expect(onOpenJob).toHaveBeenCalledWith(5);
   });
 
-  it("says how many failures are shown when the response is truncated", () => {
+  // 500 rows render synchronously; under the full suite's parallel load the
+  // default 5s test timeout has flaked, so this one gets a roomier ceiling.
+  it("says how many failures are shown when the response is truncated", { timeout: 20_000 }, () => {
     render(
       <View
         run={data({

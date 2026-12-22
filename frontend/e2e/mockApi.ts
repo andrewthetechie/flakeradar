@@ -51,6 +51,8 @@ export interface Mock {
   /** Called each time this entry answers, with the request, so a test can
    *  count requests or read the payload that was sent. */
   onCall?: (request: Request) => void;
+  /** Hold the answer this long before fulfilling (an in-flight decision). */
+  delayMs?: number;
 }
 
 export interface InstalledMocks {
@@ -94,12 +96,14 @@ export function mockApi(page: Page, declared: ApiFailure[], mocks: Mock[]): Inst
     if (status >= 400) declared.push({ path: url.pathname, status });
     mock.onCall?.(route.request());
     const body = mock.bodyFn ? mock.bodyFn(url) : mock.body;
-    void route.fulfill({
-      status,
-      contentType: "application/json",
-      headers: mock.headers,
-      body: JSON.stringify(body),
-    });
+    const fulfill = () =>
+      route.fulfill({
+        status,
+        contentType: "application/json",
+        headers: mock.headers,
+        body: JSON.stringify(body),
+      });
+    void (mock.delayMs ? new Promise((r) => setTimeout(r, mock.delayMs)).then(fulfill) : fulfill());
   });
   return {
     assertNoUnmocked: () =>
