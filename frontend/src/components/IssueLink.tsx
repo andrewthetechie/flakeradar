@@ -1,4 +1,5 @@
 import type { ReactNode, MouseEvent } from "react";
+import { safeHttpUrl } from "../safeUrl";
 
 /** Link to a Test's auto-filed GitHub issue; renders nothing until one exists. */
 export function IssueLink({
@@ -20,9 +21,10 @@ export function IssueLink({
   children: ReactNode;
 }) {
   if (number == null) return null;
+  const href = safeHttpUrl(url);
   return (
     <a
-      href={url ?? undefined}
+      href={href ?? undefined}
       onClick={onClick}
       target="_blank"
       rel="noreferrer"

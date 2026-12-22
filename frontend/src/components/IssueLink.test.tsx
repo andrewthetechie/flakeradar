@@ -44,4 +44,17 @@ describe("IssueLink", () => {
     expect(anchor.tagName).toBe("A");
     expect(anchor).not.toHaveAttribute("href");
   });
+
+  it("renders a non-http link target as text without a link", () => {
+    for (const unsafe of ["javascript:alert(1)", "data:text/html,<script>x</script>"]) {
+      const { unmount } = render(
+        <IssueLink number={3} url={unsafe}>
+          #3
+        </IssueLink>,
+      );
+      expect(screen.queryByRole("link", { name: "#3" })).toBeNull();
+      expect(screen.getByText("#3")).not.toHaveAttribute("href");
+      unmount();
+    }
+  });
 });
