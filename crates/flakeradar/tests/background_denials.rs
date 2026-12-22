@@ -1,0 +1,820 @@
+//! Denied by-id reads and writes move the Repo lookup and Audit entry to a
+//! bounded background path, and known Caller refusals share the same limit.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when a fixture or an answer is not what it should be"
+)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode};
+use chrono::{DateTime, FixedOffset};
+use flakeradar::app::{AppState, build_app};
+use flakeradar_core::auth::{AccessLevel, Caller};
+use flakeradar_db::auth::{self as db_auth, NewToken};
+use flakeradar_test_support::{
+    FixedClock, MCP_PROTOCOL, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_pipeline, make_project,
+    make_report, make_test_case, mcp_meta, mcp_sign_in, request_with_headers, send, settings,
+    sign_in, wait_until,
+};
+use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+
+fn instant() -> DateTime<FixedOffset> {
+    DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant")
+}
+
+fn app_with(db: &TestDb, pairs: &[(&str, &str)]) -> Router {
+    let state = AppState::new(db.connection().clone(), Arc::new(settings(pairs)))
+        .expect("the app state builds")
+        .with_clock(Arc::new(FixedClock::new(instant())));
+    build_app(state)
+}
+
+async fn count(db: &TestDb, from: &str) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT count(*) AS total FROM {from}"),
+        ))
+        .await
+        .expect("the count runs")
+        .expect("one row");
+    row.try_get("", "total").expect("a total")
+}
+
+fn request_from(
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+    peer: &str,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(text) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(text)
+        }
+        None => Body::empty(),
+    };
+    let mut request = builder.body(body).expect("the request builds");
+    let peer: SocketAddr = peer.parse().expect("an address");
+    let _ = request.extensions_mut().insert(ConnectInfo(peer));
+    request
+}
+
+async fn send_from(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+    peer: &str,
+) -> Reply {
+    send(app, request_from(method, uri, headers, body, peer)).await
+}
+
+async fn get_from(app: &Router, uri: &str, headers: &[(&str, &str)], peer: &str) -> Reply {
+    send_from(app, Method::GET, uri, headers, None, peer).await
+}
+
+async fn mcp_from_peer(
+    app: &Router,
+    token: &str,
+    name: &str,
+    arguments: Value,
+    peer: &str,
+) -> Reply {
+    let params = json!({"name": name, "arguments": arguments, "_meta": mcp_meta()});
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+    let authorization = format!("Bearer {token}");
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp/")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", MCP_PROTOCOL)
+        .header("authorization", authorization)
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", name)
+        .body(Body::from(body.to_string()))
+        .expect("the request builds");
+    let peer: SocketAddr = peer.parse().expect("an address");
+    let _ = request.extensions_mut().insert(ConnectInfo(peer));
+    send(app, request).await
+}
+
+struct Outside {
+    db: TestDb,
+    app: Router,
+    test_id: i64,
+    job_id: i64,
+    report_id: i64,
+}
+
+async fn outside() -> Outside {
+    let db = TestDb::new().await.expect("a test database");
+    let one = make_project()
+        .repo("acme/one")
+        .project("default")
+        .create(&db)
+        .await;
+    let two = make_project()
+        .repo("acme/two")
+        .project("default")
+        .create(&db)
+        .await;
+    let _ = make_test_case(&one).name("one").create(&db).await;
+    let test = make_test_case(&two).name("outside").create(&db).await;
+    let pipeline = make_pipeline()
+        .repo("acme/two")
+        .name("ci")
+        .create(&db)
+        .await;
+    let job = make_job(&pipeline).name("outside_job").create(&db).await;
+    let report = make_report(&two, two.repo_id)
+        .commit_sha("outside")
+        .status("failed")
+        .create(&db)
+        .await;
+    let app = app_with(
+        &db,
+        &[
+            ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+            ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+        ],
+    );
+    Outside {
+        db,
+        app,
+        test_id: i64::from(test.id),
+        job_id: i64::from(job.id),
+        report_id: i64::from(report.id),
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture drives every by-id read route, the MCP tools and the limit"
+)]
+async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let admin = sign_in(db, AccessLevel::Admin, None);
+
+    // One entry for twenty probes by one Caller and address, with the rest counted.
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let peer = "192.0.2.10:4000";
+    for _ in 0..20 {
+        let reply = get_from(
+            app,
+            &format!("/api/tests/{}/history", site.test_id),
+            &[("x-api-key", &reader.token)],
+            peer,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    let entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.10' \
+         AND caller_kind = 'api_token' AND caller_name <> ''",
+        site.test_id
+    );
+    let db_ref = &site.db;
+    let entry_ref = entry.clone();
+    wait_until("the outside-Scope Test read is audited", || {
+        let entry = entry_ref.clone();
+        async move { count(db_ref, &entry).await == 1 }
+    })
+    .await;
+    let _ = request_with_headers(
+        app,
+        Method::GET,
+        "/api/admin/audit",
+        &[("cookie", &admin.cookie)],
+    )
+    .await;
+    let suppressed = format!("{entry} AND detail->>'suppressed' = '19'");
+    let db_ref = &site.db;
+    wait_until("the limit counts the other nineteen Test reads", || {
+        let suppressed = suppressed.clone();
+        async move { count(db_ref, &suppressed).await == 1 }
+    })
+    .await;
+
+    // A missing id leaves no entry and does not stop a later real miss.
+    let missing_reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let missing_peer = "192.0.2.11:4000";
+    let reply = get_from(
+        app,
+        "/api/tests/999999/history",
+        &[("x-api-key", &missing_reader.token)],
+        missing_peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &[("x-api-key", &missing_reader.token)],
+        missing_peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let existing = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND target = '{}' AND ip = '192.0.2.11'",
+        site.test_id
+    );
+    let db_ref = &site.db;
+    wait_until("the later real miss is audited", || {
+        let existing = existing.clone();
+        async move { count(db_ref, &existing).await == 1 }
+    })
+    .await;
+    assert_eq!(
+        count(
+            db,
+            "audit_events WHERE target = '999999' AND outcome = 'denied'"
+        )
+        .await,
+        0
+    );
+
+    // Job and Report reads by id leave their entries too.
+    let job_reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let reply = get_from(
+        app,
+        &format!("/api/jobs/{}/history", site.job_id),
+        &[("x-api-key", &job_reader.token)],
+        "192.0.2.12:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let job_entry = format!(
+        "audit_events WHERE action = 'read.jobs' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.12'",
+        site.job_id
+    );
+    let db_ref = &site.db;
+    wait_until("the outside-Scope Job read is audited", || {
+        let job_entry = job_entry.clone();
+        async move { count(db_ref, &job_entry).await == 1 }
+    })
+    .await;
+
+    let report_reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let reply = get_from(
+        app,
+        &format!("/api/reports/{}", site.report_id),
+        &[("x-api-key", &report_reader.token)],
+        "192.0.2.13:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let report_entry = format!(
+        "audit_events WHERE action = 'read.reports' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.13'",
+        site.report_id
+    );
+    let db_ref = &site.db;
+    wait_until("the outside-Scope Report read is audited", || {
+        let report_entry = report_entry.clone();
+        async move { count(db_ref, &report_entry).await == 1 }
+    })
+    .await;
+
+    // The MCP detail tools by id leave entries with the User and client too.
+    let mcp_test = mcp_sign_in(app, db, "agent-test", AccessLevel::Read, &["acme/one"]).await;
+    let reply = mcp_from_peer(
+        app,
+        &mcp_test.access_token,
+        "get_test",
+        json!({"test_id": site.test_id}),
+        "192.0.2.14:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.text().contains("\"isError\":true"));
+    let mcp_entry = format!(
+        "audit_events WHERE action = 'read.mcp' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.14' \
+         AND caller_kind = 'user' AND client_name = 'Test client'",
+        site.test_id
+    );
+    let db_ref = &site.db;
+    wait_until("the outside-Scope MCP Test read is audited", || {
+        let mcp_entry = mcp_entry.clone();
+        async move { count(db_ref, &mcp_entry).await == 1 }
+    })
+    .await;
+
+    let mcp_job = mcp_sign_in(app, db, "agent-job", AccessLevel::Read, &["acme/one"]).await;
+    let reply = mcp_from_peer(
+        app,
+        &mcp_job.access_token,
+        "get_job",
+        json!({"job_id": site.job_id}),
+        "192.0.2.15:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.text().contains("\"isError\":true"));
+    let mcp_entry = format!(
+        "audit_events WHERE action = 'read.mcp' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.15'",
+        site.job_id
+    );
+    let db_ref = &site.db;
+    wait_until("the outside-Scope MCP Job read is audited", || {
+        let mcp_entry = mcp_entry.clone();
+        async move { count(db_ref, &mcp_entry).await == 1 }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lock proves every by-id read and write answers before its Audit entry"
+)]
+async fn outside_scope_by_id_answers_do_not_wait_for_the_audit_insert() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let writer = sign_in(db, AccessLevel::Write, Some(&["acme/one"]));
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let bound = Duration::from_secs(5);
+
+    let request = request_from(
+        Method::GET,
+        &format!("/api/tests/{}/history", site.test_id),
+        &[("x-api-key", &reader.token)],
+        None,
+        "192.0.2.20:4000",
+    );
+    let reply = tokio::time::timeout(bound, send(app, request))
+        .await
+        .expect("the read answers while the Audit log is locked");
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let request = request_from(
+        Method::GET,
+        "/api/tests/999999/history",
+        &[("x-api-key", &reader.token)],
+        None,
+        "192.0.2.20:4000",
+    );
+    let reply = tokio::time::timeout(bound, send(app, request))
+        .await
+        .expect("a missing read answers while the Audit log is locked");
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let request = request_from(
+        Method::PUT,
+        &format!("/api/tests/{}/issue", site.test_id),
+        &[("x-api-key", &writer.token)],
+        Some(json!({"number": 9}).to_string()),
+        "192.0.2.21:4000",
+    );
+    let reply = tokio::time::timeout(bound, send(app, request))
+        .await
+        .expect("the link refusal answers while the Audit log is locked");
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let request = request_from(
+        Method::POST,
+        &format!("/api/tests/{}/quarantine", site.test_id),
+        &[
+            ("cookie", &writer.cookie),
+            ("origin", MCP_PUBLIC_URL),
+            ("host", "localhost:8000"),
+        ],
+        Some(json!({"quarantined": true}).to_string()),
+        "192.0.2.22:4000",
+    );
+    let reply = tokio::time::timeout(bound, send(app, request))
+        .await
+        .expect("the quarantine refusal answers while the Audit log is locked");
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let request = request_from(
+        Method::POST,
+        &format!("/api/reports/{}/retry", site.report_id),
+        &[("x-api-key", &writer.token)],
+        None,
+        "192.0.2.23:4000",
+    );
+    let reply = tokio::time::timeout(bound, send(app, request))
+        .await
+        .expect("the retry refusal answers while the Audit log is locked");
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let request = request_from(
+        Method::DELETE,
+        "/api/reports/999999",
+        &[("x-api-key", &writer.token)],
+        None,
+        "192.0.2.24:4000",
+    );
+    let reply = tokio::time::timeout(bound, send(app, request))
+        .await
+        .expect("a missing delete refusal answers while the Audit log is locked");
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    lock.rollback().await.expect("unlocked");
+
+    for (action, target) in [
+        ("read.tests", site.test_id),
+        ("issue.link", site.test_id),
+        ("test.quarantine", site.test_id),
+        ("report.retry", site.report_id),
+    ] {
+        let entry = format!(
+            "audit_events WHERE action = '{action}' AND outcome = 'denied' \
+             AND repo = 'acme/two' AND target = '{target}'"
+        );
+        let db_ref = &site.db;
+        wait_until("the refused by-id write is audited", || {
+            let entry = entry.clone();
+            async move { count(db_ref, &entry).await == 1 }
+        })
+        .await;
+    }
+    assert_eq!(
+        count(
+            db,
+            "audit_events WHERE target = '999999' AND outcome = 'denied'"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn background_denial_work_is_bounded_and_counts_drops_as_suppressed() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let admin = sign_in(db, AccessLevel::Admin, None);
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+
+    let probe = async |n: usize| {
+        let address = format!("198.51.100.{n}");
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/tests/{}/history", site.test_id))
+            .header("x-api-key", reader.token.as_str())
+            .header("x-forwarded-for", address)
+            .body(Body::empty())
+            .expect("the request builds");
+        let mut request = request;
+        let peer: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+        let _ = request.extensions_mut().insert(ConnectInfo(peer));
+        tokio::time::timeout(Duration::from_secs(5), send(app, request))
+            .await
+            .expect("the read answers while the Audit log is locked")
+            .status
+    };
+
+    assert_eq!(probe(1).await, StatusCode::NOT_FOUND);
+    let db_ref = &site.db;
+    wait_until(
+        "the background worker waits on the Audit log",
+        || async move {
+            let row = db_ref
+                .connection()
+                .query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT count(*) AS total FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        .to_owned(),
+                ))
+                .await
+                .expect("the wait query runs")
+                .expect("one row");
+            let waiting: i64 = row.try_get("", "total").expect("a total");
+            waiting > 0
+        },
+    )
+    .await;
+
+    // The worker holds one job; the queue takes thirty-two and drops the rest.
+    for n in 2..=33 {
+        assert_eq!(probe(n).await, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(probe(34).await, StatusCode::NOT_FOUND);
+    lock.rollback().await.expect("unlocked");
+
+    let entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip LIKE '198.51.100.%'",
+        site.test_id
+    );
+    let db_ref = &site.db;
+    wait_until("the accepted background work writes entries", || {
+        let entry = entry.clone();
+        async move { count(db_ref, &entry).await == 33 }
+    })
+    .await;
+    assert_eq!(
+        count(db, "audit_events WHERE ip = '198.51.100.34'").await,
+        0,
+        "the dropped request has no entry yet"
+    );
+
+    assert_eq!(probe(34).await, StatusCode::NOT_FOUND);
+    let db_ref = &site.db;
+    wait_until("the retried dropped request writes an entry", || {
+        let entry = entry.clone();
+        async move { count(db_ref, &entry).await == 34 }
+    })
+    .await;
+    let _ = request_with_headers(
+        app,
+        Method::GET,
+        "/api/admin/audit",
+        &[("cookie", &admin.cookie)],
+    )
+    .await;
+    let dropped = "audit_events WHERE ip = '198.51.100.34' AND outcome = 'denied' \
+                   AND detail->>'suppressed' = '1'";
+    let db_ref = &site.db;
+    wait_until("the dropped work is counted as suppressed", || async move {
+        count(db_ref, dropped).await == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refusals_of_a_known_caller_are_limited() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[]);
+    let reader = sign_in(&db, AccessLevel::Read, Some(&[]));
+    let admin = sign_in(&db, AccessLevel::Admin, None);
+
+    let mut tasks = JoinSet::new();
+    for _ in 0..15 {
+        let app = app.clone();
+        let token = reader.token.clone();
+        let _ = tasks.spawn(async move {
+            for _ in 0..100 {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/ingest?repo=acme/app&commit_sha=abc&project=default")
+                    .header("x-api-key", token.as_str())
+                    .body(Body::empty())
+                    .expect("the request builds");
+                let mut request = request;
+                let peer: SocketAddr = "192.0.2.30:4000".parse().expect("an address");
+                let _ = request.extensions_mut().insert(ConnectInfo(peer));
+                assert_eq!(send(&app, request).await.status, StatusCode::FORBIDDEN);
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("the request task runs");
+    }
+
+    let _ = request_with_headers(
+        &app,
+        Method::GET,
+        "/api/admin/audit",
+        &[("cookie", &admin.cookie)],
+    )
+    .await;
+    let entry = "audit_events WHERE action = 'report.upload' AND outcome = 'denied' \
+                 AND repo = 'acme/app' AND caller_kind = 'api_token'";
+    assert_eq!(count(&db, entry).await, 1);
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'report.upload' AND outcome = 'denied' \
+             AND detail->>'suppressed' = '1499'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn flushing_many_pending_counts_is_one_statement() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let admin = sign_in(&db, AccessLevel::Admin, None);
+    db.connection()
+        .execute_unprepared(
+            "CREATE TABLE update_statements (n bigint NOT NULL); \
+             INSERT INTO update_statements VALUES (0); \
+             CREATE OR REPLACE FUNCTION bump_update() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN UPDATE update_statements SET n = n + 1; RETURN NULL; END $$; \
+             CREATE TRIGGER count_updates AFTER UPDATE ON audit_events \
+             FOR EACH STATEMENT EXECUTE FUNCTION bump_update();",
+        )
+        .await
+        .expect("the statement counter");
+
+    let mut tasks = JoinSet::new();
+    for worker in 0..25 {
+        let app = app.clone();
+        let _ = tasks.spawn(async move {
+            for offset in 0..40 {
+                let n = worker * 40 + offset;
+                let address = format!("10.0.{}.{}", n / 256, n % 256);
+                for _ in 0..2 {
+                    let request = Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/repos")
+                        .header("x-api-key", "flkr_unknown")
+                        .header("x-forwarded-for", address.as_str())
+                        .body(Body::empty())
+                        .expect("the request builds");
+                    let mut request = request;
+                    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+                    let _ = request.extensions_mut().insert(ConnectInfo(peer));
+                    assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+                }
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("the request task runs");
+    }
+
+    let _ = request_with_headers(
+        &app,
+        Method::GET,
+        "/api/admin/audit",
+        &[("cookie", &admin.cookie)],
+    )
+    .await;
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT n FROM update_statements".to_owned(),
+        ))
+        .await
+        .expect("the statement count reads")
+        .expect("one row");
+    let statements: i64 = row.try_get("", "n").expect("a count");
+    assert_eq!(statements, 1, "one statement writes all pending counts");
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'auth.refused' AND outcome = 'denied' \
+             AND detail->>'suppressed' = '1'"
+        )
+        .await,
+        1000
+    );
+}
+
+async fn revoked_token(db: &TestDb, name: &str) -> (i64, String) {
+    let created = db_auth::create_token(
+        db.connection(),
+        &NewToken {
+            name: name.to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            expires_at: None,
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the token is created");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE api_tokens SET revoked_at = now() WHERE id = {}",
+            created.token.id
+        ))
+        .await
+        .expect("the token is revoked");
+    (created.token.id, created.secret)
+}
+
+#[tokio::test]
+async fn a_revoked_token_is_named_when_its_subnet_falls_back() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let (token_id, secret) = revoked_token(&db, "revoked").await;
+
+    for n in 0..8 {
+        let address = format!("2001:db8:1:{n}::1");
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/repos")
+            .header("x-api-key", "flkr_unknown")
+            .header("x-forwarded-for", address.as_str())
+            .body(Body::empty())
+            .expect("the request builds");
+        let mut request = request;
+        let peer: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+        let _ = request.extensions_mut().insert(ConnectInfo(peer));
+        assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+    }
+
+    let address = "2001:db8:1:100::1";
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/repos")
+        .header("x-api-key", secret.as_str())
+        .header("x-forwarded-for", address)
+        .body(Body::empty())
+        .expect("the request builds");
+    let mut request = request;
+    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+    let _ = request.extensions_mut().insert(ConnectInfo(peer));
+    assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+
+    let entry = format!(
+        "audit_events WHERE action = 'auth.refused' AND outcome = 'denied' \
+         AND caller_kind = 'api_token' AND caller_id = {token_id} \
+         AND caller_name = 'revoked' AND ip = '{address}'"
+    );
+    assert_eq!(count(&db, &entry).await, 1);
+}
+
+#[tokio::test]
+async fn a_revoked_token_is_named_when_the_refusal_memory_is_full() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let (token_id, secret) = revoked_token(&db, "revoked").await;
+
+    let mut tasks = JoinSet::new();
+    for worker in 0..20 {
+        let app = app.clone();
+        let _ = tasks.spawn(async move {
+            for offset in 0..52 {
+                let n = worker * 52 + offset;
+                let address = format!("10.1.{}.{}", n / 256, n % 256);
+                let request = Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/repos")
+                    .header("x-api-key", "flkr_unknown")
+                    .header("x-forwarded-for", address.as_str())
+                    .body(Body::empty())
+                    .expect("the request builds");
+                let mut request = request;
+                let peer: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+                let _ = request.extensions_mut().insert(ConnectInfo(peer));
+                assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("the request task runs");
+    }
+
+    let address = "10.9.9.9";
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/repos")
+        .header("x-api-key", secret.as_str())
+        .header("x-forwarded-for", address)
+        .body(Body::empty())
+        .expect("the request builds");
+    let mut request = request;
+    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+    let _ = request.extensions_mut().insert(ConnectInfo(peer));
+    assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+
+    let entry = format!(
+        "audit_events WHERE action = 'auth.refused' AND outcome = 'denied' \
+         AND caller_kind = 'api_token' AND caller_id = {token_id} \
+         AND caller_name = 'revoked' AND ip = '{address}'"
+    );
+    assert_eq!(count(&db, &entry).await, 1);
+}

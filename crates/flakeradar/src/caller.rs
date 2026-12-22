@@ -14,7 +14,6 @@ use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use flakeradar_core::auth::{AccessLevel, Caller, Scope};
-use flakeradar_db::audit;
 use flakeradar_db::auth::{
     SECURE_SESSION_COOKIE, SESSION_COOKIE, resolve_session, resolve_token, token_of_secret,
 };
@@ -46,7 +45,7 @@ impl Auth {
     pub async fn require_write_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         target: Option<&str>,
         repo: &str,
     ) -> Result<(), ApiError> {
@@ -73,7 +72,7 @@ impl Auth {
     pub async fn require_write_level_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         repo: Option<&str>,
         target: Option<&str>,
     ) -> Result<(), ApiError> {
@@ -92,7 +91,7 @@ impl Auth {
     pub async fn require_human_write_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         repo: Option<&str>,
         target: Option<&str>,
     ) -> Result<(), ApiError> {
@@ -114,7 +113,7 @@ impl Auth {
     pub async fn require_all_repos_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
     ) -> Result<(), ApiError> {
         if self.caller.covers_all_repos() {
             return Ok(());
@@ -135,7 +134,7 @@ impl Auth {
     pub async fn require_admin_session_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         target: Option<&str>,
     ) -> Result<(), ApiError> {
         if self.caller.is_admin_session() {
@@ -148,22 +147,21 @@ impl Auth {
         ))
     }
 
-    /// Records one denied request in the Audit log, best effort.
+    /// Records one denied request in the Audit log through the refusal limit.
     pub async fn record_denial(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         repo: Option<&str>,
         target: Option<&str>,
     ) {
-        audit::record_denied(
-            state.pool(),
+        refusals::record_known(
+            state,
             &self.caller,
             self.client_ip.as_deref(),
             action,
             repo,
             target,
-            state.clock().now(),
         )
         .await;
     }

@@ -180,6 +180,11 @@ impl AppState {
         &self.refusals
     }
 
+    /// The refusal limit shared with background denial work.
+    pub(crate) fn shared_refusals(&self) -> Arc<RefusalLimit> {
+        Arc::clone(&self.refusals)
+    }
+
     /// The clock every handler reads the current instant from.
     #[must_use]
     pub fn clock(&self) -> &SharedClock {

@@ -44,6 +44,7 @@ A User and an API token both use a Scope. An admin User always has a Scope of al
 - A request with no valid credential on a protected route answers `401`.
 - A valid credential below the required Access level answers `403`.
 - A read for a Repo outside the Scope answers `404`, as a missing Repo does. Lists, counts, and searches cover only the Repos in the Scope.
+- A read or write by id of an existing row outside the Scope answers `404`, as a missing id does. The server then hands the denial to a bounded background path. That path runs the in-memory refusal limit, looks up the Repo, and writes one `denied` entry with the Caller, address, action, Repo, and target. An id that does not exist leaves no entry. Work the path drops counts as suppressed.
 - An upload for a Repo outside the Scope answers `403` with `This credential does not cover that Repo.`, whether or not the Repo exists.
 - `GET /metrics` needs a Scope of all Repos. A narrower Scope answers `403` with `This endpoint requires a Scope of all Repos`.
 - A path with a final `/` normally redirects to the path without it. When that redirect could leave the origin, the server answers `404`.
@@ -148,7 +149,7 @@ One entry holds these fields. The CSV export uses the same field names.
 
 No entry holds a password, authenticator code, recovery code, token secret, session cookie, or database URL.
 
-An entry for a change commits in the same transaction as the change. A change whose entry cannot be written rolls back. The server records a refusal best effort, so a failed refusal record does not change the `401` or `403` answer. A read count is also best effort and never fails the read.
+An entry for a change commits in the same transaction as the change. A change whose entry cannot be written rolls back. The server records a refusal best effort, so a failed refusal record does not change the `401` or `403` answer. A read count is also best effort and never fails the read. A refused by-id read or write records its entry after the `404` answer, through the bounded background path.
 
 Common actions:
 
@@ -165,7 +166,7 @@ A `user.*` or `token.*` entry names its target in `detail.name`. An update recor
 
 A read count uses the stored Repo name. The server does not count a read that names an unknown Repo or a Repo outside the Scope. An MCP read counts under the Repo that the tool asked for or answered. A refused MCP write records the Repo and the target.
 
-### Refused credentials
+### Refused credentials and requests
 
 A refused credential writes an entry with outcome `denied`. On the REST API, the action is `auth.refused`, and `detail.reason` is one of these values:
 
@@ -174,11 +175,15 @@ A refused credential writes an entry with outcome `denied`. On the REST API, the
 - `foreign_origin`
 - `password_change_required`
 
+A refused action on a resolved Caller uses the action's own name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo.
+
+A by-id read or write outside the Scope uses the same limit and writes `denied` with the action (`read.tests`, `read.jobs`, `read.reports`, `read.mcp`, or the write action), the Repo, the target id, and `detail.reason` `outside_scope`. The handler answers before the Repo lookup and the entry, so an existing id outside the Scope and a missing id answer alike.
+
 On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not record a request without a credential or with an expired MCP access token. An entry for a revoked or expired API token names the token.
 
-The server writes one entry for each source, reason, and action in a minute. A source is an IPv4 address or an IPv6 /64. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 1,024 sources in total, new sources share one entry.
+The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
 
-`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next such entry, or when an admin lists or exports the Audit log. Each process counts alone, and a restart loses counts that are not yet written.
+`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next such entry, or when an admin lists or exports the Audit log, in one statement. Each process counts alone, and a restart loses counts that are not yet written. The background path drops work when it is full and counts the dropped work as suppressed.
 
 `FLAKERADAR_AUDIT_RETENTION_DAYS` sets how many days the server keeps entries and daily read counts. The minimum is 1, and the server does not start with 0. The default is 90 days. The retention prune deletes older rows in batches.
 

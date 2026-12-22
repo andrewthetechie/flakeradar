@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     let pool = state.pool().clone();
     let settings = Arc::new(state.settings().clone());
     let clock = Arc::clone(state.clock());
+    let refusals = state.shared_refusals();
     let service: Transport = Arc::new(StreamableHttpService::new(
         move || {
             let (caller, client_ip) = CURRENT_CALLER
@@ -74,7 +75,8 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .expect("the MCP transport runs inside the request's Caller scope");
             Ok(
                 McpServer::new(pool.clone(), Arc::clone(&settings), caller, client_ip)
-                    .with_clock(Arc::clone(&clock)),
+                    .with_clock(Arc::clone(&clock))
+                    .with_refusals(Arc::clone(&refusals)),
             )
         },
         Arc::new(NeverSessionManager::default()),

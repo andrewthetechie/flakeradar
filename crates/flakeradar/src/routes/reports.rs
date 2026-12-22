@@ -811,20 +811,27 @@ pub async fn get_report(
     ApiPath(path): ApiPath<ReportPath>,
 ) -> RouteResult<Json<ReportOut>> {
     let stored = stored_report(state.pool(), &auth.caller.scope, path.report_id).await?;
-    match stored {
-        Some(stored) => {
-            let out = stored.into_out()?;
-            audit::record_read(
-                state.pool(),
-                &auth.caller,
-                Some(&out.repo),
-                "read.reports",
-                state.clock().now(),
-            )
-            .await;
-            Ok(Json(out))
-        }
-        None => Err(not_found()),
+    if let Some(stored) = stored {
+        let out = stored.into_out()?;
+        audit::record_read(
+            state.pool(),
+            &auth.caller,
+            Some(&out.repo),
+            "read.reports",
+            state.clock().now(),
+        )
+        .await;
+        Ok(Json(out))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "read.reports",
+            audit::Target::Report,
+            path.report_id,
+        );
+        Err(not_found())
     }
 }
 
@@ -879,7 +886,17 @@ pub async fn retry_report(
         RetryAnswer::NotFailed => {
             Err(ApiError::new(StatusCode::CONFLICT, "Only failed reports can be retried").into())
         }
-        RetryAnswer::NotFound => Err(not_found()),
+        RetryAnswer::NotFound => {
+            crate::refusals::deny_miss_on(
+                &state,
+                &auth.caller,
+                auth.client_ip.as_deref(),
+                "report.retry",
+                audit::Target::Report,
+                path.report_id,
+            );
+            Err(not_found())
+        }
     }
 }
 
@@ -931,7 +948,17 @@ pub async fn delete_report(
         DismissAnswer::NotFailed => {
             Err(ApiError::new(StatusCode::CONFLICT, "Only failed reports can be deleted").into())
         }
-        DismissAnswer::NotFound => Err(not_found()),
+        DismissAnswer::NotFound => {
+            crate::refusals::deny_miss_on(
+                &state,
+                &auth.caller,
+                auth.client_ip.as_deref(),
+                "report.delete",
+                audit::Target::Report,
+                path.report_id,
+            );
+            Err(not_found())
+        }
     }
 }
 

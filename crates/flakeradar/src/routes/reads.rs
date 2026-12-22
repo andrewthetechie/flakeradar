@@ -626,19 +626,26 @@ pub async fn test_history(
         query.executions_limit(),
     )
     .await?;
-    match history {
-        Some(history) => {
-            audit::record_read(
-                state.pool(),
-                &auth.caller,
-                Some(&history.test.repo),
-                "read.tests",
-                state.clock().now(),
-            )
-            .await;
-            Ok(Json(history))
-        }
-        None => Err(RouteError::NotFound("Test not found".to_owned())),
+    if let Some(history) = history {
+        audit::record_read(
+            state.pool(),
+            &auth.caller,
+            Some(&history.test.repo),
+            "read.tests",
+            state.clock().now(),
+        )
+        .await;
+        Ok(Json(history))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "read.tests",
+            audit::Target::Test,
+            path.test_id,
+        );
+        Err(RouteError::NotFound("Test not found".to_owned()))
     }
 }
 
@@ -682,6 +689,8 @@ pub async fn quarantine_test(
         Some(&path.test_id.to_string()),
     )
     .await?;
+    let decision = decision::decision(body);
+    let action = decision.action(EntityKind::Test);
     let stored = decision::set_decision(
         state.pool(),
         &auth.caller.scope,
@@ -689,13 +698,22 @@ pub async fn quarantine_test(
         auth.client_ip.as_deref(),
         EntityKind::Test,
         path.test_id,
-        decision::decision(body),
+        decision,
         &read_settings(&state),
     )
     .await?;
-    match stored {
-        Some(test) => Ok(Json(test)),
-        None => Err(RouteError::NotFound("Test not found".to_owned())),
+    if let Some(test) = stored {
+        Ok(Json(test))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            action,
+            audit::Target::Test,
+            path.test_id,
+        );
+        Err(RouteError::NotFound("Test not found".to_owned()))
     }
 }
 
@@ -764,6 +782,8 @@ async fn write_acknowledge(
     body: AcknowledgeIn,
     not_found: &str,
 ) -> RouteResult<Json<DecisionOut>> {
+    let decision = decision::decision(body);
+    let action = decision.action(kind);
     let stored = decision::set_decision(
         state.pool(),
         &auth.caller.scope,
@@ -771,13 +791,22 @@ async fn write_acknowledge(
         auth.client_ip.as_deref(),
         kind,
         id,
-        decision::decision(body),
+        decision,
         &read_settings(state),
     )
     .await?;
-    match stored {
-        Some(out) => Ok(Json(out)),
-        None => Err(RouteError::NotFound(not_found.to_owned())),
+    if let Some(out) = stored {
+        Ok(Json(out))
+    } else {
+        crate::refusals::deny_miss_on(
+            state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            action,
+            audit::Target::from(kind),
+            id,
+        );
+        Err(RouteError::NotFound(not_found.to_owned()))
     }
 }
 
@@ -950,19 +979,26 @@ pub async fn job_history(
         query.executions_limit(),
     )
     .await?;
-    match history {
-        Some(history) => {
-            audit::record_read(
-                state.pool(),
-                &auth.caller,
-                Some(&history.job.repo),
-                "read.jobs",
-                state.clock().now(),
-            )
-            .await;
-            Ok(Json(history))
-        }
-        None => Err(RouteError::NotFound("Job not found".to_owned())),
+    if let Some(history) = history {
+        audit::record_read(
+            state.pool(),
+            &auth.caller,
+            Some(&history.job.repo),
+            "read.jobs",
+            state.clock().now(),
+        )
+        .await;
+        Ok(Json(history))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "read.jobs",
+            audit::Target::Job,
+            path.job_id,
+        );
+        Err(RouteError::NotFound("Job not found".to_owned()))
     }
 }
 

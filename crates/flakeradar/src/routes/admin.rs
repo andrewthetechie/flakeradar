@@ -176,7 +176,7 @@ pub async fn delete_project(
 async fn require_delete_admin(
     state: &AppState,
     auth: &Auth,
-    action: &str,
+    action: &'static str,
     repo: &str,
 ) -> Result<(), ApiError> {
     if auth.caller.is_admin_session() {

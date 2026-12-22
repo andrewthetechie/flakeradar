@@ -107,12 +107,30 @@ pub async fn add_suppressed(
     entry: i64,
     count: i64,
 ) -> Result<(), DbError> {
+    add_suppressed_many(db, &[(entry, count)]).await
+}
+
+/// Adds each entry's count to its suppressed total in one statement.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn add_suppressed_many(
+    db: &impl ConnectionTrait,
+    counts: &[(i64, i64)],
+) -> Result<(), DbError> {
+    if counts.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<i64> = counts.iter().map(|(entry, _)| *entry).collect();
+    let adds: Vec<i64> = counts.iter().map(|(_, count)| *count).collect();
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "UPDATE audit_events SET detail = jsonb_set(detail, '{suppressed}', \
-                to_jsonb((detail->>'suppressed')::bigint + $2)) \
-          WHERE id = $1",
-        vec![Value::from(entry), Value::from(count)],
+        "UPDATE audit_events AS a SET detail = jsonb_set(a.detail, '{suppressed}', \
+                to_jsonb((a.detail->>'suppressed')::bigint + s.add)) \
+           FROM (SELECT unnest($1::bigint[]) AS id, unnest($2::bigint[]) AS add) AS s \
+          WHERE a.id = s.id",
+        vec![bigint_array(&entries), bigint_array(&adds)],
     );
     db.execute_raw(statement).await?;
     Ok(())
@@ -175,6 +193,60 @@ async fn counted_repo(
     found.map(|row| get(&row, "name")).transpose()
 }
 
+/// The kind of row a by-id denial or lookup names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// A Test.
+    Test,
+    /// A Job.
+    Job,
+    /// A Report.
+    Report,
+}
+
+impl From<flakeradar_core::model::EntityKind> for Target {
+    fn from(kind: flakeradar_core::model::EntityKind) -> Self {
+        match kind {
+            flakeradar_core::model::EntityKind::Test => Self::Test,
+            flakeradar_core::model::EntityKind::Job => Self::Job,
+        }
+    }
+}
+
+/// The Repo a Test, Job or Report belongs to, when it exists.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn target_repo_of(
+    db: &impl ConnectionTrait,
+    target: Target,
+    id: i64,
+) -> Result<Option<String>, DbError> {
+    let sql = match target {
+        Target::Test => {
+            "SELECT r.name FROM test_cases t JOIN projects p ON p.id = t.project_id \
+             JOIN repos r ON r.id = p.repo_id WHERE t.id = $1"
+        }
+        Target::Job => {
+            "SELECT r.name FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
+             JOIN repos r ON r.id = p.repo_id WHERE j.id = $1"
+        }
+        Target::Report => {
+            "SELECT r.name FROM reports JOIN repos r ON r.id = reports.repo_id \
+             WHERE reports.id = $1"
+        }
+    };
+    let found = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            vec![Value::from(id)],
+        ))
+        .await?;
+    found.map(|row| get(&row, "name")).transpose()
+}
+
 /// The Repo a Test or a Job belongs to, when it exists.
 ///
 /// # Errors
@@ -185,21 +257,7 @@ pub async fn target_repo(
     job: bool,
     id: i64,
 ) -> Result<Option<String>, DbError> {
-    let sql = if job {
-        "SELECT r.name FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
-         JOIN repos r ON r.id = p.repo_id WHERE j.id = $1"
-    } else {
-        "SELECT r.name FROM test_cases t JOIN projects p ON p.id = t.project_id \
-         JOIN repos r ON r.id = p.repo_id WHERE t.id = $1"
-    };
-    let found = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            vec![Value::from(id)],
-        ))
-        .await?;
-    found.map(|row| get(&row, "name")).transpose()
+    target_repo_of(db, if job { Target::Job } else { Target::Test }, id).await
 }
 
 /// Adds one to the day's read count for a Caller, Repo and action.
