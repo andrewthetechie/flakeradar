@@ -44,7 +44,7 @@ pub use app::{
 #[doc(inline)]
 pub use caller::{SignedIn, TEST_PASSWORD, sign_in};
 #[doc(inline)]
-pub use clock::{FixedClock, system_clock};
+pub use clock::{FixedClock, SteppedClock, system_clock};
 #[doc(inline)]
 pub use db::{TestDb, block_on_db};
 #[doc(inline)]

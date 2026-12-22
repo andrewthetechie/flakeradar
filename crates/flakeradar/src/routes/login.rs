@@ -35,6 +35,7 @@ use crate::caller::{client_ip, is_https, origin_matches, session_cookie, session
 use crate::error::{ApiError, RouteError, RouteResult};
 use crate::login_guard::{Key, Limit, Route, Throttled};
 use crate::password::PASSWORD_MAX_BYTES;
+use crate::refusals::{self, AUTH_REFUSED};
 use crate::totp;
 
 /// The largest body a sign-in or account request needs; a captcha payload is
@@ -289,9 +290,16 @@ fn refused(detail: &str, captcha_required: bool) -> Response {
         .into_response()
 }
 
+/// Audits a request refused for its `Origin`.
+async fn foreign_origin(state: &AppState, client: &Client) {
+    let ip = client.ip.as_deref();
+    refusals::record(state, AUTH_REFUSED, "foreign_origin", None, ip).await;
+}
+
 /// Refuses a browser request made by another site.
-fn same_site(client: &Client) -> Result<(), ApiError> {
+async fn same_site(state: &AppState, client: &Client) -> Result<(), ApiError> {
     if client.foreign_origin {
+        foreign_origin(state, client).await;
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "The Origin does not match this instance",
@@ -396,7 +404,7 @@ pub(crate) async fn sign_in(
     client: Client,
     SecretJson(body): SecretJson<LoginBody>,
 ) -> RouteResult<Response> {
-    same_site(&client)?;
+    same_site(&state, &client).await?;
     bounded(&body.password)?;
     let ip = client.ip.as_deref();
     let name = username_key(&body.username);
@@ -599,7 +607,7 @@ pub(crate) async fn second_step(
     client: Client,
     SecretJson(body): SecretJson<SecondStepBody>,
 ) -> RouteResult<Response> {
-    same_site(&client)?;
+    same_site(&state, &client).await?;
     if body.code.is_some() == body.recovery_code.is_some() {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -800,6 +808,7 @@ pub(crate) async fn logout(State(state): State<AppState>, client: Client) -> Rou
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     if !client.same_origin {
+        foreign_origin(&state, &client).await;
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "A cookie-authenticated write needs a matching Origin",

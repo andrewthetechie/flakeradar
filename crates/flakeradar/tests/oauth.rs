@@ -1727,6 +1727,8 @@ async fn refusals_are_audited_once_a_minute_per_address_and_reason() {
             StatusCode::UNAUTHORIZED
         );
     }
+    let (_, admin) = site.user("root", AccessLevel::Admin, &[]).await;
+    let _ = site.get("/api/admin/audit", &admin).await;
     assert_eq!(site.count(&rows("read.mcp", "invalid_token", 2)).await, 1);
     site.clock.advance(Duration::minutes(1));
     let _ = site.mcp_status("not-a-token").await;
@@ -1742,6 +1744,7 @@ async fn refusals_are_audited_once_a_minute_per_address_and_reason() {
         ..held.clone()
     };
     assert_refused(&site.refresh(&garbage, &[]).await, "invalid_grant");
+    let _ = site.get("/api/admin/audit", &admin).await;
     assert_eq!(site.count(&rows("mcp.token", "invalid_grant", 1)).await, 1);
     let _ = site
         .form("/oauth/token", &[("grant_type", "password")])
@@ -2095,6 +2098,8 @@ async fn refusals_from_one_ipv6_subnet_share_one_entry() {
         let reply = send(&site.app, request).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }
+    let (_, admin) = site.user("root", AccessLevel::Admin, &[]).await;
+    let _ = site.get("/api/admin/audit", &admin).await;
     assert_eq!(
         site.count(
             "audit_events WHERE detail->>'source' = '2001:db8:1:2::/64' \

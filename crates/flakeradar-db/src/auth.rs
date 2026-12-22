@@ -1602,6 +1602,32 @@ pub async fn resolve_token(
     }))
 }
 
+/// The token a secret belongs to, whether or not it is still accepted.
+///
+/// Answers the token's id, its name and the secret's id, to name a refused
+/// credential in the Audit log.
+///
+/// # Errors
+///
+/// Returns [`AuthError::Database`] when the query fails.
+pub async fn token_of_secret(
+    db: &impl ConnectionTrait,
+    secret: &str,
+) -> Result<Option<(i64, String, i64)>, AuthError> {
+    let sql = "SELECT t.id AS token_id, t.name AS token_name, s.id AS secret_id \
+                 FROM api_token_secrets s JOIN api_tokens t ON t.id = s.token_id \
+                WHERE s.secret_hash = $1";
+    let row = one(db, sql.to_owned(), vec![Value::from(hash_secret(secret))]).await?;
+    row.map(|row| {
+        Ok((
+            get(&row, "token_id")?,
+            get(&row, "token_name")?,
+            get(&row, "secret_id")?,
+        ))
+    })
+    .transpose()
+}
+
 /// The session cookie name for a public URL.
 #[must_use]
 pub fn session_cookie_name(public_url: &str) -> &'static str {

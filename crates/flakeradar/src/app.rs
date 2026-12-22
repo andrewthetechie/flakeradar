@@ -28,6 +28,7 @@ use crate::middleware::{
 };
 use crate::oauth::{OAuthServices, metadata::MetadataClient};
 use crate::password::Passwords;
+use crate::refusals::RefusalLimit;
 use crate::routes;
 use crate::settings::Settings;
 use crate::signin::SignInServices;
@@ -70,6 +71,7 @@ pub struct AppState {
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
+    refusals: Arc<RefusalLimit>,
 }
 
 impl AppState {
@@ -97,6 +99,7 @@ impl AppState {
             request_signal: None,
             signin: Arc::default(),
             oauth: Arc::default(),
+            refusals: Arc::default(),
         })
     }
 
@@ -155,6 +158,11 @@ impl AppState {
     #[must_use]
     pub fn oauth(&self) -> &OAuthServices {
         &self.oauth
+    }
+
+    /// The limit on auditing refused credentials.
+    pub(crate) fn refusals(&self) -> &RefusalLimit {
+        &self.refusals
     }
 
     /// The clock every handler reads the current instant from.

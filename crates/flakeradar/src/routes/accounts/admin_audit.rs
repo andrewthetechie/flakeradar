@@ -2,6 +2,7 @@
 
 // Rust guideline compliant 2026-07-21
 
+use crate::refusals;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -28,6 +29,7 @@ pub async fn list_audit(
     ApiQuery(query): ApiQuery<AuditQuery>,
 ) -> RouteResult<Json<AuditEventListOut>> {
     admin(&state, &auth, "audit.export", None).await?;
+    refusals::flush(&state, true).await;
     let filter = query.filters.filter()?;
     let (limit, offset) = query.bounds();
     let (items, total) = audit::list_events(state.pool(), &filter, limit, offset).await?;
@@ -68,6 +70,7 @@ pub async fn export_audit_csv(
     ApiQuery(query): ApiQuery<CsvAuditQuery>,
 ) -> RouteResult<Response> {
     admin(&state, &auth, "audit.export", None).await?;
+    refusals::flush(&state, true).await;
     let filter = query.filters.filter()?;
     audit::record(
         state.pool(),

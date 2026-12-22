@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use flakeradar_core::auth::{AccessLevel, Caller};
-use flakeradar_db::{audit, oauth as store};
+use flakeradar_db::oauth as store;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
@@ -29,6 +29,7 @@ use crate::app::{AppState, JSON_BODY_LIMIT};
 use crate::caller::{bearer_token, client_ip};
 use crate::mcp::McpServer;
 use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE};
+use crate::refusals;
 use crate::routes::login::internal;
 
 /// The path the Streamable HTTP transport is mounted at.
@@ -104,8 +105,13 @@ fn server_config() -> StreamableHttpServerConfig {
 /// The redirect is not an anonymous path: a client that dropped the trailing
 /// slash still needs a valid OAuth access token, and the refusal keeps the
 /// protocol's challenge.
-async fn redirect_to_mcp_path(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let client_ip = client_ip(None, &headers, state.settings().trusted_proxy_nets());
+async fn redirect_to_mcp_path(State(state): State<AppState>, request: Request) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    let headers = request.headers().clone();
+    let client_ip = client_ip(peer, &headers, state.settings().trusted_proxy_nets());
     match authenticate(&state, &headers, client_ip.as_deref()).await {
         Ok(_) => axum::response::Redirect::temporary(MCP_PATH).into_response(),
         Err(response) => *response,
@@ -215,7 +221,7 @@ async fn authenticate(
             .await
             .map_err(|error| Box::new(internal(&error).into_response()))?;
         if !expired {
-            oauth::record_refusal(state, "read.mcp", "invalid_token", None, client_ip).await;
+            refusals::record(state, "read.mcp", "invalid_token", None, client_ip).await;
         }
         return Err(Box::new(unauthorized(Some(&issuer), true)));
     };
@@ -228,14 +234,12 @@ async fn authenticate(
     let mut caller = Caller::user(access.user_id, access.username, level, access.scope);
     caller.client_name = Some(access.client_name);
     if access.must_change_password {
-        audit::record_denied(
-            state.pool(),
-            &caller,
-            client_ip,
+        refusals::record(
+            state,
             "read.mcp",
-            None,
-            None,
-            now,
+            "password_change_required",
+            Some(&caller),
+            client_ip,
         )
         .await;
         let refusal = (

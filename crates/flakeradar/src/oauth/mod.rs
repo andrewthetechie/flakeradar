@@ -49,28 +49,6 @@ pub(crate) async fn known_client_name(state: &AppState, client_id: &str) -> Opti
     })
 }
 
-/// Records a refused token request or Bearer token, at most once a minute for
-/// each address and reason. A failure to record is logged, and the refusal that
-/// is being answered stands.
-pub(crate) async fn record_refusal(
-    state: &AppState,
-    action: &str,
-    reason: &str,
-    client_name: Option<&str>,
-    ip: Option<&str>,
-) {
-    let now = state.clock().now();
-    let recorded = store::record_refusal(state.pool(), action, reason, client_name, ip, now).await;
-    if let Err(error) = recorded {
-        tracing::warn!(
-            name: "oauth.audit_refusal.failed",
-            action,
-            error = %error,
-            "a refused request could not be recorded",
-        );
-    }
-}
-
 /// The issuer this instance is, when `FLAKERADAR_PUBLIC_URL` can be one.
 ///
 /// It can when it is an `https` URL, or an `http` URL of the local host, with no

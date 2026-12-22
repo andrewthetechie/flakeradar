@@ -36,6 +36,7 @@ use crate::error::{ApiError, ApiResult, RouteResult};
 use crate::extract::{ApiPath, Validate};
 use crate::login_guard::{Limit, Route};
 use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE, metadata, redirect};
+use crate::refusals;
 use crate::routes::login::{Client, SecretJson, internal};
 
 /// The largest body an OAuth endpoint reads.
@@ -472,11 +473,13 @@ pub(crate) async fn token(
     let client_id = form(&headers, &body)
         .ok()
         .and_then(|mut sent| sent.remove("client_id"));
-    let name = match client_id {
-        Some(client_id) => oauth::known_client_name(&state, &client_id).await,
-        None => None,
-    };
-    oauth::record_refusal(&state, "mcp.token", reason, name.as_deref(), ip).await;
+    if let Some(ticket) = refusals::admit(&state, "mcp.token", reason, None, ip) {
+        let name = match client_id {
+            Some(client_id) => oauth::known_client_name(&state, &client_id).await,
+            None => None,
+        };
+        refusals::write(&state, ticket, None, name.as_deref(), ip).await;
+    }
     Ok(answer)
 }
 
