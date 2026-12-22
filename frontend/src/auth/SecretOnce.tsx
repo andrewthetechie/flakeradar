@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { breakable } from "../breakable";
 import { CopyButton } from "./CopyButton";
 
@@ -21,11 +22,20 @@ export function SecretOnce({
   dismissLabel?: string;
 }) {
   const text = lines.join("\n");
-  // Data URI, not createObjectURL: it needs no revoke bookkeeping and works
-  // the same in jsdom, and ten codes is a few hundred bytes.
-  const downloadHref = filename
-    ? `data:text/plain;charset=utf-8,${encodeURIComponent(text)}`
-    : null;
+  // A Blob URL, never a data: URL: Chrome's download history keeps the full
+  // data: URL (including the recovery codes) in its database after the file is
+  // gone, while a Blob URL is an opaque id and is revoked when this panel
+  // closes (finding F-RECOVERYHIST).
+  const [downloadHref, setDownloadHref] = useState<string | null>(null);
+  useEffect(() => {
+    if (!filename) {
+      setDownloadHref(null);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    setDownloadHref(url);
+    return () => URL.revokeObjectURL(url);
+  }, [filename, text]);
   return (
     <div
       role="group"

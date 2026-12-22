@@ -523,14 +523,29 @@ test.describe("auth: the account page", () => {
     await page.getByLabel("Code from the app").fill("987654");
     await page.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("Recovery codes")).toBeVisible();
+    await expect(page.getByText(/other sessions have ended/i)).toBeVisible();
     await expect(
       page.getByText("Shown once. Store it now — it cannot be displayed again."),
     ).toBeVisible();
     await expect(page.getByText("aaaa-bbbb-1111")).toBeVisible();
-    await expect(page.getByRole("link", { name: "Download" })).toHaveAttribute(
-      "download",
-      "flakeradar-recovery-codes.txt",
+    const downloadLink = page.getByRole("link", { name: "Download" });
+    await expect(downloadLink).toHaveAttribute("download", "flakeradar-recovery-codes.txt");
+    const blobHref = await downloadLink.getAttribute("href");
+    expect(blobHref?.startsWith("blob:")).toBe(true);
+    expect(blobHref).not.toContain("aaaa-bbbb-1111");
+    // No recovery code is carried in any data: or http(s) URL in the page.
+    const urls = await page.evaluate(() =>
+      [...document.querySelectorAll("[href], [src]")].map(
+        (el) => el.getAttribute("href") ?? el.getAttribute("src") ?? "",
+      ),
     );
+    for (const code of ["aaaa-bbbb-1111", "cccc-dddd-2222"]) {
+      expect(urls.filter((url) => url.includes(code))).toEqual([]);
+    }
+    const downloadPromise = page.waitForEvent("download");
+    await downloadLink.click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("flakeradar-recovery-codes.txt");
     await page.getByRole("button", { name: "I saved my codes" }).click();
     await expect(page.getByText("On — codes required at sign-in.")).toBeVisible();
     await shot(page, "05-account");
