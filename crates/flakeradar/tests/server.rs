@@ -18,9 +18,11 @@
 use flakeradar::{BoxFuture, server::Server, settings::PublicUrl, settings::Settings};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::{DbError, processing::ProcessOutcome, processing::ProcessingSettings};
-use flakeradar_test_support::{CapturedLog, TestDb, settings, sign_in, wait_until};
+use flakeradar_test_support::{
+    CapturedLog, TestDb, make_project, make_test_case, settings, sign_in, wait_until,
+};
 
-use sea_orm::{ConnectionTrait as _, EntityTrait as _, PaginatorTrait as _};
+use sea_orm::{ConnectionTrait as _, EntityTrait as _, PaginatorTrait as _, TransactionTrait as _};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -659,4 +661,144 @@ async fn start_up_warns_when_listening_beyond_loopback_without_https_public_url(
         !logged.contains("PUBLIC_URL is not https"),
         "a loopback listen does not warn: {logged}"
     );
+}
+
+#[tokio::test]
+async fn a_shutdown_writes_pending_refusal_counts_before_closing_the_pool() {
+    let db = TestDb::new().await.expect("a test database");
+    let settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_HOST", "127.0.0.1"),
+        ("FLAKERADAR_PORT", "0"),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ]);
+    let server = Server::start(settings).await.expect("the server starts");
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(server.serve(async move {
+        let _ = stopped.await;
+    }));
+
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let reply = client
+            .get(format!("http://{address}/api/repos"))
+            .header("x-api-key", "flkr_unknown")
+            .header("x-forwarded-for", "192.0.2.90")
+            .send()
+            .await
+            .expect("the socket answers");
+        assert_eq!(reply.status(), 401);
+    }
+    let _ = stop.send(());
+    serving
+        .await
+        .expect("the serving task ends")
+        .expect("the server stops cleanly");
+
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+             WHERE action = 'auth.refused' AND outcome = 'denied' \
+             AND ip = '192.0.2.90' AND detail->>'suppressed' = '1'"
+                .to_owned(),
+        ))
+        .await
+        .expect("the count runs")
+        .expect("one row");
+    let total: i64 = sea_orm::TryGetable::try_get(&row, "", "total").expect("a total");
+    assert_eq!(total, 1, "the shutdown flushed the pending count");
+}
+
+#[tokio::test]
+async fn a_shutdown_drains_queued_denials_before_closing_the_pool() {
+    let db = TestDb::new().await.expect("a test database");
+    let one = make_project()
+        .repo("acme/one")
+        .project("default")
+        .create(&db)
+        .await;
+    let two = make_project()
+        .repo("acme/two")
+        .project("default")
+        .create(&db)
+        .await;
+    let _ = make_test_case(&one).name("one").create(&db).await;
+    let test = make_test_case(&two).name("outside").create(&db).await;
+    let token = sign_in(&db, AccessLevel::Read, Some(&["acme/one"])).token;
+    let settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_HOST", "127.0.0.1"),
+        ("FLAKERADAR_PORT", "0"),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ]);
+    let server = Server::start(settings).await.expect("the server starts");
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(server.serve(async move {
+        let _ = stopped.await;
+    }));
+
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let client = reqwest::Client::new();
+    for n in 0..3 {
+        let reply = client
+            .get(format!("http://{address}/api/tests/{}/history", test.id))
+            .header("x-api-key", token.as_str())
+            .header("x-forwarded-for", format!("192.0.2.{}", 110 + n))
+            .send()
+            .await
+            .expect("the socket answers");
+        assert_eq!(reply.status(), 404);
+    }
+    let db_ref = &db;
+    wait_until(
+        "the background worker waits on the Audit log",
+        || async move {
+            let row = db_ref
+                .connection()
+                .query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT count(*) AS total FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        .to_owned(),
+                ))
+                .await
+                .expect("the wait query runs")
+                .expect("one row");
+            let waiting: i64 = sea_orm::TryGetable::try_get(&row, "", "total").expect("a total");
+            waiting > 0
+        },
+    )
+    .await;
+
+    let _ = stop.send(());
+    lock.rollback().await.expect("unlocked");
+    serving
+        .await
+        .expect("the serving task ends")
+        .expect("the server stops cleanly");
+
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS total FROM audit_events \
+                 WHERE action = 'read.tests' AND outcome = 'denied' \
+                 AND repo = 'acme/two' AND target = '{}' AND ip LIKE '192.0.2.1%'",
+                test.id
+            ),
+        ))
+        .await
+        .expect("the count runs")
+        .expect("one row");
+    let total: i64 = sea_orm::TryGetable::try_get(&row, "", "total").expect("a total");
+    assert_eq!(total, 3, "the shutdown drained all queued denials");
 }

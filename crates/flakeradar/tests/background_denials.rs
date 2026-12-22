@@ -53,6 +53,65 @@ async fn count(db: &TestDb, from: &str) -> i64 {
     row.try_get("", "total").expect("a total")
 }
 
+async fn wait_for_locked_query(db: &TestDb, what: &str) {
+    let db_ref = db;
+    wait_until(what, || async move {
+        let row = db_ref
+            .connection()
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT count(*) AS total FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the wait query runs")
+            .expect("one row");
+        let waiting: i64 = row.try_get("", "total").expect("a total");
+        waiting > 0
+    })
+    .await;
+}
+
+async fn refuse_audit_inserts_for(db: &TestDb, ip: &str) {
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE SEQUENCE refused_inserts; \
+             CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM nextval('refused_inserts'); \
+             RAISE EXCEPTION 'no audit' USING ERRCODE = 'P0001'; END; $$; \
+             CREATE TRIGGER refuse_audit BEFORE INSERT ON audit_events \
+             FOR EACH ROW WHEN (NEW.ip = '{ip}') EXECUTE FUNCTION refuse_audit();"
+        ))
+        .await
+        .expect("the trigger installs");
+}
+
+async fn refused_inserts(db: &TestDb) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT last_value::bigint AS total FROM refused_inserts".to_owned(),
+        ))
+        .await
+        .expect("the sequence reads")
+        .expect("one row");
+    row.try_get("", "total").expect("a total")
+}
+
+async fn flush_live_audit(app: &Router, db: &TestDb) {
+    let admin = sign_in(db, AccessLevel::Admin, None);
+    let reply = request_with_headers(
+        app,
+        Method::GET,
+        "/api/admin/audit",
+        &[("cookie", &admin.cookie)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "the Audit list answers");
+}
+
 fn request_from(
     method: Method,
     uri: &str,
@@ -222,23 +281,42 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
 
     // A missing id leaves no entry and does not stop a later real miss.
     let missing_reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let missing_headers = [("x-api-key", missing_reader.token.as_str())];
     let missing_peer = "192.0.2.11:4000";
-    let reply = get_from(
-        app,
-        "/api/tests/999999/history",
-        &[("x-api-key", &missing_reader.token)],
-        missing_peer,
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let blocker = "192.0.2.16:4000";
     let reply = get_from(
         app,
         &format!("/api/tests/{}/history", site.test_id),
-        &[("x-api-key", &missing_reader.token)],
+        &missing_headers,
+        blocker,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    wait_for_locked_query(db, "the worker waits on the Audit log").await;
+    let reply = get_from(
+        app,
+        "/api/tests/999999/history",
+        &missing_headers,
         missing_peer,
     )
     .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    for _ in 0..2 {
+        let reply = get_from(
+            app,
+            &format!("/api/tests/{}/history", site.test_id),
+            &missing_headers,
+            missing_peer,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    lock.rollback().await.expect("unlocked");
     let existing = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
          AND target = '{}' AND ip = '192.0.2.11'",
@@ -249,6 +327,16 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
         let existing = existing.clone();
         async move { count(db_ref, &existing).await == 1 }
     })
+    .await;
+    flush_live_audit(app, db).await;
+    let db_ref = &site.db;
+    wait_until(
+        "the later miss's entry carries its suppressed count",
+        || {
+            let suppressed = format!("{existing} AND detail->>'suppressed' = '1'");
+            async move { count(db_ref, &suppressed).await == 1 }
+        },
+    )
     .await;
     assert_eq!(
         count(
@@ -697,6 +785,333 @@ async fn flushing_many_pending_counts_is_one_statement() {
         .await,
         1000
     );
+}
+
+#[tokio::test]
+async fn a_missing_id_before_existing_ids_does_not_hide_them() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let headers = [("x-api-key", reader.token.as_str())];
+
+    let blocker = "192.0.2.39:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        blocker,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    wait_for_locked_query(db, "the worker waits on the Audit log").await;
+
+    let peer = "192.0.2.40:4000";
+    let reply = get_from(app, "/api/tests/999999/history", &headers, peer).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    for _ in 0..20 {
+        let reply = get_from(
+            app,
+            &format!("/api/tests/{}/history", site.test_id),
+            &headers,
+            peer,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    lock.rollback().await.expect("unlocked");
+
+    let drain_peer = "192.0.2.41:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        drain_peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let drain_entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.41'",
+        site.test_id
+    );
+    let db_ref = db;
+    wait_until("the drain probe is audited", || {
+        let drain_entry = drain_entry.clone();
+        async move { count(db_ref, &drain_entry).await == 1 }
+    })
+    .await;
+
+    let hidden = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.40'",
+        site.test_id
+    );
+    assert_eq!(
+        count(db, &hidden).await,
+        1,
+        "an existing id behind a missing id gets its entry"
+    );
+    assert_eq!(
+        count(
+            db,
+            "audit_events WHERE target = '999999' AND outcome = 'denied'"
+        )
+        .await,
+        0
+    );
+    flush_live_audit(app, db).await;
+    let db_ref = db;
+    wait_until("the entry carries the other nineteen probes", || {
+        let suppressed = format!("{hidden} AND detail->>'suppressed' = '19'");
+        async move { count(db_ref, &suppressed).await == 1 }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_missing_and_existing_ids_end_in_an_entry() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let headers = [("x-api-key", reader.token.as_str())];
+    let blocker = "192.0.2.43:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        blocker,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    wait_for_locked_query(db, "the worker waits on the Audit log").await;
+
+    let peer = "192.0.2.42:4000";
+    for uri in [
+        "/api/tests/999999/history".to_owned(),
+        format!("/api/tests/{}/history", site.test_id),
+        "/api/tests/999998/history".to_owned(),
+        format!("/api/tests/{}/history", site.test_id),
+    ] {
+        let reply = get_from(app, &uri, &headers, peer).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    lock.rollback().await.expect("unlocked");
+    let drain_peer = "192.0.2.44:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        drain_peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let drain = "audit_events WHERE outcome = 'denied' AND ip = '192.0.2.44'";
+    let db_ref = db;
+    wait_until("the drain probe is audited", || async move {
+        count(db_ref, drain).await == 1
+    })
+    .await;
+
+    let entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.42'",
+        site.test_id
+    );
+    assert_eq!(
+        count(db, &entry).await,
+        1,
+        "the existing id in the mix is audited"
+    );
+    flush_live_audit(app, db).await;
+    let db_ref = db;
+    wait_until("the entry counts the remaining three probes", || {
+        let entry = format!("{entry} AND detail->>'suppressed' = '2'");
+        async move { count(db_ref, &entry).await == 1 }
+    })
+    .await;
+    assert_eq!(
+        count(
+            db,
+            "audit_events WHERE target IN ('999999', '999998') AND outcome = 'denied'"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_failed_background_write_admits_the_next_refusal_and_keeps_its_count() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    refuse_audit_inserts_for(db, "192.0.2.70").await;
+    let peer = "192.0.2.70:4000";
+    let headers = [("x-api-key", reader.token.as_str())];
+
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let drain_peer = "192.0.2.71:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        drain_peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let db_ref = db;
+    wait_until("the first failed write is done", || async move {
+        count(
+            db_ref,
+            "audit_events WHERE outcome = 'denied' AND ip = '192.0.2.71'",
+        )
+        .await
+            == 1
+    })
+    .await;
+    assert_eq!(refused_inserts(db).await, 1, "one insert tried");
+
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let drain_peer = "192.0.2.72:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        drain_peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let drain = "audit_events WHERE outcome = 'denied' AND ip = '192.0.2.72'";
+    let db_ref = db;
+    wait_until("the second failed write is done", || async move {
+        count(db_ref, drain).await == 1
+    })
+    .await;
+    assert_eq!(
+        refused_inserts(db).await,
+        2,
+        "the next refusal of the key is admitted once"
+    );
+
+    db.connection()
+        .execute_unprepared("DROP TRIGGER refuse_audit ON audit_events")
+        .await
+        .expect("the trigger is dropped");
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        peer,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.70'",
+        site.test_id
+    );
+    let db_ref = db;
+    wait_until("the recovered refusal is audited", || {
+        let entry = entry.clone();
+        async move { count(db_ref, &entry).await == 1 }
+    })
+    .await;
+    flush_live_audit(app, db).await;
+    let db_ref = db;
+    wait_until("the entry carries both failed refusals", || {
+        let entry = format!("{entry} AND detail->>'suppressed' = '2'");
+        async move { count(db_ref, &entry).await == 1 }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_synchronous_write_admits_the_next_refusal_and_keeps_its_count() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    refuse_audit_inserts_for(db, "192.0.2.80").await;
+    let reply = get_from(
+        app,
+        "/api/repos",
+        &[
+            ("x-api-key", "flkr_unknown"),
+            ("x-forwarded-for", "192.0.2.80"),
+        ],
+        "127.0.0.1:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused_inserts(db).await, 1, "one insert tried");
+
+    let reply = get_from(
+        app,
+        "/api/repos",
+        &[
+            ("x-api-key", "flkr_unknown"),
+            ("x-forwarded-for", "192.0.2.80"),
+        ],
+        "127.0.0.1:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        refused_inserts(db).await,
+        2,
+        "the next refusal of the key is admitted once"
+    );
+
+    db.connection()
+        .execute_unprepared("DROP TRIGGER refuse_audit ON audit_events")
+        .await
+        .expect("the trigger is dropped");
+    let reply = get_from(
+        app,
+        "/api/repos",
+        &[
+            ("x-api-key", "flkr_unknown"),
+            ("x-forwarded-for", "192.0.2.80"),
+        ],
+        "127.0.0.1:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let entry = "audit_events WHERE action = 'auth.refused' AND outcome = 'denied' \
+                 AND detail->>'reason' = 'invalid_token' AND ip = '192.0.2.80'";
+    assert_eq!(count(db, entry).await, 1);
+    flush_live_audit(app, db).await;
+    let db_ref = db;
+    wait_until("the entry carries both failed refusals", || async move {
+        let entry = format!("{entry} AND detail->>'suppressed' = '2'");
+        count(db_ref, &entry).await == 1
+    })
+    .await;
 }
 
 async fn revoked_token(db: &TestDb, name: &str) -> (i64, String) {
