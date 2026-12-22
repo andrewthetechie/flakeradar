@@ -65,3 +65,9 @@ and no record kept of what was sent.
   endpoint's host only, never the URL.
 - `FLAKERADAR_PUBLIC_URL` is introduced here and shared with the GitHub
   integration (#33); whichever lands second rebases onto the other.
+
+## Amendment (2026-12-22, issue #436)
+
+FlakeRadar now stores Events, but Notifications do not use them. A Notification is
+still best effort and still leaves out the changes listed above. See
+[ADR 0019](0019-stored-event-stream-and-separate-connectors.md).

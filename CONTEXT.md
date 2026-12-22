@@ -179,6 +179,27 @@ sends none, and neither does a retention prune. A Notification is best effort:
 FlakeRadar keeps no record of it, so one that is not delivered is lost.
 _Avoid_: Alert, webhook (that is the transport, not the message)
 
+**Event**:
+A record of one change and its cause. A Test or Job became flaky or stopped being
+flaky, a Test became broken or stopped being broken, or a Repo or Project was deleted.
+Some Events have no **Notification**, such as those from a Report that changed the
+Default branch, a retention prune, or an acknowledged Test or Job.
+_Avoid_: Message, alert, Notification (that is news for people, and leaves some changes out)
+
+**Event stream**:
+All Events of the instance in the order they were recorded, kept for a limited time.
+A Caller reads only the Events in its Scope. A reader can receive the same Event twice.
+_Avoid_: Feed, queue, topic (that is a broker's word)
+
+**Cursor**:
+A reader's place in the Event stream. The reader keeps it, and FlakeRadar does not.
+_Avoid_: Offset, page
+
+**Connector**:
+A separate program that reads the Event stream and passes each Event to one message
+broker, such as RabbitMQ.
+_Avoid_: Plugin (that connects a system that holds issues), integration
+
 **Webhook URL**:
 An endpoint that receives Notifications, set in `FLAKERADAR_WEBHOOK_URLS`. It is
 a credential, because a Slack hook URL contains its own token, so logs name only
