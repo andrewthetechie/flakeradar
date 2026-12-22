@@ -1142,6 +1142,57 @@ async fn an_access_token_works_on_mcp_and_nothing_else_does() {
 }
 
 #[tokio::test]
+async fn over_https_approval_reads_only_the_host_session_cookie() {
+    const ISSUER: &str = "https://flake.example.com";
+    let site = site_with(&[("FLAKERADAR_PUBLIC_URL", ISSUER)]).await;
+    let (_, ada) = site.user("ada", AccessLevel::Write, &[]).await;
+    let (_, eve) = site.user("eve", AccessLevel::Write, &[]).await;
+    assert!(
+        ada.starts_with("__Host-flakeradar_session="),
+        "a host cookie"
+    );
+    // A browser may also hold a cookie from before the instance had HTTPS, or
+    // one a neighbouring host planted under the plain name.
+    let planted = eve.replace("__Host-", "");
+    let both = format!("{planted}; {ada}");
+    let client_id = site.client().await;
+    let resource = format!("{ISSUER}/mcp/");
+    let asked = query(&client_id, MCP_REDIRECT_URI, &[("resource", &resource)]);
+    assert_eq!(
+        site.get(&asked, &planted).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the plain name signs nobody in"
+    );
+
+    let shown = site.get(&asked, &both).await;
+    let body = json!({
+        "request_id": field(&shown, "request_id"),
+        "decision": "approve",
+        "read_only": false,
+    });
+    let headers = [
+        ("cookie", both.as_str()),
+        ("origin", ISSUER),
+        ("content-type", "application/json"),
+    ];
+    let approved = site
+        .request(
+            Method::POST,
+            "/api/oauth/authorize",
+            &headers,
+            body.to_string(),
+        )
+        .await;
+
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text());
+    assert_eq!(
+        site.count("oauth_grants g JOIN users u ON u.id = g.user_id WHERE u.username = 'ada'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn an_access_token_is_revoked_alone_and_only_by_its_client() {
     let site = site().await;
     let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;

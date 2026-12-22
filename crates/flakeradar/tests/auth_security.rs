@@ -365,21 +365,20 @@ async fn cookie_origin_mcp_error_and_credential_precedence_rules() {
     .await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
 
-    // MCP cookie writes need a matching Origin and answer its 403, not a masked 401.
+    // MCP takes only OAuth access tokens: a session cookie opens nothing there,
+    // whatever its Origin says.
     let meta = mcp_meta();
     let body =
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": meta}});
-    let reply = mcp_post(
-        &app,
-        &body,
-        &[
-            ("cookie", admin_cookie.as_str()),
-            ("origin", "http://evil.example"),
-        ],
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
-    assert!(reply.json()["detail"].is_string());
+    for origin in ["http://evil.example", "http://localhost:5173"] {
+        let reply = mcp_post(
+            &app,
+            &body,
+            &[("cookie", admin_cookie.as_str()), ("origin", origin)],
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+    }
 
     // A bad or empty API key never falls back to a valid cookie.
     for key in ["wrong", ""] {
@@ -414,7 +413,10 @@ async fn cookie_origin_mcp_error_and_credential_precedence_rules() {
     let pool = db.connection().clone();
     let state = AppState::new(
         pool.clone(),
-        Arc::new(settings(&[("FLAKERADAR_API_TOKEN", SHARED)])),
+        Arc::new(settings(&[
+            ("FLAKERADAR_API_TOKEN", SHARED),
+            ("FLAKERADAR_PUBLIC_URL", "http://localhost:8000"),
+        ])),
     )
     .expect("state");
     let closed = build_app(state);
