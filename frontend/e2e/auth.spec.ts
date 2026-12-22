@@ -639,10 +639,15 @@ test.describe("auth: the admin pages", () => {
     const dialog = page.getByRole("dialog", { name: "Create user" });
     await dialog.getByLabel("Username").fill("carol");
     await dialog.getByLabel("Initial password").fill("set-by-admin-1!");
+    // A new User starts as read with no Scope; Save waits for an explicit Scope.
+    await expect(dialog.getByRole("radio", { name: "read" })).toBeChecked();
+    await expect(dialog.getByLabel(/All repos/)).not.toBeChecked();
+    await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+    await expect(dialog.getByText(/Choose all repos or add at least one repo/)).toBeVisible();
     await dialog.getByRole("radio", { name: "write" }).check();
-    await dialog.getByText("All repos").click();
     await dialog.getByLabel("Repo name to add to the scope").fill("acme/web");
     await dialog.getByRole("button", { name: "Add" }).click();
+    await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
     await dialog.getByRole("button", { name: "Save" }).click();
     expect(createdBodies[0]).toEqual({
       username: "carol",
@@ -727,6 +732,7 @@ test.describe("auth: the admin pages", () => {
       },
     ];
     const rotateBodies: unknown[] = [];
+    const createdBodies: unknown[] = [];
     let revoked = 0;
     const mocks = mockApi(page, apiFailures, [
       { match: /^\/api\/repos$/, body: readFixture("repos") },
@@ -745,6 +751,7 @@ test.describe("auth: the admin pages", () => {
       {
         match: /^\/api\/admin\/tokens$/,
         method: "POST",
+        onCall: (req) => createdBodies.push(req.postDataJSON()),
         body: {
           token: { ...tokens[0], id: 12, name: "ci / brand-new", repos: ["acme/never-uploaded"] },
           secret: "flkr_created_secret",
@@ -768,11 +775,22 @@ test.describe("auth: the admin pages", () => {
     // Create with a Scope naming a Repo that does not exist yet.
     await page.getByRole("button", { name: "Create token" }).click();
     const dialog = page.getByRole("dialog", { name: "Create token" });
-    await dialog.getByLabel("Name").fill("ci / brand-new");
-    await dialog.getByText("All repos").click();
+    await dialog.getByLabel("Name", { exact: true }).fill("ci / brand-new");
+    // A new token starts as read with no Scope; Create waits for an explicit Scope.
+    await expect(dialog.getByRole("radio", { name: "read" })).toBeChecked();
+    await expect(dialog.getByLabel(/All repos/)).not.toBeChecked();
+    await expect(dialog.getByRole("button", { name: "Create token" })).toBeDisabled();
+    await expect(dialog.getByText(/Choose all repos or add at least one repo/)).toBeVisible();
     await dialog.getByLabel("Repo name to add to the scope").fill("acme/never-uploaded");
     await dialog.getByRole("button", { name: "Add" }).click();
+    await expect(dialog.getByRole("button", { name: "Create token" })).toBeEnabled();
     await dialog.getByRole("button", { name: "Create token" }).click();
+    expect(createdBodies[0]).toMatchObject({
+      name: "ci / brand-new",
+      access_level: "read",
+      all_repos: false,
+      repos: ["acme/never-uploaded"],
+    });
     await expect(page.getByText(/Secret for/)).toBeVisible();
     await expect(page.getByText("flkr_created_secret")).toBeVisible();
     await page.getByRole("button", { name: "I stored the secret" }).click();
