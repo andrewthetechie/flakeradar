@@ -151,9 +151,10 @@ these conditions:
 
 - In production, always use HTTPS.
 - To read a client's metadata document, FlakeRadar sends a request to a URL that
-  the client names. It connects only to public addresses, follows no redirect
-  and reads at most 64 KiB. It uses no proxy. If outbound traffic must go through
-  a proxy, these clients cannot use their metadata documents. Set
+  the client names. It reads names through the system's resolver configuration
+  and hosts file. It connects only to public addresses, follows no redirect and
+  reads at most 64 KiB. It uses no proxy. If outbound traffic must go through a
+  proxy, these clients cannot use their metadata documents. Set
   `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to stop these requests.
 - Anyone who can reach the server can register a client. A registration gives no
   access until a user approves it. FlakeRadar deletes an unused registration
@@ -164,6 +165,8 @@ these conditions:
   6 seconds.
 - FlakeRadar reads a metadata document from port 443 only. It runs at most 8
   fetches at once. One user can start 5 fetches at once, then 1 each 10 seconds.
+  The server cancels a lookup that does not answer at the 5-second deadline,
+  so it holds no fetch slot after that.
 - FlakeRadar keeps at most 1,000 unused registrations. When all of them are
   less than one hour old, registration answers `503` with `Retry-After`. Clients
   that use a metadata document do not register, so a flood does not stop them.

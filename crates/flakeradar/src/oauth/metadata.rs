@@ -1,20 +1,23 @@
 //! Client ID Metadata Documents: a client whose `client_id` is a URL.
 //!
-//! The URL comes from outside, so the fetch is narrow: `https` only, one name
-//! lookup whose every address must be public, a connection to the address that
-//! was checked, no redirects, [`DOCUMENT_MAX`] bytes and [`FETCH_TIMEOUT`].
+//! The URL comes from outside, so the fetch is narrow: `https` only, an
+//! asynchronous name lookup whose every address must be public, a connection to
+//! the address that was checked, no redirects, [`DOCUMENT_MAX`] bytes and
+//! [`FETCH_TIMEOUT`].
 
 // Rust guideline compliant 2026-07-21
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use flakeradar_db::oauth::Client;
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::ResolveHosts;
 use reqwest::Url;
 use reqwest::header::{ACCEPT, CACHE_CONTROL};
 use serde_json::Value;
@@ -31,7 +34,7 @@ pub const DOCUMENT_MAX: usize = 64 * 1024;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Documents looked up and fetched at once, so a client naming slow hosts
-/// holds only this many threads and connections.
+/// holds only this many lookups and connections.
 pub const FETCHES: usize = 8;
 
 /// The longest `client_id` URL.
@@ -87,28 +90,21 @@ pub trait Resolve: fmt::Debug + Send + Sync {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>>;
 }
 
-/// The system's resolver, on a thread of its own for each lookup.
+/// The system's resolver, read from `/etc/resolv.conf` and `/etc/hosts`.
 ///
-/// A name server that never answers holds its thread for as long as the system
-/// waits, so lookups stay off the blocking threads password hashing needs.
+/// The lookup is asynchronous and cancellable: the request deadline drops it
+/// with no thread left behind, and a name that never answers holds nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolve;
 
 impl Resolve for SystemResolve {
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+    fn resolve<'a>(&'a self, host: &'a str, _port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
         Box::pin(async move {
-            let name = (host.to_owned(), port);
-            let (answer, found) = tokio::sync::oneshot::channel();
-            let _thread = std::thread::Builder::new()
-                .name("client-metadata-dns".to_owned())
-                .spawn(move || {
-                    let found = name
-                        .to_socket_addrs()
-                        .map(|found| found.map(|address| address.ip()).collect());
-                    // Nobody waits any more once the fetch has timed out.
-                    drop(answer.send(found));
-                })?;
-            found.await.map_err(io::Error::other)?
+            let mut builder = TokioResolver::builder_tokio().map_err(io::Error::other)?;
+            builder.options_mut().use_hosts_file = ResolveHosts::Always;
+            let resolver = builder.build().map_err(io::Error::other)?;
+            let found = resolver.lookup_ip(host).await.map_err(io::Error::other)?;
+            Ok(found.iter().collect())
         })
     }
 }
@@ -300,25 +296,20 @@ impl MetadataClient {
     async fn fetch(
         &self,
         url: &Url,
-        permit: OwnedSemaphorePermit,
+        _permit: OwnedSemaphorePermit,
     ) -> Result<Fetched, MetadataError> {
         let port = url.port_or_known_default().ok_or(MetadataError::Url)?;
         let host = url.host_str().ok_or(MetadataError::Url)?;
         let literal = host.trim_start_matches('[').trim_end_matches(']');
-        let (mut addresses, _permit) = if let Ok(address) = literal.parse::<IpAddr>() {
-            (vec![address], permit)
+        let mut addresses = if let Ok(address) = literal.parse::<IpAddr>() {
+            vec![address]
         } else {
-            // A task of its own: giving up on a lookup does not end it, so its
-            // permit is held until it ends.
-            let resolver = Arc::clone(&self.resolver);
-            let name = host.to_owned();
-            let lookup = tokio::spawn(async move {
-                let found = resolver.resolve(&name, port).await;
-                (found, permit)
-            });
-            let (found, permit) = lookup.await.map_err(|_error| MetadataError::Unreachable)?;
-            let found = found.map_err(|_error| MetadataError::Unreachable)?;
-            (found, permit)
+            // The permit stays in this future, so the request deadline drops
+            // the lookup and the permit together.
+            self.resolver
+                .resolve(host, port)
+                .await
+                .map_err(|_error| MetadataError::Unreachable)?
         };
         if addresses.is_empty() || !addresses.iter().copied().all(address::is_public) {
             return Err(MetadataError::Address);
