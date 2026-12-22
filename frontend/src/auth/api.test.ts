@@ -216,3 +216,12 @@ describe("mcp sign-in", () => {
     expect(calls[1].url).toBe("/api/account/mcp-clients");
   });
 });
+
+describe("fetchAuthorize without a query", () => {
+  it("asks the bare path, so the server says what is missing", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 400 }));
+    vi.stubGlobal("fetch", fetch);
+    await fetchAuthorize("");
+    expect(fetch).toHaveBeenCalledWith("/api/oauth/authorize");
+  });
+});
