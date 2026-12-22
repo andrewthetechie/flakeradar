@@ -1,0 +1,310 @@
+// The shell: the app's first call is GET /api/auth/state, and everything the
+// user sees branches on it. setup_required shows /setup (nothing else exists on
+// a fresh install); no user shows /login; a user reaches the dashboard, the
+// account page or the admin pages — never the dashboard's data before login,
+// because the dashboard mounts only after the state call answers with a user.
+//
+// The 401 rule (issue 430): any 401 from any signed-in call sends the user to
+// /login with the current path and query as the return target, and login sends
+// them back to exactly that page. The hook lives in auth/api.ts; only the
+// return-target rule lives here.
+import { useCallback, useEffect, useState } from "react";
+import App from "../App";
+import { ThemeToggle } from "../components/ThemeToggle";
+import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me } from "./api";
+import { AuthContext, type AuthInfo } from "./AuthContext";
+import { AccountPage } from "./AccountPage";
+import { AuditPage } from "./admin/AuditPage";
+import { TokensPage } from "./admin/TokensPage";
+import { UsersPage } from "./admin/UsersPage";
+import { ChangePasswordGate } from "./ChangePasswordGate";
+import { LoginPage } from "./LoginPage";
+import { SetupPage } from "./SetupPage";
+import { UserMenu } from "./UserMenu";
+import {
+  currentReturnTarget,
+  isAuthPage,
+  isSignedInPath,
+  loginUrlFor,
+  navigate,
+  returnTargetFrom,
+  useLocation,
+} from "./routes";
+
+export default function Root() {
+  const location = useLocation();
+  const [state, setState] = useState<AuthState | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // A 401 mid-session ends the signed-in render at once, even before the next
+  // state call: the pages' requests would only 401 again.
+  const [lostSession, setLostSession] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      setState(await fetchAuthState());
+      setLostSession(false);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  // The one 401 witness: a session that died mid-use. Rewrite this entry to
+  // /login?next=<here> (replace: Back must not return to the dead page), drop
+  // the signed-in render immediately, and let the page's own error banner say
+  // what happened to the request.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (isAuthPage(window.location.pathname)) return;
+      setLostSession(true);
+      navigate(loginUrlFor(currentReturnTarget()), true);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const signOut = useCallback(async () => {
+    try {
+      await logout();
+    } catch {
+      // A failed logout (the session already died) must not trap the user:
+      // the re-read state below is what decides the next page.
+    }
+    await refresh();
+    navigate("/login", true);
+  }, [refresh]);
+
+  if (state == null) {
+    return (
+      <Centered>
+        {loadError ? (
+          <div role="alert" className="text-center">
+            <p className="text-sm">Could not reach the FlakeRadar API ({loadError}).</p>
+            <button type="button" className="btn mt-3" onClick={() => void refresh()}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <p className="animate-pulse text-sm text-muted" role="status">
+            Loading FlakeRadar…
+          </p>
+        )}
+      </Centered>
+    );
+  }
+
+  // Fresh install: only /setup exists, whichever path was typed.
+  if (state.setup_required) {
+    return (
+      <>
+        <Rewrite to="/setup" />
+        <SetupPage />
+      </>
+    );
+  }
+
+  const me = state.user;
+
+  // Signed out — by state or by a 401: only /login exists, carrying where the
+  // user was headed. A deep link the user followed before login becomes the
+  // return target; an explicit /login?next=… keeps the next it already carries.
+  if (!me || lostSession) {
+    const target = isSignedInPath(location.path)
+      ? `${location.path}${location.search}`
+      : returnTargetFrom(location.search);
+    const onSignedIn = async () => {
+      await refresh();
+      navigate(target);
+    };
+    const url = loginUrlFor(target);
+    return (
+      <>
+        <Rewrite to={url} />
+        <LoginPage captchaAvailable={state.captcha_available} onSignedIn={onSignedIn} />
+      </>
+    );
+  }
+
+  const auth = info(state, refresh, signOut);
+
+  // A password an admin set must be replaced before anything else answers 200.
+  if (me.must_change_password) {
+    return (
+      <AuthContext.Provider value={auth}>
+        <ChangePasswordGate />
+      </AuthContext.Provider>
+    );
+  }
+
+  // A non-admin on an admin path sees the dashboard: the pages below render
+  // only for admins, and the URL needs no rewriting to enforce that.
+  if (location.path.startsWith("/admin/") && me.access_level !== "admin") {
+    return <DashboardFrame me={me} auth={auth} />;
+  }
+
+  const page = (() => {
+    switch (location.path) {
+      case "/account":
+        return <AccountPage />;
+      case "/admin/users":
+        return <UsersPage />;
+      case "/admin/tokens":
+        return <TokensPage />;
+      case "/admin/audit":
+        return <AuditPage />;
+      default:
+        // The dashboard mounts only here: signed in, password current.
+        return <DashboardFrame me={me} auth={auth} />;
+    }
+  })();
+
+  if (location.path.startsWith("/admin/") || location.path === "/account") {
+    return (
+      <AuthContext.Provider value={auth}>
+        <PageFrame me={me} auth={auth}>
+          {page}
+        </PageFrame>
+      </AuthContext.Provider>
+    );
+  }
+
+  // The dashboard frame is App's own header (its controls, the user menu);
+  // only the admin banner is added above it.
+  return <AuthContext.Provider value={auth}>{page}</AuthContext.Provider>;
+}
+
+/** Rewrites the address bar once on mount (replace: the rewritten URL is not
+ *  a place the user visited). The setup page and the signed-out shell both use
+ *  it to make the visible path match the page they show. */
+function Rewrite({ to }: { to: string }) {
+  useEffect(() => {
+    if (window.location.pathname + window.location.search !== to) navigate(to, true);
+  }, [to]);
+  return null;
+}
+
+/** The value the pages read: the state call's answer plus the two moves. */
+function info(
+  state: AuthState,
+  refresh: () => Promise<void>,
+  signOut: () => Promise<void>,
+): AuthInfo {
+  const me = state.user;
+  if (!me) throw new Error("no user");
+  return {
+    me,
+    totpAvailable: state.totp_available,
+    captchaAvailable: state.captcha_available,
+    warnings: state.warnings ?? [],
+    refresh,
+    signOut,
+  };
+}
+
+/** The dashboard mounts inside App's own header (its controls, the user
+ *  menu); this frame adds only the admin banner above it, at the same width. */
+function DashboardFrame({ me, auth }: { me: Me; auth: AuthInfo }) {
+  const admin = me.access_level === "admin";
+  return (
+    <>
+      {admin && auth.warnings.length > 0 && (
+        <div className="mx-auto max-w-6xl px-4 pt-5 sm:px-6">
+          <WarningBanner warnings={auth.warnings} />
+        </div>
+      )}
+      <App />
+    </>
+  );
+}
+
+/** The frame every signed-in page shares: brand, the user menu, the theme
+ *  toggle, and the admin-only warning banner. The dashboard renders inside this
+ *  frame; its own header keeps its controls. */
+function PageFrame({ me, auth, children }: { me: Me; auth: AuthInfo; children: React.ReactNode }) {
+  return (
+    <div className="mx-auto max-w-6xl px-4 pt-5 pb-12 sm:px-6">
+      <header className="mb-6 flex flex-wrap items-center gap-x-4 gap-y-3">
+        <a href="/" className="flex items-center gap-2.5">
+          <RadarMark />
+          <span className="text-lg font-semibold tracking-tight">FlakeRadar</span>
+        </a>
+        <div className="ml-auto flex items-center gap-2">
+          <ThemeToggle />
+          <UserMenu me={me} onSignOut={() => void auth.signOut()} />
+        </div>
+      </header>
+      {me.access_level === "admin" && <WarningBanner warnings={auth.warnings} />}
+      {children}
+    </div>
+  );
+}
+
+/** The one banner the contract asks for: stored 2FA secrets cannot be read,
+ *  how many Users are affected, and the repair. Shown to admins on every page,
+ *  because the moment it matters is a sign-in. */
+export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) {
+  const unreadable = warnings.find((w) => w.code === "totp_key_unreadable");
+  if (!unreadable) return null;
+  const affected = unreadable.affected;
+  return (
+    <div
+      role="alert"
+      className="mb-4 rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
+      {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current TOTP key
+      cannot read; their second factor never verifies. Repair: set TOTP_KEY (or TOTP_KEY_FILE) to
+      the key those secrets were encrypted with; if the key was replaced, also set the old key as
+      TOTP_KEY_PREVIOUS, so the next start re-encrypts every secret under the new key. Each affected
+      user can then turn 2FA off and on again, or an admin resets it.
+    </div>
+  );
+}
+
+/** The auth pages' shared centered column. */
+export function Centered({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="mx-auto flex min-h-dvh max-w-md flex-col items-center justify-center px-4 py-8">
+      <div className="w-full">
+        <div className="mb-6 flex items-center justify-center gap-2.5">
+          <RadarMark />
+          <span className="text-lg font-semibold tracking-tight">FlakeRadar</span>
+          <span className="ml-3">
+            <ThemeToggle />
+          </span>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** Same mark as the favicon: a sweep ring around a contact. */
+export function RadarMark() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 16 16" aria-hidden className="text-signal">
+      <circle
+        cx="8"
+        cy="8"
+        r="6.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        opacity="0.45"
+      />
+      <circle
+        cx="8"
+        cy="8"
+        r="3.75"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        opacity="0.7"
+      />
+      <circle cx="8" cy="8" r="1.6" fill="currentColor" />
+    </svg>
+  );
+}

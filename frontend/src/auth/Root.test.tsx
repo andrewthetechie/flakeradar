@@ -1,0 +1,218 @@
+// The shell's routing table: what each /api/auth/state answer and each path
+// shows, the return target on a 401, and the sign-out move.
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import Root from "./Root";
+import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
+import type { Me } from "./api";
+
+/** Dashboard and account reads that answer neutral values, so a signed-in
+ *  render is quiet: a wrong stub answers `{}` and the tree crashes. */
+function stubSignedIn(user: Me) {
+  return [
+    ["/api/auth/state", () => jsonResponse(200, anAuthState({ user }))],
+    ["/api/repos", () => jsonResponse(200, [])],
+    ["/api/summary", () => jsonResponse(200, emptySummary())],
+    ["/api/tests", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ["/api/reports/summary", () => jsonResponse(200, { pending: 0, failed: 0 })],
+    ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
+    ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ["/api/account/sessions", () => jsonResponse(200, { items: [] })],
+    ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/audit", () => jsonResponse(200, { items: [], total: 0 })],
+  ] as const satisfies Array<[string, () => Response]>;
+}
+
+/** The dashboard tiles' neutral answer, so a signed-in render gets that far. */
+function emptySummary() {
+  return {
+    total_tests: 0,
+    flaky_tests: 0,
+    suspect_tests: 0,
+    confirmed_flaky_tests: 0,
+    new_flaky_7d: 0,
+    total_runs: 0,
+    executions_30d: 0,
+    failures_30d: 0,
+    flake_threshold: 0.5,
+    category_counts: { network: 0, environment: 0, timing: 0, assertion: 0, other: 0 },
+  };
+}
+
+function at(path: string) {
+  window.history.replaceState(null, "", path);
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  at("/");
+});
+
+describe("the shell", () => {
+  it("shows a loading state, then the error banner with Try again when the state call fails", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new TypeError("network down"))),
+    );
+    render(<Root />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading FlakeRadar…");
+    await vi.waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not reach the FlakeRadar API"),
+    );
+    // A retry that succeeds routes on from the error state.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(jsonResponse(200, anAuthState()))),
+    );
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+  });
+
+  it("setup_required shows /setup, whichever path was typed", async () => {
+    at("/account");
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () => jsonResponse(200, anAuthState({ setup_required: true, user: null })),
+      ],
+    ]);
+    render(<Root />);
+    await vi.waitFor(() => expect(screen.getByText(/Create the first admin/)).toBeInTheDocument());
+    expect(window.location.pathname).toBe("/setup");
+    // No dashboard call was made: only the state call so far.
+  });
+
+  it("no user shows /login; a signed-in-path deep link becomes the return target", async () => {
+    at("/account");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
+    );
+    expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount");
+  });
+
+  it("an explicit /login?next= keeps its own target", async () => {
+    at("/login?next=%2F%3Frepo%3Dx");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
+    );
+    expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx");
+  });
+
+  it("must_change_password shows the gate, not the dashboard", async () => {
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () => jsonResponse(200, anAuthState({ user: aMe({ must_change_password: true }) })),
+      ],
+    ]);
+    render(<Root />);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Choose your own password" })).toBeInTheDocument(),
+    );
+    expect(screen.queryByLabelText("Repo")).toBeNull();
+  });
+
+  it("a signed-in user reaches the dashboard, the account page and the admin pages", async () => {
+    stubAuthFetch([...stubSignedIn(aMe({ access_level: "admin" }))]);
+    render(<Root />);
+    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+
+    at("/account");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Account" })).toBeInTheDocument(),
+    );
+
+    at("/admin/users");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Users" })).toBeInTheDocument(),
+    );
+  });
+
+  it("a non-admin on an admin path sees the dashboard", async () => {
+    at("/admin/users");
+    stubAuthFetch([...stubSignedIn(aMe({ access_level: "write" }))]);
+    render(<Root />);
+    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
+  });
+
+  it("the admin sees the unreadable-key banner with the affected count and the repair", async () => {
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () =>
+          jsonResponse(
+            200,
+            anAuthState({
+              user: aMe({ access_level: "admin" }),
+              warnings: [{ code: "totp_key_unreadable", affected: 3 }],
+            }),
+          ),
+      ],
+      ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/summary", () => jsonResponse(200, emptySummary())],
+      ["/api/tests", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+      ["/api/reports/summary", () => jsonResponse(200, { pending: 0, failed: 0 })],
+      ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
+      ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ]);
+    render(<Root />);
+    const banner = await vi.waitFor(() => screen.findByRole("alert"));
+    expect(banner).toHaveTextContent("2FA secrets cannot be decrypted.");
+    expect(banner).toHaveTextContent("3 users have");
+    expect(banner).toHaveTextContent("TOTP_KEY_PREVIOUS");
+  });
+
+  it("a 401 from a signed-in call rewrites to /login with the current page as next", async () => {
+    at("/account");
+    stubAuthFetch([
+      ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
+      ["/api/account/sessions", () => jsonResponse(401, { detail: "session gone" })],
+      ["/api/auth/state", () => jsonResponse(200, anAuthState())],
+    ]);
+    render(<Root />);
+    await vi.waitFor(() =>
+      expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount"),
+    );
+  });
+
+  it("sign out ends the session and lands on /login", async () => {
+    const user = userEvent.setup();
+    let signedOut = false;
+    stubAuthFetch([
+      [
+        "/api/auth/logout",
+        () => {
+          signedOut = true;
+          return new Response(null, { status: 204 });
+        },
+      ],
+      ["/api/auth/state", () => jsonResponse(200, anAuthState({ user: signedOut ? null : aMe() }))],
+      ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/summary", () => jsonResponse(200, emptySummary())],
+      ["/api/tests", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+      ["/api/reports/summary", () => jsonResponse(200, { pending: 0, failed: 0 })],
+      ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
+      ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ]);
+    render(<Root />);
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: /ada/ })).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /ada/ }));
+    await user.click(screen.getByRole("menuitem", { name: "Log out" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
+    );
+    expect(signedOut).toBe(true);
+    expect(window.location.pathname).toBe("/login");
+  });
+});
