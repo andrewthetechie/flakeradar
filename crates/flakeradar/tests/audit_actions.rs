@@ -32,7 +32,6 @@ fn instant() -> DateTime<FixedOffset> {
 }
 
 fn app(db: &TestDb) -> Router {
-fn app(db: &TestDb) -> Router {
     app_with(db, &[])
 }
 
