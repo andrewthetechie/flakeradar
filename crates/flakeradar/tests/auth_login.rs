@@ -1447,8 +1447,8 @@ async fn request_bodies_and_the_ticket_answer_never_print_their_secrets() {
 async fn account_routes_refuse_a_token_and_each_wrong_step() {
     let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
-    let token = flakeradar_test_support::sign_in(&site.db, AccessLevel::Read, None).token;
 
+    let token = flakeradar_test_support::sign_in(&site.db, AccessLevel::Read, None).token;
     let request = Request::builder()
         .uri("/api/account/sessions")
         .header("x-api-key", token)
