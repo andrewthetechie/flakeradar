@@ -25,8 +25,6 @@ use flakeradar_test_support::{
 };
 use serde_json::{Value, json};
 
-const SHARED: &str = "mcp-matrix-token";
-
 fn instant() -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("a fixed instant")
 }
@@ -174,10 +172,7 @@ async fn fixture() -> Fixture {
     let all_token = seed_secret(&db, "all", AccessLevel::Read, true, &[]).await;
     let state = AppState::new(
         db.connection().clone(),
-        Arc::new(settings(&[
-            ("FLAKERADAR_API_TOKEN", SHARED),
-            ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
-        ])),
+        Arc::new(settings(&[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)])),
     )
     .expect("app state")
     .with_clock(Arc::new(FixedClock::new(instant())));
@@ -209,7 +204,7 @@ impl Fixture {
             Who::ReadToken => vec![("authorization", format!("Bearer {}", self.read_token))],
             Who::WriteToken => vec![("authorization", format!("Bearer {}", self.write_token))],
             Who::ReadAllToken => vec![("authorization", format!("Bearer {}", self.all_token))],
-            Who::Legacy => vec![("authorization", format!("Bearer {SHARED}"))],
+            Who::Legacy => vec![("authorization", "Bearer stale-shared-token".to_owned())],
             Who::ReadSession => vec![
                 ("cookie", self.read_cookie.clone()),
                 ("origin", MCP_PUBLIC_URL.to_owned()),

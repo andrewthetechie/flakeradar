@@ -457,6 +457,12 @@ async fn without_a_usable_public_url_every_sign_in_endpoint_is_404() {
         "https://ada@flake.example.com",
     ] {
         let site = site_with(&[("FLAKERADAR_PUBLIC_URL", url)]).await;
+        let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+        let origin = if url.is_empty() {
+            "http://localhost:5173".to_owned()
+        } else {
+            url.split('/').take(3).collect::<Vec<_>>().join("/")
+        };
         for (method, path) in [
             (Method::GET, "/.well-known/oauth-protected-resource"),
             (Method::GET, "/.well-known/oauth-protected-resource/mcp"),
@@ -464,12 +470,32 @@ async fn without_a_usable_public_url_every_sign_in_endpoint_is_404() {
             (Method::POST, "/oauth/register"),
             (Method::POST, "/oauth/token"),
             (Method::POST, "/oauth/revoke"),
+        ] {
+            let reply = site.request(method.clone(), path, &[], Body::empty()).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{url} {method} {path}");
+        }
+        // The approval and connected-client routes are closed by default, so an
+        // anonymous request is 401; a signed-in User reaches the handler's 404.
+        for (method, path) in [
             (Method::GET, "/api/oauth/authorize"),
             (Method::POST, "/api/oauth/authorize"),
             (Method::GET, "/api/account/mcp-clients"),
             (Method::DELETE, "/api/account/mcp-clients/1"),
         ] {
             let reply = site.request(method.clone(), path, &[], Body::empty()).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNAUTHORIZED,
+                "{url} {method} {path}"
+            );
+            let headers = [
+                ("cookie", cookie.as_str()),
+                ("origin", origin.as_str()),
+                ("host", "localhost:5173"),
+            ];
+            let reply = site
+                .request(method.clone(), path, &headers, Body::empty())
+                .await;
             assert_eq!(reply.status, StatusCode::NOT_FOUND, "{url} {method} {path}");
         }
         let reply = site

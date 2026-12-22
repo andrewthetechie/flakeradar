@@ -16,8 +16,9 @@
 )]
 
 use flakeradar::{BoxFuture, server::Server, settings::Settings};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::{DbError, processing::ProcessOutcome, processing::ProcessingSettings};
-use flakeradar_test_support::{TestDb, settings, wait_until};
+use flakeradar_test_support::{CapturedLog, TestDb, settings, sign_in, wait_until};
 
 use sea_orm::{ConnectionTrait as _, EntityTrait as _, PaginatorTrait as _};
 use serde_json::json;
@@ -31,7 +32,6 @@ fn settings_for(db: &TestDb) -> Settings {
         ("FLAKERADAR_DATABASE_URL", db.url()),
         ("FLAKERADAR_HOST", "127.0.0.1"),
         ("FLAKERADAR_PORT", "0"),
-        ("FLAKERADAR_API_TOKEN", "a-real-token"),
     ])
 }
 
@@ -103,6 +103,28 @@ async fn a_fresh_database_is_migrated_and_the_shell_answers() {
         .await
         .expect("the serving task ends")
         .expect("the server stops cleanly");
+}
+
+#[tokio::test]
+async fn start_up_warns_when_no_user_or_no_trusted_proxy_exists() {
+    let db = TestDb::empty().await.expect("a test database is available");
+    let mut settings = settings_for(&db);
+    settings.public_url = "https://flake.example.com".to_owned();
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings))
+            .await
+            .expect("the server starts");
+        drop(server);
+    })
+    .await;
+    assert!(
+        logged.contains("flakeradar admin create"),
+        "no User warns how to create the first admin: {logged}"
+    );
+    assert!(
+        logged.contains("TRUSTED_PROXIES is empty"),
+        "https without a trusted proxy warns about the shared login address: {logged}"
+    );
 }
 
 #[tokio::test]
@@ -182,7 +204,6 @@ async fn a_server_with_webhook_urls_starts_and_stops_the_notification_task() {
         ("FLAKERADAR_DATABASE_URL", db.url()),
         ("FLAKERADAR_HOST", "127.0.0.1"),
         ("FLAKERADAR_PORT", "0"),
-        ("FLAKERADAR_API_TOKEN", "a-real-token"),
         ("FLAKERADAR_WEBHOOK_URLS", "http://127.0.0.1:1/hook"),
     ]);
     let server = Server::start(settings).await.expect("the server starts");
@@ -213,7 +234,6 @@ async fn a_server_with_a_digest_schedule_and_urls_starts_and_stops_the_digest_ta
         ("FLAKERADAR_DATABASE_URL", db.url()),
         ("FLAKERADAR_HOST", "127.0.0.1"),
         ("FLAKERADAR_PORT", "0"),
-        ("FLAKERADAR_API_TOKEN", "a-real-token"),
         ("FLAKERADAR_DIGEST", "mon@09"),
         ("FLAKERADAR_WEBHOOK_URLS", "http://127.0.0.1:1/hook"),
     ]);
@@ -302,6 +322,7 @@ async fn a_shutdown_finishes_an_in_flight_request_and_stops_the_worker() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let db = TestDb::new().await.expect("a test database");
+    let token = sign_in(&db, AccessLevel::Write, None).token;
     // The seam fires when the app takes a request, so the test knows the handler
     // holds an unfinished body rather than guessing it from yields.
     let arrived = Arc::new(Notify::new());
@@ -319,7 +340,7 @@ async fn a_shutdown_finishes_an_in_flight_request_and_stops_the_worker() {
     // shutdown starts: the handler finishes and answers.
     let head = format!(
         "POST /api/ingest?repo=o/r&commit_sha=a1 HTTP/1.1\r\nHost: {address}\r\n\
-         X-API-Key: a-real-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+         X-API-Key: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -383,6 +404,7 @@ async fn a_stalled_upload_does_not_stop_serve_from_returning() {
     use tokio::io::AsyncWriteExt as _;
 
     let db = TestDb::new().await.expect("a test database");
+    let token = sign_in(&db, AccessLevel::Write, None).token;
     // The seam fires when the app takes a request, so the test knows the upload
     // is in flight before it stops the server rather than guessing it from
     // yields: a stop that raced the request's arrival would find nothing to
@@ -402,7 +424,7 @@ async fn a_stalled_upload_does_not_stop_serve_from_returning() {
     // upload, so the graceful drain ends only because of its own bound.
     let head = format!(
         "POST /api/ingest?repo=o/r&commit_sha=a1 HTTP/1.1\r\nHost: {address}\r\n\
-         X-API-Key: a-real-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+         X-API-Key: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut stream = tokio::net::TcpStream::connect(address)

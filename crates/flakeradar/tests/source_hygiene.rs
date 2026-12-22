@@ -888,3 +888,29 @@ fn yaml_workflows_are_scanned_for_version_drift() {
         "a .yaml workflow naming another major is reported with its file and line"
     );
 }
+
+/// No request handler, resolver or open-route table may construct the internal
+/// `Caller::system()`: only server work with no request may use it.
+#[test]
+fn no_request_handler_or_resolver_can_reach_caller_system() {
+    let offenders: Vec<String> = sources()
+        .into_iter()
+        .filter(|(name, text)| {
+            (name.starts_with("crates/flakeradar/src/routes/")
+                || name.starts_with("crates/flakeradar/src/mcp/")
+                || matches!(
+                    name.as_str(),
+                    "crates/flakeradar/src/caller.rs"
+                        | "crates/flakeradar/src/middleware.rs"
+                        | "crates/flakeradar/src/open.rs"
+                ))
+                && text.contains("Caller::system")
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these request paths can reach Caller::system():\n{}",
+        offenders.join("\n")
+    );
+}

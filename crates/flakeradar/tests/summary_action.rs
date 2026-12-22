@@ -26,14 +26,15 @@
 use std::path::{Path, PathBuf};
 
 use axum::Router;
+use axum::http::Method;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::processing::ProcessingSettings;
-use flakeradar_test_support::{TestDb, app, get, make_project, make_report, post};
+use flakeradar_test_support::{
+    TestDb, app, make_project, make_report, post, request_with_headers, sign_in,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-/// The token the app requires and the script presents as `FR_TOKEN`.
-const TOKEN: &str = "summary-token";
 
 /// The Repo the upload names and the script asks about, as `FR_REPO`.
 const REPO: &str = "acme/app";
@@ -55,13 +56,13 @@ const OTHER_JOB_ID: &str = "8813";
 /// first answer is final and no case should ever sleep.
 const POLL_INTERVAL: &str = "0";
 
-/// The app under test, with this file's token.
+/// The app under test.
 ///
 /// A case calls `post` and `get` on its own handle, while [`serve`] puts a second
 /// handle behind the socket the script reaches. Both read the same database, so the
 /// report one uploads is the failure listing the other answers.
 fn router(db: &TestDb) -> Router {
-    app(db, &[("FLAKERADAR_API_TOKEN", TOKEN)])
+    app(db, &[])
 }
 
 /// Serves [`router`] on a loopback port the kernel picks.
@@ -83,7 +84,8 @@ async fn serve(db: &TestDb) -> (String, tokio::task::JoinHandle<()>) {
 /// Uploads one JUnit report the way `actions/report/report.sh` does, for [`REPO`]
 /// and [`RUN_ID`], attributed to the job id the caller passes: the query the script
 /// builds, in its order.
-async fn upload_as(app: &Router, junit: &str, job_id: &str) {
+async fn upload_as(db: &TestDb, app: &Router, junit: &str, job_id: &str) {
+    let token = sign_in(db, AccessLevel::Write, None).token;
     let query = format!(
         "repo={REPO}&commit_sha=aaa111&branch=main&project=backend&ci_run_id={RUN_ID}&\
          ci_run_attempt={ATTEMPT}&ci_job_id={job_id}&pipeline=.github%2Fworkflows%2Fci.yml&\
@@ -92,7 +94,7 @@ async fn upload_as(app: &Router, junit: &str, job_id: &str) {
     let reply = post(
         app,
         &format!("/api/ingest?{query}"),
-        &[("x-api-key", TOKEN), ("content-type", "application/xml")],
+        &[("x-api-key", &token), ("content-type", "application/xml")],
         junit.to_owned(),
     )
     .await;
@@ -100,8 +102,8 @@ async fn upload_as(app: &Router, junit: &str, job_id: &str) {
 }
 
 /// Uploads one JUnit report attributed to [`JOB_ID`], via [`upload_as`].
-async fn upload(app: &Router, junit: &str) {
-    upload_as(app, junit, JOB_ID).await;
+async fn upload(db: &TestDb, app: &Router, junit: &str) {
+    upload_as(db, app, junit, JOB_ID).await;
 }
 
 /// Drains the queue the way the worker does, because [`router`] starts none.
@@ -153,6 +155,30 @@ fn event_file(case: &str, json: &str) -> String {
 /// serves, so it runs on a blocking thread rather than the runtime one that answers
 /// it.
 async fn run_summary(
+    db: &TestDb,
+    base_url: &str,
+    gate: &str,
+    test_outcome: &str,
+    timeout: &str,
+    summary_file: &str,
+    extra_env: &[(&str, &str)],
+) -> (i32, String) {
+    let token = sign_in(db, AccessLevel::Write, None).token;
+    run_summary_with_token(
+        &token,
+        base_url,
+        gate,
+        test_outcome,
+        timeout,
+        summary_file,
+        extra_env,
+    )
+    .await
+}
+
+/// Runs the summary script with an explicit token, for an unreachable server.
+async fn run_summary_with_token(
+    token: &str,
     base_url: &str,
     gate: &str,
     test_outcome: &str,
@@ -162,6 +188,7 @@ async fn run_summary(
 ) -> (i32, String) {
     let script = summary_script();
     let base_url = base_url.to_owned();
+    let token = token.to_owned();
     let gate = gate.to_owned();
     let outcome = test_outcome.to_owned();
     let timeout = timeout.to_owned();
@@ -178,7 +205,7 @@ async fn run_summary(
             .env_clear()
             .env("PATH", path)
             .env("FR_URL", base_url)
-            .env("FR_TOKEN", TOKEN)
+            .env("FR_TOKEN", token)
             .env("FR_REPO", REPO)
             .env("FR_RUN_ID", RUN_ID)
             .env("FR_ATTEMPT", ATTEMPT)
@@ -283,10 +310,13 @@ fn passed_on_retry_junit() -> &'static str {
 /// The failures endpoint's entry for the Test called `name` in this run: the same
 /// listing the script reads, so a case inspects and quarantines exactly the
 /// failures the gate will look at.
-async fn listed_failure(app: &Router, name: &str) -> Value {
-    let listing = get(
+async fn listed_failure(db: &TestDb, app: &Router, name: &str) -> Value {
+    let token = sign_in(db, AccessLevel::Read, None).token;
+    let listing = request_with_headers(
         app,
+        Method::GET,
         &format!("/api/ci-runs/{RUN_ID}/failures?repo={REPO}&ci_run_attempt={ATTEMPT}"),
+        &[("x-api-key", &token)],
     )
     .await
     .json();
@@ -303,16 +333,22 @@ async fn listed_failure(app: &Router, name: &str) -> Value {
 }
 
 /// Quarantines the Test called `name`, the way the dashboard does.
-async fn quarantine(app: &Router, name: &str) {
-    let test_id = listed_failure(app, name)
+async fn quarantine(db: &TestDb, app: &Router, name: &str) {
+    let test_id = listed_failure(db, app, name)
         .await
         .get("test_id")
         .and_then(Value::as_i64)
         .expect("the listing carries a test_id");
+    let caller = sign_in(db, AccessLevel::Write, None);
     let reply = post(
         app,
         &format!("/api/tests/{test_id}/quarantine"),
-        &[("content-type", "application/json")],
+        &[
+            ("cookie", &caller.cookie),
+            ("origin", "http://localhost:5173"),
+            ("host", "localhost:5173"),
+            ("content-type", "application/json"),
+        ],
         json!({"quarantined": true}).to_string(),
     )
     .await;
@@ -326,14 +362,14 @@ async fn summary_action_gate_on_exits_zero_when_every_failure_is_quarantined() {
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, two_failures_junit()).await;
+    upload(&db, &app, two_failures_junit()).await;
     process_all(&db).await;
     for name in ["test_alpha", "test_beta"] {
-        quarantine(&app, name).await;
+        quarantine(&db, &app, name).await;
     }
     let file = summary_file("gate_on_all_quarantined");
 
-    let (code, output) = run_summary(&base_url, "true", "failure", "5", &file, &[]).await;
+    let (code, output) = run_summary(&db, &base_url, "true", "failure", "5", &file, &[]).await;
 
     assert_eq!(code, 0, "a quarantined failure is not the job's: {output}");
     let written = std::fs::read_to_string(&file)
@@ -362,12 +398,12 @@ async fn summary_action_gate_on_exits_one_and_names_an_unquarantined_failure() {
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, two_failures_junit()).await;
+    upload(&db, &app, two_failures_junit()).await;
     process_all(&db).await;
-    quarantine(&app, "test_alpha").await;
+    quarantine(&db, &app, "test_alpha").await;
     let file = summary_file("gate_on_one_unquarantined");
 
-    let (code, output) = run_summary(&base_url, "true", "failure", "5", &file, &[]).await;
+    let (code, output) = run_summary(&db, &base_url, "true", "failure", "5", &file, &[]).await;
 
     assert_eq!(code, 1, "an unquarantined failure fails the gate: {output}");
     assert!(
@@ -396,17 +432,17 @@ async fn summary_action_gate_on_ignores_a_failure_that_passed_on_retry() {
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, passed_on_retry_junit()).await;
+    upload(&db, &app, passed_on_retry_junit()).await;
     process_all(&db).await;
     // The listing does hold the Test, with `quarantined` false: the gate's answer
     // comes from its status, not from the failure being absent.
-    let retry = listed_failure(&app, "test_retry").await;
+    let retry = listed_failure(&db, &app, "test_retry").await;
     assert_eq!(retry["status"], "passed", "{retry}");
     assert_eq!(retry["quarantined"], false, "{retry}");
 
     for outcome in ["success", "failure"] {
         let file = summary_file(&format!("gate_on_passed_on_retry_{outcome}"));
-        let (code, output) = run_summary(&base_url, "true", outcome, "5", &file, &[]).await;
+        let (code, output) = run_summary(&db, &base_url, "true", outcome, "5", &file, &[]).await;
         assert_eq!(
             code, 0,
             "a Test that passed on retry with outcome {outcome}: {output}"
@@ -429,12 +465,12 @@ async fn summary_action_gate_on_without_a_summary_target_still_decides() {
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, two_failures_junit()).await;
+    upload(&db, &app, two_failures_junit()).await;
     process_all(&db).await;
-    quarantine(&app, "test_alpha").await;
+    quarantine(&db, &app, "test_alpha").await;
 
     // An empty `summary-file` and a cleared environment mean no target at all.
-    let (code, output) = run_summary(&base_url, "true", "failure", "5", "", &[]).await;
+    let (code, output) = run_summary(&db, &base_url, "true", "failure", "5", "", &[]).await;
     assert_eq!(
         code, 1,
         "the gate polls and decides with nothing to write to: {output}"
@@ -445,7 +481,7 @@ async fn summary_action_gate_on_without_a_summary_target_still_decides() {
     );
 
     // With the gate off, that early exit is the unchanged behaviour.
-    let (code, output) = run_summary(&base_url, "false", "failure", "5", "", &[]).await;
+    let (code, output) = run_summary(&db, &base_url, "false", "failure", "5", "", &[]).await;
     assert_eq!(code, 0, "the gate-off early exit stays: {output}");
     assert!(
         output.contains("no summary target"),
@@ -468,7 +504,9 @@ async fn summary_action_gate_true_and_unreachable_follows_the_test_outcome() {
 
     for (outcome, expected) in [("failure", 1), ("success", 0)] {
         let file = summary_file(&format!("unreachable_{outcome}"));
-        let (code, output) = run_summary(&base_url, "true", outcome, "0", &file, &[]).await;
+        let (code, output) =
+            run_summary_with_token("unused-token", &base_url, "true", outcome, "0", &file, &[])
+                .await;
         assert_eq!(
             code, expected,
             "unreachable with outcome {outcome} decides on the test step: {output}"
@@ -487,7 +525,16 @@ async fn summary_action_gate_true_and_unreachable_follows_the_test_outcome() {
 
     // With the gate off this is the old read-only step again: exit 0.
     let file = summary_file("unreachable_gate_off");
-    let (code, output) = run_summary(&base_url, "false", "failure", "0", &file, &[]).await;
+    let (code, output) = run_summary_with_token(
+        "unused-token",
+        &base_url,
+        "false",
+        "failure",
+        "0",
+        &file,
+        &[],
+    )
+    .await;
     assert_eq!(code, 0, "the gate-off unreachable path stays: {output}");
     assert!(
         !output.contains("::notice::FlakeRadar gate"),
@@ -496,7 +543,8 @@ async fn summary_action_gate_true_and_unreachable_follows_the_test_outcome() {
 
     // And with no summary target at all, the early exit must not skip the decision:
     // the fallback still happens, because it is the only thing gate mode has.
-    let (code, output) = run_summary(&base_url, "true", "failure", "0", "", &[]).await;
+    let (code, output) =
+        run_summary_with_token("unused-token", &base_url, "true", "failure", "0", "", &[]).await;
     assert_eq!(
         code, 1,
         "the fallback decides with nothing to write to: {output}"
@@ -514,11 +562,11 @@ async fn summary_action_gate_true_and_timeout_follows_the_test_outcome() {
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, two_failures_junit()).await;
+    upload(&db, &app, two_failures_junit()).await;
 
     for (outcome, expected) in [("failure", 1), ("success", 0)] {
         let file = summary_file(&format!("timeout_{outcome}"));
-        let (code, output) = run_summary(&base_url, "true", outcome, "0", &file, &[]).await;
+        let (code, output) = run_summary(&db, &base_url, "true", outcome, "0", &file, &[]).await;
         assert_eq!(
             code, expected,
             "timeout with outcome {outcome} decides on the test step: {output}"
@@ -556,7 +604,7 @@ async fn summary_action_gate_true_and_incomplete_answer_follows_the_test_outcome
 
     for (outcome, expected) in [("failure", 1), ("success", 0)] {
         let file = summary_file(&format!("incomplete_{outcome}"));
-        let (code, output) = run_summary(&base_url, "true", outcome, "5", &file, &[]).await;
+        let (code, output) = run_summary(&db, &base_url, "true", outcome, "5", &file, &[]).await;
         assert_eq!(
             code, expected,
             "an incomplete answer with outcome {outcome} decides on the test step: {output}"
@@ -582,11 +630,11 @@ async fn summary_action_gate_off_writes_the_table_and_never_fails_the_job() {
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, two_failures_junit()).await;
+    upload(&db, &app, two_failures_junit()).await;
     process_all(&db).await;
     let file = summary_file("gate_off_writes_the_table_and_never_fails_the_job");
 
-    let (code, output) = run_summary(&base_url, "false", "failure", "5", &file, &[]).await;
+    let (code, output) = run_summary(&db, &base_url, "false", "failure", "5", &file, &[]).await;
 
     assert_eq!(
         code, 0,
@@ -618,12 +666,12 @@ async fn summary_action_ignores_another_jobs_failure_in_the_table_and_the_gate()
     let db = TestDb::new().await.expect("a test database");
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
-    upload(&app, one_failure_junit()).await;
-    upload_as(&app, other_job_failure_junit(), OTHER_JOB_ID).await;
+    upload(&db, &app, one_failure_junit()).await;
+    upload_as(&db, &app, other_job_failure_junit(), OTHER_JOB_ID).await;
     process_all(&db).await;
     let file = summary_file("second_job");
 
-    let (code, output) = run_summary(&base_url, "true", "failure", "5", &file, &[]).await;
+    let (code, output) = run_summary(&db, &base_url, "true", "failure", "5", &file, &[]).await;
 
     assert_eq!(
         code, 1,
@@ -658,6 +706,7 @@ async fn summary_action_ignores_another_jobs_failure_in_the_table_and_the_gate()
     // them all.
     let file_all = summary_file("second_job_empty_filter");
     let (code_all, output_all) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -693,7 +742,7 @@ async fn summary_action_pr_comment_sends_nothing_for_a_fork_pr() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     let file = summary_file("pr_comment_fork");
     let event = event_file(
@@ -702,6 +751,7 @@ async fn summary_action_pr_comment_sends_nothing_for_a_fork_pr() {
     );
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -744,12 +794,13 @@ async fn summary_action_pr_comment_sends_nothing_without_a_pull_request_event() 
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     let file = summary_file("pr_comment_not_a_pr");
     let event = event_file("not_a_pr", r#"{"ref":"refs/heads/main"}"#);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -789,7 +840,7 @@ async fn summary_action_pr_comment_sends_nothing_when_it_is_off() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     let file = summary_file("pr_comment_off");
     let event = event_file(
@@ -798,6 +849,7 @@ async fn summary_action_pr_comment_sends_nothing_when_it_is_off() {
     );
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -849,7 +901,7 @@ async fn summary_action_pr_comment_posts_a_new_comment_when_none_exists() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -867,6 +919,7 @@ async fn summary_action_pr_comment_posts_a_new_comment_when_none_exists() {
     let event = event_file("new", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -910,7 +963,7 @@ async fn summary_action_pr_comment_updates_the_existing_marked_comment() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -937,6 +990,7 @@ async fn summary_action_pr_comment_updates_the_existing_marked_comment() {
     let event = event_file("update", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -981,7 +1035,7 @@ async fn summary_action_pr_comment_updates_the_first_marked_comment_across_pages
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     // A full first page (100 entries) whose marked comment is its last entry,
     // and a short second page holding a duplicate marked comment.
@@ -1029,6 +1083,7 @@ async fn summary_action_pr_comment_updates_the_first_marked_comment_across_pages
     let event = event_file("first_across_pages", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -1072,7 +1127,7 @@ async fn summary_action_pr_comment_updates_the_comment_even_with_no_failures() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, all_passing_junit()).await;
+    upload(&db, &app, all_passing_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -1100,6 +1155,7 @@ async fn summary_action_pr_comment_updates_the_comment_even_with_no_failures() {
     let event = event_file("green_update", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "success",
@@ -1142,7 +1198,7 @@ async fn summary_action_pr_comment_sends_nothing_for_a_green_job_without_a_comme
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, all_passing_junit()).await;
+    upload(&db, &app, all_passing_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -1166,6 +1222,7 @@ async fn summary_action_pr_comment_sends_nothing_for_a_green_job_without_a_comme
     let event = event_file("green_new", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "success",
@@ -1198,7 +1255,7 @@ async fn summary_action_pr_comment_uses_the_workflow_and_job_when_the_key_is_emp
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -1216,6 +1273,7 @@ async fn summary_action_pr_comment_uses_the_workflow_and_job_when_the_key_is_emp
     let event = event_file("default_key", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -1260,7 +1318,7 @@ async fn summary_action_pr_comment_warns_and_stays_green_when_github_fails() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -1278,6 +1336,7 @@ async fn summary_action_pr_comment_warns_and_stays_green_when_github_fails() {
     let event = event_file("github_error", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -1311,7 +1370,7 @@ async fn summary_action_pr_comment_posts_nothing_when_the_comment_list_fails() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -1335,6 +1394,7 @@ async fn summary_action_pr_comment_posts_nothing_when_the_comment_list_fails() {
     let event = event_file("list_error", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "false",
         "failure",
@@ -1380,7 +1440,7 @@ async fn summary_action_pr_comment_sends_the_comment_before_the_gate_decides() {
     let app = router(&db);
     let (base_url, serving) = serve(&db).await;
     let server = MockServer::start().await;
-    upload(&app, one_failure_junit()).await;
+    upload(&db, &app, one_failure_junit()).await;
     process_all(&db).await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12/comments"))
@@ -1406,6 +1466,7 @@ async fn summary_action_pr_comment_sends_the_comment_before_the_gate_decides() {
     let event = event_file("gate_order", PR_EVENT);
 
     let (code, output) = run_summary(
+        &db,
         &base_url,
         "true",
         "failure",

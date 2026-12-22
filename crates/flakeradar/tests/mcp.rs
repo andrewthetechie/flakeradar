@@ -639,6 +639,18 @@ async fn post_mcp_redirects_to_the_transport_path() {
         Body::from("{}"),
     )
     .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let authorization = format!("Bearer {}", app.token);
+    let reply = post(
+        &app,
+        "/mcp",
+        &[
+            ("content-type", "application/json"),
+            ("authorization", authorization.as_str()),
+        ],
+        Body::from("{}"),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(reply.header("location").as_deref(), Some("/mcp/"));
     assert_eq!(reply.body, Vec::<u8>::new());

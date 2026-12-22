@@ -10,14 +10,45 @@
 )]
 
 use flakeradar_test_support::{
-    TestDb, app, get, make_execution, make_job, make_job_execution, make_junit, make_pipeline,
+    TestDb, get, make_execution, make_job, make_job_execution, make_junit, make_pipeline,
     make_project, make_report, make_run, make_test_case, post, request,
 };
 
 use serde_json::{Value, json};
 
-/// The token the ingest route needs.
-const AUTH: &str = "test-token";
+use axum::Router;
+use axum::http::{HeaderValue, header};
+use flakeradar_core::auth::AccessLevel;
+use flakeradar_test_support::sign_in;
+
+/// An app over `db` with a write User caller of every Repo.
+fn app(db: &TestDb, pairs: &[(&str, &str)]) -> Router {
+    let caller = sign_in(db, AccessLevel::Write, None);
+    let raw = flakeradar_test_support::app(db, pairs);
+    raw.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let caller = caller.clone();
+            async move {
+                let headers = request.headers_mut();
+                if !headers.contains_key(header::COOKIE)
+                    && !headers.contains_key(header::AUTHORIZATION)
+                    && !headers.contains_key("x-api-key")
+                {
+                    headers.insert(
+                        header::COOKIE,
+                        HeaderValue::from_str(&caller.cookie).expect("a cookie value"),
+                    );
+                    headers.insert(
+                        header::ORIGIN,
+                        HeaderValue::from_static("http://localhost:5173"),
+                    );
+                    headers.insert(header::HOST, HeaderValue::from_static("localhost:5173"));
+                }
+                next.run(request).await
+            }
+        },
+    ))
+}
 
 /// The failure URL for `ci_run_id`.
 fn url(ci_run_id: &str, repo: &str, more: &str) -> String {
@@ -224,12 +255,12 @@ async fn a_ci_run_id_is_scoped_to_its_repo() {
 #[tokio::test]
 async fn an_ingest_then_an_ask_sees_the_pending_report() {
     let db = TestDb::new().await.expect("a test database");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", AUTH)]);
+    let app = app(&db, &[]);
     let body = make_junit(&[("t1", "failed")]);
     let reply = post(
         &app,
         "/api/ingest?repo=acme/app&project=backend&commit_sha=abc&ci_run_id=555&ci_run_attempt=1",
-        &[("X-API-Key", AUTH), ("Content-Type", "application/xml")],
+        &[("Content-Type", "application/xml")],
         body,
     )
     .await;

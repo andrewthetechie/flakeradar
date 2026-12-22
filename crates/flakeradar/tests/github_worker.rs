@@ -22,6 +22,7 @@ use flakeradar::worker::{
 };
 use flakeradar::{BoxFuture, github::Api, settings::Secret, settings::Settings};
 use flakeradar::{github_worker::GitHubWorker, worker::LeaderTask};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::entities::{projects, reports};
 use flakeradar_db::{
@@ -31,7 +32,8 @@ use flakeradar_db::{
 use flakeradar_test_support::{
     CapturedLog, FixedClock, ScriptedMonotonic, TestDb, Unanswered, app, database_name, dropped,
     end_session, lock_holder, lock_holder_pid, lock_is_free, make_job, make_junit, make_pipeline,
-    make_project, make_report, make_test_case, post, queued, until_finished, wait_until, within,
+    make_project, make_report, make_test_case, post, queued, sign_in, until_finished, wait_until,
+    within,
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{
@@ -1874,10 +1876,16 @@ async fn a_sync_holds_no_row_lock_across_its_get() {
     // The quarantine route wants that same row, and answers 200 rather than the
     // 500 a statement timeout would give it.
     let app = app(&db, &[]);
+    let caller = sign_in(&db, AccessLevel::Write, None);
     let reply = post(
         &app,
         &format!("/api/tests/{checked}/quarantine"),
-        &[("content-type", "application/json")],
+        &[
+            ("cookie", &caller.cookie),
+            ("origin", "http://localhost:5173"),
+            ("host", "localhost:5173"),
+            ("content-type", "application/json"),
+        ],
         json!({"quarantined": true}).to_string(),
     )
     .await;

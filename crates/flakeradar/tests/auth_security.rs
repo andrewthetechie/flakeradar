@@ -20,25 +20,21 @@ use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller};
 use flakeradar_db::audit::{self, AuditFilter};
 use flakeradar_db::auth::{self as db_auth, AuthError, NewToken, NewUser};
 use flakeradar_test_support::{
-    FixedClock, Reply, TestDb, make_junit, make_project, make_report, make_test_case, mcp_meta,
-    mcp_post, post, send, settings,
+    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_junit, make_project, make_report,
+    make_test_case, mcp_meta, mcp_post, post, send, settings,
 };
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
-const SHARED: &str = "security-test-token";
 
 fn instant() -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("a fixed instant")
 }
 
 fn app_at(db: &TestDb) -> Router {
-    let state = AppState::new(
-        db.connection().clone(),
-        Arc::new(settings(&[("FLAKERADAR_API_TOKEN", SHARED)])),
-    )
-    .expect("app state")
-    .with_clock(Arc::new(FixedClock::new(instant())));
+    let state = AppState::new(db.connection().clone(), Arc::new(settings(&[])))
+        .expect("app state")
+        .with_clock(Arc::new(FixedClock::new(instant())));
     build_app(state)
 }
 
@@ -378,6 +374,7 @@ async fn cookie_origin_mcp_error_and_credential_precedence_rules() {
         )
         .await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+        assert_eq!(reply.header("www-authenticate").as_deref(), Some("Bearer"));
     }
 
     // A bad or empty API key never falls back to a valid cookie.
@@ -413,10 +410,7 @@ async fn cookie_origin_mcp_error_and_credential_precedence_rules() {
     let pool = db.connection().clone();
     let state = AppState::new(
         pool.clone(),
-        Arc::new(settings(&[
-            ("FLAKERADAR_API_TOKEN", SHARED),
-            ("FLAKERADAR_PUBLIC_URL", "http://localhost:8000"),
-        ])),
+        Arc::new(settings(&[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)])),
     )
     .expect("state");
     let closed = build_app(state);

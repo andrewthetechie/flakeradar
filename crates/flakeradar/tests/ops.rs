@@ -17,13 +17,14 @@ use axum::Router;
 use axum::http::StatusCode;
 use flakeradar::app::AppState;
 use flakeradar::app::build_app;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::ReportStatus;
 use flakeradar_core::types::Score;
 use flakeradar_db::WORKER_LOCK_KEY;
 use flakeradar_db::entities::projects;
 use flakeradar_test_support::{
     CapturedLog, FIXTURE_INSTANT, Reply, TestDb, app, get, make_job, make_pipeline, make_project,
-    make_report, make_test_case, settings,
+    make_report, make_test_case, request_with_headers, settings, sign_in,
 };
 
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait as _};
@@ -109,6 +110,18 @@ async fn closed_app() -> Router {
 /// The app over `db`.
 fn app_for(db: &TestDb) -> Router {
     app(db, &[])
+}
+
+/// Scrapes metrics as an all-Repos read caller.
+async fn metrics_as(app: &Router, db: &TestDb) -> Reply {
+    let caller = sign_in(db, AccessLevel::Read, None);
+    request_with_headers(
+        app,
+        axum::http::Method::GET,
+        "/metrics",
+        &[("x-api-key", &caller.token)],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -199,7 +212,7 @@ async fn ready_ignores_a_leader_lock_held_in_another_database() {
     let reply = get(&app, "/api/health/ready").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.json()["processor_leader"], serde_json::json!(false));
-    let reply = get(&app, "/metrics").await;
+    let reply = metrics_as(&app, &db).await;
     assert_eq!(
         samples(&reply.text())
             .get("flakeradar_processor_leader")
@@ -285,7 +298,7 @@ async fn metrics_names_every_series_with_its_labels() {
             .await;
     }
 
-    let reply = get(&app_for(&db), "/metrics").await;
+    let reply = metrics_as(&app_for(&db), &db).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
         reply.header("content-type").as_deref(),
@@ -353,11 +366,7 @@ async fn metrics_tiers_classify_like_tier_for() {
     }
     let expected = tier_counts(&scores, threshold);
 
-    let reply = get(
-        &app(&db, &[("FLAKERADAR_FLAKE_THRESHOLD", "0.3")]),
-        "/metrics",
-    )
-    .await;
+    let reply = metrics_as(&app(&db, &[("FLAKERADAR_FLAKE_THRESHOLD", "0.3")]), &db).await;
     assert_eq!(reply.status, StatusCode::OK);
     let got = samples(&reply.text());
     for tier in ["flaky", "suspect", "stable"] {
@@ -402,7 +411,7 @@ async fn metrics_tiers_count_the_flaky_state() {
             .await;
     }
 
-    let reply = get(&app_for(&db), "/metrics").await;
+    let reply = metrics_as(&app_for(&db), &db).await;
     assert_eq!(reply.status, StatusCode::OK);
     let got = samples(&reply.text());
     for family in ["tests", "jobs"] {
@@ -433,7 +442,7 @@ fn tier_counts(scores: &[f64], threshold: f64) -> BTreeMap<String, usize> {
 #[tokio::test]
 async fn metrics_reports_zeroes_and_no_processed_timestamp_on_an_empty_instance() {
     let db = TestDb::new().await.expect("a test database is available");
-    let reply = get(&app_for(&db), "/metrics").await;
+    let reply = metrics_as(&app_for(&db), &db).await;
     assert_eq!(reply.status, StatusCode::OK);
     let got = assert_series(
         &reply.text(),
@@ -464,13 +473,45 @@ async fn metrics_reports_zeroes_and_no_processed_timestamp_on_an_empty_instance(
 
 #[tokio::test]
 async fn metrics_reports_a_missing_database_with_an_empty_body() {
-    let reply: Reply = get(&closed_app().await, "/metrics").await;
+    let db = TestDb::new().await.expect("a test database is available");
+    db.connection()
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TABLE reports",
+        ))
+        .await
+        .expect("the reports table is dropped");
+    let reply: Reply = metrics_as(&app_for(&db), &db).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.text(), "");
     assert_eq!(
         reply.header("content-type").as_deref(),
         Some("text/plain; version=0.0.4; charset=utf-8")
     );
+}
+
+#[tokio::test]
+async fn metrics_without_a_caller_is_401_and_a_closed_database_is_500() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = app_for(&db);
+    let reply = get(&app, "/metrics").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.json(),
+        serde_json::json!({"detail": "Authentication required"})
+    );
+    // A request that does present a credential needs the database to resolve it.
+    let pool = db.connection().clone();
+    let token = sign_in(&db, AccessLevel::Read, None).token;
+    pool.close().await.expect("the pool closes");
+    let reply = request_with_headers(
+        &app,
+        axum::http::Method::GET,
+        "/metrics",
+        &[("x-api-key", &token)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
@@ -487,9 +528,16 @@ async fn metrics_logs_the_error_it_answers_503_for() {
         .await
         .expect("the reports table is dropped");
     let app = app_for(&db);
+    let caller = sign_in(&db, AccessLevel::Read, None);
 
     let logged = CapturedLog::during(async {
-        let reply: Reply = get(&app, "/metrics").await;
+        let reply: Reply = request_with_headers(
+            &app,
+            axum::http::Method::GET,
+            "/metrics",
+            &[("x-api-key", &caller.token)],
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(reply.text(), "");
     })
