@@ -185,6 +185,15 @@ fn parameters(encoded: &[u8]) -> Result<BTreeMap<String, String>, String> {
     Ok(found)
 }
 
+/// Whether the request declares the JSON media type.
+fn json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// The parameters of a form-encoded request.
 fn form(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<String, String>, String> {
     let encoded = headers
@@ -225,8 +234,12 @@ pub(crate) async fn register(
     _issuer: Issuer,
     State(state): State<AppState>,
     client: Client,
+    headers: HeaderMap,
     body: Bytes,
 ) -> RouteResult<Response> {
+    if !json_content_type(&headers) {
+        return Ok(oauth_error("invalid_request", "Send application/json"));
+    }
     let now = state.clock().now();
     let address = Limit::Address(client.ip.as_deref());
     // The address first, so one that is over its limit costs nobody else.

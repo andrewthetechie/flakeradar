@@ -215,7 +215,7 @@ delete tool. Deleting data is an admin task.
 |---|---|---|
 | `GET /.well-known/oauth-protected-resource` | open | Protected Resource Metadata for `/mcp/`. The `/mcp` suffix form also answers. |
 | `GET /.well-known/oauth-authorization-server` | open | Authorization Server Metadata for the issuer. |
-| `POST /oauth/register` | open | Dynamic Client Registration for a public client. Rate limited. |
+| `POST /oauth/register` | open | Dynamic Client Registration for a public client. The body is JSON (`Content-Type: application/json`). Rate limited. |
 | `POST /oauth/token` | open | Exchange an authorization code with PKCE, or rotate a refresh token. Form encoded. |
 | `POST /oauth/revoke` | open | Revoke an OAuth access or refresh token. Form encoded. |
 | `GET /api/oauth/authorize` | User session | Read one authorization request for the approval page. The page shows its `400` detail and never redirects. |

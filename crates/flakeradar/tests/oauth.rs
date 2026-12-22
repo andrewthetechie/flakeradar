@@ -327,6 +327,32 @@ impl Site {
             .await
     }
 
+    async fn register_from_with(
+        &self,
+        address: &str,
+        content_type: Option<&str>,
+        origin: Option<&str>,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header("x-forwarded-for", address);
+        if let Some(content_type) = content_type {
+            builder = builder.header("content-type", content_type);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        let mut request = builder
+            .body(Body::from(
+                json!({"redirect_uris": [MCP_REDIRECT_URI]}).to_string(),
+            ))
+            .expect("the request builds");
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 1));
+        let _ = request.extensions_mut().insert(ConnectInfo(proxy));
+        send(&self.app, request).await
+    }
+
     async fn client(&self) -> String {
         let reply = self
             .register(json!({"client_name": "Claude Code", "redirect_uris": [MCP_REDIRECT_URI]}))
@@ -1298,6 +1324,50 @@ async fn an_access_token_is_revoked_alone_and_only_by_its_client() {
     assert_eq!(site.refresh(&held, &[]).await.status, StatusCode::OK);
     let unknown = revoke("nothing".to_owned(), held.client_id.clone()).await;
     assert_eq!(unknown, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn registration_needs_json_content_type_without_spending_an_allowance() {
+    let site = site_with(&[
+        ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ])
+    .await;
+    for (content_type, origin) in [
+        (None, Some("https://evil.example")),
+        (Some("text/plain"), Some("https://evil.example")),
+        (Some("application/x-www-form-urlencoded"), None),
+    ] {
+        let reply = site
+            .register_from_with("192.0.2.1", content_type, origin)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{content_type:?} {origin:?}"
+        );
+        assert_eq!(
+            field(&reply, "error"),
+            "invalid_request",
+            "{content_type:?} {origin:?}"
+        );
+    }
+    for n in 1..=100_u32 {
+        let address = Ipv4Addr::from(0x0a00_0000 + n).to_string();
+        let reply = site
+            .register_from_with(&address, Some("text/plain"), Some("https://evil.example"))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{n}");
+    }
+    assert_eq!(site.count("oauth_clients").await, 0);
+    let allowed = site
+        .register_from_with(
+            "192.0.2.101",
+            Some("application/json; charset=utf-8"),
+            Some("https://claude.ai"),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::CREATED, "{}", allowed.text());
 }
 
 #[tokio::test]

@@ -156,9 +156,10 @@ these conditions:
   reads at most 64 KiB. It uses no proxy. If outbound traffic must go through a
   proxy, these clients cannot use their metadata documents. Set
   `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to stop these requests.
-- Anyone who can reach the server can register a client. A registration gives no
-  access until a user approves it. FlakeRadar deletes an unused registration
-  after 24 hours, and an approved one 30 days after its last use.
+- Anyone who can reach the server can register a client. A registration needs
+  `Content-Type: application/json` and gives no access until a user approves it.
+  FlakeRadar deletes an unused registration after 24 hours, and an approved one
+  30 days after its last use.
 - FlakeRadar limits registrations. One address can register 10 clients at
   once, then 1 each minute. One IPv6 /48 can register 20 at once, then 1 each
   30 seconds. All addresses together can register 100 at once, then 1 each
