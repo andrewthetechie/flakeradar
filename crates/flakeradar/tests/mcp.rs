@@ -15,28 +15,51 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::Utc;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    MCP_PROTOCOL, Reply, TestDb, app, make_execution, make_job, make_job_execution, make_job_score,
-    make_pipeline, make_project, make_run, make_test_case, make_test_score, mcp_call, mcp_meta,
-    mcp_post, post, send,
+    MCP_PROTOCOL, MCP_PUBLIC_URL, Reply, TestDb, app, make_execution, make_job, make_job_execution,
+    make_job_score, make_pipeline, make_project, make_run, make_test_case, make_test_score,
+    mcp_call, mcp_meta, mcp_post, mcp_sign_in, post, send,
 };
 use serde_json::{Value, json};
 
-/// The token every request in this file presents.
-const TOKEN: &str = "mcp-test-token";
-
-/// The app with the token these tests present.
-fn mcp_app(db: &TestDb) -> Router {
-    app(db, &[("FLAKERADAR_API_TOKEN", TOKEN)])
+/// The app together with a client signed in to it.
+struct Client {
+    app: Router,
+    token: String,
 }
 
-/// Sends one JSON-RPC request as a client holding the token.
-async fn rpc(app: &Router, method: &str, name: Option<&str>, params: Value) -> Reply {
-    mcp_call(app, TOKEN, method, name, params).await
+impl std::ops::Deref for Client {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.app
+    }
+}
+
+/// The app with `settings` and a client a writing User of every Repo approved.
+async fn signed_in_app(db: &TestDb, settings: &[(&str, &str)]) -> Client {
+    let mut pairs = vec![("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)];
+    pairs.extend_from_slice(settings);
+    let app = app(db, &pairs);
+    let token = mcp_sign_in(&app, db, "agent", AccessLevel::Write, &[])
+        .await
+        .access_token;
+    Client { app, token }
+}
+
+/// The app with the default settings and a signed-in client.
+async fn mcp_app(db: &TestDb) -> Client {
+    signed_in_app(db, &[]).await
+}
+
+/// Sends one JSON-RPC request as the signed-in client.
+async fn rpc(client: &Client, method: &str, name: Option<&str>, params: Value) -> Reply {
+    mcp_call(client, &client.token, method, name, params).await
 }
 
 /// Calls one tool and answers its JSON-RPC `result`.
-async fn call_result(app: &Router, tool: &str, arguments: Value) -> Value {
+async fn call_result(app: &Client, tool: &str, arguments: Value) -> Value {
     let reply = rpc(
         app,
         "tools/call",
@@ -121,7 +144,7 @@ fn data(result: &Value) -> Value {
 }
 
 /// Calls one tool and answers its data, asserting it succeeded.
-async fn call(app: &Router, tool: &str, arguments: Value) -> Value {
+async fn call(app: &Client, tool: &str, arguments: Value) -> Value {
     let result = call_result(app, tool, arguments).await;
     assert_eq!(
         result.get("isError"),
@@ -157,7 +180,7 @@ fn prompt_text(body: &Value) -> String {
 }
 
 /// Calls one tool and asserts it refused with `message`.
-async fn refused(app: &Router, tool: &str, arguments: Value, message: &str) {
+async fn refused(app: &Client, tool: &str, arguments: Value, message: &str) {
     let result = call_result(app, tool, arguments).await;
     assert_eq!(
         result.get("isError"),
@@ -280,7 +303,7 @@ async fn seed(db: &TestDb) -> i64 {
 #[tokio::test]
 async fn the_tools_are_the_twelve_the_wire_declares() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = rpc(&app, "tools/list", None, json!({})).await;
     let tools = reply.json()["result"]["tools"].clone();
     let mut found = names(&tools);
@@ -310,15 +333,15 @@ async fn get_settings_answers_the_configured_thresholds_and_the_digest() {
     // away from the defaults answers its own numbers and the `mon@09` spelling of
     // its digest schedule.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = app(
+    let app = signed_in_app(
         &db,
         &[
-            ("FLAKERADAR_API_TOKEN", TOKEN),
             ("FLAKERADAR_FLAKE_THRESHOLD", "0.5"),
             ("FLAKERADAR_BROKEN_STREAK", "3"),
             ("FLAKERADAR_DIGEST", "mon@09"),
         ],
-    );
+    )
+    .await;
     let result = call(&app, "get_settings", json!({})).await;
     assert_eq!(result["flake_threshold"], 0.5);
     assert_eq!(result["broken_streak"], 3);
@@ -333,7 +356,7 @@ async fn get_settings_answers_the_shipped_defaults_and_a_null_digest() {
     // The plain app runs with the shipped defaults, so the same tool answers the
     // window a reader would otherwise assume, and `null` for a digest that is off.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let result = call(&app, "get_settings", json!({})).await;
     assert_eq!(result["digest"], Value::Null);
     assert_eq!(result["score_window"], 50);
@@ -344,7 +367,7 @@ async fn get_settings_refuses_an_argument_and_holds_no_secret() {
     // The tool takes nothing, so an argument is the same validation error every
     // other tool answers, and neither the refusal nor the answer carries a token.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let raw = call_result(&app, "get_settings", json!({"repo": "o/r"})).await;
     assert_eq!(
         raw.get("isError"),
@@ -360,7 +383,7 @@ async fn get_settings_refuses_an_argument_and_holds_no_secret() {
     let result = call_result(&app, "get_settings", json!({})).await;
     let answer = data(&result);
     assert!(
-        !text(&result).contains(TOKEN),
+        !text(&result).contains(&app.token),
         "the answer text carries the token: {}",
         text(&result)
     );
@@ -377,7 +400,7 @@ async fn the_prompts_are_the_one_the_wire_declares() {
     // The prompt is a fixed template, so an unseeded database answers it: the list
     // and the text depend on no row.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = rpc(&app, "prompts/list", None, json!({})).await;
     let prompts = reply.json()["result"]["prompts"].clone();
     assert_eq!(names(&prompts), ["investigate_flaky_test"]);
@@ -420,7 +443,7 @@ async fn the_prompt_answers_the_walkthrough_of_one_test() {
     // Test id 42 names no row, and the answer is still the whole walkthrough: the
     // prompt is a template, so building it reads nothing and calls no model.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = rpc(
         &app,
         "prompts/get",
@@ -479,7 +502,7 @@ async fn a_prompt_that_names_no_repo_walks_through_the_test_alone() {
     // `repo` is optional in both spellings a client sends: left out, and sent as
     // JSON null. Its subject is then the Test, with no Repo to look in.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     for arguments in [
         json!({"test_id": "42"}),
         json!({"test_id": "42", "repo": null}),
@@ -504,7 +527,7 @@ async fn a_repo_that_is_not_a_string_is_invalid_params() {
     // As for `test_id`, an argument of the wrong kind is the protocol's own refusal:
     // a number is never read as a Repo name.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     for arguments in [
         json!({"test_id": "42", "repo": 5}),
         json!({"test_id": "42", "repo": ["acme/app"]}),
@@ -523,7 +546,7 @@ async fn a_repo_that_is_not_a_string_is_invalid_params() {
 #[tokio::test]
 async fn a_prompt_name_no_prompt_has_is_invalid_params() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = rpc(
         &app,
         "prompts/get",
@@ -539,7 +562,7 @@ async fn a_test_id_that_is_no_positive_integer_is_invalid_params() {
     // A prompt argument arrives as a string, so the check is the string's: nothing
     // here reaches the database, and nothing here coerces a bad id into a query.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     for arguments in [
         json!({}),
         json!({"test_id": "abc"}),
@@ -561,7 +584,7 @@ async fn a_test_id_that_is_no_positive_integer_is_invalid_params() {
 #[tokio::test]
 async fn a_request_without_a_token_is_refused_with_a_challenge() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -570,7 +593,13 @@ async fn a_request_without_a_token_is_refused_with_a_challenge() {
     });
     let reply = mcp_post(&app, &body, &[]).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(reply.header("www-authenticate").as_deref(), Some("Bearer"));
+    assert_eq!(
+        reply.header("www-authenticate").as_deref(),
+        Some(
+            "Bearer resource_metadata=\"http://localhost:8000/.well-known/oauth-protected-resource/mcp\", \
+             scope=\"mcp:read mcp:write\""
+        )
+    );
     assert_eq!(reply.body, Vec::<u8>::new(), "the 401 body is empty");
     assert_eq!(reply.header("content-type"), None);
 }
@@ -578,12 +607,12 @@ async fn a_request_without_a_token_is_refused_with_a_challenge() {
 #[tokio::test]
 async fn a_wrong_token_and_a_wrong_scheme_are_refused() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
     for authorization in [
         "Bearer wrong".to_owned(),
-        format!("Basic {TOKEN}"),
-        TOKEN.to_owned(),
+        format!("Basic {}", app.token),
+        app.token.clone(),
         "Bearer ".to_owned(),
     ] {
         let reply = mcp_post(&app, &body, &[("authorization", &authorization)]).await;
@@ -602,7 +631,7 @@ async fn a_wrong_token_and_a_wrong_scheme_are_refused() {
 #[tokio::test]
 async fn post_mcp_redirects_to_the_transport_path() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = post(
         &app,
         "/mcp",
@@ -620,7 +649,7 @@ async fn two_requests_with_no_session_header_both_succeed() {
     // The transport is stateless: nothing is handed back in `Mcp-Session-Id`, and
     // two tool calls with no session header at all both answer.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     for _ in 0..2 {
         let reply = rpc(&app, "tools/list", None, json!({})).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
@@ -638,7 +667,7 @@ async fn a_subscription_is_acknowledged_empty_and_ends_at_once() {
     // stream at once, so the answer is a completed event stream of two messages:
     // the acknowledgement and the result. No client cancellation is involved.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = rpc(
         &app,
         "subscriptions/listen",
@@ -686,7 +715,7 @@ async fn a_subscription_is_acknowledged_empty_and_ends_at_once() {
 #[tokio::test]
 async fn list_repos_and_projects() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed(&db).await;
     let repos = call(&app, "list_repos", json!({})).await;
     assert_eq!(names(&repos), ["andrewthetechie/writers-app"]);
@@ -717,7 +746,7 @@ async fn list_repos_and_projects() {
 #[tokio::test]
 async fn list_projects_answers_the_identity_rule_for_a_bad_repo_name() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     refused(
         &app,
         "list_projects",
@@ -730,7 +759,7 @@ async fn list_projects_answers_the_identity_rule_for_a_bad_repo_name() {
 #[tokio::test]
 async fn top_flaky_tests_lists_worst_first() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed(&db).await;
     let wide = call(
         &app,
@@ -802,7 +831,7 @@ async fn top_flaky_tests_lists_worst_first() {
 #[tokio::test]
 async fn top_flaky_tests_filters_by_category() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project()
         .repo("acme/app")
         .project("backend")
@@ -839,7 +868,7 @@ async fn top_flaky_tests_filters_by_category() {
 #[tokio::test]
 async fn top_flaky_tests_orders_by_impact() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project()
         .repo("acme/app")
         .project("backend")
@@ -940,7 +969,7 @@ async fn seed_new_within_days(db: &TestDb) {
 #[tokio::test]
 async fn get_test_answers_the_score_history_oldest_first() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project().repo("acme/app").create(&db).await;
     let test = make_test_case(&project)
         .name("flaps")
@@ -963,7 +992,7 @@ async fn get_test_answers_the_score_history_oldest_first() {
 #[tokio::test]
 async fn new_within_days_keeps_what_became_flaky_recently() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     seed_new_within_days(&db).await;
 
     let tests_week = call(
@@ -1015,7 +1044,7 @@ async fn new_within_days_keeps_what_became_flaky_recently() {
 #[tokio::test]
 async fn search_tests_matches_name_classname_and_file() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed(&db).await;
     let by_file = call(
         &app,
@@ -1036,7 +1065,7 @@ async fn search_tests_matches_name_classname_and_file() {
 #[tokio::test]
 async fn get_test_by_id_and_by_name() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let by_id = call(&app, "get_test", json!({"test_id": flaky})).await;
     let by_name = call(
@@ -1091,7 +1120,7 @@ async fn get_test_by_id_and_by_name() {
 #[tokio::test]
 async fn get_test_narrows_an_ambiguous_name_by_classname() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project()
         .repo("acme/app")
         .project("backend")
@@ -1132,7 +1161,7 @@ async fn get_test_narrows_an_ambiguous_name_by_classname() {
 #[tokio::test]
 async fn a_test_with_no_failures_has_no_latest_failure() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project()
         .repo("acme/app")
         .project("backend")
@@ -1203,7 +1232,7 @@ async fn seed_jobs(db: &TestDb) -> (i32, i32, i32) {
 #[tokio::test]
 async fn top_flaky_jobs_lists_worst_first() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed_jobs(&db).await;
     let wide = call(&app, "top_flaky_jobs", json!({"repo": "acme/app"})).await;
     assert_eq!(names(&wide), ["e2e (ubuntu-latest)", "test"]);
@@ -1250,7 +1279,7 @@ async fn top_flaky_jobs_lists_worst_first() {
 #[tokio::test]
 async fn search_jobs_matches_a_name_and_a_pipeline() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed_jobs(&db).await;
     let by_name = call(
         &app,
@@ -1276,7 +1305,7 @@ async fn search_jobs_matches_a_name_and_a_pipeline() {
 #[tokio::test]
 async fn the_jobs_tools_read_a_mixed_case_repo_and_refuse_a_bad_name() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed_jobs(&db).await;
     let plain = call(
         &app,
@@ -1330,7 +1359,7 @@ async fn the_jobs_tools_read_a_mixed_case_repo_and_refuse_a_bad_name() {
 #[tokio::test]
 async fn get_job_by_id_and_by_name_with_explained_failures() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let (_, explained_job, _) = seed_jobs(&db).await;
     let by_id = call(&app, "get_job", json!({"job_id": explained_job})).await;
     let by_name = call(&app, "get_job", json!({"repo": "acme/app", "name": "test"})).await;
@@ -1407,7 +1436,7 @@ async fn get_job_by_id_and_by_name_with_explained_failures() {
 #[tokio::test]
 async fn get_job_groups_failures_by_runner() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let pipeline = make_pipeline()
         .repo("acme/app")
         .name("ci.yml")
@@ -1443,7 +1472,7 @@ async fn get_job_groups_failures_by_runner() {
 #[tokio::test]
 async fn get_job_narrows_an_ambiguous_name_by_pipeline() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let first_pipeline = make_pipeline()
         .repo("acme/app")
         .name("a.yml")
@@ -1479,7 +1508,7 @@ async fn get_job_narrows_an_ambiguous_name_by_pipeline() {
 #[tokio::test]
 async fn get_test_lists_the_jobs_its_executions_ran_in() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let (_, _, test) = seed_jobs(&db).await;
     let data = call(&app, "get_test", json!({"test_id": test})).await;
     let jobs = data["jobs"].as_array().expect("the jobs are a list");
@@ -1491,7 +1520,7 @@ async fn get_test_lists_the_jobs_its_executions_ran_in() {
 #[tokio::test]
 async fn ci_run_failures_lists_the_failing_tests_of_one_attempt() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project()
         .repo("acme/app")
         .project("backend")
@@ -1535,7 +1564,7 @@ async fn ci_run_failures_lists_the_failing_tests_of_one_attempt() {
 #[tokio::test]
 async fn ci_run_failures_refuses_what_it_cannot_read() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let project = make_project()
         .repo("acme/app")
         .project("backend")
@@ -1593,7 +1622,7 @@ async fn ci_run_failures_refuses_what_it_cannot_read() {
 #[tokio::test]
 async fn ci_run_failures_answers_the_identity_rule_for_a_bad_repo_name() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     refused(
         &app,
         "ci_run_failures",
@@ -1606,7 +1635,7 @@ async fn ci_run_failures_answers_the_identity_rule_for_a_bad_repo_name() {
 #[tokio::test]
 async fn every_argument_and_not_found_message_is_the_published_text() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     for (tool, arguments, message) in [
         (
             "search_tests",
@@ -1646,7 +1675,7 @@ async fn every_argument_and_not_found_message_is_the_published_text() {
 #[tokio::test]
 async fn the_annotations_say_which_tools_write() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = rpc(&app, "tools/list", None, json!({})).await;
     let tools = reply.json()["result"]["tools"].clone();
     for tool in tools.as_array().expect("the tools are a list") {
@@ -1673,7 +1702,7 @@ async fn the_annotations_say_which_tools_write() {
 #[tokio::test]
 async fn link_and_unlink_a_test_issue() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let linked = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
     assert_eq!(linked["id"], flaky);
@@ -1694,7 +1723,7 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     // The sync kept the link and flagged the row because GitHub reported the issue
     // closed as not planned; the tool must answer that flag, not a hard-coded false.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let linked = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
     assert_eq!(linked["github_issue_closed"], false);
@@ -1715,7 +1744,7 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
 #[tokio::test]
 async fn link_and_unlink_a_job_issue() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let pipeline = make_pipeline().repo("acme/app").create(&db).await;
     let job = make_job(&pipeline).name("e2e").create(&db).await;
     let linked = call(&app, "link_issue", json!({"number": 9, "job_id": job.id})).await;
@@ -1733,7 +1762,7 @@ async fn link_and_unlink_a_job_issue() {
 #[tokio::test]
 async fn link_issue_refuses_what_the_rules_refuse() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let pipeline = make_pipeline().repo("acme/app").create(&db).await;
     let job = make_job(&pipeline).name("e2e").create(&db).await;
@@ -1805,7 +1834,7 @@ async fn link_issue_refuses_what_the_rules_refuse() {
 #[tokio::test]
 async fn link_issue_url_must_be_the_tests_own_repo() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let own_url = "https://github.com/andrewthetechie/writers-app/issues/7";
     refused(
@@ -1829,7 +1858,7 @@ async fn link_issue_url_must_be_the_tests_own_repo() {
 #[tokio::test]
 async fn link_issue_refuses_a_conflict_unless_it_may_replace() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let first = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
     assert_eq!(first["github_issue_number"], 31);
@@ -1859,7 +1888,7 @@ async fn a_tool_argument_takes_the_documented_spellings() {
     // error rather than something to ignore. The refusal's text is a recorded
     // difference; what is asserted here is whether the call ran at all.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let accepted = [
         ("top_flaky_tests", json!({"repo": "acme/app", "limit": "2"})),
         ("top_flaky_tests", json!({"repo": "acme/app", "limit": 2.0})),
@@ -1962,7 +1991,7 @@ async fn an_unknown_tool_and_an_unreadable_argument_are_error_results() {
     // Both are HTTP 200 `isError` results: the request routed and its JSON-RPC was
     // well formed, so only the tool could not be run.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let unknown = rpc(
         &app,
         "tools/call",
@@ -2028,8 +2057,8 @@ async fn a_body_that_is_not_json_is_a_protocol_error() {
     // answers 400 with JSON-RPC -32700 and the same serde message this server
     // gives, because both parse with serde.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
-    let reply = send(&app, raw_post(Body::from("{not json"))).await;
+    let app = mcp_app(&db).await;
+    let reply = send(&app, raw_post(&app.token, Body::from("{not json"))).await;
     assert_eq!(
         reply.status,
         StatusCode::BAD_REQUEST,
@@ -2052,7 +2081,7 @@ async fn a_body_that_is_not_json_is_a_protocol_error() {
         "{body}"
     );
     // An empty body is the same case: nothing to parse.
-    let empty = send(&app, raw_post(Body::from(""))).await;
+    let empty = send(&app, raw_post(&app.token, Body::from(""))).await;
     assert_eq!(empty.status, StatusCode::BAD_REQUEST, "{}", empty.text());
     let body = empty.json();
     assert_eq!(
@@ -2069,12 +2098,12 @@ async fn a_body_that_fails_while_it_is_read_is_a_protocol_error() {
     // A body the server cannot read is a body it cannot parse, so it gets the
     // same 400 and -32700 rather than reaching the transport half-read.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let stream = futures_util::stream::iter(vec![
         Ok(axum::body::Bytes::from_static(b"{")),
         Err(std::io::Error::other("the client went away")),
     ]);
-    let reply = send(&app, raw_post(Body::from_stream(stream))).await;
+    let reply = send(&app, raw_post(&app.token, Body::from_stream(stream))).await;
     assert_eq!(
         reply.status,
         StatusCode::BAD_REQUEST,
@@ -2096,15 +2125,15 @@ async fn a_body_that_fails_while_it_is_read_is_a_protocol_error() {
     );
 }
 
-/// A `POST /mcp/` as a client holding the token sends it, with `body`.
-fn raw_post(body: Body) -> Request<Body> {
+/// A `POST /mcp/` as a client holding `token` sends it, with `body`.
+fn raw_post(token: &str, body: Body) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/mcp/")
         .header("host", "localhost")
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("authorization", format!("Bearer {token}"))
         .header("mcp-protocol-version", MCP_PROTOCOL)
         .body(body)
         .expect("the request builds")
@@ -2115,7 +2144,7 @@ async fn a_broken_database_is_an_error_result_rather_than_a_protocol_error() {
     // A tool's own failure goes inside the answer, not beside it:
     // `Error calling tool 'list_repos': <what failed>`, with `isError` true.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed(&db).await;
     sea_orm::ConnectionTrait::execute_unprepared(db.connection(), "DROP TABLE repos CASCADE")
         .await
@@ -2137,7 +2166,7 @@ async fn a_broken_database_is_an_error_result_rather_than_a_protocol_error() {
 #[tokio::test]
 async fn a_failing_read_of_one_ci_run_is_an_error_result() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed(&db).await;
     sea_orm::ConnectionTrait::execute_unprepared(db.connection(), "DROP TABLE test_runs CASCADE")
         .await
@@ -2162,7 +2191,7 @@ async fn a_stored_score_that_is_no_score_raises_the_tool() {
     // schema calls a number. A score is a finite number from 0 to 1, so the answer
     // is now the tool error a failing query gets, and the row says so.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let _ = seed(&db).await;
     sea_orm::ConnectionTrait::execute_unprepared(
         db.connection(),
@@ -2190,7 +2219,7 @@ async fn a_stored_score_that_is_no_score_raises_the_tool() {
 #[tokio::test]
 async fn a_failing_link_is_an_error_result() {
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     sea_orm::ConnectionTrait::execute_unprepared(db.connection(), "DROP TABLE test_cases CASCADE")
         .await
@@ -2211,13 +2240,15 @@ async fn the_transport_answers_over_a_real_socket() {
     // port and speaks HTTP to it, so the framing, the headers and the stateless
     // transport are proved the way a client meets them.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
     let address = listener.local_addr().expect("the bound address");
+    let token = app.token;
+    let serving = app.app;
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, serving).await;
     });
 
     let client = reqwest::Client::new();
@@ -2235,7 +2266,7 @@ async fn the_transport_answers_over_a_real_socket() {
     for attempt in 0..2 {
         let response = client
             .post(&url)
-            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("authorization", format!("Bearer {token}"))
             .header("mcp-protocol-version", MCP_PROTOCOL)
             .header("mcp-method", "tools/call")
             .header("mcp-name", "list_repos")
@@ -2262,7 +2293,7 @@ async fn a_request_that_is_not_a_post_reaches_the_transport_unchanged() {
     // serve is refused by the transport, with the 405 and the plain-text body a
     // `PUT` gets.
     let db = TestDb::new().await.expect("a test database is available");
-    let app = mcp_app(&db);
+    let app = mcp_app(&db).await;
     let reply = send(
         &app,
         Request::builder()
@@ -2270,7 +2301,7 @@ async fn a_request_that_is_not_a_post_reaches_the_transport_unchanged() {
             .uri("/mcp/")
             .header("host", "localhost")
             .header("accept", "text/event-stream")
-            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("authorization", format!("Bearer {}", app.token))
             .header("mcp-protocol-version", MCP_PROTOCOL)
             .body(Body::empty())
             .expect("the request builds"),

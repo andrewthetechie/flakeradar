@@ -3,14 +3,14 @@
 //! Agents reach FlakeRadar through `POST /mcp/`, the Streamable HTTP transport
 //! with no sessions. Every tool reads except `link_issue` and `unlink_issue`,
 //! which set or clear the Issue link of a Test or a Job (ADR 0008); Quarantine
-//! stays a human decision. A request must carry
-//! `Authorization: Bearer <FLAKERADAR_API_TOKEN>`.
+//! stays a human decision. A request must carry an OAuth access token a User
+//! approved (ADR 0016); the client then acts for that User, inside their Scope.
 //!
 //! Each tool lives in its own file in a private `tools` module, which also
 //! holds the order `tools/list` answers; this module is what the tools share: the server
 //! they borrow the pool and the settings from, the one answer a tool produces,
 //! the one refusal a call can be, and the helpers several tools read. The
-//! transport — the router, the bearer check and the JSON-body guard — is its own
+//! transport — the router, the access token check and the JSON-body guard — is its own
 //! private module, and so is `prompts`, which holds the one prompt: a fixed
 //! template, not a query.
 //!
@@ -27,9 +27,16 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use flakeradar_core::{
-    auth::Caller, classify::FailureCategory, dto::ScorePointOut, identity::DEFAULT_PROJECT, lax,
-    model::EntityKind, text::TRUNCATION_MARKER, text::strip_wire_whitespace,
+    auth::{AuditOutcome, Caller},
+    classify::FailureCategory,
+    dto::ScorePointOut,
+    identity::DEFAULT_PROJECT,
+    lax,
+    model::EntityKind,
+    text::TRUNCATION_MARKER,
+    text::strip_wire_whitespace,
 };
+use flakeradar_db::audit::AuditRecord;
 use flakeradar_db::issue_links::LinkError;
 use flakeradar_db::reads::{ReadError, ReadSettings, Scope, SortKey};
 use flakeradar_db::{DbError, clock::SharedClock, clock::SystemClock};
@@ -333,11 +340,22 @@ impl McpServer {
         let Some(spec) = tools::named(name) else {
             return Err(ToolFailure::UnknownTool(name.to_owned()));
         };
-        if matches!(name, "link_issue" | "unlink_issue") && !self.caller.access.can_write() {
+        let write_action = match name {
+            "link_issue" => Some("issue.link"),
+            "unlink_issue" => Some("issue.unlink"),
+            _ => None,
+        };
+        if let Some(action) = write_action
+            && !self.caller.access.can_write()
+        {
+            self.refused(action, AuditOutcome::Denied).await;
             return Err(ToolFailure::Tool("This credential cannot write".to_owned()));
         }
         let outcome = (spec.call)(self, arguments).await;
-        if outcome.is_ok() && !matches!(name, "link_issue" | "unlink_issue") {
+        if let (Some(action), Err(ToolFailure::Tool(_))) = (write_action, &outcome) {
+            self.refused(action, AuditOutcome::Failed).await;
+        }
+        if outcome.is_ok() && write_action.is_none() {
             flakeradar_db::audit::record_read(
                 self.pool(),
                 &self.caller,
@@ -348,6 +366,28 @@ impl McpServer {
             .await;
         }
         outcome
+    }
+
+    /// Records a write the server refused; the refusal stands either way.
+    async fn refused(&self, action: &str, outcome: AuditOutcome) {
+        let entry = AuditRecord {
+            caller: &self.caller,
+            ip: self.client_ip(),
+            action,
+            repo: None,
+            target: None,
+            outcome,
+            detail: None,
+            at: self.clock.now(),
+        };
+        if let Err(error) = flakeradar_db::audit::record(self.pool(), entry).await {
+            tracing::warn!(
+                name: "mcp.audit_refusal.failed",
+                error = %error,
+                action,
+                "writing a refused Audit entry failed",
+            );
+        }
     }
 }
 

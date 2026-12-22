@@ -24,6 +24,7 @@ use crate::error::ApiError;
 use crate::gate::Gate;
 use crate::github::Api;
 use crate::middleware::{cors_layer, report_arrival, request_log_layer};
+use crate::oauth::{OAuthServices, metadata::MetadataClient};
 use crate::password::Passwords;
 use crate::routes;
 use crate::settings::Settings;
@@ -66,6 +67,7 @@ pub struct AppState {
     clock: SharedClock,
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
+    oauth: Arc<OAuthServices>,
 }
 
 impl AppState {
@@ -92,6 +94,7 @@ impl AppState {
             clock: Arc::new(SystemClock),
             request_signal: None,
             signin: Arc::default(),
+            oauth: Arc::default(),
         })
     }
 
@@ -133,6 +136,23 @@ impl AppState {
     #[must_use]
     pub fn signin(&self) -> &SignInServices {
         &self.signin
+    }
+
+    /// Replaces the client that fetches client metadata documents, so a test
+    /// can answer them.
+    #[must_use]
+    pub fn with_metadata_client(mut self, metadata: MetadataClient) -> Self {
+        self.oauth = Arc::new(OAuthServices {
+            metadata,
+            ..OAuthServices::default()
+        });
+        self
+    }
+
+    /// The metadata fetch and the registration limit of MCP sign-in.
+    #[must_use]
+    pub fn oauth(&self) -> &OAuthServices {
+        &self.oauth
     }
 
     /// The clock every handler reads the current instant from.
@@ -219,11 +239,31 @@ pub fn build_app(state: AppState) -> Router {
             crate::password_gate::enforce,
         ));
     with_common_layers(router, &settings)
+        .layer(axum::middleware::map_response(deny_framing))
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival
         // is reported even for a request the body limit or the CORS policy refuses
         // before a route runs.
         .layer(axum::middleware::from_fn_with_state(state, report_arrival))
+}
+
+/// Forbids framing every HTML page, so no site can lay one under the pointer and
+/// have a User click a button on it, such as the MCP approval.
+async fn deny_framing(mut response: Response) -> Response {
+    let html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html"));
+    if html {
+        let headers = response.headers_mut();
+        let _ = headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+        let _ = headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
+    response
 }
 
 /// Applies the middleware every route runs under.

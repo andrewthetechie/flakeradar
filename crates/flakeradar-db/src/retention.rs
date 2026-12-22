@@ -30,6 +30,7 @@ use crate::clock::MonotonicClock;
 use crate::decision::{self, DecisionKind};
 use crate::entities::{reports, test_executions, test_runs};
 use crate::error::DbError;
+use crate::oauth;
 use crate::processing::{ProcessingSettings, rescore};
 use crate::sql::{bigint_array, get, rows};
 
@@ -107,6 +108,14 @@ pub struct PruneResult {
     pub audit_events: u64,
     /// Daily read-count rows deleted.
     pub audit_read_counts: u64,
+    /// Expired MCP authorization requests deleted.
+    pub oauth_requests: u64,
+    /// Expired MCP access and refresh tokens deleted.
+    pub oauth_tokens: u64,
+    /// MCP grants with nothing left to use deleted.
+    pub oauth_grants: u64,
+    /// MCP client registrations deleted.
+    pub oauth_clients: u64,
 }
 
 impl PruneResult {
@@ -130,6 +139,10 @@ impl PruneResult {
         self.notifications_dropped += round.notifications_dropped;
         self.audit_events += round.audit_events;
         self.audit_read_counts += round.audit_read_counts;
+        self.oauth_requests += round.oauth_requests;
+        self.oauth_tokens += round.oauth_tokens;
+        self.oauth_grants += round.oauth_grants;
+        self.oauth_clients += round.oauth_clients;
     }
 
     /// Whether one of this round's tables deleted a full batch, so more may remain.
@@ -146,6 +159,10 @@ impl PruneResult {
             self.test_score_history,
             self.job_score_history,
             self.audit_events,
+            self.oauth_requests,
+            self.oauth_tokens,
+            self.oauth_grants,
+            self.oauth_clients,
         ]
         .into_iter()
         .any(|count| count == batch)
@@ -260,6 +277,7 @@ pub async fn prune(
     }
 
     let audit = audit::prune(db, cutoff(now, retention.audit_days), batch).await?;
+    let oauth = oauth::prune(db, now, batch).await?;
 
     Ok(PruneResult {
         reports,
@@ -274,6 +292,10 @@ pub async fn prune(
         notifications_dropped,
         audit_events: audit.events,
         audit_read_counts: audit.read_counts,
+        oauth_requests: oauth.requests,
+        oauth_tokens: oauth.tokens,
+        oauth_grants: oauth.grants,
+        oauth_clients: oauth.clients,
     })
 }
 
@@ -558,6 +580,10 @@ pub async fn run_prune(
     let notifications_dropped = totals.notifications_dropped;
     let audit_events = totals.audit_events;
     let audit_read_counts = totals.audit_read_counts;
+    let oauth_requests = totals.oauth_requests;
+    let oauth_tokens = totals.oauth_tokens;
+    let oauth_grants = totals.oauth_grants;
+    let oauth_clients = totals.oauth_clients;
     info!(
         name: "retention.prune.finished",
         reports,
@@ -571,6 +597,10 @@ pub async fn run_prune(
         notifications_dropped,
         audit_events,
         audit_read_counts,
+        oauth_requests,
+        oauth_tokens,
+        oauth_grants,
+        oauth_clients,
         "Retention prune finished",
     );
     Ok(totals)

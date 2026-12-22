@@ -16,6 +16,19 @@ export function formatWhen(iso: string, locale?: string): string {
   });
 }
 
+/** `formatWhen` for an expiry, which can be years away: any year but the
+ *  current one is named. */
+export function formatExpiry(iso: string, now: number = Date.now(), locale?: string): string {
+  const d = new Date(iso);
+  return d.toLocaleString(locale, {
+    year: d.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 /** "Jan 5" — the short date spelling, without the time. */
 export function formatDay(iso: string, locale?: string): string {
   return new Date(iso).toLocaleDateString(locale, {

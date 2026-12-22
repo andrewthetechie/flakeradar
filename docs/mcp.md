@@ -20,36 +20,152 @@ Include the trailing slash. The MCP app is mounted at `/mcp`, and `/mcp/` is
 the endpoint. A request to `/mcp` without the slash does not get to the MCP
 server.
 
-## Authentication
+## Sign-in
 
-Each request must send the API token as a bearer token:
+An MCP client signs in as a FlakeRadar user. You copy no token. Give the client
+the `/mcp/` URL. When your browser opens, log in to FlakeRadar and approve the
+client. The client then holds short-lived tokens.
 
-```
-Authorization: Bearer <FLAKERADAR_API_TOKEN>
-```
+`/mcp/` does not accept `FLAKERADAR_API_TOKEN` or the API tokens from the admin
+page. Those tokens are for CI and scripts.
 
-Without a valid token, the server answers `401 Unauthorized` with
-`WWW-Authenticate: Bearer`. `FLAKERADAR_API_TOKEN` is the token in `.env`. CI
-systems send the same token in the `X-API-Key` header.
+### Requirements
+
+- Set [`FLAKERADAR_PUBLIC_URL`](configuration.md) to the URL that clients use.
+  Use an `https://` URL, or `http://` on `localhost`, `127.0.0.1` or `[::1]`.
+  The URL must have no path. Without it, the sign-in endpoints answer `404` and
+  `/mcp/` refuses every request.
+- Each person needs a FlakeRadar user account.
+
+### What a client can do
+
+A client acts for the user who approved it, and sees the repos that user sees.
+It can link and unlink issues only if that user can write and the approval was
+not read-only. It can never administer. FlakeRadar reads the user's access again
+on each request, so a change applies at once. A user who must change their
+password gets `403` until they change it.
+
+Your account page lists the connected clients, and you can disconnect each one.
+These actions end a sign-in:
+
+- You disconnect the client.
+- The user's password changes or is reset.
+- An admin disables or deletes the user.
+- An admin, or `flakeradar admin reset-password --clear-2fa`, resets the user's
+  2FA.
+
+A client must also sign in again after 30 days without use, or after
+`FLAKERADAR_PUBLIC_URL` changes.
+
+The Audit log records each approval and disconnection. Each entry for a client's
+action names the client. A password change or reset, a disable, a delete and a
+2FA reset record the number of ended sign-ins in `mcp_grants_ended`.
+
+Ending a session does not disconnect a client. If someone else used your
+session, check the connected clients on your account page too.
+
+The Audit log also records refused token requests (`mcp.token`) and refused
+access tokens (`read.mcp`). An access token that only expired is normal and
+gets no entry. One entry covers an address and a reason for one
+minute. Its `suppressed` field counts the further refusals.
 
 ## Connect an MCP client
 
-Give your client the `/mcp/` URL, the streamable HTTP transport and the bearer
-token. For example, with the Claude Code CLI:
+Use the URL `https://<your-host>/mcp/` and the streamable HTTP transport. Do not
+set an `Authorization` header, because a client that has one does not sign in.
+If an earlier release gave you that header, remove it from the configuration.
+
+### Claude Code
 
 ```bash
-claude mcp add --transport http flakeradar https://flakeradar.example.com/mcp/ \
-  --header "Authorization: Bearer $FLAKERADAR_API_TOKEN"
+claude mcp add --transport http flakeradar https://flakeradar.example.com/mcp/
+claude mcp login flakeradar
 ```
 
-Other clients, such as Cursor, VS Code and custom agents, need the same three
-values:
+You can also run `/mcp` in a session, select `flakeradar` and follow the
+instructions in the browser.
 
-- URL: `https://<your-host>/mcp/`
-- Transport: streamable HTTP
-- Credential: the bearer token
+### Codex
 
-In production, always use HTTPS, so that the token is not sent as clear text.
+```bash
+codex mcp add flakeradar --url https://flakeradar.example.com/mcp/
+codex mcp login flakeradar
+```
+
+The same server in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.flakeradar]
+url = "https://flakeradar.example.com/mcp/"
+```
+
+### Cursor
+
+Add the server to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in a project:
+
+```json
+{
+  "mcpServers": {
+    "flakeradar": { "url": "https://flakeradar.example.com/mcp/" }
+  }
+}
+```
+
+Cursor registers itself with FlakeRadar through dynamic client registration.
+When Cursor asks you to sign in to `flakeradar`, follow the instructions in the
+browser.
+
+### VS Code
+
+Run **MCP: Add Server** and choose HTTP, or put this in `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "flakeradar": { "type": "http", "url": "https://flakeradar.example.com/mcp/" }
+  }
+}
+```
+
+VS Code opens a browser on the first connection.
+
+### Other clients
+
+FlakeRadar implements the MCP authorization specification of 2026-07-28, so a
+client finds each sign-in endpoint from the `/mcp/` URL. A client must meet
+these conditions:
+
+- It identifies itself with a
+  [Client ID Metadata Document](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+  or with dynamic client registration.
+- It is a public client that uses PKCE `S256`.
+- Its redirect URI is `https`, `http` on the loopback host (any port),
+  `cursor://`, or a private scheme with a dot in it.
+
+## Running it safely
+
+- In production, always use HTTPS.
+- To read a client's metadata document, FlakeRadar sends a request to a URL that
+  the client names. It connects only to public addresses, follows no redirect
+  and reads at most 64 KiB. It uses no proxy. If outbound traffic must go through
+  a proxy, these clients cannot use their metadata documents. Set
+  `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to stop these requests.
+- Anyone who can reach the server can register a client. A registration gives no
+  access until a user approves it. FlakeRadar deletes an unused registration
+  after 24 hours, and an approved one 30 days after its last use.
+- FlakeRadar limits registrations for each address and for all addresses
+  together. It keeps at most 1,000 unused registrations. When all of them are
+  less than one hour old, registration answers `503` with `Retry-After`. Clients
+  that use a metadata document do not register, so a flood does not stop them.
+- One sign-in can renew its token 30 times an hour and 200 times a day. Over
+  that, the server answers `429` with `Retry-After`.
+- A client that uses a refresh token a second time loses its sign-in. The one
+  exception is the 10 seconds after the first use, when the second request is
+  only refused.
+- The client chooses the name on the approval page. Check the redirect address
+  too.
+- Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES`, or all clients share
+  one registration limit.
 
 ## Tools
 

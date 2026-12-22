@@ -4,6 +4,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Root from "./Root";
+import { returnTargetFrom } from "./routes";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
 
 /** The file's waitFor with a roomy ceiling: the full suite runs 48 jsdom
@@ -23,10 +24,27 @@ function stubSignedIn(user: Me) {
     ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
     ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
     ["/api/account/sessions", () => jsonResponse(200, { items: [] })],
+    ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
     ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/audit", () => jsonResponse(200, { items: [], total: 0 })],
+    [
+      "/api/oauth/authorize",
+      () =>
+        jsonResponse(200, {
+          request_id: "r1",
+          client: {
+            name: "Cursor",
+            id: "c1",
+            uri: null,
+            redirect_host: "cursor://x",
+            verified_by_metadata: true,
+          },
+          requested: "read",
+          can_write: false,
+        }),
+    ],
   ] as const satisfies Array<[string, () => Response]>;
 }
 
@@ -99,6 +117,30 @@ describe("the shell", () => {
     // The URL is rewritten by an effect, after the page has rendered.
     await wait(() =>
       expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount"),
+    );
+  });
+
+  it("a signed-in user reaches the MCP approval page", async () => {
+    stubAuthFetch([...stubSignedIn(aMe({ access_level: "write" }))]);
+    render(<Root />);
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    at("/oauth/authorize?response_type=code&client_id=c-1");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await wait(() =>
+      expect(screen.getByRole("heading", { name: "Authorize client" })).toBeInTheDocument(),
+    );
+  });
+
+  it("signed out, the authorize path and query become the return target", async () => {
+    at("/oauth/authorize?response_type=code&client_id=c-1&scope=mcp%3Aread");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
+    // The query round-trips exactly (the %-in-%3A is itself encoded in the URL).
+    await wait(() =>
+      expect(returnTargetFrom(window.location.search)).toBe(
+        "/oauth/authorize?response_type=code&client_id=c-1&scope=mcp%3Aread",
+      ),
     );
   });
 
@@ -189,7 +231,8 @@ describe("the shell", () => {
     const banner = await wait(() => screen.findByRole("alert"));
     expect(banner).toHaveTextContent("2FA secrets cannot be decrypted.");
     expect(banner).toHaveTextContent("3 users have");
-    expect(banner).toHaveTextContent("TOTP_KEY_PREVIOUS");
+    expect(banner).toHaveTextContent("FLAKERADAR_TOTP_KEY (or FLAKERADAR_TOTP_KEY_FILE)");
+    expect(banner).toHaveTextContent("FLAKERADAR_TOTP_KEY_PREVIOUS");
   });
 
   it("a 401 from a signed-in call rewrites to /login with the current page as next", async () => {
@@ -197,6 +240,7 @@ describe("the shell", () => {
     stubAuthFetch([
       ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
       ["/api/account/sessions", () => jsonResponse(401, { detail: "session gone" })],
+      ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
       ["/api/auth/state", () => jsonResponse(200, anAuthState())],
     ]);
     render(<Root />);

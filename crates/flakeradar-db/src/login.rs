@@ -15,6 +15,7 @@ use sea_orm::{
 use crate::audit::{self, AuditRecord};
 use crate::auth::{AuthError, SESSION_IDLE_DAYS, SESSION_TOTAL_DAYS, create_session, hash_secret};
 use crate::error::DbError;
+use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
 /// How long a login ticket for the second step lives, in minutes.
@@ -438,6 +439,7 @@ pub async fn change_password(
     now: DateTimeWithTimeZone,
 ) -> Result<bool, DbError> {
     let transaction = db.begin().await?;
+    let ended = oauth::end_grants(&transaction, user_id, now).await?;
     let changed = exec(
         &transaction,
         "UPDATE users SET password_hash = $3, must_change_password = FALSE \
@@ -474,7 +476,7 @@ pub async fn change_password(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
             at: now,
         },
     )

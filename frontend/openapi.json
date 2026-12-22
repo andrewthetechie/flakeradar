@@ -465,6 +465,69 @@
         ],
         "type": "object"
       },
+      "AuthorizeClientOut": {
+        "description": "The client the approval page asks about.",
+        "properties": {
+          "id": {
+            "description": "Its `client_id`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name the client gave itself.",
+            "type": "string"
+          },
+          "redirect_host": {
+            "description": "Where the browser goes after the decision.",
+            "type": "string"
+          },
+          "uri": {
+            "description": "Its home page, when it named one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified_by_metadata": {
+            "description": "Whether the name comes from a metadata document at the `client_id` URL.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "id",
+          "redirect_host",
+          "verified_by_metadata"
+        ],
+        "type": "object"
+      },
+      "AuthorizeOut": {
+        "description": "`GET /api/oauth/authorize`.",
+        "properties": {
+          "can_write": {
+            "description": "Whether this User can grant writing at all.",
+            "type": "boolean"
+          },
+          "client": {
+            "$ref": "#/components/schemas/AuthorizeClientOut",
+            "description": "The client."
+          },
+          "request_id": {
+            "description": "What the decision names; single use, good for this session for 10 minutes.",
+            "type": "string"
+          },
+          "requested": {
+            "$ref": "#/components/schemas/McpAccess",
+            "description": "What it asks for."
+          }
+        },
+        "required": [
+          "request_id",
+          "client",
+          "requested",
+          "can_write"
+        ],
+        "type": "object"
+      },
       "CallerKind": {
         "description": "The kind of Caller an Audit event records.",
         "enum": [
@@ -767,6 +830,19 @@
           "quarantined",
           "github_issue_closed",
           "new"
+        ],
+        "type": "object"
+      },
+      "DecisionOut": {
+        "description": "`POST /api/oauth/authorize`.",
+        "properties": {
+          "redirect_to": {
+            "description": "The client's redirect URI with the answer on it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "redirect_to"
         ],
         "type": "object"
       },
@@ -1659,6 +1735,68 @@
         "required": [
           "detail",
           "captcha_required"
+        ],
+        "type": "object"
+      },
+      "McpAccess": {
+        "description": "How much a client asks for.",
+        "enum": [
+          "read",
+          "write"
+        ],
+        "type": "string"
+      },
+      "McpClientListOut": {
+        "description": "`GET /api/account/mcp-clients`.",
+        "properties": {
+          "items": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/components/schemas/McpClientOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "McpClientOut": {
+        "description": "One connected MCP client.",
+        "properties": {
+          "client_name": {
+            "description": "The client's name.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "When it was approved.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "description": "The grant's id.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_used_at": {
+            "description": "When it last called, to the minute.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_only": {
+            "description": "Whether it may only read.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "client_name",
+          "read_only",
+          "created_at"
         ],
         "type": "object"
       },
@@ -2856,6 +2994,52 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/.well-known/oauth-authorization-server": {
+      "get": {
+        "operationId": "authorization_server",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          }
+        },
+        "summary": "Authorization Server Metadata (RFC 8414).",
+        "tags": [
+          "oauth"
+        ]
+      }
+    },
+    "/.well-known/oauth-protected-resource": {
+      "get": {
+        "operationId": "protected_resource",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          }
+        },
+        "summary": "Protected Resource Metadata (RFC 9728) of the MCP endpoint.",
+        "tags": [
+          "oauth"
+        ]
+      }
+    },
     "/api/account/activity": {
       "get": {
         "description": "# Errors\n\nAnswers a bad page or a database failure.",
@@ -2872,6 +3056,66 @@
           }
         },
         "summary": "Lists the User's own logins and MCP connections.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/mcp-clients": {
+      "get": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "mcp_clients",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpClientListOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No User session"
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          }
+        },
+        "summary": "The User's connected MCP clients.",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/mcp-clients/{id}": {
+      "delete": {
+        "description": "# Errors\n\nAnswers 404 for a client that is not the User's, or a database failure.",
+        "operationId": "disconnect",
+        "parameters": [
+          {
+            "description": "The client's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Disconnected"
+          },
+          "401": {
+            "description": "No User session"
+          },
+          "404": {
+            "description": "No such client, or MCP sign-in is off"
+          }
+        },
+        "summary": "Disconnects one of the User's MCP clients.",
         "tags": [
           "account"
         ]
@@ -4301,6 +4545,140 @@
         ]
       }
     },
+    "/api/oauth/authorize": {
+      "get": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "authorize",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "client_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "redirect_uri",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "response_type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "code_challenge",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "code_challenge_method",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is shown, never redirected"
+          },
+          "401": {
+            "description": "No User session"
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          }
+        },
+        "summary": "What the approval page shows for an authorization request.",
+        "tags": [
+          "oauth"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "decide",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is spent, expired or another session's"
+          },
+          "401": {
+            "description": "No User session"
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          }
+        },
+        "summary": "Approves or denies an authorization request, once.",
+        "tags": [
+          "oauth"
+        ]
+      }
+    },
     "/api/quarantine": {
       "get": {
         "description": "# Errors\n\nAnswers 401 without the token, 422 for an unusable Repo or Project name, and\n500 when the query fails.",
@@ -5190,6 +5568,120 @@
         "summary": "The Prometheus scrape.",
         "tags": [
           "ops"
+        ]
+      }
+    },
+    "/oauth/register": {
+      "post": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "register",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unusable metadata"
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          },
+          "429": {
+            "description": "Too many registrations"
+          },
+          "503": {
+            "description": "No room for another registration yet"
+          }
+        },
+        "summary": "Registers a public client.",
+        "tags": [
+          "oauth"
+        ]
+      }
+    },
+    "/oauth/revoke": {
+      "post": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "revoke",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Revoked, or nothing to revoke"
+          },
+          "400": {
+            "description": "An RFC 6749 error"
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          }
+        },
+        "summary": "Revokes a token (RFC 7009).",
+        "tags": [
+          "oauth"
+        ]
+      }
+    },
+    "/oauth/token": {
+      "post": {
+        "description": "# Errors\n\nAnswers a database failure.",
+        "operationId": "token",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An RFC 6749 error"
+          },
+          "404": {
+            "description": "MCP sign-in is off"
+          },
+          "429": {
+            "description": "The grant refreshed too often"
+          }
+        },
+        "summary": "Exchanges a code or a refresh token.",
+        "tags": [
+          "oauth"
         ]
       }
     }

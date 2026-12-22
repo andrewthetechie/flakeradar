@@ -22,8 +22,8 @@ export function TotpSection() {
       >
         <h2 className="text-[15px] font-semibold">Two-factor authentication</h2>
         <p className="mt-1 text-sm text-text-2">
-          Not available: the server has no TOTP encryption key configured (TOTP_KEY or
-          TOTP_KEY_FILE), so authenticator secrets cannot be stored safely.
+          Not available: the server has no TOTP encryption key configured (FLAKERADAR_TOTP_KEY or
+          FLAKERADAR_TOTP_KEY_FILE), so authenticator secrets cannot be stored safely.
         </p>
       </section>
     );

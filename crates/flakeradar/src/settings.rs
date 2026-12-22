@@ -518,6 +518,8 @@ pub struct Settings {
     pub trusted_proxies: String,
     /// The parsed form of [`Self::trusted_proxies`], built once at start-up.
     pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
+    /// Whether MCP sign-in fetches Client ID Metadata Documents.
+    pub oauth_client_metadata: bool,
     /// The keys that seal TOTP secrets, from `FLAKERADAR_TOTP_KEY`,
     /// `FLAKERADAR_TOTP_KEY_PREVIOUS` or their `_FILE` forms.
     pub totp_keys: TotpKeys,
@@ -609,6 +611,7 @@ impl Default for Settings {
             public_url: String::new(),
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),
+            oauth_client_metadata: true,
             totp_keys: TotpKeys::default(),
             audit_retention_days: defaults::AUDIT_RETENTION_DAYS,
             flake_threshold: defaults::FLAKE_THRESHOLD,
@@ -709,6 +712,10 @@ impl Settings {
         set_if_some(&mut settings.public_url, raw.text("PUBLIC_URL"));
         settings.totp_keys = TotpKeys::from_map(values)?;
         set_if_some(&mut settings.trusted_proxies, raw.text("TRUSTED_PROXIES"));
+        set_if_some(
+            &mut settings.oauth_client_metadata,
+            raw.boolean("OAUTH_CLIENT_METADATA")?,
+        );
         set_if_some(
             &mut settings.audit_retention_days,
             raw.whole("AUDIT_RETENTION_DAYS")?,

@@ -18,7 +18,7 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `API_TOKEN` | `changeme` | The token for CI uploads (`X-API-Key`) and for MCP (`Authorization: Bearer`). The server does not start with `changeme` unless `FLAKERADAR_ALLOW_INSECURE=1`. Generate a token with `openssl rand -base64 32`. |
+| `API_TOKEN` | `changeme` | The token for CI uploads (`X-API-Key`). It does not work for [MCP](mcp.md), where clients sign in as a user. The server does not start with `changeme` unless `FLAKERADAR_ALLOW_INSECURE=1`. Generate a token with `openssl rand -base64 32`. |
 | `ALLOW_INSECURE` | not set | `1` lets the server start with the default token, for a local demo only. FlakeRadar reads it from the process environment only, so a value in `.env` has no effect for the binary. Docker Compose passes `.env` to the container as its environment. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | The address that the binary binds. The container image sets `FLAKERADAR_HOST=0.0.0.0`. |
@@ -40,7 +40,8 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `GITHUB_REOPEN_DAYS` | `30` | How many days a completed close is remembered: a flake within the window reopens the issue with a comment instead of filing a new one. `0` disables reopening. |
 | `WEBHOOK_URLS` | empty (disabled) | Comma-separated URLs that get [notifications](notifications.md). |
 | `WEBHOOK_FORMAT` | `json` | `json` posts a list of event objects. `slack` posts `{"text": ...}` with one line for each event. |
-| `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. |
+| `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. [MCP sign-in](mcp.md) needs an `https://` URL, or `http://` on `localhost`, with no path. |
+| `OAUTH_CLIENT_METADATA` | `true` | Whether [MCP sign-in](mcp.md) reads a metadata document from the URL that a client sends as `client_id`. With `false`, clients can only register dynamically. Connected clients stay connected. |
 | `TRUSTED_PROXIES` | empty | A comma-separated list of IP addresses or CIDR ranges whose `X-Forwarded-For` header is trusted for the client IP in sessions and the Audit log. Empty trusts no proxy, so the socket peer is the client. |
 | `TOTP_KEY` | empty (2FA not offered) | The key that encrypts two-factor secrets: 32 bytes in base64, for example from `openssl rand -base64 32`. See [Two-factor key](#two-factor-key). |
 | `TOTP_KEY_FILE` | empty | A file that holds `TOTP_KEY`. Setting both stops the start-up. |

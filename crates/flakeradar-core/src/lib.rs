@@ -32,6 +32,7 @@ pub mod lax;
 pub mod limits;
 pub mod model;
 pub mod notify;
+pub mod oauth;
 pub mod parsing;
 pub mod scoring;
 pub mod text;

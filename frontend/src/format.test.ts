@@ -6,7 +6,15 @@ import resultCells from "./components/resultCells.tsx?raw";
 import testDetail from "./components/TestDetail.tsx?raw";
 import testDrawer from "./components/TestDrawer.tsx?raw";
 import format from "./format.ts?raw";
-import { daysUntil, formatDay, formatScore, formatWhen, isAcknowledged, reportAge } from "./format";
+import {
+  daysUntil,
+  formatDay,
+  formatExpiry,
+  formatScore,
+  formatWhen,
+  isAcknowledged,
+  reportAge,
+} from "./format";
 
 describe("formatScore", () => {
   it("floors to two decimals so the number agrees with the tier", () => {
@@ -70,6 +78,18 @@ describe("formatWhen", () => {
 
   it("falls back to the runtime locale", () => {
     expect(formatWhen("2026-01-05T09:07:00Z")).toContain("5");
+  });
+});
+
+describe("formatExpiry", () => {
+  const now = Date.parse("2026-01-05T00:00:00Z");
+
+  it("leaves the year out within the current year", () => {
+    expect(formatExpiry("2026-03-09T09:07:00Z", now, "en-US")).toBe("Mar 9, 09:07 AM");
+  });
+
+  it("names any other year", () => {
+    expect(formatExpiry("2027-03-09T09:07:00Z", now, "en-US")).toBe("Mar 9, 2027, 09:07 AM");
   });
 });
 

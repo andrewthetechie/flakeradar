@@ -297,6 +297,7 @@ describe("the shell", () => {
       ["/api/repos", () => jsonResponse(200, [])],
       ["/api/account/sessions", () => jsonResponse(200, { items: [] })],
       ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
+      ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
     ]);
 
   it("shows a failure that is not an Error", async () => {

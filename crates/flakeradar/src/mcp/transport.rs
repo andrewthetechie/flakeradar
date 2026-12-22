@@ -1,4 +1,4 @@
-//! The MCP transport: the router, credential resolution and the JSON-body guard.
+//! The MCP transport: the router, the access token check and the JSON-body guard.
 //!
 //! `POST /mcp/` is rmcp's Streamable HTTP transport with no sessions, so a
 //! client may connect, call and disconnect without the server remembering it.
@@ -15,17 +15,21 @@ use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use flakeradar_core::auth::Caller;
+use flakeradar_core::auth::{AccessLevel, Caller};
+use flakeradar_db::{audit, oauth as store};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 use tower::ServiceExt as _;
 
 use crate::app::{AppState, JSON_BODY_LIMIT};
+use crate::caller::{bearer_token, client_ip};
 use crate::mcp::McpServer;
+use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE};
+use crate::routes::login::internal;
 
 /// The path the Streamable HTTP transport is mounted at.
 pub const MCP_PATH: &str = "/mcp/";
@@ -95,21 +99,19 @@ async fn handle_mcp(
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
-    let auth =
-        match crate::caller::resolve_request(&state, request.headers(), request.method(), peer)
-            .await
-        {
-            Ok(auth) if auth.presented => auth,
-            Ok(_) => return unauthorized(),
-            Err(error) if error.status() == StatusCode::UNAUTHORIZED => return unauthorized(),
-            Err(error) => return error.into_response(),
-        };
+    let client_ip = client_ip(
+        peer,
+        request.headers(),
+        state.settings().trusted_proxy_nets(),
+    );
+    let caller = match authenticate(&state, request.headers(), client_ip.as_deref()).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
     let request = match require_json_body(request).await {
         Ok(request) => request,
         Err(response) => return response,
     };
-    let caller = auth.caller;
-    let client_ip = auth.client_ip;
     match CURRENT_CALLER
         .scope((caller, client_ip), (*service).clone().oneshot(request))
         .await
@@ -159,11 +161,96 @@ fn parse_error(detail: &str) -> Response {
         .into_response()
 }
 
-/// The 401 a missing or wrong credential is answered with.
-fn unauthorized() -> Response {
+/// The Caller behind the request's OAuth access token.
+///
+/// Only such a token is accepted here: an API token and a session cookie are
+/// not credentials of this endpoint (ADR 0016). The User's state, Access level
+/// and Scope are read again on every request.
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: Option<&str>,
+) -> Result<Caller, Box<Response>> {
+    let Some(issuer) = oauth::issuer(state.settings()) else {
+        return Err(Box::new(unauthorized(None, false)));
+    };
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token)
+        .filter(|token| !token.is_empty())
+    else {
+        return Err(Box::new(unauthorized(Some(&issuer), false)));
+    };
+    let now = state.clock().now();
+    let found = store::authenticate(state.pool(), &token, &oauth::resource(&issuer), now)
+        .await
+        .map_err(|error| Box::new(internal(&error).into_response()))?;
+    let Some(access) = found.filter(|access| !access.disabled) else {
+        // An access token that ran out is how every client learns to renew.
+        let expired = store::is_expired_access(state.pool(), &token, now)
+            .await
+            .map_err(|error| Box::new(internal(&error).into_response()))?;
+        if !expired {
+            oauth::record_refusal(state, "read.mcp", "invalid_token", None, client_ip).await;
+        }
+        return Err(Box::new(unauthorized(Some(&issuer), true)));
+    };
+    // A grant never lets a client administer, whatever its User may do.
+    let level = if access.level.can_write() && !access.read_only {
+        AccessLevel::Write
+    } else {
+        AccessLevel::Read
+    };
+    let mut caller = Caller::user(access.user_id, access.username, level, access.scope);
+    caller.client_name = Some(access.client_name);
+    if access.must_change_password {
+        audit::record_denied(
+            state.pool(),
+            &caller,
+            client_ip,
+            "read.mcp",
+            None,
+            None,
+            now,
+        )
+        .await;
+        let refusal = (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "detail": "Change your password first.",
+                "code": "password_change_required",
+            })),
+        )
+            .into_response();
+        return Err(Box::new(refusal));
+    }
+    Ok(caller)
+}
+
+/// The 401 a missing or unusable token is answered with, naming where to sign
+/// in when this instance has an issuer.
+fn unauthorized(issuer: Option<&str>, presented: bool) -> Response {
+    let challenge = issuer.map_or_else(
+        || "Bearer".to_owned(),
+        |issuer| {
+            let error = if presented {
+                "error=\"invalid_token\", "
+            } else {
+                ""
+            };
+            format!(
+                "Bearer {error}resource_metadata=\"{issuer}/.well-known/oauth-protected-resource/mcp\", \
+                 scope=\"{SCOPE_READ} {SCOPE_WRITE}\""
+            )
+        },
+    );
     let mut response = StatusCode::UNAUTHORIZED.into_response();
-    let _ = response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    // The issuer is a serialized URL origin, so it is always a header value.
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        let _ = response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
     response
 }
