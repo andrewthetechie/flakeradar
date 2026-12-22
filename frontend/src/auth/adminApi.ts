@@ -175,10 +175,7 @@ export function fetchAudit(q: AuditQuery, limit: number, offset: number): Promis
   params.set("limit", String(limit));
   params.set("offset", String(offset));
   const query = params.toString();
-  return request<EventPage>(
-    "GET",
-    `/api/admin/audit${query ? `?${query}` : ""}`,
-  ) as Promise<EventPage>;
+  return request<EventPage>("GET", `/api/admin/audit?${query}`) as Promise<EventPage>;
 }
 
 /** One line of the reads tab: a day's read count for one Caller and action. */
@@ -211,7 +208,7 @@ export function fetchAuditReads(
   const query = params.toString();
   return request<AuditReadsPage>(
     "GET",
-    `/api/admin/audit/reads${query ? `?${query}` : ""}`,
+    `/api/admin/audit/reads?${query}`,
   ) as Promise<AuditReadsPage>;
 }
 
@@ -236,17 +233,11 @@ export interface ProjectDeleteResult {
   deleted: { tests: number; executions: number; jobs: number; reports: number };
 }
 
-/** Splits "owner/name" into the two path segments the delete routes take. */
-function repoPath(repo: string): string {
-  const slash = repo.indexOf("/");
-  return slash === -1 ? repo : `${repo.slice(0, slash)}/${repo.slice(slash + 1)}`;
-}
-
 export const deleteRepo = (repo: string) =>
-  request<RepoDeleteResult>("DELETE", `/api/repos/${repoPath(repo)}`) as Promise<RepoDeleteResult>;
+  request<RepoDeleteResult>("DELETE", `/api/repos/${repo}`) as Promise<RepoDeleteResult>;
 
 export const deleteProject = (repo: string, project: string) =>
   request<ProjectDeleteResult>(
     "DELETE",
-    `/api/repos/${repoPath(repo)}/projects/${project}`,
+    `/api/repos/${repo}/projects/${project}`,
   ) as Promise<ProjectDeleteResult>;

@@ -4,7 +4,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { breakable } from "../../breakable";
 import { fetchRepos, type RepoInfo } from "../../api";
-import { ApiRequestError } from "../api";
 import { AdminNav } from "./AdminNav";
 import { AdminError, AdminSection } from "./pieces";
 import { ConfirmDialog } from "../ConfirmDialog";
@@ -33,7 +32,7 @@ export function ReposPage() {
       setRepos(await fetchRepos());
       setError(null);
     } catch (e) {
-      setError(e instanceof ApiRequestError ? e.detail : String(e));
+      setError(String(e));
     }
   }, []);
 

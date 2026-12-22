@@ -99,13 +99,12 @@ export function LoginPage({
     }
   };
 
-  const submitTotp = async () => {
-    if (!step.kind || step.kind !== "totp") return;
+  const submitTotp = async (ticket: string) => {
     setWorking(true);
     setError(null);
     try {
       const outcome = await loginTotp(
-        step.ticket,
+        ticket,
         useRecovery ? { recovery_code: code.trim() } : { code: code.trim() },
       );
       await apply(outcome);
@@ -150,7 +149,7 @@ export function LoginPage({
           className="mt-4 flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
-            void (step.kind === "password" ? submitPassword() : submitTotp());
+            void (step.kind === "password" ? submitPassword() : submitTotp(step.ticket));
           }}
         >
           {step.kind === "password" ? (

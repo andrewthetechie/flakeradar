@@ -69,7 +69,7 @@ export function TokensPage() {
   const [editing, setEditing] = useState<ApiToken | null>(null);
   const [rotating, setRotating] = useState<ApiToken | null>(null);
   const [revoking, setRevoking] = useState<ApiToken | null>(null);
-  const [issued, setIssued] = useState<TokenIssued | null>(null);
+  const [issued, setIssued] = useState<TokenIssued>();
 
   const reload = useCallback(async () => {
     try {
@@ -97,7 +97,7 @@ export function TokensPage() {
             title={`Secret for “${issued.token.name}”`}
             lines={[issued.secret]}
             dismissLabel="I stored the secret"
-            onDismiss={() => setIssued(null)}
+            onDismiss={() => setIssued(undefined)}
           />
         </div>
       )}
@@ -227,7 +227,7 @@ export function TokensPage() {
           onClose={() => setCreating(false)}
           onSaved={async (result) => {
             setCreating(false);
-            setIssued(result ?? null);
+            setIssued(result);
             await reload();
           }}
         />
@@ -339,7 +339,8 @@ function TokenFormDialog({
   const save = async () => {
     setWorking(true);
     setError(null);
-    const expiry = expiresNever ? null : expiresAt === "" ? null : `${expiresAt}T00:00:00Z`;
+    // Saving is off while a date is asked for and none is picked.
+    const expiry = expiresNever ? null : `${expiresAt}T00:00:00Z`;
     try {
       if (token == null) {
         const created: NewToken = {

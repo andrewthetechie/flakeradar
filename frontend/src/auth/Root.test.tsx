@@ -96,7 +96,10 @@ describe("the shell", () => {
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
     render(<Root />);
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
-    expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount");
+    // The URL is rewritten by an effect, after the page has rendered.
+    await wait(() =>
+      expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount"),
+    );
   });
 
   it("a signed-out dashboard deep link becomes the return target, query included", async () => {

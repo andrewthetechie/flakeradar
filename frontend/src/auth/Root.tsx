@@ -132,7 +132,7 @@ export default function Root() {
     );
   }
 
-  const auth = info(state, refresh, signOut);
+  const auth = info(state, me, refresh, signOut);
 
   // A password an admin set must be replaced before anything else answers 200.
   if (me.must_change_password) {
@@ -195,11 +195,10 @@ function Rewrite({ to }: { to: string }) {
 /** The value the pages read: the state call's answer plus the two moves. */
 function info(
   state: AuthState,
+  me: Me,
   refresh: () => Promise<void>,
   signOut: () => Promise<void>,
 ): AuthInfo {
-  const me = state.user;
-  if (!me) throw new Error("no user");
   return {
     me,
     totpAvailable: state.totp_available,
