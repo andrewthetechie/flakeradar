@@ -256,6 +256,14 @@ test.describe("auth: login flows", () => {
       altchaChallenge(),
       ...dashboardMocks(),
     ]);
+    // The challenge is held back until the blocked button has been seen: the
+    // widget solves it in well under a second.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/api/auth/captcha", async (route) => {
+      await held;
+      await route.fallback();
+    });
     await page.goto("/login");
     await page.getByLabel("Username").fill("bob");
     await page.getByLabel("Password").fill("wrong guess");
@@ -266,6 +274,7 @@ test.describe("auth: login flows", () => {
     await expect(captcha).toBeVisible();
     await expect(captcha.locator("altcha-widget")).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign in" })).toBeDisabled();
+    release();
     await page.getByRole("button", { name: "Sign in" }).click({ timeout: 15_000 });
     await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
     // The retry carried the solved proof.
