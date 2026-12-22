@@ -1,0 +1,115 @@
+// The web UI's paths and the return target. There is no router: the shell
+// switches on window.location.pathname, and every move between pages goes
+// through `navigate`, which pushes history and wakes the path listeners the
+// same popstate does. The dashboard keeps its query-string state (urlState.ts);
+// the auth pages use plain paths, with `/login` carrying `?next=`.
+import { useEffect, useState } from "react";
+
+const listeners = new Set<() => void>();
+
+/** One path change, from `navigate` or the browser's back/forward button. */
+export interface Location {
+  path: string;
+  search: string;
+}
+
+function currentLocation(): Location {
+  return { path: window.location.pathname, search: window.location.search };
+}
+
+function wake(): void {
+  for (const listener of listeners) listener();
+}
+
+/**
+ * Moves to `to` (a path, optionally with a query) and notifies the listeners.
+ * `replace` rewrites the current history entry — used when the shell rewrites a
+ * URL the user never asked for (an anonymous visit to /account becomes
+ * /login?next=…), so Back returns to wherever they came from, not to the
+ * rewritten intermediate.
+ */
+export function navigate(to: string, replace = false): void {
+  if (replace) window.history.replaceState(null, "", to);
+  else window.history.pushState(null, "", to);
+  wake();
+}
+
+/** The current path and search, updated by `navigate` and by popstate. */
+export function useLocation(): Location {
+  const [loc, setLoc] = useState<Location>(currentLocation);
+  useEffect(() => {
+    const sync = () => setLoc(currentLocation());
+    listeners.add(sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      listeners.delete(sync);
+      window.removeEventListener("popstate", sync);
+    };
+  }, []);
+  return loc;
+}
+
+// --- Paths -----------------------------------------------------------------
+
+/** The paths the web UI serves (the contract's list, PR 3 adds /oauth/authorize). */
+export const UI_PATHS = [
+  "/login",
+  "/setup",
+  "/account",
+  "/admin/users",
+  "/admin/tokens",
+  "/admin/audit",
+] as const;
+
+/** The paths that only mean something signed in; the shell sends an anonymous
+ *  visitor to /login with one as the return target. */
+const SIGNED_IN_PATHS: readonly string[] = [
+  "/account",
+  "/admin/users",
+  "/admin/tokens",
+  "/admin/audit",
+];
+
+export function isSignedInPath(path: string): boolean {
+  return SIGNED_IN_PATHS.includes(path);
+}
+
+/** True when the shell is already on a page that handles being signed out
+ *  (/login, /setup) — the 401 hook must not loop there. */
+export function isAuthPage(path: string): boolean {
+  return path === "/login" || path === "/setup";
+}
+
+/**
+ * The return target a `?next=` may name: a same-origin path only. Anything
+ * else — empty, relative-without-/, protocol-relative (//host), an absolute URL
+ * pasted in, a backslash variant — falls back to "/". The value is a path and
+ * its query ("/account", "/?repo=x&view=jobs"), never a scheme.
+ */
+export function safeReturnTarget(raw: string | null | undefined): string {
+  if (!raw) return "/";
+  if (!raw.startsWith("/")) return "/";
+  if (raw.startsWith("//")) return "/";
+  if (raw.includes("\\")) return "/";
+  return raw;
+}
+
+/** Reads and validates `?next=` out of a search string. */
+export function returnTargetFrom(search: string): string {
+  return safeReturnTarget(new URLSearchParams(search).get("next"));
+}
+
+/** The /login URL that returns to `target` after signing in. `"/"` needs no
+ *  next — it is where login lands anyway. */
+export function loginUrlFor(target: string): string {
+  const params = new URLSearchParams();
+  if (target !== "/") params.set("next", target);
+  const q = params.toString();
+  return q ? `/login?${q}` : "/login";
+}
+
+/** The current path and query as a return target: what the 401 redirect hands
+ *  to /login so the user comes back to the page they were reading. */
+export function currentReturnTarget(): string {
+  return `${window.location.pathname}${window.location.search}`;
+}

@@ -1,0 +1,145 @@
+// The wire behavior of the auth module: what one response shape turns into,
+// and what the 401 hook saw. Every arm here is one the pages render.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ApiRequestError,
+  changePassword,
+  fetchAuthState,
+  login,
+  loginTotp,
+  setUnauthorizedHandler,
+} from "./api";
+
+const jsonResponse = (status: number, body: unknown, headers?: Record<string, string>) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+
+function stubFetch(reply: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+  const calls: { url: string; init?: RequestInit }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return Promise.resolve(reply(url, init));
+    }),
+  );
+  return calls;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  setUnauthorizedHandler(null);
+});
+
+describe("request", () => {
+  it("answers parsed JSON on 200", async () => {
+    stubFetch(() => jsonResponse(200, { setup_required: false, user: null }));
+    await expect(fetchAuthState()).resolves.toEqual({ setup_required: false, user: null });
+  });
+
+  it("answers undefined on 204 and sends the JSON body when given one", async () => {
+    const calls = stubFetch(() => new Response(null, { status: 204 }));
+    await expect(changePassword("old", "next-long-enough-1A!")).resolves.toBeUndefined();
+    expect(calls[0].init?.method).toBe("POST");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      current_password: "old",
+      new_password: "next-long-enough-1A!",
+    });
+  });
+
+  it("answers undefined when a 200 carries no JSON", async () => {
+    stubFetch(() => new Response("ok", { status: 200 }));
+    await expect(changePassword("old", "next-long-enough-1A!")).resolves.toBeUndefined();
+  });
+
+  it("throws ApiRequestError with the server's detail, and calls the 401 hook", async () => {
+    const on401 = vi.fn();
+    setUnauthorizedHandler(on401);
+    stubFetch(() => jsonResponse(401, { detail: "no valid credential" }));
+    const err = await fetchAuthState().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiRequestError);
+    expect((err as ApiRequestError).detail).toBe("no valid credential");
+    expect((err as ApiRequestError).status).toBe(401);
+    expect(on401).toHaveBeenCalledOnce();
+  });
+
+  it("carries the machine code the body names", async () => {
+    stubFetch(() => jsonResponse(403, { detail: "change it", code: "password_change_required" }));
+    const err = await fetchAuthState().catch((e: unknown) => e);
+    expect((err as ApiRequestError).code).toBe("password_change_required");
+  });
+
+  it("falls back to path -> status when the error body is not JSON, without a hook call on non-401", async () => {
+    const on401 = vi.fn();
+    setUnauthorizedHandler(on401);
+    stubFetch(() => new Response("boom", { status: 502 }));
+    const err = await fetchAuthState().catch((e: unknown) => e);
+    expect((err as ApiRequestError).detail).toContain("-> 502");
+    expect(on401).not.toHaveBeenCalled();
+  });
+});
+
+describe("login", () => {
+  it("sends username and password, and answers ok with the user", async () => {
+    const me = { id: 1, username: "ada", access_level: "admin" };
+    const calls = stubFetch(() => jsonResponse(200, { status: "ok", user: me }));
+    await expect(login("ada", "pw")).resolves.toEqual({ kind: "ok", user: me });
+    expect(calls[0].url).toBe("/api/auth/login");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ username: "ada", password: "pw" });
+  });
+
+  it("sends the captcha payload only when one was solved", async () => {
+    const calls = stubFetch(() => jsonResponse(200, { status: "totp_required", ticket: "t1" }));
+    await login("ada", "pw", "proof");
+    expect(JSON.parse(String(calls[0].init?.body)).captcha).toBe("proof");
+    await login("ada", "pw");
+    expect(JSON.parse(String(calls[1].init?.body)).captcha).toBeUndefined();
+    await expect(login("ada", "pw")).resolves.toEqual({ kind: "totp_required", ticket: "t1" });
+  });
+
+  it("answers invalid with the detail and the captcha flag", async () => {
+    stubFetch(() => jsonResponse(401, { detail: "wrong", captcha_required: true }));
+    await expect(login("ada", "pw")).resolves.toEqual({
+      kind: "invalid",
+      detail: "wrong",
+      captchaRequired: true,
+    });
+  });
+
+  it("answers rate_limited with the Retry-After seconds, 0 when the header is missing", async () => {
+    stubFetch(() => jsonResponse(429, { detail: "slow down" }, { "Retry-After": "9" }));
+    await expect(login("ada", "pw")).resolves.toEqual({
+      kind: "rate_limited",
+      retryAfterSeconds: 9,
+    });
+    stubFetch(() => jsonResponse(429, { detail: "slow down" }));
+    await expect(login("ada", "pw")).resolves.toEqual({
+      kind: "rate_limited",
+      retryAfterSeconds: 0,
+    });
+  });
+
+  it("never fires the 401 hook: a wrong password is the flow's own answer", async () => {
+    const on401 = vi.fn();
+    setUnauthorizedHandler(on401);
+    stubFetch(() => jsonResponse(401, { detail: "wrong" }));
+    await login("ada", "pw");
+    expect(on401).not.toHaveBeenCalled();
+  });
+});
+
+describe("loginTotp", () => {
+  it("sends the ticket with a code or a recovery code", async () => {
+    const calls = stubFetch(() => jsonResponse(200, { status: "ok", user: { id: 1 } }));
+    await loginTotp("t1", { code: "123456" });
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ ticket: "t1", code: "123456" });
+    await loginTotp("t1", { recovery_code: "aaaa-bbbb" });
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({
+      ticket: "t1",
+      recovery_code: "aaaa-bbbb",
+    });
+    await expect(loginTotp("t1", { code: "1" })).resolves.toEqual({ kind: "ok", user: { id: 1 } });
+  });
+});

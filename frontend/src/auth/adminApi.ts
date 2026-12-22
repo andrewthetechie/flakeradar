@@ -1,0 +1,241 @@
+// The admin API (issue 430 contract): Users, API tokens, the Audit log, and the
+// two Repo/Project deletes docs/api.md records. Every fetcher throws
+// `ApiRequestError` with the server's detail; a 401 has already reached the
+// shell's unauthorized hook by the time the page sees the throw.
+
+import { request, type AccessLevel, type EventPage } from "./api";
+
+// --- Users -----------------------------------------------------------------
+
+/** One row of GET /api/admin/users. The contract pins the create/patch bodies
+ *  and `Me`; the list item carries the same user fields plus the admin columns. */
+export interface AdminUser {
+  id: number;
+  username: string;
+  access_level: AccessLevel;
+  all_repos: boolean;
+  repos: string[];
+  must_change_password: boolean;
+  totp_enabled: boolean;
+  disabled_at: string | null;
+  created_at: string;
+  created_by_name: string;
+  last_login_at: string | null;
+}
+
+export interface UserPage {
+  items: AdminUser[];
+  total: number;
+}
+
+export interface NewUser {
+  username: string;
+  password: string;
+  access_level: AccessLevel;
+  all_repos: boolean;
+  repos: string[];
+}
+
+export const fetchUsers = () => request<UserPage>("GET", "/api/admin/users") as Promise<UserPage>;
+
+export const createUser = (user: NewUser) =>
+  request<AdminUser>("POST", "/api/admin/users", user) as Promise<AdminUser>;
+
+export interface UserPatch {
+  access_level?: AccessLevel;
+  all_repos?: boolean;
+  repos?: string[];
+}
+
+export const updateUser = (id: number, patch: UserPatch) =>
+  request<AdminUser>("PATCH", `/api/admin/users/${id}`, patch) as Promise<AdminUser>;
+
+export const deleteUser = (id: number) => request<void>("DELETE", `/api/admin/users/${id}`);
+
+export const disableUser = (id: number) => request<void>("POST", `/api/admin/users/${id}/disable`);
+
+export const enableUser = (id: number) => request<void>("POST", `/api/admin/users/${id}/enable`);
+
+export const adminSetPassword = (id: number, newPassword: string) =>
+  request<void>("POST", `/api/admin/users/${id}/password`, { new_password: newPassword });
+
+export const adminResetTotp = (id: number) =>
+  request<void>("POST", `/api/admin/users/${id}/totp/reset`);
+
+// --- API tokens ------------------------------------------------------------
+
+/** One secret of a token: the UI only ever sees the last four characters. */
+export interface TokenSecret {
+  id: number;
+  hint: string;
+  created_at: string;
+  valid_until: string | null;
+  last_used_at: string | null;
+}
+
+export type TokenStatus = "active" | "expiring" | "expired" | "revoked";
+
+export interface ApiToken {
+  id: number;
+  name: string;
+  access_level: "read" | "write";
+  all_repos: boolean;
+  repos: string[];
+  created_at: string;
+  created_by: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  status: TokenStatus;
+  secrets: TokenSecret[];
+}
+
+export interface TokenPage {
+  items: ApiToken[];
+  total: number;
+}
+
+export interface NewToken {
+  name: string;
+  access_level: "read" | "write";
+  all_repos: boolean;
+  repos: string[];
+  expires_at: string | null;
+}
+
+/** Create and rotate answer `{token, secret}` once: the secret is shown a
+ *  single time and stored only as a hash server-side. */
+export interface TokenIssued {
+  token: ApiToken;
+  secret: string;
+}
+
+export const fetchTokens = () =>
+  request<TokenPage>("GET", "/api/admin/tokens") as Promise<TokenPage>;
+
+export const createToken = (token: NewToken) =>
+  request<TokenIssued>("POST", "/api/admin/tokens", token) as Promise<TokenIssued>;
+
+export interface TokenPatch {
+  name?: string;
+  access_level?: "read" | "write";
+  all_repos?: boolean;
+  repos?: string[];
+  expires_at?: string | null;
+}
+
+export const updateToken = (id: number, patch: TokenPatch) =>
+  request<ApiToken>("PATCH", `/api/admin/tokens/${id}`, patch) as Promise<ApiToken>;
+
+export const rotateToken = (id: number, overlapSeconds: number) =>
+  request<TokenIssued>("POST", `/api/admin/tokens/${id}/rotate`, {
+    overlap_seconds: overlapSeconds,
+  }) as Promise<TokenIssued>;
+
+export const revokeToken = (id: number) => request<void>("POST", `/api/admin/tokens/${id}/revoke`);
+
+// --- Audit log -------------------------------------------------------------
+
+export interface AuditQuery {
+  caller_kind: string | null;
+  caller_id: number | null;
+  repo: string | null;
+  action: string | null;
+  outcome: string | null;
+  /** ISO date (YYYY-MM-DD), the endpoint's `from`/`to`. */
+  from: string | null;
+  to: string | null;
+}
+
+/** The filters as the endpoint's query string, without limit/offset. */
+export function auditFilterParams(q: AuditQuery): URLSearchParams {
+  const params = new URLSearchParams();
+  if (q.caller_kind) params.set("caller_kind", q.caller_kind);
+  if (q.caller_id != null) params.set("caller_id", String(q.caller_id));
+  if (q.repo) params.set("repo", q.repo);
+  if (q.action) params.set("action", q.action);
+  if (q.outcome) params.set("outcome", q.outcome);
+  if (q.from) params.set("from", q.from);
+  if (q.to) params.set("to", q.to);
+  return params;
+}
+
+export function fetchAudit(q: AuditQuery, limit: number, offset: number): Promise<EventPage> {
+  const params = auditFilterParams(q);
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  const query = params.toString();
+  return request<EventPage>(
+    "GET",
+    `/api/admin/audit${query ? `?${query}` : ""}`,
+  ) as Promise<EventPage>;
+}
+
+/** One line of the reads tab: a day's read count for one Caller and action. */
+export interface AuditReadCount {
+  day: string;
+  caller_kind: string;
+  caller_id: number | null;
+  caller_name: string;
+  client_name: string | null;
+  secret_id: number | null;
+  /** Null means a list across the Scope. */
+  repo: string | null;
+  action: string;
+  count: number;
+}
+
+export interface AuditReadsPage {
+  items: AuditReadCount[];
+  total: number;
+}
+
+export function fetchAuditReads(
+  q: AuditQuery,
+  limit: number,
+  offset: number,
+): Promise<AuditReadsPage> {
+  const params = auditFilterParams(q);
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  const query = params.toString();
+  return request<AuditReadsPage>(
+    "GET",
+    `/api/admin/audit/reads${query ? `?${query}` : ""}`,
+  ) as Promise<AuditReadsPage>;
+}
+
+/** The CSV export link (a plain href, the browser downloads it). Cells starting
+ *  with = + - @ are escaped server-side. */
+export function auditCsvUrl(q: AuditQuery): string {
+  const params = auditFilterParams(q);
+  const query = params.toString();
+  return `/api/admin/audit.csv${query ? `?${query}` : ""}`;
+}
+
+// --- Repo and Project deletes (docs/api.md) --------------------------------
+
+export interface RepoDeleteResult {
+  repo: string;
+  deleted: { tests: number; executions: number; jobs: number; reports: number };
+}
+
+export interface ProjectDeleteResult {
+  repo: string;
+  project: string;
+  deleted: { tests: number; executions: number; jobs: number; reports: number };
+}
+
+/** Splits "owner/name" into the two path segments the delete routes take. */
+function repoPath(repo: string): string {
+  const slash = repo.indexOf("/");
+  return slash === -1 ? repo : `${repo.slice(0, slash)}/${repo.slice(slash + 1)}`;
+}
+
+export const deleteRepo = (repo: string) =>
+  request<RepoDeleteResult>("DELETE", `/api/repos/${repoPath(repo)}`) as Promise<RepoDeleteResult>;
+
+export const deleteProject = (repo: string, project: string) =>
+  request<ProjectDeleteResult>(
+    "DELETE",
+    `/api/repos/${repoPath(repo)}/projects/${project}`,
+  ) as Promise<ProjectDeleteResult>;
