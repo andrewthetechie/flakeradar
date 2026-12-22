@@ -30,7 +30,10 @@ import time
 import httpx
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
-TOKEN = sys.argv[2] if len(sys.argv) > 2 else "changeme"
+# An API token with write access (created on the server, e.g. with
+# scripts/bootstrap-auth.sh); after PR 4 it is sent on every request, reads
+# included.
+TOKEN = sys.argv[2] if len(sys.argv) > 2 else ""
 REPO = "demo/shop"
 PIPELINE = ".github/workflows/ci.yml"
 
@@ -173,7 +176,9 @@ def main():
 
         deadline = time.monotonic() + 120
         while True:
-            summary = client.get(f"{BASE}/api/reports/summary").json()
+            summary = (
+        client.get(f"{BASE}/api/reports/summary", headers={"X-API-Key": TOKEN}).json()
+    )
             if summary["pending"] == 0:
                 break
             if time.monotonic() > deadline:

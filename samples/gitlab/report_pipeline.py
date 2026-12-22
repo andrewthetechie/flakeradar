@@ -8,7 +8,9 @@ and run it from a ``stage: .post`` job with ``when: always``; see
 
 Required environment:
   FLAKERADAR_URL    base URL of your FlakeRadar, e.g. https://flakeradar.example.com
-  FLAKERADAR_TOKEN  your FlakeRadar API token (FLAKERADAR_API_TOKEN), sent as X-API-Key
+  FLAKERADAR_TOKEN  your FlakeRadar API token with write access
+                  (minted on the server, e.g. with scripts/bootstrap-auth.sh),
+                  sent as X-API-Key
   GITLAB_TOKEN      project access token, Reporter role with the read_api scope.
                     CI_JOB_TOKEN does not work here: in the Jobs API a job token may
                     call only ``GET /job``, so it cannot list a pipeline's jobs.

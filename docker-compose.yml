@@ -20,6 +20,10 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # After the first start, create the admin and an API token:
+  #   scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
+  #     --container-cmd "docker compose exec -T flakeradar"
+  # (docs/access.md has the model; docs/upgrading-to-0.5.md the upgrade order.)
   flakeradar:
     build:
       context: .

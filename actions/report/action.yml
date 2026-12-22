@@ -10,7 +10,7 @@ inputs:
     description: "Base URL of your FlakeRadar, e.g. https://flakeradar.example.com. Sent to /api/ingest."
     required: true
   token:
-    description: "Your FlakeRadar API token (FLAKERADAR_API_TOKEN), sent as X-API-Key on every upload."
+    description: "An API token with write access (uploads are writes), sent as X-API-Key. Mint one on the server, e.g. with scripts/bootstrap-auth.sh."
     required: true
   project:
     description: "The Project (named test suite) these results belong to; use one step per Project. Defaults to `default`."

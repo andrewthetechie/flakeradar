@@ -5,17 +5,21 @@
 #
 # The database URL defaults to $FLAKERADAR_DATABASE_URL. The script starts the
 # binary from an empty temporary directory on a port of its own, waits for the
-# database to be ready, uploads one JUnit Report, waits for the processor and
-# then checks every surface the binary carries: the read API, the dashboard (when
-# the build embedded one), the API docs, an MCP client's sign-in and tools, and the healthcheck
-# subcommand. It ends by proving the shipped default token is refused.
+# database to be ready, bootstraps authentication with
+# scripts/bootstrap-auth.sh (creates the first admin, signs in, handles a
+# password change if the server asks, mints one API token whose secret comes
+# back on stdout), uploads one JUnit Report with that token, waits for the
+# processor and then checks every surface the binary carries: the read API
+# (every read now needs a credential), the dashboard (when the build embedded
+# one), the API docs, an MCP client's OAuth sign-in and tools, and the
+# healthcheck subcommand. It ends by proving the enforcement: an
+# unauthenticated read is refused and the MCP endpoint no longer accepts API
+# tokens (it takes OAuth only).
 #
-# Bash, curl and the usual POSIX tools only, so it runs on Linux, macOS and Git
-# Bash on Windows. No jq: the runners do not all carry it, and the bodies it
-# reads are small.
+# Bash, curl, jq (for bootstrap-auth.sh) and the usual POSIX tools only, so it
+# runs on Linux, macOS and Git Bash on Windows.
 set -euo pipefail
 
-TOKEN="smoke-token"
 PROTOCOL_VERSION="2026-07-28"
 MCP_TOOLS=12
 # A PKCE verifier and its S256 challenge, for the MCP sign-in.
@@ -38,6 +42,7 @@ fi
 
 binary="$1"
 database_url="${2:-${FLAKERADAR_DATABASE_URL:-}}"
+command -v jq >/dev/null 2>&1 || fail "jq is required (bootstrap-auth.sh needs it)"
 [ -n "$database_url" ] || fail "no database URL: pass one or set FLAKERADAR_DATABASE_URL"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +74,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Run the binary from an empty directory, so no .env and no stray file is read.
+# 1. Run the binary from an empty directory, so no .env and no stray file is
+#    read. No token environment: after PR 4 the server has no shared token, and
+#    credentials are bootstrapped below.
 port=$((20000 + (RANDOM % 20000)))
 base_url="http://127.0.0.1:$port"
 # MCP sign-in needs a public URL, and accepts http on localhost only.
@@ -79,7 +86,6 @@ note "starting $binary on $base_url"
 # child and its exit status is the one the shutdown check reads.
 pushd "$workdir" >/dev/null
 FLAKERADAR_DATABASE_URL="$database_url" \
-  FLAKERADAR_API_TOKEN="$TOKEN" \
   FLAKERADAR_HOST=127.0.0.1 \
   FLAKERADAR_PORT="$port" \
   FLAKERADAR_PUBLIC_URL="$public_url" \
@@ -114,10 +120,19 @@ done
 [ -n "$ready" ] || died "/api/health/ready never reported database:true (last answer: $ready)"
 note "ready: $ready"
 
-# 3. Upload one JUnit Report, the way actions/report/report.sh does.
+# 2b. Bootstrap authentication: the first admin, a sign-in, and one API token.
+#     The secret arrives on stdout and stays in this shell.
+secret="$("$script_dir/scripts/bootstrap-auth.sh" --base-url "$base_url" \
+  --binary "$binary" --database-url "$database_url" \
+  --token-name smoke --access write)" || died "bootstrap-auth.sh failed"
+[ -n "$secret" ] || died "bootstrap-auth.sh returned no token secret"
+note "authentication bootstrapped (admin created, token minted)"
+
+# 3. Upload one JUnit Report, the way actions/report/report.sh does: an API
+#    token with write access, sent as X-API-Key.
 upload="$(curl --fail-with-body -sS --max-time 30 -X POST \
   "$base_url/api/ingest?repo=smoke/alpha&project=default&commit_sha=smoke-sha&branch=main&default_branch=main&ci_run_id=smoke-run-1&ci_job_id=smoke-job" \
-  -H "X-API-Key: $TOKEN" \
+  -H "X-API-Key: $secret" \
   -H "Content-Type: application/xml" \
   --data-binary "@$fixture")" || died "POST /api/ingest failed"
 report_id="$(printf '%s' "$upload" | sed -n 's/.*"report_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
@@ -144,10 +159,14 @@ done
 [ "$status" = "processed" ] || died "Report $report_id was never processed"
 note "Report $report_id processed"
 
-# 5. The Tests the Report carried are listed.
-# `include_stable` keeps a Test whose score is still zero in the list, which a
-# single Report produces.
-tests="$(fetch "$base_url/api/tests?repo=smoke/alpha&include_stable=true")"
+# 5. The Tests the Report carried are listed; the read needs the credential
+#    too, and an unauthenticated read must be refused.
+unauth_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+  "$base_url/api/tests?repo=smoke/alpha")"
+[ "$unauth_code" = "401" ] || died "an unauthenticated read answered $unauth_code, not 401"
+note "an unauthenticated read is refused (401)"
+tests="$(fetch "$base_url/api/tests?repo=smoke/alpha&include_stable=true" \
+  -H "X-API-Key: $secret")"
 for name in test_cart_total_sums_line_items test_refund_requires_an_order; do
   case "$tests" in
     *"$name"*) ;;
@@ -184,8 +203,22 @@ openapi_code="$(curl -sS --max-time 10 -o "$workdir/openapi.json" -w '%{http_cod
 grep -q '"openapi"' "$workdir/openapi.json" || died "/openapi.json is not an OpenAPI document"
 note "/docs and /openapi.json are served"
 
-# 8. A User approves an MCP client, which then lists the tools. The User's name is
-#    unique to this run, so a database used before still works.
+# 8. The MCP endpoint takes OAuth only: an API token must be refused.
+cat >"$workdir/tools-list.json" <<EOF
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"$PROTOCOL_VERSION","io.modelcontextprotocol/clientCapabilities":{}}}}
+EOF
+mcp_code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -X POST "$base_url/mcp/" \
+  -H "Authorization: Bearer $secret" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: $PROTOCOL_VERSION" \
+  -H "Mcp-Method: tools/list" \
+  --data-binary "@$workdir/tools-list.json")" || died "POST /mcp/ failed"
+[ "$mcp_code" = "401" ] || died "the MCP endpoint answered an API token with $mcp_code, not 401"
+note "the MCP endpoint refuses API tokens (OAuth only)"
+
+# 8b. A User approves an MCP client, which then lists the tools. The User's name
+#     is unique to this run, so a database used before still works.
 username="smoke-$port-$$"
 password="smoke-$RANDOM$RANDOM-Aa1!"
 printf '%s\n' "$password" | FLAKERADAR_DATABASE_URL="$database_url" \
@@ -222,9 +255,6 @@ access_token="$(printf '%s' "$issued" | json_text access_token)"
 [ -n "$access_token" ] || died "the code exchange answered no access token"
 note "an MCP client signed in"
 
-cat >"$workdir/tools-list.json" <<EOF
-{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"$PROTOCOL_VERSION","io.modelcontextprotocol/clientCapabilities":{}}}}
-EOF
 tools="$(curl --fail-with-body -sS --max-time 15 -X POST "$base_url/mcp/" \
   -H "Authorization: Bearer $access_token" \
   -H "Content-Type: application/json" \
@@ -263,15 +293,5 @@ case "$(uname -s)" in
     note "the binary shut down cleanly"
     ;;
 esac
-
-# Separately: the shipped default token, with no opt-in, must be refused before
-# anything is served.
-pushd "$workdir" >/dev/null
-default_code=0
-FLAKERADAR_DATABASE_URL="$database_url" FLAKERADAR_PORT="$port" "$binary" \
-  >"$workdir/default-token.log" 2>&1 || default_code=$?
-popd >/dev/null
-[ "$default_code" -ne 0 ] || died "the binary served with the default token"
-note "the default token is refused (exit $default_code)"
 
 note "OK"
