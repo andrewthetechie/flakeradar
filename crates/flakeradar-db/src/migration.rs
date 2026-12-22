@@ -242,9 +242,9 @@ fn skip_line_comment(chars: &mut std::str::CharIndices<'_>) {
 
 /// Appends `script[start..end]` unless it holds no SQL.
 fn push_statement<'a>(script: &'a str, start: usize, end: usize, out: &mut Vec<&'a str>) {
-    if let Some(statement) = script.get(start..end)
-        && !is_only_comments(statement)
-    {
+    // The bounds come from the scan, and an empty slice is skipped like comments.
+    let statement = script.get(start..end).unwrap_or_default();
+    if !is_only_comments(statement) {
         out.push(statement);
     }
 }
