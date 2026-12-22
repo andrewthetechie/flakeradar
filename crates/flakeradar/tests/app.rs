@@ -320,3 +320,43 @@ async fn the_app_state_debug_names_no_database_password() {
     assert!(!printed.contains("hooks.example.com"), "{printed}");
     assert!(printed.contains("Secret(..)"), "{printed}");
 }
+
+#[tokio::test]
+async fn a_trailing_slash_redirect_never_leaves_the_origin() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = app(&db, &[]);
+    let caller = flakeradar_test_support::sign_in(&db, AccessLevel::Read, None);
+    let headers = [("cookie", caller.cookie.as_str())];
+    for path in [
+        "//x/",
+        "///x/",
+        "//x/y/",
+        "//x/?next=https://evil.example/",
+        "/%2fx/",
+        "/%2F%2Fx/",
+        "/%5cx/",
+        "/%5Cx/",
+        "/a/%2f%2fevil/",
+    ] {
+        let reply =
+            flakeradar_test_support::request_with_headers(&app, Method::GET, path, &headers).await;
+        if path == "/a/%2f%2fevil/" {
+            // A safe path with an encoded slash after its first segment still
+            // redirects, and the Location stays on this origin.
+            assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT, "{path}");
+            assert_eq!(
+                reply.header("location").as_deref(),
+                Some("/a/%2f%2fevil"),
+                "{path}"
+            );
+            continue;
+        }
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{path} -> {}",
+            reply.text()
+        );
+        assert_eq!(reply.header("location"), None, "{path} set a Location");
+    }
+}

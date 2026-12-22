@@ -549,16 +549,30 @@ fn hex_digit(byte: u8) -> Option<u8> {
 }
 
 /// The request path with one trailing slash removed, query string kept.
+///
+/// A target that would leave this origin is refused, so a path such as
+/// `//evil.example/` answers 404 instead of a redirect. Both the raw and the
+/// decoded path are checked, because a browser decodes `%2f` and `%5c` before it
+/// resolves a `Location`.
 fn without_trailing_slash(uri: &Uri) -> Option<String> {
     let path = uri.path();
     if path == "/" {
         return None;
     }
     let trimmed = path.strip_suffix('/')?;
+    let decoded = percent_decode(trimmed)?;
+    if leaves_origin(&decoded) {
+        return None;
+    }
     let mut target = trimmed.to_owned();
     if let Some(query) = uri.query() {
         target.push('?');
         target.push_str(query);
     }
     Some(target)
+}
+
+/// Whether `path` would be read as another origin in a `Location` header.
+fn leaves_origin(path: &str) -> bool {
+    path.starts_with("//") || path.starts_with("/\\")
 }
