@@ -373,15 +373,16 @@ jobs:
 
       - name: Start FlakeRadar and bootstrap authentication
         # The install starts without any shared token (PR 4 removed it); the
-        # bootstrap creates the first admin, signs in, answers the forced
-        # password change and mints the one API token these steps use. The
-        # secret is masked so it cannot leak into the job log, and left in
+        # bootstrap creates the first admin and mints the one API token these
+        # steps use. The admin password file is in $RUNNER_TEMP and is never
+        # printed or uploaded. The token secret is masked and left in
         # $GITHUB_ENV for the steps below. The server keeps running.
         run: |
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
           secret=$(scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
             --binary "$RUNNER_TEMP/bin/flakeradar" \
             --database-url "$FLAKERADAR_DATABASE_URL" \
+            --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
             --token-name ci --access write)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
@@ -495,15 +496,16 @@ jobs:
 
       - name: Start FlakeRadar and bootstrap authentication
         # The install starts without any shared token (PR 4 removed it); the
-        # bootstrap creates the first admin, signs in, answers the forced
-        # password change and mints the one API token these steps use. The
-        # secret is masked so it cannot leak into the job log, and left in
+        # bootstrap creates the first admin and mints the one API token these
+        # steps use. The admin password file is in $RUNNER_TEMP and is never
+        # printed or uploaded. The token secret is masked and left in
         # $GITHUB_ENV for the steps below. The server keeps running.
         run: |
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
           secret=$(scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
             --binary "$RUNNER_TEMP/bin/flakeradar" \
             --database-url "$FLAKERADAR_DATABASE_URL" \
+            --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
             --token-name ci --access write)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
@@ -641,6 +643,7 @@ jobs:
           secret=$(scripts/bootstrap-auth.sh --base-url "$FLAKERADAR_URL" \
             --binary "$RUNNER_TEMP/bin/flakeradar" \
             --database-url "$FLAKERADAR_DATABASE_URL" \
+            --admin-password-file "$RUNNER_TEMP/flakeradar-admin-password.txt" \
             --token-name ci --access write)
           echo "::add-mask::$secret"
           echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"

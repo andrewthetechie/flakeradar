@@ -5,9 +5,10 @@
 # copy cannot drift when ingest gains a parameter.
 # Requires: FLAKERADAR_URL (e.g. https://flakeradar.example.com) as a variable
 #           or secret, and FLAKERADAR_TOKEN as a secret: an API token with
-#           write access (mint it on the server, e.g. with
-#           scripts/bootstrap-auth.sh; the old FLAKERADAR_API_TOKEN server
-#           setting no longer exists).
+#           write access. Create it on /admin/tokens, or with
+#           scripts/bootstrap-auth.sh. In Compose, the script needs
+#           --container-cmd "docker compose exec -T flakeradar /flakeradar"
+#           and --admin-password-file. See docs/access.md#scripted-bootstrap.
 # Works with any runner that produces JUnit XML reports, e.g.:
 #   pytest --junitxml=junit.xml -o junit_family=xunit1   (Python; xunit1 adds file/line,
 #           numbered from 0, so pytest uploads also set line_base: 0)
