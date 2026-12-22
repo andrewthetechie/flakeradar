@@ -459,6 +459,26 @@ describe("AuthorizePage: deliberate decision guard (finding F-DBLCLICK)", () => 
     await vi.waitFor(() => expect(approve).toBeEnabled());
   });
 
+  it("steady clicks for three seconds with a moving pointer approve nothing", async () => {
+    const { posts } = stubAuthorize(() => okAnswer({ requested: "read" }));
+    renderPage();
+    await screen.findByText("Cursor");
+    const approve = screen.getByRole("button", { name: "Approve" });
+    const deny = screen.getByRole("button", { name: "Deny" });
+    for (let elapsed = 0; elapsed < 3000; elapsed += 125) {
+      for (const type of ["pointermove", "pointerdown"]) {
+        const event = new MouseEvent(type, { bubbles: true });
+        trustedEvents.add(event);
+        document.dispatchEvent(event);
+      }
+      approve.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await sleep(125);
+    }
+    expect(approve).toBeDisabled();
+    expect(deny).toBeDisabled();
+    expect(posts).toEqual([]);
+  });
+
   it("offers Read only and Full access with Read only selected when write is requested", async () => {
     stubAuthorize(() => okAnswer({ requested: "write" }));
     renderPage();

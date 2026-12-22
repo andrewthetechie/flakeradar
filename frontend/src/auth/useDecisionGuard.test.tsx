@@ -21,9 +21,9 @@ function setVisibility(value: DocumentVisibilityState) {
 
 function gesture(type = "keydown", real = true) {
   const event =
-    type === "pointermove"
-      ? new MouseEvent(type, { bubbles: true })
-      : new KeyboardEvent(type, { key: "Tab", bubbles: true });
+    type === "keydown"
+      ? new KeyboardEvent(type, { key: "Tab", bubbles: true })
+      : new MouseEvent(type, { bubbles: true });
   if (real) trusted.add(event);
   act(() => {
     document.dispatchEvent(event);
@@ -66,6 +66,40 @@ describe("useDecisionGuard", () => {
     // Further gestures and focus events once ready are harmless.
     gesture();
     act(() => window.dispatchEvent(new Event("focus")));
+    expect(ready()).toBe("ready");
+  });
+
+  it("steady presses with a moving pointer for three seconds never arm it", () => {
+    render(<Probe />);
+    for (let elapsed = 0; elapsed < 3000; elapsed += 125) {
+      gesture("pointermove");
+      gesture("pointerdown");
+      act(() => vi.advanceTimersByTime(125));
+      expect(ready()).toBe("held");
+    }
+    // A quiet second after the last press still arms it.
+    act(() => vi.advanceTimersByTime(DECISION_GUARD_MS));
+    expect(ready()).toBe("ready");
+  });
+
+  it("a key press while waiting restarts the second, and Tab and Enter work after it", () => {
+    render(<Probe />);
+    act(() => vi.advanceTimersByTime(500));
+    gesture("keydown");
+    act(() => vi.advanceTimersByTime(DECISION_GUARD_MS - 1));
+    expect(ready()).toBe("held");
+    act(() => vi.advanceTimersByTime(1));
+    expect(ready()).toBe("ready");
+    // Later Tab and Enter presses must not disarm or wait again.
+    gesture("keydown");
+    gesture("keydown");
+    expect(ready()).toBe("ready");
+  });
+
+  it("a key press after the quiet second arms at once", () => {
+    render(<Probe />);
+    act(() => vi.advanceTimersByTime(DECISION_GUARD_MS));
+    gesture("keydown");
     expect(ready()).toBe("ready");
   });
 

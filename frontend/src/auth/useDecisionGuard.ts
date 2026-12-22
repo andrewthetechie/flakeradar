@@ -1,8 +1,10 @@
 // The approval page's blind-click guard (finding F-DBLCLICK): Approve and Deny
 // stay disabled until the page has been visible and focused for one second
 // without a break AND has seen a real (trusted) pointer move or key press
-// inside it. Any blur or hidden tab disarms it and restarts both the wait and
-// the gesture requirement. Synthetic events (isTrusted false) never count.
+// inside it. A pointer press or key press while the second is running restarts
+// the full second, so steady clicking cannot arm the page. Any blur or hidden
+// tab disarms it and restarts both the wait and the gesture requirement.
+// Synthetic events (isTrusted false) never count.
 import { useEffect, useState } from "react";
 import { isTrustedEvent } from "./trustedEvent";
 
@@ -33,6 +35,19 @@ export function useDecisionGuard(): boolean {
       setReady(false);
     };
 
+    const startTimer = () => {
+      elapsed = false;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        elapsed = true;
+        if (gestured && active && !readyNow) {
+          readyNow = true;
+          setReady(true);
+        }
+      }, DECISION_GUARD_MS);
+    };
+
     const start = () => {
       if (!available()) {
         disarm();
@@ -40,19 +55,21 @@ export function useDecisionGuard(): boolean {
       }
       if (active) return;
       active = true;
-      timer = window.setTimeout(() => {
-        timer = null;
-        elapsed = true;
-        if (gestured && !readyNow) {
-          readyNow = true;
-          setReady(true);
-        }
-      }, DECISION_GUARD_MS);
+      startTimer();
     };
 
     const onGesture = (event: Event) => {
       if (!isTrustedEvent(event) || !available()) return;
       gestured = true;
+      if (
+        !elapsed &&
+        active &&
+        !readyNow &&
+        (event.type === "pointerdown" || event.type === "keydown")
+      ) {
+        startTimer();
+        return;
+      }
       if (elapsed && active && !readyNow) {
         readyNow = true;
         setReady(true);
@@ -63,6 +80,7 @@ export function useDecisionGuard(): boolean {
     window.addEventListener("focus", start);
     window.addEventListener("blur", disarm);
     document.addEventListener("pointermove", onGesture, true);
+    document.addEventListener("pointerdown", onGesture, true);
     document.addEventListener("keydown", onGesture, true);
     start();
 
@@ -72,6 +90,7 @@ export function useDecisionGuard(): boolean {
       window.removeEventListener("focus", start);
       window.removeEventListener("blur", disarm);
       document.removeEventListener("pointermove", onGesture, true);
+      document.removeEventListener("pointerdown", onGesture, true);
       document.removeEventListener("keydown", onGesture, true);
     };
   }, []);
