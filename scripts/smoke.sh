@@ -7,7 +7,7 @@
 # binary from an empty temporary directory on a port of its own, waits for the
 # database to be ready, uploads one JUnit Report, waits for the processor and
 # then checks every surface the binary carries: the read API, the dashboard (when
-# the build embedded one), the API docs, the MCP tools, and the healthcheck
+# the build embedded one), the API docs, an MCP client's sign-in and tools, and the healthcheck
 # subcommand. It ends by proving the shipped default token is refused.
 #
 # Bash, curl and the usual POSIX tools only, so it runs on Linux, macOS and Git
@@ -18,6 +18,10 @@ set -euo pipefail
 TOKEN="smoke-token"
 PROTOCOL_VERSION="2026-07-28"
 MCP_TOOLS=12
+# A PKCE verifier and its S256 challenge, for the MCP sign-in.
+VERIFIER="flakeradar-test-verifier-0123456789-0123456789"
+CHALLENGE="6Gli1VkwjLiUaSDhicPVqSpqdTfIwMRVm7odKw-gsBc"
+REDIRECT="http://127.0.0.1:33418/callback"
 
 fail() {
   printf 'smoke: FAIL: %s\n' "$*" >&2
@@ -68,6 +72,8 @@ trap cleanup EXIT
 # 1. Run the binary from an empty directory, so no .env and no stray file is read.
 port=$((20000 + (RANDOM % 20000)))
 base_url="http://127.0.0.1:$port"
+# MCP sign-in needs a public URL, and accepts http on localhost only.
+public_url="http://localhost:$port"
 note "starting $binary on $base_url"
 # Started from the temporary directory, in this shell, so `wait` sees it as a
 # child and its exit status is the one the shutdown check reads.
@@ -76,6 +82,7 @@ FLAKERADAR_DATABASE_URL="$database_url" \
   FLAKERADAR_API_TOKEN="$TOKEN" \
   FLAKERADAR_HOST=127.0.0.1 \
   FLAKERADAR_PORT="$port" \
+  FLAKERADAR_PUBLIC_URL="$public_url" \
   "$binary" >"$log" 2>&1 &
 pid=$!
 popd >/dev/null
@@ -177,12 +184,49 @@ openapi_code="$(curl -sS --max-time 10 -o "$workdir/openapi.json" -w '%{http_cod
 grep -q '"openapi"' "$workdir/openapi.json" || died "/openapi.json is not an OpenAPI document"
 note "/docs and /openapi.json are served"
 
-# 8. MCP answers tools/list over its bearer token.
+# 8. A User approves an MCP client, which then lists the tools. The User's name is
+#    unique to this run, so a database used before still works.
+username="smoke-$port-$$"
+password="smoke-$RANDOM$RANDOM-Aa1!"
+printf '%s\n' "$password" | FLAKERADAR_DATABASE_URL="$database_url" \
+  "$binary" admin create "$username" >"$workdir/admin.log" 2>&1 \
+  || died "flakeradar admin create failed: $(cat "$workdir/admin.log")"
+
+# The text value of the field `$1` in the JSON on stdin.
+json_text() {
+  sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"
+}
+
+registration="$(fetch -X POST "$base_url/oauth/register" \
+  -H "Content-Type: application/json" \
+  -d "{\"client_name\":\"smoke\",\"redirect_uris\":[\"$REDIRECT\"]}")"
+client_id="$(printf '%s' "$registration" | json_text client_id)"
+[ -n "$client_id" ] || died "registration answered no client_id"
+fetch -X POST "$base_url/api/auth/login" -c "$workdir/cookies" \
+  -H "Content-Type: application/json" \
+  -d "{\"username\":\"$username\",\"password\":\"$password\"}" >/dev/null
+shown="$(fetch -b "$workdir/cookies" \
+  "$base_url/api/oauth/authorize?response_type=code&client_id=$client_id&redirect_uri=$REDIRECT&code_challenge=$CHALLENGE&code_challenge_method=S256")"
+request_id="$(printf '%s' "$shown" | json_text request_id)"
+[ -n "$request_id" ] || died "the authorization request was not accepted: $shown"
+decided="$(fetch -X POST "$base_url/api/oauth/authorize" -b "$workdir/cookies" \
+  -H "Origin: $public_url" -H "Content-Type: application/json" \
+  -d "{\"request_id\":\"$request_id\",\"decision\":\"approve\",\"read_only\":true}")"
+code="$(printf '%s' "$decided" | sed -n 's/.*[?&]code=\([A-Za-z0-9_-]*\).*/\1/p')"
+[ -n "$code" ] || died "the approval answered no code"
+issued="$(fetch -X POST "$base_url/oauth/token" \
+  --data-urlencode "grant_type=authorization_code" --data-urlencode "code=$code" \
+  --data-urlencode "client_id=$client_id" --data-urlencode "redirect_uri=$REDIRECT" \
+  --data-urlencode "code_verifier=$VERIFIER")"
+access_token="$(printf '%s' "$issued" | json_text access_token)"
+[ -n "$access_token" ] || died "the code exchange answered no access token"
+note "an MCP client signed in"
+
 cat >"$workdir/tools-list.json" <<EOF
 {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"$PROTOCOL_VERSION","io.modelcontextprotocol/clientCapabilities":{}}}}
 EOF
 tools="$(curl --fail-with-body -sS --max-time 15 -X POST "$base_url/mcp/" \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer $access_token" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "MCP-Protocol-Version: $PROTOCOL_VERSION" \
