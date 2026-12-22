@@ -20,6 +20,7 @@ function aUser(overrides: Partial<AdminUser> = {}): AdminUser {
     repos: ["acme/web"],
     must_change_password: false,
     totp_enabled: false,
+    second_factor_blocked: false,
     disabled_at: null,
     created_at: "2026-07-01T00:00:00Z",
     created_by_name: "ada",
@@ -268,6 +269,23 @@ describe("UsersPage", () => {
     const dialog = screen.getByRole("dialog", { name: "Reset 2FA for bob" });
     await user.click(within(dialog).getByRole("button", { name: "Reset 2FA" }));
     await vi.waitFor(() => expect(posts).toContain("/api/admin/users/2/totp/reset"));
+  });
+
+  it("says a user's codes are blocked and offers the 2FA reset", async () => {
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [aUser({ totp_enabled: true, second_factor_blocked: true })],
+            total: 1,
+          }),
+      ],
+    ]);
+    renderPage();
+    await screen.findByText("bob");
+    expect(screen.getByText(/codes blocked/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reset 2FA" })).toBeInTheDocument();
   });
 
   it("an admin user is editable and can be demoted", async () => {

@@ -17,6 +17,8 @@ export interface AdminUser {
   repos: string[];
   must_change_password: boolean;
   totp_enabled: boolean;
+  /** Wrong codes blocked further ones; a recovery code or a 2FA reset signs in. */
+  second_factor_blocked: boolean;
   disabled_at: string | null;
   created_at: string;
   /** The primary spelling; `created_by` covers a server that omits the suffix. */

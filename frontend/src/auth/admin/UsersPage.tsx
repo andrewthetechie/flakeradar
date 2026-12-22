@@ -143,7 +143,14 @@ export function UsersPage() {
                         <span className="text-muted">active</span>
                       )}
                     </td>
-                    <td className="px-4 py-1.5">{user.totp_enabled ? "on" : "—"}</td>
+                    <td className="px-4 py-1.5">
+                      {user.totp_enabled ? "on" : "—"}
+                      {user.second_factor_blocked && (
+                        <div className="text-[11px] text-critical">
+                          codes blocked: too many wrong ones. Reset 2FA to lift it.
+                        </div>
+                      )}
+                    </td>
                     <td className="px-4 py-1.5 whitespace-nowrap">
                       {user.last_login_at ? formatWhen(user.last_login_at) : "never"}
                     </td>
@@ -174,7 +181,7 @@ export function UsersPage() {
                         <button type="button" className="btn" onClick={() => setResetting(user)}>
                           Set password
                         </button>
-                        {user.totp_enabled && (
+                        {(user.totp_enabled || user.second_factor_blocked) && (
                           <button
                             type="button"
                             className="btn"
