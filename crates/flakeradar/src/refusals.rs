@@ -17,7 +17,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -55,6 +55,13 @@ const OTHER_SOURCES: &str = "other";
 /// reason. A site is often given a whole /48, which holds 65,536 of them, so the
 /// rest share one entry.
 const NETWORK_SOURCES: usize = 8;
+
+/// Repo names one Caller, action and reason may separate in a window.
+///
+/// A client chooses the Repo it names, so after this many names the Repo leaves
+/// the key and the rest share one entry. Raising it lets one Caller write more
+/// entries per minute; lowering it merges Repos sooner.
+const REPO_SOURCES: usize = 8;
 
 /// Lookups and entries one process may queue for its background worker.
 ///
@@ -95,6 +102,21 @@ struct Key {
     caller: Option<Actor>,
 }
 
+/// The identity of one Caller, action and reason for the Repo-name limit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RepoKey {
+    action: &'static str,
+    reason: &'static str,
+    caller: Option<Actor>,
+}
+
+/// The Repo names one [`RepoKey`] has named in its window.
+#[derive(Debug)]
+struct RepoWindow {
+    opened: DateTime<FixedOffset>,
+    names: BTreeSet<String>,
+}
+
 #[derive(Debug)]
 struct Window {
     opened: DateTime<FixedOffset>,
@@ -131,6 +153,8 @@ struct State {
     settled: BTreeMap<i64, i64>,
     /// Counts of entry-less windows that expired, by the key they belong to.
     carried: BTreeMap<Key, i64>,
+    /// Repo names each Caller, action and reason has named this window.
+    repos: BTreeMap<RepoKey, RepoWindow>,
 }
 
 impl State {
@@ -173,6 +197,7 @@ impl State {
             windows,
             settled,
             carried,
+            repos,
         } = self;
         windows.retain(|key, window| {
             let live = now - window.opened < WINDOW;
@@ -181,6 +206,39 @@ impl State {
             }
             live
         });
+        repos.retain(|_, window| now - window.opened < WINDOW);
+    }
+
+    /// Whether `repo` stays in its key, recording it for the window.
+    fn keep_repo(
+        &mut self,
+        action: &'static str,
+        reason: &'static str,
+        caller: Option<&Actor>,
+        repo: &str,
+        now: DateTime<FixedOffset>,
+    ) -> bool {
+        let key = RepoKey {
+            action,
+            reason,
+            caller: caller.cloned(),
+        };
+        if let Some(window) = self.repos.get_mut(&key) {
+            if window.names.len() < REPO_SOURCES || window.names.contains(repo) {
+                let _ = window.names.insert(repo.to_owned());
+                return true;
+            }
+            return false;
+        }
+        if self.repos.len() >= CAPACITY
+            && let Some(oldest) = self.repos.keys().next().cloned()
+        {
+            let _ = self.repos.remove(&oldest);
+        }
+        let mut names = BTreeSet::new();
+        let _ = names.insert(repo.to_owned());
+        let _ = self.repos.insert(key, RepoWindow { opened: now, names });
+        true
     }
 }
 
@@ -252,6 +310,11 @@ impl RefusalLimit {
         let mut state = self.state();
         // An expired window is absent for every rule below, including the /48.
         state.evict(now);
+        if let Some(repo) = repo
+            && !state.keep_repo(action, reason, key.caller.as_ref(), repo, now)
+        {
+            key.repo = None;
+        }
         if !state.windows.contains_key(&key)
             && let Some(network) = &network
         {
@@ -280,6 +343,7 @@ impl RefusalLimit {
                         windows,
                         settled,
                         carried,
+                        ..
                     } = &mut *state;
                     if let Some((victim_key, mut window)) = windows.remove_entry(&victim) {
                         State::drop_window(settled, carried, victim_key, &mut window);
@@ -472,7 +536,7 @@ fn nobody() -> Caller {
         id: None,
         name: String::new(),
         access: AccessLevel::Read,
-        scope: Scope::Repos(std::collections::BTreeSet::new()),
+        scope: Scope::Repos(BTreeSet::new()),
         client_name: None,
         secret_id: None,
     }

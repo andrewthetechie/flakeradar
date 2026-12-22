@@ -1114,6 +1114,104 @@ async fn a_failed_synchronous_write_admits_the_next_refusal_and_keeps_its_count(
     .await;
 }
 
+async fn count_and_total(db: &TestDb, filter: &str) -> (i64, i64) {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS entries, \
+                 coalesce(sum(1 + (detail->>'suppressed')::bigint), 0)::bigint AS total \
+                 FROM audit_events WHERE {filter}"
+            ),
+        ))
+        .await
+        .expect("the count runs")
+        .expect("one row");
+    (
+        row.try_get("", "entries").expect("an entry count"),
+        row.try_get("", "total").expect("a total"),
+    )
+}
+
+async fn flood_uploads(app: &Router, token: &str) {
+    let mut tasks = JoinSet::new();
+    for worker in 0..15 {
+        let app = app.clone();
+        let token = token.to_owned();
+        let _ = tasks.spawn(async move {
+            for offset in 0..100 {
+                let n = worker * 100 + offset;
+                let reply = send_from(
+                    &app,
+                    Method::POST,
+                    &format!("/api/ingest?repo=acme/flood-{n}&commit_sha=abc&project=default"),
+                    &[("x-api-key", &token), ("x-forwarded-for", "192.0.2.30")],
+                    None,
+                    "127.0.0.1:4000",
+                )
+                .await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "the upload is refused");
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("the request task runs");
+    }
+}
+
+#[tokio::test]
+async fn a_flood_of_repo_names_writes_at_most_nine_entries() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let reader = sign_in(&db, AccessLevel::Read, Some(&[]));
+    flood_uploads(&app, &reader.token).await;
+    flush_live_audit(&app, &db).await;
+    let filter = "action = 'report.upload' AND outcome = 'denied' AND caller_kind = 'api_token'";
+    let (entries, total) = count_and_total(&db, filter).await;
+    assert!(entries <= 9, "{entries} entries for 1500 Repo names");
+    assert_eq!(total, 1500, "every refusal is counted once");
+}
+
+#[tokio::test]
+async fn a_flood_of_repo_names_writes_at_most_nine_entries_when_memory_is_full() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let mut tasks = JoinSet::new();
+    for worker in 0..20 {
+        let app = app.clone();
+        let _ = tasks.spawn(async move {
+            for offset in 0..52 {
+                let n = worker * 52 + offset;
+                let reply = send_from(
+                    &app,
+                    Method::GET,
+                    "/api/repos",
+                    &[
+                        ("x-api-key", "flkr_unknown"),
+                        ("x-forwarded-for", &format!("10.1.{}.{}", n / 256, n % 256)),
+                    ],
+                    None,
+                    "127.0.0.1:4000",
+                )
+                .await;
+                assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("the request task runs");
+    }
+
+    let reader = sign_in(&db, AccessLevel::Read, Some(&[]));
+    flood_uploads(&app, &reader.token).await;
+    flush_live_audit(&app, &db).await;
+    let filter = "action = 'report.upload' AND outcome = 'denied' AND caller_kind = 'api_token'";
+    let (entries, total) = count_and_total(&db, filter).await;
+    assert!(entries <= 9, "{entries} entries with the memory full");
+    assert_eq!(total, 1500, "every refusal is counted once");
+}
+
 async fn revoked_token(db: &TestDb, name: &str) -> (i64, String) {
     let created = db_auth::create_token(
         db.connection(),

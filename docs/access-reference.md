@@ -175,13 +175,13 @@ A refused credential writes an entry with outcome `denied`. On the REST API, the
 - `foreign_origin`
 - `password_change_required`
 
-A refused action on a resolved Caller uses the action's own name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo.
+A refused action on a resolved Caller uses the action's own name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo. After 8 Repos for one Caller, action and reason in a window, the Repo leaves the key and the rest share one entry.
 
 A by-id read or write outside the Scope uses the same limit and writes `denied` with the action (`read.tests`, `read.jobs`, `read.reports`, `read.mcp`, or the write action), the Repo, the target id, and `detail.reason` `outside_scope`. The handler answers before the Repo lookup and the entry, so an existing id outside the Scope and a missing id answer alike.
 
 On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not record a request without a credential or with an expired MCP access token. An entry for a revoked or expired API token names the token.
 
-The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
+The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 8 Repos for one Caller, action and reason, the other Repos share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
 
 `detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next such entry, or when an admin lists or exports the Audit log, in one statement. Each process counts alone; an abrupt stop loses counts that are not yet written. Shutdown drains queued denials and writes pending counts before closing the pool. The background path drops work when it is full and counts the dropped work as suppressed.
 
