@@ -51,7 +51,9 @@ deleting the user all end the sign-in. A client also has to sign in again after
 30 days without use, or after `FLAKERADAR_PUBLIC_URL` changes.
 
 The [Audit log](configuration.md) records each approval and disconnection, and
-names the client on everything it does.
+names the client on everything it does. When a password change or reset, a
+disable or a delete ends sign-ins, that entry says how many in
+`mcp_grants_ended`.
 
 ## Connect an MCP client
 
