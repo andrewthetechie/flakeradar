@@ -1212,6 +1212,44 @@ async fn a_flood_of_repo_names_writes_at_most_nine_entries_when_memory_is_full()
     assert_eq!(total, 1500, "every refusal is counted once");
 }
 
+#[tokio::test]
+async fn a_dropped_request_still_leaves_its_refusal_entry() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let request = request_from(
+        Method::GET,
+        "/api/repos",
+        &[
+            ("x-api-key", "flkr_unknown"),
+            ("x-forwarded-for", "192.0.2.85"),
+        ],
+        None,
+        "127.0.0.1:4000",
+    );
+    let sender = app.clone();
+    let task = tokio::spawn(async move {
+        let _ = send(&sender, request).await;
+    });
+    wait_for_locked_query(&db, "the refusal write waits on the Audit log").await;
+    task.abort();
+    let _ = task.await;
+    lock.rollback().await.expect("unlocked");
+
+    let entry = "audit_events WHERE action = 'auth.refused' AND outcome = 'denied' \
+                 AND detail->>'reason' = 'invalid_token' AND ip = '192.0.2.85'";
+    let db_ref = &db;
+    wait_until(
+        "the dropped request still leaves one entry",
+        || async move { count(db_ref, entry).await == 1 },
+    )
+    .await;
+}
+
 async fn revoked_token(db: &TestDb, name: &str) -> (i64, String) {
     let created = db_auth::create_token(
         db.connection(),

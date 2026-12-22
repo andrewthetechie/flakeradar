@@ -27,6 +27,7 @@ use flakeradar_db::DbError;
 use flakeradar_db::audit::{self, AuditRecord, Target};
 use sea_orm::DatabaseConnection;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::app::AppState;
@@ -76,6 +77,13 @@ const BACKGROUND_QUEUE: usize = 32;
 /// window. Raising it multiplies the work a key can ask of the database in a
 /// minute; lowering it lets fewer missing ids hide an existing one.
 const MAX_LOOKUPS: usize = BACKGROUND_QUEUE + 1;
+
+/// Refusal entries one process may be writing at once.
+///
+/// Each synchronous refusal writes in its own task so a client that hangs up
+/// cannot cancel the entry. This cap keeps a flood of refusals from spawning
+/// unbounded tasks; work past it counts as suppressed on its window instead.
+const WRITE_TASKS: usize = BACKGROUND_QUEUE;
 
 /// A known Caller's identity in a refusal key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -273,10 +281,21 @@ struct Background {
 }
 
 /// The windows of every source that was refused lately and its background path.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RefusalLimit {
     state: Mutex<State>,
     background: Mutex<Background>,
+    writes: Arc<Semaphore>,
+}
+
+impl Default for RefusalLimit {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            background: Mutex::default(),
+            writes: Arc::new(Semaphore::new(WRITE_TASKS)),
+        }
+    }
 }
 
 impl RefusalLimit {
@@ -571,9 +590,10 @@ pub(crate) async fn record_known(
     repo: Option<&str>,
     target: Option<&str>,
 ) {
+    let refusals = state.shared_refusals();
     record_known_on(
         state.pool(),
-        state.refusals(),
+        &refusals,
         state.clock().now(),
         caller,
         ip,
@@ -591,7 +611,7 @@ pub(crate) async fn record_known(
 )]
 pub(crate) async fn record_known_on(
     pool: &DatabaseConnection,
-    refusals: &RefusalLimit,
+    refusals: &Arc<RefusalLimit>,
     now: DateTime<FixedOffset>,
     caller: &Caller,
     ip: Option<&str>,
@@ -600,7 +620,17 @@ pub(crate) async fn record_known_on(
     target: Option<&str>,
 ) {
     if let Some(ticket) = refusals.admit(action, FORBIDDEN, repo, Some(caller), ip, now, None) {
-        write_on(pool, refusals, ticket, Some(caller), None, repo, target, ip).await;
+        write_spawned(
+            pool.clone(),
+            Arc::clone(refusals),
+            ticket,
+            Some(caller.clone()),
+            None,
+            repo.map(str::to_owned),
+            target.map(str::to_owned),
+            ip.map(str::to_owned),
+        )
+        .await;
     }
 }
 
@@ -628,17 +658,53 @@ pub(crate) async fn write(
     target: Option<&str>,
     ip: Option<&str>,
 ) {
-    write_on(
-        state.pool(),
-        state.refusals(),
+    write_spawned(
+        state.pool().clone(),
+        state.shared_refusals(),
         ticket,
-        caller,
-        client_name,
-        repo,
-        target,
-        ip,
+        caller.cloned(),
+        client_name.map(str::to_owned),
+        repo.map(str::to_owned),
+        target.map(str::to_owned),
+        ip.map(str::to_owned),
     )
     .await;
+}
+
+/// Writes `ticket` in a bounded spawned task so a hang-up cannot cancel it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an entry names its pool, limit, ticket, Caller, client, Repo, target and address"
+)]
+async fn write_spawned(
+    pool: DatabaseConnection,
+    refusals: Arc<RefusalLimit>,
+    ticket: Ticket,
+    caller: Option<Caller>,
+    client_name: Option<String>,
+    repo: Option<String>,
+    target: Option<String>,
+    ip: Option<String>,
+) {
+    let Ok(permit) = Arc::clone(&refusals.writes).try_acquire_owned() else {
+        refusals.abandon(&ticket);
+        return;
+    };
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        write_on(
+            &pool,
+            &refusals,
+            ticket,
+            caller.as_ref(),
+            client_name.as_deref(),
+            repo.as_deref(),
+            target.as_deref(),
+            ip.as_deref(),
+        )
+        .await;
+    });
+    let _ = task.await;
 }
 
 /// [`write()`] over the pool and limit a background task owns.
