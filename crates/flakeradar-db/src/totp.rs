@@ -504,3 +504,24 @@ pub async fn reset(
     transaction.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Confirmation;
+
+    #[test]
+    fn a_confirmation_never_shows_the_session_secret_or_the_code_hashes() {
+        let hashes = ["recovery-hash".to_owned()];
+        let shown = format!(
+            "{:?}",
+            Confirmation {
+                step: 7,
+                code_hashes: &hashes,
+                keep_secret: "session-secret",
+            }
+        );
+        assert!(shown.contains("step: 7"), "{shown}");
+        assert!(!shown.contains("session-secret"), "{shown}");
+        assert!(!shown.contains("recovery-hash"), "{shown}");
+    }
+}

@@ -97,19 +97,6 @@ pub async fn record_returning_id(
     get(&row, "id")
 }
 
-/// Adds `count` to the refusals an entry stands for besides its own.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when the update fails.
-pub async fn add_suppressed(
-    db: &impl ConnectionTrait,
-    entry: i64,
-    count: i64,
-) -> Result<(), DbError> {
-    add_suppressed_many(db, &[(entry, count)]).await
-}
-
 /// Adds each entry's count to its suppressed total in one statement.
 ///
 /// # Errors
