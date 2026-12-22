@@ -5,14 +5,13 @@
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use flakeradar_db::auth::resolve_session;
 use serde_json::json;
 
 use crate::app::AppState;
-use crate::caller::session_cookie;
+use crate::caller::{has_bearer_authorization, session_cookie};
 use crate::error::ApiError;
 use crate::middleware::API_KEY_HEADER;
 
@@ -34,7 +33,7 @@ fn allowed(path: &str) -> bool {
 pub async fn enforce(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     if !allowed(request.uri().path())
-        && !headers.contains_key(AUTHORIZATION)
+        && !has_bearer_authorization(headers)
         && !headers.contains_key(API_KEY_HEADER)
         && let Some(secret) = session_cookie(headers, state.settings())
     {

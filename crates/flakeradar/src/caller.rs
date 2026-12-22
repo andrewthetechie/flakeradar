@@ -189,7 +189,11 @@ pub async fn resolve_request(
         .map(|value| value.to_str().map(str::to_owned));
     let cookie = session_cookie(headers, state.settings());
 
-    let token_presented = api_key.is_some() || authorization.is_some();
+    let bearer_presented = authorization.as_ref().is_some_and(|value| match value {
+        Ok(text) => bearer_scheme(text),
+        Err(_) => true,
+    });
+    let token_presented = api_key.is_some() || bearer_presented;
     if token_presented {
         let raw = match (&api_key, &authorization) {
             (Some(Ok(value)), _) if !value.is_empty() => value.clone(),
@@ -262,6 +266,20 @@ fn internal(error: &impl std::fmt::Display) -> ApiError {
         "resolving the Caller failed",
     );
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+}
+
+/// Whether an `Authorization` header names the Bearer scheme.
+pub(crate) fn bearer_scheme(value: &str) -> bool {
+    let scheme = value.split_once(' ').map_or(value, |(scheme, _)| scheme);
+    scheme.eq_ignore_ascii_case("bearer")
+}
+
+/// Whether a request carries an `Authorization: Bearer …` header.
+pub(crate) fn has_bearer_authorization(headers: &HeaderMap) -> bool {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(bearer_scheme)
 }
 
 /// The credentials of an `Authorization: Bearer …` header.

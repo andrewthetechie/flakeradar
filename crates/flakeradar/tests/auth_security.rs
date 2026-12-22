@@ -620,3 +620,102 @@ async fn rotating_with_no_overlap_ends_every_earlier_secret() {
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
 }
+
+#[tokio::test]
+async fn a_session_cookie_works_behind_a_basic_auth_proxy_but_a_wrong_bearer_fails() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = seed_user(&db, "ada", AccessLevel::Read, true, &[]).await;
+    let session = cookie(&db, user.id).await;
+    let app = app_at(&db);
+
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[
+            ("cookie", session.as_str()),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "non-Bearer schemes are ignored: {}",
+        reply.text()
+    );
+
+    for scheme in ["Basic dXNlcjpwYXNz", "Digest username=\"ada\"", "Basic"] {
+        let reply = send_json(
+            &app,
+            Method::GET,
+            "/api/repos",
+            &[("cookie", session.as_str()), ("authorization", scheme)],
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{scheme}");
+    }
+
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[
+            ("cookie", session.as_str()),
+            ("authorization", "Bearer wrong-token"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNAUTHORIZED,
+        "a wrong Bearer still fails: {}",
+        reply.text()
+    );
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[("cookie", session.as_str()), ("authorization", "Bearer")],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+
+    // A non-Bearer Authorization header must not turn a cookie request into a
+    // token request and skip the forced-password-change gate.
+    let forced = db_auth::create_user(
+        db.connection(),
+        &NewUser {
+            username: "forced".to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            must_change_password: true,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the forced User is created");
+    let forced_cookie = cookie(&db, forced.id).await;
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/tests",
+        &[
+            ("cookie", forced_cookie.as_str()),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "password_change_required");
+}
