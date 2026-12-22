@@ -171,6 +171,58 @@ impl Drop for TestDb {
     }
 }
 
+/// Runs `run` against `url` on a thread and runtime of its own.
+///
+/// For synchronous code that needs the database, such as a stub's
+/// `Respond::respond`. The connection is this call's own and is closed before it
+/// returns, so the call completes whatever the calling thread's runtime is doing
+/// and however many of the test's pool connections are in use.
+///
+/// # Errors
+///
+/// Returns [`TestError`] when the thread or its runtime cannot be created, the
+/// pool cannot be opened, `run` fails, or the pool cannot be closed.
+///
+/// # Panics
+///
+/// A panic inside `run` is resumed on the calling thread.
+pub fn block_on_db<T, F, Fut>(url: &str, run: F) -> Result<T, TestError>
+where
+    F: FnOnce(DatabaseConnection) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, TestError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let url = url.to_owned();
+    // A socket and a timer progress only while the runtime that created them is
+    // driven. The caller blocks its own runtime here, so a connection opened on
+    // that runtime would never finish connecting, nor time out.
+    let worker = std::thread::Builder::new()
+        .name("test-db".to_owned())
+        .spawn(move || {
+            let runtime = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    TestError::Fixture(format!(
+                        "the database thread's runtime did not build: {error}"
+                    ))
+                })?;
+            runtime.block_on(async move {
+                let db = connect(&url, 1).await?;
+                let outcome = run(db.clone()).await;
+                let closed = db.close().await.map_err(TestError::from);
+                let value = outcome?;
+                closed.map(|()| value)
+            })
+        })
+        .map_err(|error| {
+            TestError::Fixture(format!("the database thread did not start: {error}"))
+        })?;
+    worker
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
 /// Creates the template database, with the baseline schema migrated into it.
 ///
 /// # Errors

@@ -17,8 +17,9 @@ use axum::Router;
 use axum::http::{Method, StatusCode};
 use flakeradar::{app::AppState, app::build_app, github::Api};
 use flakeradar_test_support::{
-    CapturedLog, Reply, TestDb, get, make_execution, make_job, make_job_execution, make_pipeline,
-    make_project, make_report, make_run, make_test_case, request, request_with_headers, settings,
+    CapturedLog, Reply, TestDb, block_on_db, get, make_execution, make_job, make_job_execution,
+    make_pipeline, make_project, make_report, make_run, make_test_case, request,
+    request_with_headers, settings,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -796,35 +797,6 @@ async fn any_other_database_error_is_a_500() {
     }
 }
 
-/// Drives one future to completion on the current thread.
-///
-/// A stub's `Respond::respond` is synchronous, so a mid-request database read
-/// has to drive its query here. sqlx runs each connection's socket on its own
-/// thread, so this thread can block without the reactor it is holding.
-fn block_on<F: Future>(future: F) -> F::Output {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    /// Wakes the thread that parked on one pending poll.
-    struct Unpark(std::thread::Thread);
-
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let mut future = pin!(future);
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
-        }
-        std::thread::park();
-    }
-}
-
 #[tokio::test]
 async fn the_issues_close_only_after_the_commit() {
     use std::sync::Mutex;
@@ -834,21 +806,22 @@ async fn the_issues_close_only_after_the_commit() {
     seed_filed_issues(&db).await;
     let visible = Arc::new(Mutex::new(Vec::<i64>::new()));
     let seen = Arc::clone(&visible);
-    let connection = db.connection().clone();
+    let url = db.url().to_owned();
     Mock::given(method("POST"))
         .respond_with(move |_request: &wiremock::Request| {
-            let connection = connection.clone();
-            let count = block_on(async move {
-                let row = connection
+            // The stub's runtime is parked while this runs, so the read goes
+            // through a connection of its own, never the test's pool.
+            let count = block_on_db(&url, |db| async move {
+                let row = db
                     .query_one_raw(Statement::from_string(
                         DbBackend::Postgres,
                         "SELECT count(*) AS value FROM repos",
                     ))
-                    .await
-                    .expect("the count reads")
+                    .await?
                     .expect("a count query answers one row");
-                row.try_get::<i64>("", "value").expect("a count")
-            });
+                Ok(row.try_get::<i64>("", "value").expect("a count"))
+            })
+            .expect("the count reads");
             seen.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(count);

@@ -63,12 +63,12 @@ async fn the_note_step_skips_the_link_this_same_pass_filed(kind: EntityKind) {
     let obj = note_row(&db, kind, "acme/app", "fresh", None, 2).await;
     let table = link_table(kind);
     let server = MockServer::start().await;
-    let connection = db.connection().clone();
+    let url = db.url().to_owned();
     Mock::given(any())
         .respond_with(move |request: &Request| {
             if request.url.path() == "/repos/acme/app/issues" {
                 stage_mid_request(
-                    &connection,
+                    &url,
                     format!("UPDATE {table} SET clean_streak = 3 WHERE id = {obj}"),
                 );
             }
