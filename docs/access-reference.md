@@ -156,7 +156,11 @@ Common actions:
 - MCP sign-in uses the value as the OAuth issuer. It must be an `https://` URL, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`, with no path, query, fragment, or user information. Without a usable value, the OAuth endpoints answer `404` and `/mcp/` refuses every request.
 - After a change of `FLAKERADAR_PUBLIC_URL`, an MCP client must sign in again.
 
-`FLAKERADAR_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDR ranges. A forwarded address in `X-Forwarded-For` counts only when the peer is in this list. Without the right list, every request looks like it came from the proxy, so all clients share one login limit and one Audit log `ip`.
+Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies lack `Secure` and the `__Host-` name. The captcha stays off, and MCP sign-in answers `404`. Set the variable to the public HTTPS origin.
+
+`FLAKERADAR_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDR ranges. A forwarded address in `X-Forwarded-For` counts only when the peer is in this list. In Docker Compose with the proxy on the host, the server sees the Compose bridge gateway as the peer. On a host with only Docker's default bridge network that gateway is `172.18.0.1`. Confirm the value with `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
+
+When `FLAKERADAR_TRUSTED_PROXIES` is missing or names the wrong peer, the server ignores `X-Forwarded-For` and treats every client as the proxy. All clients then share one login limit and one Audit log `ip`. Repeated failures from one client can then make every sign-in answer `429` or ask for a captcha. A list that names a client address also makes the server trust that client's `X-Forwarded-For`.
 
 `FLAKERADAR_OAUTH_CLIENT_METADATA` controls whether the server downloads a Client ID Metadata Document for an MCP client whose `client_id` is an `https://` URL. The default is true. With false, the server refuses such a client, and the client must register dynamically instead.
 

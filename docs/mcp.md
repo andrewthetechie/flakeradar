@@ -164,8 +164,10 @@ these conditions:
   only refused.
 - The client chooses the name on the approval page. Check the redirect address
   too.
-- Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES`, or all clients share
-  one registration limit.
+- Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES` to the proxy peer.
+  With Docker Compose on the host, use the Compose bridge gateway: `172.18.0.1`
+  on a host with only the default Docker network. Without the right value, all
+  clients share one registration limit and one Audit log `ip`.
 
 ## Tools
 

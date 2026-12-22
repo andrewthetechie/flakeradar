@@ -18,8 +18,8 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. Session cookies are `Secure` on an `https://` value. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
-| `TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDR ranges of proxies in front of FlakeRadar. The server reads `X-Forwarded-For` only from a peer in this list. The client address feeds the Audit log `ip` field and the login rate limits. See [Login protection and limits](access-reference.md#login-protection-and-limits). |
+| `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. Session cookies are `Secure` on an `https://` value and use the `__Host-` name. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. Behind an HTTPS proxy, an unset value leaves cookies without `Secure`, turns off the captcha and makes MCP sign-in answer `404`. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
+| `TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDR ranges of proxies in front of FlakeRadar. The server reads `X-Forwarded-For` only from a peer in this list. The client address feeds the Audit log `ip` field and the login rate limits. For Docker Compose with the proxy on the host, use the Compose bridge gateway: `172.18.0.1` on a host with only the default Docker network. A missing or wrong value makes every client share one login limit and one Audit log `ip`. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
 | `TOTP_KEY` / `TOTP_KEY_FILE` | empty | The key that encrypts authenticator secrets: 32 bytes in base64, from `openssl rand -base64 32`, or a file that holds that key. Without one, Users are not offered two-factor authentication. Setting both the variable and its `_FILE` form stops start-up. |
 | `TOTP_KEY_PREVIOUS` / `TOTP_KEY_PREVIOUS_FILE` | empty | The old TOTP key during a key change. At start-up, FlakeRadar decrypts each stored secret with this key when the current key did not seal it. It encrypts that secret again under the current key. Setting both the variable and its `_FILE` form stops start-up. See [Two-factor authentication](access-reference.md#two-factor-authentication). |
 | `OAUTH_CLIENT_METADATA` | `true` | Allow an MCP client to identify itself with a Client ID Metadata Document at its `https://` `client_id`. `false` disables the outbound document fetch, and such clients must register dynamically. |
@@ -106,8 +106,9 @@ queue is full it answers `503` with `Retry-After`. Captcha challenges have the
 same bound.
 
 The other limits are held in memory in each process and start empty after a
-restart. Behind a reverse proxy, set `TRUSTED_PROXIES`, or all users share one
-address limit.
+restart. Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES` to the proxy
+peer, or all users share one address limit. One client can then make every
+sign-in answer `429` or ask for a captcha.
 
 ## Logs
 

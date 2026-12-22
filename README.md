@@ -87,7 +87,7 @@ with write access on `/admin/tokens`. Load demo data with the token secret
 (Python and `httpx` needed):
 
 ```bash
-python samples/simulate_ci.py http://localhost:8000 "<the token secret>"
+FLAKERADAR_TOKEN="<the token secret>" python samples/simulate_ci.py http://localhost:8000
 ```
 
 Then open `http://localhost:8000/?repo=demo/shop`.
