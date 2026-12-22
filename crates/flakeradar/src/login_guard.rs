@@ -287,7 +287,20 @@ impl LoginGuard {
 mod tests {
     use chrono::DateTime;
 
-    use super::{Limit, LoginGuard, NETWORK_BURST, Route};
+    use super::{FAILURE_MEMORY, Key, Limit, LoginGuard, NETWORK_BURST, Route};
+
+    #[test]
+    fn old_failures_are_forgotten() {
+        let guard = LoginGuard::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        for _ in 0..3 {
+            guard.fail(Key::Username("ada"), now);
+        }
+        assert!(guard.suspicious(Key::Username("ada"), now));
+        let later = now + FAILURE_MEMORY;
+        guard.fail(Key::Username("ada"), later);
+        assert!(!guard.suspicious(Key::Username("ada"), later));
+    }
 
     #[test]
     fn many_ipv6_subnets_of_one_48_share_a_coarser_limit() {

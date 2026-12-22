@@ -139,3 +139,55 @@ impl Captcha {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use altcha::{Payload, SolveChallengeOptions, solve_challenge};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use chrono::{DateTime, FixedOffset};
+
+    use super::{Captcha, PAYLOAD_MAX, REMEMBERED_MAX};
+
+    fn now() -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant")
+    }
+
+    fn solved(captcha: &Captcha) -> Payload {
+        let challenge = captcha.challenge(now()).expect("a challenge");
+        let solution = solve_challenge(SolveChallengeOptions::new(&challenge))
+            .expect("solvable")
+            .expect("solved in time");
+        Payload {
+            challenge,
+            solution,
+        }
+    }
+
+    fn encoded(payload: &Payload) -> String {
+        STANDARD.encode(serde_json::to_vec(payload).expect("it serializes"))
+    }
+
+    #[test]
+    fn an_oversized_or_wrong_solution_is_refused() {
+        let captcha = Captcha::with_work(10, 30);
+        assert!(!captcha.accept(&"a".repeat(PAYLOAD_MAX + 1), now()));
+        let mut wrong = solved(&captcha);
+        wrong.solution.derived_key = "00".repeat(32);
+        assert!(!captcha.accept(&encoded(&wrong), now()));
+    }
+
+    #[test]
+    fn a_full_memory_refuses_until_entries_expire() {
+        let captcha = Captcha::with_work(10, 30);
+        let fill = |until: i64| {
+            let mut used = captcha.used.lock().expect("the lock");
+            used.clear();
+            used.extend((0..REMEMBERED_MAX).map(|n| (n.to_string(), until)));
+        };
+        fill(now().timestamp() + 60);
+        assert!(!captcha.accept(&encoded(&solved(&captcha)), now()));
+        fill(now().timestamp() - 1);
+        assert!(captcha.accept(&encoded(&solved(&captcha)), now()));
+    }
+}

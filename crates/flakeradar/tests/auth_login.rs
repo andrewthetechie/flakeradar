@@ -21,7 +21,10 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar::login_guard::Key;
+use flakeradar::routes::account::{CodeBody, CurrentPasswordBody, PasswordBody};
+use flakeradar::routes::login::{LoginBody, SecondStepBody};
 use flakeradar::settings::Settings;
+use flakeradar_core::account::LoginOut;
 use flakeradar_core::auth::{AccessLevel, Caller, UserOut};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
@@ -1388,4 +1391,219 @@ fn types_holding_secrets_redact_them_in_debug() {
     assert!(!printed.contains(marker), "{printed}");
     assert!(!printed.contains(&enrollment.secret), "{printed}");
     assert!(!printed.contains("9, 9"), "{printed}");
+}
+
+/// Keeps a subscriber on this test's thread, so the fields of the log lines a
+/// failure writes are evaluated as they are in a running server.
+fn logged() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(tracing_subscriber::fmt().with_test_writer().finish())
+}
+
+#[tokio::test]
+async fn request_bodies_and_the_ticket_answer_never_print_their_secrets() {
+    fn shown<T: serde::de::DeserializeOwned + std::fmt::Debug>(body: Value) -> String {
+        format!("{:?}", serde_json::from_value::<T>(body).expect("a body"))
+    }
+    let secret = "s3cr3t-value";
+    let printed = [
+        shown::<LoginBody>(json!({"username": secret, "password": secret})),
+        shown::<SecondStepBody>(json!({"ticket": secret, "code": secret})),
+        shown::<PasswordBody>(json!({"current_password": secret, "new_password": secret})),
+        shown::<CurrentPasswordBody>(json!({"current_password": secret})),
+        shown::<CodeBody>(json!({"code": secret})),
+        format!(
+            "{:?}",
+            LoginOut::TotpRequired {
+                ticket: secret.to_owned()
+            }
+        ),
+    ];
+    for text in printed {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn account_routes_refuse_a_token_and_each_wrong_step() {
+    let site = site(&[
+        ("FLAKERADAR_TOTP_KEY", KEY_A),
+        ("FLAKERADAR_API_TOKEN", "shared-token"),
+    ])
+    .await;
+    site.user("ada", AccessLevel::Read, false).await;
+
+    let token = Request::builder()
+        .uri("/api/account/sessions")
+        .header("x-api-key", "shared-token")
+        .body(Body::empty())
+        .expect("the request builds");
+    assert_eq!(send(&site.app, token).await.status, StatusCode::FORBIDDEN);
+
+    let cookie = site.signed_in("ada").await;
+    let cookie = Some(cookie.as_str());
+    let long = "x".repeat(70_000);
+    let reply = site.login("ada", &long).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let weak = json!({"current_password": PASSWORD, "new_password": "short"});
+    let reply = site.post("/api/account/password", cookie, weak).await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let reply = site.get("/api/account/activity?offset=-1", cookie).await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let reply = site
+        .send(Method::DELETE, "/api/account/sessions/999999", cookie, None)
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let wrong = json!({"current_password": "wrong-password-1!"});
+    let reply = site.post("/api/account/totp/disable", cookie, wrong).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    let start = json!({"current_password": PASSWORD});
+    let reply = site.post("/api/account/totp/start", cookie, start).await;
+    let secret = text_of(&reply.json(), "secret");
+    let wrong = json!({"code": "x"});
+    let reply = site.post("/api/account/totp/confirm", cookie, wrong).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "wrong code");
+    // Another key cannot open the enrollment the first one sealed.
+    let other = app_over(&site.db, &site.clock, &[("FLAKERADAR_TOTP_KEY", KEY_B)]);
+    let code = json!({"code": site.code(&secret)});
+    let reply = call(
+        &other,
+        Method::POST,
+        "/api/account/totp/confirm",
+        cookie,
+        Some(code.clone()),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+
+    // Two confirmations race; 2FA turns on once.
+    let (first, second) = tokio::join!(
+        site.post("/api/account/totp/confirm", cookie, code.clone()),
+        site.post("/api/account/totp/confirm", cookie, code.clone()),
+    );
+    let mut statuses = [first.status, second.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let reply = site.post("/api/account/totp/confirm", cookie, code).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "already on");
+
+    // Wrong codes run into the account limit.
+    let mut last = StatusCode::OK;
+    for _ in 0..20 {
+        let wrong = json!({"code": "x"});
+        last = site
+            .post("/api/account/totp/confirm", cookie, wrong)
+            .await
+            .status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let wrong = json!({"current_password": "wrong-password-1!"});
+    let reply = site.post("/api/account/totp/disable", cookie, wrong).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn two_password_changes_at_once_change_it_once() {
+    let site = site(&[]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let change = json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD});
+    let (first, second) = tokio::join!(
+        site.post("/api/account/password", Some(&cookie), change.clone()),
+        site.post("/api/account/password", Some(&cookie), change.clone()),
+    );
+    let changed = [&first, &second]
+        .iter()
+        .filter(|reply| reply.status == StatusCode::NO_CONTENT)
+        .count();
+    assert_eq!(changed, 1, "{} / {}", first.text(), second.text());
+}
+
+#[tokio::test]
+async fn a_ticket_stops_working_when_the_user_changes_under_it() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let (secret, _) = site.enroll(&cookie).await;
+
+    let ticket = site.ticket("ada").await;
+    let db = site.db.connection();
+    db.execute_unprepared("UPDATE users SET disabled_at = now()")
+        .await
+        .expect("disabled");
+    let reply = site
+        .second(json!({"ticket": ticket, "code": site.code(&secret)}))
+        .await;
+    assert_eq!(reply.json()["detail"], "Sign in again");
+    db.execute_unprepared("UPDATE users SET disabled_at = NULL")
+        .await
+        .expect("enabled");
+
+    let ticket = site.ticket("ada").await;
+    db.execute_unprepared("DELETE FROM user_totp")
+        .await
+        .expect("2FA removed");
+    let reply = site
+        .second(json!({"ticket": ticket, "code": site.code(&secret)}))
+        .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_second_step_is_limited_by_address_and_by_user() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let _ = site.enroll(&cookie).await;
+    let mut tickets = Vec::new();
+    for _ in 0..4 {
+        tickets.push(site.ticket("ada").await);
+    }
+    let mut limited = 0;
+    for ticket in tickets.iter().cycle().take(20) {
+        let wrong = json!({"ticket": ticket, "recovery_code": "aaaa-aaaa"});
+        if site.second(wrong).await.status == StatusCode::TOO_MANY_REQUESTS {
+            limited += 1;
+        }
+    }
+    assert!(limited > 0, "one User is limited");
+    for _ in 0..40 {
+        let wrong = json!({"ticket": "no-such-ticket", "code": "x"});
+        let _ = site.second(wrong).await;
+    }
+    let wrong = json!({"ticket": "no-such-ticket", "code": "x"});
+    assert_eq!(
+        site.second(wrong).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn a_failing_database_answers_without_details() {
+    let _log = logged();
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("Root", AccessLevel::Admin, false).await;
+    let admin = site.signed_in("root").await;
+    let db = site.db.connection();
+
+    // A scrape still answers when only the 2FA count fails.
+    db.execute_unprepared("ALTER TABLE user_totp RENAME COLUMN nonce TO gone")
+        .await
+        .expect("renamed");
+    let metrics = site.get("/metrics", Some(&admin)).await;
+    assert_eq!(metrics.status, StatusCode::OK);
+    assert!(!metrics.text().contains("totp_unreadable"));
+
+    db.execute_unprepared("DROP TABLE reports CASCADE")
+        .await
+        .expect("dropped");
+    let metrics = site.get("/metrics", Some(&admin)).await;
+    assert_eq!(metrics.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    db.execute_unprepared("DROP TABLE sessions CASCADE")
+        .await
+        .expect("dropped");
+    let reply = site.get("/api/account/sessions", Some(&admin)).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!reply.text().contains("sessions"), "{}", reply.text());
 }

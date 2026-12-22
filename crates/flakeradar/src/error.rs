@@ -313,3 +313,35 @@ impl From<DeleteError> for RouteError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+
+    use super::RouteError;
+    use crate::gate::GateError;
+    use crate::password::HashingError;
+
+    #[test]
+    fn a_full_queue_is_a_503_and_a_lost_task_is_a_500() {
+        let busy = RouteError::from(HashingError::Busy);
+        assert_eq!(busy.to_string(), "the work queue is full");
+        assert!(busy.source().is_none());
+        assert_eq!(
+            busy.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for lost in [
+            RouteError::from(HashingError::Task),
+            RouteError::from(GateError::Task),
+        ] {
+            assert_eq!(
+                lost.into_response().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+}

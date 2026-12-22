@@ -17,8 +17,9 @@
 )]
 
 use flakeradar_db::entities::{
-    job_executions, job_score_history, jobs, pipelines, projects, reports, repos, test_cases,
-    test_executions, test_runs, test_score_history,
+    job_executions, job_score_history, jobs, login_tickets, pipelines, projects, recovery_codes,
+    reports, repos, sessions, test_cases, test_executions, test_runs, test_score_history,
+    totp_failures, user_repos, user_totp, users,
 };
 use flakeradar_test_support::{
     TestDb, make_execution, make_job, make_pipeline, make_project, make_run, make_test_case,
@@ -70,13 +71,24 @@ relations! {
     test_runs::Entity => reports::Entity,
     test_runs::Entity => test_executions::Entity,
     test_score_history::Entity => test_cases::Entity,
+    users::Entity => login_tickets::Entity,
+    users::Entity => recovery_codes::Entity,
+    users::Entity => sessions::Entity,
+    users::Entity => totp_failures::Entity,
+    users::Entity => user_repos::Entity,
+    users::Entity => user_totp::Entity,
+    login_tickets::Entity => users::Entity,
+    recovery_codes::Entity => users::Entity,
+    sessions::Entity => users::Entity,
+    totp_failures::Entity => users::Entity,
+    user_totp::Entity => users::Entity,
 }
 
 #[tokio::test]
 async fn every_generated_relation_resolves() {
     // One per foreign key in the baseline schema, counted so a generation that
     // drops one is visible here rather than as a query that returns nothing.
-    assert_eq!(resolve_every_relation(), 26);
+    assert_eq!(resolve_every_relation(), 37);
 }
 
 #[tokio::test]
