@@ -187,7 +187,13 @@ async fn authenticate(
         .await
         .map_err(|error| Box::new(internal(&error).into_response()))?;
     let Some(access) = found.filter(|access| !access.disabled) else {
-        oauth::record_refusal(state, "read.mcp", "invalid_token", client_ip).await;
+        // An access token that ran out is how every client learns to renew.
+        let expired = store::is_expired_access(state.pool(), &token, now)
+            .await
+            .map_err(|error| Box::new(internal(&error).into_response()))?;
+        if !expired {
+            oauth::record_refusal(state, "read.mcp", "invalid_token", None, client_ip).await;
+        }
         return Err(Box::new(unauthorized(Some(&issuer), true)));
     };
     // A grant never lets a client administer, whatever its User may do.

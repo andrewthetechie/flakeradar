@@ -461,7 +461,14 @@ pub(crate) async fn token(
             ("throttled", try_later(StatusCode::TOO_MANY_REQUESTS, wait))
         }
     };
-    oauth::record_refusal(&state, "mcp.token", reason, ip).await;
+    let client_id = form(&headers, &body)
+        .ok()
+        .and_then(|mut sent| sent.remove("client_id"));
+    let name = match client_id {
+        Some(client_id) => oauth::known_client_name(&state, &client_id).await,
+        None => None,
+    };
+    oauth::record_refusal(&state, "mcp.token", reason, name.as_deref(), ip).await;
     Ok(answer)
 }
 

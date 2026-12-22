@@ -1559,7 +1559,7 @@ async fn maintenance_drains_more_oauth_rows_than_one_batch() {
     let _ = site.connected(&cookie).await;
     site.run(
         "INSERT INTO oauth_tokens (secret_hash, grant_id, kind, read_only, expires_at) \
-         SELECT 'old' || n, id, 'access', FALSE, TIMESTAMPTZ '2026-07-01 00:00+00' \
+         SELECT 'old' || n, id, 'access', FALSE, TIMESTAMPTZ '2026-06-01 00:00+00' \
            FROM oauth_grants, generate_series(1, 25) AS n",
     )
     .await;
@@ -1712,5 +1712,72 @@ async fn control_characters_are_refused_and_never_a_server_error() {
     ] {
         let reply = site.register(body.clone()).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_access_token_is_refused_without_an_entry() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let held = site.connected(&cookie).await;
+    let denied = "audit_events WHERE action = 'read.mcp' AND outcome = 'denied'";
+
+    site.clock.advance(Duration::hours(1));
+    assert_eq!(
+        site.mcp_status(&held.access).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Also when the client comes back days later, after maintenance ran.
+    site.clock.advance(Duration::days(20));
+    site.prune().await;
+    assert_eq!(
+        site.mcp_status(&held.access).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(site.count(denied).await, 0);
+
+    // Revoked, unknown and malformed bearers are still recorded.
+    let renewed = tokens(&site.refresh(&held, &[]).await, &held.client_id);
+    let pairs = [
+        ("token", renewed.access.as_str()),
+        ("client_id", renewed.client_id.as_str()),
+    ];
+    assert_eq!(
+        site.form("/oauth/revoke", &pairs).await.status,
+        StatusCode::OK
+    );
+    for (bearer, entries) in [
+        (renewed.access.as_str(), 1),
+        ("unknown", 2),
+        ("not a token ~", 3),
+    ] {
+        assert_eq!(site.mcp_status(bearer).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(site.count(denied).await, entries, "{bearer}");
+        site.clock.advance(Duration::minutes(1));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_token_request_names_a_known_client() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let registered = site.client().await;
+    let _ = site.get(&query(CIMD_ID, CIMD_REDIRECT, &[]), &cookie).await;
+    for (client_id, name) in [
+        (registered.as_str(), "'Claude Code'"),
+        (CIMD_ID, "'Cursor'"),
+        ("mcpc_unknown", "NULL"),
+    ] {
+        assert_refused(
+            &site.exchange(client_id, "no-such-code", &[]).await,
+            "invalid_grant",
+        );
+        let entry = format!(
+            "audit_events WHERE action = 'mcp.token' AND client_name IS NOT DISTINCT FROM {name} \
+             AND at = TIMESTAMPTZ '{}'",
+            site.clock.now().to_rfc3339()
+        );
+        assert_eq!(site.count(&entry).await, 1, "{client_id}");
+        site.clock.advance(Duration::minutes(1));
     }
 }

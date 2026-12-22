@@ -34,12 +34,34 @@ pub struct OAuthServices {
     pub all_registrations: RegistrationLimit,
 }
 
+/// The name of the client `client_id` names, when this server knows it. Nothing
+/// is fetched to find out.
+pub(crate) async fn known_client_name(state: &AppState, client_id: &str) -> Option<String> {
+    if client_id.len() > metadata::CLIENT_ID_MAX || client_id.contains(char::is_control) {
+        return None;
+    }
+    let stored = store::client_name(state.pool(), client_id).await;
+    stored.ok().flatten().or_else(|| {
+        state
+            .oauth()
+            .metadata
+            .remembered_name(client_id, state.clock().now())
+    })
+}
+
 /// Records a refused token request or Bearer token, at most once a minute for
 /// each address and reason. A failure to record is logged, and the refusal that
 /// is being answered stands.
-pub(crate) async fn record_refusal(state: &AppState, action: &str, reason: &str, ip: Option<&str>) {
+pub(crate) async fn record_refusal(
+    state: &AppState,
+    action: &str,
+    reason: &str,
+    client_name: Option<&str>,
+    ip: Option<&str>,
+) {
     let now = state.clock().now();
-    if let Err(error) = store::record_refusal(state.pool(), action, reason, ip, now).await {
+    let recorded = store::record_refusal(state.pool(), action, reason, client_name, ip, now).await;
+    if let Err(error) = recorded {
         tracing::warn!(
             name: "oauth.audit_refusal.failed",
             action,
