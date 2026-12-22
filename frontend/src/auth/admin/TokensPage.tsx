@@ -5,7 +5,7 @@
 // /admin/repos (ReposPage.tsx).
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { breakable } from "../../breakable";
-import { formatWhen, daysUntil } from "../../format";
+import { formatWhen, formatExpiry, daysUntil } from "../../format";
 import { Pagination } from "../../components/Pagination";
 import { useQueryState } from "../../urlState";
 import { AdminNav } from "./AdminNav";
@@ -149,6 +149,16 @@ export function TokensPage() {
                       <div className="text-[11px] font-normal text-muted">
                         by {token.created_by}, {formatWhen(token.created_at)}
                       </div>
+                      <div className="text-[11px] font-normal text-muted">
+                        token #{token.id} ·{" "}
+                        <a
+                          className="underline hover:text-text"
+                          href={`/admin/audit?caller_kind=api_token&caller_id=${token.id}`}
+                          aria-label={`Audit log for ${token.name}`}
+                        >
+                          Audit log
+                        </a>
+                      </div>
                     </td>
                     <td className="px-4 py-1.5">
                       <AccessPill level={token.access_level} />
@@ -160,7 +170,7 @@ export function TokensPage() {
                       <StatusBadge status={token.status} />
                     </td>
                     <td className="px-4 py-1.5 whitespace-nowrap">
-                      {token.expires_at == null ? "never" : formatWhen(token.expires_at)}
+                      {token.expires_at == null ? "never" : formatExpiry(token.expires_at)}
                       {token.status === "expiring" && token.expires_at != null && (
                         <div className="text-[11px] text-signal">
                           in {daysUntil(token.expires_at)} days
@@ -171,9 +181,9 @@ export function TokensPage() {
                       <ul className="text-[11px] text-muted">
                         {token.secrets.map((secret) => (
                           <li key={secret.id}>
-                            <span className="font-mono">…{secret.hint}</span>
+                            <span className="font-mono">…{secret.hint}</span> · secret #{secret.id}
                             {secret.valid_until && (
-                              <> · valid until {formatWhen(secret.valid_until)}</>
+                              <> · valid until {formatExpiry(secret.valid_until)}</>
                             )}
                             {secret.last_used_at && <> · used {formatWhen(secret.last_used_at)}</>}
                           </li>

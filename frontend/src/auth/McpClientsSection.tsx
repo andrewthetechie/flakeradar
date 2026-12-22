@@ -45,7 +45,8 @@ export function McpClientsSection() {
       <h2 className="text-[15px] font-semibold">MCP clients</h2>
       {unavailable ? (
         <p className="mt-1 text-sm text-text-2">
-          MCP sign-in is unavailable: PUBLIC_URL must be set to an https URL.
+          MCP sign-in is unavailable: FLAKERADAR_PUBLIC_URL must be set to an https URL, or http on
+          localhost.
         </p>
       ) : (
         <>

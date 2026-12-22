@@ -112,6 +112,18 @@ describe("AuthorizePage", () => {
     expect(screen.queryByText(/name is unverified/)).toBeNull();
   });
 
+  it("names the host that published a metadata client, and says the client chose the name", async () => {
+    stubAuthorize(() =>
+      okAnswer({
+        client: { ...okBase.client, id: "https://evil.example/oauth/client.json" },
+      }),
+    );
+    renderPage();
+    const name = await screen.findByRole("heading", { level: 2, name: "Cursor" });
+    expect(name.parentElement).toHaveTextContent("evil.example");
+    expect(name.parentElement).toHaveTextContent("The client chose this name");
+  });
+
   it("forces Read only on, with the reason, when only read was requested", async () => {
     stubAuthorize(() => okAnswer({ requested: "read" }));
     renderPage();
@@ -220,7 +232,11 @@ describe("AuthorizePage", () => {
   it("says why when MCP sign-in is unavailable", async () => {
     stubAuthorize(() => ({ kind: "unavailable" }));
     renderPage();
-    expect(await screen.findByText(/PUBLIC_URL must be set to an https URL/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        /FLAKERADAR_PUBLIC_URL must be set to an https URL, or http on localhost/,
+      ),
+    ).toBeInTheDocument();
   });
 
   it("a failed decision announces the detail and allows a retry", async () => {
