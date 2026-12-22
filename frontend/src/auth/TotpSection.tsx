@@ -53,8 +53,8 @@ function Disabled({ onEnabled }: { onEnabled: () => void }) {
     return (
       <div className="mt-3">
         <p role="status" className="mb-2 text-sm text-good">
-          Two-factor authentication is on. Your other sessions and MCP clients have
-          ended; this one stays signed in.
+          Two-factor authentication is on. Your other sessions and MCP clients have ended; this one
+          stays signed in.
         </p>
         <SecretOnce
           title="Recovery codes"

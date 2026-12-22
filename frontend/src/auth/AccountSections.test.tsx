@@ -74,7 +74,9 @@ describe("TotpSection", () => {
       ],
     ]);
     renderTotp(authInfo({ refresh, me: aMe({ totp_enabled: false }) }));
-    expect(screen.getByText(/signs out your other sessions and disconnects your MCP clients/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/signs out your other sessions and disconnects your MCP clients/i),
+    ).toBeInTheDocument();
     await user.type(screen.getByLabelText("Current password"), "pw");
     await user.click(screen.getByRole("button", { name: "Set up 2FA" }));
     // start answered; the QR step renders the svg as an img data URI — never raw.
