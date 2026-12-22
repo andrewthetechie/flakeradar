@@ -29,6 +29,7 @@ use flakeradar_db::oauth::{self as store, Client as RegisteredClient, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use url::Url;
 
 use crate::app::AppState;
 use crate::caller::{Auth, session_cookie};
@@ -562,6 +563,11 @@ fn refuse_request(detail: &str) -> Response {
     no_store(ApiError::new(StatusCode::BAD_REQUEST, detail.to_owned()))
 }
 
+/// Whether `client_id` is an `https` URL, whatever the case of its scheme.
+fn is_https_url(client_id: &str) -> bool {
+    Url::parse(client_id).is_ok_and(|url| url.scheme() == "https")
+}
+
 /// Finds the client a `client_id` names.
 async fn find_client(
     state: &AppState,
@@ -569,7 +575,7 @@ async fn find_client(
     client_id: &str,
 ) -> RouteResult<Result<RegisteredClient, &'static str>> {
     let now = state.clock().now();
-    if !client_id.starts_with("https://") {
+    if !is_https_url(client_id) {
         let found = if client_id.starts_with(CLIENT_ID_PREFIX) {
             store::find_client(state.pool(), client_id, now).await?
         } else {
@@ -683,7 +689,7 @@ pub(crate) async fn authorize(
     Ok(no_store(Json(AuthorizeOut {
         request_id,
         client: AuthorizeClientOut {
-            verified_by_metadata: client_id.starts_with("https://"),
+            verified_by_metadata: is_https_url(client_id),
             redirect_host: redirect::display_host(redirect_uri),
             name: client.name,
             id: client.client_id,

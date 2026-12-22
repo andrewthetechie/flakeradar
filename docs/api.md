@@ -13,7 +13,7 @@ defines the Callers, Access levels, Scopes, and response rules.
 
 - A **User** signs in with a password and receives the session cookie
   `flakeradar_session`, or `__Host-flakeradar_session` when
-  `FLAKERADAR_PUBLIC_URL` starts with `https://`. The dashboard UI, `/account`,
+  `FLAKERADAR_PUBLIC_URL` is an `https` origin. The dashboard UI, `/account`,
   and the admin endpoints need a User session. MCP clients sign in as Users
   through [OAuth](mcp.md).
 - Send an **API token** in the `X-API-Key` header, or in `Authorization:

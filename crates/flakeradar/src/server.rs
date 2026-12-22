@@ -50,7 +50,7 @@ fn webhook_task(settings: &Settings) -> anyhow::Result<Option<Arc<WebhookWorker>
     Ok(Some(Arc::new(WebhookWorker::new(
         target.urls,
         target.format,
-        &settings.public_url,
+        settings.public_url.as_str(),
     )?)))
 }
 
@@ -108,11 +108,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Whether `settings` names an HTTPS public URL.
 fn has_https_public_url(settings: &Settings) -> bool {
-    settings
-        .public_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("https://")
+    settings.public_url.is_https()
 }
 
 async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow::Result<()> {

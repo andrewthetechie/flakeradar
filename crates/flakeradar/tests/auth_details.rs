@@ -153,11 +153,24 @@ async fn database_auth_validates_names_and_passwords() {
         &db_auth::hash_password(PASSWORD).expect("hash")
     ));
     let _ = validate_username(" ").expect_err("a blank username is refused");
-    assert!(db_auth::session_cookie_name("https://x.test").starts_with("__Host-"));
-    assert_eq!(
-        db_auth::session_cookie_name("http://x.test"),
-        "flakeradar_session"
-    );
+    for https in [
+        "https://x.test",
+        "HTTPS://X.Test",
+        "https://x.test:443",
+        " HTTPS://X.Test:443 ",
+    ] {
+        assert!(
+            db_auth::session_cookie_name(https).starts_with("__Host-"),
+            "{https}"
+        );
+    }
+    for http in ["http://x.test", "http://x.test:80", "not a url"] {
+        assert_eq!(
+            db_auth::session_cookie_name(http),
+            "flakeradar_session",
+            "{http}"
+        );
+    }
 
     // Invalid names and Repos are refused before a write.
     let invalid_user = NewUser {

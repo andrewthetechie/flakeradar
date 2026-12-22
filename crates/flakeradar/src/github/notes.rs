@@ -148,7 +148,7 @@ async fn note_row(
         i64::from(row.clean_streak),
         row.score,
         row.default_branch.as_deref(),
-        &settings.public_url,
+        settings.public_url.as_str(),
     );
     let call = step(
         Operation::Note,

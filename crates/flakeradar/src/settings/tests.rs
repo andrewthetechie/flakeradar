@@ -142,7 +142,7 @@ fn every_setting_defaults_to_the_documented_value() {
     assert_eq!(settings.github_fixed_streak, 0);
     assert!(!settings.github_close_fixed);
     assert_eq!(settings.github_reopen_days, 30);
-    assert_eq!(settings.public_url, "");
+    assert_eq!(settings.public_url.as_str(), "");
     assert_eq!(settings.trusted_proxies, "");
     assert!(settings.oauth_client_metadata);
     assert_eq!(settings.audit_retention_days, 90);
@@ -171,7 +171,7 @@ fn every_setting_defaults_to_the_documented_value() {
 
 /// The settings of the web layer hold what the full fixture set.
 fn assert_web_settings(settings: &Settings) {
-    assert_eq!(settings.public_url, "https://flake.example.com");
+    assert_eq!(settings.public_url.as_str(), "https://flake.example.com");
     assert_eq!(settings.trusted_proxies, "127.0.0.1,10.0.0.0/8");
     assert_eq!(settings.audit_retention_days, 30);
     assert!(!settings.oauth_client_metadata);
@@ -536,6 +536,41 @@ fn a_bad_value_names_the_variable_it_came_from() {
         assert!(error.to_string().contains(variable), "{error}");
         assert!(error.to_string().contains(value), "{error}");
     }
+}
+
+#[test]
+fn a_public_url_is_parsed_into_a_normalized_origin() {
+    for value in [
+        "HTTPS://Flake.Example.com",
+        "https://flake.example.com:443",
+        "HTTPS://Flake.Example.com:443/",
+        "  https://flake.example.com  ",
+    ] {
+        let settings = Settings::from_map(&map(&[("FLAKERADAR_PUBLIC_URL", value)]))
+            .expect("the fixture is valid");
+        assert_eq!(
+            settings.public_url.origin().as_deref(),
+            Some("https://flake.example.com"),
+            "{value}"
+        );
+        assert!(settings.public_url.is_https(), "{value}");
+        assert_eq!(
+            settings.public_url.issuer().as_deref(),
+            Some("https://flake.example.com"),
+            "{value}"
+        );
+    }
+    let path = Settings::from_map(&map(&[(
+        "FLAKERADAR_PUBLIC_URL",
+        "HTTPS://Flake.Example.com:443/app",
+    )]))
+    .expect("the fixture is valid");
+    assert_eq!(
+        path.public_url.origin().as_deref(),
+        Some("https://flake.example.com")
+    );
+    assert!(path.public_url.is_https());
+    assert_eq!(path.public_url.issuer(), None);
 }
 
 #[test]

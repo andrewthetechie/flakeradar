@@ -465,7 +465,7 @@ async fn without_a_usable_public_url_every_sign_in_endpoint_is_404() {
         let origin = if url.is_empty() {
             "http://localhost:5173".to_owned()
         } else {
-            url.split('/').take(3).collect::<Vec<_>>().join("/")
+            Url::parse(url).map_or_default(|parsed| parsed.origin().ascii_serialization())
         };
         for (method, path) in [
             (Method::GET, "/.well-known/oauth-protected-resource"),

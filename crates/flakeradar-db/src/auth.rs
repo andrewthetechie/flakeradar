@@ -1681,11 +1681,9 @@ pub async fn token_of_secret(
 /// The session cookie name for a public URL.
 #[must_use]
 pub fn session_cookie_name(public_url: &str) -> &'static str {
-    if public_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("https://")
-    {
+    let https = url::Url::parse(public_url.trim())
+        .is_ok_and(|url| url.scheme() == "https" && url.host().is_some());
+    if https {
         SECURE_SESSION_COOKIE
     } else {
         SESSION_COOKIE

@@ -17,7 +17,7 @@ One resolver turns each request into a Caller. A Caller carries an identity, an 
 
 The server checks an API token when a request carries `X-API-Key` or `Authorization: Bearer <secret>`. It ignores other `Authorization` schemes, such as the Basic credential that a proxy adds. An invalid, empty, expired, or revoked credential answers `401`.
 
-The session cookie is `flakeradar_session` over HTTP, and `__Host-flakeradar_session` when `FLAKERADAR_PUBLIC_URL` starts with `https://`. The cookie has `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. A cookie-authenticated request that changes state must carry an `Origin` header. The header must match the origin of `FLAKERADAR_PUBLIC_URL`, or the scheme and `Host` header when `FLAKERADAR_PUBLIC_URL` is empty. A missing or foreign `Origin` answers `403`.
+The session cookie is `flakeradar_session` over HTTP, and `__Host-flakeradar_session` when `FLAKERADAR_PUBLIC_URL` is an `https` origin. The cookie has `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. A cookie-authenticated request that changes state must carry an `Origin` header. The header must match the origin of `FLAKERADAR_PUBLIC_URL`, or the scheme and `Host` header when `FLAKERADAR_PUBLIC_URL` is empty. A missing or foreign `Origin` answers `403`.
 
 Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/auth/login`, `/api/auth/login/totp`, `/api/auth/logout`, `/api/auth/captcha`, the static UI pages and assets, `/openapi.json`, `/docs`, and the OAuth discovery documents. The `/setup` page and `/login` page are part of the static UI. The OAuth endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. `/mcp/` refuses every request with `401` in that state.
 
@@ -94,7 +94,7 @@ FlakeRadar applies these rules to the sign-in password, authenticator codes, rec
 
 An IPv6 client counts by its /64 for the address limit, and its /48 has the second limit above. A request over a limit answers `429` with `Retry-After`. The limiters live in memory in each process and start empty after a restart.
 
-After 3 failures for a username or for a client address within 15 minutes, the sign-in password needs an ALTCHA proof-of-work challenge. The server serves the challenge at `/api/auth/captcha`. A challenge lives for 5 minutes and accepts one solution. This needs HTTPS: the server asks for a challenge only when `FLAKERADAR_PUBLIC_URL` starts with `https://`. On plain HTTP, the rate limits are the only login limits.
+After 3 failures for a username or for a client address within 15 minutes, the sign-in password needs an ALTCHA proof-of-work challenge. The server serves the challenge at `/api/auth/captcha`. A challenge lives for 5 minutes and accepts one solution. This needs HTTPS: the server asks for a challenge only when `FLAKERADAR_PUBLIC_URL` is an `https` origin. On plain HTTP, the rate limits are the only login limits.
 
 An unknown username, a wrong password, and a disabled User give the same answer, `Invalid username or password`, in about the same time. The server hashes a dummy password for an unknown username.
 
@@ -184,14 +184,14 @@ The server writes one entry for each source, reason, and action in a minute. A s
 
 ## HTTPS, proxies, and MCP
 
-`FLAKERADAR_PUBLIC_URL` is the public origin of the install. It changes these behaviors:
+`FLAKERADAR_PUBLIC_URL` is the public origin of the install. The server reads it as a URL: the scheme and host are case-insensitive, and it drops a default port. It changes these behaviors:
 
-- Session cookies are `Secure` and use the `__Host-` name only when the value starts with `https://`.
+- Session cookies are `Secure` and use the `__Host-` name only when the value is an `https` origin.
 - Comment and notification links use the value as their base.
 - MCP sign-in uses the value as the OAuth issuer. It must be an `https://` URL, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`, with no path, query, fragment, or user information. Without a usable value, the OAuth endpoints answer `404` and `/mcp/` refuses every request.
 - After a change of `FLAKERADAR_PUBLIC_URL`, an MCP client must sign in again.
 
-Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies lack `Secure` and the `__Host-` name. The captcha stays off, and MCP sign-in answers `404`. Set the variable to the public HTTPS origin. When the server listens on more than loopback without an `https://` value, it logs a warning at start-up.
+Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies lack `Secure` and the `__Host-` name. The captcha stays off, and MCP sign-in answers `404`. Set the variable to the public HTTPS origin. When the server listens on more than loopback without an `https` origin, it logs a warning at start-up.
 
 `FLAKERADAR_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDR ranges. A forwarded address in `X-Forwarded-For` counts only when the peer is in this list. In Docker Compose with the proxy on the host, the server sees the Compose bridge gateway as the peer. On a host with only Docker's default bridge network that gateway is `172.18.0.1`. Read the gateway with `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
 

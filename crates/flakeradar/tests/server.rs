@@ -15,7 +15,7 @@
               processor panics on purpose to prove a dead worker loop makes serve fail"
 )]
 
-use flakeradar::{BoxFuture, server::Server, settings::Settings};
+use flakeradar::{BoxFuture, server::Server, settings::PublicUrl, settings::Settings};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::{DbError, processing::ProcessOutcome, processing::ProcessingSettings};
 use flakeradar_test_support::{CapturedLog, TestDb, settings, sign_in, wait_until};
@@ -109,7 +109,7 @@ async fn a_fresh_database_is_migrated_and_the_shell_answers() {
 async fn start_up_warns_when_no_user_or_no_trusted_proxy_exists() {
     let db = TestDb::empty().await.expect("a test database is available");
     let mut settings = settings_for(&db);
-    settings.public_url = "https://flake.example.com".to_owned();
+    settings.public_url = PublicUrl::parse("https://flake.example.com");
     let logged = CapturedLog::during(async {
         let server = Box::pin(Server::start(settings))
             .await
@@ -127,7 +127,7 @@ async fn start_up_warns_when_no_user_or_no_trusted_proxy_exists() {
     );
     let db = TestDb::empty().await.expect("a test database is available");
     let mut settings = settings_for(&db);
-    settings.public_url = "https://flake.example.com".to_owned();
+    settings.public_url = PublicUrl::parse("https://flake.example.com");
     settings.trusted_proxies = "127.0.0.1".to_owned();
     settings.trusted_proxy_ranges = vec!["127.0.0.1/32".parse().expect("a trusted proxy")];
     let logged = CapturedLog::during(async {
@@ -593,7 +593,7 @@ async fn start_up_warns_when_listening_beyond_loopback_without_https_public_url(
 
     let mut settings = settings_for(&db);
     settings.host = "0.0.0.0".to_owned();
-    settings.public_url = "http://flake.example.com".to_owned();
+    settings.public_url = PublicUrl::parse("http://flake.example.com");
     let logged = CapturedLog::during(async {
         let server = Box::pin(Server::start(settings))
             .await
@@ -608,7 +608,7 @@ async fn start_up_warns_when_listening_beyond_loopback_without_https_public_url(
 
     let mut settings = settings_for(&db);
     settings.host = "0.0.0.0".to_owned();
-    settings.public_url = "https://flake.example.com".to_owned();
+    settings.public_url = PublicUrl::parse("https://flake.example.com");
     let logged = CapturedLog::during(async {
         let server = Box::pin(Server::start(settings))
             .await
@@ -620,6 +620,31 @@ async fn start_up_warns_when_listening_beyond_loopback_without_https_public_url(
         !logged.contains("PUBLIC_URL is not https"),
         "https on a non-loopback listen does not warn: {logged}"
     );
+
+    for url in [
+        "HTTPS://Flake.Example.com",
+        "https://flake.example.com:443",
+        "HTTPS://Flake.Example.com:443",
+    ] {
+        let mut settings = settings_for(&db);
+        settings.host = "0.0.0.0".to_owned();
+        settings.public_url = PublicUrl::parse(url);
+        let logged = CapturedLog::during(async {
+            let server = Box::pin(Server::start(settings))
+                .await
+                .expect("the server starts");
+            drop(server);
+        })
+        .await;
+        assert!(
+            !logged.contains("PUBLIC_URL is not https"),
+            "{url} is https and does not warn: {logged}"
+        );
+        assert!(
+            logged.contains("TRUSTED_PROXIES is empty"),
+            "{url} is https and warns about the shared address: {logged}"
+        );
+    }
 
     let mut settings = settings_for(&db);
     settings.host = "127.0.0.1".to_owned();
