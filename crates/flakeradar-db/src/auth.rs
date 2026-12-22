@@ -22,6 +22,7 @@ use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
 };
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, AuditRecord};
@@ -515,7 +516,13 @@ pub async fn create_user_hashed(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some({
+                let mut facts = user_facts(new.access_level, all_repos, &repos);
+                if let Some(fields) = facts.as_object_mut() {
+                    let _ = fields.insert("name".to_owned(), json!(username));
+                }
+                facts
+            }),
             at: now,
         },
     )
@@ -525,6 +532,22 @@ pub async fn create_user_hashed(
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
     Ok(out)
+}
+
+/// What the Audit log says a User may do.
+fn user_facts(access: AccessLevel, all_repos: bool, repos: &[String]) -> serde_json::Value {
+    json!({ "access_level": access.as_str(), "all_repos": all_repos, "repos": repos })
+}
+
+/// The name, rights and expiry of a token, for the Audit log. Never a secret.
+fn token_facts(token: &ApiTokenOut) -> serde_json::Value {
+    json!({
+        "name": token.name,
+        "access_level": token.access_level.as_str(),
+        "all_repos": token.all_repos,
+        "repos": token.repos,
+        "expires_at": token.expires_at,
+    })
 }
 
 /// Lists Users with their total, ordered by id.
@@ -673,7 +696,11 @@ pub async fn update_user(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(json!({
+                "name": current.username,
+                "old": user_facts(current.access_level, current.all_repos, &current.repos),
+                "new": user_facts(new_access, scope.is_all(), &scope.repo_names()),
+            })),
             at: now,
         },
     )
@@ -730,7 +757,7 @@ pub async fn disable_user(
                 repo: None,
                 target: Some(&user_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
+                detail: Some(json!({ "name": current.username, "mcp_grants_ended": ended })),
                 at: now,
             },
         )
@@ -777,7 +804,7 @@ pub async fn enable_user(
                 repo: None,
                 target: Some(&user_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: None,
+                detail: Some(json!({ "name": current.username })),
                 at: now,
             },
         )
@@ -827,7 +854,7 @@ pub async fn delete_user(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
+            detail: Some(json!({ "name": current.username, "mcp_grants_ended": ended })),
             at: now,
         },
     )
@@ -873,7 +900,7 @@ pub async fn set_password_hash(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
-    let Some(_) = load_user(&transaction, user_id).await? else {
+    let Some(current) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
@@ -905,7 +932,7 @@ pub async fn set_password_hash(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
+            detail: Some(json!({ "name": current.username, "mcp_grants_ended": ended })),
             at: now,
         },
     )
@@ -1247,6 +1274,9 @@ pub async fn create_token(
             ],
         ))
         .await?;
+    let token = load_token(&transaction, token_id, now)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     audit::record(
         &transaction,
         AuditRecord {
@@ -1256,14 +1286,11 @@ pub async fn create_token(
             repo: None,
             target: Some(&token_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(token_facts(&token)),
             at: now,
         },
     )
     .await?;
-    let token = load_token(&transaction, token_id, now)
-        .await?
-        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     transaction.commit().await?;
     Ok(ApiTokenCreatedOut { token, secret })
 }
@@ -1397,6 +1424,9 @@ pub async fn update_token(
         )
         .await?;
     }
+    let out = load_token(&transaction, token_id, now)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     audit::record(
         &transaction,
         AuditRecord {
@@ -1406,14 +1436,15 @@ pub async fn update_token(
             repo: None,
             target: Some(&token_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(json!({
+                "name": out.name,
+                "old": token_facts(&current),
+                "new": token_facts(&out),
+            })),
             at: now,
         },
     )
     .await?;
-    let out = load_token(&transaction, token_id, now)
-        .await?
-        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     transaction.commit().await?;
     Ok(out)
 }
@@ -1483,7 +1514,7 @@ pub async fn rotate_token(
             repo: None,
             target: Some(&token_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(json!({ "name": current.name, "overlap_seconds": overlap_seconds })),
             at: now,
         },
     )
@@ -1529,7 +1560,7 @@ pub async fn revoke_token(
                 repo: None,
                 target: Some(&token_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: None,
+                detail: Some(json!({ "name": current.name })),
                 at: now,
             },
         )

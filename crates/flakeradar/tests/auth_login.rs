@@ -1843,3 +1843,17 @@ async fn a_user_deleted_as_they_sign_in_gets_no_cookie() {
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
     assert!(reply.header("set-cookie").is_none());
 }
+
+#[tokio::test]
+async fn a_right_password_that_stops_at_the_second_factor_is_recorded() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let _ = site.enroll(&cookie).await;
+
+    let _ = site.ticket("ada").await;
+
+    let entry = "audit_events WHERE action = 'login.second_factor_required' \
+                 AND outcome = 'ok' AND caller_name = 'ada'";
+    assert_eq!(site.count(entry).await, 1);
+}

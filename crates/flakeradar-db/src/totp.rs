@@ -367,6 +367,19 @@ async fn record(
     now: DateTimeWithTimeZone,
     detail: Option<serde_json::Value>,
 ) -> Result<(), DbError> {
+    let mut detail = detail.unwrap_or_else(|| serde_json::json!({}));
+    if let Some(user) = one(
+        db,
+        "SELECT username FROM users WHERE id = $1".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    {
+        let name = serde_json::json!(get::<String>(&user, "username")?);
+        if let Some(fields) = detail.as_object_mut() {
+            let _ = fields.insert("name".to_owned(), name);
+        }
+    }
     audit::record(
         db,
         AuditRecord {
@@ -376,7 +389,7 @@ async fn record(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail,
+            detail: Some(detail),
             at: now,
         },
     )

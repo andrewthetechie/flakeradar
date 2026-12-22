@@ -477,6 +477,16 @@ pub(crate) async fn sign_in(
             state.clock().now(),
         )
         .await?;
+        // The password was right: its owner should know if it was not them.
+        record(
+            &state,
+            &actor,
+            ip,
+            "login.second_factor_required",
+            AuditOutcome::Ok,
+            json!({}),
+        )
+        .await?;
         return Ok((
             [(CACHE_CONTROL, "no-store")],
             Json(LoginOut::TotpRequired { ticket }),
