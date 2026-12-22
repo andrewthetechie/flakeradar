@@ -13,17 +13,19 @@ FlakeRadar is one Rust binary plus PostgreSQL. The React app stays a separate
 project in `frontend/`.
 
 ```bash
-# PostgreSQL
-docker run -d --name flakeradar-pg -p 5432:5432 \
-  -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD=flakeradar -e POSTGRES_DB=flakeradar \
+# PostgreSQL listens on loopback only, with a password generated for this container.
+PG_PASSWORD="$(openssl rand -hex 24)"
+docker run -d --name flakeradar-pg -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=flakeradar \
   postgres:19-alpine
+DATABASE_URL="postgresql://flakeradar:$PG_PASSWORD@127.0.0.1:5432/flakeradar"
 
 # The server. The crate embeds frontend/dist when it exists, so build the
 # dashboard first if you want it served from the binary; `cargo` never runs npm.
 (cd frontend && npm ci && npm run build)
-FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+FLAKERADAR_DATABASE_URL="$DATABASE_URL" \
   cargo run -p flakeradar -- admin create admin   # prompts for a password
-FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+FLAKERADAR_DATABASE_URL="$DATABASE_URL" \
   cargo run -p flakeradar
 
 # Frontend, with hot reload against the server above
