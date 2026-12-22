@@ -189,3 +189,29 @@ its host.
 **Issue link**:
 The GitHub issue that tracks a flaky Test or Job, stored as its issue number. The issue is in the Test's or Job's own Repo. FlakeRadar's filer sets it when it files an issue, and any other filer (a bot, an agent or a person) can set or clear it through the API or the MCP server. While a Test or Job has an Issue link, FlakeRadar files no issue for it. The link is cleared when GitHub reports the issue closed as completed or gone. When GitHub reports the issue closed as not planned, the link is kept and the row is flagged `github_issue_closed`, so the filer stays quiet about an issue the team declined; reopening the issue clears the flag, and unlinking clears the link and the flag.
 _Avoid_: Ticket, bug (for the issue)
+
+### Who may do what
+
+**User**:
+A person with a FlakeRadar login, created by an admin.
+_Avoid_: Account, member
+
+**API token**:
+A credential for a machine, such as a CI system. It is not owned by a User: it records who created it, and it outlives that User.
+_Avoid_: API key, shared token, secret
+
+**Caller**:
+Whoever made a request: a User or an API token.
+_Avoid_: Actor, principal, client
+
+**Access level**:
+What a Caller may do inside its Scope: read, or write, which includes read. A User can also be an admin, who manages Users and API tokens, reads the Audit log and always has a Scope of all Repos. An API token is never an admin.
+_Avoid_: Role, permission
+
+**Scope**:
+The Repos a Caller can see and act on: all Repos, or a list of them. A Repo is in a Scope as a whole, never one Project of it. A Repo outside the Scope does not exist for that Caller.
+_Avoid_: Permission, grant
+
+**Audit log**:
+The record of what Callers did: each write, login, failed login, refused request and change to a User or API token, and a daily count of reads per Caller, Repo and action.
+_Avoid_: Access log (that is the server's request log), history
