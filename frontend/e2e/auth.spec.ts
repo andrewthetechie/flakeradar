@@ -114,7 +114,10 @@ test.describe("auth: the first call decides the page", () => {
 });
 
 test.describe("auth: login flows", () => {
-  test("login returns to the deep-linked page", async ({ page, apiFailures }) => {
+  test("login returns to the deep-linked page, dashboard links included", async ({
+    page,
+    apiFailures,
+  }) => {
     let signedIn = false;
     const loginBodies: unknown[] = [];
     const mocks = mockApi(page, apiFailures, [
@@ -134,17 +137,37 @@ test.describe("auth: login flows", () => {
         },
         bodyFn: () => ({ status: "ok", user: writer }),
       },
+      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/summary$/, body: zeroSummary },
+      { match: /^\/api\/tests$/, body: emptyTestsPage },
+      { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
+      { match: /^\/api\/jobs\/summary$/, body: zeroJobSummary },
+      { match: /^\/api\/jobs$/, body: emptyJobsPage },
       { match: /^\/api\/account\/sessions$/, body: { items: [] } },
       { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
     ]);
-    await page.goto("/account");
+    // A dashboard link a colleague pasted into an issue, followed signed out.
+    await page.goto("/?repo=demo/shop&view=jobs");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    expect(page.url()).toMatch(/\/login\?next=%2F%3Frepo%3Ddemo%2Fshop%26view%3Djobs$/);
     await page.getByLabel("Username").fill("bob");
     await page.getByLabel("Password").fill("correct horse");
     await page.getByRole("button", { name: "Sign in" }).click();
     // Back to the page the visitor followed the link to, query included.
+    await expect(page).toHaveURL(/\/\?repo=demo\/shop&view=jobs$/);
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    expect(loginBodies[0]).toEqual({ username: "bob", password: "correct horse" });
+    mocks.assertNoUnmocked();
+
+    // An account deep link behaves the same.
+    signedIn = false;
+    await page.goto("/account");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page.getByRole("heading", { name: "Account", exact: true })).toBeVisible();
     expect(page.url()).toMatch(/\/account$/);
-    expect(loginBodies[0]).toEqual({ username: "bob", password: "correct horse" });
     mocks.assertNoUnmocked();
   });
 
@@ -712,6 +735,8 @@ test.describe("auth: the admin pages", () => {
     await expect(page.getByText("…9f2a")).toBeVisible();
     await expect(page.getByText("expiring")).toBeVisible();
     await expect(page.getByText("revoked")).toBeVisible();
+    // Repo deletion has its own page now.
+    await expect(page.getByRole("link", { name: "Repos" })).toBeVisible();
 
     // Create with a Scope naming a Repo that does not exist yet.
     await page.getByRole("button", { name: "Create token" }).click();
@@ -747,7 +772,7 @@ test.describe("auth: the admin pages", () => {
     mocks.assertNoUnmocked();
   });
 
-  test("the Repos card deletes a project only after typing the path", async ({
+  test("the Repos page deletes a project only after typing the path", async ({
     page,
     apiFailures,
   }) => {
@@ -760,14 +785,14 @@ test.describe("auth: the admin pages", () => {
           { name: "demo/shop", projects: [{ name: "default", root: "." }] },
         ],
       },
-      { match: /^\/api\/admin\/tokens$/, body: { items: [], total: 0 } },
       {
         match: /\/api\/repos\/.+/,
         status: 204,
         onCall: (req) => deletes.push(`${req.method()} ${new URL(req.url()).pathname}`),
       },
     ]);
-    await page.goto("/admin/tokens");
+    await page.goto("/admin/repos");
+    await expect(page.getByRole("heading", { name: "Repos", exact: true })).toBeVisible();
     await expect(page.getByText("acme/app")).toBeVisible();
     const webLi = page.getByRole("listitem").filter({ hasText: "web" }).first();
     await webLi.getByRole("button", { name: "Delete project" }).click();

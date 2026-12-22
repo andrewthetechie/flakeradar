@@ -1,9 +1,10 @@
-// The admin pages' shared tab bar: Users | API tokens | Audit log. A tab is a
-// link, so it is a real navigation (the shell re-reads nothing; the path alone
-// picks the page) and behaves with middle-click like any other link.
+// The admin pages' shared tab bar. A tab is a link, so it is a real
+// navigation (the shell re-reads nothing; the path alone picks the page) and
+// behaves with middle-click like any other link.
 const TABS = [
   { path: "/admin/users", label: "Users" },
   { path: "/admin/tokens", label: "API tokens" },
+  { path: "/admin/repos", label: "Repos" },
   { path: "/admin/audit", label: "Audit log" },
 ] as const;
 
