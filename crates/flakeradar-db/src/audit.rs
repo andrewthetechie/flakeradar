@@ -204,6 +204,21 @@ pub enum Target {
     Report,
 }
 
+impl Target {
+    /// The Audit `target` value this row is written under.
+    ///
+    /// Tests and Jobs carry their kind prefix, matching successful link entries;
+    /// a Report uses its bare id.
+    #[must_use]
+    pub fn audit_target(self, id: i64) -> String {
+        match self {
+            Self::Test => format!("test:{id}"),
+            Self::Job => format!("job:{id}"),
+            Self::Report => id.to_string(),
+        }
+    }
+}
+
 impl From<flakeradar_core::model::EntityKind> for Target {
     fn from(kind: flakeradar_core::model::EntityKind) -> Self {
         match kind {

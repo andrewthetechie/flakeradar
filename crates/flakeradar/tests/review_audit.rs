@@ -193,7 +193,7 @@ async fn a_refused_mcp_write_names_the_repo_and_the_target() {
 
     let entry = format!(
         "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
-         AND repo = 'acme/app' AND target = '{}'",
+         AND repo = 'acme/app' AND target = 'test:{}'",
         test.id
     );
     assert_eq!(count(&db, &entry).await, 1);

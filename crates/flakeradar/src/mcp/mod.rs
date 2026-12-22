@@ -423,13 +423,19 @@ impl McpServer {
         outcome: AuditOutcome,
         target: Option<(bool, i64)>,
     ) {
+        let target = target.map(|(job, id)| {
+            let kind = if job { Target::Job } else { Target::Test };
+            (kind, id)
+        });
         let repo = match target {
-            Some((job, id)) => flakeradar_db::audit::target_repo(self.pool(), job, id)
-                .await
-                .unwrap_or_default(),
+            Some((kind, id)) => {
+                flakeradar_db::audit::target_repo(self.pool(), kind == Target::Job, id)
+                    .await
+                    .unwrap_or_default()
+            }
             None => None,
         };
-        let target = target.map(|(_, id)| id.to_string());
+        let target = target.map(|(kind, id)| kind.audit_target(id));
         if outcome == AuditOutcome::Denied {
             refusals::record_known_on(
                 self.pool(),

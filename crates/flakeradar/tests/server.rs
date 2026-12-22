@@ -792,7 +792,7 @@ async fn a_shutdown_drains_queued_denials_before_closing_the_pool() {
             format!(
                 "SELECT count(*) AS total FROM audit_events \
                  WHERE action = 'read.tests' AND outcome = 'denied' \
-                 AND repo = 'acme/two' AND target = '{}' AND ip LIKE '192.0.2.1%'",
+                 AND repo = 'acme/two' AND target = 'test:{}' AND ip LIKE '192.0.2.1%'",
                 test.id
             ),
         ))

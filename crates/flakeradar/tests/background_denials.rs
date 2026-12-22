@@ -253,7 +253,7 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
     }
     let entry = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.10' \
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.10' \
          AND caller_kind = 'api_token' AND caller_name <> ''",
         site.test_id
     );
@@ -319,7 +319,7 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
     lock.rollback().await.expect("unlocked");
     let existing = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND target = '{}' AND ip = '192.0.2.11'",
+         AND target = 'test:{}' AND ip = '192.0.2.11'",
         site.test_id
     );
     let db_ref = &site.db;
@@ -341,7 +341,7 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
     assert_eq!(
         count(
             db,
-            "audit_events WHERE target = '999999' AND outcome = 'denied'"
+            "audit_events WHERE target = 'test:999999' AND outcome = 'denied'"
         )
         .await,
         0
@@ -359,7 +359,7 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     let job_entry = format!(
         "audit_events WHERE action = 'read.jobs' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.12'",
+         AND repo = 'acme/two' AND target = 'job:{}' AND ip = '192.0.2.12'",
         site.job_id
     );
     let db_ref = &site.db;
@@ -404,7 +404,7 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
     assert!(reply.text().contains("\"isError\":true"));
     let mcp_entry = format!(
         "audit_events WHERE action = 'read.mcp' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.14' \
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.14' \
          AND caller_kind = 'user' AND client_name = 'Test client'",
         site.test_id
     );
@@ -428,7 +428,7 @@ async fn out_of_scope_reads_by_id_leave_one_denial_and_missing_leave_none() {
     assert!(reply.text().contains("\"isError\":true"));
     let mcp_entry = format!(
         "audit_events WHERE action = 'read.mcp' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.15'",
+         AND repo = 'acme/two' AND target = 'job:{}' AND ip = '192.0.2.15'",
         site.job_id
     );
     let db_ref = &site.db;
@@ -536,10 +536,10 @@ async fn outside_scope_by_id_answers_do_not_wait_for_the_audit_insert() {
     lock.rollback().await.expect("unlocked");
 
     for (action, target) in [
-        ("read.tests", site.test_id),
-        ("issue.link", site.test_id),
-        ("test.quarantine", site.test_id),
-        ("report.retry", site.report_id),
+        ("read.tests", format!("test:{}", site.test_id)),
+        ("issue.link", format!("test:{}", site.test_id)),
+        ("test.quarantine", format!("test:{}", site.test_id)),
+        ("report.retry", site.report_id.to_string()),
     ] {
         let entry = format!(
             "audit_events WHERE action = '{action}' AND outcome = 'denied' \
@@ -555,7 +555,7 @@ async fn outside_scope_by_id_answers_do_not_wait_for_the_audit_insert() {
     assert_eq!(
         count(
             db,
-            "audit_events WHERE target = '999999' AND outcome = 'denied'"
+            "audit_events WHERE target = 'test:999999' AND outcome = 'denied'"
         )
         .await,
         0
@@ -625,7 +625,7 @@ async fn background_denial_work_is_bounded_and_counts_drops_as_suppressed() {
 
     let entry = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip LIKE '198.51.100.%'",
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip LIKE '198.51.100.%'",
         site.test_id
     );
     let db_ref = &site.db;
@@ -837,7 +837,7 @@ async fn a_missing_id_before_existing_ids_does_not_hide_them() {
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     let drain_entry = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.41'",
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.41'",
         site.test_id
     );
     let db_ref = db;
@@ -849,7 +849,7 @@ async fn a_missing_id_before_existing_ids_does_not_hide_them() {
 
     let hidden = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.40'",
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.40'",
         site.test_id
     );
     assert_eq!(
@@ -860,7 +860,7 @@ async fn a_missing_id_before_existing_ids_does_not_hide_them() {
     assert_eq!(
         count(
             db,
-            "audit_events WHERE target = '999999' AND outcome = 'denied'"
+            "audit_events WHERE target = 'test:999999' AND outcome = 'denied'"
         )
         .await,
         0
@@ -926,7 +926,7 @@ async fn mixed_missing_and_existing_ids_end_in_an_entry() {
 
     let entry = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.42'",
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.42'",
         site.test_id
     );
     assert_eq!(
@@ -944,7 +944,7 @@ async fn mixed_missing_and_existing_ids_end_in_an_entry() {
     assert_eq!(
         count(
             db,
-            "audit_events WHERE target IN ('999999', '999998') AND outcome = 'denied'"
+            "audit_events WHERE target IN ('test:999999', 'test:999998') AND outcome = 'denied'"
         )
         .await,
         0
@@ -1033,7 +1033,7 @@ async fn a_failed_background_write_admits_the_next_refusal_and_keeps_its_count()
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     let entry = format!(
         "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
-         AND repo = 'acme/two' AND target = '{}' AND ip = '192.0.2.70'",
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.70'",
         site.test_id
     );
     let db_ref = db;
@@ -1210,6 +1210,57 @@ async fn a_flood_of_repo_names_writes_at_most_nine_entries_when_memory_is_full()
     let (entries, total) = count_and_total(&db, filter).await;
     assert!(entries <= 9, "{entries} entries with the memory full");
     assert_eq!(total, 1500, "every refusal is counted once");
+}
+
+#[tokio::test]
+async fn a_denied_job_link_names_the_job_target() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let writer = sign_in(db, AccessLevel::Write, Some(&["acme/one"]));
+    let reply = send_from(
+        app,
+        Method::PUT,
+        &format!("/api/jobs/{}/issue", site.job_id),
+        &[("x-api-key", writer.token.as_str())],
+        Some(json!({"number": 9}).to_string()),
+        "192.0.2.19:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let entry = format!(
+        "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = 'job:{}' AND ip = '192.0.2.19'",
+        site.job_id
+    );
+    let db_ref = db;
+    wait_until("the denied Job link is audited", || {
+        let entry = entry.clone();
+        async move { count(db_ref, &entry).await == 1 }
+    })
+    .await;
+
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let reply = send_from(
+        app,
+        Method::PUT,
+        &format!("/api/jobs/{}/issue", site.job_id),
+        &[("x-api-key", reader.token.as_str())],
+        Some(json!({"number": 9}).to_string()),
+        "192.0.2.20:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    let entry = format!(
+        "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
+         AND repo IS NULL AND target = 'job:{}' AND ip = '192.0.2.20'",
+        site.job_id
+    );
+    assert_eq!(
+        count(db, &entry).await,
+        1,
+        "the refused level names the Job"
+    );
 }
 
 #[tokio::test]

@@ -104,7 +104,8 @@ async fn write_link(
     body: &IssueLinkIn,
     replace: Option<bool>,
 ) -> RouteResult<Json<LinkedOut>> {
-    auth.require_write_level_for(state, "issue.link", None, Some(&id.to_string()))
+    let target = format!("{}:{id}", kind.as_str());
+    auth.require_write_level_for(state, "issue.link", None, Some(&target))
         .await?;
     let out = match issue_links::link_issue(
         state.pool(),
@@ -172,7 +173,8 @@ async fn clear_link(
     kind: EntityKind,
     id: i64,
 ) -> RouteResult<Json<LinkedOut>> {
-    auth.require_write_level_for(state, "issue.unlink", None, Some(&id.to_string()))
+    let target = format!("{}:{id}", kind.as_str());
+    auth.require_write_level_for(state, "issue.unlink", None, Some(&target))
         .await?;
     let out = match issue_links::unlink_issue(
         state.pool(),

@@ -880,6 +880,7 @@ impl RefusalLimit {
             let repo = audit::target_repo_of(&job.pool, job.target, job.id).await;
             match repo {
                 Ok(Some(repo)) => {
+                    let target = job.target.audit_target(job.id);
                     write_on(
                         &job.pool,
                         &self,
@@ -887,7 +888,7 @@ impl RefusalLimit {
                         Some(&job.caller),
                         None,
                         Some(&repo),
-                        Some(&job.id.to_string()),
+                        Some(&target),
                         job.ip.as_deref(),
                     )
                     .await;
