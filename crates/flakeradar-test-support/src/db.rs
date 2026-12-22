@@ -171,6 +171,54 @@ impl Drop for TestDb {
     }
 }
 
+/// Runs `run` against `url` on a thread and runtime of its own.
+///
+/// For synchronous code that needs the database, such as a stub's
+/// `Respond::respond`. The connection is this call's own and is closed before it
+/// returns, so the call completes whatever the calling thread's runtime is doing
+/// and however many of the test's pool connections are in use.
+///
+/// # Errors
+///
+/// Returns [`TestError`] when the pool cannot be opened, `run` fails, or the pool
+/// cannot be closed.
+///
+/// # Panics
+///
+/// When the thread cannot be spawned or its runtime cannot be built, as the
+/// call then has nothing to run `run` on. A panic inside `run` is resumed on
+/// the calling thread.
+#[expect(
+    clippy::expect_used,
+    reason = "without its runtime the helper can only panic"
+)]
+pub fn block_on_db<T, F, Fut>(url: &str, run: F) -> Result<T, TestError>
+where
+    F: FnOnce(DatabaseConnection) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, TestError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let url = url.to_owned();
+    // A socket and a timer progress only while the runtime that created them is
+    // driven. The caller blocks its own runtime here, so a connection opened on
+    // that runtime would never finish connecting, nor time out.
+    std::thread::spawn(move || {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime with all drivers builds");
+        runtime.block_on(async move {
+            let db = connect(&url, 1).await?;
+            let outcome = run(db.clone()).await;
+            let closed = db.close().await.map_err(TestError::from);
+            let value = outcome?;
+            closed.map(|()| value)
+        })
+    })
+    .join()
+    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
 /// Creates the template database, with the baseline schema migrated into it.
 ///
 /// # Errors

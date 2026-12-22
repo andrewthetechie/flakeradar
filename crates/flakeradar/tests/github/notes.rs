@@ -1349,14 +1349,11 @@ async fn a_deleted_row_costs_only_that_fixed_note(kind: EntityKind) {
     let kept = note_row(&db, kind, "acme/b", "kept", Some(78), 3).await;
     let server = MockServer::start().await;
     let table = link_table(kind);
-    let connection = db.connection().clone();
+    let url = db.url().to_owned();
     Mock::given(any())
         .respond_with(move |request: &Request| {
             if request.url.path() == "/repos/acme/app/issues/77/comments" {
-                stage_mid_request(
-                    &connection,
-                    format!("DELETE FROM {table} WHERE id = {doomed}"),
-                );
+                stage_mid_request(&url, format!("DELETE FROM {table} WHERE id = {doomed}"));
             }
             ResponseTemplate::new(201).set_body_json(json!({"number": 99}))
         })
@@ -1393,12 +1390,12 @@ async fn a_clean_streak_reset_mid_post_is_not_undone_by_the_stamp(kind: EntityKi
     let obj = note_row(&db, kind, "acme/app", "linked", Some(77), 3).await;
     let server = MockServer::start().await;
     let table = link_table(kind);
-    let connection = db.connection().clone();
+    let url = db.url().to_owned();
     Mock::given(any())
         .respond_with(move |request: &Request| {
             if request.method.as_str() == "POST" {
                 stage_mid_request(
-                    &connection,
+                    &url,
                     format!(
                         "UPDATE {table} SET clean_streak = 0, \
                          github_issue_fixed_noted_at = NULL WHERE id = {obj}"

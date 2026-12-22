@@ -7,7 +7,9 @@
 //! [`ensure_postgres`] finds a server: `FLAKERADAR_TEST_DATABASE_URL` when it is
 //! set, otherwise one reused Docker container. [`TestDb`] then clones a
 //! migrated template database per test, and [`make_project`] and the other
-//! builders write rows with the documented defaults.
+//! builders write rows with the documented defaults. [`block_on_db`] is for the
+//! one place a test needs its database from synchronous code, inside a stub
+//! server's answer.
 
 // Rust guideline compliant 2026-07-21
 
@@ -41,7 +43,7 @@ pub use app::{
 #[doc(inline)]
 pub use clock::{FixedClock, system_clock};
 #[doc(inline)]
-pub use db::TestDb;
+pub use db::{TestDb, block_on_db};
 #[doc(inline)]
 pub use doubles::{
     CapturedLog, CountingLock, CountingPruner, FailingLock, FailingOnceProcessor,

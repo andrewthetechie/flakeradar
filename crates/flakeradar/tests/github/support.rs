@@ -18,8 +18,8 @@ pub(crate) use flakeradar_test_support::{
     CapturedLog, IssueLink as Link, clear_note, link_of, link_table, stamp, stamp_link, stamp_note,
 };
 use flakeradar_test_support::{
-    TestDb, make_execution, make_job, make_job_execution, make_pipeline, make_project, make_run,
-    make_test_case, system_clock,
+    TestDb, block_on_db, make_execution, make_job, make_job_execution, make_pipeline, make_project,
+    make_run, make_test_case, system_clock,
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{DbBackend, Statement, Value};
@@ -566,16 +566,20 @@ pub(crate) async fn mount_patch(
         .await;
 }
 
-/// Runs one statement on the test's own pool from inside a stub's synchronous answer.
+/// Runs one statement on the test's database from inside a stub's synchronous answer.
 ///
 /// The fixed-note step POSTs the comment and stamps the row afterwards, so the
 /// only place a concurrent admin delete or rescore can commit is while the
-/// request is in flight. `Respond::respond` is synchronous and sqlx drives its
-/// own socket thread, so blocking on the statement here completes even though
-/// the stub's worker thread holds the runtime.
-pub(crate) fn stage_mid_request(db: &sea_orm::DatabaseConnection, sql: String) {
-    block_on(db.execute_raw(Statement::from_string(DbBackend::Postgres, sql)))
-        .expect("the staged statement commits");
+/// request is in flight. `Respond::respond` runs on the stub's own runtime, so
+/// the statement goes through [`block_on_db`] on a connection of its own rather
+/// than through the test's pool, which may hold no idle connection by then.
+pub(crate) fn stage_mid_request(url: &str, sql: String) {
+    block_on_db(url, move |db| async move {
+        db.execute_raw(Statement::from_string(DbBackend::Postgres, sql))
+            .await?;
+        Ok(())
+    })
+    .expect("the staged statement commits");
 }
 
 /// Makes every write to `table` fail, the way a broken link store does.
@@ -597,35 +601,6 @@ pub(crate) async fn fail_link_stores(db: &TestDb, table: &str) {
             .execute_raw(Statement::from_string(DbBackend::Postgres, statement))
             .await
             .expect("the failing trigger installs");
-    }
-}
-
-/// Drives one future to completion on the current thread.
-///
-/// The stub's `Respond::respond` is synchronous, so a mid-request database change
-/// has to drive its query here. sqlx runs each connection's socket on its own
-/// thread, so this thread can block without the reactor it is holding.
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    /// Wakes the thread that parked on one pending poll.
-    struct Unpark(std::thread::Thread);
-
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let mut future = pin!(future);
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            return output;
-        }
-        std::thread::park();
     }
 }
 
