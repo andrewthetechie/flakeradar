@@ -7,13 +7,21 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub day: Date,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub caller_kind: String,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub caller_id: Option<i64>,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub caller_name: String,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub client_name: Option<String>,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub secret_id: Option<i64>,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub repo: Option<String>,
+    #[sea_orm(unique_key = "uq_audit_read_counts")]
     pub action: String,
     pub count: i64,
 }
