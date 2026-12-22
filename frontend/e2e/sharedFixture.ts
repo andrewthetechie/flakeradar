@@ -5,6 +5,9 @@
 //     the test did not list as expected.
 // A new test gets both for free by importing `test` from here instead of
 // "@playwright/test", so a future test cannot leave the rules out.
+import { readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test as base } from "@playwright/test";
 
 /** One /api response the test asked for, named by path (the query is the
@@ -18,7 +21,44 @@ const label = (path: string, status: number) => `${path} -> ${status}`;
 
 const RESOURCE_FAILURE = /status of (\d{3})/;
 
-export const test = base.extend<{ apiFailures: ApiFailure[]; _watch: void }>({
+interface InstallAuth {
+  authenticated: boolean;
+  baseURL: string;
+  cookieName?: string;
+  cookieValue?: string;
+}
+
+let installAuth: InstallAuth | null = null;
+
+/** What start-mock-install.mjs wrote about the install: when the binary
+ *  carries the auth routes, the tests reuse its admin session cookie; a build
+ *  that predates them runs with open reads and no cookie. */
+function auth(): InstallAuth {
+  if (installAuth == null) {
+    const file = join(dirname(fileURLToPath(import.meta.url)), ".auth", "install.json");
+    try {
+      installAuth = JSON.parse(readFileSync(file, "utf8")) as InstallAuth;
+    } catch {
+      installAuth = { authenticated: false, baseURL: "" };
+    }
+  }
+  return installAuth;
+}
+
+export const test = base.extend<{ apiFailures: ApiFailure[]; _watch: void; _session: void }>({
+  // The mock install's admin session, on every test's browser context. Reads
+  // need a credential once the server enforces them; the fixture is silent on
+  // a build that predates the auth routes.
+  _session: [
+    async ({ context }, use) => {
+      const a = auth();
+      if (a.authenticated && a.cookieName && a.cookieValue) {
+        await context.addCookies([{ name: a.cookieName, value: a.cookieValue, url: a.baseURL }]);
+      }
+      await use();
+    },
+    { auto: true },
+  ],
   /** The failures this test deliberately causes. Two ways to fill it:
    *  `test.use({ apiFailures: [...] })` when a test knows them up front, or a
    *  push during the body, which is what `mockApi` does — a mock that answers

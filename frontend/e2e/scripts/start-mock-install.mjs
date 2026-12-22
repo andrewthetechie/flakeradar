@@ -4,7 +4,8 @@
 // `samples/simulate_ci.py` seeds. Nothing here reaches outside the machine — no
 // GitHub token, so no issue filing; no Webhook URL, so no Notifications. The
 // public origin is the localhost URL the browser uses, and the TOTP key is a
-// fixed test value. It makes no User: `e2e/auth-e2e.spec.ts` starts from none.
+// fixed test value. It leaves no User: `e2e/auth-e2e.spec.ts` starts from none
+// and the seed data waits behind a write token whose temporary admin is removed.
 //
 // Playwright calls the default export as `globalSetup`, so the install is up and
 // FULLY SEEDED before the first test navigates: the seeder posts 44 Reports and
@@ -36,9 +37,10 @@ const ROOT = join(FRONTEND, "..");
 const PORT = Number(process.env.E2E_CORE_PORT ?? 8543);
 const PG_PORT = Number(process.env.E2E_PG_PORT ?? 15432);
 const HOST = "127.0.0.1";
-const TOKEN = "e2e-install-token";
 /** Thirty-two "A"s: a TOTP key for a throwaway database. */
 const TOTP_KEY = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
+/** The public origin the browser uses, and the issuer for MCP sign-in. */
+const PUBLIC_URL = `http://localhost:${PORT}`;
 const PG_CONTAINER = "fr-e2e-pg";
 // The supported major is stated once, in the file the whole stack reads; this
 // script derives its image tag from it rather than naming a version of its own.
@@ -97,9 +99,10 @@ async function waitFor(check, label, attempts = 240) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
-function getJson(path) {
+function getJson(path, token = "") {
   return new Promise((resolve, reject) => {
-    const req = request({ host: HOST, port: PORT, path, method: "GET" }, (res) => {
+    const headers = token ? { "x-api-key": token } : {};
+    const req = request({ host: HOST, port: PORT, path, method: "GET", headers }, (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk) => (body += chunk));
@@ -157,12 +160,107 @@ function databaseUrl() {
 }
 
 /** The seeded state every test asserts: 10 Tests in the demo Repo, nothing queued. */
-async function seeded() {
+async function seeded(token) {
   const [summary, queue] = await Promise.all([
-    getJson(`/api/summary?repo=${REPO}`),
-    getJson("/api/reports/summary"),
+    getJson(`/api/summary?repo=${REPO}`, token),
+    getJson("/api/reports/summary", token),
   ]);
   return summary.total_tests === 10 && queue.pending === 0 && queue.failed === 0;
+}
+
+/**
+ * Create a temporary admin, sign in, answer the forced password change, and
+ * mint one write API token for the seeder. The admin and its session are
+ * removed after seeding, so the test specs still meet an install with no Users
+ * and the seeded data is already present; the token outlives its creator.
+ */
+async function bootstrapAuth(bin) {
+  const username = "e2e-seed-admin";
+  // Generated here and removed with the User after the seed.
+  const password = `Br0k3n-R4dar-${Math.random().toString(36).slice(2)}x!7`;
+  const jsonHeaders = { "Content-Type": "application/json", Origin: PUBLIC_URL };
+  const post = async (path, body, cookie) => {
+    const res = await fetch(`${PUBLIC_URL}${path}`, {
+      method: "POST",
+      headers: cookie ? { ...jsonHeaders, Cookie: cookie } : jsonHeaders,
+      body: JSON.stringify(body),
+    });
+    return res;
+  };
+
+  // `flakeradar admin create` reads the password from standard input.
+  const created = spawnSync(bin, ["admin", "create", username], {
+    input: `${password}\n`,
+    encoding: "utf8",
+  });
+  if (created.status !== 0) {
+    throw new Error(`flakeradar admin create exited ${created.status}: ${created.stderr ?? ""}`);
+  }
+
+  let login = await post("/api/auth/login", { username, password });
+  if (!login.ok) throw new Error(`login -> ${login.status}`);
+  let cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+  const answer = await login.json();
+
+  if (answer.user?.must_change_password) {
+    const changed = await post(
+      "/api/account/password",
+      { current_password: password, new_password: password },
+      cookie,
+    );
+    if (!changed.ok) throw new Error(`the forced password change -> ${changed.status}`);
+    login = await post("/api/auth/login", { username, password });
+    if (!login.ok) throw new Error(`re-login -> ${login.status}`);
+    cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+  }
+
+  const minted = await post(
+    "/api/admin/tokens",
+    { name: "e2e-seed", access_level: "write", all_repos: true, repos: [], expires_at: null },
+    cookie,
+  );
+  if (!minted.ok) throw new Error(`POST /api/admin/tokens -> ${minted.status}`);
+  const { secret: token } = await minted.json();
+  return token;
+}
+
+/** Remove every User after seeding, keeping the seed token and its data. */
+function clearUsers() {
+  if (!DATABASE_URL) {
+    run("docker", [
+      "exec",
+      PG_CONTAINER,
+      "psql",
+      "-U",
+      "flakeradar",
+      "-d",
+      "flakeradar",
+      "-q",
+      "-c",
+      "DELETE FROM users",
+    ]);
+    return;
+  }
+  const url = new URL(DATABASE_URL);
+  const port = url.port || "5432";
+  const container = run("docker", ["ps", "--filter", `publish=${port}`, "--format", "{{.ID}}"])
+    .split("\n")
+    .filter(Boolean)[0];
+  if (!container) {
+    throw new Error(`no Postgres container publishes port ${port}; cannot clear the seed admin`);
+  }
+  run("docker", [
+    "exec",
+    container,
+    "psql",
+    "-U",
+    decodeURIComponent(url.username),
+    "-d",
+    decodeURIComponent(url.pathname.replace(/^\//, "")),
+    "-q",
+    "-c",
+    "DELETE FROM users",
+  ]);
 }
 
 /** Boot the install, seed it, and answer the function that stops it again. */
@@ -178,15 +276,12 @@ export default async function startMockInstall() {
     env: {
       ...process.env,
       FLAKERADAR_DATABASE_URL: databaseUrl(),
-      FLAKERADAR_API_TOKEN: TOKEN,
       FLAKERADAR_HOST: HOST,
       FLAKERADAR_PORT: String(PORT),
-      FLAKERADAR_PUBLIC_URL: `http://localhost:${PORT}`,
+      FLAKERADAR_PUBLIC_URL: PUBLIC_URL,
       FLAKERADAR_TOTP_KEY: TOTP_KEY,
-      // No token, so no GitHub task; no Webhook URL, so no Notifications. Both
-      // are left unset rather than set to nothing, so this install cannot reach
-      // the network — and it needs no `FLAKERADAR_ALLOW_INSECURE`, because the
-      // token above is not the shipped default.
+      // No GitHub token, so no issue filing; no Webhook URL, so no
+      // Notifications — this install cannot reach the network.
       RUST_LOG: process.env.E2E_RUST_LOG ?? "warn",
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -214,16 +309,23 @@ export default async function startMockInstall() {
       await getJson("/api/health/ready");
       return true;
     }, "the server to answer /api/health/ready");
+    const token = await bootstrapAuth(bin);
     // The seed's counts are only the seed's counts on an empty database.
-    const repos = await getJson("/api/repos");
+    const repos = await getJson("/api/repos", token);
     if (repos.length > 0) {
       throw new Error(
         `${databaseUrl()} already holds ${repos.map((r) => r.name).join(", ")}: the mock install needs an empty database`,
       );
     }
     // 14 CI runs of demo/shop: 43 Reports, then the worker drains the queue.
-    run("python3", [join(ROOT, "samples", "simulate_ci.py"), `http://${HOST}:${PORT}`, TOKEN]);
-    await waitFor(seeded, `the seed to show 10 Tests of ${REPO} with an empty queue`);
+    run("python3", [
+      join(ROOT, "samples", "simulate_ci.py"),
+      `http://${HOST}:${PORT}`,
+      token,
+    ]);
+    await waitFor(() => seeded(token), `the seed to show 10 Tests of ${REPO} with an empty queue`);
+    // The specs meet an install with no Users and already-seeded data.
+    clearUsers();
   } catch (error) {
     await stop();
     const log = lines.slice(-20).join("\n");
