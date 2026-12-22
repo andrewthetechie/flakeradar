@@ -267,6 +267,7 @@ impl std::fmt::Debug for CodeBody {
 pub(crate) async fn totp_confirm(
     State(state): State<AppState>,
     signed: Signed,
+    client: Client,
     SecretJson(body): SecretJson<CodeBody>,
 ) -> RouteResult<Response> {
     let ip = signed.client_ip.as_deref();
@@ -320,6 +321,7 @@ pub(crate) async fn totp_confirm(
         &sealed,
         step,
         &hashes,
+        client.cookie.as_deref().unwrap_or_default(),
         &signed.caller,
         ip,
         now,

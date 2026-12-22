@@ -1572,6 +1572,80 @@ async fn a_new_password_must_differ_from_the_current_one() {
 }
 
 #[tokio::test]
+async fn enabling_2fa_ends_other_sessions_but_keeps_mcp_grants() {
+    let public = flakeradar_test_support::MCP_PUBLIC_URL;
+    let site = site(&[
+        ("FLAKERADAR_TOTP_KEY", KEY_A),
+        ("FLAKERADAR_PUBLIC_URL", public),
+    ])
+    .await;
+    let signed =
+        flakeradar_test_support::mcp_sign_in(&site.app, &site.db, "ada", AccessLevel::Write, &[])
+            .await;
+    let login = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({"username": "ada", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let other = cookie_of(&login);
+    assert_ne!(other, signed.cookie);
+
+    let start = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/account/totp/start",
+        Some(&signed.cookie),
+        Some(json!({"current_password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let secret = text_of(&start.json(), "secret");
+    let confirm = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/account/totp/confirm",
+        Some(&signed.cookie),
+        Some(json!({"code": site.code(&secret)})),
+    )
+    .await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.text());
+
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&signed.cookie))
+            .await
+            .status,
+        StatusCode::OK,
+        "the session that enabled 2FA stays"
+    );
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&other)).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the User's other sessions end"
+    );
+    let mcp = flakeradar_test_support::mcp_call(
+        &site.app,
+        &signed.access_token,
+        "tools/list",
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        mcp.status,
+        StatusCode::OK,
+        "the MCP grant stays: {}",
+        mcp.text()
+    );
+}
+
+#[tokio::test]
 async fn two_password_changes_at_once_change_it_once() {
     let site = site(&[]).await;
     site.user("ada", AccessLevel::Read, false).await;

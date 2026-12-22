@@ -14,6 +14,7 @@ use sea_orm::{
 };
 
 use crate::audit::{self, AuditRecord};
+use crate::auth::hash_secret;
 use crate::error::DbError;
 use crate::oauth;
 use crate::sql::{get, one, rows};
@@ -160,17 +161,24 @@ pub async fn start(
 /// Turns 2FA on for a pending enrollment and stores its recovery code hashes.
 ///
 /// `sealed` must still be the stored ciphertext, so a code proved against one
-/// secret cannot confirm a later one. The `totp.enable` entry commits with the
-/// change. Answers `false` when the pending secret is gone or replaced.
+/// secret cannot confirm a later one. `keep_secret` is the cookie secret of the
+/// session that confirmed it; every other session of the User ends, while MCP
+/// grants stay. The `totp.enable` entry commits with the change. Answers `false`
+/// when the pending secret is gone or replaced.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one fact of the enrollment and its Audit entry"
+)]
 pub async fn confirm(
     db: &(impl ConnectionTrait + TransactionTrait),
     sealed: &StoredTotp,
     step: i64,
     code_hashes: &[String],
+    keep_secret: &str,
     actor: &Caller,
     ip: Option<&str>,
     now: DateTimeWithTimeZone,
@@ -206,6 +214,15 @@ pub async fn confirm(
         )
         .await?;
     }
+    let _ = exec(
+        &transaction,
+        "DELETE FROM sessions WHERE user_id = $1 AND secret_hash <> $2",
+        vec![
+            Value::from(sealed.user_id),
+            Value::from(hash_secret(keep_secret)),
+        ],
+    )
+    .await?;
     record(
         &transaction,
         "totp.enable",
