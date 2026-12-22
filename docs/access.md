@@ -1,157 +1,293 @@
 # Users, tokens and Scopes
 
-Every request to FlakeRadar needs a credential. This page explains the two
-kinds of Caller — **Users** and **API tokens** — what a **Scope** limits, how
-rotation works, what two-factor authentication costs and how to recover its
-key, where everything is written to the **Audit log**, and the two settings
-that make a proxy install correct: `PUBLIC_URL` and `TRUSTED_PROXIES`.
+Every request to FlakeRadar needs a credential. A request comes from a **User** or an **API token**. This guide shows how to create the first admin, manage Users and API tokens, turn on two-factor authentication, recover access, and read the **Audit log**. The [reference](access-reference.md) describes the Caller kinds, Access levels, Scopes, sessions, login limits, 2FA key behavior, and Audit entries.
 
-## The two kinds of Caller
+## Who may do what
 
-| | User | API token |
-|---|---|---|
-| Signs in | Browser, password (+ 2FA when enrolled) | No sign-in; the token is the credential |
-| Sent as | The `flakeradar_session` cookie | `X-API-Key` header, or `Authorization: Bearer` |
-| Access level | read, write or admin | read or write |
-| Scope | All repos or a list of Repos | All repos or a list of Repos |
-| Quarantine, acknowledge | Yes (write level, in Scope) | No — these are human decisions |
-| Admin endpoints | Admin users only | Never |
-| MCP | Signs in through [OAuth](mcp.md) | Not accepted on `/mcp/` |
+| Action | Who |
+|---|---|
+| Read Repo data, the quarantine list | A User or API token at `read` level or higher, inside its Scope |
+| Upload a Report, link or unlink an issue, retry or delete a failed Report | A User or API token at `write` level or higher, inside its Scope |
+| Quarantine or acknowledge a Test or Job | A User at `write` level or higher, inside its Scope. An API token gets `403` |
+| Read `/metrics` | A User or API token with a Scope of all Repos |
+| Manage Users and API tokens, read the Audit log, delete a Repo or Project | An admin User session only |
+| Sign in, first-run page, health checks, API description, OAuth discovery | Open |
+| `/mcp/` | A User signed in through [OAuth](mcp.md). An API token gets `401` |
 
-An access level answers *what may this Caller do*; a Scope answers *which
-Repos does it cover*. Repo data outside a Caller's Scope answers `404`,
-exactly as a missing Repo does; an upload outside the Scope answers `403`
-with one message, whether or not the Repo exists. A Scope entry may name a
-Repo that has no data yet — a new Repo can start with its own token.
+A Repo outside the Caller's Scope answers `404` on reads, as a missing Repo does. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` whether or not the Repo exists. A request with no valid credential answers `401`. A valid credential that lacks the required level answers `403`.
 
-Every read needs a credential, including the dashboards' data reads and the
-Prometheus metrics. The health checks, the first-run page and the sign-in
-endpoints are open.
+## Create the first admin
 
-## Users
+A new install has no User and no default password. Until a User exists, the web UI shows the `Set up FlakeRadar` page at `/setup`. That page shows the command `flakeradar admin create <username>`, asks you to replace `<username>`, and has a `Go to sign in` link to `/login`.
 
-An admin creates Users on `/admin/users` with a username, an initial password,
-an access level and a Scope. Usernames are unique without regard to case, and
-there is no email address. A User with an admin-set password must replace it
-at first sign-in.
+The CLI reads the password from a prompt or from standard input. It never takes a password as an argument. The password must have 12 to 1024 characters, with a letter, a digit, and a special character.
 
-Passwords are at least 12 characters with a letter, a digit and a special
-character, hashed with Argon2id. Password changes end every other session of
-that User. Deleting a User removes the sign-in, the sessions, the 2FA
-enrollment and the MCP connections; the Audit log keeps their entries readable.
+The command creates a User at `admin` access level with a Scope of all Repos. It runs migrations itself, so it can run before the server starts.
 
-### Sessions
+### Bare binary
 
-A sign-in creates a session: a random value whose SHA-256 is stored, carried
-in an `HttpOnly`, `SameSite=Lax` cookie named `flakeradar_session` (with the
-`__Host-` prefix when `PUBLIC_URL` is https). A session ends after 7 idle days
-or 30 days in total, and at once when its User changes password, is disabled
-or is deleted. Users see and end their own sessions on `/account`.
+Set `FLAKERADAR_DATABASE_URL`, or put it in `.env`, then run:
 
-### Login protection
+```bash
+FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+  ./flakeradar admin create admin
+```
 
-Repeated failed logins are slowed down per username and per client IP. After
-three failures, login asks for an ALTCHA proof of work that FlakeRadar itself
-serves. An unknown username and a wrong password answer the same way in about
-the same time. A forwarded client IP only counts when the connection comes
-from a proxy listed in `TRUSTED_PROXIES`.
+The command prompts for `Password:` and `Confirm password:` without echo. To send the password through standard input, use one line:
+
+```bash
+printf '%s\n' "$ADMIN_PASSWORD" | \
+  FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+  ./flakeradar admin create admin
+```
+
+Start the server with `./flakeradar`, then open `http://127.0.0.1:8000`. Sign in at `/login` with the username and password you entered. The CLI sets `must_change_password` to false, so the admin does not have to replace that password.
+
+### Docker Compose
+
+In a clone of this repository:
+
+```bash
+cp .env.example .env
+# Set POSTGRES_PASSWORD and FLAKERADAR_PUBLIC_URL in .env.
+docker compose up --build -d
+docker compose run --rm flakeradar admin create admin
+```
+
+`docker compose run` starts the database, applies migrations, and prompts for the password. To send the password through standard input:
+
+```bash
+printf '%s\n' "$ADMIN_PASSWORD" | \
+  docker compose run --rm -T flakeradar admin create admin
+```
+
+If the server container is already running, this command does the same:
+
+```bash
+docker compose exec flakeradar /flakeradar admin create admin
+```
+
+Open `http://localhost:8000` and sign in at `/login`.
+
+### Plain Docker
+
+The image has no shell. Its entrypoint is `/flakeradar`, so the command starts with `admin create admin`. Do not wrap the command in `sh -c`. The image is `ghcr.io/andrewthetechie/flakeradar:<tag>`.
+
+For the interactive prompt:
+
+```bash
+docker run --rm -it \
+  -e FLAKERADAR_DATABASE_URL='postgresql://flakeradar:flakeradar@db.example.com:5432/flakeradar' \
+  ghcr.io/andrewthetechie/flakeradar:0.5.0 admin create admin
+```
+
+To send the password through standard input:
+
+```bash
+printf '%s\n' "$ADMIN_PASSWORD" | docker run --rm -i \
+  -e FLAKERADAR_DATABASE_URL='postgresql://flakeradar:flakeradar@db.example.com:5432/flakeradar' \
+  ghcr.io/andrewthetechie/flakeradar:0.5.0 admin create admin
+```
+
+Use a database URL that the container can reach. `-i` keeps standard input open for the password. `-it` allocates a terminal for the prompt.
+
+### Add a second admin
+
+Run `admin create <username>` again with another username. An existing admin can also open `/admin/users` and click `Create user`.
+
+An admin always has a Scope of all Repos. The server refuses to delete, disable, or demote the last active admin, with `409` and `cannot remove, disable or demote the last active admin`.
+
+### Recover a lost admin password or 2FA
+
+Use the CLI on the server, or in a container that can reach the database. The commands need the database URL but no web session.
+
+Bare binary:
+
+```bash
+./flakeradar admin reset-password admin
+./flakeradar admin reset-password admin --clear-2fa
+```
+
+Docker Compose:
+
+```bash
+docker compose run --rm flakeradar admin reset-password admin --clear-2fa
+```
+
+Plain Docker:
+
+```bash
+docker run --rm -it \
+  -e FLAKERADAR_DATABASE_URL='postgresql://flakeradar:flakeradar@db.example.com:5432/flakeradar' \
+  ghcr.io/andrewthetechie/flakeradar:0.5.0 admin reset-password admin --clear-2fa
+```
+
+Each command prompts for the new password twice, or reads one line from standard input. The password must follow the password policy.
+
+`admin reset-password` sets the new password and ends all sessions of that User. It does not force another password change. With `--clear-2fa`, it also deletes the authenticator secret and recovery codes, and clears the block from wrong authenticator codes. The User can enroll 2FA again at `/account`.
+
+The CLI has no sign-in. Any person with the binary or image, the database URL, and network access to the database can create admins and reset passwords and 2FA. Restrict access to the server, the database, and the database credentials. An admin can also reset a password or 2FA on `/admin/users` while signed in.
+
+## Manage Users in the web UI
+
+Only an admin User session can open `/admin/users`. The page has tabs `Users`, `API tokens`, `Repos`, and `Audit log`.
+
+### Create a User
+
+1. Open `/admin/users` and click `Create user`.
+2. Enter `Username` and `Initial password`. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
+3. Choose `Access level`: `read`, `write`, or `admin`.
+4. Leave `All repos` selected, or clear it and add each Repo as `owner/name`.
+5. Click `Save`.
+
+A Repo in a Scope may have no data yet. The Scope covers it when its first Report arrives.
+
+A User created in the web UI must set a new password after the first sign-in. The page `Choose your own password` replaces every other page until the User changes the password. API routes outside `/api/auth/`, `/api/account/password`, and the health checks answer `403` with `code: "password_change_required"`.
+
+### Access levels and Scope
+
+- `read` reads Repo data and the quarantine list inside the Scope.
+- `write` adds uploads, Issue links, Report retry and delete, and quarantine and acknowledge for a User.
+- `admin` adds User and API token management, the Audit log, and Repo and Project delete. An admin always covers all Repos.
+
+A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowercases every name in the list. Lists, counts, and searches show only the Repos in the Scope.
+
+### Change access or Scope
+
+Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. The change applies to the next request of that User. The server refuses to demote the last active admin.
+
+### Disable and enable
+
+Click `Disable`, then click `Disable` in the dialog. The User cannot sign in, and all sessions end at once. The button is hidden on your row. The server also refuses to disable the last active admin.
+
+Click `Enable` on a disabled User, then click `Enable` in the dialog. The User can sign in again with the same password.
+
+### Set a password
+
+Click `Set password`, enter a new password that follows the policy, and click `Set password`. The User must choose another password at the next sign-in. All sessions of that User end.
+
+### Reset 2FA
+
+When the User has 2FA enabled, or the wrong-code block is active, the row has `Reset 2FA`. A blocked User also shows `codes blocked: too many wrong ones. Reset 2FA to lift it.` Click `Reset 2FA`, then click `Reset 2FA` in the dialog. The server deletes the authenticator secret and the recovery codes, ends all sessions of that User, and lifts the wrong-code block. The User can enroll 2FA again at `/account`.
+
+### Delete a User
+
+Click `Delete`, type the username, and click `Delete user`. Delete clears the sign-in, sessions, 2FA enrollment, and connected MCP clients. The Audit log keeps entries for that User with the User id and the username as it was. A deleted id is never reused. The server refuses to delete the last active admin.
+
+## What a User manages alone
+
+Open `/account` from the User menu at the top right. The page has these sections:
+
+- `Password`: enter the current password, the new password, and the new password again, then click `Change password`. The password follows the same policy. The change ends every other session and keeps the current session.
+- `Two-factor authentication`: see [Turn on 2FA](#turn-on-2fa). With 2FA on, the section shows `On — codes required at sign-in.` and a `Turn off 2FA` button that asks for the current password.
+- `Sessions`: each live session shows when it signed in, when it was last seen, its IP address, and its user agent. The current session has `this session`. Click `End`, then click `End session` in the dialog. Ending the current session signs you out. A session ends after 7 days without use or 30 days in total.
+- `MCP clients`: each connected client shows its name, access (`read-only` or `read + write`), when the User approved it, and when it was last used. Click `Disconnect`, then click `Disconnect` in the dialog to end its access at once. This section needs a valid `FLAKERADAR_PUBLIC_URL`. Without one it shows that MCP sign-in is unavailable. See [MCP server for agents](mcp.md) for the client setup and the approval page.
+- `Your activity`: your sign-ins, failed sign-ins, sign-outs, and MCP approvals and disconnects, newest first.
+
+Signing out with `Log out` in the User menu ends the current session. A password change, an admin password reset, a 2FA reset, a disable, or a User delete ends other sessions as described in the [reference](access-reference.md#sessions).
+
+### Turn on 2FA
+
+1. Configure `FLAKERADAR_TOTP_KEY` or `FLAKERADAR_TOTP_KEY_FILE` on the server. Without a key, the section says 2FA is not available.
+2. At `/account`, enter your current password and click `Set up 2FA`.
+3. Scan the QR code with an authenticator app, or copy the manual key.
+4. Enter the `Code from the app` and click `Confirm`.
+5. Store the ten recovery codes shown under `Recovery codes`. Use `Copy to clipboard` or `Download`. Then click `I saved my codes`.
+
+FlakeRadar shows the recovery codes once, and each code works once. A recovery code ignores case, spaces, and dashes.
+
+At sign-in, after the password, the page `Two-factor authentication` asks for the `Authenticator code`. Tick `Use a recovery code instead` to enter a recovery code. A code works once. After 20 wrong authenticator codes in 24 hours, FlakeRadar checks no authenticator codes for that User until the window passes or an admin resets 2FA. A recovery code still works.
+
+If the authenticator app is lost and no recovery code remains, an admin can click `Reset 2FA` on `/admin/users`, or the operator can run `flakeradar admin reset-password <username> --clear-2fa`.
 
 ## API tokens
 
-One token per CI system, one per script. Create one on `/admin/tokens` or
-mint one from a script:
+Create a separate API token for each CI system or script. Separate tokens limit the effect of a leak, make rotation independent, and show which system did what in the Audit log. Use `read` for a system that only reads, such as a quarantine filter or Prometheus.
+
+### Create a token
+
+1. Open `/admin/tokens` and click `Create token`.
+2. Enter `Name`, choose `Access level` (`read` or `write`), and set `Scope` to `All repos` or a list of Repos.
+3. Choose `Expires`: `Never`, or `On date`. A new token dates to one year out unless you change it. The server uses 365 days when a request gives no expiry.
+4. Click `Create token`.
+
+FlakeRadar shows the secret once under `Secret for “<name>”`. Use `Copy to clipboard`, then click `I stored the secret`. The secret starts with `flkr_` and holds 32 random bytes in base64url. The server stores only its SHA-256 hash.
+
+Send the secret in the `X-API-Key` header, or in `Authorization: Bearer`:
 
 ```bash
-scripts/bootstrap-auth.sh --base-url https://flakeradar.example.com \\
-  --container-cmd "docker compose exec -T flakeradar" \\
-  --token-name ci --access write --repo acme/app
+curl -H "X-API-Key: $FLAKERADAR_TOKEN" \
+  "https://flakeradar.example.com/api/quarantine?repo=acme/app&project=backend"
 ```
 
-The secret — `flkr_` plus base64 of 32 random bytes — is shown **once** and
-stored only as its SHA-256 hash. A database leak therefore exposes no usable
-token. Send the secret as `X-API-Key: flkr_…` (or
-`Authorization: Bearer flkr_…`).
+A token page shows status `active`, `expiring`, `expired`, or `revoked`. A token reports `expiring` in the 14 days before its expiry, and the `Expires` column shows `in N days`.
 
-Rotation adds a second secret to the token and gives the old one an end time
-you choose — none up to 7 days, 24 hours by default — so CI keeps reporting
-while you replace the secret. The token page shows each secret's last four
-characters and when it was last used, so you can see when a rotation is
-finished. Revocation is permanent; expired and revoked tokens stay listed so
-their audit history makes sense. A warning appears 14 days before a token
-expires.
+### Limit a token
 
-| Credential | Access level | Typical use |
-|---|---|---|
-| CI upload step | write | `POST /api/ingest`, pipeline reports |
-| Quarantine filter in CI | read | `GET /api/quarantine` |
-| Prometheus | read | `GET /metrics` |
-| MCP client | — | OAuth sign-in as a User; tokens are not accepted |
+Create the token with the narrowest `Access level` and `Scope` that works. Click `Edit` to change `Name`, `Access level`, `Scope`, or `Expires` later. The change applies to the next request. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` A read outside the Scope answers `404` as a missing Repo does.
 
-## Two-factor authentication
+### Rotate a token
 
-Users enroll on `/account`: scan the QR code (or type the key) into an
-authenticator app, confirm one code, and store the ten recovery codes — each
-works once. After that, sign-in asks for a code, and a recovery code fills in
-when the app is lost.
+1. On `/admin/tokens`, click `Rotate` for the token.
+2. Choose how long the old secret stays valid under `Old secret stays valid for`: `No overlap`, `1 hour`, `24 hours` (the default), or `7 days`.
+3. Click `Rotate`. Copy the new secret shown once and store it in the CI system before the old secret expires.
 
-The authenticator secrets are encrypted at rest under a key from the
-environment:
+The token keeps both secrets during the overlap. The `Secrets` column lists each secret with its last four characters, its `valid until` time, and its `used` time. The old secret stops working at its `valid until` time or at revocation.
 
-```bash
-TOTP_KEY=$(openssl rand -base64 32)          # or:
-TOTP_KEY_FILE=/etc/flakeradar/totp-key
-```
+### Find out who still uses the old secret
 
-Without a key, Users are simply not offered 2FA — it is never skipped because
-of a configuration error.
+1. On `/admin/tokens`, look at the `Secrets` cell of the rotated token. The old secret shows its `valid until` time and its last `used` time.
+2. Open `/admin/audit` and set `Caller kind` to `api_token`. Set `Repo` and `Action` to narrow the rows, for example Repo `acme/app` and Action `report.upload`.
+3. Look at the `Caller` column. It shows the token name and `secret #N`. Rows with the old secret id show that the old secret still sends requests. The `Client` and `IP` columns show where they come from.
+4. Replace that CI system's secret with the new `flkr_…` value, then check again. When the old secret's `used` time stops changing and its `valid until` time passes, the rotation is complete.
 
-**Rotating the key** (e.g. the old one may have been read): generate a new
-key, set it as `TOTP_KEY`, and set the old one as `TOTP_KEY_PREVIOUS`. On the
-next start, FlakeRadar decrypts every stored secret with the previous key and
-re-encrypts it under the new one, so nobody enrolls again.
+If you know the token id, also set `Caller id` to that number. The API returns the token id on `/api/admin/tokens`.
 
-**Lost key**: if the key is gone and was not kept as `TOTP_KEY_PREVIOUS`,
-stored secrets cannot be decrypted. FlakeRadar starts anyway, 2FA never gets
-skipped, and the problem is reported as an error log naming the affected
-Users, as a banner for admins on every page, and as a metric. Repair: set
-`TOTP_KEY` back to the correct key (and the old one as `TOTP_KEY_PREVIOUS` so
-the secrets are re-encrypted); each affected User then turns 2FA off and on
-again, or an admin resets it from `/admin/users`.
+### Revoke a token
 
-## Audit log
+Click `Revoke`, then click `Revoke token` in the dialog. The server refuses reports with that secret at once. Revocation is permanent. Revoked and expired tokens stay in the list, with their secrets, so the Audit log history stays readable.
 
-Every write, sign-in, failed sign-in, refused request and admin change is
-recorded: the time, the Caller (User, API token, CLI, system or anonymous),
-the MCP client where there is one, the action, the Repo, the target, the
-outcome (`ok`, `denied`, `failed`) and the client IP. No password, code,
-token or cookie is ever recorded. Entries are written in the change's own
-transaction, so an unrecorded change does not happen, and are pruned after
-`FLAKERADAR_AUDIT_RETENTION_DAYS` (90 by default).
+## The Audit log
 
-Admins browse it on `/admin/audit`: filter by caller kind and id, Repo,
-action, outcome and date; a second tab counts the read API calls per day,
-Caller and action; a CSV export streams every matching row (cells that start
-with `= + - @` are escaped, so it is safe to open in a spreadsheet). Users see
-their own sign-ins and MCP connections on `/account`.
+Open `/admin/audit`. The page has two tabs: `Actions` and `Reads`.
 
-## HTTPS, proxies, and the two settings that matter
+`Actions` lists every recorded write, sign-in, failed sign-in, refused request, and admin change. The table columns are `When`, `Caller`, `Action`, `Repo`, `Target`, `Outcome`, `Client`, and `IP`. `Caller` shows the User, token, or other Caller, and `secret #N` when the request used a token secret. `Client` shows the MCP client name when there is one. `Outcome` is `ok`, `denied`, or `failed`.
 
-**`PUBLIC_URL`** is this install's public origin, e.g.
-`https://flakeradar.example.com`. Three things depend on it:
+`Reads` counts read API calls per day, Caller, Repo, and action. It does not list each read.
 
-- session cookies are `Secure` (with the `__Host-` prefix) only when it is
-  https;
-- MCP clients cannot sign in unless it is set — the OAuth issuer is
-  `PUBLIC_URL` itself (https, or http on localhost only);
-- notification and comment links point there.
+The filters are `Caller kind` (`user`, `api_token`, `cli`, `system`, or `anonymous`), `Caller id`, `Repo`, `Action`, `Outcome`, `From`, and `To`. The URL holds the filters, so you can share or bookmark an investigation. `Download CSV` on the `Actions` tab streams every matching row with these columns:
 
-**`TRUSTED_PROXIES`** is the comma-separated list of the proxy IPs or CIDRs in
-front of FlakeRadar. A `Forwarded`/`X-Forwarded-For` client address is
-believed only when the TCP connection comes from one of these proxies; any
-other client-supplied address is ignored and the socket address is used. The
-client address feeds the audit log's `ip` column and the login rate limits —
-without a correct list, every request looks like it came from the proxy.
+`id,at,caller_kind,caller_id,caller_name,client_name,secret_id,action,repo,target,outcome,ip,detail`
 
-A typical deployment: FlakeRadar binds loopback or the Docker network, a
-reverse proxy terminates TLS, `PUBLIC_URL` names the https origin, and the
-proxy's IP is in `TRUSTED_PROXIES`.
+FlakeRadar adds a leading apostrophe to cells that start with `=`, `+`, `-`, or `@`, so a spreadsheet opens the file safely. The download records an `audit.export` entry.
+
+FlakeRadar records no password, code, token secret, or cookie. It writes the entry for a change in the same transaction as the change. By default it keeps entries for 90 days. Set `FLAKERADAR_AUDIT_RETENTION_DAYS` to change that period.
+
+### Example: find the use of a token
+
+1. Open `/admin/audit` and stay on `Actions`.
+2. Set `Caller kind` to `api_token`.
+3. Optionally set `Repo` to `acme/app`, `Action` to `report.upload`, and the `From` and `To` dates.
+4. Read the rows. The `Caller` column names the token and `secret #N`. `Target` holds the Report id, `Outcome` shows `ok` or `denied`, and `IP` shows the source address.
+5. Repeat on the `Reads` tab to see how many read calls that token made for each Repo and action, per day.
+6. Click `Download CSV` for every matching row with all fields.
+
+If the server refused a request by that token, the same filters with `Outcome` set to `denied` show it. For example, a `report.upload` row with Repo `other/repo` and Outcome `denied` is an upload outside the Scope.
+
+### Example: find who quarantined a Test
+
+1. Get the Test id. Open the Test in the dashboard and read the `test` number in the URL, for example `?test=42`, or read `id` from `GET /api/tests`.
+2. Open `/admin/audit` and set `Action` to `test.quarantine`.
+3. Optionally set `Repo` to `acme/app`, `Caller kind` to `user`, and the `From` and `To` dates.
+4. Find the row with `Target` equal to the Test id. The `Caller` column shows the username and `user` kind. `When` gives the time, `Repo` gives the Repo, and `IP` gives the address.
+5. Set `Action` to `test.unquarantine` to find who cleared the quarantine. Set `Outcome` to `denied` to find refused attempts, such as an API token that tried to quarantine.
+
+`Target` is the Test id. A `test.quarantine` row with Outcome `ok` is the decision itself.
+
+### Other common filters
+
+- Set `Action` to `user.create`, `user.update`, `user.disable`, `user.enable`, or `user.delete` to see changes to a User.
+- Set `Action` to `token.create`, `token.update`, `token.rotate`, or `token.revoke` to see changes to an API token.
+- Set `Action` to `login` or `login.challenge_failed` and `Outcome` to `failed` to see failed sign-ins. `detail` holds the reason, such as `wrong_password`, `unknown_user`, `challenge`, or `throttled`.
+- Set `Caller kind` to `user` and leave `Action` empty to see the actions of a User, with the MCP client name in `Client`.
+- Set `Action` to `mcp.approve` or `mcp.disconnect` to see MCP client approvals and disconnects.
