@@ -203,7 +203,10 @@ test("a denied client gets access_denied and no code", async ({ page }) => {
   }
   await page.goto("/account");
   const section = page.getByRole("region", { name: "MCP clients" });
-  await patiently(section.getByText(/Agents signed in through MCP/)).toBeVisible();
+  // The list has loaded, so an absent row means no grant.
+  await patiently(
+    section.getByRole("table").or(section.getByText("No connected clients.")),
+  ).toBeVisible();
   await expect(section.getByText("Denied agent")).toHaveCount(0);
 });
 

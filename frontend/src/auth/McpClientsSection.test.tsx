@@ -4,10 +4,19 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpClientsSection } from "./McpClientsSection";
-import { jsonResponse, stubAuthFetch } from "../test/authStub";
+import { jsonResponse, stubAuthFetch, unmatched } from "../test/authStub";
 import type { McpClient } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
+
+/** Stubs the section's endpoints; any other request fails the test. */
+function stubClients(reply: (url: string, init?: RequestInit) => Promise<Response>) {
+  const fetch = vi.fn((url: string, init?: RequestInit) =>
+    url.startsWith("/api/account/mcp-clients") ? reply(url, init) : unmatched(url),
+  );
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
 
 function aClient(overrides: Partial<McpClient> = {}): McpClient {
   return {
@@ -45,17 +54,14 @@ describe("McpClientsSection", () => {
     const user = userEvent.setup();
     const deletes: string[] = [];
     let listed = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init?: RequestInit) => {
-        if (init?.method === "DELETE") {
-          deletes.push(url);
-          return Promise.resolve(new Response(null, { status: 204 }));
-        }
-        listed++;
-        return Promise.resolve(jsonResponse(200, { items: listed === 1 ? [aClient()] : [] }));
-      }),
-    );
+    stubClients((url, init) => {
+      if (init?.method === "DELETE") {
+        deletes.push(url);
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      listed++;
+      return Promise.resolve(jsonResponse(200, { items: listed === 1 ? [aClient()] : [] }));
+    });
     render(<McpClientsSection />);
     await screen.findByText("Cursor");
     await user.click(screen.getByRole("button", { name: "Disconnect Cursor" }));
@@ -68,8 +74,7 @@ describe("McpClientsSection", () => {
 
   it("keeps the client when the confirmation is cancelled", async () => {
     const user = userEvent.setup();
-    const fetch = vi.fn().mockResolvedValue(jsonResponse(200, { items: [aClient()] }));
-    vi.stubGlobal("fetch", fetch);
+    const fetch = stubClients(() => Promise.resolve(jsonResponse(200, { items: [aClient()] })));
     render(<McpClientsSection />);
     await user.click(await screen.findByRole("button", { name: "Disconnect Cursor" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
@@ -79,7 +84,7 @@ describe("McpClientsSection", () => {
   });
 
   it("announces a read that never reached the server", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue("offline"));
+    stubClients(() => Promise.reject("offline"));
     render(<McpClientsSection />);
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
   });

@@ -13,7 +13,7 @@ vi.mock("./redirect", () => ({
 import { AuthorizePage } from "./AuthorizePage";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import type { AuthorizeAnswer } from "./api";
-import { aMe, jsonResponse } from "../test/authStub";
+import { aMe, jsonResponse, unmatched } from "../test/authStub";
 
 function at(path: string) {
   window.history.replaceState(null, "", path);
@@ -55,25 +55,29 @@ function okAnswer(
   return { ...okBase, ...overrides };
 }
 
-function stubAuthorize(reply: () => AuthorizeAnswer) {
-  const posts: unknown[] = [];
+/** Stubs the one endpoint the page talks to; any other request fails the test. */
+function stubApi(reply: (url: string, init?: RequestInit) => Promise<Response>) {
   vi.stubGlobal(
     "fetch",
-    vi.fn((url: string, init?: RequestInit) => {
-      if (url.startsWith("/api/oauth/authorize") && init?.method === "POST") {
-        posts.push(JSON.parse(String(init.body)));
-        return Promise.resolve(jsonResponse(200, { redirect_to: "cursor://callback" }));
-      }
-      if (url.startsWith("/api/oauth/authorize")) {
-        const answer = reply();
-        if (answer.kind === "invalid")
-          return Promise.resolve(jsonResponse(400, { detail: answer.detail }));
-        if (answer.kind === "unavailable") return Promise.resolve(jsonResponse(404, {}));
-        return Promise.resolve(jsonResponse(200, answer));
-      }
-      return Promise.resolve(jsonResponse(200, {}));
-    }),
+    vi.fn((url: string, init?: RequestInit) =>
+      url.startsWith("/api/oauth/authorize") ? reply(url, init) : unmatched(url),
+    ),
   );
+}
+
+function stubAuthorize(reply: () => AuthorizeAnswer) {
+  const posts: unknown[] = [];
+  stubApi((_url, init) => {
+    if (init?.method === "POST") {
+      posts.push(JSON.parse(String(init.body)));
+      return Promise.resolve(jsonResponse(200, { redirect_to: "cursor://callback" }));
+    }
+    const answer = reply();
+    if (answer.kind === "invalid")
+      return Promise.resolve(jsonResponse(400, { detail: answer.detail }));
+    if (answer.kind === "unavailable") return Promise.resolve(jsonResponse(404, {}));
+    return Promise.resolve(jsonResponse(200, answer));
+  });
   return { posts };
 }
 
@@ -147,16 +151,13 @@ describe("AuthorizePage", () => {
     const user = userEvent.setup();
     const posts: unknown[] = [];
     let resolvePost!: (resp: Response) => void;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((_url: string, init?: RequestInit) => {
-        if (init?.method === "POST") {
-          posts.push(JSON.parse(String(init.body)));
-          return new Promise<Response>((r) => (resolvePost = r));
-        }
-        return Promise.resolve(jsonResponse(200, okAnswer()));
-      }),
-    );
+    stubApi((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts.push(JSON.parse(String(init.body)));
+        return new Promise<Response>((r) => (resolvePost = r));
+      }
+      return Promise.resolve(jsonResponse(200, okAnswer()));
+    });
     renderPage();
     await screen.findByText("Cursor");
     // Leave Read only unticked: the approval carries write.
@@ -195,19 +196,17 @@ describe("AuthorizePage", () => {
     await user.click(screen.getByRole("button", { name: "Approve" }));
     await vi.waitFor(() => expect(posts.length).toBe(1));
     expect(posts[0]).toEqual({ request_id: "req-1", decision: "approve", read_only: true });
+    expect(await screen.findByText(/This page can be closed/)).toBeInTheDocument();
   });
 
   it("refuses a dangerous redirect scheme instead of opening it", async () => {
     const user = userEvent.setup();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((_url: string, init?: RequestInit) => {
-        if (init?.method === "POST") {
-          return Promise.resolve(jsonResponse(200, { redirect_to: "javascript:alert(1)" }));
-        }
-        return Promise.resolve(jsonResponse(200, okAnswer()));
-      }),
-    );
+    stubApi((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return Promise.resolve(jsonResponse(200, { redirect_to: "javascript:alert(1)" }));
+      }
+      return Promise.resolve(jsonResponse(200, okAnswer()));
+    });
     renderPage();
     await screen.findByText("Cursor");
     await user.click(screen.getByRole("button", { name: "Approve" }));
@@ -241,14 +240,11 @@ describe("AuthorizePage", () => {
 
   it("a failed decision announces the detail and allows a retry", async () => {
     const user = userEvent.setup();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((_url: string, init?: RequestInit) => {
-        if (init?.method === "POST")
-          return Promise.resolve(jsonResponse(409, { detail: "already used" }));
-        return Promise.resolve(jsonResponse(200, okAnswer()));
-      }),
-    );
+    stubApi((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST")
+        return Promise.resolve(jsonResponse(409, { detail: "already used" }));
+      return Promise.resolve(jsonResponse(200, okAnswer()));
+    });
     renderPage();
     await screen.findByText("Cursor");
     await user.click(screen.getByRole("button", { name: "Approve" }));
@@ -275,7 +271,7 @@ describe("AuthorizePage failures", () => {
     ["an error", new Error("connection refused"), "connection refused"],
     ["any other rejection", "offline", "offline"],
   ])("says that the API is unreachable after %s", async (_kind, rejection, shown) => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(rejection));
+    stubApi(() => Promise.reject(rejection));
     renderPage();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       `Could not reach the FlakeRadar API (${shown}).`,
@@ -289,10 +285,7 @@ describe("AuthorizePage failures", () => {
     const errors = vi.spyOn(console, "error");
     let release = () => {};
     const held = new Promise<void>((done) => (release = done));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => held.then(settle)),
-    );
+    stubApi(() => held.then(settle));
     renderPage().unmount();
     await act(async () => release());
     expect(errors).not.toHaveBeenCalled();
@@ -308,17 +301,15 @@ describe("AuthorizePage failures", () => {
       approve.click();
     });
     expect(posts).toHaveLength(1);
+    expect(await screen.findByText(/This page can be closed/)).toBeInTheDocument();
   });
 
   it("shows a network failure of the decision and allows a retry", async () => {
     const user = userEvent.setup();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((_url: string, init?: RequestInit) =>
-        init?.method === "POST"
-          ? Promise.reject("offline")
-          : Promise.resolve(jsonResponse(200, okAnswer())),
-      ),
+    stubApi((_url: string, init?: RequestInit) =>
+      init?.method === "POST"
+        ? Promise.reject("offline")
+        : Promise.resolve(jsonResponse(200, okAnswer())),
     );
     renderPage();
     await screen.findByText("Cursor");
@@ -328,7 +319,7 @@ describe("AuthorizePage failures", () => {
   });
 
   it("has words for a 400 that gives none", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(400, {})));
+    stubApi(() => Promise.resolve(jsonResponse(400, {})));
     renderPage();
     expect(await screen.findByRole("alert")).toHaveTextContent("The sign-in request is not valid.");
   });
@@ -338,13 +329,10 @@ describe("AuthorizePage rendering details", () => {
   it("keeps the client query intact when asking the API", async () => {
     at("/oauth/authorize?response_type=code&client_id=c-9&scope=mcp%3Awrite&code_challenge=xyz");
     const urls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        urls.push(url);
-        return Promise.resolve(jsonResponse(200, okAnswer()));
-      }),
-    );
+    stubApi((url: string) => {
+      urls.push(url);
+      return Promise.resolve(jsonResponse(200, okAnswer()));
+    });
     renderPage();
     await screen.findByText("Cursor");
     expect(urls[0]).toBe(
