@@ -19,7 +19,7 @@ use flakeradar_test_support::{
     Reply, TestDb, app, make_project, make_report, post, request, request_with_headers, sign_in,
 };
 
-use sea_orm::{EntityTrait, PaginatorTrait as _};
+use sea_orm::{ConnectionTrait as _, EntityTrait, PaginatorTrait as _};
 use serde_json::json;
 
 /// An app over `db` and a write caller that may read and write every Repo.
@@ -337,14 +337,16 @@ async fn a_report_query_that_fails_is_a_server_error() {
     let db = TestDb::new().await.expect("a test database is available");
     let (app, token) = test_app(&db);
     db.connection()
-        .clone()
-        .close()
+        .execute_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "DROP TABLE reports",
+        ))
         .await
-        .expect("the pool closes");
+        .expect("the reports table is dropped");
     for uri in ["/api/reports", "/api/reports/summary", "/api/reports/1"] {
         let reply = request_with_headers(&app, Method::GET, uri, &[("x-api-key", &token)]).await;
-        // A closed pool cannot resolve the token, so the gate answers 500 first.
         assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.text(), "Internal Server Error");
     }
 }
 

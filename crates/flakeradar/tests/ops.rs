@@ -472,7 +472,7 @@ async fn metrics_reports_zeroes_and_no_processed_timestamp_on_an_empty_instance(
 }
 
 #[tokio::test]
-async fn metrics_reports_a_missing_database_with_an_empty_body() {
+async fn metrics_reports_a_failed_query_with_an_empty_body() {
     let db = TestDb::new().await.expect("a test database is available");
     db.connection()
         .execute_raw(Statement::from_string(
