@@ -192,6 +192,7 @@ async function bootstrapAuth(bin) {
   const created = spawnSync(bin, ["admin", "create", username], {
     input: `${password}\n`,
     encoding: "utf8",
+    env: { ...process.env, FLAKERADAR_DATABASE_URL: databaseUrl() },
   });
   if (created.status !== 0) {
     throw new Error(`flakeradar admin create exited ${created.status}: ${created.stderr ?? ""}`);
