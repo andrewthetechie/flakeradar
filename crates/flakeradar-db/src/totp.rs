@@ -15,6 +15,7 @@ use sea_orm::{
 
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
+use crate::oauth;
 use crate::sql::{get, one, rows};
 
 /// Wrong authenticator codes one User may send within [`FAILED_CODES_HOURS`].
@@ -205,7 +206,16 @@ pub async fn confirm(
         )
         .await?;
     }
-    record(&transaction, "totp.enable", sealed.user_id, actor, ip, now).await?;
+    record(
+        &transaction,
+        "totp.enable",
+        sealed.user_id,
+        actor,
+        ip,
+        now,
+        None,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(true)
 }
@@ -355,6 +365,7 @@ async fn record(
     actor: &Caller,
     ip: Option<&str>,
     now: DateTimeWithTimeZone,
+    detail: Option<serde_json::Value>,
 ) -> Result<(), DbError> {
     audit::record(
         db,
@@ -365,7 +376,7 @@ async fn record(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail,
             at: now,
         },
     )
@@ -386,12 +397,13 @@ pub async fn disable(
 ) -> Result<(), DbError> {
     let transaction = db.begin().await?;
     remove(&transaction, user_id).await?;
-    record(&transaction, "totp.disable", user_id, actor, ip, now).await?;
+    record(&transaction, "totp.disable", user_id, actor, ip, now, None).await?;
     transaction.commit().await?;
     Ok(())
 }
 
-/// Clears another User's 2FA and ends their sessions, auditing `totp.disable`.
+/// Clears another User's 2FA and ends their sessions and MCP grants, auditing
+/// `totp.disable`.
 ///
 /// This is the admin and CLI reset for a lost authenticator.
 ///
@@ -406,6 +418,7 @@ pub async fn reset(
     now: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
     let transaction = db.begin().await?;
+    let ended = oauth::end_grants(&transaction, user_id, now).await?;
     remove(&transaction, user_id).await?;
     // Only this reset lifts a block early; turning 2FA off oneself does not.
     let _ = exec(
@@ -420,7 +433,16 @@ pub async fn reset(
         vec![Value::from(user_id)],
     )
     .await?;
-    record(&transaction, "totp.disable", user_id, actor, ip, now).await?;
+    record(
+        &transaction,
+        "totp.disable",
+        user_id,
+        actor,
+        ip,
+        now,
+        Some(serde_json::json!({ "mcp_grants_ended": ended })),
+    )
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
