@@ -93,8 +93,9 @@ export function safeReturnTarget(raw: string | null | undefined): string {
   if (!raw) return "/";
   if (raw.includes("\\")) return "/";
   // Control characters disappear inside the URL parser and can turn a path
-  // into a protocol-relative URL, so they are refused before it runs.
-  if (/[\u0000-\u001f\u007f]/.test(raw)) return "/";
+  // into a protocol-relative URL, so they are refused before it runs. `Cc` is
+  // the Unicode Control category (C0, DEL and C1).
+  if (/\p{Cc}/u.test(raw)) return "/";
   try {
     const url = new URL(raw, window.location.origin);
     if (url.origin !== window.location.origin) return "/";
