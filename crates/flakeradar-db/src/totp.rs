@@ -191,10 +191,6 @@ pub async fn start(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is one fact of the enrollment and its Audit entry"
-)]
 pub async fn confirm(
     db: &(impl ConnectionTrait + TransactionTrait),
     sealed: &StoredTotp,
