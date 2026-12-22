@@ -106,6 +106,8 @@ struct Window {
     network: Option<String>,
     /// Whether background work for this window is still running.
     in_flight: bool,
+    /// The target of the running denial lookup, when there is one.
+    running: Option<(Target, i64)>,
     /// Suppressed targets waiting behind the running lookup, oldest first.
     pending: VecDeque<PendingDenial>,
     /// Lookups this window has started or queued.
@@ -292,6 +294,7 @@ impl RefusalLimit {
             if window.entry.is_none() && !window.in_flight && window.lookups < MAX_LOOKUPS {
                 window.lookups += 1;
                 window.in_flight = true;
+                window.running = pending.map(|pending| (pending.target, pending.id));
                 return Some(Ticket {
                     key,
                     opened: window.opened,
@@ -303,6 +306,11 @@ impl RefusalLimit {
             if window.entry.is_none()
                 && window.lookups + window.pending.len() < MAX_LOOKUPS
                 && let Some(pending) = pending
+                && window.running != Some((pending.target, pending.id))
+                && !window
+                    .pending
+                    .iter()
+                    .any(|queued| (queued.target, queued.id) == (pending.target, pending.id))
             {
                 window.pending.push_back(pending.clone());
             }
@@ -318,6 +326,7 @@ impl RefusalLimit {
                     // The shared entry of a network is not one of its own entries.
                     network: network.filter(|network| *network != key.source),
                     in_flight: true,
+                    running: pending.map(|pending| (pending.target, pending.id)),
                     pending: VecDeque::new(),
                     lookups: 1,
                 },
@@ -337,6 +346,7 @@ impl RefusalLimit {
         {
             window.entry = Some(entry);
             window.in_flight = false;
+            window.running = None;
             window.pending.clear();
             if ticket.counted {
                 window.suppressed = window.suppressed.saturating_sub(1);
@@ -351,6 +361,7 @@ impl RefusalLimit {
             && window.entry.is_none()
         {
             window.in_flight = false;
+            window.running = None;
             window.pending.clear();
             if !ticket.counted {
                 window.suppressed += 1;
@@ -365,6 +376,7 @@ impl RefusalLimit {
             && window.entry.is_none()
         {
             window.in_flight = false;
+            window.running = None;
             window.pending.clear();
             window.suppressed += 1;
         }
@@ -377,6 +389,7 @@ impl RefusalLimit {
             && window.entry.is_none()
         {
             window.in_flight = false;
+            window.running = None;
             window.pending.clear();
         }
     }
@@ -391,9 +404,11 @@ impl RefusalLimit {
         if let Some(pending) = window.pending.pop_front() {
             window.lookups += 1;
             window.in_flight = true;
+            window.running = Some((pending.target, pending.id));
             return Some(pending);
         }
         window.in_flight = false;
+        window.running = None;
         None
     }
 
@@ -858,20 +873,22 @@ mod tests {
     fn a_stream_of_missing_ids_has_a_bounded_number_of_lookups_per_key() {
         let limit = RefusalLimit::default();
         let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
-        let pending = PendingDenial {
+        let pending = |id| PendingDenial {
             caller: nobody(),
             ip: Some("192.0.2.1".to_owned()),
             target: Target::Test,
-            id: 1,
+            id,
             at: now,
         };
+        let first = pending(0);
         let ticket = limit
-            .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&pending))
+            .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&first))
             .expect("the first lookup is admitted");
-        for _ in 0..1000 {
+        for id in 1..1000 {
+            let next = pending(id);
             assert!(
                 limit
-                    .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&pending))
+                    .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&next))
                     .is_none()
             );
         }
@@ -885,15 +902,69 @@ mod tests {
             "one running and the queued targets"
         );
         assert!(limit.next_after_miss(&ticket).is_none());
+        let more = pending(1000);
         assert!(
             limit
-                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&pending))
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&more))
                 .is_none()
         );
         let state = limit.state();
         let window = state.windows.values().next().expect("the window");
         assert_eq!(window.lookups, MAX_LOOKUPS);
         assert_eq!(window.pending.len(), 0);
+    }
+
+    #[test]
+    fn a_pending_miss_does_not_hide_the_ones_after_it() {
+        let limit = RefusalLimit::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        let pending = |id| PendingDenial {
+            caller: nobody(),
+            ip: Some("192.0.2.1".to_owned()),
+            target: Target::Test,
+            id,
+            at: now,
+        };
+        let first = pending(999);
+        let missing = limit
+            .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&first))
+            .expect("the first miss is looked up");
+        let repeat = pending(999);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&repeat))
+                .is_none()
+        );
+        let real = pending(1);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&real))
+                .is_none()
+        );
+        let other = pending(2);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&other))
+                .is_none()
+        );
+        let repeat = pending(1);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&repeat))
+                .is_none()
+        );
+        let queued = limit.next_after_miss(&missing).expect("the real miss next");
+        assert_eq!((queued.target, queued.id), (Target::Test, 1));
+        let queued = limit.next_after_miss(&missing).expect("then the other");
+        assert_eq!((queued.target, queued.id), (Target::Test, 2));
+        assert!(limit.next_after_miss(&missing).is_none());
+        let state = limit.state();
+        let window = state.windows.values().next().expect("the window");
+        assert_eq!(window.pending.len(), 0);
+        assert_eq!(
+            window.suppressed, 4,
+            "the repeats and queued misses are counted until one writes"
+        );
     }
 
     #[test]
