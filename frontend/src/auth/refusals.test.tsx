@@ -10,7 +10,7 @@ import {
   setUnauthorizedHandler,
   witnessUnauthorized,
 } from "../api";
-import { aMe, anAuthState, jsonResponse, stubAuthFetch } from "../test/authStub";
+import { aMe, anAuthState, jsonResponse, stubAuthFetch, unmatched } from "../test/authStub";
 import { ActivitySection } from "./ActivitySection";
 import { AuditPage } from "./admin/AuditPage";
 import { ReposPage } from "./admin/ReposPage";
@@ -47,17 +47,18 @@ const offline = () =>
 
 const refused = (detail: string) => () => jsonResponse(403, { detail });
 
-/** A server that lists with `items` and refuses every change. */
+/** A server that lists the admin's `items` and refuses every change. */
 function listThenRefuse(items: unknown[], detail = "Refused.") {
   vi.stubGlobal(
     "fetch",
-    vi.fn((_url: string, init?: RequestInit) =>
-      Promise.resolve(
-        (init?.method ?? "GET") === "GET"
-          ? jsonResponse(200, { items, total: 120 })
-          : jsonResponse(403, { detail }),
-      ),
-    ),
+    vi.fn((url: string, init?: RequestInit) => {
+      if ((init?.method ?? "GET") !== "GET") {
+        return Promise.resolve(jsonResponse(403, { detail }));
+      }
+      return /^\/api\/admin\/(users|tokens)\?/.test(url)
+        ? Promise.resolve(jsonResponse(200, { items, total: 120 }))
+        : unmatched(url);
+    }),
   );
 }
 
@@ -294,6 +295,8 @@ describe("the shell", () => {
       ["/api/auth/state", () => jsonResponse(200, state)],
       ["/api/admin/", () => jsonResponse(200, { items: [], total: 0 })],
       ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/account/sessions", () => jsonResponse(200, { items: [] })],
+      ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ]);
 
   it("shows a failure that is not an Error", async () => {
