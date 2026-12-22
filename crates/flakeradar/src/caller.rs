@@ -299,7 +299,7 @@ fn bearer_token(value: &str) -> Option<String> {
 }
 
 /// The session cookie's value from every `Cookie` header.
-fn session_cookie(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<String> {
     for value in headers.get_all(COOKIE) {
         let Ok(text) = value.to_str() else {
             continue;
@@ -322,7 +322,7 @@ fn is_write(method: &Method) -> bool {
 }
 
 /// Whether the `Origin` header matches this instance or the configured origins.
-fn origin_matches(headers: &HeaderMap, state: &AppState) -> bool {
+pub(crate) fn origin_matches(headers: &HeaderMap, state: &AppState) -> bool {
     origin_matches_settings(headers, state.settings())
 }
 

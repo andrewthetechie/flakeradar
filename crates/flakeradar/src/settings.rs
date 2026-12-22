@@ -24,6 +24,8 @@ use flakeradar_core::notify::WebhookFormat;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::totp_key::{TotpKeyError, TotpKeys};
+
 /// The token a fresh install ships with, which start-up refuses to keep.
 ///
 /// A real deployment must set `FLAKERADAR_API_TOKEN`; the default exists only so
@@ -100,6 +102,9 @@ pub enum SettingsError {
         /// What the field accepts, in words.
         expected: String,
     },
+    /// A TOTP key setting cannot be used.
+    #[error(transparent)]
+    TotpKey(#[from] TotpKeyError),
     /// The database URL is not a PostgreSQL URL.
     ///
     /// The text is [`flakeradar_db::DbError::NotPostgres`]'s, so the start-up
@@ -513,6 +518,9 @@ pub struct Settings {
     pub trusted_proxies: String,
     /// The parsed form of [`Self::trusted_proxies`], built once at start-up.
     pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
+    /// The keys that seal TOTP secrets, from `FLAKERADAR_TOTP_KEY`,
+    /// `FLAKERADAR_TOTP_KEY_PREVIOUS` or their `_FILE` forms.
+    pub totp_keys: TotpKeys,
     /// How many days Audit log entries and daily read counts are kept.
     pub audit_retention_days: i64,
     /// The Flakiness score at or above which a Test or Job counts as flaky.
@@ -601,6 +609,7 @@ impl Default for Settings {
             public_url: String::new(),
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),
+            totp_keys: TotpKeys::default(),
             audit_retention_days: defaults::AUDIT_RETENTION_DAYS,
             flake_threshold: defaults::FLAKE_THRESHOLD,
             recover_threshold: defaults::RECOVER_THRESHOLD,
@@ -698,6 +707,7 @@ impl Settings {
         set_if_some(&mut settings.new_test_days, raw.whole("NEW_TEST_DAYS")?);
         read_github(&mut settings, &raw)?;
         set_if_some(&mut settings.public_url, raw.text("PUBLIC_URL"));
+        settings.totp_keys = TotpKeys::from_map(values)?;
         set_if_some(&mut settings.trusted_proxies, raw.text("TRUSTED_PROXIES"));
         set_if_some(
             &mut settings.audit_retention_days,

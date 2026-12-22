@@ -25,6 +25,7 @@ use crate::github::Api;
 use crate::middleware::{cors_layer, report_arrival, request_log_layer};
 use crate::routes;
 use crate::settings::Settings;
+use crate::signin::SignInServices;
 
 /// The largest JSON request body the app accepts unless a route says otherwise.
 ///
@@ -62,6 +63,7 @@ pub struct AppState {
     assets: Arc<dyn AssetSource>,
     clock: SharedClock,
     request_signal: Option<Arc<Notify>>,
+    signin: Arc<SignInServices>,
 }
 
 impl AppState {
@@ -87,6 +89,7 @@ impl AppState {
             assets: Arc::new(NoAssets),
             clock: Arc::new(SystemClock),
             request_signal: None,
+            signin: Arc::default(),
         })
     }
 
@@ -96,6 +99,22 @@ impl AppState {
     pub fn with_clock(mut self, clock: SharedClock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Sets how much work a captcha asks for, so a test can solve one quickly.
+    #[must_use]
+    pub fn with_captcha_work(mut self, cost: u32, counters: u32) -> Self {
+        self.signin = Arc::new(SignInServices {
+            captcha: crate::captcha::Captcha::with_work(cost, counters),
+            ..SignInServices::default()
+        });
+        self
+    }
+
+    /// The hashing limit, attempt limits and captcha.
+    #[must_use]
+    pub fn signin(&self) -> &SignInServices {
+        &self.signin
     }
 
     /// The clock every handler reads the current instant from.
@@ -176,7 +195,11 @@ pub fn build_app(state: AppState) -> Router {
     let router = Router::new()
         .merge(routes::router(state.clone()))
         .fallback(not_found)
-        .method_not_allowed_fallback(method_not_allowed);
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::password_gate::enforce,
+        ));
     with_common_layers(router, &settings)
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival

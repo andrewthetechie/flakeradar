@@ -7,6 +7,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use axum::Json;
 use axum::extract::State;
@@ -35,6 +36,9 @@ const TIER_ORDER: [&str; 3] = ["flaky", "suspect", "stable"];
 // Long HELP lines, kept as named constants so the render below stays readable.
 const OLDEST_PENDING_HELP: &str = "# HELP flakeradar_oldest_pending_report_age_seconds Age in seconds of the oldest pending Report; 0 when the queue is empty.";
 const LAST_PROCESSED_HELP: &str = "# HELP flakeradar_last_report_processed_timestamp_seconds Unix time of the most recently processed Report still retained; absent until the first Report is processed, and it can move backwards or disappear again once retention deletes processed Reports (REPORT_RETENTION_DAYS).";
+
+/// The HELP and TYPE lines of the unreadable 2FA secret gauge.
+const UNREADABLE_HEADER: &str = "# HELP flakeradar_totp_unreadable_secrets Users with 2FA on whose secret no configured key opens.\n# TYPE flakeradar_totp_unreadable_secrets gauge\n";
 
 /// The answer `GET /api/health` gives.
 #[derive(Debug, Serialize, ToSchema)]
@@ -117,11 +121,14 @@ pub async fn metrics(State(state): State<AppState>, auth: Auth) -> Response {
                 state.clock().now(),
             )
             .await;
-            (
-                [(header::CONTENT_TYPE, PROMETHEUS_MEDIA_TYPE)],
-                render(&snapshot),
-            )
-                .into_response()
+            let mut body = render(&snapshot);
+            if let Ok(unreadable) =
+                crate::totp::unreadable(state.pool(), &state.settings().totp_keys).await
+            {
+                body.push_str(UNREADABLE_HEADER);
+                let _ = writeln!(body, "flakeradar_totp_unreadable_secrets {unreadable}");
+            }
+            ([(header::CONTENT_TYPE, PROMETHEUS_MEDIA_TYPE)], body).into_response()
         }
         Err(error) => {
             // The empty body keeps a scrape failing rather than reporting zeros, and

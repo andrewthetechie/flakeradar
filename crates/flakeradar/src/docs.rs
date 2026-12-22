@@ -14,6 +14,10 @@ use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use flakeradar_core::{
+    account::{
+        AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut, RecoveryCodesOut,
+        SessionListOut, SessionOut, TotpStartOut,
+    },
     auth::{
         AccessLevel, ApiTokenCreatedOut, ApiTokenListOut, ApiTokenOut, ApiTokenSecretOut,
         AuditEventListOut, AuditEventOut, AuditOutcome, AuditReadCountOut, AuditReadListOut,
@@ -64,7 +68,7 @@ use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
 use crate::routes::ops::{self, HealthOut};
-use crate::routes::{accounts, admin, issues, reads, reports};
+use crate::routes::{account, accounts, admin, issues, login, reads, reports};
 
 /// Where the browser bundle is served from, under `/docs`.
 pub const REDOC_SCRIPT_PATH: &str = "/docs/redoc.standalone.js";
@@ -108,7 +112,19 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         issues::unlink_job,
         admin::delete_repo,
         admin::delete_project,
-        accounts::admin_users::list_users,
+        login::auth_state,
+        login::sign_in,
+        login::second_step,
+        login::captcha,
+        login::logout,
+        account::change_password,
+        account::totp_start,
+        account::totp_confirm,
+        account::totp_disable,
+        account::sessions,
+        account::end_session,
+        account::activity,
+                accounts::admin_users::list_users,
         accounts::admin_users::create_user,
         accounts::admin_users::get_user,
         accounts::admin_users::update_user,
@@ -128,6 +144,15 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         accounts::admin_audit::export_audit_csv
     ),
     components(schemas(
+        AuthStateOut,
+        AuthWarningOut,
+        LoginOut,
+        LoginRefusedOut,
+        MeOut,
+        RecoveryCodesOut,
+        SessionListOut,
+        SessionOut,
+        TotpStartOut,
         HealthOut,
         ReadinessOut,
         LocSegment,

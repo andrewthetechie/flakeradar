@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 
 use flakeradar_core::auth::{UserListOut, UserOut};
 use flakeradar_db::auth::{self, NewUser, UserPatch};
+use flakeradar_db::totp;
 
 use super::{
     AdminIdPath, ApiJson, ApiPath, ApiQuery, AppState, Auth, CreateUserBody, PageQuery,
@@ -221,5 +222,13 @@ pub async fn reset_totp(
     if auth::get_user(state.pool(), path.id).await?.is_none() {
         return Err(RouteError::NotFound("User not found".to_owned()));
     }
+    totp::reset(
+        state.pool(),
+        path.id,
+        &auth.caller,
+        auth.client_ip.as_deref(),
+        state.clock().now(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -25,6 +25,8 @@ rust-version = "1.100"
 # Versions live here and nowhere else; each member turns a dependency on with
 # `dep.workspace = true`. Features are enabled per member, so one crate's
 # convenience feature is not silently forced on the rest (M-CARGO-WORKSPACE).
+aes-gcm = { version = "0.11", default-features = false }
+altcha = { version = "1.1", default-features = false }
 anyhow = { version = "1", default-features = false }
 argon2 = { version = "0.5", default-features = false }
 base64 = { version = "0.22", default-features = false }
@@ -43,6 +45,7 @@ form_urlencoded = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 # `flakeradar-db` names this because sea-orm's statement-logging level is a
 # `log::LevelFilter`, and that is the one place that sets it.
+governor = { version = "0.10", default-features = false }
 ipnet = { version = "2", default-features = false }
 log = { version = "0.4", default-features = false }
 # `flakeradar`'s multipart reader finds a boundary in a 20 MiB body with this,
@@ -50,6 +53,7 @@ log = { version = "0.4", default-features = false }
 memchr = { version = "2", default-features = false }
 mime_guess = { version = "2", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
+qrcodegen = { version = "1", default-features = false }
 regex = { version = "1", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "3", default-features = false }
@@ -70,6 +74,7 @@ tokio = { version = "1", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.7", default-features = false }
+totp-rs = { version = "6", default-features = false }
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false }
 utoipa = { version = "6", default-features = false }

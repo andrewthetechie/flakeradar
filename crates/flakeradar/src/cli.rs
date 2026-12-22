@@ -228,7 +228,10 @@ pub async fn admin_reset_password(
     flakeradar_db::auth::set_password(&pool, user.id, password, false, &Caller::cli(), None, now)
         .await
         .with_context(|| format!("resetting the password for '{username}'"))?;
-    // `--clear-2fa` is accepted now and becomes a change once PR 2 adds TOTP.
-    let _ = clear_2fa;
+    if clear_2fa {
+        flakeradar_db::totp::reset(&pool, user.id, &Caller::cli(), None, now)
+            .await
+            .context("clearing the second factor")?;
+    }
     Ok(())
 }
