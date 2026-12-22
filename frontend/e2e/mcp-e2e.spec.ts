@@ -154,6 +154,9 @@ async function connect(page: Page, clientName: string, readOnly: boolean): Promi
     if (readOnly) await page.getByRole("checkbox", { name: /Read only/ }).check();
     await page.getByRole("button", { name: "Approve" }).click();
     const answer = await callback.answer();
+    // The callback has the answer before the browser finishes the redirect, and
+    // a navigation started in between is interrupted by it.
+    await page.waitForURL((url) => url.href.startsWith(callback.uri));
     expect(answer.get("state")).toBe(client.state);
     expect(answer.get("iss")).toBe(ORIGIN);
     return await client.exchange(answer.get("code") ?? "");
@@ -195,6 +198,9 @@ test("a denied client gets access_denied and no code", async ({ page }) => {
     await openApproval(page, client.authorizeUrl, "Denied agent");
     await page.getByRole("button", { name: "Deny" }).click();
     const answer = await callback.answer();
+    // The callback has the answer before the browser finishes the redirect, and
+    // a navigation started in between is interrupted by it.
+    await page.waitForURL((url) => url.href.startsWith(callback.uri));
     expect(answer.get("error")).toBe("access_denied");
     expect(answer.get("state")).toBe(client.state);
     expect(answer.get("code")).toBeNull();
