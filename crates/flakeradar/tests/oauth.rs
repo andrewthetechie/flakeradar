@@ -1371,11 +1371,15 @@ async fn a_full_table_refuses_rather_than_evicting_a_young_registration() {
 impl Site {
     /// Registers from `address`, seen through a trusted proxy.
     async fn register_from(&self, address: u32) -> Reply {
+        self.register_as(&Ipv4Addr::from(address).to_string()).await
+    }
+
+    async fn register_as(&self, address: &str) -> Reply {
         let mut request = Request::builder()
             .method(Method::POST)
             .uri("/oauth/register")
             .header("content-type", "application/json")
-            .header("x-forwarded-for", Ipv4Addr::from(address).to_string())
+            .header("x-forwarded-for", address)
             .body(Body::from(
                 json!({"redirect_uris": [MCP_REDIRECT_URI]}).to_string(),
             ))
@@ -1405,6 +1409,50 @@ async fn registrations_are_limited_across_all_addresses() {
     assert_eq!(metadata.status, StatusCode::OK, "{}", metadata.text());
     site.clock.advance(Duration::seconds(6));
     assert_eq!(site.register_from(101).await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn one_network_at_its_limit_never_uses_up_everybodys_registrations() {
+    let site = site_with(&[
+        ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ])
+    .await;
+    let honest = |n: u32| Ipv4Addr::from(0x0a00_0001 + n).to_string();
+    // At once, from as many subnets of one /48.
+    for n in 0..150 {
+        let _ = site.register_as(&format!("2001:db8:2:{n:x}::1")).await;
+    }
+    let status = site.register_as(&honest(9999)).await.status;
+    assert_eq!(status, StatusCode::CREATED, "after the burst");
+    // Then for four hours one address and one /48 ask every five seconds, and
+    // an honest client once in five minutes.
+    let mut accepted = 0;
+    for tick in 0..4 * 60 * 12 {
+        for address in ["192.0.2.1".to_owned(), format!("2001:db8:1:{tick:x}::1")] {
+            let status = site.register_as(&address).await.status;
+            accepted += u32::from(status == StatusCode::CREATED);
+        }
+        if tick % 60 == 59 {
+            let status = site.register_as(&honest(tick)).await.status;
+            assert_eq!(status, StatusCode::CREATED, "after {tick} steps");
+            // Unused registrations would otherwise fill the table.
+            site.run("DELETE FROM oauth_clients").await;
+        }
+        site.clock.advance(Duration::seconds(5));
+    }
+    assert!(accepted > 0, "the limited network is slowed, not shut out");
+}
+
+#[tokio::test]
+async fn one_user_can_start_only_a_few_metadata_fetches() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Read, &[]).await;
+    for n in 0..30 {
+        let id = format!("https://client.example/{n}");
+        let _ = site.get(&query(&id, CIMD_REDIRECT, &[]), &cookie).await;
+    }
+    assert_eq!(site.fetches.load(Ordering::SeqCst), 5);
 }
 
 /// The statuses of requests sent at once.

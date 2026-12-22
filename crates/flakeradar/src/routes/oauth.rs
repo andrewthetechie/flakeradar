@@ -565,6 +565,7 @@ fn refuse_request(detail: &str) -> Response {
 /// Finds the client a `client_id` names.
 async fn find_client(
     state: &AppState,
+    user_id: i64,
     client_id: &str,
 ) -> RouteResult<Result<RegisteredClient, &'static str>> {
     let now = state.clock().now();
@@ -581,8 +582,15 @@ async fn find_client(
             "Client metadata documents are turned off on this server",
         ));
     }
-    Ok(state
-        .oauth()
+    let services = state.oauth();
+    if !services.metadata.is_remembered(client_id, now) {
+        let user = user_id.to_string();
+        let limit = Limit::Address(Some(&user));
+        if services.fetches.check(Route::Metadata, limit, now).is_err() {
+            return Ok(Err("Too many clients to look up. Try again shortly."));
+        }
+    }
+    Ok(services
         .metadata
         .client(client_id, now)
         .await
@@ -642,7 +650,7 @@ pub(crate) async fn authorize(
     else {
         return Ok(refuse_request("scope must name mcp:read or mcp:write"));
     };
-    let client = match find_client(&state, client_id).await? {
+    let client = match find_client(&state, session.user_id, client_id).await? {
         Ok(client) => client,
         Err(detail) => return Ok(refuse_request(detail)),
     };

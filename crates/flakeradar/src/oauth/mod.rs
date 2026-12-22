@@ -13,7 +13,9 @@ use reqwest::Url;
 
 use crate::app::AppState;
 use crate::login_guard::LoginGuard;
-use crate::oauth::limit::RegistrationLimit;
+use crate::oauth::limit::{
+    ADDRESS_REGISTRATIONS, NETWORK_REGISTRATIONS, RegistrationLimit, USER_FETCHES,
+};
 use crate::oauth::metadata::MetadataClient;
 use crate::settings::Settings;
 
@@ -24,7 +26,7 @@ pub const SCOPE_READ: &str = "mcp:read";
 pub const SCOPE_WRITE: &str = "mcp:write";
 
 /// What one process keeps for MCP sign-in.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OAuthServices {
     /// Fetches Client ID Metadata Documents.
     pub metadata: MetadataClient,
@@ -32,6 +34,19 @@ pub struct OAuthServices {
     pub registrations: LoginGuard,
     /// The limit on `/oauth/register` across all addresses.
     pub all_registrations: RegistrationLimit,
+    /// The per-User limit on metadata fetches.
+    pub fetches: LoginGuard,
+}
+
+impl Default for OAuthServices {
+    fn default() -> Self {
+        Self {
+            metadata: MetadataClient::default(),
+            registrations: LoginGuard::with_quotas(ADDRESS_REGISTRATIONS, NETWORK_REGISTRATIONS),
+            all_registrations: RegistrationLimit::default(),
+            fetches: LoginGuard::with_quotas(USER_FETCHES, USER_FETCHES),
+        }
+    }
 }
 
 /// The name of the client `client_id` names, when this server knows it. Nothing
