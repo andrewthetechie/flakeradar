@@ -186,6 +186,17 @@ describe("TestDrawer", () => {
     ).toBeInTheDocument();
   });
 
+  it("never renders a non-http location URL as a link", () => {
+    for (const unsafe of ["javascript:alert(1)", "data:text/html,<script>x</script>"]) {
+      renderDrawer({
+        location: { path: "frontend/src/app.test.ts", line: 12, url: unsafe },
+      });
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(screen.getByText("frontend/src/app.test.ts:12")).toBeInTheDocument();
+      cleanup();
+    }
+  });
+
   it("shows a location the runner gave no URL for as text", () => {
     renderDrawer({ location: { path: "frontend/src/app.test.ts", line: 12, url: null } });
     expect(screen.getByText("frontend/src/app.test.ts:12")).toBeInTheDocument();

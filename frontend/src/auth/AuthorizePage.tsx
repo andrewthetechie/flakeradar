@@ -17,6 +17,7 @@ import {
 import { useAuth } from "./AuthContext";
 import { Centered } from "./Root";
 import { assign, isRefusedScheme, isWebUrl } from "./redirect";
+import { useDecisionGuard } from "./useDecisionGuard";
 
 /** What happened after a decision was clicked. `working` keeps the card with
  *  the buttons down; `sent` means the answer was delivered to the browser —
@@ -33,11 +34,13 @@ export function AuthorizePage() {
   const query = useRef<string>("");
   const [answer, setAnswer] = useState<AuthorizeAnswer | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [readOnly, setReadOnly] = useState(true);
+  // Write access asks the User to choose; read-only is the safe default.
+  const [accessChoice, setAccessChoice] = useState<"read" | "full">("read");
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   // The double-submission guard: one decision per request_id, set before the
   // first send and never cleared — the request_id would not survive a retry.
   const decided = useRef(false);
+  const guardReady = useDecisionGuard();
 
   useEffect(() => {
     query.current = window.location.search.replace(/^\?/, "");
@@ -46,7 +49,6 @@ export function AuthorizePage() {
       .then((answer) => {
         if (cancelled) return;
         setAnswer(answer);
-        if (answer.kind === "ok") setReadOnly(answer.requested === "read" || !answer.can_write);
       })
       .catch((e) => {
         if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
@@ -65,7 +67,7 @@ export function AuthorizePage() {
         const { redirect_to } = await postAuthorizeDecision(
           answer.request_id,
           decision,
-          decision === "approve" ? readOnly : true,
+          decision === "approve" ? accessChoice === "read" : true,
         );
         // Second line of defense behind the server's redirect_uri rules.
         if (isRefusedScheme(redirect_to)) {
@@ -88,7 +90,7 @@ export function AuthorizePage() {
         });
       }
     },
-    [answer, readOnly],
+    [answer, accessChoice],
   );
 
   if (loadError) {
@@ -152,6 +154,7 @@ export function AuthorizePage() {
   const client = answer.client;
   const writeWanted = answer.requested === "write" && answer.can_write;
   const readOnlyForced = answer.requested === "read" || !answer.can_write;
+  const readOnlyChosen = readOnlyForced || accessChoice === "read";
   // Open while no decision is in flight or delivered; a failed or refused
   // attempt re-opens the buttons so the user can retry or deny instead.
   const decisionsOpen = outcome == null || outcome.kind === "failed" || outcome.kind === "refused";
@@ -207,25 +210,47 @@ export function AuthorizePage() {
                 </div>
               </dl>
 
-              <label className="mt-4 flex items-start gap-2 text-xs text-text-2">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 size-3.5 accent-(--signal)"
-                  checked={readOnlyForced || readOnly}
-                  disabled={readOnlyForced}
-                  onChange={(e) => setReadOnly(e.target.checked)}
-                />
-                <span>
-                  Read only
-                  {readOnlyForced && (
-                    <span className="block text-muted">
-                      {answer.requested === "read"
-                        ? "The client asked only for read access."
-                        : "Your account cannot write, so this client can only read."}
+              <fieldset className="mt-4">
+                <legend className="text-xs text-text-2">Access</legend>
+                <div className="mt-1 flex flex-col gap-1.5 text-xs text-text-2">
+                  <label className="flex items-start gap-2">
+                    <input
+                      type="radio"
+                      name="authorize-access"
+                      className="mt-0.5 size-3.5 accent-(--signal)"
+                      checked={readOnlyChosen}
+                      disabled={readOnlyForced}
+                      onChange={() => setAccessChoice("read")}
+                    />
+                    <span>
+                      Read only
+                      {readOnlyForced && (
+                        <span className="block text-muted">
+                          {answer.requested === "read"
+                            ? "The client asked only for read access."
+                            : "Your account cannot write, so this client can only read."}
+                        </span>
+                      )}
                     </span>
-                  )}
-                </span>
-              </label>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input
+                      type="radio"
+                      name="authorize-access"
+                      className="mt-0.5 size-3.5 accent-(--signal)"
+                      checked={writeWanted && accessChoice === "full"}
+                      disabled={readOnlyForced}
+                      onChange={() => setAccessChoice("full")}
+                    />
+                    <span>Full access</span>
+                  </label>
+                </div>
+                {writeWanted && accessChoice === "full" && (
+                  <p className="mt-2 text-[11px] text-muted">
+                    Full access adds MCP write tools (quarantine is not one of them).
+                  </p>
+                )}
+              </fieldset>
             </div>
 
             {outcome?.kind === "failed" && (
@@ -245,13 +270,21 @@ export function AuthorizePage() {
               </p>
             )}
 
+            {!guardReady && (
+              <p id="decision-guard-reason" className="mt-3 text-xs text-muted">
+                Approve and Deny stay disabled until this page has been visible and focused for one
+                second and you move the pointer or press a key.
+              </p>
+            )}
+
             {/* One decision per request_id: both buttons go down together the
                 moment either is clicked, and stay down. */}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
                 className="btn py-1.5 text-sm"
-                disabled={!decisionsOpen}
+                disabled={!decisionsOpen || !guardReady}
+                aria-describedby={guardReady ? undefined : "decision-guard-reason"}
                 onClick={() => void decide("deny")}
               >
                 Deny
@@ -259,7 +292,8 @@ export function AuthorizePage() {
               <button
                 type="button"
                 className="btn border-(--status-good)/60 py-1.5 text-sm text-good disabled:hover:border-(--status-good)/60 disabled:hover:text-good"
-                disabled={!decisionsOpen}
+                disabled={!decisionsOpen || !guardReady}
+                aria-describedby={guardReady ? undefined : "decision-guard-reason"}
                 onClick={() => void decide("approve")}
               >
                 {outcome?.kind === "working" ? "Sending…" : "Approve"}
@@ -274,11 +308,6 @@ export function AuthorizePage() {
             className="mt-3 rounded-md border border-line bg-surface px-3 py-2 text-[13px]"
           >
             The application has been handed off to your device. This page can be closed.
-          </p>
-        )}
-        {writeWanted && !readOnlyForced && !decisionSent(outcome) && (
-          <p className="mt-2 text-[11px] text-muted">
-            Leaving “Read only” unticked grants write access, not just read.
           </p>
         )}
       </main>

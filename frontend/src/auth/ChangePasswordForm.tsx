@@ -15,7 +15,8 @@ export function ChangePasswordForm({ onSaved }: { onSaved: () => Promise<void> }
   const [working, setWorking] = useState(false);
   const valid = passwordValid(next);
   const mismatch = confirm !== "" && confirm !== next;
-  const ready = current !== "" && valid && confirm === next && !working;
+  const sameAsCurrent = current !== "" && next === current;
+  const ready = current !== "" && valid && confirm === next && !sameAsCurrent && !working;
   const headingRef = useRef<HTMLHeadingElement>(null);
 
   const submit = async () => {
@@ -73,6 +74,11 @@ export function ChangePasswordForm({ onSaved }: { onSaved: () => Promise<void> }
           onChange={(e) => setNext(e.target.value)}
         />
       </label>
+      {sameAsCurrent && (
+        <p className="text-xs text-critical">
+          The new password must be different from your current password.
+        </p>
+      )}
       <ul className="text-xs text-muted" aria-label="Password rules">
         {PASSWORD_RULES.map((rule) => {
           const met = next !== "" && rule.met(next);

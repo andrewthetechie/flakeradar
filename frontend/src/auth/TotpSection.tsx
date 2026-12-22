@@ -9,7 +9,6 @@ import { ApiRequestError, confirmTotp, disableTotp, startTotp, type TotpSetup } 
 import { useAuth } from "./AuthContext";
 import { CopyButton } from "./CopyButton";
 import { SecretOnce } from "./SecretOnce";
-import { svgDataUri } from "./svgDataUri";
 
 export function TotpSection() {
   const { me, totpAvailable, refresh } = useAuth();
@@ -53,6 +52,9 @@ function Disabled({ onEnabled }: { onEnabled: () => void }) {
   if (recovery) {
     return (
       <div className="mt-3">
+        <p role="status" className="mb-2 text-sm text-good">
+          Two-factor authentication is on. Your other sessions have ended; this one stays signed in.
+        </p>
         <SecretOnce
           title="Recovery codes"
           lines={recovery}
@@ -83,7 +85,8 @@ function Disabled({ onEnabled }: { onEnabled: () => void }) {
   return (
     <div className="mt-2">
       <p className="text-sm text-text-2">
-        Codes from an authenticator app, with ten recovery codes. Not required today.
+        Codes from an authenticator app, with ten recovery codes. Not required today. Turning on 2FA
+        signs out your other sessions.
       </p>
       <StartForm onStart={setSetup} onError={setError} />
       {error && (
@@ -152,22 +155,32 @@ function ConfirmStep({
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
+  const [qrUrl, setQrUrl] = useState("");
   // The code input takes focus when the step opens.
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+  // The QR SVG encodes the authenticator secret: an opaque Blob URL keeps it
+  // out of any data: URL, and revoking it when the step closes frees it.
+  useEffect(() => {
+    const url = URL.createObjectURL(new Blob([setup.qr_svg], { type: "image/svg+xml" }));
+    setQrUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [setup.qr_svg]);
 
   return (
     <div className="mt-3 flex flex-col gap-3 text-sm text-text-2">
       <p>Scan with your authenticator app, or enter the key by hand.</p>
-      {/* The QR arrives as an SVG document; an img data URI keeps it markup-
-          inert. The manual key is the same secret, spelled for typing. */}
-      <img
-        src={svgDataUri(setup.qr_svg)}
-        alt="QR code with this account's authenticator secret"
-        className="w-44 border border-line bg-white p-1"
-      />
+      {/* The QR arrives as an SVG document; an img Blob URL keeps it markup-
+          inert without putting the secret in a data: URL. */}
+      {qrUrl !== "" && (
+        <img
+          src={qrUrl}
+          alt="QR code with this account's authenticator secret"
+          className="w-44 border border-line bg-white p-1"
+        />
+      )}
       <div className="flex items-center gap-2">
         <code className="rounded border border-line bg-surface-2 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere]">
           {breakable(setup.secret)}

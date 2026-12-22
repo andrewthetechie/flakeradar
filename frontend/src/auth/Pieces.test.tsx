@@ -92,6 +92,40 @@ describe("SecretOnce", () => {
     render(<SecretOnce title="Secret" lines={["flkr_x"]} onDismiss={vi.fn()} />);
     expect(screen.queryByRole("link", { name: "Download" })).toBeNull();
   });
+
+  it("downloads through a revoked Blob URL and never a data: URL with the secret", async () => {
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const create = vi.fn((blob: Blob) => {
+      expect(blob).toBeInstanceOf(Blob);
+      return "blob:http://localhost/recovery-codes";
+    });
+    const revoke = vi.fn();
+    URL.createObjectURL = create;
+    URL.revokeObjectURL = revoke;
+    try {
+      const { unmount } = render(
+        <SecretOnce
+          title="Recovery codes"
+          lines={["aaaa-bbbb", "cccc-dddd"]}
+          filename="codes.txt"
+          onDismiss={vi.fn()}
+        />,
+      );
+      const link = screen.getByRole("link", { name: "Download" });
+      expect(link).toHaveAttribute("href", "blob:http://localhost/recovery-codes");
+      expect(link.getAttribute("href")).not.toMatch(/^data:/);
+      expect(create).toHaveBeenCalledWith(expect.any(Blob));
+      const blob = create.mock.calls[0][0];
+      expect(await blob.text()).toBe("aaaa-bbbb\ncccc-dddd");
+      expect(revoke).not.toHaveBeenCalled();
+      unmount();
+      expect(revoke).toHaveBeenCalledWith("blob:http://localhost/recovery-codes");
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
 });
 
 describe("ConfirmDialog", () => {

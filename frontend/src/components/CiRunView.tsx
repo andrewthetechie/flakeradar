@@ -1,6 +1,7 @@
 import type { CiRunFailedJob, CiRunTestFailure } from "../api";
 import type { CiRunLoad } from "../viewData";
 import { breakable } from "../breakable";
+import { safeHttpUrl } from "../safeUrl";
 import { StatusMark } from "./StatusMark";
 import { SummaryBadge } from "./SummaryBadge";
 import {
@@ -143,46 +144,53 @@ function FailedJobsTable({
           </tr>
         </thead>
         <tbody>
-          {jobs.map((j) => (
-            <tr key={j.job_id} className="border-b border-line last:border-b-0">
-              <td className="px-4 py-2.5 align-top">
-                <div className="text-xs text-muted [overflow-wrap:anywhere]">
-                  {breakable(j.pipeline)}
-                </div>
-                <button
-                  type="button"
-                  className="cursor-pointer text-left font-semibold text-link hover:underline [overflow-wrap:anywhere]"
-                  onClick={() => onOpenJob(j.job_id)}
-                  title="Open this Job"
-                >
-                  {breakable(j.name)}
-                </button>
-                {j.summary && <SummaryBadge className="ml-1.5" />}
-              </td>
-              <td className="col-status px-4 py-2.5 align-top">
-                <span className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap text-text-2">
-                  <StatusMark status="failed" size={9} />
-                  {j.outcome}
-                </span>
-              </td>
-              <td className="px-4 py-2.5 align-top">
-                <div>
-                  <FlakinessCell score={j.flakiness_score} tier={j.tier} />
-                </div>
-              </td>
-              <td className="col-actions px-4 py-2.5 text-right align-top">
-                <a
-                  className="text-xs text-link underline-offset-2 hover:underline"
-                  href={j.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  title="This Job execution in the CI provider"
-                >
-                  CI job
-                </a>
-              </td>
-            </tr>
-          ))}
+          {jobs.map((j) => {
+            const jobUrl = safeHttpUrl(j.url);
+            return (
+              <tr key={j.job_id} className="border-b border-line last:border-b-0">
+                <td className="px-4 py-2.5 align-top">
+                  <div className="text-xs text-muted [overflow-wrap:anywhere]">
+                    {breakable(j.pipeline)}
+                  </div>
+                  <button
+                    type="button"
+                    className="cursor-pointer text-left font-semibold text-link hover:underline [overflow-wrap:anywhere]"
+                    onClick={() => onOpenJob(j.job_id)}
+                    title="Open this Job"
+                  >
+                    {breakable(j.name)}
+                  </button>
+                  {j.summary && <SummaryBadge className="ml-1.5" />}
+                </td>
+                <td className="col-status px-4 py-2.5 align-top">
+                  <span className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap text-text-2">
+                    <StatusMark status="failed" size={9} />
+                    {j.outcome}
+                  </span>
+                </td>
+                <td className="px-4 py-2.5 align-top">
+                  <div>
+                    <FlakinessCell score={j.flakiness_score} tier={j.tier} />
+                  </div>
+                </td>
+                <td className="col-actions px-4 py-2.5 text-right align-top">
+                  {jobUrl ? (
+                    <a
+                      className="text-xs text-link underline-offset-2 hover:underline"
+                      href={jobUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="This Job execution in the CI provider"
+                    >
+                      CI job
+                    </a>
+                  ) : (
+                    <span className="text-xs text-muted">—</span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>

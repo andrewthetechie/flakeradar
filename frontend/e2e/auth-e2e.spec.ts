@@ -75,13 +75,17 @@ async function createUser(username: string, level: "read" | "write", repos: stri
   await dialog.getByLabel("Username").fill(username);
   await dialog.getByLabel("Initial password").fill(PAT.initial);
   await dialog.getByRole("radio", { name: level }).check();
-  if (repos.length > 0) {
-    await dialog.getByLabel("All repos").uncheck();
+  if (repos.length === 0) {
+    // All repos is an explicit choice on a new User.
+    await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+    await dialog.getByLabel("All repos").check();
+  } else {
     for (const repo of repos) {
       await dialog.getByLabel("Repo name to add to the scope").fill(repo);
       await dialog.getByRole("button", { name: "Add" }).click();
     }
   }
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
   await dialog.getByRole("button", { name: "Save" }).click();
   await patiently(admin.getByRole("row").filter({ hasText: username })).toBeVisible();
 }
@@ -149,16 +153,24 @@ test("2FA is set up once, then signs in with a code and with a recovery code", a
   const section = pat.getByRole("region", { name: "Two-factor authentication" });
   await section.getByLabel("Current password").fill(PAT.password);
   await section.getByRole("button", { name: "Set up 2FA" }).click();
-  await patiently(section.getByRole("img", { name: /QR code/ })).toBeVisible();
+  const qr = section.getByRole("img", { name: /QR code/ });
+  await patiently(qr).toBeVisible();
+  const qrSrc = await qr.getAttribute("src");
+  expect(qrSrc?.startsWith("blob:")).toBe(true);
+  expect(qrSrc).not.toContain("data:");
   patSecret = ((await section.locator("code").textContent()) ?? "").replace(/[^A-Z2-7]/g, "");
   await shot(pat, "06-2fa-setup");
   await section.getByLabel("Code from the app").fill(totp(patSecret));
   await section.getByRole("button", { name: "Confirm" }).click();
   await patiently(section.getByRole("heading", { name: "Recovery codes" })).toBeVisible();
+  await patiently(section.getByText(/other sessions have ended/i)).toBeVisible();
   recoveryCodes = (await section.locator("pre > div").allTextContents()).map((code) =>
     code.replace(/[^a-z0-9-]/g, ""),
   );
   expect(recoveryCodes).toHaveLength(10);
+  const downloadHref = await section.getByRole("link", { name: "Download" }).getAttribute("href");
+  expect(downloadHref?.startsWith("blob:")).toBe(true);
+  expect(downloadHref).not.toContain("data:");
   await section.getByRole("button", { name: "I saved my codes" }).click();
   await logOut(pat, PAT.username);
 
@@ -198,7 +210,11 @@ test("an API token is created, uploads, rotates and is revoked", async () => {
   await admin.goto("/admin/tokens");
   await admin.getByRole("button", { name: "Create token" }).click();
   const dialog = admin.getByRole("dialog", { name: "Create token" });
-  await dialog.getByLabel("Name").fill("ci");
+  await dialog.getByLabel("Name", { exact: true }).fill("ci");
+  await expect(dialog.getByRole("radio", { name: "read" })).toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Create token" })).toBeDisabled();
+  await dialog.getByRole("radio", { name: "write" }).check();
+  await dialog.getByLabel("All repos").check();
   await dialog.getByRole("button", { name: "Create token" }).click();
   const issued = admin.getByRole("group", { name: "Secret for “ci”" });
   const shown = async () => ((await issued.locator("pre").textContent()) ?? "").trim();
