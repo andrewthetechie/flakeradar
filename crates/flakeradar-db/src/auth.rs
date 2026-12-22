@@ -312,6 +312,38 @@ fn scope_of(all_repos: bool, repos: &[String], force_all: bool) -> Result<Scope,
         .map_err(|error| AuthError::Invalid(error.to_string()))
 }
 
+/// Refuses a create or update request whose Scope fields contradict each other.
+fn check_requested_scope(
+    all_repos: bool,
+    repos: &[String],
+    force_all: bool,
+) -> Result<(), AuthError> {
+    if all_repos && !repos.is_empty() {
+        return Err(AuthError::Invalid(
+            "all_repos true and a non-empty repos list contradict each other; \
+             send all_repos true with no repos, or all_repos false with repos"
+                .to_owned(),
+        ));
+    }
+    if force_all && !repos.is_empty() {
+        return Err(AuthError::Invalid(
+            "an admin User always has all Repos; send all_repos true with no repos".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The normalized Scope a create or update request asks for.
+///
+/// A named Repo list with `all_repos` false, or omitted, narrows the Scope.
+/// `all_repos` true with a non-empty list is a contradiction and answers 422.
+/// An admin User always covers every Repo, so a named list for an admin also
+/// answers 422 instead of being ignored.
+fn requested_scope(all_repos: bool, repos: &[String], force_all: bool) -> Result<Scope, AuthError> {
+    check_requested_scope(all_repos, repos, force_all)?;
+    scope_of(all_repos, repos, force_all)
+}
+
 /// Reads the Repo names one owner holds from `table`.
 async fn owner_repos(
     db: &impl ConnectionTrait,
@@ -463,7 +495,7 @@ pub async fn create_user_hashed(
     let key = username_key(&username);
     let access = new.access_level;
     let force_all = access.is_admin();
-    let scope = scope_of(new.all_repos, &new.repos, force_all)?;
+    let scope = requested_scope(new.all_repos, &new.repos, force_all)?;
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
     let transaction = db.begin().await?;
@@ -674,11 +706,20 @@ pub async fn update_user(
                 .to_owned(),
         ));
     }
-    let new_all = patch.all_repos.unwrap_or(current.all_repos) || new_access.is_admin();
+    let new_all = match (patch.all_repos, patch.repos.as_ref()) {
+        (Some(all), _) => all,
+        (None, Some(_)) => false,
+        (None, None) => current.all_repos,
+    } || new_access.is_admin();
     let source_repos = match &patch.repos {
         Some(repos) => repos.clone(),
         None => current.repos.clone(),
     };
+    check_requested_scope(
+        patch.all_repos.unwrap_or(false),
+        patch.repos.as_deref().unwrap_or_default(),
+        new_access.is_admin(),
+    )?;
     let scope = scope_of(new_all, &source_repos, new_access.is_admin())?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
@@ -1241,7 +1282,7 @@ pub async fn create_token(
 ) -> Result<ApiTokenCreatedOut, AuthError> {
     let name = validate_token_name(&new.name)?;
     validate_token_access(new.access_level)?;
-    let scope = scope_of(new.all_repos, &new.repos, false)?;
+    let scope = requested_scope(new.all_repos, &new.repos, false)?;
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
     let secret = generate_token_secret();
@@ -1401,11 +1442,20 @@ pub async fn update_token(
     };
     let access = patch.access_level.unwrap_or(current.access_level);
     validate_token_access(access)?;
-    let new_all = patch.all_repos.unwrap_or(current.all_repos);
+    let new_all = match (patch.all_repos, patch.repos.as_ref()) {
+        (Some(all), _) => all,
+        (None, Some(_)) => false,
+        (None, None) => current.all_repos,
+    };
     let source_repos = match &patch.repos {
         Some(repos) => repos.clone(),
         None => current.repos.clone(),
     };
+    check_requested_scope(
+        patch.all_repos.unwrap_or(false),
+        patch.repos.as_deref().unwrap_or_default(),
+        false,
+    )?;
     let scope = scope_of(new_all, &source_repos, false)?;
     let expires_bind = match patch.expires_at {
         None => Value::String(None),

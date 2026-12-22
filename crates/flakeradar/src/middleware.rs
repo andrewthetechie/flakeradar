@@ -57,14 +57,24 @@ pub async fn require_authenticated(
     next.run(Request::from_parts(parts, body)).await
 }
 
-/// The warning logged once when a forwarded header arrives from an untrusted peer.
-const UNTRUSTED_FORWARDED_PEER_WARNING: &str = "X-Forwarded-For came from a peer outside TRUSTED_PROXIES; set FLAKERADAR_TRUSTED_PROXIES to that proxy's address";
+/// The most untrusted peers one start logs a warning for.
+///
+/// A client can send `X-Forwarded-For` directly, so the remembered peers are
+/// bounded. Eight covers a few misconfigured proxies while a scan over many
+/// addresses cannot grow memory or fill the log.
+pub(crate) const MAX_WARNED_FORWARDED_PEERS: usize = 8;
 
-/// Warns once per start when a forwarded header arrives from an untrusted peer.
+/// The warning logged once per untrusted peer, up to the bounded set.
+const UNTRUSTED_FORWARDED_PEER_WARNING: &str = "X-Forwarded-For came from a peer outside TRUSTED_PROXIES; add that peer to FLAKERADAR_TRUSTED_PROXIES only if it is your proxy, because a direct client can forge the header";
+
+/// Warns once per untrusted peer, up to a small bound, on a forwarded header.
 ///
 /// The address a forwarded header names is ignored unless that peer is trusted,
 /// so a wrong list leaves every client behind the proxy sharing one rate-limit key.
-/// The warning names the peer and the setting, so an operator can fix the list.
+/// The warning names the peer and the setting, and says to add the peer only when
+/// it is the operator's own proxy: a direct client can send the header too, and
+/// trusting that address would let its sender choose the client address. At most
+/// [`MAX_WARNED_FORWARDED_PEERS`] peers are reported for each start.
 pub(crate) async fn warn_untrusted_forwarded_peer(
     State(state): State<AppState>,
     request: Request,
@@ -80,7 +90,7 @@ pub(crate) async fn warn_untrusted_forwarded_peer(
             .trusted_proxy_nets()
             .iter()
             .any(|net| net.contains(&peer))
-        && state.claim_forwarded_peer_warning()
+        && state.claim_forwarded_peer_warning(peer)
     {
         tracing::warn!(
             name: "server.untrusted_forwarded_peer",

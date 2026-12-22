@@ -52,10 +52,13 @@ async fn marked(state: &AppState, mut user: UserOut) -> RouteResult<Json<UserOut
 
 /// Creates a User.
 ///
+/// A `repos` list without `all_repos` narrows the Scope. A non-empty `repos`
+/// list with `all_repos` true, or for an admin User, answers 422.
+///
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users", tag = "admin", responses((status = 201, body = UserOut), (status = 409, description = "Username exists")),
+#[utoipa::path(post, path = "/api/admin/users", tag = "admin", responses((status = 201, body = UserOut), (status = 409, description = "Username exists"), (status = 422, description = "A field breaks its rule or all_repos and repos contradict")),
     security(("session" = []))
 )]
 pub async fn create_user(
@@ -110,10 +113,13 @@ pub async fn get_user(
 
 /// Updates a User.
 ///
+/// A `repos` list without `all_repos` sets `all_repos` to false. A non-empty
+/// `repos` list with `all_repos` true, or for an admin User, answers 422.
+///
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 400, description = "Demoting an admin requires a Scope: all_repos or repos"), (status = 404, description = "User not found"), (status = 409, description = "Last active admin")),
+#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 400, description = "Demoting an admin requires a Scope: all_repos or repos"), (status = 404, description = "User not found"), (status = 409, description = "Last active admin"), (status = 422, description = "A field breaks its rule or all_repos and repos contradict")),
     security(("session" = []))
 )]
 pub async fn update_user(
