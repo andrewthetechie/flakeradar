@@ -18,6 +18,7 @@ use flakeradar::BoxFuture;
 use flakeradar::oauth::address::is_public;
 use flakeradar::oauth::metadata::{
     DOCUMENT_MAX, Fetched, HttpTransport, MetadataClient, MetadataError, Resolve, Transport,
+    display_name,
 };
 use flakeradar::oauth::redirect;
 use reqwest::Url;
@@ -401,4 +402,13 @@ fn only_the_loopback_port_may_differ() {
             "{registered} {asked}"
         );
     }
+}
+
+#[test]
+fn a_display_name_keeps_no_format_characters() {
+    let hidden = "\u{ad}\u{600}\u{61c}\u{6dd}\u{70f}\u{890}\u{8e2}\u{180e}\u{200b}\u{200f}\u{202e}\u{2060}\
+                  \u{2064}\u{2066}\u{206f}\u{feff}\u{fff9}\u{110bd}\u{110cd}\u{13430}\u{1bca0}\u{1d173}\
+                  \u{e0001}\u{e0041}\u{e007f}";
+    assert_eq!(display_name(&format!("Cla{hidden}ude Code")), "Claude Code");
+    assert_eq!(display_name("Zoë 編集 ✨"), "Zoë 編集 ✨");
 }

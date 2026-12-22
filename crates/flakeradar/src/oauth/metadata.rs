@@ -319,13 +319,40 @@ fn lifetime(cache_control: Option<&str>) -> i64 {
     seconds
 }
 
-/// A client name as it is shown and stored: no control or direction characters.
+/// Whether `c` is in Unicode's format category (Cf): invisible characters that
+/// join, separate, reorder or tag the text around them.
+const fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// A client name as it is shown and stored: no control or format characters.
 #[must_use]
 pub fn display_name(name: &str) -> String {
     name.chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|&c| !c.is_control() && !is_format(c))
         .take(NAME_MAX)
         .collect::<String>()
         .trim()
@@ -336,7 +363,9 @@ pub fn display_name(name: &str) -> String {
 #[must_use]
 pub fn home_page(uri: Option<&str>) -> Option<String> {
     uri.filter(|uri| {
-        uri.len() <= URI_MAX && Url::parse(uri).is_ok_and(|url| url.scheme() == "https")
+        uri.len() <= URI_MAX
+            && !uri.contains(char::is_control)
+            && Url::parse(uri).is_ok_and(|url| url.scheme() == "https")
     })
     .map(str::to_owned)
 }
