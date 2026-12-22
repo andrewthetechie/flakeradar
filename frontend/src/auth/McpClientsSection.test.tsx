@@ -1,0 +1,82 @@
+// The Account page's MCP clients section: the grant table, the disconnect
+// confirm, and the one-line unavailable state.
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { McpClientsSection } from "./McpClientsSection";
+import { jsonResponse, stubAuthFetch } from "../test/authStub";
+import type { McpClient } from "./api";
+
+afterEach(() => vi.unstubAllGlobals());
+
+function aClient(overrides: Partial<McpClient> = {}): McpClient {
+  return {
+    id: 1,
+    client_name: "Cursor",
+    read_only: true,
+    created_at: "2026-07-20T08:00:00Z",
+    last_used_at: "2026-07-21T09:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("McpClientsSection", () => {
+  it("lists grants with access, connection date and last use", async () => {
+    stubAuthFetch([
+      [
+        "/api/account/mcp-clients",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aClient(),
+              aClient({ id: 2, client_name: "mcp-agent", read_only: false, last_used_at: null }),
+            ],
+          }),
+      ],
+    ]);
+    render(<McpClientsSection />);
+    expect(await screen.findByText("Cursor")).toBeInTheDocument();
+    expect(screen.getByText("read-only")).toBeInTheDocument();
+    expect(screen.getByText("read + write")).toBeInTheDocument();
+    expect(screen.getByText("never")).toBeInTheDocument();
+  });
+
+  it("disconnects through its confirmation", async () => {
+    const user = userEvent.setup();
+    const deletes: string[] = [];
+    let listed = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === "DELETE") {
+          deletes.push(url);
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        listed++;
+        return Promise.resolve(jsonResponse(200, { items: listed === 1 ? [aClient()] : [] }));
+      }),
+    );
+    render(<McpClientsSection />);
+    await screen.findByText("Cursor");
+    await user.click(screen.getByRole("button", { name: "Disconnect Cursor" }));
+    const dialog = screen.getByRole("dialog", { name: "Disconnect Cursor" });
+    await user.click(within(dialog).getByRole("button", { name: "Disconnect" }));
+    await vi.waitFor(() => expect(deletes).toEqual(["/api/account/mcp-clients/1"]));
+    // The list reloads, now empty.
+    await vi.waitFor(() => expect(screen.getByText("No connected clients.")).toBeInTheDocument());
+  });
+
+  it("says why MCP sign-in is unavailable when the endpoint answers 404", async () => {
+    stubAuthFetch([["/api/account/mcp-clients", () => jsonResponse(404, {})]]);
+    render(<McpClientsSection />);
+    expect(await screen.findByText(/PUBLIC_URL must be set to an https URL/)).toBeInTheDocument();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("announces a failed read that is not the unavailable case", async () => {
+    stubAuthFetch([["/api/account/mcp-clients", () => jsonResponse(500, { detail: "db down" })]]);
+    render(<McpClientsSection />);
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("db down"));
+    expect(screen.queryByText(/PUBLIC_URL must be set/)).toBeNull();
+  });
+});
