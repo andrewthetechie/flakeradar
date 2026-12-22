@@ -183,7 +183,7 @@ On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not reco
 
 The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 8 Repos for one Caller, action and reason, the other Repos share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
 
-`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next such entry, or when an admin lists or exports the Audit log, in one statement. Each process counts alone; an abrupt stop loses counts that are not yet written. Shutdown drains queued denials and writes pending counts before closing the pool. The background path drops work when it is full and counts the dropped work as suppressed.
+`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next entry of that key, or when an admin lists or exports the Audit log after the entry exists, in one statement. Each process counts alone; an abrupt stop loses counts that are not yet written. Shutdown drains queued denials and writes pending counts before closing the pool. The background path drops work when it is full and keeps the dropped work's count on its key for a later entry.
 
 `FLAKERADAR_AUDIT_RETENTION_DAYS` sets how many days the server keeps entries and daily read counts. The minimum is 1, and the server does not start with 0. The default is 90 days. The retention prune deletes older rows in batches.
 
