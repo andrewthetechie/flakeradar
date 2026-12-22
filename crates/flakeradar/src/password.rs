@@ -94,3 +94,16 @@ impl Passwords {
         Ok(self.blocking(move || hash_password(&password)).await??)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{HashingError, Passwords};
+
+    #[tokio::test]
+    async fn work_that_does_not_finish_is_reported_as_lost() {
+        let lost = Passwords::default()
+            .blocking(|| panic!("the work fails"))
+            .await;
+        assert!(matches!(lost, Err::<(), _>(HashingError::Task)));
+    }
+}

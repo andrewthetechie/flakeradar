@@ -24,12 +24,12 @@ use flakeradar::login_guard::Key;
 use flakeradar::routes::account::{CodeBody, CurrentPasswordBody, PasswordBody};
 use flakeradar::routes::login::{LoginBody, SecondStepBody};
 use flakeradar::settings::Settings;
-use flakeradar_core::account::LoginOut;
+use flakeradar_core::account::{LoginOut, MeOut};
 use flakeradar_core::auth::{AccessLevel, Caller, UserOut};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
 use flakeradar_test_support::{Reply, TestDb, send, settings};
-use sea_orm::ConnectionTrait as _;
+use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
 use totp_rs::{Builder, Secret};
 
@@ -1606,4 +1606,180 @@ async fn a_failing_database_answers_without_details() {
     let reply = site.get("/api/account/sessions", Some(&admin)).await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!reply.text().contains("sessions"), "{}", reply.text());
+}
+
+/// Runs `request` while another transaction holds the row `change` writes, and
+/// commits that change once the request is waiting on it.
+///
+/// The request has then read the row as it was and acts on it as it became,
+/// which is the race the server has to refuse, on every run.
+async fn overtaken(site: &Site, change: &str, request: impl Future<Output = Reply>) -> Reply {
+    let held = site.db.connection().begin().await.expect("a transaction");
+    held.execute_unprepared(change).await.expect("the change");
+    let commit = async {
+        let waiting = "pg_stat_activity WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock'";
+        for _ in 0..1_000 {
+            if site.count(waiting).await > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        held.commit().await.expect("the change commits");
+    };
+    tokio::join!(request, commit).0
+}
+
+const DISABLE: &str = "UPDATE users SET disabled_at = now()";
+const ENABLE: &str = "UPDATE users SET disabled_at = NULL";
+
+#[tokio::test]
+async fn a_change_that_overtakes_a_sign_in_refuses_it() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+
+    let reply = overtaken(&site, DISABLE, site.login("ada", PASSWORD)).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "disabled");
+    site.db
+        .connection()
+        .execute_unprepared(ENABLE)
+        .await
+        .expect("enabled");
+
+    let cookie = site.signed_in("ada").await;
+    let (secret, _) = site.enroll(&cookie).await;
+    let ticket = site.ticket("ada").await;
+    let second = site.second(json!({"ticket": ticket, "code": site.code(&secret)}));
+    let reply = overtaken(&site, DISABLE, second).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "second step");
+    site.db
+        .connection()
+        .execute_unprepared(ENABLE)
+        .await
+        .expect("enabled");
+
+    assert_eq!(site.count("sessions").await, 1, "only the first one");
+
+    site.user("bea", AccessLevel::Read, false).await;
+    let password = "UPDATE users SET password_hash = 'replaced' WHERE username = 'bea'";
+    let reply = overtaken(&site, password, site.login("bea", PASSWORD)).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "new password");
+    assert_eq!(site.count("sessions").await, 1, "none for bea");
+}
+
+#[tokio::test]
+async fn a_confirmation_that_overtakes_another_leaves_2fa_on_once() {
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let start = json!({"current_password": PASSWORD});
+    let reply = site
+        .post("/api/account/totp/start", Some(&cookie), start)
+        .await;
+    let code = json!({"code": site.code(&text_of(&reply.json(), "secret"))});
+    let confirm = site.post("/api/account/totp/confirm", Some(&cookie), code);
+    let elsewhere = "UPDATE user_totp SET confirmed_at = now()";
+    let reply = overtaken(&site, elsewhere, confirm).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(site.count("recovery_codes").await, 0);
+}
+
+#[tokio::test]
+async fn an_api_token_from_the_table_has_no_account() {
+    let site = site(&[]).await;
+    site.user("Root", AccessLevel::Admin, false).await;
+    let admin = site.signed_in("root").await;
+    let new = json!({"name": "ci", "access_level": "write", "all_repos": true, "repos": []});
+    let reply = site.post("/api/admin/tokens", Some(&admin), new).await;
+    let secret = text_of(&reply.json(), "secret");
+    let request = Request::builder()
+        .uri("/api/account/sessions")
+        .header("x-api-key", secret)
+        .body(Body::empty())
+        .expect("the request builds");
+    assert_eq!(send(&site.app, request).await.status, StatusCode::FORBIDDEN);
+
+    let user = site.user("ada", AccessLevel::Read, false).await;
+    let user = MeOut {
+        id: user.id,
+        username: user.username,
+        access_level: user.access_level,
+        all_repos: user.all_repos,
+        repos: user.repos,
+        must_change_password: false,
+        totp_enabled: false,
+    };
+    let answer = format!("{:?}", LoginOut::Ok { user });
+    assert!(answer.contains("ada"), "{answer}");
+
+    // A session that cannot be looked up is a 500 that says nothing.
+    let _log = logged();
+    site.db
+        .connection()
+        .execute_unprepared("DROP TABLE sessions CASCADE")
+        .await
+        .expect("dropped");
+    let change = json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD});
+    let reply = site
+        .post("/api/account/password", Some(&admin), change)
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!reply.text().contains("sessions"), "{}", reply.text());
+}
+
+#[tokio::test]
+async fn start_up_reseals_nothing_current_and_reports_only_confirmed_secrets() {
+    let _log = logged();
+    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    site.user("bea", AccessLevel::Read, false).await;
+    let ada = site.signed_in("ada").await;
+    let _ = site.enroll(&ada).await;
+    let bea = site.signed_in("bea").await;
+    let start = json!({"current_password": PASSWORD});
+    let _ = site
+        .post("/api/account/totp/start", Some(&bea), start)
+        .await;
+    let db = site.db.connection();
+    let current = settings(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).totp_keys;
+    flakeradar::totp::prepare(db, &current)
+        .await
+        .expect("nothing to do");
+    let other = settings(&[("FLAKERADAR_TOTP_KEY", KEY_B)]).totp_keys;
+    flakeradar::totp::prepare(db, &other)
+        .await
+        .expect("only reported");
+    let unreadable = flakeradar::totp::unreadable(db, &other)
+        .await
+        .expect("counted");
+    assert_eq!(unreadable, 1, "an unfinished enrollment is not counted");
+}
+
+#[tokio::test]
+async fn the_wrong_code_budget_is_reported_as_used_up_only_once() {
+    let site = site(&[]).await;
+    let ada = site.user("ada", AccessLevel::Read, false).await;
+    let db = site.db.connection();
+    let now = site.clock.now();
+    for _ in 0..22 {
+        flakeradar_db::totp::count_wrong_code(db, ada.id, &Caller::cli(), None, now)
+            .await
+            .expect("counted");
+    }
+    let blocked = site
+        .count("audit_events WHERE action = 'totp.blocked'")
+        .await;
+    assert_eq!(blocked, 1);
+}
+
+#[tokio::test]
+async fn a_state_already_shared_keeps_its_queues() {
+    let db = TestDb::new().await.expect("a test database");
+    let state = AppState::new(db.connection().clone(), Arc::new(settings(&[])))
+        .expect("the app state builds");
+    // Emptying the queues would pull them from under the requests of the other
+    // copy, so nothing changes.
+    let app = build_app(state.clone().with_sign_in_capacity(0));
+    let reply = from(&app, OWNER, Method::GET, "/api/auth/captcha", Value::Null).await;
+    assert_eq!(reply.status, StatusCode::OK);
 }

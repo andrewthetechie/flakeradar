@@ -1719,3 +1719,21 @@ fn location(case: Node<'_, '_>, line_base: i64) -> (Option<String>, Option<i64>)
     };
     (file, line)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::Expansion;
+
+    #[test]
+    fn a_text_already_past_the_budget_is_not_scanned() {
+        let mut expansion = Expansion {
+            entities: HashMap::new(),
+            sizes: HashMap::new(),
+            cap: 2,
+        };
+        let _refused = expansion.length("abc", 0).expect_err("past the budget");
+        assert_eq!(expansion.length("ab", 0).ok(), Some(2));
+    }
+}

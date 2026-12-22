@@ -591,3 +591,13 @@ pub fn recorded<T>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::normalised_timestamp;
+
+    #[test]
+    fn a_text_too_short_to_hold_an_offset_is_left_alone() {
+        assert_eq!(normalised_timestamp("1z"), "1Z");
+    }
+}

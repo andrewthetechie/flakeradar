@@ -14,8 +14,9 @@ use flakeradar_db::DbError;
 use flakeradar_db::auth::hash_secret;
 use flakeradar_db::totp::{self as store, StoredTotp};
 use qrcodegen::{QrCode, QrCodeEcc};
+use rand::RngCore as _;
 use rand::rngs::OsRng;
-use rand::{Rng as _, RngCore as _};
+use rand::seq::SliceRandom as _;
 use sea_orm::ConnectionTrait;
 use totp_rs::{Builder, Secret, Totp};
 
@@ -175,10 +176,12 @@ pub fn recovery_codes() -> Vec<String> {
             if position > 0 && position % 4 == 0 {
                 code.push('-');
             }
-            let index = OsRng.gen_range(0..RECOVERY_ALPHABET.len());
-            if let Some(&byte) = RECOVERY_ALPHABET.get(index) {
-                code.push(char::from(byte));
-            }
+            code.extend(
+                RECOVERY_ALPHABET
+                    .choose(&mut OsRng)
+                    .copied()
+                    .map(char::from),
+            );
         }
         code
     })

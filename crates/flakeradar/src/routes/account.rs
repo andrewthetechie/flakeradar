@@ -221,10 +221,8 @@ pub(crate) async fn totp_start(
         Err(response) => return Ok(response),
     };
     let secret = totp::new_secret();
-    let (Some(sealed), Some(enrollment)) = (
-        totp::seal(key, user.user_id, &secret),
-        totp::enrollment(&secret, &user.username),
-    ) else {
+    let sealed = totp::seal(key, user.user_id, &secret);
+    let Some((sealed, enrollment)) = sealed.zip(totp::enrollment(&secret, &user.username)) else {
         return Err(internal(&"a TOTP secret could not be prepared"));
     };
     if !totp_store::start(state.pool(), &sealed, state.clock().now()).await? {

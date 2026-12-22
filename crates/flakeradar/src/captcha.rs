@@ -142,7 +142,9 @@ impl Captcha {
 
 #[cfg(test)]
 mod tests {
-    use altcha::{Payload, SolveChallengeOptions, solve_challenge};
+    use altcha::{
+        CreateChallengeOptions, Payload, SolveChallengeOptions, create_challenge, solve_challenge,
+    };
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use chrono::{DateTime, FixedOffset};
@@ -175,6 +177,28 @@ mod tests {
         let mut wrong = solved(&captcha);
         wrong.solution.derived_key = "00".repeat(32);
         assert!(!captcha.accept(&encoded(&wrong), now()));
+    }
+
+    #[test]
+    fn a_signed_challenge_without_an_expiry_is_refused() {
+        let captcha = Captcha::with_work(10, 30);
+        let challenge = create_challenge(CreateChallengeOptions {
+            algorithm: "PBKDF2/SHA-256".to_owned(),
+            cost: 10,
+            counter: Some(12),
+            hmac_signature_secret: Some(captcha.secret.clone()),
+            hmac_key_signature_secret: Some(captcha.key_secret.clone()),
+            ..CreateChallengeOptions::default()
+        })
+        .expect("a challenge");
+        let solution = solve_challenge(SolveChallengeOptions::new(&challenge))
+            .expect("solvable")
+            .expect("solved in time");
+        let payload = Payload {
+            challenge,
+            solution,
+        };
+        assert!(!captcha.accept(&encoded(&payload), now()));
     }
 
     #[test]
