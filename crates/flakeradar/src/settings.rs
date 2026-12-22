@@ -90,6 +90,25 @@ impl PublicUrl {
         Self { text, parsed }
     }
 
+    /// Refuses a setting that names no `http` or `https` origin.
+    ///
+    /// No browser sends an `Origin` such a value matches, so every sign-in would
+    /// answer 403. An unset value is accepted.
+    fn check(&self) -> Result<(), SettingsError> {
+        let web = self
+            .parsed
+            .as_ref()
+            .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some());
+        if web || self.text.is_empty() {
+            return Ok(());
+        }
+        Err(SettingsError::InvalidValue {
+            variable: "FLAKERADAR_PUBLIC_URL".to_owned(),
+            value: self.text.clone(),
+            expected: "an http:// or https:// URL such as https://flakeradar.example.com",
+        })
+    }
+
     /// The setting as written, without surrounding whitespace.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -840,6 +859,7 @@ impl Settings {
         set_if_some(&mut settings.host, raw.text("HOST"));
         set_if_some(&mut settings.port, raw.port("PORT")?);
         settings.validate()?;
+        settings.public_url.check()?;
         settings.trusted_proxy_ranges = parse_trusted_proxies(&settings.trusted_proxies)?;
         settings.check_database_url()?;
         Ok(settings)

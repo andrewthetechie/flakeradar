@@ -189,7 +189,7 @@ The server writes one entry for each source, reason, action, Repo, and known Cal
 
 ## HTTPS, proxies, and MCP
 
-`FLAKERADAR_PUBLIC_URL` is the public origin of the install. The server reads it as a URL: the scheme and host are case-insensitive, and it drops a default port. It changes these behaviors:
+`FLAKERADAR_PUBLIC_URL` is the public origin of the install. It must be an `http://` or `https://` URL, such as `https://flakeradar.example.com`. The server does not start with another set value. The server reads it as a URL: the scheme and host are case-insensitive, and it drops a default port. It changes these behaviors:
 
 - Session cookies are `Secure` and use the `__Host-` name only when the value is an `https` origin.
 - Comment and notification links use the value as their base.

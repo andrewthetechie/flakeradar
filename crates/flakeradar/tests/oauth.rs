@@ -525,7 +525,6 @@ async fn without_a_usable_public_url_every_sign_in_endpoint_is_404() {
         "",
         "http://flake.example.com",
         "https://flake.example.com/radar",
-        "ftp://localhost",
         "https://flake.example.com/?a=1",
         "https://flake.example.com/#a",
         "https://ada@flake.example.com",

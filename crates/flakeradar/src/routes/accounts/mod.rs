@@ -363,6 +363,7 @@ impl<'de> Deserialize<'de> for ExpiryInput {
 
 /// The create token request body.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTokenBody {
     /// The token's name.
     pub name: String,
@@ -410,6 +411,7 @@ pub struct PatchTokenBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[expect(
     clippy::option_option,
     reason = "None leaves expiry unchanged while Some(None) removes it"

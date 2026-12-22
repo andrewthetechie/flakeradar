@@ -447,3 +447,39 @@ async fn switching_to_all_repos_or_admin_clears_the_old_repo_list() {
     assert_eq!(reply.json()["all_repos"], true);
     assert_eq!(reply.json()["repos"], json!([]));
 }
+
+#[tokio::test]
+async fn a_token_request_with_a_misspelled_field_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db, &[]);
+    let admin = sign_in(&db, AccessLevel::Admin, None).cookie;
+    let body = json!({"name": "ci", "access_level": "read", "all_repos": true});
+    let created = send_json(&app, Method::POST, "/api/admin/tokens", &admin, body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let id = created.json()["token"]["id"].as_i64().expect("an id");
+
+    let body = json!({"repo": ["acme/app"]});
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/tokens/{id}"),
+        &admin,
+        body,
+    )
+    .await;
+    assert_eq!(
+        patched.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        patched.text()
+    );
+
+    let body = json!({"name": "two", "access_level": "read", "all_repos": true, "repo": []});
+    let second = send_json(&app, Method::POST, "/api/admin/tokens", &admin, body).await;
+    assert_eq!(
+        second.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        second.text()
+    );
+}
