@@ -1,8 +1,9 @@
 // One command to serve the built dashboard (frontend/dist) for the `ui`
 // Playwright project. Plain node: no dev server, no /api proxy — the ui tests
 // answer every /api/* call with page.route, so nothing here knows the API.
-// The dashboard's only routing is query strings, so index.html at / is all a
-// navigation needs; every other path 404s exactly as the binary would.
+// The dashboard's own routing is query strings; the auth pages (issue 430) are
+// real paths the binary serves with the SPA fallback, so this server answers
+// the same path list with index.html — everything else still 404s.
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
@@ -10,6 +11,9 @@ import { extname, join, normalize } from "node:path";
 const ROOT = new URL("../../dist", import.meta.url).pathname;
 const PORT = Number(process.env.PORT ?? 4173);
 const HOST = process.env.HOST ?? "127.0.0.1";
+
+/** The web UI's real paths, served as the SPA exactly as the binary does. */
+const SPA_PATHS = ["login", "setup", "account", "admin", "oauth"];
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -33,6 +37,9 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (path === "" || path === ".") path = "index.html";
+    // The web UI paths the binary serves with index.html (contract: /login,
+    // /setup, /account, /admin/*; PR 3 adds /oauth/authorize).
+    if (SPA_PATHS.some((spa) => path === spa || path.startsWith(`${spa}/`))) path = "index.html";
     // Refuse a path that escapes the dist root (issue-less static server).
     const filePath = join(ROOT, path);
     if (!filePath.startsWith(ROOT)) {

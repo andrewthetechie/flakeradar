@@ -1,0 +1,969 @@
+// The `ui` project's auth specs (issue 430): the states a real server rarely
+// produces — a fresh install, a signed-out visitor, the captcha challenge, the
+// 429 wait, the forced password change — plus the flows the PRD names: login,
+// the return target, 2FA, each admin page, and the read-only User. Every
+// /api/* call is answered by `mockApi`; a call the test did not mock fails the
+// test, so "nothing of the dashboard is requested before login" is checked by
+// the setup spec mocking the state route alone.
+//
+// `AUTH_UI_SHOTS=<dir>` additionally saves a screenshot of the pages these
+// specs drive; unset, no screenshots are written.
+import { createHash } from "node:crypto";
+import { expect } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { defaultMe, mockApi, type Mock } from "./mockApi";
+import { readFixture } from "./fixtures";
+import { test } from "./sharedFixture";
+
+const SHOTS = process.env.AUTH_UI_SHOTS;
+
+async function shot(page: Page, name: string) {
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
+}
+
+/** The write user most signed-in specs answer with. */
+const writer = { ...defaultMe, access_level: "write", totp_enabled: false };
+
+/** The dashboard's neutral reads, for renders after sign-in. */
+const emptyTestsPage = { items: [], total: 0, page: 1, page_size: 50 };
+const emptyJobsPage = { items: [], total: 0, page: 1, page_size: 50 };
+const zeroSummary = {
+  total_tests: 0,
+  flaky_tests: 0,
+  suspect_tests: 0,
+  confirmed_flaky_tests: 0,
+  new_flaky_7d: 0,
+  total_runs: 0,
+  executions_30d: 0,
+  failures_30d: 0,
+  flake_threshold: 0.5,
+  category_counts: { network: 0, environment: 0, timing: 0, assertion: 0, other: 0 },
+};
+const zeroJobSummary = {
+  total_jobs: 0,
+  flaky_jobs: 0,
+  suspect_jobs: 0,
+  confirmed_flaky_jobs: 0,
+  new_flaky_7d: 0,
+  job_executions_30d: 0,
+  job_failures_30d: 0,
+  flake_threshold: 0.5,
+  pipelines: [],
+};
+
+/** Dashboard reads that answer empty, so a signed-in render is quiet. */
+function dashboardMocks(): Mock[] {
+  return [
+    { match: /^\/api\/repos$/, body: readFixture("repos") },
+    { match: /^\/api\/summary$/, body: zeroSummary },
+    { match: /^\/api\/tests$/, body: emptyTestsPage },
+    { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
+    { match: /^\/api\/jobs\/summary$/, body: zeroJobSummary },
+    { match: /^\/api\/jobs$/, body: emptyJobsPage },
+  ];
+}
+
+/** A solvable ALTCHA v1 challenge: sha256(salt + number), tiny search space. */
+function altchaChallenge(): Mock {
+  const salt = "ui-spec-salt";
+  const number = 21;
+  const challenge = createHash("sha256").update(`${salt}${number}`).digest("hex");
+  return {
+    match: /^\/api\/auth\/captcha$/,
+    body: { algorithm: "SHA-256", challenge, maxnumber: 100, salt, signature: "ui-spec" },
+  };
+}
+
+test.describe("auth: the first call decides the page", () => {
+  test("setup_required shows /setup and requests nothing else", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: { setup_required: true, user: null, totp_available: false, captcha_available: true },
+      },
+    ]);
+    await page.goto("/account");
+    await expect(page.getByRole("heading", { name: "Set up FlakeRadar" })).toBeVisible();
+    await expect(page.getByText("flakeradar admin create <username>")).toBeVisible();
+    await expect(page.getByText(/prompts for a password/)).toBeVisible();
+    // The address bar moved to the setup path.
+    expect(page.url()).toMatch(/\/setup$/);
+    // And nothing of the dashboard was asked for: the only call was the state.
+    await expect(page.getByText("Set up FlakeRadar")).toBeVisible();
+    await shot(page, "01-setup");
+    mocks.assertNoUnmocked();
+  });
+
+  test("no user shows /login, and a deep link becomes the return target", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+    ]);
+    await page.goto("/account");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    expect(page.url()).toMatch(/\/login\?next=%2Faccount$/);
+    await expect(page.getByText(/username and password an admin set/)).toBeVisible();
+    await shot(page, "02-login");
+    mocks.assertNoUnmocked();
+  });
+});
+
+test.describe("auth: login flows", () => {
+  test("login returns to the deep-linked page", async ({ page, apiFailures }) => {
+    let signedIn = false;
+    const loginBodies: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () =>
+          signedIn
+            ? { setup_required: false, user: writer, totp_available: true, captcha_available: true }
+            : { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+      {
+        match: /^\/api\/auth\/login$/,
+        status: 200,
+        onCall: (req) => {
+          loginBodies.push(req.postDataJSON());
+          signedIn = true;
+        },
+        bodyFn: () => ({ status: "ok", user: writer }),
+      },
+      { match: /^\/api\/account\/sessions$/, body: { items: [] } },
+      { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
+    ]);
+    await page.goto("/account");
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    // Back to the page the visitor followed the link to, query included.
+    await expect(page.getByRole("heading", { name: "Account", exact: true })).toBeVisible();
+    expect(page.url()).toMatch(/\/account$/);
+    expect(loginBodies[0]).toEqual({ username: "bob", password: "correct horse" });
+    mocks.assertNoUnmocked();
+  });
+
+  test("a 401 mid-session goes to /login with this page and query, and login returns to it", async ({
+    page,
+    apiFailures,
+  }) => {
+    let signedIn = true;
+    let jobsCalls = 0;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () =>
+          signedIn
+            ? { setup_required: false, user: writer, totp_available: true, captcha_available: true }
+            : { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+      {
+        match: /^\/api\/auth\/login$/,
+        status: 200,
+        onCall: () => {
+          signedIn = true;
+        },
+        bodyFn: () => ({ status: "ok", user: writer }),
+      },
+      {
+        match: /^\/api\/repos$/,
+        body: readFixture("repos"),
+      },
+      { match: /^\/api\/summary$/, body: zeroSummary },
+      { match: /^\/api\/tests$/, body: emptyTestsPage },
+      { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
+      { match: /^\/api\/jobs\/summary$/, body: zeroJobSummary },
+      {
+        // The session dies between the first jobs read and the user's return.
+        match: /^\/api\/jobs$/,
+        statusFn: () => (jobsCalls === 0 ? 401 : 200),
+        onCall: () => {
+          jobsCalls++;
+        },
+        bodyFn: () => emptyJobsPage,
+      },
+    ]);
+    await page.goto("/?repo=demo/shop&view=jobs");
+    // The 401 sends the user straight to /login carrying this page and query.
+    await expect(page).toHaveURL(/\/login\?next=%2F%3Frepo%3Ddemo%2Fshop%26view%3Djobs$/);
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page).toHaveURL(/\/\?repo=demo\/shop&view=jobs$/);
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    mocks.assertNoUnmocked();
+  });
+
+  test("a wrong password announces the detail, and the captcha unblocks the retry", async ({
+    page,
+    apiFailures,
+  }) => {
+    let signedIn = false;
+    let loginCalls = 0;
+    const loginBodies: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () =>
+          signedIn
+            ? { setup_required: false, user: writer, totp_available: true, captcha_available: true }
+            : { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+      {
+        match: /^\/api\/auth\/login$/,
+        statusFn: () => (loginCalls === 0 ? 401 : 200),
+        onCall: (req) => {
+          loginCalls++;
+          loginBodies.push(req.postDataJSON());
+          if (loginCalls > 1) signedIn = true;
+        },
+        bodyFn: (url) => {
+          void url;
+          return loginCalls === 1
+            ? { detail: "Too many failed attempts — prove you are human.", captcha_required: true }
+            : { status: "ok", user: writer };
+        },
+      },
+      altchaChallenge(),
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/login");
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("wrong guess");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("alert")).toContainText("prove you are human");
+    // The widget appeared and is solving; sign-in stays blocked until it has.
+    const captcha = page.getByTestId("captcha");
+    await expect(captcha).toBeVisible();
+    await expect(captcha.locator("altcha-widget")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign in" })).toBeDisabled();
+    await page.getByRole("button", { name: "Sign in" }).click({ timeout: 15_000 });
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    // The retry carried the solved proof.
+    expect((loginBodies[1] as { captcha?: string }).captcha).toBeTruthy();
+    await shot(page, "03-login-captcha");
+    mocks.assertNoUnmocked();
+  });
+
+  test("a 429 names the wait and disables the form for it", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+      {
+        match: /^\/api\/auth\/login$/,
+        status: 429,
+        headers: { "Retry-After": "2" },
+        body: { detail: "Too many attempts." },
+      },
+    ]);
+    await page.goto("/login");
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("alert")).toContainText("Try again in 2 seconds");
+    await expect(page.getByRole("button", { name: /Wait 2s/ })).toBeDisabled();
+    mocks.assertNoUnmocked();
+  });
+
+  test("the second step takes a TOTP code, or a recovery code", async ({ page, apiFailures }) => {
+    let signedIn = false;
+    let totpBodies: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () =>
+          signedIn
+            ? { setup_required: false, user: writer, totp_available: true, captcha_available: true }
+            : { setup_required: false, user: null, totp_available: true, captcha_available: true },
+      },
+      {
+        match: /^\/api\/auth\/login$/,
+        status: 200,
+        body: { status: "totp_required", ticket: "ticket-9" },
+      },
+      {
+        match: /^\/api\/auth\/login\/totp$/,
+        status: 200,
+        onCall: (req) => {
+          totpBodies.push(req.postDataJSON());
+          signedIn = true;
+        },
+        bodyFn: () => ({ status: "ok", user: writer }),
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/login");
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Two-factor authentication" })).toBeVisible();
+    await expect(page.getByText(/6-digit code/)).toBeVisible();
+    await page.getByLabel("Authenticator code").fill("654321");
+    await page.getByRole("button", { name: "Verify" }).click();
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    expect(totpBodies[0]).toEqual({ ticket: "ticket-9", code: "654321" });
+
+    // Again, this time with a recovery code.
+    signedIn = false;
+    totpBodies = [];
+    await page.goto("/login");
+    await page.getByLabel("Username").fill("bob");
+    await page.getByLabel("Password").fill("correct horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Two-factor authentication" })).toBeVisible();
+    await page.getByRole("checkbox").check();
+    await page.getByRole("textbox", { name: "Recovery code" }).fill("abcd-1234");
+    await page.getByRole("button", { name: "Verify" }).click();
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    expect(totpBodies[0]).toEqual({ ticket: "ticket-9", recovery_code: "abcd-1234" });
+    mocks.assertNoUnmocked();
+  });
+
+  test("a forced password change gates everything, then releases", async ({
+    page,
+    apiFailures,
+  }) => {
+    let changed = false;
+    const state = () => ({
+      setup_required: false,
+      user: changed
+        ? { ...writer, must_change_password: false }
+        : { ...writer, must_change_password: true },
+      totp_available: true,
+      captcha_available: true,
+    });
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/auth\/state$/, bodyFn: () => state() },
+      {
+        match: /^\/api\/account\/password$/,
+        status: 204,
+        onCall: () => {
+          changed = true;
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Choose your own password" })).toBeVisible();
+    // The rules are spelled out before anything is sent.
+    for (const rule of [
+      "At least 12 characters",
+      "Contains a letter",
+      "Contains a digit",
+      "Contains a special character",
+    ]) {
+      await expect(page.getByText(rule)).toBeVisible();
+    }
+    await page.getByLabel("Current password").fill("set-by-admin");
+    await page.getByLabel("New password", { exact: true }).fill("my own long 1!");
+    await page.getByLabel("Repeat new password").fill("my own long 1!");
+    await page.getByRole("button", { name: "Change password" }).click();
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    await shot(page, "04-change-password");
+    mocks.assertNoUnmocked();
+  });
+});
+
+test.describe("auth: the account page", () => {
+  test("sessions, own activity, and turning 2FA on with recovery codes once", async ({
+    page,
+    apiFailures,
+  }) => {
+    let totpOn = false;
+    let sessionsCalls = 0;
+    const sessions = [
+      {
+        id: 1,
+        created_at: "2026-07-20T08:00:00Z",
+        last_seen_at: "2026-07-21T08:00:00Z",
+        ip: "10.0.0.2",
+        user_agent: "curl/8",
+        current: false,
+      },
+      {
+        id: 2,
+        created_at: "2026-07-21T07:00:00Z",
+        last_seen_at: "2026-07-21T09:00:00Z",
+        ip: "10.0.0.1",
+        user_agent: "Chromium",
+        current: true,
+      },
+    ];
+    const qrSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120"/></svg>';
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () => ({
+          setup_required: false,
+          user: { ...writer, totp_enabled: totpOn },
+          totp_available: true,
+          captcha_available: true,
+        }),
+      },
+      {
+        match: /^\/api\/account\/sessions\/1$/,
+        status: 204,
+        onCall: () => {
+          sessionsCalls++;
+        },
+      },
+      {
+        match: /^\/api\/account\/sessions$/,
+        bodyFn: () => ({ items: sessionsCalls === 0 ? sessions : sessions.slice(1) }),
+      },
+      {
+        match: /^\/api\/account\/activity/,
+        body: {
+          items: [
+            {
+              id: 4,
+              at: "2026-07-21T09:00:00Z",
+              caller_kind: "user",
+              caller_name: "bob",
+              client_name: null,
+              action: "login",
+              outcome: "ok",
+              ip: "10.0.0.1",
+            },
+            {
+              id: 3,
+              at: "2026-07-20T09:00:00Z",
+              caller_kind: "user",
+              caller_name: "bob",
+              client_name: "mcp-agent",
+              action: "mcp.approve",
+              outcome: "ok",
+              ip: "10.0.0.9",
+            },
+          ],
+          total: 2,
+        },
+      },
+      {
+        match: /^\/api\/account\/totp\/confirm$/,
+        onCall: () => {
+          totpOn = true;
+        },
+        body: { recovery_codes: ["aaaa-bbbb-1111", "cccc-dddd-2222"] },
+      },
+      {
+        match: /^\/api\/account\/totp\/start$/,
+        body: { secret: "ABCDEF234567", otpauth_uri: "otpauth://totp/x", qr_svg: qrSvg },
+      },
+    ]);
+    await page.goto("/account");
+    await expect(page.getByRole("heading", { name: "Account", exact: true })).toBeVisible();
+
+    // Sessions: the current one is marked; ending one goes through a confirm.
+    await expect(page.getByText("this session")).toBeVisible();
+    await page
+      .getByRole("button", { name: /End session signed in at/ })
+      .first()
+      .click();
+    const endDialog = page.getByRole("dialog", { name: "End this session" });
+    await expect(endDialog).toBeVisible();
+    await endDialog.getByRole("button", { name: "End session" }).click();
+    await expect(page.getByText("curl/8")).toHaveCount(0);
+
+    // Own activity.
+    await expect(page.getByText("mcp.approve")).toBeVisible();
+
+    // 2FA set-up: QR as an img, the manual key, confirm, codes once.
+    const totp = page.getByRole("region", { name: "Two-factor authentication" });
+    await totp.getByLabel("Current password").fill("my own long 1!");
+    await totp.getByRole("button", { name: "Set up 2FA" }).click();
+    const qr = page.getByRole("img", { name: /QR code/ });
+    await expect(qr).toBeVisible();
+    const src = await qr.getAttribute("src");
+    expect(src?.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    await expect(page.getByText("ABCDEF234567")).toBeVisible();
+    await page.getByLabel("Code from the app").fill("987654");
+    await page.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByText("Recovery codes")).toBeVisible();
+    await expect(
+      page.getByText("Shown once. Store it now — it cannot be displayed again."),
+    ).toBeVisible();
+    await expect(page.getByText("aaaa-bbbb-1111")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Download" })).toHaveAttribute(
+      "download",
+      "flakeradar-recovery-codes.txt",
+    );
+    await page.getByRole("button", { name: "I saved my codes" }).click();
+    await expect(page.getByText("On — codes required at sign-in.")).toBeVisible();
+    await shot(page, "05-account");
+    mocks.assertNoUnmocked();
+  });
+
+  test("2FA hides with its reason when the server has no key", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: writer,
+          totp_available: false,
+          captcha_available: true,
+        },
+      },
+      { match: /^\/api\/account\/sessions$/, body: { items: [] } },
+      { match: /^\/api\/account\/activity/, body: { items: [], total: 0 } },
+    ]);
+    await page.goto("/account");
+    await expect(
+      page.getByText(/Not available: the server has no TOTP encryption key configured/),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Set up 2FA" })).toHaveCount(0);
+    mocks.assertNoUnmocked();
+  });
+});
+
+test.describe("auth: the admin pages", () => {
+  test("users: list, create, disable, typed delete", async ({ page, apiFailures }) => {
+    const users = [
+      {
+        id: 1,
+        username: "ada",
+        access_level: "admin",
+        all_repos: true,
+        repos: [],
+        must_change_password: false,
+        totp_enabled: true,
+        disabled_at: null,
+        created_at: "2026-07-01T00:00:00Z",
+        created_by_name: "cli",
+        last_login_at: "2026-07-21T08:00:00Z",
+      },
+      {
+        id: 2,
+        username: "bob",
+        access_level: "read",
+        all_repos: false,
+        repos: ["acme/web"],
+        must_change_password: false,
+        totp_enabled: false,
+        disabled_at: null,
+        created_at: "2026-07-01T00:00:00Z",
+        created_by_name: "ada",
+        last_login_at: null,
+      },
+    ];
+    const createdBodies: unknown[] = [];
+    let deleted = 0;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/admin\/users$/,
+        method: "GET",
+        bodyFn: () => ({ items: users, total: users.length }),
+      },
+      {
+        match: /^\/api\/admin\/users$/,
+        method: "POST",
+        onCall: (req) => createdBodies.push(req.postDataJSON()),
+        body: users[0],
+      },
+      {
+        // Disable/enable and the delete of bob; the delete counts itself.
+        match: /^\/api\/admin\/users\/2(\/(disable|enable))?$/,
+        status: 204,
+        onCall: (req) => {
+          if (req.method() === "DELETE") deleted++;
+        },
+      },
+    ]);
+    await page.goto("/admin/users");
+    await expect(page.getByRole("heading", { name: "Users", exact: true })).toBeVisible();
+    await expect(page.getByText("bob")).toBeVisible();
+    await expect(page.getByText("acme/web")).toBeVisible();
+
+    // Create: access level and Scope.
+    await page.getByRole("button", { name: "Create user" }).click();
+    const dialog = page.getByRole("dialog", { name: "Create user" });
+    await dialog.getByLabel("Username").fill("carol");
+    await dialog.getByLabel("Initial password").fill("set-by-admin-1!");
+    await dialog.getByRole("radio", { name: "write" }).check();
+    await dialog.getByText("All repos").click();
+    await dialog.getByLabel("Repo name to add to the scope").fill("acme/web");
+    await dialog.getByRole("button", { name: "Add" }).click();
+    await dialog.getByRole("button", { name: "Save" }).click();
+    expect(createdBodies[0]).toEqual({
+      username: "carol",
+      password: "set-by-admin-1!",
+      access_level: "write",
+      all_repos: false,
+      repos: ["acme/web"],
+    });
+
+    // Disable through its confirm.
+    const bobRow = page.getByRole("row").filter({ hasText: "bob" });
+    await bobRow.getByRole("button", { name: "Disable", exact: true }).click();
+    const disableDialog = page.getByRole("dialog", { name: "Disable bob" });
+    await expect(disableDialog).toContainText("sessions end");
+    await disableDialog.getByRole("button", { name: "Disable" }).click();
+    await expect(disableDialog).toHaveCount(0);
+
+    // Delete needs the username typed.
+    await bobRow.getByRole("button", { name: "Delete", exact: true }).click();
+    const deleteDialog = page.getByRole("dialog", { name: "Delete bob" });
+    const confirm = deleteDialog.getByRole("button", { name: "Delete user" });
+    await expect(confirm).toBeDisabled();
+    await deleteDialog.getByLabel("Type bob to confirm").fill("bob");
+    await confirm.click();
+    await expect(deleteDialog).toHaveCount(0);
+    expect(deleted).toBe(1);
+    await shot(page, "06-admin-users");
+    mocks.assertNoUnmocked();
+  });
+
+  test("tokens: statuses, create with the secret once, rotate overlap, revoke", async ({
+    page,
+    apiFailures,
+  }) => {
+    const tokens = [
+      {
+        id: 7,
+        name: "ci / acme-app",
+        access_level: "write",
+        all_repos: false,
+        repos: ["acme/app"],
+        created_at: "2026-07-01T00:00:00Z",
+        created_by: "ada",
+        expires_at: "2027-07-01T00:00:00Z",
+        revoked_at: null,
+        status: "active",
+        secrets: [
+          {
+            id: 11,
+            hint: "9f2a",
+            created_at: "2026-07-01T00:00:00Z",
+            valid_until: null,
+            last_used_at: "2026-07-21T06:00:00Z",
+          },
+        ],
+      },
+      {
+        id: 8,
+        name: "ro",
+        access_level: "read",
+        all_repos: true,
+        repos: [],
+        created_at: "2026-07-01T00:00:00Z",
+        created_by: "ada",
+        expires_at: null,
+        revoked_at: null,
+        status: "expiring",
+        secrets: [],
+      },
+      {
+        id: 9,
+        name: "gone",
+        access_level: "write",
+        all_repos: true,
+        repos: [],
+        created_at: "2026-07-01T00:00:00Z",
+        created_by: "ada",
+        expires_at: null,
+        revoked_at: "2026-07-10T00:00:00Z",
+        status: "revoked",
+        secrets: [],
+      },
+    ];
+    const rotateBodies: unknown[] = [];
+    let revoked = 0;
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      {
+        match: /^\/api\/admin\/tokens\/7\/rotate$/,
+        onCall: (req) => rotateBodies.push(req.postDataJSON()),
+        body: { token: tokens[0], secret: "flkr_rotated_secret" },
+      },
+      {
+        match: /^\/api\/admin\/tokens\/7\/revoke$/,
+        status: 204,
+        onCall: () => {
+          revoked++;
+        },
+      },
+      {
+        match: /^\/api\/admin\/tokens$/,
+        method: "POST",
+        body: {
+          token: { ...tokens[0], id: 12, name: "ci / brand-new", repos: ["acme/never-uploaded"] },
+          secret: "flkr_created_secret",
+        },
+      },
+      {
+        match: /^\/api\/admin\/tokens$/,
+        method: "GET",
+        bodyFn: () => ({ items: tokens, total: tokens.length }),
+      },
+    ]);
+    await page.goto("/admin/tokens");
+    await expect(page.getByRole("heading", { name: "API tokens" })).toBeVisible();
+    await expect(page.getByText("ci / acme-app")).toBeVisible();
+    await expect(page.getByText("…9f2a")).toBeVisible();
+    await expect(page.getByText("expiring")).toBeVisible();
+    await expect(page.getByText("revoked")).toBeVisible();
+
+    // Create with a Scope naming a Repo that does not exist yet.
+    await page.getByRole("button", { name: "Create token" }).click();
+    const dialog = page.getByRole("dialog", { name: "Create token" });
+    await dialog.getByLabel("Name").fill("ci / brand-new");
+    await dialog.getByText("All repos").click();
+    await dialog.getByLabel("Repo name to add to the scope").fill("acme/never-uploaded");
+    await dialog.getByRole("button", { name: "Add" }).click();
+    await dialog.getByRole("button", { name: "Create token" }).click();
+    await expect(page.getByText(/Secret for/)).toBeVisible();
+    await expect(page.getByText("flkr_created_secret")).toBeVisible();
+    await page.getByRole("button", { name: "I stored the secret" }).click();
+    await expect(page.getByText(/Secret for/)).toHaveCount(0);
+
+    // Rotate with the overlap chosen; the new secret shows once. The actions
+    // live in the row of the token they belong to.
+    const ciRow = page.getByRole("row").filter({ hasText: "ci / acme-app" });
+    await ciRow.getByRole("button", { name: "Rotate" }).click();
+    const rotate = page.getByRole("dialog", { name: /Rotate ci \/ acme-app/ });
+    await rotate.getByRole("radio", { name: "1 hour" }).check();
+    await rotate.getByRole("button", { name: "Rotate" }).click();
+    await expect(page.getByText("flkr_rotated_secret")).toBeVisible();
+    expect(rotateBodies[0]).toEqual({ overlap_seconds: 3600 });
+
+    // Revoke through its confirm.
+    await ciRow.getByRole("button", { name: "Revoke", exact: true }).click();
+    const revoke = page.getByRole("dialog", { name: /Revoke ci \/ acme-app/ });
+    await expect(revoke).toContainText("permanent");
+    await revoke.getByRole("button", { name: "Revoke token" }).click();
+    await expect(revoke).toHaveCount(0);
+    expect(revoked).toBe(1);
+    await shot(page, "07-admin-tokens");
+    mocks.assertNoUnmocked();
+  });
+
+  test("the Repos card deletes a project only after typing the path", async ({
+    page,
+    apiFailures,
+  }) => {
+    const deletes: string[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/repos$/,
+        body: [
+          { name: "acme/app", projects: [{ name: "web", root: "web" }] },
+          { name: "demo/shop", projects: [{ name: "default", root: "." }] },
+        ],
+      },
+      { match: /^\/api\/admin\/tokens$/, body: { items: [], total: 0 } },
+      {
+        match: /\/api\/repos\/.+/,
+        status: 204,
+        onCall: (req) => deletes.push(`${req.method()} ${new URL(req.url()).pathname}`),
+      },
+    ]);
+    await page.goto("/admin/tokens");
+    await expect(page.getByText("acme/app")).toBeVisible();
+    const webLi = page.getByRole("listitem").filter({ hasText: "web" }).first();
+    await webLi.getByRole("button", { name: "Delete project" }).click();
+    const dialog = page.getByRole("dialog", { name: "Delete project acme/app / web" });
+    const confirm = dialog.getByRole("button", { name: "Delete" });
+    await expect(confirm).toBeDisabled();
+    await dialog.getByLabel("Type acme/app/web to confirm").fill("acme/app/web");
+    await confirm.click();
+    await expect(dialog).toHaveCount(0);
+    expect(deletes).toEqual(["DELETE /api/repos/acme/app/projects/web"]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("audit: filters in the URL, the reads tab, the CSV link", async ({ page, apiFailures }) => {
+    const event = {
+      id: 1,
+      at: "2026-07-21T09:30:00Z",
+      caller_kind: "user",
+      caller_id: 1,
+      caller_name: "ada",
+      client_name: null,
+      secret_id: null,
+      action: "login",
+      repo: null,
+      target: null,
+      outcome: "ok",
+      ip: "10.0.0.1",
+      detail: null,
+    };
+    let sawReads = false;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/admin\/audit\/reads$/,
+        onCall: () => {
+          sawReads = true;
+        },
+        body: {
+          items: [
+            {
+              day: "2026-07-21",
+              caller_kind: "api_token",
+              caller_id: 5,
+              caller_name: "ci",
+              client_name: null,
+              secret_id: 11,
+              repo: "acme/app",
+              action: "read.tests",
+              count: 42,
+            },
+          ],
+          total: 1,
+        },
+      },
+      { match: /^\/api\/admin\/audit$/, body: { items: [event], total: 1 } },
+    ]);
+    await page.goto("/admin/audit");
+    await expect(page.getByRole("heading", { name: "Audit log" })).toBeVisible();
+    await expect(page.getByText("login").first()).toBeVisible();
+    await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute(
+      "href",
+      "/api/admin/audit.csv",
+    );
+
+    // A filter is a URL change, so an investigation is linkable.
+    await page.getByLabel("Outcome").selectOption("denied");
+    expect(page.url()).toContain("outcome=denied");
+    await expect(page.getByRole("link", { name: "Download CSV" })).toHaveAttribute(
+      "href",
+      /audit\.csv\?outcome=denied$/,
+    );
+
+    // The reads tab counts per day, Caller and action.
+    await page.getByRole("button", { name: "Reads" }).click();
+    expect(page.url()).toContain("tab=reads");
+    await expect(page.getByText("read.tests")).toBeVisible();
+    expect(sawReads).toBe(true);
+    await shot(page, "08-admin-audit");
+    mocks.assertNoUnmocked();
+  });
+});
+
+test.describe("auth: what the signed-in user sees", () => {
+  test("the admin sees the unreadable-key banner with the count and the repair", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          warnings: [{ code: "totp_key_unreadable", affected: 2 }],
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/");
+    const banner = page.getByRole("alert");
+    await expect(banner).toContainText("2FA secrets cannot be decrypted.");
+    await expect(banner).toContainText("2 users have");
+    await expect(banner).toContainText("TOTP_KEY_PREVIOUS");
+    await shot(page, "09-totp-banner");
+    mocks.assertNoUnmocked();
+  });
+
+  test("a read-only User sees no write controls and no admin links", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: { ...writer, access_level: "read", username: "viewer" },
+          totp_available: true,
+          captcha_available: true,
+        },
+      },
+      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/summary$/, body: readFixture("summary") },
+      { match: /^\/api\/tests$/, body: readFixture("tests") },
+      { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
+    ]);
+    await page.goto("/?repo=demo/shop");
+    await expect(page.getByRole("columnheader", { name: "Proof" })).toBeVisible();
+    await expect(page.getByRole("columnheader", { name: "Quarantine" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Quarantine/ })).toHaveCount(0);
+
+    // The user menu: account yes, admin pages no.
+    await page.getByRole("button", { name: /viewer/ }).click();
+    await expect(page.getByRole("menuitem", { name: "Account" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Users" })).toHaveCount(0);
+    await expect(page.getByRole("menuitem", { name: "Audit log" })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await shot(page, "10-readonly-dashboard");
+
+    // And /admin/users renders the dashboard instead of the Users page.
+    await page.goto("/admin/users");
+    await expect(page.getByRole("heading", { name: "Users" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    mocks.assertNoUnmocked();
+  });
+
+  test("log out ends on the sign-in page", async ({ page, apiFailures }) => {
+    let signedOut = false;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () => ({
+          setup_required: false,
+          user: signedOut ? null : writer,
+          totp_available: true,
+          captcha_available: true,
+        }),
+      },
+      {
+        match: /^\/api\/auth\/logout$/,
+        status: 204,
+        onCall: () => {
+          signedOut = true;
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    await page.getByRole("button", { name: /ada/ }).click();
+    await page.getByRole("menuitem", { name: "Log out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    expect(page.url()).toMatch(/\/login$/);
+    mocks.assertNoUnmocked();
+  });
+
+  test("a non-admin on an admin path gets the dashboard, not the page", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: writer,
+          totp_available: true,
+          captcha_available: true,
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/admin/users");
+    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Users" })).toHaveCount(0);
+    mocks.assertNoUnmocked();
+  });
+});

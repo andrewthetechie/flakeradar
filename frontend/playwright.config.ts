@@ -75,7 +75,7 @@ export default defineConfig({
   projects: [
     {
       name: "ui",
-      testMatch: /ui\.spec\.ts/,
+      testMatch: /(^|\/)(ui|auth)\.spec\.ts$/,
       use: { baseURL: `http://127.0.0.1:${UI_PORT}` },
     },
     {
