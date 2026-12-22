@@ -4,6 +4,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Root from "./Root";
+import { returnTargetFrom } from "./routes";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
 
 /** The file's waitFor with a roomy ceiling: the full suite runs 48 jsdom
@@ -27,6 +28,22 @@ function stubSignedIn(user: Me) {
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/audit", () => jsonResponse(200, { items: [], total: 0 })],
+    [
+      "/api/oauth/authorize",
+      () =>
+        jsonResponse(200, {
+          request_id: "r1",
+          client: {
+            name: "Cursor",
+            id: "c1",
+            uri: null,
+            redirect_host: "cursor://x",
+            verified_by_metadata: true,
+          },
+          requested: "read",
+          can_write: false,
+        }),
+    ],
   ] as const satisfies Array<[string, () => Response]>;
 }
 
@@ -99,6 +116,28 @@ describe("the shell", () => {
     // The URL is rewritten by an effect, after the page has rendered.
     await wait(() =>
       expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount"),
+    );
+  });
+
+  it("a signed-in user reaches the MCP approval page", async () => {
+    stubAuthFetch([...stubSignedIn(aMe({ access_level: "write" }))]);
+    render(<Root />);
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    at("/oauth/authorize?response_type=code&client_id=c-1");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await wait(() =>
+      expect(screen.getByRole("heading", { name: "Authorize client" })).toBeInTheDocument(),
+    );
+  });
+
+  it("signed out, the authorize path and query become the return target", async () => {
+    at("/oauth/authorize?response_type=code&client_id=c-1&scope=mcp%3Aread");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
+    // The query round-trips exactly (the %-in-%3A is itself encoded in the URL).
+    expect(returnTargetFrom(window.location.search)).toBe(
+      "/oauth/authorize?response_type=code&client_id=c-1&scope=mcp%3Aread",
     );
   });
 
