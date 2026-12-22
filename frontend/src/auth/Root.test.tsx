@@ -5,6 +5,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Root from "./Root";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
+
+/** The file's waitFor with a roomy ceiling: the full suite runs 48 jsdom
+ *  environments in parallel, and the 1s default has flaked under that load. */
+const wait = (fn: () => void) => vi.waitFor(fn, { timeout: 5000 });
 import type { Me } from "./api";
 
 /** Dashboard and account reads that answer neutral values, so a signed-in
@@ -60,7 +64,7 @@ describe("the shell", () => {
     );
     render(<Root />);
     expect(screen.getByRole("status")).toHaveTextContent("Loading FlakeRadar…");
-    await vi.waitFor(() =>
+    await wait(() =>
       expect(screen.getByRole("alert")).toHaveTextContent("Could not reach the FlakeRadar API"),
     );
     // A retry that succeeds routes on from the error state.
@@ -69,7 +73,7 @@ describe("the shell", () => {
       vi.fn(() => Promise.resolve(jsonResponse(200, anAuthState()))),
     );
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
   });
 
   it("setup_required shows /setup, whichever path was typed", async () => {
@@ -81,7 +85,7 @@ describe("the shell", () => {
       ],
     ]);
     render(<Root />);
-    await vi.waitFor(() => expect(screen.getByText(/Create the first admin/)).toBeInTheDocument());
+    await wait(() => expect(screen.getByText(/Create the first admin/)).toBeInTheDocument());
     expect(window.location.pathname).toBe("/setup");
     // No dashboard call was made: only the state call so far.
   });
@@ -90,9 +94,7 @@ describe("the shell", () => {
     at("/account");
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
     render(<Root />);
-    await vi.waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
-    );
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount");
   });
 
@@ -100,9 +102,7 @@ describe("the shell", () => {
     at("/login?next=%2F%3Frepo%3Dx");
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
     render(<Root />);
-    await vi.waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
-    );
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx");
   });
 
@@ -114,7 +114,7 @@ describe("the shell", () => {
       ],
     ]);
     render(<Root />);
-    await vi.waitFor(() =>
+    await wait(() =>
       expect(screen.getByRole("heading", { name: "Choose your own password" })).toBeInTheDocument(),
     );
     expect(screen.queryByLabelText("Repo")).toBeNull();
@@ -123,26 +123,22 @@ describe("the shell", () => {
   it("a signed-in user reaches the dashboard, the account page and the admin pages", async () => {
     stubAuthFetch([...stubSignedIn(aMe({ access_level: "admin" }))]);
     render(<Root />);
-    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
 
     at("/account");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    await vi.waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Account" })).toBeInTheDocument(),
-    );
+    await wait(() => expect(screen.getByRole("heading", { name: "Account" })).toBeInTheDocument());
 
     at("/admin/users");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    await vi.waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Users" })).toBeInTheDocument(),
-    );
+    await wait(() => expect(screen.getByRole("heading", { name: "Users" })).toBeInTheDocument());
   });
 
   it("a non-admin on an admin path sees the dashboard", async () => {
     at("/admin/users");
     stubAuthFetch([...stubSignedIn(aMe({ access_level: "write" }))]);
     render(<Root />);
-    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
     expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
   });
 
@@ -167,7 +163,7 @@ describe("the shell", () => {
       ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
     ]);
     render(<Root />);
-    const banner = await vi.waitFor(() => screen.findByRole("alert"));
+    const banner = await wait(() => screen.findByRole("alert"));
     expect(banner).toHaveTextContent("2FA secrets cannot be decrypted.");
     expect(banner).toHaveTextContent("3 users have");
     expect(banner).toHaveTextContent("TOTP_KEY_PREVIOUS");
@@ -181,7 +177,7 @@ describe("the shell", () => {
       ["/api/auth/state", () => jsonResponse(200, anAuthState())],
     ]);
     render(<Root />);
-    await vi.waitFor(() =>
+    await wait(() =>
       expect(window.location.pathname + window.location.search).toBe("/login?next=%2Faccount"),
     );
   });
@@ -206,12 +202,10 @@ describe("the shell", () => {
       ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
     ]);
     render(<Root />);
-    await vi.waitFor(() => expect(screen.getByRole("button", { name: /ada/ })).toBeInTheDocument());
+    await wait(() => expect(screen.getByRole("button", { name: /ada/ })).toBeInTheDocument());
     await user.click(screen.getByRole("button", { name: /ada/ }));
     await user.click(screen.getByRole("menuitem", { name: "Log out" }));
-    await vi.waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument(),
-    );
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(signedOut).toBe(true);
     expect(window.location.pathname).toBe("/login");
   });
