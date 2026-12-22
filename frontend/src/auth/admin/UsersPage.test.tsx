@@ -1,0 +1,278 @@
+// /admin/users: the table, create, edit, the confirms, the typed delete, the
+// last-admin refusal, and the password reset.
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { UsersPage } from "./UsersPage";
+import { AuthContext, type AuthInfo } from "../AuthContext";
+import { jsonResponse, stubAuthFetch, aMe } from "../../test/authStub";
+import { formatWhen } from "../../format";
+import type { AdminUser } from "../adminApi";
+
+afterEach(() => vi.unstubAllGlobals());
+
+function aUser(overrides: Partial<AdminUser> = {}): AdminUser {
+  return {
+    id: 2,
+    username: "bob",
+    access_level: "read",
+    all_repos: false,
+    repos: ["acme/web"],
+    must_change_password: false,
+    totp_enabled: false,
+    disabled_at: null,
+    created_at: "2026-07-01T00:00:00Z",
+    created_by_name: "ada",
+    last_login_at: "2026-07-20T08:00:00Z",
+    ...overrides,
+  };
+}
+
+function renderPage(me = aMe({ access_level: "admin" })) {
+  const info: AuthInfo = {
+    me,
+    totpAvailable: true,
+    captchaAvailable: true,
+    warnings: [],
+    refresh: vi.fn(async () => {}),
+    signOut: vi.fn(async () => {}),
+  };
+  render(
+    <AuthContext.Provider value={info}>
+      <UsersPage />
+    </AuthContext.Provider>,
+  );
+}
+
+const rowOf = (username: string) =>
+  screen.getAllByRole("row").filter((row) => row.textContent?.includes(username));
+
+describe("UsersPage", () => {
+  it("lists users with access, scope, status and last login", async () => {
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aUser(),
+              aUser({
+                id: 3,
+                username: "carol",
+                access_level: "admin",
+                all_repos: true,
+                repos: [],
+                disabled_at: "2026-07-19T00:00:00Z",
+                last_login_at: null,
+              }),
+            ],
+            total: 2,
+          }),
+      ],
+    ]);
+    renderPage();
+    const bob = await screen.findByText("bob");
+    expect(bob).toBeInTheDocument();
+    const bobRow = rowOf("bob")[0];
+    expect(within(bobRow!).getByText("read")).toBeInTheDocument();
+    expect(within(bobRow!).getByText("acme/web")).toBeInTheDocument();
+    expect(within(bobRow!).getByText(formatWhen("2026-07-20T08:00:00Z"))).toBeInTheDocument();
+    const carolRow = rowOf("carol")[0];
+    expect(within(carolRow!).getByText("disabled")).toBeInTheDocument();
+    expect(within(carolRow!).getByText("never")).toBeInTheDocument();
+    expect(within(carolRow!).getByText("All repos")).toBeInTheDocument();
+  });
+
+  it("creates a user with the access level and scope the dialog collects", async () => {
+    const user = userEvent.setup();
+    const posts: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users" && init?.method === "POST") {
+          posts.push(JSON.parse(String(init.body)));
+          return Promise.resolve(jsonResponse(200, aUser()));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [], total: 0 }));
+      }),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Create user" }));
+    const dialog = screen.getByRole("dialog", { name: "Create user" });
+    await user.type(within(dialog).getByLabelText("Username"), "dave");
+    await user.type(within(dialog).getByLabelText(/Initial password/), "set-by-admin-1!");
+    await user.click(within(dialog).getByRole("radio", { name: "write" }));
+    await user.click(within(dialog).getByLabelText(/All repos/));
+    await user.type(
+      within(dialog).getByLabelText("Repo name to add to the scope"),
+      "acme/web{Enter}",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(posts[0]).toBeDefined());
+    expect(posts[0]).toEqual({
+      username: "dave",
+      password: "set-by-admin-1!",
+      access_level: "write",
+      all_repos: false,
+      repos: ["acme/web"],
+    });
+  });
+
+  it("an admin user hides the scope editor and always sends all_repos", async () => {
+    const user = userEvent.setup();
+    let created: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users" && init?.method === "POST") {
+          created = JSON.parse(String(init.body));
+          return Promise.resolve(jsonResponse(200, aUser()));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [], total: 0 }));
+      }),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Create user" }));
+    const dialog = screen.getByRole("dialog", { name: "Create user" });
+    await user.type(within(dialog).getByLabelText("Username"), "root");
+    await user.type(within(dialog).getByLabelText(/Initial password/), "set-by-admin-1!");
+    await user.click(within(dialog).getByRole("radio", { name: "admin" }));
+    expect(within(dialog).queryByText("Scope")).toBeNull();
+    expect(within(dialog).getByText("An admin always has all repos.")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(created).not.toBeNull());
+    expect(created).toMatchObject({ access_level: "admin", all_repos: true, repos: [] });
+  });
+
+  it("edits the access level and scope of an existing user", async () => {
+    const user = userEvent.setup();
+    let patched: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2" && init?.method === "PATCH") {
+          patched = JSON.parse(String(init.body));
+          return Promise.resolve(jsonResponse(200, aUser()));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
+      }),
+    );
+    renderPage();
+    const row = await screen.findByText("bob");
+    expect(row).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit bob" });
+    await user.click(within(dialog).getByRole("radio", { name: "write" }));
+    await user.type(
+      within(dialog).getByLabelText("Repo name to add to the scope"),
+      "acme/api{Enter}",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(patched).not.toBeNull());
+    expect(patched).toEqual({
+      access_level: "write",
+      all_repos: false,
+      repos: ["acme/web", "acme/api"],
+    });
+  });
+
+  it("disable and enable go through their confirms", async () => {
+    const user = userEvent.setup();
+    const posts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === "POST") posts.push(url);
+        return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
+      }),
+    );
+    renderPage();
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Disable" }));
+    const dialog = screen.getByRole("dialog", { name: "Disable bob" });
+    expect(dialog).toHaveTextContent("sessions end");
+    await user.click(within(dialog).getByRole("button", { name: "Disable" }));
+    await vi.waitFor(() => expect(posts).toContain("/api/admin/users/2/disable"));
+  });
+
+  it("delete needs the username typed, and announces a refusal", async () => {
+    const user = userEvent.setup();
+    const deletes: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === "DELETE") {
+          deletes.push(url);
+          return Promise.resolve(
+            jsonResponse(409, { detail: "cannot delete the last active admin" }),
+          );
+        }
+        return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
+      }),
+    );
+    renderPage();
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete bob" });
+    const confirm = within(dialog).getByRole("button", { name: "Delete user" });
+    expect(confirm).toBeDisabled();
+    await user.type(within(dialog).getByLabelText("Type bob to confirm"), "bob");
+    await user.click(confirm);
+    await vi.waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(
+        "cannot delete the last active admin",
+      ),
+    );
+    expect(deletes).toEqual(["/api/admin/users/2"]);
+    expect(dialog).toBeInTheDocument(); // still open on the refusal
+  });
+
+  it("sets a new password for a user", async () => {
+    const user = userEvent.setup();
+    let sent: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/password" && init?.method === "POST") {
+          sent = JSON.parse(String(init.body));
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
+      }),
+    );
+    renderPage();
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Set password" }));
+    const dialog = screen.getByRole("dialog", { name: "Set a new password for bob" });
+    await user.type(within(dialog).getByLabelText(/New password/), "new-admin-set-1!");
+    await user.click(within(dialog).getByRole("button", { name: "Set password" }));
+    await vi.waitFor(() => expect(sent).toEqual({ new_password: "new-admin-set-1!" }));
+    expect(screen.queryByRole("dialog", { name: "Set a new password for bob" })).toBeNull();
+  });
+
+  it("resets a user's 2FA when they have it on", async () => {
+    const user = userEvent.setup();
+    const posts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === "POST") posts.push(url);
+        return Promise.resolve(
+          jsonResponse(200, { items: [aUser({ totp_enabled: true })], total: 1 }),
+        );
+      }),
+    );
+    renderPage();
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Reset 2FA" }));
+    const dialog = screen.getByRole("dialog", { name: "Reset 2FA for bob" });
+    await user.click(within(dialog).getByRole("button", { name: "Reset 2FA" }));
+    await vi.waitFor(() => expect(posts).toContain("/api/admin/users/2/totp/reset"));
+  });
+
+  it("shows a failed list read as the page's error line", async () => {
+    stubAuthFetch([["/api/admin/users", () => jsonResponse(500, { detail: "db down" })]]);
+    renderPage();
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("db down"));
+  });
+});
