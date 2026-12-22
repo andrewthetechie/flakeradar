@@ -42,6 +42,8 @@ enum Rule {
     HumanWrite,
     AdminDelete,
     Admin,
+    /// A User's own account: a session only.
+    OwnAccount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +99,8 @@ enum Expect {
 fn expect(rule: Rule, who: Who) -> Expect {
     use Expect::{Allowed, Denied401, Denied403};
     use Rule::{
-        Admin, AdminDelete, HumanWrite, Metrics, Open, ProtectedRead, ProtectedWrite, Read,
+        Admin, AdminDelete, HumanWrite, Metrics, Open, OwnAccount, ProtectedRead, ProtectedWrite,
+        Read,
     };
     use Who::{
         AdminUser, Anonymous, Legacy, ReadAllToken, ReadLimitedToken, ReadLimitedUser,
@@ -122,6 +125,9 @@ fn expect(rule: Rule, who: Who) -> Expect {
         (Admin, Anonymous) => Denied401,
         (Admin, AdminUser) => Allowed,
         (Admin, _) => Denied403,
+        (OwnAccount, Anonymous) => Denied401,
+        (OwnAccount, ReadLimitedUser | WriteLimitedUser | AdminUser) => Allowed,
+        (OwnAccount, _) => Denied403,
     }
 }
 
@@ -133,6 +139,9 @@ fn expect(rule: Rule, who: Who) -> Expect {
 fn rule(method: &str, path: &str) -> Rule {
     match (method, path) {
         ("GET", "/api/health" | "/api/health/ready") => Rule::Open,
+        ("GET", "/api/auth/state" | "/api/auth/captcha")
+        | ("POST", "/api/auth/login" | "/api/auth/login/totp" | "/api/auth/logout") => Rule::Open,
+        _ if path.starts_with("/api/account/") => Rule::OwnAccount,
         ("GET", "/metrics") => Rule::Metrics,
         (
             "GET",
@@ -459,6 +468,12 @@ async fn call(fixture: &Fixture, method: &str, path: &str, who: Who) -> Reply {
         .method(method_obj)
         .uri(fixture.uri(path, &method_upper));
     for (name, value) in fixture.headers(who) {
+        // Signing out would end the session every later route is asked with.
+        let value = if path == "/api/auth/logout" && name == "cookie" {
+            "flakeradar_session=no-such-session"
+        } else {
+            value
+        };
         builder = builder.header(name, value);
     }
     let (json_body, raw_body, content_type) = Fixture::body(path, &method_upper);

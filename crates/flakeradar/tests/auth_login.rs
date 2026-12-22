@@ -32,6 +32,8 @@ use totp_rs::{Builder, Secret};
 const PASSWORD: &str = "correct-horse-1!";
 const NEW_PASSWORD: &str = "battery-staple-2!";
 const ORIGIN: &str = "http://localhost:5173";
+const HOST: &str = "localhost:5173";
+const SECURE_ORIGIN: &str = "https://flake.example.com";
 const KEY_A: &str = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
 const KEY_B: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
 
@@ -61,6 +63,8 @@ struct Site {
     db: TestDb,
     clock: StepClock,
     app: Router,
+    /// The `Origin` a browser on this instance sends.
+    origin: &'static str,
 }
 
 fn app_over(db: &TestDb, clock: &StepClock, pairs: &[(&str, &str)]) -> Router {
@@ -75,7 +79,16 @@ async fn site(pairs: &[(&str, &str)]) -> Site {
     let db = TestDb::new().await.expect("a test database");
     let clock = StepClock::new();
     let app = app_over(&db, &clock, pairs);
-    Site { db, clock, app }
+    let public = pairs
+        .iter()
+        .any(|(name, _)| *name == "FLAKERADAR_PUBLIC_URL");
+    let origin = if public { SECURE_ORIGIN } else { ORIGIN };
+    Site {
+        db,
+        clock,
+        app,
+        origin,
+    }
 }
 
 impl Site {
@@ -121,7 +134,7 @@ impl Site {
         cookie: Option<&str>,
         body: Option<Value>,
     ) -> Reply {
-        call(&self.app, method, uri, cookie, body).await
+        call_at(&self.app, self.origin, method, uri, cookie, body).await
     }
 
     async fn post(&self, uri: &str, cookie: Option<&str>, body: Value) -> Reply {
@@ -229,7 +242,6 @@ async fn from(app: &Router, peer: &str, method: Method, uri: &str, body: Value) 
     let request = Request::builder()
         .method(method)
         .uri(uri)
-        .header("origin", ORIGIN)
         .header("content-type", "application/json")
         .extension(ConnectInfo(peer))
         .body(Body::from(body.to_string()))
@@ -244,10 +256,22 @@ async fn call(
     cookie: Option<&str>,
     body: Option<Value>,
 ) -> Reply {
+    call_at(app, ORIGIN, method, uri, cookie, body).await
+}
+
+async fn call_at(
+    app: &Router,
+    origin: &str,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Reply {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header("origin", ORIGIN)
+        .header("host", HOST)
+        .header("origin", origin)
         .header("user-agent", "auth-login-test");
     if let Some(cookie) = cookie {
         builder = builder.header("cookie", cookie);
@@ -349,7 +373,7 @@ async fn a_login_sets_a_fresh_session_cookie_and_logout_ends_it() {
 
 #[tokio::test]
 async fn an_https_instance_sets_a_secure_host_cookie() {
-    let site = site(&[("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")]).await;
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let header = site
         .login("ada", PASSWORD)
@@ -499,7 +523,7 @@ async fn one_address_cannot_stop_a_login_from_another_over_http() {
 
 #[tokio::test]
 async fn one_address_cannot_stop_a_login_from_another_over_https() {
-    let site = site(&[("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")]).await;
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let attempt = |peer, body| from(&site.app, peer, Method::POST, "/api/auth/login", body);
     let wrong = json!({"username": "ada", "password": "wrong-password-1!"});
@@ -675,6 +699,84 @@ async fn a_full_work_queue_answers_503_with_retry_after() {
     }
 }
 
+/// A sign-in request with exactly these headers.
+fn sign_in_request(peer: &str, headers: &[(&str, &str)], body: &Value) -> Request<Body> {
+    let peer: SocketAddr = format!("{peer}:40000").parse().expect("an address");
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .extension(ConnectInfo(peer));
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Body::from(body.to_string()))
+        .expect("the request builds")
+}
+
+#[tokio::test]
+async fn each_mode_reads_only_its_own_cookie_name() {
+    for (pairs, own, other) in [
+        (
+            &[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)][..],
+            "__Host-flakeradar_session",
+            "flakeradar_session",
+        ),
+        (&[], "flakeradar_session", "__Host-flakeradar_session"),
+    ] {
+        let site = site(pairs).await;
+        site.user("ada", AccessLevel::Read, false).await;
+        let cookie = site.signed_in("ada").await;
+        let (name, secret) = cookie.split_once('=').expect("a pair");
+        assert_eq!(name, own);
+        let wrong = format!("{other}={secret}");
+        let state = site.get("/api/auth/state", Some(&wrong)).await.json();
+        assert_eq!(state["user"], Value::Null, "{other} under {own}");
+        let reply = site.get("/api/account/sessions", Some(&wrong)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{other}");
+        // The other name sent first does not shadow the real cookie.
+        let both = format!("{other}=planted; {cookie}");
+        let reply = site.get("/api/account/sessions", Some(&both)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn an_https_instance_refuses_a_plain_http_origin_at_sign_in() {
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let body = json!({"username": "ada", "password": PASSWORD});
+    let status = |origin: &'static str| {
+        let headers = [("host", "flake.example.com"), ("origin", origin)];
+        send(&site.app, sign_in_request(OWNER, &headers, &body))
+    };
+    assert_eq!(
+        status("http://flake.example.com").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(status(SECURE_ORIGIN).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_forwarded_address_with_a_port_is_the_client() {
+    let site = site(&[("FLAKERADAR_TRUSTED_PROXIES", "10.0.0.1")]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let body = json!({"username": "ada", "password": "wrong-password-1!"});
+    for (forwarded, seen) in [
+        ("192.0.2.1, 198.51.100.66:5000", "198.51.100.66"),
+        ("192.0.2.2, [2001:db8::7]:5000", "2001:db8::7"),
+        // Nothing left of an unreadable entry is believed.
+        ("192.0.2.3, unknown", "10.0.0.1"),
+    ] {
+        let headers = [("x-forwarded-for", forwarded)];
+        let reply = send(&site.app, sign_in_request("10.0.0.1", &headers, &body)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{forwarded}");
+        let found = format!("audit_events WHERE action = 'login' AND ip = '{seen}'");
+        assert_eq!(site.count(&found).await, 1, "{forwarded}");
+    }
+}
+
 /// Fetches a challenge and answers it as the widget would.
 async fn solved(site: &Site) -> String {
     let reply = site.get("/api/auth/captcha", None).await;
@@ -692,7 +794,7 @@ async fn solved(site: &Site) -> String {
 
 #[tokio::test]
 async fn three_failures_need_a_captcha_that_works_once_and_expires() {
-    let site = site(&[("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")]).await;
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     for attempt in 1..=3 {
         let reply = site.login("ada", "wrong-password-1!").await;

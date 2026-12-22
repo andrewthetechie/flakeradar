@@ -21,8 +21,7 @@ use flakeradar_core::account::{AuthStateOut, AuthWarningOut, LoginOut, LoginRefu
 use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, CallerKind, Scope};
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::auth::{
-    self, SECURE_SESSION_COOKIE, SESSION_COOKIE, SESSION_TOTAL_DAYS, random_secret, username_key,
-    validate_username,
+    self, SESSION_TOTAL_DAYS, random_secret, username_key, validate_username,
 };
 use flakeradar_db::login::{self, Credentials, SignIn, Ticket};
 use flakeradar_db::{DbError, totp as totp_store};
@@ -32,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::caller::{client_ip, origin_matches, session_cookie};
+use crate::caller::{client_ip, is_https, origin_matches, session_cookie, session_cookie_name};
 use crate::error::{ApiError, RouteError, RouteResult};
 use crate::gate::GateError;
 use crate::login_guard::{Key, Limit, Route, Throttled};
@@ -101,13 +100,13 @@ impl FromRequestParts<AppState> for Client {
             .map(|info| info.0.ip());
         let same_origin = origin_matches(&parts.headers, state);
         std::future::ready(Ok(Self {
-            ip: client_ip(peer, &parts.headers, &state.settings().trusted_proxy_nets()),
+            ip: client_ip(peer, &parts.headers, state.settings().trusted_proxy_nets()),
             user_agent: parts
                 .headers
                 .get(USER_AGENT)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            cookie: session_cookie(&parts.headers),
+            cookie: session_cookie(&parts.headers, state.settings()),
             foreign_origin: parts.headers.contains_key(ORIGIN) && !same_origin,
             same_origin,
         }))
@@ -272,17 +271,13 @@ pub(crate) async fn throttle(
     Ok(Some(too_many(throttled)))
 }
 
-/// Whether this instance is reached over HTTPS.
-fn secure(state: &AppState) -> bool {
-    state.settings().public_url.trim().starts_with("https://")
-}
-
 /// The `Set-Cookie` value that stores `secret`, or clears it with `max_age` 0.
 fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
-    let (name, flag) = if secure(state) {
-        (SECURE_SESSION_COOKIE, "; Secure")
+    let name = session_cookie_name(state.settings());
+    let flag = if is_https(state.settings()) {
+        "; Secure"
     } else {
-        (SESSION_COOKIE, "")
+        ""
     };
     format!("{name}={secret}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{flag}")
 }
@@ -361,7 +356,7 @@ pub(crate) async fn auth_state(
         setup_required: login::setup_required(state.pool()).await?,
         user: session.map(|session| MeOut::from(session.user)),
         totp_available: keys.current.is_some(),
-        captcha_available: secure(&state),
+        captcha_available: is_https(state.settings()),
         warnings,
     }))
 }
@@ -524,7 +519,7 @@ pub(crate) async fn sign_in(
 /// Whether a password attempt must come with a solved captcha.
 fn captcha_needed(state: &AppState, keys: [Key<'_>; 2]) -> bool {
     let now = state.clock().now();
-    secure(state)
+    is_https(state.settings())
         && keys
             .into_iter()
             .any(|key| state.signin().guard.suspicious(key, now))

@@ -36,7 +36,7 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
     if !allowed(request.uri().path())
         && !headers.contains_key(AUTHORIZATION)
         && !headers.contains_key(API_KEY_HEADER)
-        && let Some(secret) = session_cookie(headers)
+        && let Some(secret) = session_cookie(headers, state.settings())
     {
         match resolve_session(state.pool(), &secret, state.clock().now()).await {
             Ok(Some(session)) if session.user.must_change_password => {
