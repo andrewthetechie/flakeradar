@@ -201,6 +201,104 @@ describe("AuditPage", () => {
     );
   });
 
+  it("a focus-and-blur with no change pushes nothing and refetches nothing", async () => {
+    const user = userEvent.setup();
+    const calls: string[] = [];
+    let pushed = 0;
+    const pushState = window.history.pushState.bind(window.history);
+    window.history.pushState = (...args: Parameters<typeof pushState>) => {
+      pushed++;
+      pushState(...args);
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        calls.push(url);
+        return Promise.resolve(eventsReply([]));
+      }),
+    );
+    render(<AuditPage />);
+    await vi.waitFor(() => expect(calls.length).toBe(1));
+    const before = calls.length;
+    const repo = screen.getByLabelText("Repo");
+    await user.click(repo);
+    await user.tab(); // blur with the draft untouched
+    expect(pushed).toBe(0);
+    expect(calls.length).toBe(before);
+    window.history.pushState = pushState;
+  });
+
+  it("the drafts follow the URL when Back restores an older filter", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        void url;
+        return Promise.resolve(eventsReply([]));
+      }),
+    );
+    render(<AuditPage />);
+    await user.type(screen.getByLabelText("Repo"), "acme/app{Enter}");
+    expect(screen.getByLabelText("Repo")).toHaveValue("acme/app");
+    // Back to the unfiltered URL: the drafts must follow, or a later blur
+    // would reapply the stale filter.
+    window.history.back();
+    await vi.waitFor(() => expect(window.location.search).toBe(""));
+    await vi.waitFor(() => expect(screen.getByLabelText("Repo")).toHaveValue(""));
+    await user.click(screen.getByLabelText("Repo"));
+    await user.tab();
+    expect(window.location.search).toBe("");
+  });
+
+  it("an older reply never overwrites a newer filter's results", async () => {
+    // The unfiltered request is slow; the filtered one is fast. Whoever is
+    // newest must win, regardless of who arrives last.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const slow = !url.includes("action=");
+        return new Promise((resolve) => {
+          setTimeout(
+            () =>
+              resolve(
+                jsonResponse(200, {
+                  items: [
+                    {
+                      id: slow ? 1 : 2,
+                      at: "2026-07-21T09:30:00Z",
+                      caller_kind: "user",
+                      caller_name: slow ? "slow-unfiltered" : "fast-filtered",
+                      caller_id: 1,
+                      client_name: null,
+                      secret_id: null,
+                      action: slow ? "login" : "logout",
+                      repo: null,
+                      target: null,
+                      outcome: "ok",
+                      ip: null,
+                      detail: null,
+                    },
+                  ],
+                  total: 1,
+                }),
+              ),
+            slow ? 60 : 5,
+          );
+        });
+      }),
+    );
+    const user = userEvent.setup();
+    render(<AuditPage />);
+    await vi.waitFor(() => expect(screen.getByText("slow-unfiltered")).toBeInTheDocument());
+    await user.type(screen.getByLabelText("Action"), "logout{Enter}");
+    // The slow, unfiltered reply lands after the fast, filtered one — and must
+    // be dropped.
+    await vi.waitFor(() => expect(screen.getByText("fast-filtered")).toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 100));
+    expect(screen.queryByText("slow-unfiltered")).toBeNull();
+    expect(screen.getByText("logout")).toBeInTheDocument();
+  });
+
   it("a failed read announces the server's detail", async () => {
     stubAuthFetch([["/api/admin/audit?", () => jsonResponse(500, { detail: "db down" })]]);
     render(<AuditPage />);

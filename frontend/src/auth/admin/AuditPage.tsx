@@ -2,7 +2,7 @@
 // filterable by caller kind and id, Repo, action, outcome and date — with the
 // filters kept in the URL so an investigation is linkable — plus the reads tab
 // (the per-day read counts) and the CSV export.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pagination } from "../../components/Pagination";
 import { formatWhen } from "../../format";
 import { useQueryState } from "../../urlState";
@@ -77,10 +77,12 @@ export function AuditPage() {
   const [reads, setReads] = useState<AuditReadCount[] | null>(null);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  // The two text filters debounce through local state, so typing does not
-  // fetch per keystroke; the selects and dates apply at once.
+  // The two text filters apply on Enter or blur, not per keystroke.
   const [repoDraft, setRepoDraft] = useState(url.repo ?? "");
   const [actionDraft, setActionDraft] = useState(url.action ?? "");
+  // Newest request wins: the caller id field fetches per keystroke, and an
+  // older reply must never overwrite a newer filter's results.
+  const run = useRef(0);
 
   const query = useMemo<AuditQuery>(
     () => ({
@@ -96,21 +98,25 @@ export function AuditPage() {
   );
 
   const reload = useCallback(async () => {
+    const token = ++run.current;
     const offset = (url.page - 1) * PAGE_SIZE;
     try {
       if (url.tab === "reads") {
         const page = await fetchAuditReads(query, PAGE_SIZE, offset);
+        if (token !== run.current) return;
         setReads(page.items);
         setTotal(page.total);
         setEvents(null);
       } else {
         const page = await fetchAudit(query, PAGE_SIZE, offset);
+        if (token !== run.current) return;
         setEvents(page.items);
         setTotal(page.total);
         setReads(null);
       }
       setError(null);
     } catch (e) {
+      if (token !== run.current) return;
       setError(e instanceof ApiRequestError ? e.detail : String(e));
     }
   }, [query, url.page, url.tab]);
@@ -119,9 +125,22 @@ export function AuditPage() {
     void reload();
   }, [reload]);
 
+  useEffect(() => {
+    setRepoDraft(url.repo ?? "");
+    setActionDraft(url.action ?? "");
+  }, [url.repo, url.action]);
+
   // A filter change resets the page: the patch carries page: 1 beside the
   // changed field, so the URL never holds page=1.
   const setFilter = (patch: Partial<AuditUrlState>) => patchUrl({ ...patch, page: 1 });
+
+  /** Applies a draft only when it differs from the filter in the URL, so a
+   *  plain focus-and-blur neither pushes history nor resets the page. */
+  const applyDraft = (field: "repo" | "action", draft: string) => {
+    const value = draft.trim() || null;
+    if ((url[field] ?? "") === (value ?? "")) return;
+    setFilter({ [field]: value } as Partial<AuditUrlState>);
+  };
 
   return (
     <div>
@@ -196,10 +215,10 @@ export function AuditPage() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  setFilter({ repo: repoDraft.trim() || null });
+                  applyDraft("repo", repoDraft);
                 }
               }}
-              onBlur={() => setFilter({ repo: repoDraft.trim() || null })}
+              onBlur={() => applyDraft("repo", repoDraft)}
             />
           </label>
           <label className="block">
@@ -214,10 +233,10 @@ export function AuditPage() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  setFilter({ action: actionDraft.trim() || null });
+                  applyDraft("action", actionDraft);
                 }
               }}
-              onBlur={() => setFilter({ action: actionDraft.trim() || null })}
+              onBlur={() => applyDraft("action", actionDraft)}
             />
             <datalist id="audit-actions">
               {COMMON_ACTIONS.map((action) => (
