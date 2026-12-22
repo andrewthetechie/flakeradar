@@ -53,9 +53,9 @@ or invalid credential answers `401`. A known Caller that may not act answers
   passwords with Argon2id, and stores session, API token and OAuth secrets as
   SHA-256 hashes. `Debug` output redacts every secret. A log line or error names
   the setting or file, never a secret value.
-- **Retired settings.** `FLAKERADAR_API_TOKEN` and `FLAKERADAR_ALLOW_INSECURE`
+- **Retired settings.** The shared-token and insecure-start settings from 0.4
   no longer configure the server. If either is present at start-up, the server
-  logs one warning with the variable names and continues with the new
+  logs one warning with its variable name and continues with the new
   authentication path. `docs/upgrading-to-0.5.md` describes the replacement.
 - **Settings validation.** A setting outside what its field means stops start-up
   with exit status 1 instead of scoring wrongly. A NaN or out-of-range

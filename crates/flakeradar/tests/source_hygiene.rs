@@ -914,3 +914,121 @@ fn no_request_handler_or_resolver_can_reach_caller_system() {
         offenders.join("\n")
     );
 }
+
+/// Every Markdown file under the workspace, except dependency and build directories.
+fn markdown_files() -> Vec<(String, String)> {
+    fn visit(directory: &Path, root: &Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(directory).expect("the tree is readable") {
+            let path = entry.expect("a directory entry").path();
+            let name = path
+                .file_name()
+                .and_then(|file| file.to_str())
+                .unwrap_or_default();
+            if path.is_dir() {
+                if matches!(name, "target" | ".git" | "node_modules" | "dist") {
+                    continue;
+                }
+                visit(&path, root, found);
+            } else if path.extension().is_some_and(|kind| kind == "md") {
+                let text = std::fs::read_to_string(&path).expect("a Markdown file is readable");
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("the file sits under the workspace root")
+                    .to_string_lossy()
+                    .into_owned();
+                found.push((relative, text));
+            }
+        }
+    }
+    let root = workspace_root();
+    let mut found = Vec::new();
+    visit(&root, &root, &mut found);
+    found.sort();
+    found
+}
+
+/// The loopback prefixes that make publishing PostgreSQL's port on the host safe.
+const DATABASE_LOOPBACK_PREFIXES: [&str; 3] = [
+    "127.0.0.1:5432:5432",
+    "localhost:5432:5432",
+    "[::1]:5432:5432",
+];
+
+/// Lines of `text` that publish port 5432 without a loopback address.
+fn published_5432_without_loopback(name: &str, text: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        for marker in ["-p ", "--publish "] {
+            let mut from = 0;
+            while let Some(offset) = line.get(from..).and_then(|rest| rest.find(marker)) {
+                let start = from + offset + marker.len();
+                let rest = line
+                    .get(start..)
+                    .unwrap_or_default()
+                    .trim_start_matches(['"', '\'']);
+                let spec = rest
+                    .split(|ch: char| ch.is_whitespace() || ch == '\\' || ch == '"' || ch == '\'')
+                    .next()
+                    .unwrap_or_default();
+                if spec.contains("5432:5432")
+                    && !DATABASE_LOOPBACK_PREFIXES
+                        .iter()
+                        .any(|prefix| spec.starts_with(prefix))
+                {
+                    violations.push(format!("{name}:{}: {}", number + 1, line.trim()));
+                }
+                from = start;
+            }
+        }
+    }
+    violations
+}
+
+/// No Markdown document publishes PostgreSQL on every interface.
+#[test]
+fn published_database_ports_stay_on_loopback() {
+    let offenders: Vec<String> = markdown_files()
+        .into_iter()
+        .flat_map(|(name, text)| published_5432_without_loopback(&name, &text))
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these published PostgreSQL ports are not on loopback:\n{}",
+        offenders.join("\n")
+    );
+    assert_eq!(
+        published_5432_without_loopback("docs/x.md", "docker run -p 5432:5432 postgres\n").len(),
+        1
+    );
+    assert_eq!(
+        published_5432_without_loopback(
+            "docs/x.md",
+            "docker run --publish 0.0.0.0:5432:5432 postgres\n"
+        )
+        .len(),
+        1
+    );
+    for safe in [
+        "docker run -p 127.0.0.1:5432:5432 postgres\n",
+        "docker run --publish [::1]:5432:5432 postgres\n",
+        "docker run -p localhost:5432:5432 postgres\n",
+    ] {
+        assert!(
+            published_5432_without_loopback("docs/x.md", safe).is_empty(),
+            "{safe} was reported"
+        );
+    }
+}
+
+/// The removed authentication settings are not named in the security policy.
+#[test]
+fn security_policy_names_no_removed_authentication_setting() {
+    let path = workspace_root().join("SECURITY.md");
+    let text = std::fs::read_to_string(&path).expect("SECURITY.md is readable");
+    for removed in ["FLAKERADAR_API_TOKEN", "FLAKERADAR_ALLOW_INSECURE"] {
+        assert!(
+            !text.contains(removed),
+            "SECURITY.md names the removed setting {removed}"
+        );
+    }
+}
