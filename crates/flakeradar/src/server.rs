@@ -83,6 +83,38 @@ fn digest_task(
     .map(|worker| Some(Arc::new(worker)))
 }
 
+/// Logs the start-up conditions an operator must know about and cannot hear from
+/// a later request.
+///
+/// A fresh install with no User is told how to create the first admin, because
+/// there is no default account and every closed route answers 401. An HTTPS
+/// public URL with no trusted proxy shares one client address between every
+/// client for the login limits, which would let one address throttle all logins.
+async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow::Result<()> {
+    if flakeradar_db::login::setup_required(pool)
+        .await
+        .context("checking whether any User exists")?
+    {
+        tracing::warn!(
+            name: "server.no_users",
+            "no User exists yet; create the first admin with: flakeradar admin create <username>",
+        );
+    }
+    if settings
+        .public_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+        && settings.trusted_proxy_nets().is_empty()
+    {
+        tracing::warn!(
+            name: "server.trusted_proxies_missing",
+            "PUBLIC_URL is https and TRUSTED_PROXIES is empty; every client shares one address for the login limits",
+        );
+    }
+    Ok(())
+}
+
 /// How long the graceful drain waits for in-flight requests before it is abandoned.
 ///
 /// `axum::serve`'s graceful shutdown waits for open requests indefinitely, so a
@@ -141,6 +173,7 @@ impl Server {
         crate::totp::prepare(&pool, &settings.totp_keys)
             .await
             .context("checking the stored 2FA secrets")?;
+        warn_startup(&pool, &settings).await?;
         let mut state = AppState::new(pool.clone(), Arc::new(settings.clone()))?
             .with_assets(crate::assets::embedded());
         if let Some(signal) = signal {

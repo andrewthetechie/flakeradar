@@ -1,8 +1,9 @@
 //! Operational reads: the readiness probe and the Prometheus scrape (ADR 0002).
 //!
 //! Both answer from the database alone, so every process returns the same
-//! result, and neither needs a token, like the other read APIs. A database that
-//! does not answer is reported rather than raised: the probe exists to say so.
+//! result. The two health probes are open; the scrape needs a Caller whose Scope
+//! covers every Repo (ADR 0015). A database that does not answer is reported
+//! rather than raised: the probe exists to say so.
 
 // Rust guideline compliant 2026-07-21
 
@@ -53,6 +54,8 @@ pub struct HealthOut {
     path = "/api/health",
     tag = "ops",
     responses((status = 200, body = HealthOut))
+,
+    security(())
 )]
 pub async fn health() -> Json<HealthOut> {
     Json(HealthOut {
@@ -76,6 +79,8 @@ pub async fn health() -> Json<HealthOut> {
     path = "/api/health/ready",
     tag = "ops",
     responses((status = 200, body = ReadinessOut), (status = 503, description = "The database does not answer"))
+,
+    security(())
 )]
 pub async fn ready(State(state): State<AppState>) -> ApiResult<Response> {
     let pool = state.pool();
@@ -106,8 +111,11 @@ pub async fn ready(State(state): State<AppState>) -> ApiResult<Response> {
     path = "/metrics",
     tag = "ops",
     responses((status = 200, body = String, content_type = "text/plain"), (status = 503, description = "The database does not answer"))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn metrics(State(state): State<AppState>, auth: Auth) -> Response {
+    // Every AccessLevel includes reading; the all-Repos Scope is the extra rule.
     if let Err(error) = auth.require_all_repos_for(&state, "read.metrics").await {
         return error.into_response();
     }

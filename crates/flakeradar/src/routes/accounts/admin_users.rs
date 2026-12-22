@@ -20,7 +20,9 @@ use super::{
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/users", tag = "admin", responses((status = 200, body = UserListOut)))]
+#[utoipa::path(get, path = "/api/admin/users", tag = "admin", responses((status = 200, body = UserListOut)),
+    security(("session" = []))
+)]
 pub async fn list_users(
     State(state): State<AppState>,
     auth: Auth,
@@ -53,7 +55,9 @@ async fn marked(state: &AppState, mut user: UserOut) -> RouteResult<Json<UserOut
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users", tag = "admin", responses((status = 201, body = UserOut), (status = 409, description = "Username exists")))]
+#[utoipa::path(post, path = "/api/admin/users", tag = "admin", responses((status = 201, body = UserOut), (status = 409, description = "Username exists")),
+    security(("session" = []))
+)]
 pub async fn create_user(
     State(state): State<AppState>,
     auth: Auth,
@@ -89,7 +93,9 @@ pub async fn create_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found")))]
+#[utoipa::path(get, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found")),
+    security(("session" = []))
+)]
 pub async fn get_user(
     State(state): State<AppState>,
     auth: Auth,
@@ -107,7 +113,9 @@ pub async fn get_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found"), (status = 409, description = "Last active admin")))]
+#[utoipa::path(patch, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 404, description = "User not found"), (status = 409, description = "Last active admin")),
+    security(("session" = []))
+)]
 pub async fn update_user(
     State(state): State<AppState>,
     auth: Auth,
@@ -137,7 +145,9 @@ pub async fn update_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(delete, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Deleted"), (status = 409, description = "Last active admin")))]
+#[utoipa::path(delete, path = "/api/admin/users/{id}", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Deleted"), (status = 409, description = "Last active admin")),
+    security(("session" = []))
+)]
 pub async fn delete_user(
     State(state): State<AppState>,
     auth: Auth,
@@ -160,7 +170,9 @@ pub async fn delete_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users/{id}/disable", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 409, description = "Last active admin")))]
+#[utoipa::path(post, path = "/api/admin/users/{id}/disable", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut), (status = 409, description = "Last active admin")),
+    security(("session" = []))
+)]
 pub async fn disable_user(
     State(state): State<AppState>,
     auth: Auth,
@@ -183,7 +195,9 @@ pub async fn disable_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users/{id}/enable", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut)))]
+#[utoipa::path(post, path = "/api/admin/users/{id}/enable", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 200, body = UserOut)),
+    security(("session" = []))
+)]
 pub async fn enable_user(
     State(state): State<AppState>,
     auth: Auth,
@@ -206,7 +220,9 @@ pub async fn enable_user(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users/{id}/password", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Password reset")))]
+#[utoipa::path(post, path = "/api/admin/users/{id}/password", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Password reset")),
+    security(("session" = []))
+)]
 pub async fn reset_password(
     State(state): State<AppState>,
     auth: Auth,
@@ -234,7 +250,9 @@ pub async fn reset_password(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users/{id}/totp/reset", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Second factor cleared")))]
+#[utoipa::path(post, path = "/api/admin/users/{id}/totp/reset", tag = "admin", params(("id" = i64, Path, description = "The User's id")), responses((status = 204, description = "Second factor cleared")),
+    security(("session" = []))
+)]
 pub async fn reset_totp(
     State(state): State<AppState>,
     auth: Auth,

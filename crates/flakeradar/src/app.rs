@@ -23,7 +23,9 @@ use crate::assets::{Asset, AssetSource, NoAssets};
 use crate::error::ApiError;
 use crate::gate::Gate;
 use crate::github::Api;
-use crate::middleware::{cors_layer, report_arrival, request_log_layer};
+use crate::middleware::{
+    cors_layer, no_store, report_arrival, request_log_layer, require_authenticated,
+};
 use crate::oauth::{OAuthServices, metadata::MetadataClient};
 use crate::password::Passwords;
 use crate::routes;
@@ -237,9 +239,14 @@ pub fn build_app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::password_gate::enforce,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_authenticated,
         ));
     with_common_layers(router, &settings)
         .layer(axum::middleware::map_response(deny_framing))
+        .layer(axum::middleware::map_response(no_store))
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival
         // is reported even for a request the body limit or the CORS policy refuses
@@ -335,7 +342,7 @@ async fn not_found(
 ///
 /// A missing API route is a JSON error the consumers read, never a page, so
 /// these prefixes never reach the assets.
-fn is_api_path(path: &str) -> bool {
+pub(crate) fn is_api_path(path: &str) -> bool {
     API_PREFIXES.into_iter().any(|prefix| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -386,7 +393,7 @@ const UI_PATHS: [&str; 8] = [
 ];
 
 /// Whether a request path is one of the single-page application's own pages.
-fn is_ui_page(path: &str) -> bool {
+pub(crate) fn is_ui_page(path: &str) -> bool {
     UI_PATHS.contains(&path)
 }
 
@@ -420,6 +427,17 @@ fn lookup(source: &dyn AssetSource, path: &str) -> Option<(Asset, String)> {
         format!("{path}/index.html")
     };
     source.get(&index).map(|asset| (asset, index))
+}
+
+/// Whether the asset source serves `path`, including a directory's `index.html`.
+pub(crate) fn serves_asset(source: &dyn AssetSource, path: &str) -> bool {
+    let Some(relative) = relative_path(path) else {
+        return false;
+    };
+    if !is_inside_root(&relative) {
+        return false;
+    }
+    lookup(source, &relative).is_some()
 }
 
 /// The answer for one asset, honouring `If-None-Match`.

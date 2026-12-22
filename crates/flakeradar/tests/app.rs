@@ -11,6 +11,7 @@
 use axum::http::{Method, StatusCode};
 use flakeradar::app::AppState;
 use flakeradar::app::build_app;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{CapturedLog, TestDb, app, get, post, request, send, settings};
 
 use serde_json::json;
@@ -28,10 +29,21 @@ async fn health_answers_ok() {
 }
 
 #[tokio::test]
-async fn an_unknown_path_is_a_404_with_the_detail_body() {
+async fn an_unknown_path_is_closed_until_a_caller_authenticates() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app(&db, &[]);
+    // An unknown path is not a static asset or UI page, so it is closed by default.
     let reply = get(&app, "/nowhere").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.json(), json!({"detail": "Authentication required"}));
+    let caller = flakeradar_test_support::sign_in(&db, AccessLevel::Read, None);
+    let reply = flakeradar_test_support::request_with_headers(
+        &app,
+        Method::GET,
+        "/nowhere",
+        &[("x-api-key", &caller.token)],
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(reply.json(), json!({"detail": "Not Found"}));
     assert_eq!(
@@ -39,7 +51,7 @@ async fn an_unknown_path_is_a_404_with_the_detail_body() {
         Some("application/json")
     );
 
-    // The root is not redirected to an empty path.
+    // The root is an open UI path and is not redirected to an empty path.
     let reply = get(&app, "/").await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(reply.json(), json!({"detail": "Not Found"}));
@@ -63,9 +75,19 @@ async fn a_trailing_slash_redirects_to_the_path_without_it() {
         Some("/api/health?repo=o%2Fr")
     );
 
-    // The redirect does not check whether the target exists: the client asked for
-    // a different resource.
+    // A closed path without a credential is 401 before the redirect.
     let reply = get(&app, "/api/tests/").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    // With a credential the redirect does not check whether the target exists:
+    // the client asked for a different resource.
+    let caller = flakeradar_test_support::sign_in(&db, AccessLevel::Read, None);
+    let reply = flakeradar_test_support::request_with_headers(
+        &app,
+        Method::GET,
+        "/api/tests/",
+        &[("x-api-key", &caller.token)],
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(reply.header("location").as_deref(), Some("/api/tests"));
 }
@@ -87,30 +109,24 @@ async fn a_method_a_path_does_not_answer_is_a_405_with_the_documented_body() {
 }
 
 #[tokio::test]
-async fn a_route_that_needs_the_token_refuses_a_missing_or_wrong_one() {
-    // The middleware's own contract is pinned here: a missing or wrong
-    // `X-API-Key` is 401 with the published message, and the configured one is let
-    // through.
+async fn a_guarded_route_refuses_a_missing_or_wrong_credential() {
+    // The gate's own contract is pinned here: a missing or wrong credential is
+    // one uniform 401 body, and a real API token is let through.
     let db = TestDb::new().await.expect("a test database is available");
-    let state = AppState::new(
-        db.connection().clone(),
-        std::sync::Arc::new(settings(&[("FLAKERADAR_API_TOKEN", "right-token")])),
-    )
-    .expect("the app state builds");
+    let token = flakeradar_test_support::sign_in(&db, AccessLevel::Write, None).token;
+    let state = AppState::new(db.connection().clone(), std::sync::Arc::new(settings(&[])))
+        .expect("the app state builds");
     let app = axum::Router::new()
         .route("/guarded", axum::routing::get(|| async { "opened" }))
-        .route_layer(axum::middleware::from_fn_with_state(
+        .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            flakeradar::middleware::require_token,
+            flakeradar::middleware::require_authenticated,
         ))
         .with_state(state);
 
     let reply = get(&app, "/guarded").await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        reply.json(),
-        json!({"detail": "Invalid or missing X-API-Key"})
-    );
+    assert_eq!(reply.json(), json!({"detail": "Authentication required"}));
     assert_eq!(
         reply.header("content-type").as_deref(),
         Some("application/json")
@@ -124,11 +140,12 @@ async fn a_route_that_needs_the_token_refuses_a_missing_or_wrong_one() {
             .expect("the fixture request builds");
         let reply = send(&app, request).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{presented:?}");
+        assert_eq!(reply.json(), json!({"detail": "Authentication required"}));
     }
 
     let request = axum::http::Request::builder()
         .uri("/guarded")
-        .header("x-api-key", "right-token")
+        .header("x-api-key", token)
         .body(axum::body::Body::empty())
         .expect("the fixture request builds");
     let reply = send(&app, request).await;
@@ -271,11 +288,8 @@ async fn the_app_is_built_over_the_state_it_is_given() {
     let db = TestDb::new().await.expect("a test database is available");
     // The token reaches the app through the state, so this also proves the state
     // is attached before the first request rather than after.
-    let state = AppState::new(
-        db.connection().clone(),
-        std::sync::Arc::new(settings(&[("FLAKERADAR_API_TOKEN", "t")])),
-    )
-    .expect("the app state builds");
+    let state = AppState::new(db.connection().clone(), std::sync::Arc::new(settings(&[])))
+        .expect("the app state builds");
     let app = build_app(state);
     let reply = get(&app, "/api/health").await;
     assert_eq!(reply.status, StatusCode::OK);
@@ -288,7 +302,6 @@ async fn the_app_state_debug_names_no_database_password() {
     let state = AppState::new(
         db.connection().clone(),
         std::sync::Arc::new(settings(&[
-            ("FLAKERADAR_API_TOKEN", "real-token"),
             (
                 "FLAKERADAR_DATABASE_URL",
                 "postgresql://flakeradar:s3cret-password@db:5432/flakeradar",
@@ -304,7 +317,6 @@ async fn the_app_state_debug_names_no_database_password() {
     // The state derives `Debug` over the settings, so every credential in them
     // reaches any log line that prints it unless the field redacts itself.
     assert!(!printed.contains("s3cret-password"), "{printed}");
-    assert!(!printed.contains("real-token"), "{printed}");
     assert!(!printed.contains("hooks.example.com"), "{printed}");
     assert!(printed.contains("Secret(..)"), "{printed}");
 }

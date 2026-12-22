@@ -2,9 +2,8 @@
 //!
 //! [`router`] is what [`crate::app::build_app`] merges: the operations routes, the
 //! API documentation, ingest and the Report queue, the read APIs, the Issue link
-//! and admin routes, and the MCP transport. A route group that needs the shared
-//! token attaches [`crate::middleware::require_token`] to its own subtree, so the
-//! read APIs stay open.
+//! and admin routes, and the MCP transport. Authentication is one default-deny
+//! layer over the finished app; only [`crate::open`] names anonymous paths.
 
 // Rust guideline compliant 2026-07-21
 
@@ -40,18 +39,15 @@ pub struct JobPath {
 }
 
 /// The app's routes, before the state is attached.
-///
-/// `state` is what a route group that needs the shared token attaches
-/// [`crate::middleware::require_token`] with; the read APIs take none.
 pub fn router(state: AppState) -> Router<AppState> {
     let router = Router::new()
         .route("/api/health", get(ops::health))
         .route("/api/health/ready", get(ops::ready))
         .route("/metrics", get(ops::metrics))
-        .merge(reports::router(state.clone()))
-        .merge(reads::router(state.clone()))
-        .merge(issues::router(state.clone()))
-        .merge(admin::router(state.clone()))
+        .merge(reports::router())
+        .merge(reads::router())
+        .merge(issues::router())
+        .merge(admin::router())
         .merge(accounts::router())
         .merge(account::router())
         .merge(login::router())

@@ -12,13 +12,12 @@
 // Rust guideline compliant 2026-07-21
 
 use axum::Json;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
-use axum::handler::Handler as _;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Router, middleware};
 use flakeradar_core::{
     dto::AttemptIn, dto::COMMIT_SHA_MAX, dto::FinishIssues, dto::IngestAccepted, dto::Issues,
     dto::NAME_MAX, dto::PATH_MAX, dto::PIPELINE_MAX, dto::PROJECT_MAX, dto::PipelineReportIn,
@@ -41,7 +40,6 @@ use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult, identity_error};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, off_thread, query_loc};
-use crate::middleware::require_token;
 use crate::multipart::{MalformedHeaders, REPORT_FIELD, file_field};
 
 /// The largest Report body accepted, in bytes.
@@ -85,31 +83,22 @@ const DEFAULT_REPORT_LIMIT: i64 = 50;
 const MAX_REPORT_LIMIT: i64 = 200;
 
 /// The Report routes.
-pub fn router(state: AppState) -> Router<AppState> {
-    let token = middleware::from_fn_with_state(state, require_token);
+pub fn router() -> Router<AppState> {
     Router::new()
         // The body limit is per route: every other route keeps the app's own.
         .route(
             "/api/ingest",
-            post(ingest)
-                .layer(DefaultBodyLimit::max(INGEST_BODY_LIMIT))
-                .layer(token.clone()),
+            post(ingest).layer(DefaultBodyLimit::max(INGEST_BODY_LIMIT)),
         )
-        .route(
-            "/api/ingest/pipeline",
-            post(ingest_pipeline).layer(token.clone()),
-        )
+        .route("/api/ingest/pipeline", post(ingest_pipeline))
         // Declared before /api/reports/{report_id} so "summary" is not read as an id.
         .route("/api/reports/summary", get(summary))
         .route("/api/reports", get(list_reports))
         .route(
             "/api/reports/{report_id}",
-            get(get_report).delete(delete_report.layer(token.clone())),
+            get(get_report).delete(delete_report),
         )
-        .route(
-            "/api/reports/{report_id}/retry",
-            post(retry_report).layer(token),
-        )
+        .route("/api/reports/{report_id}/retry", post(retry_report))
 }
 
 /// The query parameters of `POST /api/ingest`.
@@ -448,7 +437,7 @@ impl Validate for ListQuery {
     path = "/api/ingest",
     tag = "reports",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("repo" = String, Query, description = "The Repo's owner/name"),
         ("project" = Option<String>, Query, description = "The Project's name; default when omitted"),
         ("root" = Option<String>, Query, description = "The Project root, repo-relative"),
@@ -467,6 +456,8 @@ impl Validate for ListQuery {
         (status = 413, description = "The upload exceeds 20 MB"),
         (status = 422, description = "An unusable name, or a body that is not JUnit XML")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn ingest(
     State(state): State<AppState>,
@@ -642,12 +633,14 @@ fn blank_to_none(value: Option<String>) -> Option<String> {
     post,
     path = "/api/ingest/pipeline",
     tag = "reports",
-    params(("x-api-key" = Option<String>, Header, description = "The shared token this instance requires")),
+    params(("x-api-key" = Option<String>, Header, description = "An API token secret")),
     request_body = PipelineReportIn,
     responses(
         (status = 202, body = IngestAccepted),
         (status = 422, description = "The payload breaks one of its rules")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn ingest_pipeline(
     State(state): State<AppState>,
@@ -701,6 +694,8 @@ pub async fn ingest_pipeline(
     path = "/api/reports/summary",
     tag = "reports",
     responses((status = 200, body = ReportSummaryOut))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn summary(
     State(state): State<AppState>,
@@ -733,6 +728,8 @@ pub async fn summary(
         ("limit" = Option<i64>, Query, description = "How many Reports to return, 1-200")
     ),
     responses((status = 200, body = Vec<ReportOut>))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn list_reports(
     State(state): State<AppState>,
@@ -781,6 +778,8 @@ pub async fn list_reports(
     tag = "reports",
     params(("report_id" = i64, Path, description = "The Report's id")),
     responses((status = 200, body = ReportOut), (status = 404, description = "Report not found"))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn get_report(
     State(state): State<AppState>,
@@ -819,7 +818,7 @@ pub async fn get_report(
     path = "/api/reports/{report_id}/retry",
     tag = "reports",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("report_id" = i64, Path, description = "The Report's id")
     ),
     responses(
@@ -827,6 +826,8 @@ pub async fn get_report(
         (status = 404, description = "Report not found"),
         (status = 409, description = "Only failed reports can be retried")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn retry_report(
     State(state): State<AppState>,
@@ -869,7 +870,7 @@ pub async fn retry_report(
     path = "/api/reports/{report_id}",
     tag = "reports",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("report_id" = i64, Path, description = "The Report's id")
     ),
     responses(
@@ -877,6 +878,8 @@ pub async fn retry_report(
         (status = 404, description = "Report not found"),
         (status = 409, description = "Only failed reports can be deleted")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn delete_report(
     State(state): State<AppState>,

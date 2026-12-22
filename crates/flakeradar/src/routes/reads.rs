@@ -8,10 +8,10 @@
 // Rust guideline compliant 2026-07-21
 
 use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::{Router, middleware};
 use flakeradar_core::{
     classify::FailureCategory, dto::AcknowledgeIn, dto::CiRunFailuresOut, dto::FinishIssues,
     dto::HistoryOut, dto::Issues, dto::JobHistoryOut, dto::JobOut, dto::JobPage,
@@ -50,16 +50,11 @@ use crate::args;
 use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, query_loc};
-use crate::middleware::require_token;
 use crate::routes::{JobPath, TestPath};
 use flakeradar_db::audit;
 
 /// The dashboard's read routes.
-///
-/// `GET /api/quarantine` is the only one behind the shared token: a runner reads
-/// the skip list with the same token it uploads with.
-pub fn router(state: AppState) -> Router<AppState> {
-    let token = middleware::from_fn_with_state(state, require_token);
+pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/repos", get(repos))
         .route("/api/tests", get(tests))
@@ -67,7 +62,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/tests/{test_id}/history", get(test_history))
         .route("/api/tests/{test_id}/quarantine", post(quarantine_test))
         .route("/api/tests/{test_id}/acknowledge", post(acknowledge_test))
-        .route("/api/quarantine", get(quarantine).layer(token))
+        .route("/api/quarantine", get(quarantine))
         // Declared before /api/jobs/{job_id}/... so "summary" is not read as an id.
         .route("/api/jobs/summary", get(jobs_summary))
         .route("/api/jobs", get(jobs))
@@ -481,6 +476,8 @@ impl Validate for QuarantineQuery {
     path = "/api/repos",
     tag = "reads",
     responses((status = 200, body = Vec<RepoOut>))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Json<Vec<RepoOut>>> {
     let query_scope = Scope::for_access(auth.caller.scope.clone());
@@ -523,6 +520,8 @@ pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Jso
         ("broken" = Option<bool>, Query, description = "Only Tests whose Fail streak reached the broken threshold")
     ),
     responses((status = 200, body = TestPage))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn tests(
     State(state): State<AppState>,
@@ -566,6 +565,8 @@ pub async fn tests(
         ("project" = Option<String>, Query, description = "The Project's name, which needs a repo")
     ),
     responses((status = 200, body = SummaryOut))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn test_summary(
     State(state): State<AppState>,
@@ -607,6 +608,8 @@ pub async fn test_summary(
         (status = 200, body = HistoryOut),
         (status = 404, description = "Test not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn test_history(
     State(state): State<AppState>,
@@ -656,6 +659,8 @@ pub async fn test_history(
         (status = 404, description = "Test not found"),
         (status = 422, description = "A reason over 500 characters or an expiry outside 1-365 days")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn quarantine_test(
     State(state): State<AppState>,
@@ -711,6 +716,8 @@ pub async fn quarantine_test(
         (status = 404, description = "Test not found"),
         (status = 422, description = "A reason over 500 characters or a day count outside 1-30 days")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn acknowledge_test(
     State(state): State<AppState>,
@@ -785,11 +792,13 @@ async fn write_acknowledge(
     path = "/api/quarantine",
     tag = "reads",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("repo" = String, Query, description = "The Repo's owner/name"),
         ("project" = Option<String>, Query, description = "The Project's name; default when omitted")
     ),
     responses((status = 200, body = Vec<QuarantineItem>))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn quarantine(
     State(state): State<AppState>,
@@ -842,6 +851,8 @@ pub async fn quarantine(
         ("new_within_days" = Option<i64>, Query, description = "Only Jobs that became flaky in this many days, 1-90")
     ),
     responses((status = 200, body = JobPage))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn jobs(
     State(state): State<AppState>,
@@ -880,6 +891,8 @@ pub async fn jobs(
     tag = "reads",
     params(("repo" = Option<String>, Query, description = "The Repo's owner/name")),
     responses((status = 200, body = JobSummaryOut))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn jobs_summary(
     State(state): State<AppState>,
@@ -919,6 +932,8 @@ pub async fn jobs_summary(
         (status = 200, body = JobHistoryOut),
         (status = 404, description = "Job not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn job_history(
     State(state): State<AppState>,
@@ -968,6 +983,8 @@ pub async fn job_history(
         (status = 404, description = "Job not found"),
         (status = 422, description = "A reason over 500 characters or a day count outside 1-30 days")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn acknowledge_job(
     State(state): State<AppState>,
@@ -1019,6 +1036,8 @@ pub async fn acknowledge_job(
         (status = 200, body = CiRunFailuresOut),
         (status = 404, description = "Repo, CI run or CI run attempt not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn ci_run(
     State(state): State<AppState>,

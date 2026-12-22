@@ -60,6 +60,7 @@ mod prompts;
 mod tools;
 mod transport;
 
+pub(crate) use transport::owns_path;
 #[doc(inline)]
 pub use transport::{MCP_PATH, router};
 
@@ -275,24 +276,21 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Builds a server over `pool` with `settings`.
+    /// Builds a server over `pool` with `settings` for one resolved Caller.
     #[must_use]
-    pub fn new(pool: DatabaseConnection, settings: Arc<Settings>) -> Self {
+    pub fn new(
+        pool: DatabaseConnection,
+        settings: Arc<Settings>,
+        caller: Caller,
+        client_ip: Option<String>,
+    ) -> Self {
         Self {
             pool,
             settings,
             clock: Arc::new(SystemClock),
-            caller: Caller::unauthenticated_unrestricted(),
-            client_ip: None,
+            caller,
+            client_ip,
         }
-    }
-
-    /// Sets the resolved Caller and client IP for this request's tools.
-    #[must_use]
-    pub fn with_caller(mut self, caller: Caller, client_ip: Option<String>) -> Self {
-        self.caller = caller;
-        self.client_ip = client_ip;
-        self
     }
 
     /// The Caller whose Scope every tool enforces.
@@ -346,7 +344,7 @@ impl McpServer {
             _ => None,
         };
         if let Some(action) = write_action
-            && !self.caller.access.can_write()
+            && !self.caller().access.can_write()
         {
             self.refused(action, AuditOutcome::Denied).await;
             return Err(ToolFailure::Tool("This credential cannot write".to_owned()));
@@ -358,7 +356,7 @@ impl McpServer {
         if outcome.is_ok() && write_action.is_none() {
             flakeradar_db::audit::record_read(
                 self.pool(),
-                &self.caller,
+                self.caller(),
                 None,
                 "read.mcp",
                 self.clock.now(),
@@ -371,7 +369,7 @@ impl McpServer {
     /// Records a write the server refused; the refusal stands either way.
     async fn refused(&self, action: &str, outcome: AuditOutcome) {
         let entry = AuditRecord {
-            caller: &self.caller,
+            caller: self.caller(),
             ip: self.client_ip(),
             action,
             repo: None,

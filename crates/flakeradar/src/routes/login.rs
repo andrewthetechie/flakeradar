@@ -305,7 +305,9 @@ fn same_site(client: &Client) -> Result<(), ApiError> {
 /// # Errors
 ///
 /// Answers 500 when the database does not.
-#[utoipa::path(get, path = "/api/auth/state", tag = "auth", responses((status = 200, body = AuthStateOut)))]
+#[utoipa::path(get, path = "/api/auth/state", tag = "auth", responses((status = 200, body = AuthStateOut)),
+    security(())
+)]
 pub(crate) async fn auth_state(
     State(state): State<AppState>,
     client: Client,
@@ -344,7 +346,9 @@ pub(crate) async fn auth_state(
 ///
 /// Answers 500 when no challenge can be made.
 /// An address over its limit gets 429 and a full work queue 503.
-#[utoipa::path(get, path = "/api/auth/captcha", tag = "auth", responses((status = 200, description = "An ALTCHA challenge", body = Object), (status = 429, description = "Too many attempts"), (status = 503, description = "The server is busy")))]
+#[utoipa::path(get, path = "/api/auth/captcha", tag = "auth", responses((status = 200, description = "An ALTCHA challenge", body = Object), (status = 429, description = "Too many attempts"), (status = 503, description = "The server is busy")),
+    security(())
+)]
 pub(crate) async fn captcha(
     State(state): State<AppState>,
     client: Client,
@@ -384,7 +388,9 @@ impl std::fmt::Debug for LoginBody {
 /// # Errors
 ///
 /// Answers a foreign Origin, an over-long password or a database failure.
-#[utoipa::path(post, path = "/api/auth/login", tag = "auth", responses((status = 200, body = LoginOut), (status = 401, body = LoginRefusedOut), (status = 429, description = "Too many attempts")))]
+#[utoipa::path(post, path = "/api/auth/login", tag = "auth", responses((status = 200, body = LoginOut), (status = 401, body = LoginRefusedOut), (status = 429, description = "Too many attempts")),
+    security(())
+)]
 pub(crate) async fn sign_in(
     State(state): State<AppState>,
     client: Client,
@@ -585,7 +591,9 @@ async fn code_step(
 ///
 /// Answers a foreign Origin, a body naming neither or both codes, or a database
 /// failure.
-#[utoipa::path(post, path = "/api/auth/login/totp", tag = "auth", responses((status = 200, body = LoginOut), (status = 401, body = LoginRefusedOut), (status = 429, description = "Too many attempts")))]
+#[utoipa::path(post, path = "/api/auth/login/totp", tag = "auth", responses((status = 200, body = LoginOut), (status = 401, body = LoginRefusedOut), (status = 429, description = "Too many attempts")),
+    security(())
+)]
 pub(crate) async fn second_step(
     State(state): State<AppState>,
     client: Client,
@@ -784,7 +792,9 @@ async fn exchange(
 ///
 /// Answers 403 for a cookie without this instance's Origin, or a database
 /// failure.
-#[utoipa::path(post, path = "/api/auth/logout", tag = "auth", responses((status = 204, description = "Signed out")))]
+#[utoipa::path(post, path = "/api/auth/logout", tag = "auth", responses((status = 204, description = "Signed out")),
+    security(())
+)]
 pub(crate) async fn logout(State(state): State<AppState>, client: Client) -> RouteResult<Response> {
     let Some(secret) = &client.cookie else {
         return Ok(StatusCode::NO_CONTENT.into_response());

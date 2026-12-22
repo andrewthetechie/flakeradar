@@ -65,8 +65,9 @@ use flakeradar_core::{
         AuthorizeClientOut, AuthorizeOut, DecisionOut, McpAccess, McpClientListOut, McpClientOut,
     },
 };
-use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
 use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
@@ -86,6 +87,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
 #[derive(Debug, OpenApi)]
 #[openapi(
     info(title = "FlakeRadar", version = env!("CARGO_PKG_VERSION")),
+    modifiers(&SecuritySchemes),
     paths(
         ops::health,
         ops::ready,
@@ -227,6 +229,38 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
     ))
 )]
 pub struct ApiDoc;
+
+/// Adds the three credential schemes every operation's security requirement names.
+struct SecuritySchemes;
+
+impl Modify for SecuritySchemes {
+    fn modify(&self, openapi: &mut OpenApiDocument) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "session",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
+                "flakeradar_session",
+                "A User session cookie (__Host- prefixed when PUBLIC_URL is https)",
+            ))),
+        );
+        components.add_security_scheme(
+            "api_token",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                "X-API-Key",
+                "An API token secret",
+            ))),
+        );
+        components.add_security_scheme(
+            "bearer",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("API token or OAuth access token")
+                    .build(),
+            ),
+        );
+    }
+}
 
 /// The page `/docs` renders the API with.
 ///

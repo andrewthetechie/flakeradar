@@ -26,21 +26,15 @@ use thiserror::Error;
 
 use crate::totp_key::{TotpKeyError, TotpKeys};
 
-/// The token a fresh install ships with, which start-up refuses to keep.
-///
-/// A real deployment must set `FLAKERADAR_API_TOKEN`; the default exists only so
-/// a throwaway local demo can start with `FLAKERADAR_ALLOW_INSECURE=1`.
-pub const DEFAULT_INSECURE_TOKEN: &str = "changeme";
-
 /// The database a fresh install expects.
 pub const DEFAULT_DATABASE_URL: &str =
     "postgresql://flakeradar:flakeradar@localhost:5432/flakeradar";
 
 /// The address the server binds when nothing says otherwise.
 ///
-/// Loopback, because every read API is unauthenticated by design: a self-hosted
-/// instance must not be reachable from the network until its operator asks for
-/// it. The container image sets `FLAKERADAR_HOST=0.0.0.0` instead.
+/// Loopback, so a self-hosted instance is not reachable from the network until
+/// its operator asks for it. The container image sets `FLAKERADAR_HOST=0.0.0.0`
+/// instead.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 
 /// The port the server binds when nothing says otherwise.
@@ -130,12 +124,6 @@ pub enum SettingsError {
         /// The 1-based number of the line that does not parse.
         line: usize,
     },
-    /// The shipped default token is still in use without the opt-in.
-    #[error(
-        "FLAKERADAR_API_TOKEN is still the default 'changeme'. Set a real token (see .env.example) \
-         or set FLAKERADAR_ALLOW_INSECURE=1 for a throwaway local demo."
-    )]
-    InsecureToken,
 }
 
 /// The variable holding one setting.
@@ -472,8 +460,6 @@ fn read_github(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsErr
 /// it under a running request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The shared token CI systems send, and MCP clients send as a Bearer token.
-    pub api_token: Secret,
     /// The PostgreSQL URL, in any of the spellings [`flakeradar_db::connect`] takes.
     ///
     /// It is a [`Secret`] because it holds the database password.
@@ -593,7 +579,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            api_token: Secret::new(DEFAULT_INSECURE_TOKEN),
             database_url: Secret::new(DEFAULT_DATABASE_URL),
             score_window: defaults::SCORE_WINDOW,
             score_decay: defaults::SCORE_DECAY,
@@ -697,10 +682,6 @@ impl Settings {
         let raw = Raw { values };
         let mut settings = Self::default();
         set_if_some(
-            &mut settings.api_token,
-            raw.text("API_TOKEN").map(Secret::new),
-        );
-        set_if_some(
             &mut settings.database_url,
             raw.text("DATABASE_URL").map(Secret::new),
         );
@@ -787,16 +768,17 @@ impl Settings {
     /// Reads `.env` from `path`, with real variables winning.
     ///
     /// The file is only a convenience: a value in `process` overrides it, and a
-    /// missing file is not an error. `FLAKERADAR_ALLOW_INSECURE` is not read
-    /// here: [`check_api_token`] reads it from the process environment, so a value
-    /// in `.env` can never lift the default-token refusal.
+    /// missing file is not an error. A removed authentication variable found in
+    /// either the file or the process logs one warning and is otherwise ignored.
     ///
     /// # Errors
     ///
     /// Returns [`SettingsError::EnvFile`] when the file exists but cannot be read
     /// or parsed, and the same errors [`Settings::from_map`] gives.
     pub fn from_env() -> Result<Self, SettingsError> {
-        Self::from_map(&environment_values(Path::new(".env"), std::env::vars())?)
+        let values = environment_values(Path::new(".env"), std::env::vars())?;
+        warn_removed_settings(&values);
+        Self::from_map(&values)
     }
 
     /// Refuses a value that no configuration of its field could mean.
@@ -961,59 +943,27 @@ impl Settings {
     }
 }
 
-/// The variable that allows the shipped default token for a throwaway demo.
-///
-/// It is not a [`Settings`] field, because it can only lift the default-token
-/// refusal and never configures the server. It is read from the process
-/// environment rather than from `.env`, so a file in the checkout cannot lift the
-/// refusal on its own.
-pub const ALLOW_INSECURE_VARIABLE: &str = "FLAKERADAR_ALLOW_INSECURE";
+/// The two variables that no longer configure the server.
+pub const REMOVED_VARIABLES: [&str; 2] = ["FLAKERADAR_API_TOKEN", "FLAKERADAR_ALLOW_INSECURE"];
 
-/// Refuses the shipped default token unless the operator opted in.
+/// Warns once when a removed authentication setting is still present.
 ///
-/// `allow_insecure` is the raw value of [`ALLOW_INSECURE_VARIABLE`], or `None`
-/// when the variable is unset. When it opts in, a warning names the default
-/// token, because the running instance is open to anyone who reaches it.
-///
-/// # Errors
-///
-/// Returns [`SettingsError::InsecureToken`] when `token` is the shipped default
-/// and the opt-in is not `1`.
-pub fn check_api_token(token: &str, allow_insecure: Option<&str>) -> Result<(), SettingsError> {
-    if token != DEFAULT_INSECURE_TOKEN {
-        return Ok(());
+/// The variable names are logged, never their values: `FLAKERADAR_API_TOKEN`
+/// held a secret. Startup continues because the new authentication path needs no
+/// migration and refusing to start would strand an upgrade.
+fn warn_removed_settings(values: &BTreeMap<String, String>) {
+    let present: Vec<&str> = REMOVED_VARIABLES
+        .into_iter()
+        .filter(|name| values.contains_key(*name))
+        .collect();
+    if present.is_empty() {
+        return;
     }
-    if allow_insecure.map(str::trim) == Some("1") {
-        tracing::warn!(
-            name: "settings.token_default",
-            { token.is_default = true },
-            "FLAKERADAR_API_TOKEN is the default 'changeme' — set a real token.",
-        );
-        return Ok(());
-    }
-    Err(SettingsError::InsecureToken)
-}
-
-/// Whether a [`Settings`] token is the shipped default.
-#[must_use]
-pub fn is_default_token(token: &str) -> bool {
-    token == DEFAULT_INSECURE_TOKEN
-}
-
-/// Refuses to serve with the shipped default token, unless the operator opted in.
-///
-/// This is the start-up gate the binary runs before it touches the database, so
-/// an instance left on `changeme` never answers a request.
-///
-/// # Errors
-///
-/// Returns [`SettingsError::InsecureToken`] when the token is the default and
-/// `allow_insecure` is not `1`.
-pub fn assert_secure_token(
-    settings: &Settings,
-    allow_insecure: Option<&str>,
-) -> Result<(), SettingsError> {
-    check_api_token(settings.api_token.expose(), allow_insecure)
+    tracing::warn!(
+        name: "settings.removed",
+        variables = %present.join(", "),
+        "removed authentication settings are ignored; use Users and API tokens instead (see docs/upgrading-to-0.5.md)",
+    );
 }
 
 /// The variables from the `.env` file at `path` overlaid with `process`.

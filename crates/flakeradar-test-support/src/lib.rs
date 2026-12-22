@@ -22,6 +22,7 @@
 )]
 
 mod app;
+mod caller;
 mod clock;
 mod db;
 mod doubles;
@@ -40,6 +41,8 @@ pub use app::{
     MemoryAssets, Reply, Unanswered, app, app_serving, app_with, get, post, request,
     request_with_headers, send, settings,
 };
+#[doc(inline)]
+pub use caller::{SignedIn, TEST_PASSWORD, sign_in};
 #[doc(inline)]
 pub use clock::{FixedClock, system_clock};
 #[doc(inline)]

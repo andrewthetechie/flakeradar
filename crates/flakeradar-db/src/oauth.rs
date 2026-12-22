@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr};
 
 use chrono::{DateTime, Duration, Utc};
-use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, Scope};
+use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, CallerKind, Scope};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ConnectionTrait, DbBackend, QueryResult, Statement, TransactionSession as _, TransactionTrait,
@@ -1440,8 +1440,13 @@ fn source_of(ip: Option<&str>) -> String {
 
 /// The Caller of a request that proved nothing.
 fn nobody() -> Caller {
-    let mut caller = Caller::unauthenticated_unrestricted();
-    caller.access = AccessLevel::Read;
-    caller.scope = Scope::Repos(BTreeSet::new());
-    caller
+    Caller {
+        kind: CallerKind::Anonymous,
+        id: None,
+        name: String::new(),
+        access: AccessLevel::Read,
+        scope: Scope::Repos(BTreeSet::new()),
+        client_name: None,
+        secret_id: None,
+    }
 }

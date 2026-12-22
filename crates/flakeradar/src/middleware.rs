@@ -1,10 +1,11 @@
-//! Middleware: the shared-token check, the CORS policy, the request log line and
-//! the arrival signal a drain test waits on.
+//! Middleware: the default-deny Caller gate, the CORS policy, the no-store
+//! response rule, the request log line and the arrival signal a drain test waits
+//! on.
 
 // Rust guideline compliant 2026-07-21
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
@@ -16,45 +17,62 @@ use tower_http::trace::{
 use tracing::{Level, Span};
 
 use crate::app::AppState;
-use crate::error::ApiError;
 use crate::settings::Settings;
 
-/// The request header a CI system presents the shared token in.
+/// The request header a CI system presents an API token in.
 ///
-/// MCP clients present the same token as an `Authorization: Bearer`, which the
-/// MCP transport checks; this header is what `actions/report/report.sh` sends.
+/// An API token may also arrive as an `Authorization: Bearer`; this header is
+/// what `actions/report/report.sh` sends.
 pub const API_KEY_HEADER: &str = "x-api-key";
 
-/// What a request with a missing or wrong token is told.
-pub const INVALID_TOKEN_DETAIL: &str = "Invalid or missing X-API-Key";
+/// The one 401 body every missing or invalid credential gets.
+pub const AUTHENTICATION_REQUIRED: &str = "Authentication required";
 
-/// Refuses a request that presents no valid credential.
+/// Resolves a Caller for every route that is not explicitly open.
 ///
-/// The legacy shared token, a live API token and a live User session all pass.
-/// The resolver's `Auth` is attached to the request so the handler does not look
-/// the Caller up twice. A route group attaches this with
-/// `.route_layer(axum::middleware::from_fn_with_state(state, require_token))`.
-pub async fn require_token(
+/// The route table in [`crate::open`] is the only list of anonymous paths. Every
+/// other path — including an unknown `/api` path — needs a valid session, API
+/// token or, on the MCP transport, an OAuth access token. The MCP transport
+/// authenticates itself so its 401 can carry the protocol's challenge.
+pub async fn require_authenticated(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    if crate::open::is_open(&state, request.method(), path) || crate::mcp::owns_path(path) {
+        return next.run(request).await;
+    }
     let (mut parts, body) = request.into_parts();
     let peer = parts
         .extensions
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
-    let auth = match crate::caller::resolve_request(&state, &parts.headers, &parts.method, peer)
-        .await
-    {
-        Ok(auth) if auth.presented => auth,
-        Ok(_) => {
-            return ApiError::new(StatusCode::UNAUTHORIZED, INVALID_TOKEN_DETAIL).into_response();
-        }
-        Err(error) => return error.into_response(),
-    };
+    let auth =
+        match crate::caller::resolve_request(&state, &parts.headers, &parts.method, peer).await {
+            Ok(auth) => auth,
+            Err(error) => return error.into_response(),
+        };
     parts.extensions.insert(auth);
     next.run(Request::from_parts(parts, body)).await
+}
+
+/// Adds `Cache-Control: no-store` to a response that carries no policy of its own.
+///
+/// A handler that already chose a stricter value, such as the static asset
+/// cache, keeps it. Everything the API returns, including errors, is data about
+/// Repo state and must not be stored by a shared cache.
+pub async fn no_store(mut response: Response) -> Response {
+    if !response
+        .headers()
+        .contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 /// Reports to the state that one request has entered the app.
@@ -70,22 +88,6 @@ pub async fn report_arrival(
 ) -> Response {
     state.request_arrived();
     next.run(request).await
-}
-
-/// Whether two byte strings are equal, in time that does not depend on where.
-///
-/// The length is compared first, which is all this check gives away either: a
-/// token of the wrong length is rejected, and the bytes of a token of the right
-/// length are compared without an early exit.
-pub(crate) fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
-    if presented.len() != expected.len() {
-        return false;
-    }
-    let mut difference = 0_u8;
-    for (left, right) in presented.iter().zip(expected) {
-        difference |= left ^ right;
-    }
-    difference == 0
 }
 
 /// The CORS policy every route answers with.
@@ -160,17 +162,8 @@ mod tests {
     use axum::routing::get;
     use tower::ServiceExt as _;
 
-    use super::{constant_time_eq, cors_layer, cors_origins};
+    use super::{cors_layer, cors_origins};
     use crate::settings::Settings;
-
-    #[test]
-    fn the_token_comparison_is_an_exact_match() {
-        assert!(constant_time_eq(b"api-token", b"api-token"));
-        assert!(!constant_time_eq(b"api-token", b"api-tokeN"));
-        assert!(!constant_time_eq(b"api-token ", b"api-token"));
-        assert!(!constant_time_eq(b"", b"api-token"));
-        assert!(constant_time_eq(b"", b""));
-    }
 
     #[test]
     fn an_unusable_cors_origin_is_dropped_and_the_rest_kept() {

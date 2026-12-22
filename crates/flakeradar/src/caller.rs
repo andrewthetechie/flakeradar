@@ -1,9 +1,8 @@
 //! Caller resolution from the session cookie, X-API-Key or Bearer token.
 //!
 //! One resolver turns a request's credentials into a [`Caller`] with its Access
-//! level and Scope. A request with no credential gets the unrestricted Caller
-//! this PR only, from [`Caller::unauthenticated_unrestricted`]. A presented
-//! credential that does not resolve is a 401.
+//! level and Scope, or answers 401. There is no anonymous or shared-token path:
+//! a route that may answer without a Caller is named in [`crate::open`].
 
 // Rust guideline compliant 2026-07-21
 
@@ -20,7 +19,7 @@ use ipnet::IpNet;
 
 use crate::app::AppState;
 use crate::error::ApiError;
-use crate::middleware::{API_KEY_HEADER, INVALID_TOKEN_DETAIL, constant_time_eq};
+use crate::middleware::{API_KEY_HEADER, AUTHENTICATION_REQUIRED};
 use crate::settings::Settings;
 
 /// A resolved Caller with the request facts its Audit entries carry.
@@ -30,8 +29,6 @@ pub struct Auth {
     pub caller: Caller,
     /// The client's IP address, when the socket or a trusted proxy named it.
     pub client_ip: Option<String>,
-    /// Whether a credential was presented at all.
-    pub presented: bool,
     /// Whether the credential was the session cookie.
     pub via_cookie: bool,
 }
@@ -140,12 +137,6 @@ impl Auth {
         if self.caller.is_admin_session() {
             return Ok(());
         }
-        if !self.presented || self.caller.kind == flakeradar_core::auth::CallerKind::Anonymous {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Authentication required",
-            ));
-        }
         self.record_denial(state, action, None, target).await;
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -178,7 +169,7 @@ impl Auth {
 ///
 /// # Errors
 ///
-/// Returns 401 for a presented credential that does not resolve and 403 for a
+/// Returns 401 for a missing or unusable credential and 403 for a
 /// cookie-authenticated write without a matching Origin.
 pub async fn resolve_request(
     state: &AppState,
@@ -202,22 +193,11 @@ pub async fn resolve_request(
     if token_presented {
         let raw = match (&api_key, &authorization) {
             (Some(Ok(value)), _) if !value.is_empty() => value.clone(),
-            (None, Some(Ok(value))) => bearer_token(value).ok_or_else(token_invalid)?,
-            _ => return Err(token_invalid()),
+            (None, Some(Ok(value))) => bearer_token(value).ok_or_else(authentication_required)?,
+            _ => return Err(authentication_required()),
         };
         if raw.is_empty() {
-            return Err(token_invalid());
-        }
-        if constant_time_eq(
-            raw.as_bytes(),
-            state.settings().api_token.expose().as_bytes(),
-        ) {
-            return Ok(Auth {
-                caller: Caller::legacy_token(),
-                client_ip,
-                presented: true,
-                via_cookie: false,
-            });
+            return Err(authentication_required());
         }
         match resolve_token(state.pool(), &raw, now).await {
             Ok(Some(found)) => {
@@ -230,22 +210,21 @@ pub async fn resolve_request(
                         found.secret_id,
                     ),
                     client_ip,
-                    presented: true,
                     via_cookie: false,
                 });
             }
-            Ok(None) => return Err(token_invalid()),
+            Ok(None) => return Err(authentication_required()),
             Err(error) => return Err(internal(&error)),
         }
     }
 
     if let Some(raw) = cookie {
         if raw.is_empty() {
-            return Err(token_invalid());
+            return Err(authentication_required());
         }
         let session = match resolve_session(state.pool(), &raw, now).await {
             Ok(Some(session)) => session,
-            Ok(None) => return Err(token_invalid()),
+            Ok(None) => return Err(authentication_required()),
             Err(error) => return Err(internal(&error)),
         };
         if is_write(method) && !origin_matches(headers, state) {
@@ -262,22 +241,17 @@ pub async fn resolve_request(
                 session.scope,
             ),
             client_ip,
-            presented: true,
             via_cookie: true,
         });
     }
 
-    Ok(Auth {
-        caller: Caller::unauthenticated_unrestricted(),
-        client_ip,
-        presented: false,
-        via_cookie: false,
-    })
+    Err(authentication_required())
 }
 
-/// The 401 every unresolved credential answers.
-fn token_invalid() -> ApiError {
-    ApiError::new(StatusCode::UNAUTHORIZED, INVALID_TOKEN_DETAIL)
+/// The one 401 a missing or invalid credential answers with.
+#[must_use]
+pub fn authentication_required() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, AUTHENTICATION_REQUIRED)
 }
 
 /// The 500 a resolver lookup failure answers.
@@ -454,15 +428,6 @@ mod tests {
             );
         }
         map
-    }
-
-    fn human_admin() -> Auth {
-        Auth {
-            caller: Caller::legacy_token(),
-            client_ip: None,
-            presented: true,
-            via_cookie: false,
-        }
     }
 
     #[test]
@@ -647,7 +612,6 @@ mod tests {
                 Scope::from_repos(["acme/app".to_owned()]).expect("scope"),
             ),
             client_ip: None,
-            presented: true,
             via_cookie: true,
         };
         let write_on_read_scope = Auth {
@@ -659,13 +623,11 @@ mod tests {
                 1,
             ),
             client_ip: None,
-            presented: true,
             via_cookie: false,
         };
         let read_only = Auth {
             caller: Caller::api_token(3, "ci", AccessLevel::Read, Scope::all(), 1),
             client_ip: None,
-            presented: true,
             via_cookie: false,
         };
         write_on_read_scope
@@ -700,14 +662,17 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        read_limited
-            .require_human_write_for(&state, "test.quarantine", None, Some("1"))
-            .await
-            .expect("a User may make a human write");
+        assert_eq!(
+            read_limited
+                .require_human_write_for(&state, "test.quarantine", None, Some("1"))
+                .await
+                .expect_err("a read-only User cannot make a human write")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         let token_human_refusal = Auth {
             caller: Caller::api_token(5, "ci", AccessLevel::Write, Scope::all(), 2),
             client_ip: None,
-            presented: true,
             via_cookie: false,
         };
         assert_eq!(
@@ -718,10 +683,14 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        human_admin()
-            .require_human_write_for(&state, "test.quarantine", None, None)
-            .await
-            .expect("legacy may still make a human write");
+        Auth {
+            caller: Caller::user(6, "root", AccessLevel::Admin, Scope::all()),
+            client_ip: None,
+            via_cookie: true,
+        }
+        .require_human_write_for(&state, "test.quarantine", None, None)
+        .await
+        .expect("an admin User may make a human write");
         read_only
             .require_all_repos_for(&state, "read.metrics")
             .await
@@ -742,38 +711,9 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        let anonymous = Auth {
-            caller: Caller::unauthenticated_unrestricted(),
-            client_ip: None,
-            presented: false,
-            via_cookie: false,
-        };
-        assert_eq!(
-            anonymous
-                .require_admin_session_for(&state, "user.create", None)
-                .await
-                .expect_err("missing")
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let anonymous_presented = Auth {
-            caller: Caller::unauthenticated_unrestricted(),
-            client_ip: None,
-            presented: true,
-            via_cookie: false,
-        };
-        assert_eq!(
-            anonymous_presented
-                .require_admin_session_for(&state, "user.create", None)
-                .await
-                .expect_err("anonymous")
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
         let admin = Auth {
             caller: Caller::user(4, "root", AccessLevel::Admin, Scope::all()),
             client_ip: None,
-            presented: true,
             via_cookie: true,
         };
         admin

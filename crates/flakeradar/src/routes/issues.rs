@@ -7,9 +7,9 @@
 // Rust guideline compliant 2026-07-21
 
 use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::routing::put;
-use axum::{Router, middleware};
 use flakeradar_core::dto::lax_bool;
 use flakeradar_core::{dto::IssueLinkIn, dto::JobOut, dto::TestOut, model::EntityKind};
 use flakeradar_db::issue_links::{self, LinkedOut};
@@ -20,19 +20,16 @@ use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiResult, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate};
-use crate::middleware::require_token;
 use crate::routes::{JobPath, TestPath};
 
 /// The two Issue link routes of a Test or a Job.
-pub fn router(state: AppState) -> Router<AppState> {
-    let token = middleware::from_fn_with_state(state, require_token);
+pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/api/tests/{test_id}/issue",
             put(link_test).delete(unlink_test),
         )
         .route("/api/jobs/{job_id}/issue", put(link_job).delete(unlink_job))
-        .layer(token)
 }
 
 /// The query parameter the link routes take.
@@ -60,7 +57,7 @@ impl Validate for LinkQuery {
     path = "/api/tests/{test_id}/issue",
     tag = "issues",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("test_id" = i64, Path, description = "The Test's id"),
         ("replace" = Option<bool>, Query, description = "Replace a different linked issue")
     ),
@@ -71,6 +68,8 @@ impl Validate for LinkQuery {
         (status = 409, description = "Test already links another issue"),
         (status = 422, description = "The number or url breaks a link rule")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn link_test(
     State(state): State<AppState>,
@@ -133,12 +132,14 @@ async fn write_link(
     path = "/api/tests/{test_id}/issue",
     tag = "issues",
     params((
-        "x-api-key" = Option<String>, Header, description = "The shared token this instance requires"
+        "x-api-key" = Option<String>, Header, description = "An API token secret"
     ), ("test_id" = i64, Path, description = "The Test's id")),
     responses(
         (status = 200, body = TestOut),
         (status = 404, description = "Test not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn unlink_test(
     State(state): State<AppState>,
@@ -182,7 +183,7 @@ async fn clear_link(
     path = "/api/jobs/{job_id}/issue",
     tag = "issues",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("job_id" = i64, Path, description = "The Job's id"),
         ("replace" = Option<bool>, Query, description = "Replace a different linked issue")
     ),
@@ -193,6 +194,8 @@ async fn clear_link(
         (status = 409, description = "Job already links another issue"),
         (status = 422, description = "Only a GitHub Pipeline's Job can link an issue")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn link_job(
     State(state): State<AppState>,
@@ -223,12 +226,14 @@ pub async fn link_job(
     path = "/api/jobs/{job_id}/issue",
     tag = "issues",
     params((
-        "x-api-key" = Option<String>, Header, description = "The shared token this instance requires"
+        "x-api-key" = Option<String>, Header, description = "An API token secret"
     ), ("job_id" = i64, Path, description = "The Job's id")),
     responses(
         (status = 200, body = JobOut),
         (status = 404, description = "Job not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn unlink_job(
     State(state): State<AppState>,

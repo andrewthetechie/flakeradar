@@ -19,7 +19,9 @@ use super::{
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/tokens", tag = "admin", responses((status = 200, body = ApiTokenListOut)))]
+#[utoipa::path(get, path = "/api/admin/tokens", tag = "admin", responses((status = 200, body = ApiTokenListOut)),
+    security(("session" = []))
+)]
 pub async fn list_tokens(
     State(state): State<AppState>,
     auth: Auth,
@@ -37,7 +39,9 @@ pub async fn list_tokens(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/tokens", tag = "admin", responses((status = 201, body = ApiTokenCreatedOut)))]
+#[utoipa::path(post, path = "/api/admin/tokens", tag = "admin", responses((status = 201, body = ApiTokenCreatedOut)),
+    security(("session" = []))
+)]
 pub async fn create_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -73,7 +77,9 @@ pub async fn create_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")))]
+#[utoipa::path(get, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")),
+    security(("session" = []))
+)]
 pub async fn get_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -91,7 +97,9 @@ pub async fn get_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(patch, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")))]
+#[utoipa::path(patch, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")),
+    security(("session" = []))
+)]
 pub async fn update_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -123,7 +131,9 @@ pub async fn update_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/tokens/{id}/rotate", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenCreatedOut), (status = 404, description = "Token not found")))]
+#[utoipa::path(post, path = "/api/admin/tokens/{id}/rotate", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenCreatedOut), (status = 404, description = "Token not found")),
+    security(("session" = []))
+)]
 pub async fn rotate_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -159,7 +169,9 @@ pub async fn rotate_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/tokens/{id}/revoke", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 204, description = "Revoked")))]
+#[utoipa::path(post, path = "/api/admin/tokens/{id}/revoke", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 204, description = "Revoked")),
+    security(("session" = []))
+)]
 pub async fn revoke_token(
     State(state): State<AppState>,
     auth: Auth,

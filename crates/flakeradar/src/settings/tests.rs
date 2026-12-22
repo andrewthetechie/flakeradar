@@ -10,16 +10,15 @@ use anyhow::Context as _;
 
 use super::LineCounted;
 use super::{
-    DEFAULT_DATABASE_URL, DEFAULT_HOST, DEFAULT_INSECURE_TOKEN, DEFAULT_PORT, DigestSchedule,
-    Secret, Settings, SettingsError, WebhookFormat, assert_secure_token, check_api_token,
-    dotenv_values, environment_values, is_default_token,
+    DEFAULT_DATABASE_URL, DEFAULT_HOST, DEFAULT_PORT, DigestSchedule, REMOVED_VARIABLES, Secret,
+    Settings, SettingsError, WebhookFormat, dotenv_values, environment_values,
+    warn_removed_settings,
 };
 
 /// Every variable `Settings::from_map` reads, without the `FLAKERADAR_`
 /// prefix and in alphabetical order: the one list the fixture and the
 /// documentation tests compare themselves against.
 const VARIABLES: &[&str] = &[
-    "API_TOKEN",
     "AUDIT_RETENTION_DAYS",
     "BROKEN_STREAK",
     "CORS_ORIGINS",
@@ -129,7 +128,6 @@ fn every_setting_defaults_to_the_documented_value() {
     // `every_setting_is_documented` only checks that both documents name every
     // variable, and it is the only test that reads either file.
     let settings = Settings::default();
-    assert_eq!(settings.api_token.expose(), DEFAULT_INSECURE_TOKEN);
     assert_eq!(settings.database_url.expose(), DEFAULT_DATABASE_URL);
     assert_eq!(settings.score_window, 50);
     assert_eq!(settings.score_decay, 0.85);
@@ -182,7 +180,6 @@ fn assert_web_settings(settings: &Settings) {
 #[test]
 fn every_setting_can_be_set_from_its_variable() {
     let values = map(&[
-        ("FLAKERADAR_API_TOKEN", " token "),
         ("FLAKERADAR_DATABASE_URL", "postgres://u@h/d"),
         ("FLAKERADAR_SCORE_WINDOW", "7"),
         ("FLAKERADAR_SCORE_DECAY", "0.5"),
@@ -234,9 +231,6 @@ fn every_setting_can_be_set_from_its_variable() {
         "the fixture sets every documented variable and nothing else"
     );
     let settings = Settings::from_map(&values).expect("the fixture is valid");
-    // A `str` field keeps the spaces the environment held: the token is a
-    // credential, so nothing rewrites it.
-    assert_eq!(settings.api_token.expose(), " token ");
     assert_eq!(settings.database_url.expose(), "postgres://u@h/d");
     assert_eq!(settings.score_window, 7);
     assert_eq!(settings.score_decay, 0.5);
@@ -579,7 +573,6 @@ fn an_empty_value_is_not_a_default() {
 #[test]
 fn a_secret_never_appears_in_a_debug_line() {
     let settings = Settings::from_map(&map(&[
-        ("FLAKERADAR_API_TOKEN", "super-secret-token"),
         ("FLAKERADAR_GITHUB_TOKEN", "ghp_secret"),
         (
             "FLAKERADAR_WEBHOOK_URLS",
@@ -593,7 +586,6 @@ fn a_secret_never_appears_in_a_debug_line() {
     ]))
     .expect("the fixture is valid");
     let printed = format!("{settings:?}");
-    assert!(!printed.contains("super-secret-token"), "{printed}");
     assert!(!printed.contains("ghp_secret"), "{printed}");
     assert!(!printed.contains("hooks.example.com"), "{printed}");
     assert!(!printed.contains("s3cret-password"), "{printed}");
@@ -633,13 +625,6 @@ fn cors_origins_split_on_commas_without_trimming() {
 }
 
 #[test]
-fn a_real_token_needs_no_opt_in() {
-    check_api_token("a-real-token", None).expect("a real token is allowed");
-    assert!(!is_default_token("a-real-token"));
-    assert!(is_default_token(DEFAULT_INSECURE_TOKEN));
-}
-
-#[test]
 fn a_read_into_an_empty_buffer_answers_zero() {
     let mut lines = LineCounted::new(std::io::Cursor::new(b"A=1\nB=2\n".to_vec()));
     assert_eq!(std::io::Read::read(&mut lines, &mut []).expect("a read"), 0);
@@ -653,49 +638,46 @@ fn a_read_into_an_empty_buffer_answers_zero() {
 }
 
 #[test]
-fn the_default_token_is_allowed_when_explicitly_opted_in() {
-    let logged = captured_log(|| {
-        check_api_token(DEFAULT_INSECURE_TOKEN, Some(" 1 "))
-            .expect("the opt-in allows the default");
-    });
-    // The warning is the only notice an operator gets that the instance is
-    // open to anyone who reaches it.
-    assert!(
-        logged.contains("FLAKERADAR_API_TOKEN is the default 'changeme'"),
-        "the opt-in warns about the default token: {logged}"
-    );
-}
-
-#[test]
-fn the_default_token_is_refused_when_opted_out() {
-    for allow in [Some("0"), Some(""), Some("true"), None] {
-        let error = check_api_token(DEFAULT_INSECURE_TOKEN, allow)
-            .expect_err("the default token is refused");
+fn a_removed_authentication_setting_logs_one_warning_and_never_its_value() {
+    for present in REMOVED_VARIABLES {
+        let values = map(&[(present, "s3cret-token-value")]);
+        let logged = captured_log(|| warn_removed_settings(&values));
+        assert!(logged.contains(present), "{present}: {logged}");
+        assert!(logged.contains("ignored"), "{present}: {logged}");
         assert!(
-            error
-                .to_string()
-                .starts_with("FLAKERADAR_API_TOKEN is still the default")
+            logged.contains("Users and API tokens"),
+            "{present}: {logged}"
+        );
+        assert!(
+            logged.contains("docs/upgrading-to-0.5.md"),
+            "{present}: {logged}"
+        );
+        assert!(
+            !logged.contains("s3cret-token-value"),
+            "{present}: {logged}"
+        );
+        assert_eq!(
+            logged
+                .matches("removed authentication settings are ignored")
+                .count(),
+            1,
+            "one warning: {present}: {logged}"
         );
     }
-}
-
-#[test]
-fn the_start_up_gate_reads_the_settings_token() {
-    let secure = Settings {
-        api_token: Secret::new("a-real-token"),
-        ..Settings::default()
-    };
-    assert_secure_token(&secure, None).expect("a real token is allowed");
-
-    let shipped = Settings::default();
-    assert!(is_default_token(shipped.api_token.expose()));
-    let error = assert_secure_token(&shipped, None).expect_err("the default token is refused");
+    let both = map(&[
+        ("FLAKERADAR_API_TOKEN", "one"),
+        ("FLAKERADAR_ALLOW_INSECURE", "two"),
+    ]);
+    let logged = captured_log(|| warn_removed_settings(&both));
     assert_eq!(
-        error.to_string(),
-        "FLAKERADAR_API_TOKEN is still the default 'changeme'. Set a real token (see \
-         .env.example) or set FLAKERADAR_ALLOW_INSECURE=1 for a throwaway local demo."
+        logged
+            .matches("removed authentication settings are ignored")
+            .count(),
+        1,
+        "both settings make one warning: {logged}"
     );
-    assert_secure_token(&shipped, Some("1")).expect("the opt-in allows the default");
+    let none = map(&[("FLAKERADAR_PORT", "9000")]);
+    assert_eq!(captured_log(|| warn_removed_settings(&none)), "");
 }
 
 #[test]
@@ -749,14 +731,14 @@ fn a_missing_dotenv_file_is_not_an_error() {
 fn from_env_reads_the_checkout_dotenv() {
     let dir = std::env::temp_dir().join(format!("flakeradar-env-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("the directory is created");
-    std::fs::write(dir.join(".env"), "FLAKERADAR_API_TOKEN=a-real-token\n")
+    std::fs::write(dir.join(".env"), "FLAKERADAR_SCORE_WINDOW=7\n")
         .expect("the fixture is written");
     let original = std::env::current_dir().expect("the working directory");
     std::env::set_current_dir(&dir).expect("the working directory changes");
 
     let settings = Settings::from_env().expect("the file alone holds a valid configuration");
 
-    assert_eq!(settings.api_token.expose(), "a-real-token");
+    assert_eq!(settings.score_window, 7);
     std::env::set_current_dir(original).expect("the working directory is restored");
     std::fs::remove_dir_all(&dir).expect("the directory is removed");
 }

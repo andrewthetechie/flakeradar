@@ -19,7 +19,9 @@ use super::{ApiQuery, AppState, AuditQuery, Auth, CsvAuditQuery, RouteResult, ad
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/audit", tag = "admin", responses((status = 200, body = AuditEventListOut)))]
+#[utoipa::path(get, path = "/api/admin/audit", tag = "admin", responses((status = 200, body = AuditEventListOut)),
+    security(("session" = []))
+)]
 pub async fn list_audit(
     State(state): State<AppState>,
     auth: Auth,
@@ -37,7 +39,9 @@ pub async fn list_audit(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/audit/reads", tag = "admin", responses((status = 200, body = AuditReadListOut)))]
+#[utoipa::path(get, path = "/api/admin/audit/reads", tag = "admin", responses((status = 200, body = AuditReadListOut)),
+    security(("session" = []))
+)]
 pub async fn list_audit_reads(
     State(state): State<AppState>,
     auth: Auth,
@@ -55,7 +59,9 @@ pub async fn list_audit_reads(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/audit.csv", tag = "admin", responses((status = 200, body = String, content_type = "text/csv")))]
+#[utoipa::path(get, path = "/api/admin/audit.csv", tag = "admin", responses((status = 200, body = String, content_type = "text/csv")),
+    security(("session" = []))
+)]
 pub async fn export_audit_csv(
     State(state): State<AppState>,
     auth: Auth,

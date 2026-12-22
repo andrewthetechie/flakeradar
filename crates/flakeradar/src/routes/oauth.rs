@@ -101,7 +101,9 @@ impl FromRequestParts<AppState> for Issuer {
 }
 
 /// Protected Resource Metadata (RFC 9728) of the MCP endpoint.
-#[utoipa::path(get, path = "/.well-known/oauth-protected-resource", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/.well-known/oauth-protected-resource", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")),
+    security(())
+)]
 pub(crate) async fn protected_resource(Issuer(issuer): Issuer) -> Json<Value> {
     Json(json!({
         "resource": oauth::resource(&issuer),
@@ -113,7 +115,9 @@ pub(crate) async fn protected_resource(Issuer(issuer): Issuer) -> Json<Value> {
 }
 
 /// Authorization Server Metadata (RFC 8414).
-#[utoipa::path(get, path = "/.well-known/oauth-authorization-server", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/.well-known/oauth-authorization-server", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")),
+    security(())
+)]
 pub(crate) async fn authorization_server(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -212,7 +216,9 @@ struct Registration {
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/register", tag = "oauth", request_body = Object, responses((status = 201, body = Object), (status = 400, description = "Unusable metadata"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "Too many registrations"), (status = 503, description = "No room for another registration yet")))]
+#[utoipa::path(post, path = "/oauth/register", tag = "oauth", request_body = Object, responses((status = 201, body = Object), (status = 400, description = "Unusable metadata"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "Too many registrations"), (status = 503, description = "No room for another registration yet")),
+    security(())
+)]
 pub(crate) async fn register(
     _issuer: Issuer,
     State(state): State<AppState>,
@@ -432,7 +438,9 @@ async fn issue_tokens(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/token", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, body = Object), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "The grant refreshed too often")))]
+#[utoipa::path(post, path = "/oauth/token", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, body = Object), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "The grant refreshed too often")),
+    security(())
+)]
 pub(crate) async fn token(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -477,7 +485,9 @@ pub(crate) async fn token(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/revoke", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, description = "Revoked, or nothing to revoke"), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(post, path = "/oauth/revoke", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, description = "Revoked, or nothing to revoke"), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off")),
+    security(())
+)]
 pub(crate) async fn revoke(
     _issuer: Issuer,
     State(state): State<AppState>,
@@ -524,9 +534,6 @@ impl FromRequestParts<AppState> for Session {
             .await
             .map_err(IntoResponse::into_response)?;
         let signed_out = || refuse(StatusCode::UNAUTHORIZED, "Authentication required");
-        if !auth.presented {
-            return Err(signed_out());
-        }
         let Some(user_id) = auth
             .caller
             .id
@@ -591,7 +598,9 @@ async fn find_client(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(get, path = "/api/oauth/authorize", tag = "oauth", params(("client_id" = String, Query), ("redirect_uri" = String, Query), ("response_type" = String, Query), ("code_challenge" = String, Query), ("code_challenge_method" = String, Query), ("state" = Option<String>, Query), ("scope" = Option<String>, Query), ("resource" = Option<String>, Query)), responses((status = 200, body = AuthorizeOut), (status = 400, description = "The request is shown, never redirected"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/api/oauth/authorize", tag = "oauth", params(("client_id" = String, Query), ("redirect_uri" = String, Query), ("response_type" = String, Query), ("code_challenge" = String, Query), ("code_challenge_method" = String, Query), ("state" = Option<String>, Query), ("scope" = Option<String>, Query), ("resource" = Option<String>, Query)), responses((status = 200, body = AuthorizeOut), (status = 400, description = "The request is shown, never redirected"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn authorize(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -699,7 +708,9 @@ pub(crate) struct DecisionBody {
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/api/oauth/authorize", tag = "oauth", request_body = Object, responses((status = 200, body = DecisionOut), (status = 400, description = "The request is spent, expired or another session's"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(post, path = "/api/oauth/authorize", tag = "oauth", request_body = Object, responses((status = 200, body = DecisionOut), (status = 400, description = "The request is spent, expired or another session's"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn decide(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -743,7 +754,9 @@ pub(crate) async fn decide(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(get, path = "/api/account/mcp-clients", tag = "account", responses((status = 200, body = McpClientListOut), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/api/account/mcp-clients", tag = "account", responses((status = 200, body = McpClientListOut), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn mcp_clients(
     _issuer: Issuer,
     State(state): State<AppState>,
@@ -780,7 +793,9 @@ impl Validate for GrantPath {
 /// # Errors
 ///
 /// Answers 404 for a client that is not the User's, or a database failure.
-#[utoipa::path(delete, path = "/api/account/mcp-clients/{id}", tag = "account", params(("id" = i64, Path, description = "The client's id")), responses((status = 204, description = "Disconnected"), (status = 401, description = "No User session"), (status = 404, description = "No such client, or MCP sign-in is off")))]
+#[utoipa::path(delete, path = "/api/account/mcp-clients/{id}", tag = "account", params(("id" = i64, Path, description = "The client's id")), responses((status = 204, description = "Disconnected"), (status = 401, description = "No User session"), (status = 404, description = "No such client, or MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn disconnect(
     _issuer: Issuer,
     State(state): State<AppState>,

@@ -1,10 +1,9 @@
 //! FlakeRadar entry point.
 //!
-//! The binary reads its command line and its settings, refuses the shipped
-//! default token, and either serves until it is interrupted or answers one
-//! `healthcheck`. Everything it runs lives in the `flakeradar` library, so the
-//! suite proves the path a deployment takes and only the process edge is left
-//! here.
+//! The binary reads its command line and its settings, and either serves until it
+//! is interrupted or answers one `healthcheck`. Everything it runs lives in the
+//! `flakeradar` library, so the suite proves the path a deployment takes and only
+//! the process edge is left here.
 
 // Rust guideline compliant 2026-07-21
 
@@ -21,9 +20,7 @@ use flakeradar::{
     },
     init_tracing,
     server::Server,
-    settings::ALLOW_INSECURE_VARIABLE,
     settings::Settings,
-    settings::assert_secure_token,
 };
 
 /// The allocator musl builds run with.
@@ -61,15 +58,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the settings, gates the token and serves until interrupted.
-///
-/// The token gate runs before the database is touched, so an instance left on
-/// the shipped default never opens a pool.
+/// Reads the settings and serves until interrupted.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn serve() -> anyhow::Result<()> {
     let settings = Settings::from_env().context("reading the settings")?;
-    let allow_insecure = std::env::var(ALLOW_INSECURE_VARIABLE).ok();
-    assert_secure_token(&settings, allow_insecure.as_deref())?;
     runtime()?.block_on(async move {
         let server = Server::start(settings).await?;
         server.serve(shutdown_signal()).await
@@ -79,8 +71,8 @@ fn serve() -> anyhow::Result<()> {
 /// Reads the settings and polls `/api/health` once.
 ///
 /// It loads the settings the way the server does, so the probe follows the same
-/// `FLAKERADAR_PORT`, but it neither checks the token nor touches the database:
-/// a container must be able to tell whether its process serves without a working
+/// `FLAKERADAR_PORT`, but it neither touches the database nor authenticates: a
+/// container must be able to tell whether its process serves without a working
 /// database, and `/api/health` answers before the pool is ready.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn health_check() -> anyhow::Result<()> {

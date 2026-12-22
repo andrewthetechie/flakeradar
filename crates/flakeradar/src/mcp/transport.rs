@@ -40,6 +40,12 @@ const MCP_BARE_PATH: &str = "/mcp";
 /// The shared transport type the router builds once.
 type Transport = Arc<StreamableHttpService<McpServer, NeverSessionManager>>;
 
+/// Whether `path` is the MCP endpoint the transport authenticates itself.
+#[must_use]
+pub(crate) fn owns_path(path: &str) -> bool {
+    path == MCP_BARE_PATH || path == MCP_PATH
+}
+
 tokio::task_local! {
     /// The resolved Caller and client IP for the request the transport serves.
     static CURRENT_CALLER: (Caller, Option<String>);
@@ -53,12 +59,14 @@ pub fn router(state: AppState) -> Router<AppState> {
     let clock = Arc::clone(state.clock());
     let service: Transport = Arc::new(StreamableHttpService::new(
         move || {
-            let (caller, client_ip) = CURRENT_CALLER
-                .try_with(Clone::clone)
-                .unwrap_or_else(|_| (Caller::unauthenticated_unrestricted(), None));
-            Ok(McpServer::new(pool.clone(), Arc::clone(&settings))
-                .with_clock(Arc::clone(&clock))
-                .with_caller(caller, client_ip))
+            let (caller, client_ip) =
+                CURRENT_CALLER.try_with(Clone::clone).map_err(|_missing| {
+                    std::io::Error::other("MCP request arrived without a resolved Caller")
+                })?;
+            Ok(
+                McpServer::new(pool.clone(), Arc::clone(&settings), caller, client_ip)
+                    .with_clock(Arc::clone(&clock)),
+            )
         },
         Arc::new(NeverSessionManager::default()),
         server_config(),
@@ -83,10 +91,17 @@ fn server_config() -> StreamableHttpServerConfig {
         .disable_allowed_hosts()
 }
 
-/// Sends `POST /mcp` to `POST /mcp/` with a 307, so a client that drops the
-/// trailing slash still reaches the transport.
-async fn redirect_to_mcp_path() -> Response {
-    axum::response::Redirect::temporary(MCP_PATH).into_response()
+/// Sends an authenticated `POST /mcp` to `POST /mcp/` with a 307.
+///
+/// The redirect is not an anonymous path: a client that dropped the trailing
+/// slash still needs a valid OAuth access token, and the refusal keeps the
+/// protocol's challenge.
+async fn redirect_to_mcp_path(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let client_ip = client_ip(None, &headers, state.settings().trusted_proxy_nets());
+    match authenticate(&state, &headers, client_ip.as_deref()).await {
+        Ok(_) => axum::response::Redirect::temporary(MCP_PATH).into_response(),
+        Err(response) => *response,
+    }
 }
 
 /// Resolves the Caller and runs one MCP request through the shared transport.

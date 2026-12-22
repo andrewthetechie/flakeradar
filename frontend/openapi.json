@@ -2981,6 +2981,25 @@
         ],
         "type": "object"
       }
+    },
+    "securitySchemes": {
+      "api_token": {
+        "description": "An API token secret",
+        "in": "header",
+        "name": "X-API-Key",
+        "type": "apiKey"
+      },
+      "bearer": {
+        "bearerFormat": "API token or OAuth access token",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "session": {
+        "description": "A User session cookie (__Host- prefixed when PUBLIC_URL is https)",
+        "in": "cookie",
+        "name": "flakeradar_session",
+        "type": "apiKey"
+      }
     }
   },
   "info": {
@@ -3011,6 +3030,9 @@
             "description": "MCP sign-in is off"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Authorization Server Metadata (RFC 8414).",
         "tags": [
           "oauth"
@@ -3034,6 +3056,9 @@
             "description": "MCP sign-in is off"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Protected Resource Metadata (RFC 9728) of the MCP endpoint.",
         "tags": [
           "oauth"
@@ -3055,6 +3080,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Lists the User's own logins and MCP connections.",
         "tags": [
           "account"
@@ -3082,6 +3112,11 @@
             "description": "MCP sign-in is off"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "The User's connected MCP clients.",
         "tags": [
           "account"
@@ -3115,6 +3150,11 @@
             "description": "No such client, or MCP sign-in is off"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Disconnects one of the User's MCP clients.",
         "tags": [
           "account"
@@ -3133,6 +3173,11 @@
             "description": "The current password is wrong"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Changes the User's password and ends their other sessions.",
         "tags": [
           "account"
@@ -3154,6 +3199,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Lists the User's live sessions.",
         "tags": [
           "account"
@@ -3184,6 +3234,11 @@
             "description": "Session not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Ends one of the User's sessions.",
         "tags": [
           "account"
@@ -3211,6 +3266,11 @@
             "description": "No enrollment under way"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Turns 2FA on once the User's app shows a right code.",
         "tags": [
           "account"
@@ -3229,6 +3289,11 @@
             "description": "The current password is wrong"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Turns the User's own 2FA off.",
         "tags": [
           "account"
@@ -3253,6 +3318,11 @@
             "description": "2FA is not available or already on"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Begins a 2FA enrollment with a new secret.",
         "tags": [
           "account"
@@ -3274,6 +3344,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Lists Audit entries.",
         "tags": [
           "admin"
@@ -3295,6 +3370,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Exports Audit entries as CSV with spreadsheet formula cells escaped.",
         "tags": [
           "admin"
@@ -3316,6 +3396,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Lists daily read counts.",
         "tags": [
           "admin"
@@ -3337,6 +3422,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Lists API tokens.",
         "tags": [
           "admin"
@@ -3356,6 +3446,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Creates an API token and returns its secret once.",
         "tags": [
           "admin"
@@ -3392,6 +3487,11 @@
             "description": "Token not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Reads one API token.",
         "tags": [
           "admin"
@@ -3426,6 +3526,11 @@
             "description": "Token not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Updates an API token.",
         "tags": [
           "admin"
@@ -3453,6 +3558,11 @@
             "description": "Revoked"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Revokes an API token.",
         "tags": [
           "admin"
@@ -3489,6 +3599,11 @@
             "description": "Token not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Rotates an API token and returns the new secret once.",
         "tags": [
           "admin"
@@ -3510,6 +3625,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Lists Users.",
         "tags": [
           "admin"
@@ -3532,6 +3652,11 @@
             "description": "Username exists"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Creates a User.",
         "tags": [
           "admin"
@@ -3562,6 +3687,11 @@
             "description": "Last active admin"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Deletes a User.",
         "tags": [
           "admin"
@@ -3596,6 +3726,11 @@
             "description": "User not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Reads one User.",
         "tags": [
           "admin"
@@ -3633,6 +3768,11 @@
             "description": "Last active admin"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Updates a User.",
         "tags": [
           "admin"
@@ -3669,6 +3809,11 @@
             "description": "Last active admin"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Disables a User.",
         "tags": [
           "admin"
@@ -3702,6 +3847,11 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Enables a User.",
         "tags": [
           "admin"
@@ -3729,6 +3879,11 @@
             "description": "Password reset"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Resets a User's password.",
         "tags": [
           "admin"
@@ -3756,6 +3911,11 @@
             "description": "Second factor cleared"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Clears a User's second factor.",
         "tags": [
           "admin"
@@ -3784,6 +3944,9 @@
             "description": "The server is busy"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "A new proof-of-work challenge.",
         "tags": [
           "auth"
@@ -3817,6 +3980,9 @@
             "description": "Too many attempts"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Checks a username and password.",
         "tags": [
           "auth"
@@ -3850,6 +4016,9 @@
             "description": "Too many attempts"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Exchanges a login ticket and a code for a session.",
         "tags": [
           "auth"
@@ -3865,6 +4034,9 @@
             "description": "Signed out"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Ends the session the cookie names.",
         "tags": [
           "auth"
@@ -3886,6 +4058,9 @@
             }
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Says who is signed in and what this instance offers.",
         "tags": [
           "auth"
@@ -3940,6 +4115,17 @@
             "description": "Repo, CI run or CI run attempt not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The failing Tests and failed Jobs of one CI run attempt.",
         "tags": [
           "reads"
@@ -3960,6 +4146,9 @@
             }
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Answers that the process is up.",
         "tags": [
           "ops"
@@ -3984,6 +4173,9 @@
             "description": "The database does not answer"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Answers whether the database is reachable and what the Report queue holds.",
         "tags": [
           "ops"
@@ -3996,7 +4188,7 @@
         "operationId": "ingest",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4129,6 +4321,17 @@
             "description": "An unusable name, or a body that is not JUnit XML"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Accepts a JUnit XML report as a multipart upload or a raw body.",
         "tags": [
           "reports"
@@ -4141,7 +4344,7 @@
         "operationId": "ingest_pipeline",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4177,6 +4380,17 @@
             "description": "The payload breaks one of its rules"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Accepts one attempt of one Pipeline run as a JSON report.",
         "tags": [
           "reports"
@@ -4293,6 +4507,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The Jobs leaderboard.",
         "tags": [
           "reads"
@@ -4325,6 +4550,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The Jobs dashboard's headline counts.",
         "tags": [
           "reads"
@@ -4374,6 +4610,17 @@
             "description": "A reason over 500 characters or a day count outside 1-30 days"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Stores a human's acknowledgement decision for one Job.",
         "tags": [
           "reads"
@@ -4420,6 +4667,17 @@
             "description": "Job not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "One Job's detail page.",
         "tags": [
           "reads"
@@ -4432,7 +4690,7 @@
         "operationId": "unlink_job",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4468,6 +4726,17 @@
             "description": "Job not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Removes a Job's Issue link.",
         "tags": [
           "issues"
@@ -4478,7 +4747,7 @@
         "operationId": "link_job",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4539,6 +4808,17 @@
             "description": "Only a GitHub Pipeline's Job can link an issue"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Links a GitHub issue to a Job.",
         "tags": [
           "issues"
@@ -4635,6 +4915,11 @@
             "description": "MCP sign-in is off"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "What the approval page shows for an authorization request.",
         "tags": [
           "oauth"
@@ -4673,6 +4958,11 @@
             "description": "MCP sign-in is off"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Approves or denies an authorization request, once.",
         "tags": [
           "oauth"
@@ -4685,7 +4975,7 @@
         "operationId": "quarantine",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4729,6 +5019,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "For test runners: the Tests to skip in one Repo and Project.",
         "tags": [
           "reads"
@@ -4774,6 +5075,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The Report queue, newest first.",
         "tags": [
           "reports"
@@ -4795,6 +5107,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "How many Reports are pending and how many failed.",
         "tags": [
           "reports"
@@ -4807,7 +5130,7 @@
         "operationId": "delete_report",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4840,6 +5163,17 @@
             "description": "Only failed reports can be deleted"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Dismisses a failed Report by deleting it.",
         "tags": [
           "reports"
@@ -4874,6 +5208,17 @@
             "description": "Report not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "One Report, by its id.",
         "tags": [
           "reports"
@@ -4886,7 +5231,7 @@
         "operationId": "retry_report",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -4925,6 +5270,17 @@
             "description": "Only failed reports can be retried"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Puts a failed Report back in the queue with a fresh automatic-retry budget.",
         "tags": [
           "reports"
@@ -4949,6 +5305,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Every Repo with its Projects.",
         "tags": [
           "reads"
@@ -4961,7 +5328,7 @@
         "operationId": "delete_repo",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -5008,6 +5375,11 @@
             "description": "The delete raced the report processor; retry"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Deletes a Repo and, by cascade, everything in it.",
         "tags": [
           "admin"
@@ -5020,7 +5392,7 @@
         "operationId": "delete_project",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -5076,6 +5448,11 @@
             "description": "The delete raced the report processor; retry"
           }
         },
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "summary": "Deletes one Project of a Repo and, by cascade, its Tests, Runs and Reports.",
         "tags": [
           "admin"
@@ -5117,6 +5494,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The dashboard's headline counts.",
         "tags": [
           "reads"
@@ -5278,6 +5666,17 @@
             }
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The Tests leaderboard.",
         "tags": [
           "reads"
@@ -5327,6 +5726,17 @@
             "description": "A reason over 500 characters or a day count outside 1-30 days"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Stores a human's acknowledgement decision for one Test.",
         "tags": [
           "reads"
@@ -5373,6 +5783,17 @@
             "description": "Test not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "One Test's detail page.",
         "tags": [
           "reads"
@@ -5385,7 +5806,7 @@
         "operationId": "unlink_test",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -5421,6 +5842,17 @@
             "description": "Test not found"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Removes a Test's Issue link.",
         "tags": [
           "issues"
@@ -5431,7 +5863,7 @@
         "operationId": "link_test",
         "parameters": [
           {
-            "description": "The shared token this instance requires",
+            "description": "An API token secret",
             "in": "header",
             "name": "x-api-key",
             "required": false,
@@ -5492,6 +5924,17 @@
             "description": "The number or url breaks a link rule"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Links a GitHub issue to a Test.",
         "tags": [
           "issues"
@@ -5541,6 +5984,17 @@
             "description": "A reason over 500 characters or an expiry outside 1-365 days"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "Stores a human's quarantine decision for one Test.",
         "tags": [
           "reads"
@@ -5565,6 +6019,17 @@
             "description": "The database does not answer"
           }
         },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "api_token": []
+          },
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The Prometheus scrape.",
         "tags": [
           "ops"
@@ -5608,6 +6073,9 @@
             "description": "No room for another registration yet"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Registers a public client.",
         "tags": [
           "oauth"
@@ -5639,6 +6107,9 @@
             "description": "MCP sign-in is off"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Revokes a token (RFC 7009).",
         "tags": [
           "oauth"
@@ -5679,6 +6150,9 @@
             "description": "The grant refreshed too often"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Exchanges a code or a refresh token.",
         "tags": [
           "oauth"
