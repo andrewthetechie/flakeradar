@@ -356,9 +356,6 @@ jobs:
     name: Report action (fixtures)
     needs: binary
     runs-on: ubuntu-26.04
-    env:
-      FLAKERADAR_ALLOW_INSECURE: "1"
-      FLAKERADAR_API_TOKEN: flakeradar-test-token
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -374,14 +371,20 @@ jobs:
           name: flakeradar-linux-x86_64
           path: ${{ runner.temp }}/bin
 
-      - name: Start FlakeRadar
+      - name: Start FlakeRadar and bootstrap authentication
+        # The install starts without any shared token (PR 4 removed it); the
+        # bootstrap creates the first admin, signs in, answers the forced
+        # password change and mints the one API token these steps use. The
+        # secret is masked so it cannot leak into the job log, and left in
+        # $GITHUB_ENV for the steps below. The server keeps running.
         run: |
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
-          "$RUNNER_TEMP/bin/flakeradar" >/tmp/flakeradar.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:8000/api/health/ready >/dev/null 2>&1 && break
-            sleep 1
-          done
+          secret=$(scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
+            --binary "$RUNNER_TEMP/bin/flakeradar" \
+            --database-url "$FLAKERADAR_DATABASE_URL" \
+            --token-name ci --access write)
+          echo "::add-mask::$secret"
+          echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
           curl -fsS http://127.0.0.1:8000/api/health/ready
 
       - name: Run the report action on both fixtures
@@ -389,7 +392,7 @@ jobs:
         uses: ./actions/report
         with:
           url: http://127.0.0.1:8000
-          token: flakeradar-test-token
+          token: ${{ env.FR_TOKEN_SECRET }}
           project: fixtures
           files: |
             actions/report/test/fixture-alpha.xml
@@ -406,7 +409,7 @@ jobs:
           IFS=, read -r first second <<< "$ids"
           for id in "$first" "$second"; do
             for i in $(seq 1 60); do
-              body=$(curl -fsS -H "X-API-Key: $FLAKERADAR_API_TOKEN" \
+              body=$(curl -fsS -H "X-API-Key: $FR_TOKEN_SECRET" \
                 "http://127.0.0.1:8000/api/reports/$id")
               status=$(printf '%s' "$body" | jq -r .status)
               [ "$status" = "pending" ] || break
@@ -432,7 +435,7 @@ jobs:
         run: |
           set +e
           FR_URL=http://127.0.0.1:8000 \
-          FR_TOKEN="$FLAKERADAR_API_TOKEN" \
+          FR_TOKEN="$FR_TOKEN_SECRET" \
           FR_PROJECT=fixtures \
           FR_FILES='actions/report/test/no-such-fixture-*.xml' \
             bash actions/report/report.sh >/tmp/no-match.log 2>&1
@@ -456,7 +459,7 @@ jobs:
             echo "::error::a pattern that matches nothing reported report_ids='$ids'"
             exit 1
           fi
-          after=$(curl -fsS -H "X-API-Key: $FLAKERADAR_API_TOKEN" \
+          after=$(curl -fsS -H "X-API-Key: $FR_TOKEN_SECRET" \
             "http://127.0.0.1:8000/api/reports?limit=200" | jq 'length')
           if [ "$after" -ne 2 ]; then
             echo "::error::expected the two fixture Reports and nothing else, got $after"
@@ -475,9 +478,6 @@ jobs:
     name: Summary action (fixture)
     needs: binary
     runs-on: ubuntu-26.04
-    env:
-      FLAKERADAR_ALLOW_INSECURE: "1"
-      FLAKERADAR_API_TOKEN: flakeradar-test-token
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -493,14 +493,20 @@ jobs:
           name: flakeradar-linux-x86_64
           path: ${{ runner.temp }}/bin
 
-      - name: Start FlakeRadar
+      - name: Start FlakeRadar and bootstrap authentication
+        # The install starts without any shared token (PR 4 removed it); the
+        # bootstrap creates the first admin, signs in, answers the forced
+        # password change and mints the one API token these steps use. The
+        # secret is masked so it cannot leak into the job log, and left in
+        # $GITHUB_ENV for the steps below. The server keeps running.
         run: |
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
-          "$RUNNER_TEMP/bin/flakeradar" >/tmp/flakeradar.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:8000/api/health/ready >/dev/null 2>&1 && break
-            sleep 1
-          done
+          secret=$(scripts/bootstrap-auth.sh --base-url http://127.0.0.1:8000 \
+            --binary "$RUNNER_TEMP/bin/flakeradar" \
+            --database-url "$FLAKERADAR_DATABASE_URL" \
+            --token-name ci --access write)
+          echo "::add-mask::$secret"
+          echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
           curl -fsS http://127.0.0.1:8000/api/health/ready
 
       # Three commits, each with a pass and a fail for the same Test: this is
@@ -518,7 +524,7 @@ jobs:
           FR_ATTEMPT: "1"
         with:
           url: http://127.0.0.1:8000
-          token: flakeradar-test-token
+          token: ${{ env.FR_TOKEN_SECRET }}
           project: summary
           files: |
             actions/summary/test/fixture-known-flaky-pass.xml
@@ -533,7 +539,7 @@ jobs:
           FR_ATTEMPT: "1"
         with:
           url: http://127.0.0.1:8000
-          token: flakeradar-test-token
+          token: ${{ env.FR_TOKEN_SECRET }}
           project: summary
           files: |
             actions/summary/test/fixture-known-flaky-pass.xml
@@ -548,7 +554,7 @@ jobs:
           FR_ATTEMPT: "1"
         with:
           url: http://127.0.0.1:8000
-          token: flakeradar-test-token
+          token: ${{ env.FR_TOKEN_SECRET }}
           project: summary
           files: |
             actions/summary/test/fixture-known-flaky-pass.xml
@@ -565,7 +571,7 @@ jobs:
           FR_ATTEMPT: "1"
         with:
           url: http://127.0.0.1:8000
-          token: flakeradar-test-token
+          token: ${{ env.FR_TOKEN_SECRET }}
           project: summary
           files: actions/summary/test/fixture-run-failures.xml
 
@@ -573,7 +579,7 @@ jobs:
         uses: ./actions/summary
         with:
           url: http://127.0.0.1:8000
-          token: flakeradar-test-token
+          token: ${{ env.FR_TOKEN_SECRET }}
           repo: andrewthetechie/flakeradar
           ci_run_id: "12345"
           ci_run_attempt: "1"
@@ -602,8 +608,6 @@ jobs:
     needs: binary
     runs-on: ubuntu-26.04
     env:
-      FLAKERADAR_ALLOW_INSECURE: "1"
-      FLAKERADAR_API_TOKEN: flakeradar-test-token
       FLAKERADAR_URL: http://127.0.0.1:8000
     steps:
       - name: Checkout
@@ -631,14 +635,15 @@ jobs:
           name: flakeradar-linux-x86_64
           path: ${{ runner.temp }}/bin
 
-      - name: Start FlakeRadar
+      - name: Start FlakeRadar and bootstrap authentication
         run: |
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
-          "$RUNNER_TEMP/bin/flakeradar" >/tmp/flakeradar.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf "$FLAKERADAR_URL/api/health/ready" >/dev/null 2>&1 && break
-            sleep 1
-          done
+          secret=$(scripts/bootstrap-auth.sh --base-url "$FLAKERADAR_URL" \
+            --binary "$RUNNER_TEMP/bin/flakeradar" \
+            --database-url "$FLAKERADAR_DATABASE_URL" \
+            --token-name ci --access write)
+          echo "::add-mask::$secret"
+          echo "FR_TOKEN_SECRET=$secret" >> "$GITHUB_ENV"
           curl -fsS "$FLAKERADAR_URL/api/health/ready"
 
       - name: The GitLab reporter's payload is accepted by the real endpoint
@@ -648,7 +653,7 @@ jobs:
         # that nothing was skipped, as well as the exit status.
         run: |
           set +e
-          output=$(FLAKERADAR_TOKEN="$FLAKERADAR_API_TOKEN" \
+          output=$(FLAKERADAR_TOKEN="$FR_TOKEN_SECRET" \
             python -m pytest samples/gitlab/test_report_pipeline.py -q -rs 2>&1)
           status=$?
           set -e
@@ -671,8 +676,8 @@ jobs:
 
       - name: The demo history is visible through the read APIs
         run: |
-          python samples/simulate_ci.py "$FLAKERADAR_URL" "$FLAKERADAR_API_TOKEN"
-          key=(-H "X-API-Key: $FLAKERADAR_API_TOKEN")
+          python samples/simulate_ci.py "$FLAKERADAR_URL" "$FR_TOKEN_SECRET"
+          key=(-H "X-API-Key: $FR_TOKEN_SECRET")
           tests=$(curl -fsS "${key[@]}" "$FLAKERADAR_URL/api/tests?repo=demo%2Fshop&include_stable=true")
           jobs=$(curl -fsS "${key[@]}" "$FLAKERADAR_URL/api/jobs?repo=demo%2Fshop&include_stable=true")
           [ "$(printf '%s' "$tests" | jq -r .total)" -eq 10 ] || { echo "::error::expected 10 demo Tests: $tests"; exit 1; }
@@ -685,7 +690,39 @@ jobs:
             || { echo "::error::the demo Jobs carry no flaky row: $jobs"; exit 1; }
           echo "::notice::The demo history is visible: 10 Tests and 4 Jobs in demo/shop."
 
-  # Paths the five-target matrix depends on. The matrix is the slowest thing CI
+  # scripts/bootstrap-auth.sh is the one credential path CI and demos share,
+  # so its contract stub test runs on every push: bash, curl, jq and python3
+  # are all preinstalled on the runner.
+  bootstrap-auth-script:
+    name: Bootstrap script (contract stub)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+          fi
+          shellcheck --version
+
+      - name: Shellcheck the shell scripts
+        run: |
+          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh
+          shellcheck actions/report/report.sh actions/summary/summary.sh
+          shellcheck samples/quarantine/nextest/quarantine-filter.sh samples/quarantine/go/quarantine-skip.sh
+
+      - name: actionlint
+        run: |
+          # actionlint when the runner carries it; the workflow itself is
+          # exercised by the jobs below either way.
+          if command -v actionlint >/dev/null 2>&1; then actionlint; else echo "actionlint not installed; skipped"; fi
+
+      - name: Run the contract stub test
+        run: scripts/bootstrap-auth.test.sh
+
+  # Paths the five-target matrix depends on. The matrix is the slowest thing CI The matrix is the slowest thing CI
   # runs, so a PR that touches none of these does not pay for it; every push to
   # main builds it regardless (see the `if` on the matrix).
   changes:
