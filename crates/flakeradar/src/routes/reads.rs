@@ -679,14 +679,14 @@ pub async fn quarantine_test(
         &state,
         "test.quarantine",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     auth.require_write_level_for(
         &state,
         "test.quarantine",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     let decision = decision::decision(body);
@@ -747,14 +747,14 @@ pub async fn acknowledge_test(
         &state,
         "test.acknowledge",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     auth.require_write_level_for(
         &state,
         "test.acknowledge",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     write_acknowledge(
@@ -1032,14 +1032,14 @@ pub async fn acknowledge_job(
         &state,
         "job.acknowledge",
         None,
-        Some(&path.job_id.to_string()),
+        Some(&format!("job:{}", path.job_id)),
     )
     .await?;
     auth.require_write_level_for(
         &state,
         "job.acknowledge",
         None,
-        Some(&path.job_id.to_string()),
+        Some(&format!("job:{}", path.job_id)),
     )
     .await?;
     write_acknowledge(

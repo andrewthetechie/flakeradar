@@ -174,7 +174,7 @@ async fn reads_are_counted_under_the_stored_repo_name() {
 }
 
 #[tokio::test]
-async fn a_refused_mcp_write_names_the_repo_and_the_target() {
+async fn a_refused_mcp_write_skips_the_repo_lookup_and_names_the_target() {
     let db = TestDb::new().await.expect("a test database");
     let project = make_project().repo("acme/app").create(&db).await;
     let test = make_test_case(&project).create(&db).await;
@@ -193,7 +193,7 @@ async fn a_refused_mcp_write_names_the_repo_and_the_target() {
 
     let entry = format!(
         "audit_events WHERE action = 'issue.link' AND outcome = 'denied' \
-         AND repo = 'acme/app' AND target = '{}'",
+         AND repo IS NULL AND target = 'test:{}'",
         test.id
     );
     assert_eq!(count(&db, &entry).await, 1);

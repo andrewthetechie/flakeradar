@@ -9,10 +9,15 @@
 //! Denied reads and writes by id hand their Repo lookup and entry to a bounded
 //! background path. A full path drops the work and counts it as suppressed, so a
 //! response neither waits on the Audit log nor exposes whether an id exists.
+//!
+//! Each key performs at most 33 lookups in a window: the running lookup plus at
+//! most 32 queued targets. A stream of missing ids therefore cannot become one
+//! lookup per request. A failed window write releases the key for its next
+//! refusal, and a failed count flush keeps the counts for the next try.
 
 // Rust guideline compliant 2026-07-21
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -22,6 +27,8 @@ use flakeradar_db::DbError;
 use flakeradar_db::audit::{self, AuditRecord, Target};
 use sea_orm::DatabaseConnection;
 use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::app::AppState;
 
@@ -50,11 +57,33 @@ const OTHER_SOURCES: &str = "other";
 /// rest share one entry.
 const NETWORK_SOURCES: usize = 8;
 
+/// Repo names one Caller, action and reason may separate in a window.
+///
+/// A client chooses the Repo it names, so after this many names the Repo leaves
+/// the key and the rest share one entry. Raising it lets one Caller write more
+/// entries per minute; lowering it merges Repos sooner.
+const REPO_SOURCES: usize = 8;
+
 /// Lookups and entries one process may queue for its background worker.
 ///
 /// The path must not grow without a bound under a flood, so a request past this
 /// many drops its work and counts it as suppressed.
 const BACKGROUND_QUEUE: usize = 32;
+
+/// Targets one key's window may try, its running lookup included.
+///
+/// One lookup runs and at most `BACKGROUND_QUEUE` suppressed targets wait behind
+/// it, so a flood of missing ids costs a key at most this many lookups per
+/// window. Raising it multiplies the work a key can ask of the database in a
+/// minute; lowering it lets fewer missing ids hide an existing one.
+const MAX_LOOKUPS: usize = BACKGROUND_QUEUE + 1;
+
+/// Refusal entries one process may be writing at once.
+///
+/// Each synchronous refusal writes in its own task so a client that hangs up
+/// cannot cancel the entry. This cap keeps a flood of refusals from spawning
+/// unbounded tasks; work past it counts as suppressed on its window instead.
+const WRITE_TASKS: usize = BACKGROUND_QUEUE;
 
 /// A known Caller's identity in a refusal key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,6 +110,21 @@ struct Key {
     caller: Option<Actor>,
 }
 
+/// The identity of one Caller, action and reason for the Repo-name limit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RepoKey {
+    action: &'static str,
+    reason: &'static str,
+    caller: Option<Actor>,
+}
+
+/// The Repo names one [`RepoKey`] has named in its window.
+#[derive(Debug)]
+struct RepoWindow {
+    opened: DateTime<FixedOffset>,
+    names: BTreeSet<String>,
+}
+
 #[derive(Debug)]
 struct Window {
     opened: DateTime<FixedOffset>,
@@ -90,9 +134,24 @@ struct Window {
     suppressed: i64,
     /// The IPv6 /48 of the source.
     network: Option<String>,
-    /// The tickets whose entry is neither written nor given up, by the id a
-    /// by-id miss named.
-    pending: Vec<Option<i64>>,
+    /// Whether background work for this window is still running.
+    in_flight: bool,
+    /// The target of the running denial lookup, when there is one.
+    running: Option<(Target, i64)>,
+    /// Suppressed targets waiting behind the running lookup, oldest first.
+    pending: VecDeque<PendingDenial>,
+    /// Lookups this window has started or queued.
+    lookups: usize,
+}
+
+/// One suppressed by-id miss whose target still needs a lookup.
+#[derive(Debug, Clone)]
+struct PendingDenial {
+    caller: Caller,
+    ip: Option<String>,
+    target: Target,
+    id: i64,
+    at: DateTime<FixedOffset>,
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +159,10 @@ struct State {
     windows: BTreeMap<Key, Window>,
     /// Counts of windows that are gone, by the entry they belong to.
     settled: BTreeMap<i64, i64>,
+    /// Counts of entry-less windows that expired, by the key they belong to.
+    carried: BTreeMap<Key, i64>,
+    /// Repo names each Caller, action and reason has named this window.
+    repos: BTreeMap<RepoKey, RepoWindow>,
 }
 
 impl State {
@@ -112,16 +175,78 @@ impl State {
         }
     }
 
+    /// Drops a window, carrying or settling its counts.
+    fn drop_window(
+        settled: &mut BTreeMap<i64, i64>,
+        carried: &mut BTreeMap<Key, i64>,
+        key: Key,
+        window: &mut Window,
+    ) {
+        if window.entry.is_some() {
+            Self::settle(settled, window);
+            return;
+        }
+        if window.suppressed == 0 {
+            return;
+        }
+        if carried.len() >= CAPACITY
+            && !carried.contains_key(&key)
+            && let Some(oldest) = carried.keys().next().cloned()
+        {
+            let _ = carried.remove(&oldest);
+        }
+        *carried.entry(key).or_default() += window.suppressed;
+        window.suppressed = 0;
+    }
+
     /// Drops every window that has ended, keeping its count.
     fn evict(&mut self, now: DateTime<FixedOffset>) {
-        let settled = &mut self.settled;
-        self.windows.retain(|_, window| {
+        let Self {
+            windows,
+            settled,
+            carried,
+            repos,
+        } = self;
+        windows.retain(|key, window| {
             let live = now - window.opened < WINDOW;
             if !live {
-                Self::settle(settled, window);
+                Self::drop_window(settled, carried, key.clone(), window);
             }
             live
         });
+        repos.retain(|_, window| now - window.opened < WINDOW);
+    }
+
+    /// Whether `repo` stays in its key, recording it for the window.
+    fn keep_repo(
+        &mut self,
+        action: &'static str,
+        reason: &'static str,
+        caller: Option<&Actor>,
+        repo: &str,
+        now: DateTime<FixedOffset>,
+    ) -> bool {
+        let key = RepoKey {
+            action,
+            reason,
+            caller: caller.cloned(),
+        };
+        if let Some(window) = self.repos.get_mut(&key) {
+            if window.names.len() < REPO_SOURCES || window.names.contains(repo) {
+                let _ = window.names.insert(repo.to_owned());
+                return true;
+            }
+            return false;
+        }
+        if self.repos.len() >= CAPACITY
+            && let Some(oldest) = self.repos.keys().next().cloned()
+        {
+            let _ = self.repos.remove(&oldest);
+        }
+        let mut names = BTreeSet::new();
+        let _ = names.insert(repo.to_owned());
+        let _ = self.repos.insert(key, RepoWindow { opened: now, names });
+        true
     }
 }
 
@@ -129,9 +254,12 @@ impl State {
 #[derive(Debug)]
 pub(crate) struct Ticket {
     key: Key,
+    /// The `opened` instant of the window this ticket belongs to.
+    opened: DateTime<FixedOffset>,
+    /// The instant of the refusal this ticket records.
     now: DateTime<FixedOffset>,
-    /// The id of a by-id miss, which may turn out not to exist.
-    id: Option<i64>,
+    /// Whether the refusal was already counted in the window's suppressed total.
+    counted: bool,
 }
 
 /// One by-id miss waiting for its Repo lookup and Audit entry.
@@ -149,13 +277,25 @@ struct DenialJob {
 struct Background {
     queue: VecDeque<DenialJob>,
     running: bool,
+    worker: Option<JoinHandle<()>>,
 }
 
 /// The windows of every source that was refused lately and its background path.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RefusalLimit {
     state: Mutex<State>,
     background: Mutex<Background>,
+    writes: Arc<Semaphore>,
+}
+
+impl Default for RefusalLimit {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            background: Mutex::default(),
+            writes: Arc::new(Semaphore::new(WRITE_TASKS)),
+        }
+    }
 }
 
 impl RefusalLimit {
@@ -164,6 +304,10 @@ impl RefusalLimit {
     }
 
     /// Counts one refusal, and answers a [`Ticket`] when it is due an entry.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a refusal names its action, reason, Repo, Caller, address, instant and pending job"
+    )]
     fn admit(
         &self,
         action: &'static str,
@@ -172,52 +316,7 @@ impl RefusalLimit {
         caller: Option<&Caller>,
         ip: Option<&str>,
         now: DateTime<FixedOffset>,
-    ) -> Option<Ticket> {
-        self.admit_as(None, action, reason, repo, caller, ip, now)
-    }
-
-    /// [`RefusalLimit::admit`] for a by-id miss, whose target may not exist.
-    ///
-    /// A pending ticket may end without an entry, so until the window has one,
-    /// a miss of another id gets a ticket of its own. Otherwise a probe of a
-    /// missing id would hide the real one behind it. A repeat of a pending id
-    /// has the same answer, so it is only counted.
-    fn admit_miss(
-        &self,
-        action: &'static str,
-        reason: &'static str,
-        caller: Option<&Caller>,
-        ip: Option<&str>,
-        now: DateTime<FixedOffset>,
-        id: i64,
-    ) -> Option<Ticket> {
-        self.admit_as(Some(id), action, reason, None, caller, ip, now)
-    }
-
-    /// Whether `ticket` still has to write; if another did, counts it there.
-    fn claim(&self, ticket: &Ticket) -> bool {
-        match self.state().windows.get_mut(&ticket.key) {
-            Some(window) if window.opened == ticket.now && window.entry.is_some() => {
-                window.suppressed += 1;
-                false
-            }
-            _ => true,
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the key of a refusal, its time and the id it named"
-    )]
-    fn admit_as(
-        &self,
-        id: Option<i64>,
-        action: &'static str,
-        reason: &'static str,
-        repo: Option<&str>,
-        caller: Option<&Caller>,
-        ip: Option<&str>,
-        now: DateTime<FixedOffset>,
+        pending: Option<&PendingDenial>,
     ) -> Option<Ticket> {
         let mut key = Key {
             action,
@@ -230,6 +329,11 @@ impl RefusalLimit {
         let mut state = self.state();
         // An expired window is absent for every rule below, including the /48.
         state.evict(now);
+        if let Some(repo) = repo
+            && !state.keep_repo(action, reason, key.caller.as_ref(), repo, now)
+        {
+            key.repo = None;
+        }
         if !state.windows.contains_key(&key)
             && let Some(network) = &network
         {
@@ -253,104 +357,173 @@ impl RefusalLimit {
                     .find(|(other, _)| other.caller.is_none())
                     .map(|(other, _)| other.clone())
                     .or_else(|| state.windows.keys().next().cloned());
-                if let Some(victim) = victim
-                    && let Some(mut window) = state.windows.remove(&victim)
-                {
-                    State::settle(&mut state.settled, &mut window);
+                if let Some(victim) = victim {
+                    let State {
+                        windows,
+                        settled,
+                        carried,
+                        ..
+                    } = &mut *state;
+                    if let Some((victim_key, mut window)) = windows.remove_entry(&victim) {
+                        State::drop_window(settled, carried, victim_key, &mut window);
+                    }
                 }
             }
         }
-        let State { windows, settled } = &mut *state;
-        match windows.get_mut(&key) {
-            Some(window) if now - window.opened < WINDOW => {
-                let another = id.is_some() && !window.pending.contains(&id);
-                if window.entry.is_none() && (window.pending.is_empty() || another) {
-                    if window.pending.is_empty() {
-                        window.opened = now;
-                    }
-                    window.pending.push(id);
-                    let opened = window.opened;
-                    return Some(Ticket {
-                        key,
-                        now: opened,
-                        id,
-                    });
-                }
-                window.suppressed += 1;
-                None
+        let State {
+            windows, carried, ..
+        } = &mut *state;
+        if let Some(window) = windows.get_mut(&key) {
+            if window.entry.is_none() && !window.in_flight && window.lookups < MAX_LOOKUPS {
+                window.lookups += 1;
+                window.in_flight = true;
+                window.running = pending.map(|pending| (pending.target, pending.id));
+                return Some(Ticket {
+                    key,
+                    opened: window.opened,
+                    now,
+                    counted: false,
+                });
             }
-            Some(window) => {
-                State::settle(settled, window);
-                let carried = window.suppressed;
-                *window = Window {
+            window.suppressed += 1;
+            if window.entry.is_none()
+                && window.lookups + window.pending.len() < MAX_LOOKUPS
+                && let Some(pending) = pending
+                && window.running != Some((pending.target, pending.id))
+                && !window
+                    .pending
+                    .iter()
+                    .any(|queued| (queued.target, queued.id) == (pending.target, pending.id))
+            {
+                window.pending.push_back(pending.clone());
+            }
+            None
+        } else {
+            let carried_count = carried.remove(&key).unwrap_or(0);
+            let _ = windows.insert(
+                key.clone(),
+                Window {
                     opened: now,
                     entry: None,
-                    suppressed: carried,
+                    suppressed: carried_count,
+                    // The shared entry of a network is not one of its own entries.
                     network: network.filter(|network| *network != key.source),
-                    pending: vec![id],
-                };
-                Some(Ticket { key, now, id })
-            }
-            None => {
-                let _ = windows.insert(
-                    key.clone(),
-                    Window {
-                        opened: now,
-                        entry: None,
-                        suppressed: 0,
-                        // The shared entry of a network is not one of its own entries.
-                        network: network.filter(|network| *network != key.source),
-                        pending: vec![id],
-                    },
-                );
-                Some(Ticket { key, now, id })
-            }
+                    in_flight: true,
+                    running: pending.map(|pending| (pending.target, pending.id)),
+                    pending: VecDeque::new(),
+                    lookups: 1,
+                },
+            );
+            Some(Ticket {
+                key,
+                opened: now,
+                now,
+                counted: false,
+            })
         }
     }
 
     fn written(&self, ticket: &Ticket, entry: i64) {
         if let Some(window) = self.state().windows.get_mut(&ticket.key)
-            && window.opened == ticket.now
+            && window.opened == ticket.opened
         {
             window.entry = Some(entry);
+            window.in_flight = false;
+            window.running = None;
             window.pending.clear();
+            if ticket.counted {
+                window.suppressed = window.suppressed.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Releases the key after a failed write and keeps the refusal's count.
+    fn failed(&self, ticket: &Ticket) {
+        if let Some(window) = self.state().windows.get_mut(&ticket.key)
+            && window.opened == ticket.opened
+            && window.entry.is_none()
+        {
+            window.in_flight = false;
+            window.running = None;
+            window.pending.clear();
+            if !ticket.counted {
+                window.suppressed += 1;
+            }
         }
     }
 
     /// Counts admitted work the background path could not take.
     fn abandon(&self, ticket: &Ticket) {
         if let Some(window) = self.state().windows.get_mut(&ticket.key)
-            && window.opened == ticket.now
+            && window.opened == ticket.opened
+            && window.entry.is_none()
         {
-            window.pending.retain(|id| *id != ticket.id);
+            window.in_flight = false;
+            window.running = None;
+            window.pending.clear();
             window.suppressed += 1;
         }
     }
 
-    /// Drops a window whose target did not exist, which leaves no entry.
+    /// Releases the window after a lookup error and drops queued targets.
     fn cancel(&self, ticket: &Ticket) {
-        let mut state = self.state();
-        if let Some(window) = state.windows.get_mut(&ticket.key)
-            && window.opened == ticket.now
+        if let Some(window) = self.state().windows.get_mut(&ticket.key)
+            && window.opened == ticket.opened
             && window.entry.is_none()
         {
-            window.pending.retain(|id| *id != ticket.id);
-            if window.pending.is_empty() && window.suppressed == 0 {
-                let _ = state.windows.remove(&ticket.key);
-            }
+            window.in_flight = false;
+            window.running = None;
+            window.pending.clear();
         }
+    }
+
+    /// Moves a window whose target did not exist to its next pending target.
+    fn next_after_miss(&self, ticket: &Ticket) -> Option<PendingDenial> {
+        let mut state = self.state();
+        let window = state.windows.get_mut(&ticket.key)?;
+        if window.opened != ticket.opened || window.entry.is_some() {
+            return None;
+        }
+        if let Some(pending) = window.pending.pop_front() {
+            window.lookups += 1;
+            window.in_flight = true;
+            window.running = Some((pending.target, pending.id));
+            return Some(pending);
+        }
+        window.in_flight = false;
+        window.running = None;
+        None
     }
 
     /// Takes the counts that entries are still owed, `live` windows' too.
     fn take_counts(&self, live: bool) -> BTreeMap<i64, i64> {
         let mut state = self.state();
-        let State { windows, settled } = &mut *state;
+        let State {
+            windows, settled, ..
+        } = &mut *state;
         if live {
             for window in windows.values_mut() {
                 State::settle(settled, window);
             }
         }
         std::mem::take(settled)
+    }
+
+    /// Puts back counts whose flush failed.
+    fn restore_counts(&self, counts: BTreeMap<i64, i64>) {
+        let mut state = self.state();
+        for (entry, count) in counts {
+            *state.settled.entry(entry).or_default() += count;
+        }
+    }
+
+    /// Takes the background worker handle, if one was spawned.
+    fn take_worker(&self) -> Option<JoinHandle<()>> {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .worker
+            .take()
     }
 }
 
@@ -382,7 +555,7 @@ fn nobody() -> Caller {
         id: None,
         name: String::new(),
         access: AccessLevel::Read,
-        scope: Scope::Repos(std::collections::BTreeSet::new()),
+        scope: Scope::Repos(BTreeSet::new()),
         client_name: None,
         secret_id: None,
     }
@@ -401,7 +574,7 @@ pub(crate) async fn record(
     let now = state.clock().now();
     if let Some(ticket) = state
         .refusals()
-        .admit(action, reason, None, caller, ip, now)
+        .admit(action, reason, None, caller, ip, now, None)
     {
         write(state, ticket, caller, None, None, None, ip).await;
     }
@@ -417,9 +590,10 @@ pub(crate) async fn record_known(
     repo: Option<&str>,
     target: Option<&str>,
 ) {
+    let refusals = state.shared_refusals();
     record_known_on(
         state.pool(),
-        state.refusals(),
+        &refusals,
         state.clock().now(),
         caller,
         ip,
@@ -437,7 +611,7 @@ pub(crate) async fn record_known(
 )]
 pub(crate) async fn record_known_on(
     pool: &DatabaseConnection,
-    refusals: &RefusalLimit,
+    refusals: &Arc<RefusalLimit>,
     now: DateTime<FixedOffset>,
     caller: &Caller,
     ip: Option<&str>,
@@ -445,8 +619,18 @@ pub(crate) async fn record_known_on(
     repo: Option<&str>,
     target: Option<&str>,
 ) {
-    if let Some(ticket) = refusals.admit(action, FORBIDDEN, repo, Some(caller), ip, now) {
-        write_on(pool, refusals, ticket, Some(caller), None, repo, target, ip).await;
+    if let Some(ticket) = refusals.admit(action, FORBIDDEN, repo, Some(caller), ip, now, None) {
+        write_spawned(
+            pool.clone(),
+            Arc::clone(refusals),
+            ticket,
+            Some(caller.clone()),
+            None,
+            repo.map(str::to_owned),
+            target.map(str::to_owned),
+            ip.map(str::to_owned),
+        )
+        .await;
     }
 }
 
@@ -461,7 +645,7 @@ pub(crate) fn admit(
     let now = state.clock().now();
     state
         .refusals()
-        .admit(action, reason, None, caller, ip, now)
+        .admit(action, reason, None, caller, ip, now, None)
 }
 
 /// Writes the entry of `ticket`. A failure is logged, and the refusal stands.
@@ -474,17 +658,53 @@ pub(crate) async fn write(
     target: Option<&str>,
     ip: Option<&str>,
 ) {
-    write_on(
-        state.pool(),
-        state.refusals(),
+    write_spawned(
+        state.pool().clone(),
+        state.shared_refusals(),
         ticket,
-        caller,
-        client_name,
-        repo,
-        target,
-        ip,
+        caller.cloned(),
+        client_name.map(str::to_owned),
+        repo.map(str::to_owned),
+        target.map(str::to_owned),
+        ip.map(str::to_owned),
     )
     .await;
+}
+
+/// Writes `ticket` in a bounded spawned task so a hang-up cannot cancel it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an entry names its pool, limit, ticket, Caller, client, Repo, target and address"
+)]
+async fn write_spawned(
+    pool: DatabaseConnection,
+    refusals: Arc<RefusalLimit>,
+    ticket: Ticket,
+    caller: Option<Caller>,
+    client_name: Option<String>,
+    repo: Option<String>,
+    target: Option<String>,
+    ip: Option<String>,
+) {
+    let Ok(permit) = Arc::clone(&refusals.writes).try_acquire_owned() else {
+        refusals.abandon(&ticket);
+        return;
+    };
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        write_on(
+            &pool,
+            &refusals,
+            ticket,
+            caller.as_ref(),
+            client_name.as_deref(),
+            repo.as_deref(),
+            target.as_deref(),
+            ip.as_deref(),
+        )
+        .await;
+    });
+    let _ = task.await;
 }
 
 /// [`write()`] over the pool and limit a background task owns.
@@ -523,7 +743,10 @@ async fn write_on(
     };
     match audit::record_returning_id(pool, entry).await {
         Ok(id) => refusals.written(&ticket, id),
-        Err(error) => warn(&error),
+        Err(error) => {
+            warn(&error);
+            refusals.failed(&ticket);
+        }
     }
 }
 
@@ -535,9 +758,45 @@ pub(crate) async fn flush(state: &AppState, live: bool) {
 
 /// [`flush`] over the pool and limit a background task owns.
 async fn flush_on(pool: &DatabaseConnection, refusals: &RefusalLimit, live: bool) {
-    let counts: Vec<(i64, i64)> = refusals.take_counts(live).into_iter().collect();
+    let taken = refusals.take_counts(live);
+    if taken.is_empty() {
+        return;
+    }
+    let counts: Vec<(i64, i64)> = taken
+        .iter()
+        .map(|(entry, count)| (*entry, *count))
+        .collect();
     if let Err(error) = audit::add_suppressed_many(pool, &counts).await {
         warn(&error);
+        refusals.restore_counts(taken);
+    }
+}
+
+/// Drains queued denials and writes pending counts on shutdown.
+pub(crate) async fn shutdown(
+    pool: &DatabaseConnection,
+    refusals: &RefusalLimit,
+    timeout: std::time::Duration,
+) {
+    if let Some(mut handle) = refusals.take_worker()
+        && tokio::time::timeout(timeout, &mut handle).await.is_err()
+    {
+        handle.abort();
+        tracing::warn!(
+            name: "server.refusals_drain_timed_out",
+            millis = timeout.as_millis(),
+            "the refusal queue did not drain before the shutdown timeout",
+        );
+    }
+    if tokio::time::timeout(timeout, flush_on(pool, refusals, true))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            name: "server.refusals_flush_timed_out",
+            millis = timeout.as_millis(),
+            "the pending refusal counts did not flush before the shutdown timeout",
+        );
     }
 }
 
@@ -560,39 +819,45 @@ pub(crate) fn deny_miss(
     target: Target,
     id: i64,
 ) {
-    let Some(ticket) = refusals.admit_miss(action, OUTSIDE_SCOPE, Some(caller), ip, now, id) else {
+    let pending = PendingDenial {
+        caller: caller.clone(),
+        ip: ip.map(str::to_owned),
+        target,
+        id,
+        at: now,
+    };
+    let Some(ticket) = refusals.admit(
+        action,
+        OUTSIDE_SCOPE,
+        None,
+        Some(caller),
+        ip,
+        now,
+        Some(&pending),
+    ) else {
         return;
     };
-    let caller = caller.clone();
-    let ip = ip.map(str::to_owned);
-    let start = {
-        let mut background = refusals
-            .background
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if background.queue.len() >= BACKGROUND_QUEUE {
-            drop(background);
-            refusals.abandon(&ticket);
-            return;
-        }
-        background.queue.push_back(DenialJob {
-            pool,
-            ticket,
-            caller,
-            ip,
-            target,
-            id,
-        });
-        if background.running {
-            false
-        } else {
-            background.running = true;
-            true
-        }
-    };
-    if start {
+    let mut background = refusals
+        .background
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if background.queue.len() >= BACKGROUND_QUEUE {
+        drop(background);
+        refusals.abandon(&ticket);
+        return;
+    }
+    background.queue.push_back(DenialJob {
+        pool,
+        ticket,
+        caller: pending.caller,
+        ip: pending.ip,
+        target: pending.target,
+        id: pending.id,
+    });
+    if !background.running {
+        background.running = true;
         let worker = Arc::clone(refusals);
-        drop(tokio::spawn(async move { worker.run().await }));
+        background.worker = Some(tokio::spawn(async move { worker.run().await }));
     }
 }
 
@@ -614,7 +879,8 @@ impl RefusalLimit {
             };
             let repo = audit::target_repo_of(&job.pool, job.target, job.id).await;
             match repo {
-                Ok(Some(repo)) if self.claim(&job.ticket) => {
+                Ok(Some(repo)) => {
+                    let target = job.target.audit_target(job.id);
                     write_on(
                         &job.pool,
                         &self,
@@ -622,13 +888,34 @@ impl RefusalLimit {
                         Some(&job.caller),
                         None,
                         Some(&repo),
-                        Some(&job.id.to_string()),
+                        Some(&target),
                         job.ip.as_deref(),
                     )
                     .await;
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => self.cancel(&job.ticket),
+                Ok(None) => {
+                    if let Some(next) = self.next_after_miss(&job.ticket) {
+                        let ticket = Ticket {
+                            key: job.ticket.key,
+                            opened: job.ticket.opened,
+                            now: next.at,
+                            counted: true,
+                        };
+                        let next_job = DenialJob {
+                            pool: job.pool,
+                            ticket,
+                            caller: next.caller,
+                            ip: next.ip,
+                            target: next.target,
+                            id: next.id,
+                        };
+                        let mut background = self
+                            .background
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        background.queue.push_front(next_job);
+                    }
+                }
                 Err(error) => {
                     warn(&error);
                     self.cancel(&job.ticket);
@@ -671,14 +958,15 @@ fn warn(error: &DbError) {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, Duration};
+    use flakeradar_db::audit::Target;
 
-    use super::{CAPACITY, OTHER_SOURCES, RefusalLimit};
+    use super::{CAPACITY, MAX_LOOKUPS, OTHER_SOURCES, PendingDenial, RefusalLimit, nobody};
 
     #[test]
     fn the_subnets_of_one_48_share_an_entry_past_a_few() {
         let limit = RefusalLimit::default();
         let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
-        let admit = |ip: String| limit.admit("a", "r", None, None, Some(&ip), now);
+        let admit = |ip: String| limit.admit("a", "r", None, None, Some(&ip), now, None);
         let admitted = (0..1200)
             .filter_map(|n| admit(format!("2001:db8:1:{n:x}::1")))
             .count();
@@ -694,14 +982,16 @@ mod tests {
             let now = start + Duration::minutes(minute);
             for n in 0..8 {
                 let ip = format!("2001:db8:1:{}::1", minute * 8 + n);
-                let _ = limit.admit("a", "r", None, None, Some(&ip), now);
+                let _ = limit.admit("a", "r", None, None, Some(&ip), now, None);
             }
         }
         let now = start + Duration::minutes(127);
         let last_minute = (0..1016)
             .filter(|n| {
                 let ip = format!("2001:db8:1:{n}::1");
-                limit.admit("a", "r", None, None, Some(&ip), now).is_some()
+                limit
+                    .admit("a", "r", None, None, Some(&ip), now, None)
+                    .is_some()
             })
             .count();
         assert!(
@@ -711,12 +1001,110 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_of_missing_ids_has_a_bounded_number_of_lookups_per_key() {
+        let limit = RefusalLimit::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        let pending = |id| PendingDenial {
+            caller: nobody(),
+            ip: Some("192.0.2.1".to_owned()),
+            target: Target::Test,
+            id,
+            at: now,
+        };
+        let first = pending(0);
+        let ticket = limit
+            .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&first))
+            .expect("the first lookup is admitted");
+        for id in 1..1000 {
+            let next = pending(id);
+            assert!(
+                limit
+                    .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&next))
+                    .is_none()
+            );
+        }
+        let mut promoted = 0;
+        while limit.next_after_miss(&ticket).is_some() {
+            promoted += 1;
+        }
+        assert_eq!(
+            promoted + 1,
+            MAX_LOOKUPS,
+            "one running and the queued targets"
+        );
+        assert!(limit.next_after_miss(&ticket).is_none());
+        let more = pending(1000);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&more))
+                .is_none()
+        );
+        let state = limit.state();
+        let window = state.windows.values().next().expect("the window");
+        assert_eq!(window.lookups, MAX_LOOKUPS);
+        assert_eq!(window.pending.len(), 0);
+    }
+
+    #[test]
+    fn a_pending_miss_does_not_hide_the_ones_after_it() {
+        let limit = RefusalLimit::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        let pending = |id| PendingDenial {
+            caller: nobody(),
+            ip: Some("192.0.2.1".to_owned()),
+            target: Target::Test,
+            id,
+            at: now,
+        };
+        let first = pending(999);
+        let missing = limit
+            .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&first))
+            .expect("the first miss is looked up");
+        let repeat = pending(999);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&repeat))
+                .is_none()
+        );
+        let real = pending(1);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&real))
+                .is_none()
+        );
+        let other = pending(2);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&other))
+                .is_none()
+        );
+        let repeat = pending(1);
+        assert!(
+            limit
+                .admit("a", "r", None, None, Some("192.0.2.1"), now, Some(&repeat))
+                .is_none()
+        );
+        let queued = limit.next_after_miss(&missing).expect("the real miss next");
+        assert_eq!((queued.target, queued.id), (Target::Test, 1));
+        let queued = limit.next_after_miss(&missing).expect("then the other");
+        assert_eq!((queued.target, queued.id), (Target::Test, 2));
+        assert!(limit.next_after_miss(&missing).is_none());
+        let state = limit.state();
+        let window = state.windows.values().next().expect("the window");
+        assert_eq!(window.pending.len(), 0);
+        assert_eq!(
+            window.suppressed, 4,
+            "the repeats and queued misses are counted until one writes"
+        );
+    }
+
+    #[test]
     fn many_sources_cannot_grow_the_memory_or_the_entries() {
         let limit = RefusalLimit::default();
         let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
         let admit = |n: usize, now| {
             let ip = format!("10.0.{}.{}", n / 256, n % 256);
-            limit.admit("a", "r", None, None, Some(&ip), now)
+            limit.admit("a", "r", None, None, Some(&ip), now, None)
         };
         let admitted = (0..CAPACITY * 4).filter_map(|n| admit(n, now)).count();
         assert_eq!(admitted, CAPACITY + 1, "one shared entry past the capacity");
@@ -725,27 +1113,5 @@ mod tests {
         let ticket = admit(CAPACITY * 5, now + Duration::minutes(1)).expect("room again");
         assert_ne!(ticket.key.source, OTHER_SOURCES);
         assert_eq!(limit.state().windows.len(), 1);
-    }
-
-    #[test]
-    fn a_pending_miss_does_not_hide_the_one_after_it() {
-        let limit = RefusalLimit::default();
-        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
-        let admit = |id| limit.admit_miss("a", "r", None, Some("192.0.2.1"), now, id);
-        let missing = admit(999).expect("the first miss is looked up");
-        let real = admit(1).expect("the one behind a pending lookup is too");
-        let other = admit(2).expect("and so is another id");
-        assert!(
-            admit(1).is_none(),
-            "a repeat of a pending id is only counted"
-        );
-
-        limit.cancel(&missing);
-        assert!(limit.claim(&real), "the real miss is written");
-        limit.written(&real, 7);
-
-        assert!(!limit.claim(&other), "one entry for the window");
-        assert!(admit(3).is_none(), "no lookup once the entry exists");
-        assert_eq!(limit.take_counts(true).get(&7), Some(&3));
     }
 }

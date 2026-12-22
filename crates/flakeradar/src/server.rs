@@ -21,6 +21,7 @@ use crate::app::{AppState, build_app};
 use crate::digest::DigestWorker;
 use crate::github::Api;
 use crate::github_worker::GitHubWorker;
+use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
 use crate::webhooks::WebhookWorker;
 use crate::worker::{AdvisoryLock, LeaderTask, ReportWorker, RetentionPrune};
@@ -36,6 +37,7 @@ pub struct Server {
     app: Router,
     pool: DatabaseConnection,
     worker: Arc<ReportWorker>,
+    refusals: Arc<RefusalLimit>,
 }
 
 /// The Notification task, built only when at least one Webhook URL is configured.
@@ -147,6 +149,14 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
 /// orchestrator kill the process mid-drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// How long each refusal shutdown step waits.
+///
+/// After the 25 s HTTP drain, 5 s remain in the 30 s Kubernetes grace period;
+/// two steps at this bound leave room to stop the Report worker and close the
+/// pool. Raising it risks the orchestrator's kill during shutdown; lowering it
+/// can drop queued denials and pending counts under a slow database.
+const REFUSAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
+
 impl Server {
     /// Connects, migrates the database, builds the app and binds the socket.
     ///
@@ -198,6 +208,7 @@ impl Server {
         if let Some(signal) = signal {
             state = state.with_request_signal(signal);
         }
+        let refusals = state.shared_refusals();
         let app = build_app(state);
         let requested = format!("{}:{}", settings.host, settings.port);
         let listener = TcpListener::bind(&requested)
@@ -259,6 +270,7 @@ impl Server {
             app,
             pool,
             worker,
+            refusals,
         })
     }
 
@@ -296,6 +308,7 @@ impl Server {
             app,
             pool,
             worker,
+            refusals: Arc::default(),
         })
     }
 
@@ -370,6 +383,7 @@ impl Server {
             }
         };
         self.worker.stop().await;
+        refusals::shutdown(&self.pool, &self.refusals, REFUSAL_SHUTDOWN_TIMEOUT).await;
         if let Err(error) = self.pool.close().await {
             tracing::warn!(
                 name: "server.pool_close_failed",
