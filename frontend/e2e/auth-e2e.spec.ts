@@ -209,6 +209,7 @@ test("an API token is created, uploads, rotates and is revoked", async () => {
   await dialog.getByLabel("Name", { exact: true }).fill("ci");
   await expect(dialog.getByRole("radio", { name: "read" })).toBeChecked();
   await expect(dialog.getByRole("button", { name: "Create token" })).toBeDisabled();
+  await dialog.getByRole("radio", { name: "write" }).check();
   await dialog.getByLabel("All repos").check();
   await dialog.getByRole("button", { name: "Create token" }).click();
   const issued = admin.getByRole("group", { name: "Secret for “ci”" });
