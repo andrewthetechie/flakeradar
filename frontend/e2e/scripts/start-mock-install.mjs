@@ -177,7 +177,7 @@ async function seeded(token) {
 async function bootstrapAuth(bin) {
   const username = "e2e-seed-admin";
   // Generated here and removed with the User after the seed.
-  const password = `Br0k3n-R4dar-${Math.random().toString(36).slice(2)}x!7`;
+  let password = `Br0k3n-R4dar-${Math.random().toString(36).slice(2)}x!7`;
   const jsonHeaders = { "Content-Type": "application/json", Origin: PUBLIC_URL };
   const post = async (path, body, cookie) => {
     const res = await fetch(`${PUBLIC_URL}${path}`, {
@@ -204,12 +204,14 @@ async function bootstrapAuth(bin) {
   const answer = await login.json();
 
   if (answer.user?.must_change_password) {
+    const changedPassword = `Br0k3n-R4dar-Changed-${Math.random().toString(36).slice(2)}x!7`;
     const changed = await post(
       "/api/account/password",
-      { current_password: password, new_password: password },
+      { current_password: password, new_password: changedPassword },
       cookie,
     );
     if (!changed.ok) throw new Error(`the forced password change -> ${changed.status}`);
+    password = changedPassword;
     login = await post("/api/auth/login", { username, password });
     if (!login.ok) throw new Error(`re-login -> ${login.status}`);
     cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
@@ -319,11 +321,7 @@ export default async function startMockInstall() {
       );
     }
     // 14 CI runs of demo/shop: 43 Reports, then the worker drains the queue.
-    run("python3", [
-      join(ROOT, "samples", "simulate_ci.py"),
-      `http://${HOST}:${PORT}`,
-      token,
-    ]);
+    run("python3", [join(ROOT, "samples", "simulate_ci.py"), `http://${HOST}:${PORT}`, token]);
     await waitFor(() => seeded(token), `the seed to show 10 Tests of ${REPO} with an empty queue`);
     // The specs meet an install with no Users and already-seeded data.
     clearUsers();

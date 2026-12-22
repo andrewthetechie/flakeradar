@@ -74,6 +74,7 @@ describe("TotpSection", () => {
       ],
     ]);
     renderTotp(authInfo({ refresh, me: aMe({ totp_enabled: false }) }));
+    expect(screen.getByText(/signs out your other sessions/i)).toBeInTheDocument();
     await user.type(screen.getByLabelText("Current password"), "pw");
     await user.click(screen.getByRole("button", { name: "Set up 2FA" }));
     // start answered; the QR step renders the svg as an img data URI — never raw.
@@ -86,6 +87,7 @@ describe("TotpSection", () => {
     await user.click(screen.getByRole("button", { name: "Confirm" }));
     const once = await screen.findByText("Recovery codes");
     expect(once).toBeInTheDocument();
+    expect(screen.getByText(/other sessions have ended/i)).toBeInTheDocument();
     expect(
       screen.getByText("Shown once. Store it now — it cannot be displayed again."),
     ).toBeInTheDocument();

@@ -395,7 +395,11 @@ test.describe("auth: login flows", () => {
     ]) {
       await expect(page.getByText(rule)).toBeVisible();
     }
-    await page.getByLabel("Current password").fill("set-by-admin");
+    await page.getByLabel("Current password").fill("Initial-password-1!");
+    await page.getByLabel("New password", { exact: true }).fill("Initial-password-1!");
+    await page.getByLabel("Repeat new password").fill("Initial-password-1!");
+    await expect(page.getByText(/must be different from your current password/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Change password" })).toBeDisabled();
     await page.getByLabel("New password", { exact: true }).fill("my own long 1!");
     await page.getByLabel("Repeat new password").fill("my own long 1!");
     await page.getByRole("button", { name: "Change password" }).click();
