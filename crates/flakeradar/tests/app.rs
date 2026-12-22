@@ -396,6 +396,11 @@ async fn x_forwarded_for_from_an_untrusted_peer_warns_once_per_start() {
         "{}",
         warnings[0]
     );
+    assert!(
+        warnings[0].contains("only if") && warnings[0].contains("your proxy"),
+        "the warning says to add a peer only when it is the operator's proxy: {}",
+        warnings[0]
+    );
 
     // A new app (a new start) warns once of its own.
     let restarted = app(&db, &[]);
@@ -423,5 +428,57 @@ async fn x_forwarded_for_from_an_untrusted_peer_warns_once_per_start() {
         2,
         "{}",
         captured.lines()
+    );
+}
+
+#[tokio::test]
+async fn x_forwarded_for_from_another_untrusted_peer_is_reported_and_warnings_stay_bounded() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = app(&db, &[]);
+    let make = |peer| {
+        let mut request = axum::http::Request::builder()
+            .uri("/api/health")
+            .header("x-forwarded-for", "203.0.113.8")
+            .body(axum::body::Body::empty())
+            .expect("the fixture request builds");
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    };
+    let captured = CapturedLog::install();
+    let first_peer: SocketAddr = "198.51.100.2:1234".parse().expect("a peer address");
+    let second_peer: SocketAddr = "198.51.100.3:1234".parse().expect("a peer address");
+    let _ = send(&app, make(first_peer)).await;
+    let second = send(&app, make(second_peer)).await;
+    let second_again = send(&app, make(second_peer)).await;
+    assert_eq!(second.status, StatusCode::OK);
+    assert_eq!(second_again.status, StatusCode::OK);
+    let warnings = captured.lines_holding("X-Forwarded-For came from a peer outside");
+    assert_eq!(
+        warnings.len(),
+        2,
+        "a second peer is reported once: {warnings:?}\n{}",
+        captured.lines()
+    );
+    assert!(
+        warnings.iter().any(|line| line.contains("198.51.100.2")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|line| line.contains("198.51.100.3")),
+        "{warnings:?}"
+    );
+
+    // The number of warned peers is bounded.
+    for n in 0..32 {
+        let extra: SocketAddr = format!("198.51.100.{}:1234", n + 10)
+            .parse()
+            .expect("a peer address");
+        let _ = send(&app, make(extra)).await;
+    }
+    let bounded = captured.lines_holding("X-Forwarded-For came from a peer outside");
+    assert!(
+        bounded.len() <= 12,
+        "{} warnings: {bounded:?}",
+        bounded.len()
     );
 }

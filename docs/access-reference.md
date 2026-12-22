@@ -197,7 +197,7 @@ Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies l
 
 When `FLAKERADAR_TRUSTED_PROXIES` is missing or names the wrong peer, the server ignores `X-Forwarded-For` and treats every client as the proxy. All clients then share one login limit and one Audit log `ip`. Repeated failures from one client can then make every sign-in answer `429` or ask for a captcha. A list that names a client address also makes the server trust that client's `X-Forwarded-For`.
 
-The first time `X-Forwarded-For` arrives from a peer outside the list, the server logs a warning. The warning names the peer and the setting, and appears once for each start.
+The first time `X-Forwarded-For` arrives from a peer outside the list, the server logs a warning for that peer. It warns for at most 8 peers per start. The warning names the peer and the setting. It says to add the peer only if it is your own proxy. A client that connects directly can send the header too. Do not add an address that is not your proxy.
 
 `FLAKERADAR_OAUTH_CLIENT_METADATA` controls whether the server downloads a Client ID Metadata Document for an MCP client whose `client_id` is an `https://` URL. The default is true. With false, the server refuses such a client, and the client must register dynamically instead.
 

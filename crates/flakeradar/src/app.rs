@@ -7,8 +7,10 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 
 use tokio::sync::Notify;
 
@@ -85,7 +87,7 @@ pub struct AppState {
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
     refusals: Arc<RefusalLimit>,
-    forwarded_peer_warned: Arc<AtomicBool>,
+    forwarded_peer_warned: Arc<Mutex<BTreeSet<IpAddr>>>,
 }
 
 impl AppState {
@@ -114,7 +116,7 @@ impl AppState {
             signin: Arc::default(),
             oauth: Arc::default(),
             refusals: Arc::default(),
-            forwarded_peer_warned: Arc::new(AtomicBool::new(false)),
+            forwarded_peer_warned: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
 
@@ -230,11 +232,19 @@ impl AppState {
         self
     }
 
-    /// Claims the single untrusted-forwarded-peer warning for this start.
-    pub(crate) fn claim_forwarded_peer_warning(&self) -> bool {
-        !self
-            .forwarded_peer_warned
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    /// Claims the untrusted-forwarded-peer warning for `peer` on this start.
+    ///
+    /// Answers false when `peer` was already warned for, when the small bounded
+    /// set is full, or when the lock is poisoned.
+    pub(crate) fn claim_forwarded_peer_warning(&self, peer: IpAddr) -> bool {
+        let Ok(mut warned) = self.forwarded_peer_warned.lock() else {
+            return false;
+        };
+        if warned.contains(&peer) || warned.len() >= crate::middleware::MAX_WARNED_FORWARDED_PEERS {
+            return false;
+        }
+        warned.insert(peer);
+        true
     }
 
     /// Fires `signal` when a request enters the app, for the one test that must
