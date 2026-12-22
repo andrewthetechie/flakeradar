@@ -7,7 +7,7 @@ Self-hosted flaky-test and flaky-job detection: CI uploads JUnit reports and CI 
 ### Where tests live
 
 **Repo**:
-A source repository, identified by its lowercase `owner/name` (for example `andrewthetechie/writers-app`). Unique across the instance.
+A source repository, identified by its lowercase path of two or more parts (for example `andrewthetechie/writers-app`, or `group/subgroup/app` on GitLab). Unique across the instance.
 _Avoid_: Repository slug, project (for a repository)
 
 **Project**:
@@ -207,9 +207,28 @@ its host.
 
 ### Tracking work
 
+**Tracker**:
+One configured connection to a system that holds issues, with its own address and credential. An instance can have several of the same kind, and each **Repo** uses at most one.
+_Avoid_: Issue tracker integration, provider (that is the CI provider), backend
+
+**Tracker kind**:
+The type of system a **Tracker** connects to: GitHub, GitLab, Forgejo or plugin.
+
+**Forge**:
+A system that hosts source code: GitHub, GitLab or Forgejo. Each is also a **Tracker kind**, but a plugin is not a Forge.
+_Avoid_: Git host, provider
+
+**Destination**:
+The place in a **Tracker** where a **Repo**'s issues go, such as `acme/triage` or the Jira project `QA`. On a **Forge**, it is the Repo itself unless an admin chose another.
+_Avoid_: Project (that is a test suite), target
+
 **Issue link**:
-The GitHub issue that tracks a flaky Test or Job, stored as its issue number. The issue is in the Test's or Job's own Repo. FlakeRadar's filer sets it when it files an issue, and any other filer (a bot, an agent or a person) can set or clear it through the API or the MCP server. While a Test or Job has an Issue link, FlakeRadar files no issue for it. The link is cleared when GitHub reports the issue closed as completed or gone. When GitHub reports the issue closed as not planned, the link is kept and the row is flagged `github_issue_closed`, so the filer stays quiet about an issue the team declined; reopening the issue clears the flag, and unlinking clears the link and the flag.
+The issue that tracks a flaky **Test** or **Job**, on one **Tracker** and in one **Destination**. FlakeRadar sets it when it files an issue, and any other filer (a bot, an agent or a person) can set or clear it. While it lasts, FlakeRadar files no other issue for that Test or Job. It ends when the issue is closed as completed or is gone, but not when the issue is **Declined**.
 _Avoid_: Ticket, bug (for the issue)
+
+**Declined**:
+The state of an issue that the team closed because it accepts the flake. Its **Issue link** stays, so FlakeRadar files nothing new until someone reopens the issue or removes the link.
+_Avoid_: Not planned, won't fix (each is one Tracker's wording)
 
 ### Who may do what
 
