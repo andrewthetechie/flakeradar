@@ -452,6 +452,9 @@ async fn without_a_usable_public_url_every_sign_in_endpoint_is_404() {
         "http://flake.example.com",
         "https://flake.example.com/radar",
         "ftp://localhost",
+        "https://flake.example.com/?a=1",
+        "https://flake.example.com/#a",
+        "https://ada@flake.example.com",
     ] {
         let site = site_with(&[("FLAKERADAR_PUBLIC_URL", url)]).await;
         for (method, path) in [
@@ -1831,4 +1834,312 @@ async fn a_refused_token_request_names_a_known_client() {
         assert_eq!(site.count(&entry).await, 1, "{client_id}");
         site.clock.advance(Duration::minutes(1));
     }
+}
+
+#[test]
+fn the_secret_bearing_values_print_nothing() {
+    use flakeradar_db::oauth::{CodeExchange, Decided, Issued, Refresh};
+    let secret = "s3cr3t-value";
+    let text = || secret.to_owned();
+    let printed = [
+        format!(
+            "{:?}",
+            Decided {
+                redirect_uri: text(),
+                state: Some(text()),
+                code: Some(text()),
+            }
+        ),
+        format!(
+            "{:?}",
+            Issued {
+                access_token: text(),
+                refresh_token: text(),
+                read_only: false,
+            }
+        ),
+        format!(
+            "{:?}",
+            CodeExchange {
+                code: secret,
+                client_id: secret,
+                redirect_uri: secret,
+                challenge: secret,
+                resource: None,
+                ip: None,
+            }
+        ),
+        format!(
+            "{:?}",
+            Refresh {
+                token: secret,
+                client_id: secret,
+                write: None,
+                resource: None,
+                ip: None,
+            }
+        ),
+    ];
+    for value in printed {
+        assert!(!value.contains(secret), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_grant_made_under_another_public_url_is_neither_exchanged_nor_refreshed() {
+    let mut site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let code = site.code(&cookie, &client_id).await;
+    let held = site.connected(&cookie).await;
+    let (moved, _) = app_over(
+        &site.db,
+        &site.clock,
+        &[("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")],
+    );
+    site.app = moved;
+
+    assert_refused(
+        &site.exchange(&client_id, &code, &[]).await,
+        "invalid_target",
+    );
+    assert_refused(&site.refresh(&held, &[]).await, "invalid_target");
+}
+
+#[tokio::test]
+async fn a_token_request_that_asks_for_the_wrong_thing_says_which() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let code = site.code(&cookie, &client_id).await;
+    assert_refused(
+        &site
+            .exchange(&client_id, &code, &[("code_verifier", "short")])
+            .await,
+        "invalid_request",
+    );
+    assert_refused(
+        &site
+            .exchange(&client_id, &code, &[("resource", "https://other/mcp/")])
+            .await,
+        "invalid_target",
+    );
+    let shown = site
+        .get(&query(&client_id, MCP_REDIRECT_URI, &[]), &cookie)
+        .await;
+    let request_id = field(&shown, "request_id");
+    let approved = site.decide(&cookie, &request_id, "approve", true).await;
+    let code = parameter(&field(&approved, "redirect_to"), "code").expect("a code");
+    let held = tokens(&site.exchange(&client_id, &code, &[]).await, &client_id);
+    assert_refused(
+        &site.refresh(&held, &[("scope", "admin")]).await,
+        "invalid_scope",
+    );
+    assert_refused(
+        &site.refresh(&held, &[("scope", "mcp:write")]).await,
+        "invalid_scope",
+    );
+
+    for (uri, pairs) in [
+        ("/oauth/token", &[("grant_type", "refresh_token")][..]),
+        ("/oauth/revoke", &[("token", "t")]),
+        ("/oauth/revoke", &[("client_id", "c")]),
+        ("/oauth/revoke", &[("token", "t\n"), ("client_id", "c")]),
+        (
+            "/oauth/revoke",
+            &[("token", "t"), ("client_id", "c"), ("token", "u")],
+        ),
+    ] {
+        assert_refused(&site.form(uri, pairs).await, "invalid_request");
+    }
+    let implicit = json!({"redirect_uris": [MCP_REDIRECT_URI], "response_types": ["token"]});
+    let reply = site.register(implicit).await;
+    assert_eq!(field(&reply, "error"), "invalid_client_metadata");
+}
+
+#[tokio::test]
+async fn an_authorization_request_out_of_bounds_is_shown() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let long_id = format!("mcpc_{}", "a".repeat(600));
+    let long_state = "s".repeat(2049);
+    for (client, change, detail) in [
+        (
+            long_id.as_str(),
+            ("scope", "mcp:read"),
+            "client_id is too long",
+        ),
+        (
+            &client_id,
+            ("state", long_state.as_str()),
+            "state is too long",
+        ),
+        ("plain-name", ("scope", "mcp:read"), "Unknown client"),
+        (
+            "https://client.example/",
+            ("scope", "mcp:read"),
+            "metadata document could not be used",
+        ),
+    ] {
+        let reply = site
+            .get(&query(client, MCP_REDIRECT_URI, &[change]), &cookie)
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+        assert!(reply.text().contains(detail), "{}", reply.text());
+    }
+    // A client_id too long to be one is refused without being looked up.
+    assert_refused(
+        &site.exchange(&long_id, "no-such-code", &[]).await,
+        "invalid_grant",
+    );
+    assert_eq!(
+        site.count("audit_events WHERE action = 'mcp.token' AND client_name IS NULL")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_answer_keeps_the_redirect_uris_query_and_invents_no_state() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let redirect = "https://app.example/cb?tenant=1";
+    let reply = site.register(json!({"redirect_uris": [redirect]})).await;
+    let client_id = field(&reply, "client_id");
+    let asked = query(
+        &client_id,
+        redirect,
+        &[("state", ""), ("scope", "mcp:read")],
+    );
+    let shown = site.get(&asked, &cookie).await;
+    assert_eq!(shown.json()["requested"], "read", "{}", shown.text());
+
+    let approved = site
+        .decide(&cookie, &field(&shown, "request_id"), "approve", false)
+        .await;
+
+    let answer = field(&approved, "redirect_to");
+    assert!(
+        answer.starts_with("https://app.example/cb?tenant=1&code="),
+        "{answer}"
+    );
+    assert_eq!(parameter(&answer, "state"), None);
+}
+
+#[tokio::test]
+async fn a_table_full_of_requests_being_decided_asks_to_wait_for_one() {
+    let site = site().await;
+    let (user_id, _) = site.user("ada", AccessLevel::Write, &[]).await;
+    flood(&site, 1000, site.clock.now() - Duration::hours(2)).await;
+    site.run(&format!(
+        "INSERT INTO oauth_requests (secret_hash, session_id, user_id, client_id, client_name, \
+           redirect_uri, code_challenge, resource, write_requested, expires_at) \
+         SELECT client_id, 1, {user_id}, client_id, 'flood', 'http://127.0.0.1/', 'c', 'r', FALSE, \
+           TIMESTAMPTZ '{}' FROM oauth_clients",
+        (site.clock.now() + Duration::minutes(5)).to_rfc3339()
+    ))
+    .await;
+
+    let full = site
+        .register(json!({"redirect_uris": [MCP_REDIRECT_URI]}))
+        .await;
+
+    assert_eq!(full.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(full.header("retry-after").as_deref(), Some("600"));
+}
+
+#[tokio::test]
+async fn refusals_from_one_ipv6_subnet_share_one_entry() {
+    let site = site_with(&[
+        ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+    ])
+    .await;
+    for address in ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp/")
+            .header("authorization", "Bearer unknown")
+            .header("x-forwarded-for", address)
+            .body(Body::from("{}"))
+            .expect("the request builds");
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 1));
+        let _ = request.extensions_mut().insert(ConnectInfo(proxy));
+        let reply = send(&site.app, request).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        site.count(
+            "audit_events WHERE detail->>'source' = '2001:db8:1:2::/64' \
+             AND detail->>'suppressed' = '1'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_stands_when_the_audit_log_cannot_be_written() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let shown = site
+        .get(&query(&client_id, MCP_REDIRECT_URI, &[]), &cookie)
+        .await;
+    let approved = site
+        .decide(&cookie, &field(&shown, "request_id"), "approve", true)
+        .await;
+    let code = parameter(&field(&approved, "redirect_to"), "code").expect("a code");
+    let held = tokens(&site.exchange(&client_id, &code, &[]).await, &client_id);
+    site.run("ALTER TABLE audit_events RENAME TO audit_events_gone")
+        .await;
+
+    assert_eq!(site.mcp_status("unknown").await, StatusCode::UNAUTHORIZED);
+    let written = site
+        .tool(
+            &held.access,
+            "link_issue",
+            json!({"test_id": 1, "number": 2}),
+        )
+        .await;
+    assert!(written.contains("cannot write"), "{written}");
+}
+
+#[tokio::test]
+async fn a_broken_store_is_a_server_error_and_never_a_sign_in() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let held = site.connected(&cookie).await;
+    let asked = query(&held.client_id, MCP_REDIRECT_URI, &[]);
+
+    // Values no release writes: the request fails, and nothing is guessed.
+    site.run("INSERT INTO user_repos (user_id, repo_name) SELECT id, '' FROM users")
+        .await;
+    site.run("UPDATE users SET all_repos = FALSE").await;
+    assert_eq!(
+        site.mcp_status(&held.access).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    site.run("ALTER TABLE users DROP CONSTRAINT ck_users_access_level")
+        .await;
+    site.run("UPDATE users SET access_level = 'root'").await;
+    assert_eq!(
+        site.mcp_status(&held.access).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    site.run("UPDATE users SET access_level = 'write', all_repos = TRUE")
+        .await;
+    site.run("UPDATE oauth_clients SET redirect_uris = '{}'")
+        .await;
+    assert_eq!(
+        site.get(&asked, &cookie).await.status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    site.run("ALTER TABLE oauth_tokens RENAME TO oauth_tokens_gone")
+        .await;
+    assert_eq!(
+        site.mcp_status(&held.access).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }
