@@ -8,6 +8,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tokio::sync::Notify;
 
@@ -72,6 +73,7 @@ pub struct AppState {
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
     refusals: Arc<RefusalLimit>,
+    forwarded_peer_warned: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -100,6 +102,7 @@ impl AppState {
             signin: Arc::default(),
             oauth: Arc::default(),
             refusals: Arc::default(),
+            forwarded_peer_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -215,6 +218,13 @@ impl AppState {
         self
     }
 
+    /// Claims the single untrusted-forwarded-peer warning for this start.
+    pub(crate) fn claim_forwarded_peer_warning(&self) -> bool {
+        !self
+            .forwarded_peer_warned
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Fires `signal` when a request enters the app, for the one test that must
     /// know a body is being read.
     ///
@@ -255,6 +265,10 @@ pub fn build_app(state: AppState) -> Router {
     with_common_layers(router, &settings)
         .layer(axum::middleware::map_response(deny_framing))
         .layer(axum::middleware::map_response(no_store))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::warn_untrusted_forwarded_peer,
+        ))
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival
         // is reported even for a request the body limit or the CORS policy refuses
@@ -557,16 +571,30 @@ fn hex_digit(byte: u8) -> Option<u8> {
 }
 
 /// The request path with one trailing slash removed, query string kept.
+///
+/// A target that would leave this origin is refused, so a path such as
+/// `//evil.example/` answers 404 instead of a redirect. Both the raw and the
+/// decoded path are checked, because a browser decodes `%2f` and `%5c` before it
+/// resolves a `Location`.
 fn without_trailing_slash(uri: &Uri) -> Option<String> {
     let path = uri.path();
     if path == "/" {
         return None;
     }
     let trimmed = path.strip_suffix('/')?;
+    let decoded = percent_decode(trimmed)?;
+    if leaves_origin(&decoded) {
+        return None;
+    }
     let mut target = trimmed.to_owned();
     if let Some(query) = uri.query() {
         target.push('?');
         target.push_str(query);
     }
     Some(target)
+}
+
+/// Whether `path` would be read as another origin in a `Location` header.
+fn leaves_origin(path: &str) -> bool {
+    path.starts_with("//") || path.starts_with("/\\")
 }

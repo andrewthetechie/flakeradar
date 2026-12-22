@@ -14,7 +14,8 @@
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -465,6 +466,12 @@ pub async fn ingest(
     ApiQuery(query): ApiQuery<IngestQuery>,
     request: Request,
 ) -> RouteResult<Response> {
+    let repo_name = normalize_repo(&query.repo).map_err(|error| identity_error(&error))?;
+    let project_name =
+        normalize_project(query.project.as_deref()).map_err(|error| identity_error(&error))?;
+    let root = normalize_root(query.root.as_deref()).map_err(|error| identity_error(&error))?;
+    auth.require_write_for(&state, "report.upload", None, &repo_name)
+        .await?;
     let content = report_body(request).await?;
     if content.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Empty report body").into());
@@ -474,12 +481,6 @@ pub async fn ingest(
             ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "Report exceeds 20 MB limit").into(),
         );
     }
-    let repo_name = normalize_repo(&query.repo).map_err(|error| identity_error(&error))?;
-    let project_name =
-        normalize_project(query.project.as_deref()).map_err(|error| identity_error(&error))?;
-    let root = normalize_root(query.root.as_deref()).map_err(|error| identity_error(&error))?;
-    auth.require_write_for(&state, "report.upload", None, &repo_name)
-        .await?;
     let line_base = query.line_base;
     parse_report_body(content.clone(), line_base).await?;
     // The number `validate` already accepted, or nothing at all: a value past the
@@ -619,6 +620,29 @@ fn blank_to_none(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// A Caller with write Access, checked before a JSON upload body is read.
+///
+/// The Pipeline body names its Repo, so the Scope check waits for the parsed
+/// body, but the Access level is known from the credential and is refused
+/// before the server buffers a body that cannot be accepted.
+pub(crate) struct WriteUpload(Auth);
+
+impl FromRequestParts<AppState> for WriteUpload {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = Auth::from_request_parts(parts, state).await?;
+        if !auth.caller.access.can_write() {
+            auth.record_denial(state, "report.upload", None, None).await;
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden"));
+        }
+        Ok(Self(auth))
+    }
+}
+
 /// Accepts one attempt of one Pipeline run as a JSON report.
 ///
 /// The body already validated and normalized, so the stored body is canonical
@@ -642,9 +666,9 @@ fn blank_to_none(value: Option<String>) -> Option<String> {
 ,
     security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
-pub async fn ingest_pipeline(
+pub(crate) async fn ingest_pipeline(
     State(state): State<AppState>,
-    auth: Auth,
+    WriteUpload(auth): WriteUpload,
     ApiJson(payload): ApiJson<PipelineReportIn>,
 ) -> RouteResult<Response> {
     let repo_name = normalize_repo(&payload.repo).map_err(|error| identity_error(&error))?;

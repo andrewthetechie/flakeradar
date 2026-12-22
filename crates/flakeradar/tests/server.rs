@@ -572,3 +572,66 @@ async fn a_worker_loop_that_died_makes_serve_return_an_error_and_release_the_loc
     })
     .await;
 }
+
+#[tokio::test]
+async fn start_up_warns_when_listening_beyond_loopback_without_https_public_url() {
+    let db = TestDb::empty().await.expect("a test database is available");
+    let mut settings = settings_for(&db);
+    settings.host = "0.0.0.0".to_owned();
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings))
+            .await
+            .expect("the server starts");
+        drop(server);
+    })
+    .await;
+    assert!(
+        logged.contains("PUBLIC_URL is not https"),
+        "a non-loopback listen with no https public URL warns: {logged}"
+    );
+    assert!(logged.contains("0.0.0.0"), "{logged}");
+
+    let mut settings = settings_for(&db);
+    settings.host = "0.0.0.0".to_owned();
+    settings.public_url = "http://flake.example.com".to_owned();
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings))
+            .await
+            .expect("the server starts");
+        drop(server);
+    })
+    .await;
+    assert!(
+        logged.contains("PUBLIC_URL is not https"),
+        "plain http on a non-loopback listen warns: {logged}"
+    );
+
+    let mut settings = settings_for(&db);
+    settings.host = "0.0.0.0".to_owned();
+    settings.public_url = "https://flake.example.com".to_owned();
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings))
+            .await
+            .expect("the server starts");
+        drop(server);
+    })
+    .await;
+    assert!(
+        !logged.contains("PUBLIC_URL is not https"),
+        "https on a non-loopback listen does not warn: {logged}"
+    );
+
+    let mut settings = settings_for(&db);
+    settings.host = "127.0.0.1".to_owned();
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings))
+            .await
+            .expect("the server starts");
+        drop(server);
+    })
+    .await;
+    assert!(
+        !logged.contains("PUBLIC_URL is not https"),
+        "a loopback listen does not warn: {logged}"
+    );
+}

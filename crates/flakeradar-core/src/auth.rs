@@ -19,12 +19,12 @@ use crate::identity::{IdentityError, normalize_repo};
 /// The fewest characters a password may hold.
 pub const PASSWORD_MIN_CHARS: usize = 12;
 
-/// The most characters a password may hold.
+/// The most bytes a password may hold.
 ///
 /// A password is sent to Argon2 on every login and change, so an unbounded
-/// string would let one request spend arbitrary CPU. 1024 characters is far
+/// string would let one request spend arbitrary CPU. 1024 bytes is far
 /// more than a password manager generates while bounding the work.
-pub const PASSWORD_MAX_CHARS: usize = 1024;
+pub const PASSWORD_MAX_BYTES: usize = 1024;
 
 /// What a Caller may do inside its Scope.
 #[derive(
@@ -93,10 +93,9 @@ impl fmt::Display for AccessLevel {
 
 /// The Repos a Caller can see and act on: all of them, or a list of normalized
 /// names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Every Repo, including ones created later.
-    #[default]
     All,
     /// Only the named Repos, each a normalized `owner/name`.
     Repos(BTreeSet<String>),
@@ -382,8 +381,8 @@ pub enum PasswordError {
     /// The password is shorter than [`PASSWORD_MIN_CHARS`].
     #[error("password must be at least {PASSWORD_MIN_CHARS} characters long")]
     TooShort,
-    /// The password is longer than [`PASSWORD_MAX_CHARS`].
-    #[error("password must be at most {PASSWORD_MAX_CHARS} characters long")]
+    /// The password is longer than [`PASSWORD_MAX_BYTES`] bytes.
+    #[error("password must be at most {PASSWORD_MAX_BYTES} bytes long")]
     TooLong,
     /// The password has no letter.
     #[error("password must contain a letter")]
@@ -411,7 +410,7 @@ pub fn validate_password(password: &str) -> Result<(), PasswordError> {
     if length < PASSWORD_MIN_CHARS {
         return Err(PasswordError::TooShort);
     }
-    if length > PASSWORD_MAX_CHARS {
+    if password.len() > PASSWORD_MAX_BYTES {
         return Err(PasswordError::TooLong);
     }
     let letter = password.chars().any(char::is_alphabetic);
@@ -783,6 +782,16 @@ mod tests {
         assert_eq!(
             validate_password(&"a".repeat(1025)),
             Err(PasswordError::TooLong)
+        );
+        assert_eq!(
+            validate_password(&format!("{}1!", "é".repeat(511))),
+            Ok(()),
+            "1024 bytes is the maximum"
+        );
+        assert_eq!(
+            validate_password(&format!("{}1!", "é".repeat(512))),
+            Err(PasswordError::TooLong),
+            "the maximum counts bytes, not characters"
         );
         assert_eq!(TokenStatus::Active.to_string(), "active");
     }

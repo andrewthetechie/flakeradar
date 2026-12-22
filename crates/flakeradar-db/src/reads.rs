@@ -184,7 +184,7 @@ impl ReadSettings {
 /// spellings the identity rules accept and an un-normalized scope cannot exist.
 /// `project` requires `repo`, because the same Project name exists in other
 /// Repos; a caller that gives only a Project is refused before any query runs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     repo: Option<String>,
     project: Option<String>,
@@ -447,7 +447,7 @@ mod tests {
             .expect("a scope");
         assert_eq!(scope.repo(), Some("acme/app"));
         assert_eq!(scope.project(), Some("backend"));
-        let empty = super::Scope::default();
+        let empty = super::Scope::for_access(flakeradar_core::auth::Scope::all());
         assert_eq!(empty.repo(), None);
         assert_eq!(empty.project(), None);
         // Test and Job flows build a scope from a Repo and a Project name, and the
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(repo_only.suffix(), " WHERE r.name = $1");
         let mut empty = Binds::new();
         apply_scope(
-            &super::Scope::default(),
+            &super::Scope::for_access(flakeradar_core::auth::Scope::all()),
             entity(EntityKind::Test),
             &mut empty,
         );

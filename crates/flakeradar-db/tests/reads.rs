@@ -71,6 +71,11 @@ fn options(change: impl FnOnce(&mut ListOptions)) -> ListOptions {
     options
 }
 
+/// A scope over every Repo with no Repo or Project filter.
+fn all_repos() -> Scope {
+    Scope::for_access(flakeradar_core::auth::Scope::all())
+}
+
 /// The one listing call, in the Tests shape this file's cases read.
 async fn list_tests(
     db: &impl sea_orm::ConnectionTrait,
@@ -101,7 +106,9 @@ async fn list_jobs(
     options: ListOptions,
     settings: &ReadSettings,
 ) -> Result<JobPage, DbError> {
-    let scope = Scope::new(repo.map(str::to_owned), None).unwrap_or_default();
+    let scope = Scope::new(repo.map(str::to_owned), None)
+        .expect("the test names a valid Repo")
+        .with_access(flakeradar_core::auth::Scope::all());
     list_jobs_scoped(db, &scope, filters, options, settings).await
 }
 
@@ -169,7 +176,7 @@ fn repo_scope(name: &str) -> Scope {
 async fn search_tests_is_a_scoped_literal_substring_worst_first() {
     let db = TestDb::new().await.expect("a test database");
     let (wanted, _) = seed_search(&db).await;
-    let found = search_tests(db.connection(), &Scope::default(), "LOGIN", &settings(), 20)
+    let found = search_tests(db.connection(), &all_repos(), "LOGIN", &settings(), 20)
         .await
         .expect("the search");
     assert_eq!(found.len(), 2);
@@ -186,11 +193,11 @@ async fn search_tests_is_a_scoped_literal_substring_worst_first() {
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].id, i64::from(wanted));
     assert_eq!(scoped[0].trend, None);
-    let literal = search_tests(db.connection(), &Scope::default(), "%25", &settings(), 20)
+    let literal = search_tests(db.connection(), &all_repos(), "%25", &settings(), 20)
         .await
         .expect("the literal search");
     assert_eq!(literal, Vec::new());
-    let limited = search_tests(db.connection(), &Scope::default(), "test_", &settings(), 1)
+    let limited = search_tests(db.connection(), &all_repos(), "test_", &settings(), 1)
         .await
         .expect("the limited search");
     assert_eq!(limited.len(), 1);
@@ -258,14 +265,14 @@ async fn a_search_and_the_listing_answer_the_same_order() {
         .last_seen_at(at())
         .create(&db)
         .await;
-    let found = search_tests(db.connection(), &Scope::default(), "cron", &settings(), 20)
+    let found = search_tests(db.connection(), &all_repos(), "cron", &settings(), 20)
         .await
         .expect("the search");
     let searched: Vec<i64> = found.iter().map(|item| item.id).collect();
     assert_eq!(searched, vec![i64::from(newer.id), i64::from(older.id)]);
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters {
             q: Some("cron".to_owned()),
             ..Default::default()
@@ -323,7 +330,7 @@ async fn find_test_ids_matches_the_name_and_the_classname() {
     );
     // A scope that names no Repo binds no Repo condition either: nothing panics and
     // no default Repo is invented, so the name answers in every Repo at once.
-    let unnamed = find_test_ids(db.connection(), &Scope::default(), "test_login", None)
+    let unnamed = find_test_ids(db.connection(), &all_repos(), "test_login", None)
         .await
         .expect("the lookup over every Repo");
     assert_eq!(
@@ -428,7 +435,7 @@ async fn the_flaky_only_listing_keeps_only_flaky_rows() {
     make_test_case(&project).name("stable").create(&db).await;
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.flaky_only = true),
         &settings(),
@@ -447,7 +454,7 @@ async fn a_page_whose_offset_overflows_is_an_error() {
     let db = TestDb::new().await.expect("a test database");
     let error = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| {
             options.page = Some(i64::MAX);
@@ -514,7 +521,7 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
     };
     let opts = options(|_| {});
     let tests = Listing {
-        scope: Scope::default(),
+        scope: all_repos(),
         options: opts.clone(),
         filters: EntityFilters::Test(filters.clone()),
     };
@@ -525,15 +532,9 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         matches!(through, ListingPage::Test(_)),
         "a Test listing answered {through:?}"
     );
-    let page = list_tests(
-        db.connection(),
-        &Scope::default(),
-        filters,
-        opts,
-        &settings(),
-    )
-    .await
-    .expect("the Tests page");
+    let page = list_tests(db.connection(), &all_repos(), filters, opts, &settings())
+        .await
+        .expect("the Tests page");
     assert_eq!(
         page.total, 1,
         "the search matched three rows and each filter hides one: {page:?}"
@@ -562,7 +563,7 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
     };
     let opts = options(|_| {});
     let jobs = Listing {
-        scope: Scope::new(Some("acme/app".to_owned()), None).unwrap_or_default(),
+        scope: Scope::new(Some("acme/app".to_owned()), None).expect("a scope"),
         options: opts.clone(),
         filters: EntityFilters::Job(filters.clone()),
     };
@@ -620,7 +621,7 @@ async fn list_tests_sorts_by_proven_flakes_and_by_last_seen() {
         .await;
     let by_proven = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.sort = Some(SortKey::Proven)),
         &settings(),
@@ -630,7 +631,7 @@ async fn list_tests_sorts_by_proven_flakes_and_by_last_seen() {
     assert_eq!(by_proven.items[0].name, "proven");
     let by_seen = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
@@ -658,7 +659,7 @@ async fn list_tests_applies_the_engine_defaults_when_options_name_none() {
         .await;
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         ListOptions::default(),
         &settings(),
@@ -722,7 +723,7 @@ async fn list_tests_sorts_by_impacted_runs() {
 
     let by_impact = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.sort = Some(SortKey::Impact)),
         &settings(),
@@ -802,7 +803,7 @@ async fn impact_test(db: &TestDb, project: &projects::Model) -> test_cases::Mode
 async fn listed_tests(db: &TestDb) -> TestPage {
     list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|_| {}),
         &settings(),
@@ -889,7 +890,7 @@ async fn the_impact_window_counts_runs_branches_and_time_lost() {
     assert_eq!(detail.test.impacted_runs, 2);
     assert_eq!(detail.test.impacted_branches, 2);
     assert_eq!(detail.test.time_lost_seconds, 5.0);
-    let found = search_tests(db.connection(), &Scope::default(), "flaky", &settings(), 20)
+    let found = search_tests(db.connection(), &all_repos(), "flaky", &settings(), 20)
         .await
         .expect("the search");
     assert_eq!(found[0].impacted_runs, 2);
@@ -1036,7 +1037,7 @@ async fn the_listing_reports_a_first_seen_timestamp_and_whether_the_test_is_new(
         .await;
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
@@ -1089,7 +1090,7 @@ async fn the_new_filter_lists_only_tests_first_seen_in_the_window() {
     };
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters {
             new: true,
             ..TestListFilters::default()
@@ -1104,7 +1105,7 @@ async fn the_new_filter_lists_only_tests_first_seen_in_the_window() {
     // does today.
     let hidden = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.sort = Some(SortKey::LastSeen)),
         &settings(),
@@ -1116,7 +1117,7 @@ async fn the_new_filter_lists_only_tests_first_seen_in_the_window() {
     // And asking for stable rows, it still answers both of them.
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| {
             options.sort = Some(SortKey::LastSeen);
@@ -1478,11 +1479,11 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         .failures(1)
         .create(&db)
         .await;
-    let counted = summary(db.connection(), &Scope::default(), &settings())
+    let counted = summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the summary");
     assert_eq!(counted.executions_30d, 3);
-    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
+    let jobs = job_summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the job summary");
     assert_eq!(jobs.job_executions_30d, 2);
@@ -1496,11 +1497,11 @@ async fn the_summaries_read_score_history_and_never_the_execution_tables() {
         )
         .await
         .expect("the tables are renamed");
-    let counted = summary(db.connection(), &Scope::default(), &settings())
+    let counted = summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the summary still answers");
     assert_eq!(counted.total_tests, 1);
-    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
+    let jobs = job_summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the job summary still answers");
     assert_eq!(jobs.total_jobs, 1);
@@ -1528,7 +1529,7 @@ async fn a_summary_ignores_a_category_the_enum_does_not_know() {
         .failure_category("bogus")
         .create(&db)
         .await;
-    let counted = summary(db.connection(), &Scope::default(), &settings())
+    let counted = summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the summary");
     assert_eq!(counted.total_tests, 1);
@@ -1839,7 +1840,7 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
         .await;
     make_test_case(&project).name("c").create(&db).await;
 
-    let counted = summary(db.connection(), &Scope::default(), &settings())
+    let counted = summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the summary");
     assert_eq!(
@@ -1854,7 +1855,7 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
 
     let page = list_tests(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         TestListFilters::default(),
         options(|options| options.flaky_only = true),
         &settings(),
@@ -1879,7 +1880,7 @@ async fn every_sql_tier_comparison_reads_the_stored_flaky_state() {
         .create(&db)
         .await;
     make_job(&pipeline).name("c").create(&db).await;
-    let jobs = job_summary(db.connection(), &Scope::default(), &settings())
+    let jobs = job_summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the job summary");
     assert_eq!(
@@ -1924,7 +1925,7 @@ async fn the_summary_counts_each_tier_from_the_stored_state() {
         make_run(&project).ci_run_id(ci_run_id).create(&db).await;
     }
 
-    let counted = summary(db.connection(), &Scope::default(), &settings())
+    let counted = summary(db.connection(), &all_repos(), &settings())
         .await
         .expect("the summary");
     assert_eq!(
@@ -2054,7 +2055,7 @@ async fn a_scope_with_no_repo_names_no_ci_run_and_no_job_link() {
         "the named Repo holds the link"
     );
     assert!(
-        test_job_links(db.connection(), &Scope::default(), &ci_job_ids)
+        test_job_links(db.connection(), &all_repos(), &ci_job_ids)
             .await
             .expect("the unscoped links")
             .is_empty(),
@@ -2063,7 +2064,7 @@ async fn a_scope_with_no_repo_names_no_ci_run_and_no_job_link() {
 
     let missing = ci_run_failures(
         db.connection(),
-        &Scope::default(),
+        &all_repos(),
         &run_id("1"),
         None,
         &settings(),

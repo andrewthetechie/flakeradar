@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
-    PASSWORD_MAX_CHARS, PasswordError, Scope, TokenStatus, UserOut, validate_password,
+    PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
 use rand::RngCore as _;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -66,6 +66,9 @@ pub enum AuthError {
     /// A field breaks its rule.
     #[error("{0}")]
     Invalid(String),
+    /// The request is missing a required field or combination.
+    #[error("{0}")]
+    BadRequest(String),
     /// The named User or token does not exist.
     #[error("{0}")]
     NotFound(String),
@@ -660,6 +663,17 @@ pub async fn update_user(
     if !new_access.is_admin() {
         guard_last_admin(&active_admins, &current)?;
     }
+    if current.access_level.is_admin()
+        && !new_access.is_admin()
+        && patch.all_repos.is_none()
+        && patch.repos.is_none()
+    {
+        transaction.rollback().await?;
+        return Err(AuthError::BadRequest(
+            "Demoting an admin requires a Scope: send all_repos or repos with the new access_level"
+                .to_owned(),
+        ));
+    }
     let new_all = patch.all_repos.unwrap_or(current.all_repos) || new_access.is_admin();
     let source_repos = match &patch.repos {
         Some(repos) => repos.clone(),
@@ -979,7 +993,12 @@ pub async fn verify_login(
     let Some(row) = one(db, sql, vec![Value::from(key)]).await? else {
         // Hash a dummy value at the same cost so an unknown username takes about
         // as long as a wrong password.
-        let _ = hash_password_off_thread(password.chars().take(PASSWORD_MAX_CHARS).collect()).await;
+        let mut end = password.len().min(PASSWORD_MAX_BYTES);
+        while !password.is_char_boundary(end) {
+            end -= 1;
+        }
+        let bounded = password.get(..end).unwrap_or_default().to_owned();
+        let _ = hash_password_off_thread(bounded).await;
         return Ok(None);
     };
     let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
@@ -1487,8 +1506,8 @@ pub async fn rotate_token(
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE api_token_secrets SET valid_until = $2 \
-             WHERE token_id = $1 AND valid_until IS NULL",
+            "UPDATE api_token_secrets SET valid_until = LEAST(valid_until, $2) \
+             WHERE token_id = $1 AND (valid_until IS NULL OR valid_until > $2)",
             vec![Value::from(token_id), Value::from(until)],
         ))
         .await?;

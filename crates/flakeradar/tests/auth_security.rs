@@ -473,7 +473,8 @@ async fn concurrent_admin_demotions_leave_one_active_admin() {
     let two = seed_user(&db, "admin-two", AccessLevel::Admin, true, &[]).await;
     let patch = flakeradar_db::auth::UserPatch {
         access_level: Some(AccessLevel::Read),
-        ..flakeradar_db::auth::UserPatch::default()
+        all_repos: Some(false),
+        repos: Some(vec!["acme/one".to_owned()]),
     };
     let caller = Caller::cli();
     let now = instant();
@@ -541,4 +542,288 @@ async fn rotating_an_expired_token_issues_a_secret_that_stays_expired() {
             .is_none(),
         "an expired token's rotated secret is still expired"
     );
+}
+
+#[tokio::test]
+async fn rotating_with_no_overlap_ends_every_earlier_secret() {
+    let db = TestDb::new().await.expect("a test database");
+    let created = db_auth::create_token(
+        db.connection(),
+        &NewToken {
+            name: "ci".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            expires_at: None,
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the token is created");
+    let first = created.secret;
+    let second = db_auth::rotate_token(
+        db.connection(),
+        created.token.id,
+        7 * 24 * 60 * 60,
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the first rotation runs")
+    .secret;
+    let third = db_auth::rotate_token(
+        db.connection(),
+        created.token.id,
+        0,
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the second rotation runs")
+    .secret;
+    for (label, secret) in [("first", &first), ("second", &second)] {
+        assert!(
+            db_auth::resolve_token(db.connection(), secret, instant())
+                .await
+                .expect("the lookup runs")
+                .is_none(),
+            "the {label} secret is ended by the no-overlap rotation"
+        );
+    }
+    let app = app_at(&db);
+    for secret in [&first, &second] {
+        let reply = send_json(
+            &app,
+            Method::GET,
+            "/api/repos",
+            &[("x-api-key", secret)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "an ended secret answers 401: {}",
+            reply.text()
+        );
+    }
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[("x-api-key", &third)],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn a_session_cookie_works_behind_a_basic_auth_proxy_but_a_wrong_bearer_fails() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = seed_user(&db, "ada", AccessLevel::Read, true, &[]).await;
+    let session = cookie(&db, user.id).await;
+    let app = app_at(&db);
+
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[
+            ("cookie", session.as_str()),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "non-Bearer schemes are ignored: {}",
+        reply.text()
+    );
+
+    for scheme in ["Basic dXNlcjpwYXNz", "Digest username=\"ada\"", "Basic"] {
+        let reply = send_json(
+            &app,
+            Method::GET,
+            "/api/repos",
+            &[("cookie", session.as_str()), ("authorization", scheme)],
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{scheme}");
+    }
+
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[
+            ("cookie", session.as_str()),
+            ("authorization", "Bearer wrong-token"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNAUTHORIZED,
+        "a wrong Bearer still fails: {}",
+        reply.text()
+    );
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/repos",
+        &[("cookie", session.as_str()), ("authorization", "Bearer")],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+
+    // A non-Bearer Authorization header must not turn a cookie request into a
+    // token request and skip the forced-password-change gate.
+    let forced = db_auth::create_user(
+        db.connection(),
+        &NewUser {
+            username: "forced".to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            must_change_password: true,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("the forced User is created");
+    let forced_cookie = cookie(&db, forced.id).await;
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/tests",
+        &[
+            ("cookie", forced_cookie.as_str()),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "password_change_required");
+}
+
+#[tokio::test]
+async fn a_password_over_the_byte_maximum_is_refused_when_created() {
+    let db = TestDb::new().await.expect("a test database");
+    let admin = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let admin_cookie = cookie(&db, admin.id).await;
+    let app = app_at(&db);
+    let headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ];
+    let over = format!("{}1!", "é".repeat(512));
+    assert!(over.chars().count() <= 1024 && over.len() > 1024);
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        &headers,
+        Some(json!({
+            "username": "bob",
+            "password": over,
+            "access_level": "read",
+            "all_repos": true,
+            "repos": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+
+    let exact = format!("{}1!", "é".repeat(511));
+    assert_eq!(exact.len(), 1024);
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        &headers,
+        Some(json!({
+            "username": "carol",
+            "password": exact,
+            "access_level": "read",
+            "all_repos": true,
+            "repos": []
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn demoting_an_admin_without_a_scope_answers_400_with_a_clear_message() {
+    let db = TestDb::new().await.expect("a test database");
+    let root = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let target = seed_user(&db, "target", AccessLevel::Admin, true, &[]).await;
+    let root_cookie = cookie(&db, root.id).await;
+    let app = app_at(&db);
+    let headers = [
+        ("cookie", root_cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ];
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{}", target.id),
+        &headers,
+        Some(json!({"access_level": "read"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let detail = reply.json()["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(detail.contains("Scope"), "{detail}");
+    assert!(
+        detail.contains("all_repos") && detail.contains("repos"),
+        "the message names the fields that carry a Scope: {detail}"
+    );
+    let reply = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/users/{}", target.id),
+        &[("cookie", root_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(reply.json()["access_level"], "admin");
+
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{}", target.id),
+        &headers,
+        Some(json!({"access_level": "read", "all_repos": false, "repos": ["acme/app"]})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["access_level"], "read");
+    assert_eq!(reply.json()["all_repos"], false);
+    assert_eq!(reply.json()["repos"], json!(["acme/app"]));
 }

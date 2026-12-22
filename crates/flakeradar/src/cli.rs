@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
-use flakeradar_core::auth::{AccessLevel, Caller, PASSWORD_MAX_CHARS, validate_password};
+use flakeradar_core::auth::{AccessLevel, Caller, PASSWORD_MAX_BYTES, validate_password};
 use flakeradar_db::clock::{Clock as _, SystemClock};
 use reqwest::StatusCode;
 
@@ -157,7 +157,7 @@ pub fn read_password() -> anyhow::Result<String> {
         return Ok(first);
     }
     let mut line = String::new();
-    let mut stdin = std::io::stdin().take((PASSWORD_MAX_CHARS as u64) + 2);
+    let mut stdin = std::io::stdin().take((PASSWORD_MAX_BYTES as u64) + 2);
     let _ = stdin
         .read_to_string(&mut line)
         .context("reading the password from standard input")?;

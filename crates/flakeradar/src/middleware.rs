@@ -57,6 +57,41 @@ pub async fn require_authenticated(
     next.run(Request::from_parts(parts, body)).await
 }
 
+/// The warning logged once when a forwarded header arrives from an untrusted peer.
+const UNTRUSTED_FORWARDED_PEER_WARNING: &str = "X-Forwarded-For came from a peer outside TRUSTED_PROXIES; set FLAKERADAR_TRUSTED_PROXIES to that proxy's address";
+
+/// Warns once per start when a forwarded header arrives from an untrusted peer.
+///
+/// The address a forwarded header names is ignored unless that peer is trusted,
+/// so a wrong list leaves every client behind the proxy sharing one rate-limit key.
+/// The warning names the peer and the setting, so an operator can fix the list.
+pub(crate) async fn warn_untrusted_forwarded_peer(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.headers().contains_key("x-forwarded-for")
+        && let Some(peer) = request
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip().to_canonical())
+        && !state
+            .settings()
+            .trusted_proxy_nets()
+            .iter()
+            .any(|net| net.contains(&peer))
+        && state.claim_forwarded_peer_warning()
+    {
+        tracing::warn!(
+            name: "server.untrusted_forwarded_peer",
+            peer = %peer,
+            setting = "FLAKERADAR_TRUSTED_PROXIES",
+            message = UNTRUSTED_FORWARDED_PEER_WARNING,
+        );
+    }
+    next.run(request).await
+}
+
 /// Adds `Cache-Control: no-store` to a response that carries no policy of its own.
 ///
 /// A handler that already chose a stricter value, such as the static asset

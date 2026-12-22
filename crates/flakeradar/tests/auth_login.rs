@@ -1221,6 +1221,26 @@ async fn an_admin_set_password_must_be_changed_before_anything_else() {
         .post(
             "/api/account/password",
             Some(&cookie),
+            change(PASSWORD, PASSWORD),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        site.get("/api/tests", Some(&cookie)).await.status,
+        StatusCode::FORBIDDEN,
+        "the forced-change gate stays closed after the same password"
+    );
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&cookie),
             change(PASSWORD, NEW_PASSWORD),
         )
         .await;
@@ -1497,6 +1517,129 @@ async fn account_routes_refuse_a_token_and_each_wrong_step() {
     let wrong = json!({"current_password": "wrong-password-1!"});
     let reply = site.post("/api/account/totp/disable", cookie, wrong).await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_new_password_must_differ_from_the_current_one() {
+    let site = site(&[]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let same = json!({"current_password": PASSWORD, "new_password": PASSWORD});
+    let reply = site
+        .post("/api/account/password", Some(&cookie), same.clone())
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(site.login("ada", PASSWORD).await.status, StatusCode::OK);
+
+    site.user("bob", AccessLevel::Read, true).await;
+    let forced = site.signed_in("bob").await;
+    let reply = site
+        .post("/api/account/password", Some(&forced), same)
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    let state = site.get("/api/auth/state", Some(&forced)).await.json();
+    assert_eq!(state["user"]["must_change_password"], true);
+    assert_eq!(
+        site.get("/api/tests", Some(&forced)).await.status,
+        StatusCode::FORBIDDEN,
+        "the forced-change gate stays closed"
+    );
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&forced),
+            json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn enabling_2fa_ends_other_sessions_but_keeps_mcp_grants() {
+    let public = flakeradar_test_support::MCP_PUBLIC_URL;
+    let site = site(&[
+        ("FLAKERADAR_TOTP_KEY", KEY_A),
+        ("FLAKERADAR_PUBLIC_URL", public),
+    ])
+    .await;
+    let signed =
+        flakeradar_test_support::mcp_sign_in(&site.app, &site.db, "ada", AccessLevel::Write, &[])
+            .await;
+    let login = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({"username": "ada", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let other = cookie_of(&login);
+    assert_ne!(other, signed.cookie);
+
+    let start = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/account/totp/start",
+        Some(&signed.cookie),
+        Some(json!({"current_password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let secret = text_of(&start.json(), "secret");
+    let confirm = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/account/totp/confirm",
+        Some(&signed.cookie),
+        Some(json!({"code": site.code(&secret)})),
+    )
+    .await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.text());
+
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&signed.cookie))
+            .await
+            .status,
+        StatusCode::OK,
+        "the session that enabled 2FA stays"
+    );
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&other)).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the User's other sessions end"
+    );
+    let mcp = flakeradar_test_support::mcp_call(
+        &site.app,
+        &signed.access_token,
+        "tools/list",
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        mcp.status,
+        StatusCode::OK,
+        "the MCP grant stays: {}",
+        mcp.text()
+    );
 }
 
 #[tokio::test]

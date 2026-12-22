@@ -12,11 +12,6 @@ use flakeradar_db::auth::{AuthError, hash_password, random_secret, verify_passwo
 
 use crate::gate::{Gate, GateError};
 
-/// The longest password that is ever hashed, in bytes.
-///
-/// No password manager makes one near this, and hashing time grows with input.
-pub const PASSWORD_MAX_BYTES: usize = 1024;
-
 /// Why a password could not be hashed or checked.
 #[derive(Debug, thiserror::Error)]
 pub enum HashingError {

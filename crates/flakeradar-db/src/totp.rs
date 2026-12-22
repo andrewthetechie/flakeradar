@@ -14,6 +14,7 @@ use sea_orm::{
 };
 
 use crate::audit::{self, AuditRecord};
+use crate::auth::hash_secret;
 use crate::error::DbError;
 use crate::oauth;
 use crate::sql::{get, one, rows};
@@ -48,6 +49,28 @@ impl std::fmt::Debug for StoredTotp {
             .field("user_id", &self.user_id)
             .field("key_id", &self.key_id)
             .field("confirmed", &self.confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a User's proof of their authenticator confirms.
+///
+/// `keep_secret` is the cookie secret of the session that sent the code; every
+/// other session of the User ends.
+#[derive(Clone, Copy)]
+pub struct Confirmation<'a> {
+    /// The time step of the accepted code, which cannot be used again.
+    pub step: i64,
+    /// The hashes of the recovery codes to store.
+    pub code_hashes: &'a [String],
+    /// The cookie secret of the session that stays signed in.
+    pub keep_secret: &'a str,
+}
+
+impl std::fmt::Debug for Confirmation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Confirmation")
+            .field("step", &self.step)
             .finish_non_exhaustive()
     }
 }
@@ -160,8 +183,9 @@ pub async fn start(
 /// Turns 2FA on for a pending enrollment and stores its recovery code hashes.
 ///
 /// `sealed` must still be the stored ciphertext, so a code proved against one
-/// secret cannot confirm a later one. The `totp.enable` entry commits with the
-/// change. Answers `false` when the pending secret is gone or replaced.
+/// secret cannot confirm a later one. Every session of the User ends except the
+/// one `proof` keeps, while MCP grants stay. The `totp.enable` entry commits with the change. Answers `false`
+/// when the pending secret is gone or replaced.
 ///
 /// # Errors
 ///
@@ -169,8 +193,7 @@ pub async fn start(
 pub async fn confirm(
     db: &(impl ConnectionTrait + TransactionTrait),
     sealed: &StoredTotp,
-    step: i64,
-    code_hashes: &[String],
+    proof: Confirmation<'_>,
     actor: &Caller,
     ip: Option<&str>,
     now: DateTimeWithTimeZone,
@@ -184,7 +207,7 @@ pub async fn confirm(
             Value::from(sealed.user_id),
             Value::from(sealed.ciphertext.clone()),
             Value::from(now),
-            Value::from(step),
+            Value::from(proof.step),
         ],
     )
     .await?;
@@ -198,7 +221,7 @@ pub async fn confirm(
         vec![Value::from(sealed.user_id)],
     )
     .await?;
-    for hash in code_hashes {
+    for hash in proof.code_hashes {
         let _ = exec(
             &transaction,
             "INSERT INTO recovery_codes (user_id, code_hash) VALUES ($1, $2)",
@@ -206,6 +229,15 @@ pub async fn confirm(
         )
         .await?;
     }
+    let _ = exec(
+        &transaction,
+        "DELETE FROM sessions WHERE user_id = $1 AND secret_hash <> $2",
+        vec![
+            Value::from(sealed.user_id),
+            Value::from(hash_secret(proof.keep_secret)),
+        ],
+    )
+    .await?;
     record(
         &transaction,
         "totp.enable",
