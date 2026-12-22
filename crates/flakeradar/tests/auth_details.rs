@@ -1162,7 +1162,7 @@ async fn auth_validation_and_admin_guard_edges_are_covered() {
         &UserPatch {
             access_level: Some(AccessLevel::Admin),
             all_repos: Some(false),
-            repos: Some(vec!["acme/app".to_owned()]),
+            repos: None,
         },
         &cli,
         None,

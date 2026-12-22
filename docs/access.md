@@ -169,7 +169,7 @@ A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowerca
 
 ### Change access or Scope
 
-Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. The change applies to the next request of that User. The server refuses to demote the last active admin. When you demote an admin, choose the new Scope.
+Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. Switching a User from `admin` to another level clears `All repos`, so choose `All repos` or add at least one Repo before you click `Save`. The change applies to the next request of that User. The server refuses to demote the last active admin. When you demote an admin, choose the new Scope.
 
 ### Disable and enable
 

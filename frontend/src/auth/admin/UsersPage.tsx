@@ -410,7 +410,12 @@ function UserFormDialog({
                   name="access-level"
                   className="size-3.5 accent-(--signal)"
                   checked={accessLevel === level}
-                  onChange={() => setAccessLevel(level)}
+                  onChange={() => {
+                    if (accessLevel === "admin" && level !== "admin") {
+                      setAllRepos(false);
+                    }
+                    setAccessLevel(level);
+                  }}
                 />
                 {level}
               </label>

@@ -3436,7 +3436,7 @@
         ]
       },
       "post": {
-        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "description": "A `repos` list without `all_repos` narrows the Scope. A non-empty `repos`\nlist with `all_repos` true answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
         "operationId": "create_token",
         "responses": {
           "201": {
@@ -3447,6 +3447,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "A field breaks its rule or all_repos and repos contradict"
           }
         },
         "security": [
@@ -3501,7 +3504,7 @@
         ]
       },
       "patch": {
-        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "description": "A `repos` list without `all_repos` sets `all_repos` to false. A non-empty\n`repos` list with `all_repos` true answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
         "operationId": "update_token",
         "parameters": [
           {
@@ -3527,6 +3530,9 @@
           },
           "404": {
             "description": "Token not found"
+          },
+          "422": {
+            "description": "A field breaks its rule or all_repos and repos contradict"
           }
         },
         "security": [
@@ -3639,7 +3645,7 @@
         ]
       },
       "post": {
-        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "description": "A `repos` list without `all_repos` narrows the Scope. A non-empty `repos`\nlist with `all_repos` true, or for an admin User, answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
         "operationId": "create_user",
         "responses": {
           "201": {
@@ -3653,6 +3659,9 @@
           },
           "409": {
             "description": "Username exists"
+          },
+          "422": {
+            "description": "A field breaks its rule or all_repos and repos contradict"
           }
         },
         "security": [
@@ -3740,7 +3749,7 @@
         ]
       },
       "patch": {
-        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "description": "A `repos` list without `all_repos` sets `all_repos` to false. A non-empty\n`repos` list with `all_repos` true, or for an admin User, answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
         "operationId": "update_user",
         "parameters": [
           {
@@ -3772,6 +3781,9 @@
           },
           "409": {
             "description": "Last active admin"
+          },
+          "422": {
+            "description": "A field breaks its rule or all_repos and repos contradict"
           }
         },
         "security": [

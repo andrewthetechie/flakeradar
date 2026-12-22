@@ -342,13 +342,19 @@ describe("UsersPage", () => {
     expect(within(dialog).getByText("An admin always has all repos.")).toBeInTheDocument();
     expect(within(dialog).queryByLabelText(/All repos/)).toBeNull();
     await user.click(within(dialog).getByRole("radio", { name: "write" }));
-    // Demotion must name the Scope the User keeps; All repos is explicit.
-    await user.click(within(dialog).getByLabelText(/All repos/));
+    // Switching an admin to another level clears All repos, so a Scope has to
+    // be chosen before Save is enabled.
+    const allRepos = within(dialog).getByLabelText(/All repos/);
+    expect(allRepos).not.toBeChecked();
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    expect(within(dialog).getByText(/Choose all repos or add at least one repo/)).toBeVisible();
     await user.type(
       within(dialog).getByLabelText("Repo name to add to the scope"),
       "acme/web{Enter}",
     );
-    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(save).toBeEnabled();
+    await user.click(save);
     await vi.waitFor(() => expect(patched).not.toBeNull());
     expect(patched).toEqual({ access_level: "write", all_repos: false, repos: ["acme/web"] });
   });

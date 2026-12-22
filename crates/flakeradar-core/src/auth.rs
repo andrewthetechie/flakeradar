@@ -111,7 +111,9 @@ impl Scope {
     /// Builds a Scope from the `all_repos` flag and a list of Repo names.
     ///
     /// A list is normalized to lowercase `owner/name`, sorted and deduplicated.
-    /// When `all_repos` is true the list is ignored.
+    /// When `all_repos` is true the list is ignored. A request handler that
+    /// accepts the flag and a list from a client must refuse the contradiction
+    /// before it builds a Scope here.
     ///
     /// # Errors
     ///
