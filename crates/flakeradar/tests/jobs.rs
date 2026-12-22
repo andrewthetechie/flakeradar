@@ -1353,3 +1353,39 @@ async fn a_pipeline_name_over_its_length_rule_is_a_422() {
         json!(["query", "pipeline"])
     );
 }
+
+#[tokio::test]
+async fn stored_non_http_job_urls_are_filtered_when_served() {
+    let db = TestDb::new().await.expect("a test database");
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    let job = make_job(&pipeline).name("test").create(&db).await;
+    make_job_execution(&job)
+        .status("failed")
+        .ci_job_id("J-BAD")
+        .ci_run_id("run-1")
+        .url("javascript:alert(1)")
+        .create(&db)
+        .await;
+    let summary = make_job(&pipeline)
+        .name("alls-green")
+        .summary(true)
+        .create(&db)
+        .await;
+    make_job_execution(&summary)
+        .status("failed")
+        .ci_job_id("J-S")
+        .ci_run_id("run-1")
+        .create(&db)
+        .await;
+
+    let app = app(&db, &[]);
+    let body = get(&app, &format!("/api/jobs/{}/history", job.id))
+        .await
+        .json();
+    assert_eq!(body["executions"][0]["url"], "");
+
+    let body = get(&app, &format!("/api/jobs/{}/history", summary.id))
+        .await
+        .json();
+    assert_eq!(body["executions"][0]["explained_by_jobs"][0]["url"], "");
+}

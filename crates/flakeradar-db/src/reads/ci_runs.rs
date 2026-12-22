@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::{
     classify::FailureCategory, dto::CiRunFailedJobOut, dto::CiRunFailuresOut,
-    dto::CiRunTestFailureOut, dto::ReportCountsOut, helpers::job_issue_url, helpers::tier_for,
-    model::ExecutionStatus, model::FailedJobOutcome, model::ReportStatus, types::CiRunId,
+    dto::CiRunTestFailureOut, dto::ReportCountsOut, helpers::job_issue_url, helpers::job_url,
+    helpers::tier_for, model::ExecutionStatus, model::FailedJobOutcome, model::ReportStatus,
+    types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
@@ -378,7 +379,7 @@ async fn ci_run_failed_jobs(
                 FailedJobOutcome::Unexplained
             },
             ci_job_id,
-            url: get(row, "url")?,
+            url: job_url(&get::<String>(row, "url")?),
             summary: get(row, "summary")?,
             tier: tier_for(score, flaky),
             flakiness_score: score,
