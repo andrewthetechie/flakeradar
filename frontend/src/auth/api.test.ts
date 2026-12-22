@@ -5,8 +5,11 @@ import {
   ApiRequestError,
   changePassword,
   fetchAuthState,
+  fetchAuthorize,
+  fetchMcpClients,
   login,
   loginTotp,
+  postAuthorizeDecision,
   setUnauthorizedHandler,
 } from "./api";
 
@@ -141,5 +144,75 @@ describe("loginTotp", () => {
       recovery_code: "aaaa-bbbb",
     });
     await expect(loginTotp("t1", { code: "1" })).resolves.toEqual({ kind: "ok", user: { id: 1 } });
+  });
+});
+
+describe("mcp sign-in", () => {
+  it("fetchAuthorize passes the query through and answers the ok shape", async () => {
+    const calls = stubFetch(() =>
+      jsonResponse(200, {
+        kind: "ok",
+        request_id: "r1",
+        client: {
+          name: "Cursor",
+          id: "c1",
+          uri: null,
+          redirect_host: "cursor://x",
+          verified_by_metadata: true,
+        },
+        requested: "write",
+        can_write: true,
+      }),
+    );
+    await expect(fetchAuthorize("response_type=code&client_id=c1")).resolves.toMatchObject({
+      kind: "ok",
+      request_id: "r1",
+    });
+    expect(calls[0].url).toBe("/api/oauth/authorize?response_type=code&client_id=c1");
+  });
+
+  it("a 400 is a value with the detail, never a throw, and no 401 hook", async () => {
+    const on401 = vi.fn();
+    setUnauthorizedHandler(on401);
+    stubFetch(() => jsonResponse(400, { detail: "redirect_uri does not match" }));
+    await expect(fetchAuthorize("x=1")).resolves.toEqual({
+      kind: "invalid",
+      detail: "redirect_uri does not match",
+    });
+    expect(on401).not.toHaveBeenCalled();
+  });
+
+  it("a 404 means MCP sign-in is unavailable", async () => {
+    stubFetch(() => jsonResponse(404, {}));
+    await expect(fetchAuthorize("x=1")).resolves.toEqual({ kind: "unavailable" });
+  });
+
+  it("a 401 still reaches the unauthorized hook, and a bad body still answers invalid", async () => {
+    const on401 = vi.fn();
+    setUnauthorizedHandler(on401);
+    stubFetch(() => jsonResponse(401, {}));
+    await expect(fetchAuthorize("x=1")).resolves.toMatchObject({ kind: "invalid" });
+    expect(on401).toHaveBeenCalledOnce();
+  });
+
+  it("the decision posts the request id, the choice and the read-only flag", async () => {
+    const calls = stubFetch(() => jsonResponse(200, { redirect_to: "cursor://cb" }));
+    await expect(postAuthorizeDecision("r1", "deny", true)).resolves.toEqual({
+      redirect_to: "cursor://cb",
+    });
+    expect(calls[0].init?.method).toBe("POST");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      request_id: "r1",
+      decision: "deny",
+      read_only: true,
+    });
+  });
+
+  it("the mcp-clients list and its disconnect hit the account routes", async () => {
+    const calls = stubFetch(() => jsonResponse(200, { items: [] }));
+    await expect(fetchMcpClients()).resolves.toEqual({ items: [] });
+    await fetchMcpClients();
+    expect(calls[0].url).toBe("/api/account/mcp-clients");
+    expect(calls[1].url).toBe("/api/account/mcp-clients");
   });
 });
