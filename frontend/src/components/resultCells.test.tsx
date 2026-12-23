@@ -5,6 +5,7 @@ import ciRunView from "./CiRunView.tsx?raw";
 import jobLeaderboard from "./JobLeaderboard.tsx?raw";
 import leaderboard from "./Leaderboard.tsx?raw";
 import resultCells from "./resultCells.tsx?raw";
+import { anIssue } from "../test/fixtures";
 import {
   FlakinessCell,
   ImpactCell,
@@ -148,28 +149,35 @@ describe("QuarantinedPill", () => {
 });
 
 describe("IssuePill", () => {
-  it("links the issue with the shared title", () => {
-    render(<IssuePill number={42} url="https://github.com/acme/app/issues/42" />);
+  it("links the issue at its Tracker's URL with the shared title", () => {
+    render(
+      <IssuePill issue={anIssue({ key: "42", url: "https://github.com/acme/app/issues/42" })} />,
+    );
     const link = screen.getByRole("link", { name: "#42" });
     expect(link).toHaveAttribute("href", "https://github.com/acme/app/issues/42");
-    expect(link).toHaveAttribute("title", "GitHub issue filed by FlakeRadar");
+    expect(link).toHaveAttribute("title", "Issue link on GitHub");
     expect(link.className).toBe("rounded-full border border-line px-2 text-link hover:underline");
   });
 
+  it("shows a non-GitHub key without a leading hash", () => {
+    render(<IssuePill issue={anIssue({ tracker_kind: "gitlab", key: "42" })} />);
+    expect(screen.getByRole("link", { name: "42" })).toBeInTheDocument();
+  });
+
   it("keeps the host's extra pill classes", () => {
-    render(<IssuePill number={42} url={null} className="text-xs" />);
-    expect(screen.getByText("#42").className).toBe(
+    render(<IssuePill issue={anIssue({ url: "" })} className="text-xs" />);
+    expect(screen.getByText("#12").className).toBe(
       "rounded-full border border-line px-2 text-xs text-link hover:underline",
     );
   });
 
-  it("labels an issue closed as not planned", () => {
-    render(<IssuePill number={42} url="https://github.com/acme/app/issues/42" closed />);
-    expect(screen.getByRole("link", { name: "#42 (closed as not planned)" })).toBeInTheDocument();
+  it("labels an issue that was declined", () => {
+    render(<IssuePill issue={anIssue({ key: "42", state: "declined" })} />);
+    expect(screen.getByRole("link", { name: "#42 (declined)" })).toBeInTheDocument();
   });
 
-  it("renders nothing when no issue is filed", () => {
-    const { container } = render(<IssuePill number={null} url={null} />);
+  it("renders nothing when no issue is linked", () => {
+    const { container } = render(<IssuePill issue={null} />);
     expect(container).toBeEmptyDOMElement();
   });
 });
@@ -180,30 +188,27 @@ describe("StatusIssueCell", () => {
       inRow(
         <StatusIssueCell
           status="failed"
-          issueNumber={7}
-          issueUrl="https://github.com/acme/app/issues/7"
+          issue={anIssue({ key: "7", url: "https://github.com/acme/app/issues/7" })}
         />,
       ),
     );
     expect(screen.getByText("failed")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "#7" })).toHaveAttribute(
       "title",
-      "GitHub issue filed by FlakeRadar",
+      "Issue link on GitHub",
     );
   });
 
-  it("labels a linked issue that was closed as not planned", () => {
+  it("labels a linked issue that was moved", () => {
     render(
       inRow(
-        <StatusIssueCell
-          status="failed"
-          issueNumber={7}
-          issueUrl="https://github.com/acme/app/issues/7"
-          issueClosed
-        />,
+        <StatusIssueCell status="failed" issue={anIssue({ key: "7", url: "", state: "moved" })} />,
       ),
     );
-    expect(screen.getByRole("link", { name: "#7 (closed as not planned)" })).toBeInTheDocument();
+    // No URL, no link role: the moved label stays text in an anchor.
+    const anchor = screen.getByText("#7 (moved)");
+    expect(anchor.tagName).toBe("A");
+    expect(anchor).not.toHaveAttribute("href");
   });
 });
 
@@ -215,7 +220,7 @@ describe("no hand copies remain", () => {
   const shared = [
     "> 0 ? 4 : 0",
     "Failed and passed on the same commit",
-    "GitHub issue filed by FlakeRadar",
+    "Issue link on ",
     "⏻ quarantined",
   ];
 

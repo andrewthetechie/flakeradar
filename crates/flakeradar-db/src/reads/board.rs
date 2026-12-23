@@ -21,8 +21,8 @@ use serde::Serialize;
 
 use crate::decision::DecisionKind;
 use crate::entity::{
-    Entity, IMPACT_COLUMNS, entity, impact_lateral_sql, impact_since, job_out, stored_category,
-    test_out,
+    Entity, IMPACT_COLUMNS, ISSUE_COLUMNS, entity, impact_lateral_sql, impact_since, issue_join,
+    job_out, link_exists, stored_category, test_out,
 };
 use crate::error::DbError;
 use crate::score_history;
@@ -157,10 +157,11 @@ impl Filter<'_> {
             }
             Self::Search(text) => filter.condition((entity.search)(text)),
             Self::HasIssue(wanted) => {
+                let exists = link_exists(alias, entity.kind);
                 filter.raw(if *wanted {
-                    format!("{} IS NOT NULL", entity.issue_column)
+                    exists
                 } else {
-                    format!("{} IS NULL", entity.issue_column)
+                    format!("NOT {exists}")
                 });
             }
             // The window compares a past Score, which has no `flaky_since`:
@@ -333,13 +334,20 @@ impl Board<'_> {
 
         joins.push_str(&conditions.embed(impact_lateral_sql(self.entity.kind, self.impact_since)));
 
+        let suffix = conditions.suffix();
         let base = format!(
-            "{}{} {}{}{}",
+            "{}{} {}{}{}{}",
+            self.entity.select, IMPACT_COLUMNS, self.entity.from, joins, "", suffix
+        );
+        let page_base = format!(
+            "{}{}{} {}{}{}{}",
             self.entity.select,
+            ISSUE_COLUMNS,
             IMPACT_COLUMNS,
             self.entity.from,
+            issue_join(self.entity.kind),
             joins,
-            conditions.suffix()
+            suffix
         );
         let count_sql = format!("SELECT count(*) AS total FROM ({base}) AS matches");
         let count = one(db, count_sql, conditions.values().to_vec()).await?;
@@ -355,7 +363,7 @@ impl Board<'_> {
             paging,
         } = page_bounds(self.options, &mut conditions)?;
         let values = conditions.into_values();
-        let page_sql = format!("{base} ORDER BY {order} {paging}");
+        let page_sql = format!("{page_base} ORDER BY {order} {paging}");
         let rows = rows(db, page_sql, values).await?;
         Ok(BoardPage {
             rows,
@@ -1225,14 +1233,19 @@ mod tests {
             assert_eq!(binds.values(), fragment.values());
 
             let (_, live) = built(&Filter::HasIssue(true), kind);
-            assert_eq!(
-                live.suffix(),
-                format!(" WHERE {} IS NOT NULL", entity(kind).issue_column)
+            assert!(
+                live.suffix()
+                    .contains("EXISTS (SELECT 1 FROM issue_links il"),
+                "{}",
+                live.suffix()
             );
             let (_, absent) = built(&Filter::HasIssue(false), kind);
-            assert_eq!(
-                absent.suffix(),
-                format!(" WHERE {} IS NULL", entity(kind).issue_column)
+            assert!(
+                absent
+                    .suffix()
+                    .contains("NOT EXISTS (SELECT 1 FROM issue_links il"),
+                "{}",
+                absent.suffix()
             );
         }
         assert!(
@@ -1246,9 +1259,34 @@ mod tests {
             built(&Filter::HasIssue(true), EntityKind::Test)
                 .1
                 .suffix()
-                .contains("t.github_issue_number"),
+                .contains("il.test_case_id = t.id"),
             "the Tests issue filter names the Test's own column"
         );
+    }
+
+    /// Splits a SQL condition list on the ` AND ` at parenthesis depth zero.
+    fn split_top_level_and(sql: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut depth = 0_i32;
+        let bytes = sql.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b' ' if depth == 0 && sql.get(index..index + 5) == Some(" AND ") => {
+                    parts.push(sql.get(start..index).unwrap_or_default().to_owned());
+                    index += 5;
+                    start = index;
+                    continue;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        parts.push(sql.get(start..).unwrap_or_default().to_owned());
+        parts
     }
 
     /// The shared filters follow the entity's own in `selected`, and an empty
@@ -1294,20 +1332,21 @@ mod tests {
                 selected.condition(entity(EntityKind::Test), &mut binds, &settings);
             }
             assert!(!joins.is_empty(), "the window brings its join");
-            binds
-                .suffix()
-                .trim_start_matches(" WHERE ")
-                .split(" AND ")
-                .map(str::to_owned)
-                .collect::<Vec<String>>()
+            split_top_level_and(binds.suffix().trim_start_matches(" WHERE "))
         };
         let selected = conditions("checkout");
         assert_eq!(selected.len(), 4, "{}", selected.join(" | "));
         assert!(selected[0].starts_with("t.file ILIKE"), "{}", selected[0]);
         assert!(selected[1].starts_with("(t.name ILIKE"), "{}", selected[1]);
-        assert_eq!(
-            selected[2], "t.github_issue_number IS NOT NULL",
-            "the issue filter follows the search"
+        assert!(
+            selected[2].starts_with("EXISTS (SELECT 1 FROM issue_links il"),
+            "the issue filter follows the search: {}",
+            selected[2]
+        );
+        assert!(
+            selected[2].contains("il.test_case_id = t.id"),
+            "the issue filter names the Test's id: {}",
+            selected[2]
         );
         assert!(
             selected[3].starts_with("(past.score IS NULL"),

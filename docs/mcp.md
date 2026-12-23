@@ -7,7 +7,7 @@ they file.
 
 The server uses the streamable HTTP transport. The endpoint accepts JSON-RPC
 `POST` requests. It is not a web page. Its tools only read, except
-`link_issue` and `unlink_issue`, which link a GitHub issue to a test or job.
+`link_issue` and `unlink_issue`, which link an issue to a test or job.
 See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere).
 
 ## Endpoint
@@ -204,9 +204,9 @@ these conditions:
 | `search_jobs(repo, query, limit=20)` | Jobs whose name or pipeline contains `query`. |
 | `get_job(job_id \| repo+name[+pipeline], executions_limit=20)` | Unexplained and explained failures, recent executions with the tests that explain them, and up to 30 days of score history. |
 | `ci_run_failures(repo, ci_run_id, ci_run_attempt?)` | The failing tests of one CI run attempt (the latest by default) with their current tier and score, its failed jobs (explained or unexplained), and its report counts. |
-| `link_issue(number, test_id \| job_id, replace=false, url?)` | Writes. Links GitHub issue `number`, in the repo of the test or job, so FlakeRadar shows it and files no issue of its own. A different linked issue is an error unless `replace` is true. Returns the test or job. |
+| `link_issue(number, test_id \| job_id, replace=false, url?)` | Writes. Links issue `number` on the Repo's Tracker in its Destination, so FlakeRadar shows it and files no issue of its own. A different linked issue is an error unless `replace` is true. Returns the test or job. |
 | `unlink_issue(test_id \| job_id)` | Writes. Removes the issue link of a test or job. Returns the test or job. |
-| `get_settings` | This instance's scoring, filing and digest settings, with no arguments: the eight scoring keys `flake_threshold`, `recover_threshold`, `score_window`, `score_decay`, `broken_streak`, `new_test_days`, `infra_fail_share` and `infra_min_tests`; the GitHub filing gates under `github`, namely `min_score`, `min_proven_flakes`, `min_failures`, `fixed_streak`, `close_fixed` and `reopen_days`; and the weekly digest schedule as `digest`, the text `mon@09` or `null` when digest sending is off. Read-only, and contains no credentials: never a token, database URL or Webhook URL. |
+| `get_settings` | This instance's scoring, filing and digest settings, with no arguments: the eight scoring keys `flake_threshold`, `recover_threshold`, `score_window`, `score_decay`, `broken_streak`, `new_test_days`, `infra_fail_share` and `infra_min_tests`; the filing gates shared by every Tracker under `filing`, namely `min_score`, `min_proven_flakes`, `min_failures`, `fixed_streak`, `close_fixed` and `reopen_days`; and the weekly digest schedule as `digest`, the text `mon@09` or `null` when digest sending is off. Read-only, and contains no credentials: never a token, database URL or Webhook URL. |
 
 The read tools have the MCP annotation `readOnlyHint: true`. The two write
 tools have `readOnlyHint: false`, so your client can ask you before it calls
@@ -231,8 +231,8 @@ The prompt text tells the agent to:
    commit;
 3. check `score_history` and `clean_streak` to see whether a past fix held;
 4. treat `failure_category` as a hint, not a diagnosis;
-5. when it files a GitHub issue, call `link_issue` with that issue number and
-   the `test_id`.
+5. when it files an issue, call `link_issue` with that issue number and the
+   `test_id`.
 
 It also says that quarantine stays a human decision: the prompt tells the
 agent to recommend it, and no tool quarantines anything.

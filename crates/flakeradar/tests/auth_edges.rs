@@ -33,8 +33,8 @@ use flakeradar_db::{
     NewJunitReport, NewPipelineReport, accept_junit_report, accept_pipeline_report,
 };
 use flakeradar_test_support::{
-    FixedClock, Reply, TestDb, make_job, make_job_execution, make_pipeline, make_project,
-    make_test_case, send, settings,
+    FixedClock, Reply, TestDb, ensure_test_default_tracker, make_job, make_job_execution,
+    make_pipeline, make_project, make_test_case, send, settings,
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::Related;
@@ -426,6 +426,9 @@ async fn database_auth_vanished_rows_and_list_edge_cases() {
 async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     tracing_on();
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let one = make_project()
         .repo("acme/one")
         .project("default")

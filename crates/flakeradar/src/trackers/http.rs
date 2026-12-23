@@ -1,0 +1,718 @@
+//! One HTTP policy for every Tracker call: address validation, scrubbing,
+//! bounded responses and manual redirects that never leak a credential.
+
+// Rust guideline compliant 2026-07-21
+
+use std::time::Duration;
+
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Method};
+use serde_json::Value;
+use url::Url;
+
+/// The total deadline for one Tracker call, including redirects.
+///
+/// One small REST call normally answers well under a second. Fifteen seconds
+/// bounds a hung connection and is also the longest a shutdown waits for an
+/// in-flight issue write.
+pub const TIMEOUT_SECONDS: u64 = 15;
+
+/// The largest response body read from a Tracker.
+///
+/// Issue and check answers are small JSON documents; two MiB leaves room for a
+/// plugin state batch while keeping a hostile or broken server from exhausting
+/// memory.
+pub const RESPONSE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// How many characters of scrubbed text an error or log line keeps.
+pub const ERROR_TEXT_MAX: usize = 300;
+
+/// The most redirects a read call follows.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// The longest Tracker address an admin may store, in characters.
+pub const ADDRESS_MAX_CHARS: usize = 2048;
+
+/// Why an admin-typed Tracker address is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddressError {
+    /// The address is empty.
+    #[error("address is required")]
+    Empty,
+    /// The address is longer than the limit.
+    #[error("address must be at most {ADDRESS_MAX_CHARS} characters")]
+    TooLong,
+    /// The address holds whitespace or a control character.
+    #[error("address must not contain whitespace or control characters")]
+    Whitespace,
+    /// The address is not an absolute URL.
+    #[error("address must be an absolute http:// or https:// URL")]
+    Invalid,
+    /// The scheme is not http or https.
+    #[error("address must start with http:// or https://")]
+    Scheme,
+    /// The URL has no host.
+    #[error("address must name a host")]
+    Host,
+    /// The URL carries a username or password.
+    #[error("address must not contain a username or password")]
+    UserInfo,
+    /// The URL carries a query or fragment.
+    #[error("address must not contain a query or fragment")]
+    QueryOrFragment,
+}
+
+/// Validates and normalizes an admin-typed Tracker address.
+///
+/// Private, loopback and IP-literal hosts are allowed because only admins set
+/// the address. The path may name a subpath; a trailing slash is removed.
+///
+/// # Errors
+///
+/// Returns [`AddressError`] for a malformed, unsafe or unsupported address.
+pub fn validate_address(raw: &str) -> Result<String, AddressError> {
+    if raw.is_empty() {
+        return Err(AddressError::Empty);
+    }
+    if raw.chars().count() > ADDRESS_MAX_CHARS {
+        return Err(AddressError::TooLong);
+    }
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(AddressError::Whitespace);
+    }
+    let parsed = Url::parse(raw).map_err(|_error| AddressError::Invalid)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AddressError::Scheme);
+    }
+    if parsed.host().is_none() {
+        return Err(AddressError::Host);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AddressError::UserInfo);
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AddressError::QueryOrFragment);
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Replaces credentials in `text` with `***`, without cutting it.
+///
+/// The exact token is removed first, so a token that crosses a later cut cannot
+/// survive in fragments; a `Bearer <value>` header is then masked whatever its
+/// case. Response bodies keep their full length because callers parse them;
+/// [`scrub`] cuts text that is only read as an excerpt.
+#[must_use]
+pub fn mask(text: &str, token: &str) -> String {
+    let cleaned = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "***")
+    };
+    scrub_bearer(&cleaned)
+}
+
+/// Replaces credentials in `text` with `***`, then cuts it to [`ERROR_TEXT_MAX`].
+///
+/// The exact token is removed first, so a token that crosses the cut cannot
+/// survive in fragments; a `Bearer <value>` header is then masked whatever its
+/// case.
+#[must_use]
+pub fn scrub(text: &str, token: &str) -> String {
+    mask(text, token).chars().take(ERROR_TEXT_MAX).collect()
+}
+
+/// Replaces each case-insensitive `Bearer <value>` with `Bearer ***`.
+fn scrub_bearer(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes
+            .get(index..index + 6)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"bearer"))
+        {
+            let after_word = index + 6;
+            let mut value = after_word;
+            while let Some(ch) = text.get(value..).and_then(|rest| rest.chars().next()) {
+                if !ch.is_whitespace() {
+                    break;
+                }
+                value += ch.len_utf8();
+            }
+            if value > after_word && value < bytes.len() {
+                out.push_str("Bearer ***");
+                while let Some(ch) = text.get(value..).and_then(|rest| rest.chars().next()) {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    value += ch.len_utf8();
+                }
+                index = value;
+                continue;
+            }
+        }
+        let Some(ch) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// One Tracker HTTP response after redirect handling.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    /// The final status, including a redirect response that was not followed.
+    pub status: u16,
+    /// The final response headers.
+    pub headers: HeaderMap,
+    /// The response body as text, with credentials masked but not cut.
+    pub text: String,
+    /// The URL that produced the final answer.
+    pub final_url: String,
+    /// The `Location` header, when the answer was a redirect.
+    pub location: Option<String>,
+    /// Whether a redirect to another origin was left unfollowed because a
+    /// credential was present.
+    pub cross_origin_redirect: bool,
+    /// Whether at least one redirect was followed before the final answer.
+    pub redirected: bool,
+}
+
+/// A call that never produced a usable Tracker answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HttpError {
+    /// A URL in the redirect chain is not an acceptable http(s) URL.
+    #[error("invalid Tracker URL: {0}")]
+    Address(String),
+    /// The call could not reach the server or timed out.
+    #[error("Tracker request failed: {0}")]
+    Transport(String),
+    /// The response body exceeded the cap.
+    #[error("Tracker response exceeded {RESPONSE_LIMIT_BYTES} bytes")]
+    TooLarge,
+    /// The redirect chain exceeded the hop limit.
+    #[error("Tracker redirected more than {MAX_REDIRECTS} times")]
+    TooManyRedirects,
+}
+
+/// The HTTP client every Tracker call uses.
+#[derive(Debug, Clone)]
+pub struct Http {
+    client: Client,
+}
+
+impl Http {
+    /// Builds the one client with no automatic redirects and the shared deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the client builder's error when the TLS backend cannot initialize.
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            client: build_client()?,
+        })
+    }
+
+    /// Builds an HTTP wrapper over a caller-provided client builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder's error.
+    pub fn with_client_build(
+        build: impl FnOnce() -> anyhow::Result<Client>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self { client: build()? })
+    }
+
+    /// The underlying client, for a caller that needs only its configuration.
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Sends one request under the shared redirect, size and credential rules.
+    ///
+    /// Writes never follow a redirect. Reads follow a redirect with the
+    /// credential only when its origin equals the origin of the initial request,
+    /// and follow cross-origin redirects only when no credential is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError`] when the address is invalid, the response is too
+    /// large, the redirect limit is exceeded or the call fails to answer.
+    pub async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<HttpResponse, HttpError> {
+        let deadline = tokio::time::timeout(
+            Duration::from_secs(TIMEOUT_SECONDS),
+            self.send_inner(method, url, token, extra_headers, body),
+        );
+        match deadline.await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(HttpError::Transport("the request timed out".to_owned())),
+        }
+    }
+
+    async fn send_inner(
+        &self,
+        method: Method,
+        url: &str,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<HttpResponse, HttpError> {
+        let initial = request_url(url)?;
+        let base_origin = initial.origin().ascii_serialization();
+        let mut current = initial.clone();
+        let write = !matches!(method, Method::GET | Method::HEAD);
+        for hop in 0..=MAX_REDIRECTS {
+            let mut request = self.client.request(method.clone(), current.clone());
+            for (name, value) in extra_headers {
+                let header = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
+                let header_value = HeaderValue::from_str(value)
+                    .map_err(|_error| HttpError::Address("bad request header value".to_owned()))?;
+                request = request.header(header, header_value);
+            }
+            if let Some(token) = token.filter(|value| !value.is_empty())
+                && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                request = request.header(AUTHORIZATION, value);
+            }
+            if let Some(body) = body {
+                request = request.header(CONTENT_TYPE, "application/json").json(body);
+            }
+            let mut response = request.send().await.map_err(|error| {
+                HttpError::Transport(transport_text(error, token.unwrap_or("")))
+            })?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let location = headers
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            if response
+                .content_length()
+                .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
+            {
+                return Err(HttpError::TooLarge);
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| HttpError::Transport(transport_text(error, token.unwrap_or(""))))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
+                    return Err(HttpError::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+            if redirect && location.is_some() && !write {
+                let target = location
+                    .as_deref()
+                    .and_then(|location| current.join(location).ok())
+                    .ok_or_else(|| {
+                        HttpError::Address("redirect has an invalid Location".to_owned())
+                    })?;
+                validate_request_url(&target)?;
+                let target_origin = target.origin().ascii_serialization();
+                let different_origin = target_origin != base_origin;
+                if different_origin && token.is_some_and(|value| !value.is_empty()) {
+                    return Ok(HttpResponse {
+                        status,
+                        headers,
+                        text: mask(&text, token.unwrap_or("")),
+                        final_url: current.as_str().to_owned(),
+                        location,
+                        cross_origin_redirect: true,
+                        redirected: hop > 0,
+                    });
+                }
+                if hop == MAX_REDIRECTS {
+                    return Err(HttpError::TooManyRedirects);
+                }
+                current = target;
+                continue;
+            }
+            return Ok(HttpResponse {
+                status,
+                headers,
+                text: mask(&text, token.unwrap_or("")),
+                final_url: current.as_str().to_owned(),
+                location,
+                cross_origin_redirect: false,
+                redirected: hop > 0,
+            });
+        }
+        Err(HttpError::TooManyRedirects)
+    }
+}
+
+/// The scrubbed text of a transport failure, naming a timeout plainly.
+fn transport_text(error: reqwest::Error, token: &str) -> String {
+    if error.is_timeout() {
+        return "the request timed out".to_owned();
+    }
+    scrub(&error.without_url().to_string(), token)
+}
+
+/// Builds the one client with the shared timeout, user agent and manual redirects.
+///
+/// # Errors
+///
+/// Returns the client builder's error when the TLS backend cannot initialize.
+pub fn build_client() -> anyhow::Result<Client> {
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(TIMEOUT_SECONDS))
+        .user_agent(format!("flakeradar/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+/// Parses and checks one request URL, which may include a query but no userinfo.
+fn request_url(raw: &str) -> Result<Url, HttpError> {
+    let parsed = Url::parse(raw).map_err(|_error| HttpError::Address("not a URL".to_owned()))?;
+    validate_request_url(&parsed)?;
+    Ok(parsed)
+}
+
+fn validate_request_url(url: &Url) -> Result<(), HttpError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(HttpError::Address(
+            "scheme must be http or https".to_owned(),
+        ));
+    }
+    if url.host().is_none() {
+        return Err(HttpError::Address("host is missing".to_owned()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(HttpError::Address("userinfo is not allowed".to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::Method;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{ERROR_TEXT_MAX, Http, RESPONSE_LIMIT_BYTES, validate_address};
+
+    const TOKEN: &str = "ghs_super_secret_token_value_1234567890";
+
+    #[test]
+    fn addresses_accept_private_and_subpaths_but_refuse_bad_urls() {
+        assert_eq!(
+            validate_address("http://127.0.0.1:8080/git/").expect("a private address"),
+            "http://127.0.0.1:8080/git"
+        );
+        for bad in [
+            "",
+            "ftp://example.com",
+            "https://user:pass@example.com",
+            "https://example.com/?a=1",
+            "https://example.com/#part",
+            "https://example.com/with space",
+            "not a url",
+        ] {
+            assert!(validate_address(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn mask_keeps_the_whole_body_while_hiding_credentials() {
+        let body = format!(
+            "{{\"number\": 7, \"note\": \"{TOKEN}\", \"pad\": \"{}\"}}",
+            "x".repeat(400)
+        );
+        let masked = super::mask(&body, TOKEN);
+        assert!(masked.len() > ERROR_TEXT_MAX, "mask does not cut");
+        assert!(!masked.contains(TOKEN), "{masked}");
+        assert!(masked.contains("\"number\": 7"), "{masked}");
+    }
+
+    #[test]
+    fn scrub_hides_the_token_and_bearer_headers_before_the_cut() {
+        let raw = format!(
+            "Authorization: bearer {TOKEN}; echo {TOKEN}; {}",
+            "x".repeat(400)
+        );
+        let text = super::scrub(&raw, TOKEN);
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("bearer ghs_"), "{text}");
+        assert!(text.chars().count() <= ERROR_TEXT_MAX);
+        let bearer = super::scrub("Bearer a-token-here and bearer another", TOKEN);
+        assert_eq!(bearer, "Bearer *** and Bearer ***");
+    }
+
+    #[test]
+    fn scrub_bearer_handles_unicode_around_the_header() {
+        assert_eq!(
+            super::scrub("é bearer tok-é\n日本語", ""),
+            "é Bearer ***\n日本語"
+        );
+        assert_eq!(super::scrub("Bearer\tval", ""), "Bearer ***");
+        assert_eq!(super::scrub("bearer", ""), "bearer");
+    }
+
+    #[tokio::test]
+    async fn a_write_never_follows_a_redirect() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/start"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/next"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/next"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let http = Http::new().expect("client");
+        let answer = http
+            .send(
+                Method::POST,
+                &format!("{}/start", server.uri()),
+                Some(TOKEN),
+                &[],
+                Some(&json!({"x": 1})),
+            )
+            .await
+            .expect("the 302 answers");
+        assert_eq!(answer.status, 302);
+        assert_eq!(server.received_requests().await.expect("record").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_read_follows_with_the_credential() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/next"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/next"))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let http = Http::new().expect("client");
+        let answer = http
+            .send(
+                Method::GET,
+                &format!("{}/start", server.uri()),
+                Some(TOKEN),
+                &[],
+                None,
+            )
+            .await
+            .expect("the read follows");
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.text, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_read_without_a_credential_follows_and_with_one_stops() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/final"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("arrived"))
+            .mount(&target)
+            .await;
+        let start = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/go"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/final", target.uri()).as_str()),
+            )
+            .mount(&start)
+            .await;
+        let http = Http::new().expect("client");
+        let with_credential = http
+            .send(
+                Method::GET,
+                &format!("{}/go", start.uri()),
+                Some(TOKEN),
+                &[],
+                None,
+            )
+            .await
+            .expect("the response answers");
+        assert_eq!(with_credential.status, 302);
+        assert!(with_credential.cross_origin_redirect);
+        assert!(target.received_requests().await.expect("record").is_empty());
+
+        let without = http
+            .send(Method::GET, &format!("{}/go", start.uri()), None, &[], None)
+            .await
+            .expect("the read follows");
+        assert_eq!(without.status, 200);
+        assert_eq!(without.text, "arrived");
+    }
+
+    #[test]
+    fn more_address_and_request_url_refusals() {
+        let too_long = format!("https://example.com/{}", "a".repeat(2048));
+        assert!(matches!(
+            validate_address(&too_long),
+            Err(super::AddressError::TooLong)
+        ));
+        for address in [
+            "http://user@example.com",
+            "http://:pass@example.com",
+            "https://user:@example.com",
+        ] {
+            assert!(matches!(
+                validate_address(address),
+                Err(super::AddressError::UserInfo)
+            ));
+        }
+        let ftp = url::Url::parse("ftp://example.com").expect("a URL");
+        assert!(matches!(
+            super::validate_request_url(&ftp),
+            Err(super::HttpError::Address(_))
+        ));
+        for text in [
+            "http://user:pass@example.com",
+            "http://user@example.com",
+            "http://:pass@example.com",
+        ] {
+            let userinfo = url::Url::parse(text).expect("a URL");
+            assert!(matches!(
+                super::validate_request_url(&userinfo),
+                Err(super::HttpError::Address(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn scrub_bearer_leaves_an_empty_or_unfinished_header_alone() {
+        assert_eq!(super::scrub("Bearer ", ""), "Bearer ");
+        assert_eq!(super::scrub("bearer   ", ""), "bearer   ");
+        assert_eq!(super::scrub("Bearer\tval", ""), "Bearer ***");
+    }
+
+    #[tokio::test]
+    async fn redirect_edge_cases_and_bad_headers_are_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/noloc"))
+            .respond_with(ResponseTemplate::new(302))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/badloc"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "http://[::1"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/loop"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/loop"))
+            .mount(&server)
+            .await;
+        let http = Http::new().expect("client");
+        let answer = http
+            .send(
+                Method::GET,
+                &format!("{}/noloc", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect("a redirect without Location is the answer");
+        assert_eq!(answer.status, 302);
+        let bad = http
+            .send(
+                Method::GET,
+                &format!("{}/badloc", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("an invalid Location is refused");
+        assert!(matches!(bad, super::HttpError::Address(_)), "{bad}");
+        let looped = http
+            .send(
+                Method::GET,
+                &format!("{}/loop", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("too many redirects are refused");
+        assert!(
+            matches!(looped, super::HttpError::TooManyRedirects),
+            "{looped}"
+        );
+        let bad_name = http
+            .send(
+                Method::GET,
+                &format!("{}/noloc", server.uri()),
+                None,
+                &[("bad header", "x")],
+                None,
+            )
+            .await
+            .expect_err("an invalid header name is refused");
+        assert!(
+            matches!(bad_name, super::HttpError::Address(_)),
+            "{bad_name}"
+        );
+        let bad_value = http
+            .send(
+                Method::GET,
+                &format!("{}/noloc", server.uri()),
+                None,
+                &[("x-bad", "a\nb")],
+                None,
+            )
+            .await
+            .expect_err("an invalid header value is refused");
+        assert!(
+            matches!(bad_value, super::HttpError::Address(_)),
+            "{bad_value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_response_over_the_cap_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("x".repeat(RESPONSE_LIMIT_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+        let http = Http::new().expect("client");
+        let error = http
+            .send(
+                Method::GET,
+                &format!("{}/big", server.uri()),
+                Some(TOKEN),
+                &[],
+                None,
+            )
+            .await
+            .expect_err("over the cap is refused");
+        assert!(matches!(error, super::HttpError::TooLarge), "{error}");
+    }
+}

@@ -33,12 +33,13 @@ use url::Url;
 
 use crate::app::AppState;
 use crate::caller::{Auth, session_cookie};
-use crate::error::{ApiError, ApiResult, RouteResult};
-use crate::extract::{ApiPath, Validate};
+use crate::error::{ApiError, RouteResult};
+use crate::extract::ApiPath;
+use crate::extract::SecretJson;
 use crate::login_guard::{Limit, Route};
 use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE, metadata, redirect};
 use crate::refusals;
-use crate::routes::login::{Client, SecretJson, internal};
+use crate::routes::login::{Client, internal};
 
 /// The largest body an OAuth endpoint reads.
 const BODY_LIMIT: usize = 16 * 1024;
@@ -820,12 +821,6 @@ pub(crate) async fn mcp_clients(
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub(crate) struct GrantPath {
     id: i64,
-}
-
-impl Validate for GrantPath {
-    fn validate(&self) -> ApiResult<()> {
-        Ok(())
-    }
 }
 
 /// Disconnects one of the User's MCP clients.

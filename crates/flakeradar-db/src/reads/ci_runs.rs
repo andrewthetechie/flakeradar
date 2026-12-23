@@ -10,14 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::{
     classify::FailureCategory, dto::CiRunFailedJobOut, dto::CiRunFailuresOut,
-    dto::CiRunTestFailureOut, dto::ReportCountsOut, helpers::job_issue_url, helpers::job_url,
-    helpers::tier_for, model::ExecutionStatus, model::FailedJobOutcome, model::ReportStatus,
-    types::CiRunId,
+    dto::CiRunTestFailureOut, dto::ReportCountsOut, helpers::job_url, helpers::tier_for,
+    model::ExecutionStatus, model::FailedJobOutcome, model::ReportStatus, types::CiRunId,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
 use crate::attribution::{explained_ci_job_ids, int_array};
-use crate::entity::{stored_category, test_flags};
+use crate::entity::{ISSUE_COLUMNS, issue_out, stored_category, test_flags};
 use crate::error::DbError;
 use crate::sql::{execution_status, get, id, one, optional_timestamp, required_one, rows, score};
 
@@ -202,8 +201,10 @@ async fn ci_run_test_failures(
         return Ok((Vec::new(), 0));
     }
     values.push(Value::from(limit));
-    let page_sql = "SELECT t.*, t.id AS test_id, p.name AS project_name, \
+    let page_sql = format!(
+        "SELECT t.*, t.id AS test_id, p.name AS project_name, \
             tr.id AS run_id, tr.ci_job_id AS ci_job_id, tr.infra_suspect AS infra_suspect \
+            {ISSUE_COLUMNS} \
        FROM ( \
          SELECT e.test_case_id, e.test_run_id \
            FROM test_executions e \
@@ -216,9 +217,12 @@ async fn ci_run_test_failures(
        JOIN test_cases t ON t.id = pairs.test_case_id \
        JOIN test_runs tr ON tr.id = pairs.test_run_id \
        JOIN projects p ON p.id = t.project_id \
+       LEFT JOIN issue_links il ON il.test_case_id = t.id AND il.state <> 'closed' \
+       LEFT JOIN trackers tk ON tk.id = il.tracker_id \
       ORDER BY p.name, t.suite, t.classname, t.name, tr.id \
-      LIMIT $4";
-    let page = rows(db, page_sql, values).await?;
+      LIMIT $4"
+    );
+    let page = rows(db, &page_sql, values).await?;
     let run_ids: Vec<i32> = page
         .iter()
         .map(|row| get::<i32>(row, "run_id"))
@@ -318,9 +322,7 @@ fn ci_run_failure_item(
         fail_streak: flags.fail_streak,
         broken: flags.broken,
         quarantined: get(row, "quarantined")?,
-        github_issue_number: flags.github_issue_number,
-        github_issue_url: flags.github_issue_url,
-        github_issue_closed: get(row, "github_issue_closed")?,
+        issue: issue_out(row)?,
         new: flags.new,
     }))
 }
@@ -329,26 +331,28 @@ fn ci_run_failure_item(
 async fn ci_run_failed_jobs(
     db: &impl ConnectionTrait,
     repo_id: i32,
-    repo_name: &str,
+    _repo_name: &str,
     ci_run_id: &CiRunId,
     attempt: i32,
 ) -> Result<Vec<CiRunFailedJobOut>, DbError> {
-    let sql = "SELECT e.ci_job_id AS ci_job_id, e.url AS url, j.id AS job_id, \
+    let sql = format!(
+        "SELECT e.ci_job_id AS ci_job_id, e.url AS url, j.id AS job_id, \
             j.name AS job_name, j.summary AS summary, j.flakiness_score AS flakiness_score, \
             j.flaky_since AS flaky_since, \
             j.confirmed_flake_count AS confirmed_flake_count, j.clean_streak AS clean_streak, \
-            j.github_issue_number AS github_issue_number, \
-            j.github_issue_closed AS github_issue_closed, \
-            p.name AS pipeline_name, p.provider AS provider \
+            p.name AS pipeline_name, p.provider AS provider {ISSUE_COLUMNS} \
        FROM job_executions e \
        JOIN jobs j ON j.id = e.job_id \
        JOIN pipelines p ON p.id = j.pipeline_id \
+       LEFT JOIN issue_links il ON il.job_id = j.id AND il.state <> 'closed' \
+       LEFT JOIN trackers tk ON tk.id = il.tracker_id \
       WHERE p.repo_id = $1 AND e.ci_run_id = $2 AND e.ci_run_attempt = $3 \
         AND e.status = 'failed' \
-      ORDER BY p.name, j.name, e.id";
+      ORDER BY p.name, j.name, e.id"
+    );
     let found = rows(
         db,
-        sql,
+        &sql,
         vec![
             Value::from(repo_id),
             Value::from(ci_run_id.as_str().to_owned()),
@@ -366,9 +370,6 @@ async fn ci_run_failed_jobs(
         let ci_job_id: String = get(row, "ci_job_id")?;
         let score = score(get(row, "flakiness_score")?, "flakiness_score")?;
         let flaky = optional_timestamp(row, "flaky_since")?.is_some();
-        let provider: String = get(row, "provider")?;
-        let issue_number: Option<i32> = get(row, "github_issue_number")?;
-        let issue_number = issue_number.map(id);
         failed.push(CiRunFailedJobOut {
             job_id: id(get(row, "job_id")?),
             pipeline: get(row, "pipeline_name")?,
@@ -385,9 +386,7 @@ async fn ci_run_failed_jobs(
             flakiness_score: score,
             confirmed_flake_count: i64::from(get::<i32>(row, "confirmed_flake_count")?),
             clean_streak: i64::from(get::<i32>(row, "clean_streak")?),
-            github_issue_number: issue_number,
-            github_issue_url: job_issue_url(repo_name, &provider, issue_number),
-            github_issue_closed: get(row, "github_issue_closed")?,
+            issue: issue_out(row)?,
         });
     }
     Ok(failed)

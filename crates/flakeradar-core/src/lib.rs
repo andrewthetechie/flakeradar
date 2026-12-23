@@ -37,4 +37,5 @@ pub mod oauth;
 pub mod parsing;
 pub mod scoring;
 pub mod text;
+pub mod tracker;
 pub mod types;

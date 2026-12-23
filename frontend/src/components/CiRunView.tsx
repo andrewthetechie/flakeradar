@@ -98,12 +98,7 @@ function FailuresTable({
                   {f.clean_streak}
                 </td>
                 <td className="col-actions px-4 py-2.5 text-right align-top">
-                  <IssuePill
-                    number={f.github_issue_number}
-                    url={f.github_issue_url}
-                    closed={f.github_issue_closed}
-                    className="text-xs"
-                  />
+                  <IssuePill issue={f.issue} className="text-xs" />
                 </td>
               </tr>
             );

@@ -26,6 +26,7 @@ use crate::decision::DecisionKind;
 use crate::error::DbError;
 use crate::issue_links::{fix_unnoted, unlinked};
 use crate::sql::{Fragment, execution_status, fingerprint, get, rows, score};
+use crate::trackers::{self, ResolveAssignmentError};
 
 /// The gate every fileable row must pass, as one value.
 ///
@@ -214,6 +215,10 @@ pub struct TestCandidate {
     pub project: String,
     /// The Project root.
     pub root: String,
+    /// The Tracker the Repo currently resolves to.
+    pub tracker_id: i32,
+    /// The effective Destination for a new link.
+    pub destination: String,
 }
 
 /// One Job that meets the filing gate and still has no open issue.
@@ -225,6 +230,10 @@ pub struct JobCandidate {
     pub pipeline: String,
     /// The Repo's `owner/name`.
     pub repo: String,
+    /// The Tracker the Repo currently resolves to.
+    pub tracker_id: i32,
+    /// The effective Destination for a new link.
+    pub destination: String,
 }
 
 /// The clauses [`FilingGate`] adds to a candidate query, over the rows aliased `alias`.
@@ -236,13 +245,14 @@ pub struct JobCandidate {
 /// acknowledgement instant — so a caller takes the numbers from [`Fragment::bind`]
 /// instead of counting `$n` by hand.
 ///
-/// This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`): a score, not a
+/// This comparison is the filing gate (`ISSUE_MIN_SCORE`): a score, not a
 /// tier. A row whose tier is merely suspect files nothing, so `flaky_since` is not what
 /// these queries read.
 fn gate_clauses(
     binds: &mut Fragment,
     gate: &FilingGate,
     alias: &str,
+    kind: EntityKind,
     now: DateTime<FixedOffset>,
 ) -> String {
     let min_score = binds.bind(Value::from(gate.min_score));
@@ -260,11 +270,30 @@ fn gate_clauses(
         " AND {}",
         binds.embed(DecisionKind::Acknowledge.lapsed_condition(alias, now))
     );
-    let unlinked = unlinked(alias);
+    let unlinked = unlinked(alias, kind);
     format!(
         " AND {alias}.flakiness_score >= {min_score} \
          AND {alias}.confirmed_flake_count >= {proven} AND {unlinked}{fixed}{ack}"
     )
+}
+
+/// Resolves one Repo's Tracker and Destination, caching the answer for the batch.
+async fn resolved_for_repo(
+    db: &impl ConnectionTrait,
+    repo: &str,
+    now: DateTime<Utc>,
+    cache: &mut BTreeMap<String, Option<(i32, String)>>,
+) -> Result<Option<(i32, String)>, DbError> {
+    if let Some(found) = cache.get(repo) {
+        return Ok(found.clone());
+    }
+    let found = match trackers::resolve_assignment(db, repo, now).await {
+        Ok((tracker, destination)) if tracker.enabled => Some((tracker.id, destination)),
+        Ok(_) | Err(ResolveAssignmentError::Refused(_)) => None,
+        Err(ResolveAssignmentError::Database(error)) => return Err(error),
+    };
+    let _ = cache.insert(repo.to_owned(), found.clone());
+    Ok(found)
 }
 
 /// The Tests that meet `gate` and still have no open issue.
@@ -284,11 +313,13 @@ pub async fn test_candidates(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<TestCandidate>, DbError> {
     let mut candidates = Vec::new();
+    let mut assignments = BTreeMap::new();
+    let now_utc = now.with_timezone(&Utc);
     for chunk in chunks(test_ids) {
         // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
-        let clauses = gate_clauses(&mut binds, gate, "t", now);
+        let clauses = gate_clauses(&mut binds, gate, "t", EntityKind::Test, now);
         let sql = format!(
             "SELECT t.*, p.name AS project_name, p.root AS root, r.name AS repo_name \
              FROM test_cases t JOIN projects p ON p.id = t.project_id \
@@ -297,11 +328,19 @@ pub async fn test_candidates(
              ORDER BY t.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
+            let repo: String = get(&row, "repo_name")?;
+            let Some((tracker_id, destination)) =
+                resolved_for_repo(db, &repo, now_utc, &mut assignments).await?
+            else {
+                continue;
+            };
             candidates.push(TestCandidate {
                 test: test_row(&row)?,
-                repo: get(&row, "repo_name")?,
+                repo,
                 project: get(&row, "project_name")?,
                 root: get(&row, "root")?,
+                tracker_id,
+                destination,
             });
         }
     }
@@ -320,7 +359,7 @@ pub async fn test_candidates(
     Ok(candidates)
 }
 
-/// The github-provider Jobs that meet `gate` and still have no open issue.
+/// The Jobs that meet `gate` and still have no open issue.
 ///
 /// `now` is the instant the gate compares an acknowledgement against: a Job
 /// acknowledged past it files nothing.
@@ -336,23 +375,33 @@ pub async fn job_candidates(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<JobCandidate>, DbError> {
     let mut candidates = Vec::new();
+    let mut assignments = BTreeMap::new();
+    let now_utc = now.with_timezone(&Utc);
     for chunk in chunks(job_ids) {
         // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
-        let clauses = gate_clauses(&mut binds, gate, "j", now);
+        let clauses = gate_clauses(&mut binds, gate, "j", EntityKind::Job, now);
         let sql = format!(
             "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name \
              FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github'{clauses} \
+             WHERE j.id = ANY({ids}::INTEGER[]){clauses} \
              ORDER BY j.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
+            let repo: String = get(&row, "repo_name")?;
+            let Some((tracker_id, destination)) =
+                resolved_for_repo(db, &repo, now_utc, &mut assignments).await?
+            else {
+                continue;
+            };
             candidates.push(JobCandidate {
                 job: job_row(&row)?,
                 pipeline: get(&row, "pipeline_name")?,
-                repo: get(&row, "repo_name")?,
+                repo,
+                tracker_id,
+                destination,
             });
         }
     }
@@ -386,37 +435,46 @@ pub struct NoteCandidate {
     pub clean_streak: i32,
     /// The Flakiness score the comment names.
     pub score: Score,
-    /// The stored issue number.
-    pub number: i32,
+    /// The Tracker holding the issue.
+    pub tracker_id: i32,
+    /// The stored issue id.
+    pub issue_id: String,
+    /// The issue's Destination.
+    pub destination: String,
+    /// The issue's display key.
+    pub key: String,
 }
 
 /// The fixed-note selection for one entity: both statements name their columns
 /// the same way (`id`, `number`, `clean_streak`, `flakiness_score`, `repo_name`,
 /// `default_branch`), so [`note_candidates`] reads either with one mapper.
-///
-/// A Job is selected only from a github-provider Pipeline, because a Job of
-/// another provider has no issue to note.
 fn note_statement(kind: EntityKind) -> String {
     match kind {
         EntityKind::Test => {
-            let fix = fix_unnoted("t");
+            let fix = fix_unnoted("t", EntityKind::Test);
             format!(
-                "SELECT t.id AS id, t.github_issue_number AS number, t.clean_streak, \
+                "SELECT t.id AS id, il.tracker_id, il.issue_id AS issue_id, \
+                 il.destination AS destination, il.key AS issue_key, t.clean_streak, \
                  t.flakiness_score, r.name AS repo_name, r.default_branch \
                  FROM test_cases t JOIN projects p ON p.id = t.project_id \
                  JOIN repos r ON r.id = p.repo_id \
+                 JOIN issue_links il ON il.test_case_id = t.id AND il.state = 'open' \
+                 JOIN trackers tr ON tr.id = il.tracker_id AND tr.enabled \
                  WHERE t.id = ANY($1::INTEGER[]) AND {fix} \
                  AND t.clean_streak >= $2 ORDER BY t.id"
             )
         }
         EntityKind::Job => {
-            let fix = fix_unnoted("j");
+            let fix = fix_unnoted("j", EntityKind::Job);
             format!(
-                "SELECT j.id AS id, j.github_issue_number AS number, j.clean_streak, \
+                "SELECT j.id AS id, il.tracker_id, il.issue_id AS issue_id, \
+                 il.destination AS destination, il.key AS issue_key, j.clean_streak, \
                  j.flakiness_score, r.name AS repo_name, r.default_branch \
                  FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
                  JOIN repos r ON r.id = p.repo_id \
-                 WHERE j.id = ANY($1::INTEGER[]) AND p.provider = 'github' AND {fix} \
+                 JOIN issue_links il ON il.job_id = j.id AND il.state = 'open' \
+                 JOIN trackers tr ON tr.id = il.tracker_id AND tr.enabled \
+                 WHERE j.id = ANY($1::INTEGER[]) AND {fix} \
                  AND j.clean_streak >= $2 ORDER BY j.id"
             )
         }
@@ -425,9 +483,8 @@ fn note_statement(kind: EntityKind) -> String {
 
 /// The linked rows of `kind` at the note threshold whose fix has not been noted yet.
 ///
-/// The Tests and the Jobs are two statements — they read different tables and the
-/// Job one insists on a github Pipeline — and one mapper, because every column the
-/// note needs is named the same in both.
+/// The Tests and the Jobs are two statements because they read different tables,
+/// and one mapper, because every column the note needs is named the same in both.
 ///
 /// # Errors
 ///
@@ -451,7 +508,10 @@ pub async fn note_candidates(
                 default_branch: get(&row, "default_branch")?,
                 clean_streak: get(&row, "clean_streak")?,
                 score: score(get(&row, "flakiness_score")?, "flakiness_score")?,
-                number: get(&row, "number")?,
+                tracker_id: get(&row, "tracker_id")?,
+                issue_id: get(&row, "issue_id")?,
+                destination: get(&row, "destination")?,
+                key: get(&row, "issue_key")?,
             });
         }
     }
@@ -464,6 +524,7 @@ mod tests {
 
     use super::{FilingGate, Fragment, gate_clauses};
     use chrono::DateTime;
+    use flakeradar_core::model::EntityKind;
     use sea_orm::sea_query::Value;
 
     /// Both arms of the streak: the tail names the two minimums, the unlinked
@@ -476,9 +537,10 @@ mod tests {
         let gate = FilingGate::new(0.5, 2, 0, Some(2));
         let mut binds = Fragment::new(String::new());
         assert_eq!(
-            gate_clauses(&mut binds, &gate, "t", now),
+            gate_clauses(&mut binds, &gate, "t", EntityKind::Test, now),
             " AND t.flakiness_score >= $1 AND t.confirmed_flake_count >= $2 \
-             AND t.github_issue_number IS NULL AND t.clean_streak < $3 \
+             AND NOT EXISTS (SELECT 1 FROM issue_links il WHERE il.test_case_id = t.id \
+             AND il.state <> 'closed') AND t.clean_streak < $3 \
              AND (t.acknowledged_until IS NULL OR t.acknowledged_until <= $4)"
         );
         assert_eq!(
@@ -495,9 +557,10 @@ mod tests {
         let mut unstreaked = Fragment::new(String::new());
         let gate = FilingGate::new(0.5, 2, 0, None);
         assert_eq!(
-            gate_clauses(&mut unstreaked, &gate, "t", now),
+            gate_clauses(&mut unstreaked, &gate, "t", EntityKind::Test, now),
             " AND t.flakiness_score >= $1 AND t.confirmed_flake_count >= $2 \
-             AND t.github_issue_number IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM issue_links il WHERE il.test_case_id = t.id \
+             AND il.state <> 'closed') \
              AND (t.acknowledged_until IS NULL OR t.acknowledged_until <= $3)"
         );
         assert_eq!(

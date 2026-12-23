@@ -27,28 +27,23 @@ pub struct Model {
     pub last_seen_at: DateTimeWithTimeZone,
     pub quarantined: bool,
     pub quarantined_at: Option<DateTimeWithTimeZone>,
-    pub github_issue_number: Option<i32>,
     pub failure_category: Option<String>,
     pub clean_streak: i32,
-    pub github_issue_checked_at: Option<DateTimeWithTimeZone>,
     #[sea_orm(column_type = "Text", nullable)]
     pub quarantine_reason: Option<String>,
     pub quarantine_expires_at: Option<DateTimeWithTimeZone>,
-    pub github_issue_filed: Option<bool>,
     pub fail_streak: i32,
-    pub github_issue_closed: bool,
-    pub github_issue_fixed_noted_at: Option<DateTimeWithTimeZone>,
     pub flaky_since: Option<DateTimeWithTimeZone>,
     pub acknowledged_until: Option<DateTimeWithTimeZone>,
     #[sea_orm(column_type = "Text", nullable)]
     pub acknowledge_reason: Option<String>,
-    pub github_issue_last_closed_number: Option<i32>,
-    pub github_issue_last_closed_at: Option<DateTimeWithTimeZone>,
     pub first_seen_at: DateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::issue_links::Entity")]
+    IssueLinks,
     #[sea_orm(
         belongs_to = "super::projects::Entity",
         from = "Column::ProjectId",
@@ -61,6 +56,12 @@ pub enum Relation {
     TestExecutions,
     #[sea_orm(has_many = "super::test_score_history::Entity")]
     TestScoreHistory,
+}
+
+impl Related<super::issue_links::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::IssueLinks.def()
+    }
 }
 
 impl Related<super::projects::Entity> for Entity {

@@ -726,7 +726,7 @@ async fn a_summary_job_lists_at_most_twenty_siblings() {
 }
 
 #[tokio::test]
-async fn a_non_github_pipeline_has_no_issue_url() {
+async fn a_non_github_pipeline_reads_its_stored_issue() {
     let db = TestDb::new().await.expect("a test database");
     let pipeline = make_pipeline()
         .repo("acme/app")
@@ -752,8 +752,16 @@ async fn a_non_github_pipeline_has_no_issue_url() {
         .find(|job| job["name"] == "build")
         .expect("the build job");
     assert_eq!(job["provider"], "gitlab");
-    assert_eq!(job["github_issue_url"], Value::Null);
-    assert_eq!(job["github_issue_number"], 5);
+    assert_eq!(
+        job["issue"],
+        json!({
+            "tracker": "GitHub",
+            "tracker_kind": "github",
+            "key": "5",
+            "url": "https://github.com/acme/app/issues/5",
+            "state": "open",
+        })
+    );
 }
 
 #[tokio::test]

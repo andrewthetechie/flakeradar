@@ -49,13 +49,24 @@ impl From<DbErr> for DeleteError {
     }
 }
 
-/// What a delete removed, and which of the issue numbers FlakeRadar owns.
+/// One issue FlakeRadar filed, with where it lives, for the post-delete close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiledIssue {
+    /// The Tracker holding the issue.
+    pub tracker_id: i32,
+    /// The issue's Destination.
+    pub destination: String,
+    /// The stable issue id.
+    pub issue_id: String,
+}
+
+/// What a delete removed, and which of the issues FlakeRadar owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedRepo {
-    /// The response: what was removed and every issue number stored on it.
+    /// The response: what was removed and every issue key stored on it.
     pub out: RepoDeleteOut,
-    /// The numbers of the issues FlakeRadar filed itself, which it may close.
-    pub filed: Vec<i32>,
+    /// The issues FlakeRadar filed itself, which it may close.
+    pub filed: Vec<FiledIssue>,
 }
 
 /// What a Project delete found.
@@ -72,10 +83,10 @@ pub enum ProjectDelete {
 /// What a Project delete removed, and which issues FlakeRadar owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedProject {
-    /// The response: what was removed and every issue number stored on it.
+    /// The response: what was removed and every issue key stored on it.
     pub out: ProjectDeleteOut,
-    /// The numbers of the issues FlakeRadar filed itself, which it may close.
-    pub filed: Vec<i32>,
+    /// The issues FlakeRadar filed itself, which it may close.
+    pub filed: Vec<FiledIssue>,
 }
 
 /// Deletes one Repo and, by cascade, everything in it.
@@ -110,7 +121,7 @@ pub async fn delete_repo(
         return Ok(None);
     }
     let deleted = repo_counts(&transaction, repo_id).await?;
-    let (numbers, filed) = repo_issue_numbers(&transaction, repo_id).await?;
+    let (keys, filed) = repo_issue_links(&transaction, repo_id).await?;
     delete_row(&transaction, "repos", repo_id).await?;
     if let Err(error) = audit::record(
         &transaction,
@@ -135,7 +146,7 @@ pub async fn delete_repo(
         out: RepoDeleteOut {
             repo: repo_name,
             deleted,
-            github_issue_numbers: numbers.iter().copied().map(i64::from).collect(),
+            issue_keys: keys,
         },
         filed,
     }))
@@ -186,7 +197,7 @@ pub async fn delete_project(
     let project_id: i32 = get(&row, "id")?;
     let project_name: String = get(&row, "name")?;
     let deleted = project_counts(&transaction, project_id).await?;
-    let (numbers, filed) = project_issue_numbers(&transaction, project_id).await?;
+    let (keys, filed) = project_issue_links(&transaction, project_id).await?;
     delete_row(&transaction, "projects", project_id).await?;
     if let Err(error) = audit::record(
         &transaction,
@@ -212,7 +223,7 @@ pub async fn delete_project(
             repo: repo_name,
             project: project_name,
             deleted,
-            github_issue_numbers: numbers.iter().copied().map(i64::from).collect(),
+            issue_keys: keys,
         },
         filed,
     })))
@@ -346,75 +357,73 @@ async fn count(db: &impl ConnectionTrait, sql: &str, parameter: i32) -> Result<i
     Ok(value)
 }
 
-/// Every stored issue number of the Repo, and the FlakeRadar-filed subset.
-async fn repo_issue_numbers(
+/// Every live link key of the Repo, and the FlakeRadar-filed links to close.
+async fn repo_issue_links(
     db: &impl ConnectionTrait,
     repo_id: i32,
-) -> Result<(Vec<i32>, Vec<i32>), DeleteError> {
-    let tests = "SELECT t.github_issue_number AS number FROM test_cases t \
+) -> Result<(Vec<String>, Vec<FiledIssue>), DeleteError> {
+    let tests = "SELECT il.key AS key, il.tracker_id, il.destination, il.issue_id, il.filed \
+                 FROM issue_links il JOIN test_cases t ON t.id = il.test_case_id \
                  JOIN projects p ON p.id = t.project_id \
-                 WHERE p.repo_id = $1 AND t.github_issue_number IS NOT NULL";
-    let tests_filed = format!("{tests} AND t.github_issue_filed IS TRUE");
-    let jobs = "SELECT j.github_issue_number AS number FROM jobs j \
+                 WHERE p.repo_id = $1 AND il.state <> 'closed'";
+    let jobs = "SELECT il.key AS key, il.tracker_id, il.destination, il.issue_id, il.filed \
+                FROM issue_links il JOIN jobs j ON j.id = il.job_id \
                 JOIN pipelines p ON p.id = j.pipeline_id \
-                WHERE p.repo_id = $1 AND j.github_issue_number IS NOT NULL";
-    let jobs_filed = format!("{jobs} AND j.github_issue_filed IS TRUE");
-    let numbers = issue_numbers(db, &[tests, jobs], repo_id).await?;
-    let filed = issue_numbers(db, &[&tests_filed, &jobs_filed], repo_id).await?;
-    Ok((numbers, filed))
+                WHERE p.repo_id = $1 AND il.state <> 'closed'";
+    issue_links_of(db, &[tests, jobs], repo_id).await
 }
 
-/// Every stored issue number of the Project, and the FlakeRadar-filed subset.
+/// Every live link key of the Project, and the FlakeRadar-filed links to close.
 ///
 /// Jobs hang off Pipelines, which belong to the Repo, so a Project delete strands
 /// no Job issue. A human-linked issue is reported but never auto-closed.
-async fn project_issue_numbers(
+async fn project_issue_links(
     db: &impl ConnectionTrait,
     project_id: i32,
-) -> Result<(Vec<i32>, Vec<i32>), DeleteError> {
-    let tests = "SELECT github_issue_number AS number FROM test_cases \
-                 WHERE project_id = $1 AND github_issue_number IS NOT NULL";
-    let filed = format!("{tests} AND github_issue_filed IS TRUE");
-    let numbers = issue_numbers(db, &[tests], project_id).await?;
-    let filed = issue_numbers(db, &[&filed], project_id).await?;
-    Ok((numbers, filed))
+) -> Result<(Vec<String>, Vec<FiledIssue>), DeleteError> {
+    let tests = "SELECT il.key AS key, il.tracker_id, il.destination, il.issue_id, il.filed \
+                 FROM issue_links il JOIN test_cases t ON t.id = il.test_case_id \
+                 WHERE t.project_id = $1 AND il.state <> 'closed'";
+    issue_links_of(db, &[tests], project_id).await
 }
 
-/// The sorted, deduplicated issue numbers the given statements select.
-async fn issue_numbers(
+/// The sorted, deduplicated link keys and filed links the statements select.
+async fn issue_links_of(
     db: &impl ConnectionTrait,
     statements: &[&str],
     parameter: i32,
-) -> Result<Vec<i32>, DeleteError> {
-    let mut numbers: Vec<i32> = Vec::new();
+) -> Result<(Vec<String>, Vec<FiledIssue>), DeleteError> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut filed: Vec<FiledIssue> = Vec::new();
     for sql in statements {
-        numbers.extend(one_many(db, sql, parameter).await?);
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql.to_owned(),
+                [Value::from(parameter)],
+            ))
+            .await
+            .map_err(|error| DeleteError::Database(DbError::Database(error)))?;
+        for row in rows {
+            let key: String = get(&row, "key")?;
+            keys.push(key);
+            let is_filed: bool = get(&row, "filed")?;
+            if is_filed {
+                filed.push(FiledIssue {
+                    tracker_id: get(&row, "tracker_id")?,
+                    destination: get(&row, "destination")?,
+                    issue_id: get(&row, "issue_id")?,
+                });
+            }
+        }
     }
-    numbers.sort_unstable();
-    numbers.dedup();
-    Ok(numbers)
-}
-
-/// Reads every row of a one-column statement.
-async fn one_many(
-    db: &impl ConnectionTrait,
-    sql: &str,
-    parameter: i32,
-) -> Result<Vec<i32>, DeleteError> {
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql.to_owned(),
-            [Value::from(parameter)],
-        ))
-        .await
-        .map_err(|error| DeleteError::Database(DbError::Database(error)))?;
-    let mut numbers = Vec::new();
-    for row in rows {
-        let number: i32 = get(&row, "number")?;
-        numbers.push(number);
-    }
-    Ok(numbers)
+    keys.sort_by(|left, right| {
+        let left_number = left.parse::<i64>().unwrap_or(i64::MAX);
+        let right_number = right.parse::<i64>().unwrap_or(i64::MAX);
+        left_number.cmp(&right_number).then_with(|| left.cmp(right))
+    });
+    keys.dedup();
+    Ok((keys, filed))
 }
 
 #[cfg(test)]
@@ -422,7 +431,7 @@ mod tests {
     use sea_orm::sqlx::error::Error as SqlxError;
     use sea_orm::{DbErr, RuntimeErr};
 
-    use super::{DeleteError, is_deadlock, one_many};
+    use super::{DeleteError, is_deadlock, issue_links_of};
     use crate::error::DbError;
 
     /// A driver error that carries no SQL state at all.
@@ -460,7 +469,7 @@ mod tests {
         let db = flakeradar_test_support::TestDb::new()
             .await
             .expect("a test database");
-        let error = one_many(db.connection(), "SELECT not_a_column", 1)
+        let error = issue_links_of(db.connection(), &["SELECT not_a_column"], 1)
             .await
             .expect_err("the statement cannot run");
         assert!(matches!(error, DeleteError::Database(DbError::Database(_))));

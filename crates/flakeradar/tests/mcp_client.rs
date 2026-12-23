@@ -25,7 +25,8 @@
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::entities::test_cases;
 use flakeradar_test_support::{
-    MCP_PUBLIC_URL, TestDb, app, make_project, make_test_case, mcp_sign_in,
+    MCP_PUBLIC_URL, TestDb, app, ensure_test_default_tracker, make_project, make_test_case,
+    mcp_sign_in,
 };
 
 use rmcp::RoleClient;
@@ -103,13 +104,15 @@ fn arguments_from(value: &Value) -> JsonObject {
 
 /// The Issue number stored on the Test named `name`.
 async fn stored_issue(db: &TestDb, name: &str) -> Option<i32> {
-    test_cases::Entity::find()
+    let test = test_cases::Entity::find()
         .filter(test_cases::Column::Name.eq(name))
         .one(db.connection())
         .await
         .expect("the Test reads back")
-        .expect("the Test exists")
-        .github_issue_number
+        .expect("the Test exists");
+    flakeradar_test_support::link_of(db, flakeradar_core::model::EntityKind::Test, test.id)
+        .await
+        .number
 }
 
 #[tokio::test]
@@ -183,7 +186,7 @@ async fn a_real_mcp_client_reads_a_test() {
         .expect("get_test carries the Test beside its text");
     assert_eq!(test["name"], json!("renders"), "{test}");
     assert_eq!(test["flakiness_score"], json!(0.7), "{test}");
-    assert_eq!(test["github_issue_number"], Value::Null, "{test}");
+    assert_eq!(test["issue"], Value::Null, "{test}");
 
     client.cancel().await.expect("the client stops");
     serving.abort();
@@ -246,6 +249,9 @@ async fn a_real_mcp_client_reads_every_ci_run_refusal() {
 #[tokio::test]
 async fn a_real_mcp_client_links_and_unlinks_an_issue() {
     let db = TestDb::new().await.expect("a test database is available");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let test_id = seed(&db).await;
     let (client, serving) = connect(&db).await;
 

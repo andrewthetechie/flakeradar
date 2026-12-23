@@ -76,10 +76,14 @@ fn escape_like_escapes_the_escape_first() {
 #[test]
 fn issue_url_needs_a_number() {
     assert_eq!(
-        issue_url("acme/app", Some(7)).as_deref(),
+        issue_url("https://github.com", "acme/app", Some(7)).as_deref(),
         Some("https://github.com/acme/app/issues/7")
     );
-    assert_eq!(issue_url("acme/app", None), None);
+    assert_eq!(
+        issue_url("https://git.example/api/v3", "acme/app", Some(7)).as_deref(),
+        Some("https://git.example/api/v3/acme/app/issues/7")
+    );
+    assert_eq!(issue_url("https://github.com", "acme/app", None), None);
 }
 
 #[test]

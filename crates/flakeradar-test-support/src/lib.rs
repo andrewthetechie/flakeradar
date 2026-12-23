@@ -60,14 +60,18 @@ pub use error::TestError;
 #[doc(inline)]
 pub use factories::{
     FIXTURE_INSTANT, JobBuilder, JobExecutionBuilder, JobScoreBuilder, PipelineBuilder,
-    ProjectBuilder, ReportBuilder, RunBuilder, TestCaseBuilder, TestExecutionBuilder,
-    TestScoreBuilder, make_execution, make_job, make_job_execution, make_job_score, make_pipeline,
-    make_project, make_report, make_run, make_test_case, make_test_score,
+    ProjectBuilder, ReportBuilder, RunBuilder, TEST_KEY, TestCaseBuilder, TestExecutionBuilder,
+    TestScoreBuilder, TrackerBuilder, make_execution, make_job, make_job_execution, make_job_score,
+    make_pipeline, make_project, make_report, make_run, make_test_case, make_test_score,
+    make_tracker,
 };
 #[doc(inline)]
 pub use junit::make_junit;
 #[doc(inline)]
-pub use links::{IssueLink, Stamp, clear_note, link_of, link_table, stamp, stamp_link, stamp_note};
+pub use links::{
+    IssueLink, Stamp, clear_note, ensure_test_default_tracker, link_of, link_table, stamp,
+    stamp_link, stamp_note,
+};
 #[doc(inline)]
 pub use mcp::{
     MCP_CHALLENGE, MCP_PASSWORD, MCP_PROTOCOL, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER,

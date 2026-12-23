@@ -3,7 +3,10 @@
 // states a real server rarely produces — empty lists, a failing read, a refused
 // write, a pending queue, a long name, a null category and trend, and the
 // pagination boundary.
-import { expect } from "@playwright/test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, type Page } from "@playwright/test";
 import { mockApi } from "./mockApi";
 import { readFixture } from "./fixtures";
 import { test } from "./sharedFixture";
@@ -207,6 +210,564 @@ test.describe("ui: mocked API states", () => {
     await page.setViewportSize({ width: 641, height: 800 });
     await expect(proof).toBeVisible();
     await expect(impact).toBeVisible();
+    mocks.assertNoUnmocked();
+  });
+});
+
+// Screenshots of the Tracker pages and every dialog, written to the repo's
+// target/ui-shots/ when the `ui` project runs.
+const SHOTS = fileURLToPath(new URL("../../target/ui-shots", import.meta.url));
+mkdirSync(SHOTS, { recursive: true });
+async function shot(page: Page, name: string) {
+  await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+}
+
+function trackerFixture(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 1,
+    name: "github.com",
+    kind: "github",
+    address: "https://github.com",
+    issue_label: "flakeradar",
+    declined_label: "wontfix",
+    default_destination: "acme/triage",
+    enabled: true,
+    is_default: true,
+    has_credential: true,
+    link_count: 3,
+    assigned_repos: 2,
+    credential_state: "ready",
+    last_success_at: "2026-07-21T09:00:00Z",
+    last_error_at: null,
+    last_error: null,
+    ...overrides,
+  };
+}
+
+function assignmentFixture(repo: string, overrides: Record<string, unknown> = {}) {
+  return {
+    repo,
+    use_default_tracker: true,
+    tracker_id: null,
+    tracker_name: null,
+    effective_tracker_id: 1,
+    effective_tracker_name: "main GitHub",
+    effective_tracker_kind: "github",
+    destination: null,
+    effective_destination: repo,
+    forge_kind: null,
+    forge_address: null,
+    ...overrides,
+  };
+}
+
+test.describe("ui: Tracker pages", () => {
+  test("trackers: health list, create, edit, credential, test, disable and delete dialogs", async ({
+    page,
+    apiFailures,
+  }) => {
+    let savedCredentialTests = 0;
+    const trackers = [
+      trackerFixture(),
+      trackerFixture({
+        id: 2,
+        name: "old GitLab",
+        kind: "gitlab",
+        address: "https://gitlab.example/group",
+        enabled: false,
+        is_default: false,
+        has_credential: false,
+        link_count: 0,
+        credential_state: "none",
+        last_success_at: null,
+        last_error_at: "2026-07-20T08:00:00Z",
+        last_error: "HTTP 401 Unauthorized",
+      }),
+      trackerFixture({
+        id: 3,
+        name: "broken",
+        is_default: false,
+        credential_state: "unreadable",
+        last_success_at: null,
+        last_error_at: "2026-07-19T08:00:00Z",
+        last_error: "the stored credential cannot be decrypted",
+      }),
+    ];
+    const assignments = [
+      assignmentFixture("acme/app", { tracker_id: 1, effective_tracker_id: 1 }),
+      assignmentFixture("demo/shop", { tracker_id: 1, effective_tracker_id: 1 }),
+    ];
+    let createdBody: unknown = null;
+    let credentialBody: unknown = null;
+    let patchedBody: unknown = null;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/admin\/trackers$/,
+        method: "GET",
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/repos$/,
+        method: "GET",
+        bodyFn: () => ({ items: assignments, total: assignments.length }),
+      },
+      {
+        match: /^\/api\/admin\/trackers$/,
+        method: "POST",
+        status: 201,
+        onCall: (req) => {
+          createdBody = req.postDataJSON();
+          const body = createdBody as Record<string, unknown>;
+          trackers.push(
+            trackerFixture({
+              id: 9,
+              name: String(body.name),
+              kind: body.kind,
+              address: String(body.address),
+              issue_label: String(body.issue_label),
+              declined_label: String(body.declined_label),
+              default_destination: body.default_destination,
+              is_default: body.is_default,
+              has_credential: false,
+              link_count: 0,
+              last_success_at: null,
+            }),
+          );
+        },
+        bodyFn: () => trackers.find((t) => t.id === 9),
+      },
+      {
+        match: /^\/api\/admin\/trackers\/1$/,
+        method: "PATCH",
+        onCall: (req) => {
+          patchedBody = req.postDataJSON();
+        },
+        bodyFn: () => trackers[0],
+      },
+      {
+        match: /^\/api\/admin\/trackers\/9\/credential$/,
+        method: "PUT",
+        onCall: (req) => {
+          credentialBody = req.postDataJSON();
+          trackers[3]!.has_credential = true;
+        },
+        bodyFn: () => trackers[3],
+      },
+      {
+        match: /^\/api\/admin\/trackers\/9\/test$/,
+        method: "POST",
+        onCall: () => {
+          savedCredentialTests += 1;
+        },
+        body: { ok: true, detail: "Signed in as team-bot" },
+      },
+      {
+        match: /^\/api\/admin\/trackers\/1\/test$/,
+        method: "POST",
+        body: { ok: true, detail: "Signed in as ada" },
+        onCall: () => {
+          trackers[0]!.last_error = null;
+          trackers[0]!.last_error_at = null;
+        },
+      },
+      {
+        match: /^\/api\/admin\/trackers\/1\/disable$/,
+        method: "POST",
+        onCall: () => {
+          trackers[0]!.enabled = false;
+        },
+        bodyFn: () => trackers[0],
+      },
+      {
+        match: /^\/api\/admin\/trackers\/1\/enable$/,
+        method: "POST",
+        onCall: () => {
+          trackers[0]!.enabled = true;
+        },
+        bodyFn: () => trackers[0],
+      },
+      {
+        match: /^\/api\/admin\/trackers\/1$/,
+        method: "DELETE",
+        status: 204,
+        onCall: () => {
+          trackers.splice(0, 1);
+        },
+      },
+    ]);
+
+    await page.goto("/admin/trackers");
+    await expect(page.getByRole("heading", { name: "Trackers", exact: true })).toBeVisible();
+    await expect(page.getByText("No credential is stored.")).toBeVisible();
+    await expect(
+      page.getByText(
+        "The stored credential cannot be decrypted. Set the key that sealed it, or enter a new credential.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByText("Last error: HTTP 401 Unauthorized")).toBeVisible();
+    await shot(page, "trackers-page");
+
+    // Phone width: the list and its buttons remain inside the viewport.
+    await page.setViewportSize({ width: 360, height: 780 });
+    await expect(page.getByRole("heading", { name: "Trackers", exact: true })).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+    ).toBe(true);
+    await shot(page, "trackers-phone");
+    await page.setViewportSize({ width: 1280, height: 720 });
+
+    // Edit: the credential warning before saving, and the dialog shot.
+    const firstRow = page.getByRole("listitem").filter({ hasText: "github.com" }).first();
+    await firstRow.getByRole("button", { name: "Edit github.com" }).click();
+    const editDialog = page.getByRole("dialog", { name: "Edit github.com" });
+    await expect(
+      editDialog.getByText(
+        "Changing the address or the kind removes the credential. Enter it again.",
+      ),
+    ).toBeVisible();
+    await editDialog.getByLabel("Address").fill("https://github.example");
+    await expect(editDialog.getByRole("alert")).toContainText(
+      "Changing the address or the kind removes the credential.",
+    );
+    await expect(
+      editDialog.getByText(
+        "Existing links are checked on the new address next; ones not found there are cleared.",
+      ),
+    ).toBeVisible();
+    await shot(page, "tracker-edit-dialog");
+    await editDialog.getByRole("button", { name: "Cancel" }).click();
+
+    // Create dialog with the shared form.
+    await page.getByRole("button", { name: "Create Tracker" }).click();
+    const createDialog = page.getByRole("dialog", { name: "Create Tracker" });
+    await shot(page, "tracker-create-dialog");
+    await expect(createDialog.getByLabel("Default Tracker")).not.toBeChecked();
+    await createDialog.getByLabel("Name").fill("team GitHub");
+    await createDialog.getByLabel("Address").fill("https://github.example");
+    await createDialog.getByLabel("Default Destination").fill("acme/triage");
+    await createDialog.getByRole("button", { name: "Create Tracker" }).click();
+    await expect(page.getByText("team GitHub")).toBeVisible();
+    expect(createdBody).toMatchObject({
+      name: "team GitHub",
+      kind: "github",
+      address: "https://github.example",
+      issue_label: "flakeradar",
+      declined_label: "wontfix",
+      default_destination: "acme/triage",
+      enabled: true,
+      is_default: false,
+    });
+
+    // Set credential: screenshot, save, field is empty again and never shown.
+    const newRow = page.getByRole("listitem").filter({ hasText: "team GitHub" }).first();
+    await newRow.getByRole("button", { name: "Set credential for team GitHub" }).click();
+    const credentialDialog = page.getByRole("dialog", { name: "Set credential for team GitHub" });
+    const credentialInput = credentialDialog.getByLabel("Credential");
+    await expect(credentialInput).toHaveValue("");
+    await expect(credentialInput).toHaveAttribute("data-1p-ignore", "true");
+    await expect(credentialInput).toHaveAttribute("data-bwignore", "true");
+    await shot(page, "tracker-credential-dialog");
+    await credentialDialog.getByLabel("Credential").fill("ghp_ui_secret_value");
+    await credentialDialog.getByRole("button", { name: "Save credential" }).click();
+    await expect(credentialDialog).toHaveCount(0);
+    expect(credentialBody).toEqual({ credential: "ghp_ui_secret_value" });
+    // A saved credential is tested at once.
+    await expect(page.getByRole("status")).toContainText("Signed in as team-bot");
+    expect(savedCredentialTests).toBe(1);
+    await expect(page.locator("body")).not.toContainText("ghp_ui_secret_value");
+    await newRow.getByRole("button", { name: "Replace credential for team GitHub" }).click();
+    const replaceDialog = page.getByRole("dialog", {
+      name: "Replace credential for team GitHub",
+    });
+    await expect(replaceDialog.getByLabel("Credential")).toHaveValue("");
+    await replaceDialog.getByLabel("Credential").fill("ghp_replacement_value");
+    await replaceDialog.getByRole("button", { name: "Save credential" }).click();
+    await expect(replaceDialog).toHaveCount(0);
+    await expect.poll(() => savedCredentialTests).toBe(2);
+
+    // Test connection writes its readable result.
+    await firstRow.getByRole("button", { name: "Test connection to github.com" }).click();
+    await expect(page.getByRole("status")).toContainText("Signed in as ada");
+    await shot(page, "tracker-test-result");
+
+    // Disable and enable.
+    await firstRow.getByRole("button", { name: "Disable github.com" }).click();
+    await expect(firstRow).toContainText("disabled");
+    await firstRow.getByRole("button", { name: "Enable github.com" }).click();
+    await expect(firstRow).toContainText("enabled");
+
+    // Delete confirmation shows both counts before deleting.
+    await firstRow.getByRole("button", { name: "Delete github.com" }).click();
+    const deleteDialog = page.getByRole("dialog", { name: "Delete github.com" });
+    await expect(deleteDialog).toContainText("3 live Issue links");
+    await expect(deleteDialog).toContainText("2 assigned Repos");
+    await expect(deleteDialog).toContainText("This is the default Tracker.");
+    const deleteConfirm = deleteDialog.getByRole("button", { name: "Delete Tracker" });
+    await expect(deleteConfirm).toBeDisabled();
+    await deleteDialog.getByLabel("Type github.com to confirm").fill("github.com");
+    await shot(page, "tracker-delete-dialog");
+    await deleteConfirm.click();
+    await expect(deleteDialog).toHaveCount(0);
+    await expect(page.getByText("github.com", { exact: true })).toHaveCount(0);
+    expect(patchedBody).toBeNull();
+    mocks.assertNoUnmocked();
+  });
+
+  test("trackers: the empty list explains how to begin after an upgrade", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/admin\/trackers$/, method: "GET", body: { items: [], total: 0 } },
+    ]);
+    await page.goto("/admin/trackers");
+    await expect(page.getByText(/No Trackers yet/)).toBeVisible();
+    await expect(page.getByText(/FLAKERADAR_ENCRYPTION_KEY/)).toBeVisible();
+    await expect(page.getByText(/set its credential to your GitHub token/)).toBeVisible();
+    await expect(page.getByText(/Your first Tracker becomes the default Tracker/)).toBeVisible();
+    await shot(page, "trackers-empty");
+    mocks.assertNoUnmocked();
+  });
+
+  test("trackers: no default notice and choosing one", async ({ page, apiFailures }) => {
+    const trackers = [
+      trackerFixture({ id: 1, name: "one", is_default: false, assigned_repos: 0 }),
+      trackerFixture({ id: 2, name: "two", is_default: false, assigned_repos: 0 }),
+    ];
+    let patched: unknown = null;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/admin\/trackers$/,
+        method: "GET",
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/trackers\/2$/,
+        method: "PATCH",
+        onCall: (req) => {
+          patched = req.postDataJSON();
+          trackers[0]!.is_default = false;
+          trackers[1]!.is_default = true;
+        },
+        bodyFn: () => trackers[1],
+      },
+    ]);
+    await page.goto("/admin/trackers");
+    await expect(
+      page.getByText("No default Tracker. Repos that use the default file no issues."),
+    ).toBeVisible();
+    await shot(page, "trackers-no-default");
+    await page.getByRole("button", { name: "Choose default Tracker" }).click();
+    const dialog = page.getByRole("dialog", { name: "Choose default Tracker" });
+    await shot(page, "tracker-default-dialog");
+    await dialog.getByLabel("Tracker").selectOption("2");
+    await dialog.getByRole("button", { name: "Make default" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(patched).toEqual({ is_default: true });
+    await expect(page.getByText(/No default Tracker/)).toHaveCount(0);
+    mocks.assertNoUnmocked();
+  });
+
+  test("create dialog starts as the default when no default exists", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/admin\/trackers$/, method: "GET", body: { items: [], total: 0 } },
+    ]);
+    await page.goto("/admin/trackers");
+    await page.getByRole("button", { name: "Create Tracker" }).click();
+    const dialog = page.getByRole("dialog", { name: "Create Tracker" });
+    await expect(dialog.getByLabel("Default Tracker")).toBeChecked();
+    await expect(dialog.getByLabel("Kind").locator("option")).toHaveText(["GitHub"]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("repos: no default hint when Trackers exist but none is default", async ({
+    page,
+    apiFailures,
+  }) => {
+    const trackers = [
+      trackerFixture({ name: "main GitHub", is_default: false, assigned_repos: 0 }),
+    ];
+    const assignments = [
+      assignmentFixture("acme/app", {
+        use_default_tracker: true,
+        effective_tracker_id: null,
+        effective_tracker_name: null,
+        effective_tracker_kind: null,
+        effective_destination: null,
+      }),
+    ];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/repos$/,
+        body: [{ name: "acme/app", projects: [{ name: "web", root: "web" }] }],
+      },
+      {
+        match: /^\/api\/admin\/trackers$/,
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/repos$/,
+        method: "GET",
+        bodyFn: () => ({ items: assignments, total: assignments.length }),
+      },
+    ]);
+    await page.goto("/admin/repos");
+    await expect(
+      page.getByText("No default Tracker. Repos that use the default file no issues."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No Tracker resolves for this Repo, so nothing is filed."),
+    ).toBeVisible();
+    await shot(page, "repos-no-default");
+    mocks.assertNoUnmocked();
+  });
+
+  test("repos: Tracker and Destination assignments, plugin notice and validation error", async ({
+    page,
+    apiFailures,
+  }) => {
+    const trackers = [
+      trackerFixture({ name: "main GitHub", default_destination: null, link_count: 0 }),
+      trackerFixture({
+        id: 2,
+        name: "Jira plugin",
+        kind: "plugin",
+        address: "https://jira.example",
+        is_default: false,
+        default_destination: null,
+        link_count: 0,
+      }),
+      trackerFixture({
+        id: 3,
+        name: "team GitLab",
+        kind: "gitlab",
+        address: "https://gitlab.example",
+        is_default: false,
+        default_destination: "group/default",
+        link_count: 0,
+      }),
+    ];
+    const assignments = [
+      assignmentFixture("acme/app"),
+      assignmentFixture("acme/plugin", {
+        use_default_tracker: false,
+        tracker_id: 2,
+        tracker_name: "Jira plugin",
+        effective_tracker_id: 2,
+        effective_tracker_name: "Jira plugin",
+        effective_tracker_kind: "plugin",
+        destination: null,
+        effective_destination: null,
+      }),
+      assignmentFixture("demo/shop", {
+        use_default_tracker: false,
+        tracker_id: null,
+        tracker_name: null,
+        effective_tracker_id: null,
+        effective_tracker_name: null,
+        effective_tracker_kind: null,
+        effective_destination: null,
+      }),
+    ];
+    let lastPut: unknown = null;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/repos$/,
+        body: [
+          { name: "acme/app", projects: [{ name: "web", root: "web" }] },
+          { name: "acme/plugin", projects: [{ name: "default", root: "." }] },
+          { name: "demo/shop", projects: [{ name: "default", root: "." }] },
+        ],
+      },
+      {
+        match: /^\/api\/admin\/trackers$/,
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/repos$/,
+        method: "GET",
+        bodyFn: () => ({ items: assignments, total: assignments.length }),
+      },
+      {
+        match: /^\/api\/admin\/repos\/assignment$/,
+        method: "PUT",
+        onCall: (req) => {
+          const body = req.postDataJSON() as {
+            use_default_tracker: boolean;
+            tracker_id: number | null;
+            destination: string | null;
+          };
+          lastPut = body;
+          const repo = new URL(req.url()).searchParams.get("repo")!;
+          const tracker = body.use_default_tracker
+            ? trackers.find((t) => t.is_default)!
+            : body.tracker_id == null
+              ? null
+              : trackers.find((t) => t.id === body.tracker_id)!;
+          const assignment = assignments.find((a) => a.repo === repo)!;
+          assignment.use_default_tracker = body.use_default_tracker;
+          assignment.tracker_id = body.use_default_tracker ? null : body.tracker_id;
+          assignment.tracker_name =
+            !body.use_default_tracker && body.tracker_id != null ? tracker!.name : null;
+          assignment.effective_tracker_id = tracker?.id ?? null;
+          assignment.effective_tracker_name = tracker?.name ?? null;
+          assignment.effective_tracker_kind = tracker?.kind ?? null;
+          assignment.destination = body.destination;
+          assignment.effective_destination =
+            tracker == null
+              ? null
+              : (body.destination ??
+                (tracker.default_destination as string | null) ??
+                (tracker.kind === "plugin" ? null : repo));
+        },
+        bodyFn: (url) =>
+          assignments.find((a) => a.repo === url.searchParams.get("repo")) ?? assignments[0],
+      },
+    ]);
+    await page.goto("/admin/repos");
+    await expect(page.getByRole("heading", { name: "Repos", exact: true })).toBeVisible();
+    await expect(page.getByText(/This plugin Tracker needs a Destination/)).toBeVisible();
+    await expect(page.getByText("No Tracker resolves for this Repo")).toBeVisible();
+    await expect(page.getByText("Jira plugin (plugin)")).toBeVisible();
+    await shot(page, "repos-page");
+
+    const appRow = page.getByRole("listitem").filter({ hasText: "acme/app" }).first();
+    await appRow.getByRole("button", { name: "Edit assignment for acme/app" }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    await shot(page, "repo-assignment-dialog");
+    await dialog.getByLabel("Tracker").selectOption("tracker:2");
+    await expect(dialog.getByText(/This plugin Tracker needs a Destination/)).toBeVisible();
+    await dialog.getByRole("button", { name: "Save assignment" }).click();
+    await expect(dialog.getByRole("alert")).toContainText(
+      "This plugin Tracker needs a Destination for this Repo.",
+    );
+    expect(lastPut).toBeNull();
+    await dialog.getByLabel("Destination override").fill("QA");
+    await dialog.getByRole("button", { name: "Save assignment" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(lastPut).toEqual({
+      use_default_tracker: false,
+      tracker_id: 2,
+      destination: "QA",
+    });
+    await expect(appRow).toContainText("Jira plugin (plugin)");
+    await expect(appRow).toContainText("QA");
+
+    // Phone width: the Repo list and the assignment dialog fit.
+    await page.setViewportSize({ width: 360, height: 780 });
+    await expect(page.getByRole("heading", { name: "Repos", exact: true })).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+    ).toBe(true);
+    const pluginRow = page.getByRole("listitem").filter({ hasText: "acme/plugin" }).first();
+    await pluginRow.getByRole("button", { name: "Edit assignment for acme/plugin" }).click();
+    const phoneDialog = page.getByRole("dialog", { name: "Edit assignment for acme/plugin" });
+    await expect(phoneDialog).toBeVisible();
+    await shot(page, "repo-assignment-dialog-phone");
+    await phoneDialog.getByRole("button", { name: "Cancel" }).click();
     mocks.assertNoUnmocked();
   });
 });

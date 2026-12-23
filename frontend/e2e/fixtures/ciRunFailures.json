@@ -27,9 +27,7 @@
       "broken": false,
       "new": false,
       "quarantined": false,
-      "github_issue_number": null,
-      "github_issue_url": null,
-      "github_issue_closed": false
+      "issue": null
     }
   ],
   "failed_jobs": [
@@ -45,9 +43,7 @@
       "flakiness_score": 0.42,
       "confirmed_flake_count": 0,
       "clean_streak": 1,
-      "github_issue_number": 12,
-      "github_issue_url": "https://github.com/demo/shop/issues/12",
-      "github_issue_closed": false
+      "issue": { "tracker": "GitHub", "tracker_kind": "github", "key": "12", "url": "https://github.com/demo/shop/issues/12", "state": "open" }
     }
   ]
 }

@@ -1,47 +1,118 @@
-// /admin/repos: the list and the typed deletions moved here from the tokens
-// page (review finding 7).
-import { render, screen, within } from "@testing-library/react";
+// /admin/repos: the Repo list with its Tracker and Destination assignment,
+// the Edit assignment dialog, the plugin Destination notice, and the typed
+// Repo/Project deletions.
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReposPage } from "./ReposPage";
 import { jsonResponse, unmatched } from "../../test/authStub";
+import type { RepoAssignment, TrackerInfo } from "../adminApi";
 
 afterEach(() => vi.unstubAllGlobals());
+
+const aTracker = (overrides: Partial<TrackerInfo> = {}): TrackerInfo => ({
+  id: 1,
+  name: "main GitHub",
+  kind: "github",
+  address: "https://github.com",
+  issue_label: "flakeradar",
+  declined_label: "wontfix",
+  default_destination: null,
+  enabled: true,
+  is_default: true,
+  has_credential: true,
+  link_count: 0,
+  assigned_repos: 0,
+  credential_state: "ready",
+  last_success_at: null,
+  last_error_at: null,
+  last_error: null,
+  ...overrides,
+});
+
+const anAssignment = (overrides: Partial<RepoAssignment> = {}): RepoAssignment => ({
+  repo: "acme/app",
+  use_default_tracker: true,
+  tracker_id: null,
+  tracker_name: null,
+  effective_tracker_id: 1,
+  effective_tracker_name: "main GitHub",
+  effective_tracker_kind: "github",
+  destination: null,
+  effective_destination: "acme/app",
+  forge_kind: null,
+  forge_address: null,
+  ...overrides,
+});
+
+interface Backend {
+  repos?: Array<{ name: string; projects: Array<{ name: string; root: string }> }>;
+  assignments?: RepoAssignment[];
+  trackers?: TrackerInfo[];
+  putReply?: () => Response;
+  deletes?: string[];
+}
+
+function stubBackend({
+  repos = [
+    {
+      name: "acme/app",
+      projects: [
+        { name: "web", root: "web" },
+        { name: "api", root: "api" },
+      ],
+    },
+    { name: "demo/shop", projects: [{ name: "default", root: "." }] },
+  ],
+  assignments = [anAssignment(), anAssignment({ repo: "demo/shop" })],
+  trackers = [aTracker()],
+  putReply,
+  deletes = [],
+}: Backend = {}) {
+  const puts: Array<{ url: string; body: unknown }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (url.startsWith("/api/admin/repos/assignment?") && method === "PUT") {
+        puts.push({ url, body: JSON.parse(String(init?.body)) });
+        if (putReply) return Promise.resolve(putReply());
+        return Promise.resolve(jsonResponse(200, anAssignment()));
+      }
+      if (url === "/api/admin/repos" && method === "GET") {
+        return Promise.resolve(
+          jsonResponse(200, { items: assignments, total: assignments.length }),
+        );
+      }
+      if (url === "/api/admin/trackers" && method === "GET") {
+        return Promise.resolve(jsonResponse(200, { items: trackers, total: trackers.length }));
+      }
+      if (url === "/api/repos" && method === "GET") {
+        return Promise.resolve(jsonResponse(200, repos));
+      }
+      if (url.startsWith("/api/repos/") && method === "DELETE") {
+        deletes.push(url);
+        return Promise.resolve(jsonResponse(200, { repo: "acme/app", deleted: {} }));
+      }
+      return unmatched(url);
+    }),
+  );
+  return { puts, deletes };
+}
 
 describe("ReposPage", () => {
   it("lists repos and projects, and deletes them only after typing the name", async () => {
     const user = userEvent.setup();
-    const deletes: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init?: RequestInit) => {
-        if (init?.method === "DELETE") {
-          deletes.push(url);
-          return Promise.resolve(jsonResponse(200, { repo: "acme/app", deleted: {} }));
-        }
-        if (url.startsWith("/api/repos")) {
-          return Promise.resolve(
-            jsonResponse(200, [
-              {
-                name: "acme/app",
-                projects: [
-                  { name: "web", root: "web" },
-                  { name: "api", root: "api" },
-                ],
-              },
-              { name: "demo/shop", projects: [{ name: "default", root: "." }] },
-            ]),
-          );
-        }
-        return unmatched(url);
-      }),
-    );
+    const { deletes } = stubBackend();
     render(<ReposPage />);
-    await screen.findByText("acme/app");
-    expect(screen.getByText("demo/shop")).toBeInTheDocument();
+    await screen.findAllByText("acme/app");
+    expect(screen.getAllByText("demo/shop")[0]).toBeInTheDocument();
 
     // Project delete: type owner/name/project.
-    await user.click(screen.getAllByRole("button", { name: "Delete project" })[0]!);
+    const appRow = screen
+      .getAllByRole("listitem")
+      .find((li) => li.textContent?.startsWith("acme/app"))!;
+    await user.click(within(appRow).getAllByRole("button", { name: "Delete project" })[0]!);
     let dialog = screen.getByRole("dialog", { name: "Delete project acme/app / web" });
     const confirm = within(dialog).getByRole("button", { name: "Delete" });
     expect(confirm).toBeDisabled();
@@ -52,8 +123,8 @@ describe("ReposPage", () => {
     // Repo delete: type owner/name.
     const shopRow = screen
       .getAllByRole("listitem")
-      .find((li) => li.textContent?.startsWith("demo/shop"));
-    await user.click(shopRow!.querySelector("button")!);
+      .find((li) => li.textContent?.startsWith("demo/shop"))!;
+    await user.click(within(shopRow).getByRole("button", { name: "Delete repo" }));
     dialog = screen.getByRole("dialog", { name: "Delete repo demo/shop" });
     expect(dialog).toHaveTextContent("This cannot be undone");
     await user.type(within(dialog).getByLabelText("Type demo/shop to confirm"), "demo/shop");
@@ -61,5 +132,339 @@ describe("ReposPage", () => {
     await vi.waitFor(() =>
       expect(deletes).toEqual(["/api/repos/acme/app/projects/web", "/api/repos/demo/shop"]),
     );
+  });
+
+  it("shows each Repo's choice, effective Tracker and Destination, and plugin notice", async () => {
+    const trackers = [
+      aTracker(),
+      aTracker({
+        id: 2,
+        name: "Jira plugin",
+        kind: "plugin",
+        address: "https://jira.example",
+        is_default: false,
+        default_destination: null,
+      }),
+      aTracker({
+        id: 3,
+        name: "team GitLab",
+        kind: "gitlab",
+        is_default: false,
+        enabled: false,
+      }),
+    ];
+    stubBackend({
+      repos: [
+        { name: "acme/app", projects: [] },
+        { name: "acme/plugin", projects: [] },
+        { name: "acme/none", projects: [] },
+        { name: "acme/override", projects: [] },
+        { name: "acme/missing", projects: [] },
+        { name: "acme/unknown", projects: [] },
+      ],
+      assignments: [
+        anAssignment(),
+        anAssignment({
+          repo: "acme/plugin",
+          use_default_tracker: false,
+          tracker_id: 2,
+          tracker_name: "Jira plugin",
+          effective_tracker_id: 2,
+          effective_tracker_name: "Jira plugin",
+          effective_tracker_kind: "plugin",
+          destination: null,
+          effective_destination: null,
+        }),
+        anAssignment({
+          repo: "acme/none",
+          use_default_tracker: false,
+          effective_tracker_id: null,
+          effective_tracker_name: null,
+          effective_tracker_kind: null,
+          effective_destination: null,
+        }),
+        anAssignment({
+          repo: "acme/override",
+          use_default_tracker: false,
+          tracker_id: 3,
+          tracker_name: "team GitLab",
+          effective_tracker_id: 3,
+          effective_tracker_name: "team GitLab",
+          effective_tracker_kind: "gitlab",
+          destination: "group/triage",
+          effective_destination: "group/triage",
+        }),
+        anAssignment({
+          repo: "acme/missing",
+          use_default_tracker: false,
+          tracker_id: 4,
+          tracker_name: null,
+          effective_tracker_id: 4,
+          effective_tracker_name: "Fallback Name",
+          effective_tracker_kind: "gitlab",
+        }),
+        anAssignment({
+          repo: "acme/unknown",
+          use_default_tracker: false,
+          tracker_id: 5,
+          tracker_name: null,
+          effective_tracker_id: null,
+          effective_tracker_name: null,
+          effective_tracker_kind: null,
+          effective_destination: null,
+        }),
+      ],
+      trackers,
+    });
+    render(<ReposPage />);
+    await screen.findByText("acme/plugin");
+    const appRow = screen.getAllByText("acme/app").map((n) => n.closest("li") ?? n)[0]!;
+    expect(appRow).toHaveTextContent("Default Tracker");
+    expect(appRow).toHaveTextContent("Tracker in use");
+    expect(appRow).toHaveTextContent("main GitHub (GitHub)");
+    expect(appRow).toHaveTextContent("Destination in use");
+    expect(appRow).toHaveTextContent("acme/app");
+    expect(screen.queryByText(/No default Tracker/)).toBeNull();
+
+    const pluginRow = screen.getAllByText("acme/plugin")[0]!.closest("li")!;
+    expect(pluginRow).toHaveTextContent("Jira plugin (plugin)");
+    expect(pluginRow).toHaveTextContent(
+      "This plugin Tracker needs a Destination for this Repo, and resolves to none.",
+    );
+
+    const noneRow = screen.getAllByText("acme/none")[0]!.closest("li")!;
+    expect(noneRow).toHaveTextContent("No Tracker");
+    expect(noneRow).toHaveTextContent("No Tracker resolves for this Repo, so nothing is filed.");
+    expect(noneRow).not.toHaveTextContent("Tracker in use");
+    expect(noneRow).not.toHaveTextContent("Destination override");
+    expect(noneRow).not.toHaveTextContent("Destination in use");
+
+    const overrideRow = screen.getAllByText("acme/override")[0]!.closest("li")!;
+    expect(overrideRow).toHaveTextContent("Named Tracker: team GitLab");
+    expect(overrideRow).toHaveTextContent("team GitLab (GitLab) — disabled");
+    expect(overrideRow).toHaveTextContent("group/triage");
+
+    const missingRow = screen.getAllByText("acme/missing")[0]!.closest("li")!;
+    expect(missingRow).toHaveTextContent("Named Tracker: Fallback Name");
+    const unknownRow = screen.getAllByText("acme/unknown")[0]!.closest("li")!;
+    expect(unknownRow).toHaveTextContent("Named Tracker: #5");
+    expect(unknownRow).toHaveTextContent("No Tracker resolves for this Repo");
+  });
+
+  it("saves one Repo's assigned Tracker and Destination", async () => {
+    const user = userEvent.setup();
+    const trackers = [
+      aTracker(),
+      aTracker({
+        id: 2,
+        name: "team GitLab",
+        kind: "gitlab",
+        is_default: false,
+        default_destination: "group/default",
+      }),
+    ];
+    const { puts } = stubBackend({ trackers });
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    const appRow = screen.getAllByText("acme/app")[0]!.closest("li")!;
+    await user.click(within(appRow).getByRole("button", { name: "Edit assignment for acme/app" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    const select = within(dialog).getByLabelText("Tracker");
+    expect(select).toHaveValue("default");
+    expect(within(dialog).getByLabelText("Destination override")).toHaveValue("");
+    await user.selectOptions(select, "tracker:2");
+    expect(within(dialog).getByText(/Using team GitLab \(GitLab\)/)).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText("Destination override"), "team/triage");
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].url).toBe("/api/admin/repos/assignment?repo=acme%2Fapp");
+    expect(puts[0].body).toEqual({
+      use_default_tracker: false,
+      tracker_id: 2,
+      destination: "team/triage",
+    });
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("supports choosing no Tracker and clearing a Destination override", async () => {
+    const user = userEvent.setup();
+    const trackers = [
+      aTracker({ is_default: false }),
+      aTracker({ id: 2, name: "other", is_default: false, enabled: false }),
+    ];
+    const { puts } = stubBackend({
+      repos: [
+        { name: "acme/app", projects: [] },
+        { name: "demo/shop", projects: [] },
+        { name: "acme/none", projects: [] },
+      ],
+      trackers,
+      assignments: [
+        anAssignment({
+          use_default_tracker: false,
+          tracker_id: 2,
+          tracker_name: "other",
+          destination: "owner/old",
+          effective_destination: "owner/old",
+        }),
+        anAssignment({ repo: "demo/shop" }),
+        anAssignment({
+          repo: "acme/none",
+          use_default_tracker: false,
+          tracker_id: null,
+          effective_tracker_id: null,
+          effective_tracker_name: null,
+          effective_tracker_kind: null,
+          effective_destination: null,
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No default Tracker. Repos that use the default file no issues.",
+    );
+    // A named choice that is not in the list, and a Repo with no Tracker.
+    const noneRow = screen.getAllByText("acme/none")[0]!.closest("li")!;
+    await user.click(within(noneRow).getByRole("button", { name: /Edit assignment/ }));
+    const noneDialog = screen.getByRole("dialog", { name: "Edit assignment for acme/none" });
+    expect(within(noneDialog).getByLabelText("Tracker")).toHaveValue("none");
+    await user.click(within(noneDialog).getByRole("button", { name: "Cancel" }));
+    const appRow = screen.getAllByText("acme/app")[0]!.closest("li")!;
+    await user.click(within(appRow).getByRole("button", { name: /Edit assignment/ }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    expect(
+      within(dialog).getByRole("option", { name: /other \(GitHub\) — disabled/ }),
+    ).toBeInTheDocument();
+    await user.selectOptions(within(dialog).getByLabelText("Tracker"), "none");
+    expect(within(dialog).getByText("No Tracker: nothing is filed for this Repo.")).toBeVisible();
+    await user.clear(within(dialog).getByLabelText("Destination override"));
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body).toEqual({
+      use_default_tracker: false,
+      tracker_id: null,
+      destination: null,
+    });
+
+    // The default choice when no default exists says so.
+    await screen.findAllByText("acme/app");
+    const shopRow = screen.getAllByText("demo/shop")[0]!.closest("li")!;
+    await user.click(within(shopRow).getByRole("button", { name: /Edit assignment/ }));
+    const shopDialog = screen.getByRole("dialog", { name: "Edit assignment for demo/shop" });
+    expect(
+      within(shopDialog).getByText(
+        "No default Tracker is set; this Repo files nothing until one is chosen.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("blocks a plugin Tracker that has no Destination and shows the validation error", async () => {
+    const user = userEvent.setup();
+    const trackers = [
+      aTracker(),
+      aTracker({
+        id: 2,
+        name: "Jira plugin",
+        kind: "plugin",
+        is_default: false,
+        default_destination: null,
+      }),
+    ];
+    const { puts } = stubBackend({
+      trackers,
+      assignments: [anAssignment(), anAssignment({ repo: "demo/shop" })],
+    });
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    const appRow = screen.getAllByText("acme/app")[0]!.closest("li")!;
+    await user.click(within(appRow).getByRole("button", { name: /Edit assignment/ }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    await user.selectOptions(within(dialog).getByLabelText("Tracker"), "tracker:2");
+    expect(
+      within(dialog).getByText(
+        "This plugin Tracker needs a Destination for this Repo. Enter one, or set a default Destination on the Tracker.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "This plugin Tracker needs a Destination for this Repo.",
+    );
+    expect(puts).toEqual([]);
+
+    await user.type(within(dialog).getByLabelText("Destination override"), "QA");
+    expect(within(dialog).queryByText(/needs a Destination for this Repo/)).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body).toEqual({
+      use_default_tracker: false,
+      tracker_id: 2,
+      destination: "QA",
+    });
+  });
+
+  it("shows a readable API refusal in the assignment dialog", async () => {
+    const user = userEvent.setup();
+    stubBackend({
+      putReply: () =>
+        jsonResponse(422, {
+          detail: [
+            {
+              type: "value_error",
+              loc: ["body", "destination"],
+              msg: "destination must be 1 to 255 characters",
+            },
+          ],
+        }),
+    });
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    const appRow = screen.getAllByText("acme/app")[0]!.closest("li")!;
+    await user.click(within(appRow).getByRole("button", { name: /Edit assignment/ }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "body.destination: destination must be 1 to 255 characters",
+    );
+    expect(dialog).toBeInTheDocument();
+  });
+
+  it("does not show the no-default hint when no Tracker exists at all", async () => {
+    stubBackend({
+      trackers: [],
+      assignments: [
+        anAssignment({
+          use_default_tracker: false,
+          effective_tracker_id: null,
+          effective_tracker_name: null,
+          effective_tracker_kind: null,
+          effective_destination: null,
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    expect(screen.queryByText(/No default Tracker/)).toBeNull();
+  });
+
+  it("shows a load failure and closes the assignment dialog without saving", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new Error("offline"))),
+    );
+    render(<ReposPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    cleanup();
+    vi.unstubAllGlobals();
+    stubBackend();
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    const appRow = screen.getAllByText("acme/app")[0]!.closest("li")!;
+    await user.click(within(appRow).getByRole("button", { name: /Edit assignment/ }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(dialog).not.toBeInTheDocument();
   });
 });

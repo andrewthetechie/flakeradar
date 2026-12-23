@@ -73,6 +73,7 @@ async fn every_ui_path_serves_the_index_page_on_a_full_page_load() {
         "/admin/users",
         "/admin/tokens",
         "/admin/audit",
+        "/admin/trackers",
         "/admin/repos",
         "/oauth/authorize",
     ] {

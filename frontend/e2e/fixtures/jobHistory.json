@@ -13,9 +13,7 @@
     "last_status": "failed",
     "last_seen_at": "2026-01-02T14:12:00Z",
     "summary": false,
-    "github_issue_number": 12,
-    "github_issue_url": "https://github.com/demo/shop/issues/12",
-    "github_issue_closed": false
+    "issue": { "tracker": "GitHub", "tracker_kind": "github", "key": "12", "url": "https://github.com/demo/shop/issues/12", "state": "open" }
   },
   "unexplained_failures": 3,
   "explained_failures": 2,

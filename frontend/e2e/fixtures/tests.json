@@ -28,9 +28,7 @@
       "quarantine_expires_at": null,
       "acknowledged_until": null,
       "acknowledge_reason": null,
-      "github_issue_number": null,
-      "github_issue_url": null,
-      "github_issue_closed": false,
+      "issue": null,
       "impacted_runs": 2,
       "impacted_branches": 1,
       "time_lost_seconds": 4.5
@@ -63,9 +61,7 @@
       "quarantine_expires_at": null,
       "acknowledged_until": null,
       "acknowledge_reason": null,
-      "github_issue_number": null,
-      "github_issue_url": null,
-      "github_issue_closed": false,
+      "issue": null,
       "impacted_runs": 1,
       "impacted_branches": 0,
       "time_lost_seconds": 1.25
@@ -98,9 +94,7 @@
       "quarantine_expires_at": null,
       "acknowledged_until": null,
       "acknowledge_reason": null,
-      "github_issue_number": null,
-      "github_issue_url": null,
-      "github_issue_closed": false,
+      "issue": null,
       "impacted_runs": 6,
       "impacted_branches": 0,
       "time_lost_seconds": 12.75

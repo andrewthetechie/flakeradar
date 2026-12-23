@@ -76,6 +76,46 @@ describe("request", () => {
     expect((err as ApiRequestError).code).toBe("password_change_required");
   });
 
+  it("folds a 422 ValidationIssue list into readable text, with locations", async () => {
+    stubFetch(() =>
+      jsonResponse(422, {
+        detail: [
+          { type: "value_error", loc: ["body", "name"], msg: "must be printable text" },
+          {
+            type: "string_too_short",
+            loc: ["body", "address"],
+            msg: "String should have at least 1 character",
+          },
+        ],
+      }),
+    );
+    const err = await fetchAuthState().catch((e: unknown) => e);
+    expect((err as ApiRequestError).detail).toBe(
+      "body.name: must be printable text; body.address: String should have at least 1 character",
+    );
+  });
+
+  it("uses the fallback for an empty 422 issue list or a malformed entry", async () => {
+    stubFetch(() => jsonResponse(422, { detail: [] }));
+    const err = await fetchAuthState().catch((e: unknown) => e);
+    expect((err as ApiRequestError).detail).toBe("/api/auth/state -> 422");
+    stubFetch(() => jsonResponse(422, { detail: [{ msg: "field is bad" }] }));
+    const err2 = await fetchAuthState().catch((e: unknown) => e);
+    expect((err2 as ApiRequestError).detail).toBe("field is bad");
+    stubFetch(() => jsonResponse(422, { detail: [{ loc: ["body"] }] }));
+    const err3 = await fetchAuthState().catch((e: unknown) => e);
+    expect((err3 as ApiRequestError).detail).toBe("body");
+    stubFetch(() => jsonResponse(422, { detail: ["plain issue"] }));
+    const err4 = await fetchAuthState().catch((e: unknown) => e);
+    expect((err4 as ApiRequestError).detail).toBe("plain issue");
+    stubFetch(() => jsonResponse(422, { detail: "" }));
+    const err5 = await fetchAuthState().catch((e: unknown) => e);
+    expect((err5 as ApiRequestError).detail).toBe("/api/auth/state -> 422");
+    stubFetch(() => jsonResponse(422, { detail: [null, 42] }));
+    const err6 = await fetchAuthState().catch((e: unknown) => e);
+    expect((err6 as ApiRequestError).detail).toBe("/api/auth/state -> 422");
+  });
+
   it("falls back to path -> status when the error body is not JSON, without a hook call on non-401", async () => {
     const on401 = vi.fn();
     setUnauthorizedHandler(on401);

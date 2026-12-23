@@ -29,8 +29,9 @@ use flakeradar_core::auth::{AccessLevel, Caller};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
 use flakeradar_test_support::{
-    MCP_CHALLENGE, MCP_PASSWORD, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER, Reply, TestDb,
-    make_project, make_test_case, mcp_call, send, settings, wait_until,
+    CapturedLog, MCP_CHALLENGE, MCP_PASSWORD, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER,
+    Reply, TestDb, ensure_test_default_tracker, make_project, make_test_case, mcp_call, send,
+    settings, wait_until,
 };
 use reqwest::Url;
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
@@ -153,6 +154,9 @@ fn app_over(db: &TestDb, clock: &StepClock, pairs: &[(&str, &str)]) -> (Router, 
 
 async fn site_with(pairs: &[(&str, &str)]) -> Site {
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let clock = StepClock::new();
     let (app, fetches) = app_over(&db, &clock, pairs);
     Site {
@@ -165,6 +169,9 @@ async fn site_with(pairs: &[(&str, &str)]) -> Site {
 
 async fn site_with_resolver(pairs: &[(&str, &str)], resolver: Arc<dyn Resolve>) -> Site {
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let clock = StepClock::new();
     let (app, fetches) = app_with_resolver(&db, &clock, pairs, resolver);
     Site {
@@ -630,7 +637,10 @@ async fn a_registered_client_signs_in_calls_renews_and_revokes() {
             json!({"test_id": test_id, "number": 7}),
         )
         .await;
-    assert!(linked.contains("\"github_issue_number\":7"), "{linked}");
+    assert!(
+        linked.contains("\"key\":\"7\"") && linked.contains("\"tracker\":\"GitHub\""),
+        "{linked}"
+    );
     let _ = site.tool(&held.access, "list_repos", json!({})).await;
     for entry in [
         "audit_events WHERE action = 'mcp.approve' AND outcome = 'ok'",
@@ -2209,6 +2219,28 @@ async fn a_token_request_that_asks_for_the_wrong_thing_says_which() {
     let implicit = json!({"redirect_uris": [MCP_REDIRECT_URI], "response_types": ["token"]});
     let reply = site.register(implicit).await;
     assert_eq!(field(&reply, "error"), "invalid_client_metadata");
+}
+
+#[tokio::test]
+async fn a_metadata_document_that_cannot_be_used_is_logged_with_its_reason() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let (reply, logged) = CapturedLog::during_call(site.get(
+        &query(
+            "https://client.example/",
+            MCP_REDIRECT_URI,
+            &[("scope", "mcp:read")],
+        ),
+        &cookie,
+    ))
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("metadata document could not be used"));
+    let line = logged
+        .lines()
+        .find(|line| line.contains("a client metadata document was not accepted"))
+        .expect("the refused metadata lookup is logged");
+    assert!(line.contains("reason="), "{line}");
 }
 
 #[tokio::test]

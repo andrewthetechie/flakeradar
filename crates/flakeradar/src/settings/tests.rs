@@ -21,25 +21,21 @@ use super::{
 const VARIABLES: &[&str] = &[
     "AUDIT_RETENTION_DAYS",
     "BROKEN_STREAK",
+    "CLOSE_FIXED",
     "CORS_ORIGINS",
     "DATABASE_URL",
     "DB_COMMAND_TIMEOUT_SECONDS",
     "DIGEST",
     "EXECUTION_RETENTION_DAYS",
     "FAILED_REPORT_RETENTION_DAYS",
+    "FIXED_STREAK",
     "FLAKE_THRESHOLD",
-    "GITHUB_CLOSE_FIXED",
-    "GITHUB_FIXED_STREAK",
-    "GITHUB_ISSUE_LABEL",
-    "GITHUB_ISSUE_MIN_FAILURES",
-    "GITHUB_ISSUE_MIN_PROVEN_FLAKES",
-    "GITHUB_ISSUE_MIN_SCORE",
-    "GITHUB_REOPEN_DAYS",
-    "GITHUB_SYNC_BATCH",
-    "GITHUB_TOKEN",
     "HOST",
     "INFRA_FAIL_SHARE",
     "INFRA_MIN_TESTS",
+    "ISSUE_MIN_FAILURES",
+    "ISSUE_MIN_PROVEN_FLAKES",
+    "ISSUE_MIN_SCORE",
     "MAX_REPORT_RETRIES",
     "NEW_TEST_DAYS",
     "OAUTH_CLIENT_METADATA",
@@ -57,10 +53,13 @@ const VARIABLES: &[&str] = &[
     "PRUNE_TIME_BUDGET_SECONDS",
     "PUBLIC_URL",
     "RECOVER_THRESHOLD",
+    "REOPEN_DAYS",
     "REPORT_RETENTION_DAYS",
     "SCORE_DECAY",
     "SCORE_HISTORY_RETENTION_DAYS",
     "SCORE_WINDOW",
+    "SYNC_BATCH",
+    "SYNC_BUDGET_SECONDS",
     "TRUSTED_PROXIES",
     "WEBHOOK_FORMAT",
     "WEBHOOK_URLS",
@@ -157,15 +156,14 @@ fn every_setting_defaults_to_the_documented_value() {
     assert_eq!(settings.score_decay, 0.85);
     assert_eq!(settings.broken_streak, 5);
     assert_eq!(settings.new_test_days, 7);
-    assert_eq!(settings.github_token.expose(), "");
-    assert_eq!(settings.github_issue_label, "flakeradar");
-    assert_eq!(settings.github_issue_min_score, 0.30);
-    assert_eq!(settings.github_issue_min_proven_flakes, 0);
-    assert_eq!(settings.github_issue_min_failures, 0);
-    assert_eq!(settings.github_sync_batch, 2000);
-    assert_eq!(settings.github_fixed_streak, 0);
-    assert!(!settings.github_close_fixed);
-    assert_eq!(settings.github_reopen_days, 30);
+    assert_eq!(settings.issue_min_score, 0.30);
+    assert_eq!(settings.issue_min_proven_flakes, 0);
+    assert_eq!(settings.issue_min_failures, 0);
+    assert_eq!(settings.sync_batch, 2000);
+    assert_eq!(settings.fixed_streak, 0);
+    assert!(!settings.close_fixed);
+    assert_eq!(settings.reopen_days, 30);
+    assert_eq!(settings.sync_budget_seconds, 20.0);
     assert_eq!(settings.public_url.as_str(), "");
     assert_eq!(settings.trusted_proxies, "");
     assert!(settings.oauth_client_metadata);
@@ -212,15 +210,14 @@ fn every_setting_can_be_set_from_its_variable() {
         ("FLAKERADAR_SCORE_WINDOW", "7"),
         ("FLAKERADAR_SCORE_DECAY", "0.5"),
         ("FLAKERADAR_BROKEN_STREAK", "2"),
-        ("FLAKERADAR_GITHUB_TOKEN", "gh"),
-        ("FLAKERADAR_GITHUB_ISSUE_LABEL", "flaky"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.4"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "3"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "4"),
-        ("FLAKERADAR_GITHUB_SYNC_BATCH", "10"),
-        ("FLAKERADAR_GITHUB_FIXED_STREAK", "11"),
-        ("FLAKERADAR_GITHUB_CLOSE_FIXED", "true"),
-        ("FLAKERADAR_GITHUB_REOPEN_DAYS", "7"),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "0.4"),
+        ("FLAKERADAR_SYNC_BUDGET_SECONDS", "10"),
+        ("FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES", "3"),
+        ("FLAKERADAR_ISSUE_MIN_FAILURES", "4"),
+        ("FLAKERADAR_SYNC_BATCH", "10"),
+        ("FLAKERADAR_FIXED_STREAK", "11"),
+        ("FLAKERADAR_CLOSE_FIXED", "true"),
+        ("FLAKERADAR_REOPEN_DAYS", "7"),
         ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
         ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8"),
         ("FLAKERADAR_OAUTH_CLIENT_METADATA", "false"),
@@ -274,15 +271,14 @@ fn every_setting_can_be_set_from_its_variable() {
     assert_eq!(settings.score_window, 7);
     assert_eq!(settings.score_decay, 0.5);
     assert_eq!(settings.broken_streak, 2);
-    assert_eq!(settings.github_token.expose(), "gh");
-    assert_eq!(settings.github_issue_label, "flaky");
-    assert_eq!(settings.github_issue_min_score, 0.4);
-    assert_eq!(settings.github_issue_min_proven_flakes, 3);
-    assert_eq!(settings.github_issue_min_failures, 4);
-    assert_eq!(settings.github_sync_batch, 10);
-    assert_eq!(settings.github_fixed_streak, 11);
-    assert!(settings.github_close_fixed);
-    assert_eq!(settings.github_reopen_days, 7);
+    assert_eq!(settings.issue_min_score, 0.4);
+    assert_eq!(settings.issue_min_proven_flakes, 3);
+    assert_eq!(settings.issue_min_failures, 4);
+    assert_eq!(settings.sync_batch, 10);
+    assert_eq!(settings.fixed_streak, 11);
+    assert!(settings.close_fixed);
+    assert_eq!(settings.reopen_days, 7);
+    assert_eq!(settings.sync_budget_seconds, 10.0);
     assert_web_settings(&settings);
     let oidc = settings.oidc.as_ref().expect("OIDC settings");
     assert_eq!(oidc.issuer, "https://id.example.com/realms/main");
@@ -480,14 +476,14 @@ fn a_boolean_takes_every_spelling_it_documents() {
     // The short `t`/`f` and `y`/`n` forms are how an operator writes a flag
     // in a shell, so a shell spelling starts the server.
     for text in ["1", "true", "TRUE", "yes", "On", "t", "T", "y", "Y"] {
-        let settings = Settings::from_map(&map(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", text)]))
+        let settings = Settings::from_map(&map(&[("FLAKERADAR_CLOSE_FIXED", text)]))
             .expect("the value is a boolean");
-        assert!(settings.github_close_fixed, "{text}");
+        assert!(settings.close_fixed, "{text}");
     }
     for text in ["0", "false", "No", "OFF", "f", "F", "n", "N"] {
-        let settings = Settings::from_map(&map(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", text)]))
+        let settings = Settings::from_map(&map(&[("FLAKERADAR_CLOSE_FIXED", text)]))
             .expect("the value is a boolean");
-        assert!(!settings.github_close_fixed, "{text}");
+        assert!(!settings.close_fixed, "{text}");
     }
 }
 
@@ -522,12 +518,12 @@ fn a_whole_number_takes_every_spelling_the_wire_does() {
 #[test]
 fn a_padded_boolean_is_refused() {
     // The spelling is compared exactly, so
-    // `FLAKERADAR_GITHUB_CLOSE_FIXED=" true "` is an error rather than true,
+    // `FLAKERADAR_CLOSE_FIXED=" true "` is an error rather than true,
     // and the server does not start.
     for text in [" yes ", "true ", " on"] {
-        let error = Settings::from_map(&map(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", text)]))
+        let error = Settings::from_map(&map(&[("FLAKERADAR_CLOSE_FIXED", text)]))
             .expect_err("a padded spelling is not a boolean");
-        assert!(error.to_string().contains("FLAKERADAR_GITHUB_CLOSE_FIXED"));
+        assert!(error.to_string().contains("FLAKERADAR_CLOSE_FIXED"));
     }
 }
 
@@ -556,7 +552,7 @@ fn a_bad_value_names_the_variable_it_came_from() {
     let cases: &[(&str, &str)] = &[
         ("FLAKERADAR_SCORE_WINDOW", "many"),
         ("FLAKERADAR_SCORE_DECAY", "high"),
-        ("FLAKERADAR_GITHUB_CLOSE_FIXED", "perhaps"),
+        ("FLAKERADAR_CLOSE_FIXED", "perhaps"),
         ("FLAKERADAR_PORT", "65536"),
         ("FLAKERADAR_PORT", "eighty"),
         ("FLAKERADAR_WEBHOOK_FORMAT", "xml"),
@@ -622,6 +618,13 @@ fn a_public_url_is_parsed_into_a_normalized_origin() {
 }
 
 #[test]
+fn a_public_url_on_another_scheme_is_no_oauth_issuer() {
+    let public = super::PublicUrl::parse("ftp://flake.example.com");
+    assert!(!public.is_https());
+    assert_eq!(public.issuer(), None);
+}
+
+#[test]
 fn an_empty_digest_is_off() {
     // The variable is present but empty, which is what an operator who means
     // "no digest" types: `Raw::raw` hands back `Some("")`, so this is the one
@@ -656,7 +659,6 @@ fn an_empty_value_is_not_a_default() {
 #[test]
 fn a_secret_never_appears_in_a_debug_line() {
     let settings = Settings::from_map(&map(&[
-        ("FLAKERADAR_GITHUB_TOKEN", "ghp_secret"),
         (
             "FLAKERADAR_WEBHOOK_URLS",
             "https://hooks.example.com/T000/B000/xyz",
@@ -669,7 +671,6 @@ fn a_secret_never_appears_in_a_debug_line() {
     ]))
     .expect("the fixture is valid");
     let printed = format!("{settings:?}");
-    assert!(!printed.contains("ghp_secret"), "{printed}");
     assert!(!printed.contains("hooks.example.com"), "{printed}");
     assert!(!printed.contains("s3cret-password"), "{printed}");
     assert!(printed.contains("Secret(..)"), "{printed}");
@@ -914,7 +915,7 @@ fn a_value_no_configuration_of_its_field_could_mean_is_refused() {
         ("FLAKERADAR_FLAKE_THRESHOLD", "NaN"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "0.5"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "-1"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "2"),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "2"),
         ("FLAKERADAR_SCORE_WINDOW", "-1"),
         ("FLAKERADAR_SCORE_WINDOW", "0"),
         ("FLAKERADAR_WORKER_POLL_SECONDS", "-1"),
@@ -924,11 +925,11 @@ fn a_value_no_configuration_of_its_field_could_mean_is_refused() {
         ("FLAKERADAR_PRUNE_TIME_BUDGET_SECONDS", "0"),
         ("FLAKERADAR_DB_COMMAND_TIMEOUT_SECONDS", "-1"),
         ("FLAKERADAR_BROKEN_STREAK", "-1"),
-        ("FLAKERADAR_GITHUB_FIXED_STREAK", "-2"),
-        ("FLAKERADAR_GITHUB_REOPEN_DAYS", "-1"),
-        ("FLAKERADAR_GITHUB_SYNC_BATCH", "-5"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "-1"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "-1"),
+        ("FLAKERADAR_FIXED_STREAK", "-2"),
+        ("FLAKERADAR_REOPEN_DAYS", "-1"),
+        ("FLAKERADAR_SYNC_BATCH", "-5"),
+        ("FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES", "-1"),
+        ("FLAKERADAR_ISSUE_MIN_FAILURES", "-1"),
         ("FLAKERADAR_MAX_REPORT_RETRIES", "-1"),
         ("FLAKERADAR_REPORT_RETENTION_DAYS", "-1"),
         ("FLAKERADAR_FAILED_REPORT_RETENTION_DAYS", "-1"),
@@ -1074,36 +1075,122 @@ fn reads_carries_new_test_days_through() {
 }
 
 #[test]
-fn the_github_projection_agrees_with_the_flat_fields() {
+fn the_filing_projection_agrees_with_the_flat_fields() {
     let settings = Settings::from_map(&map(&[
-        ("FLAKERADAR_GITHUB_ISSUE_LABEL", "flaky"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.4"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "3"),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "4"),
-        ("FLAKERADAR_GITHUB_SYNC_BATCH", "10"),
-        ("FLAKERADAR_GITHUB_FIXED_STREAK", "11"),
-        ("FLAKERADAR_GITHUB_CLOSE_FIXED", "true"),
-        ("FLAKERADAR_GITHUB_REOPEN_DAYS", "7"),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "0.4"),
+        ("FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES", "3"),
+        ("FLAKERADAR_ISSUE_MIN_FAILURES", "4"),
+        ("FLAKERADAR_SYNC_BATCH", "10"),
+        ("FLAKERADAR_FIXED_STREAK", "11"),
+        ("FLAKERADAR_CLOSE_FIXED", "true"),
+        ("FLAKERADAR_REOPEN_DAYS", "7"),
+        ("FLAKERADAR_SYNC_BUDGET_SECONDS", "10"),
     ]))
     .expect("the fixture is valid");
     // Every variable carries a distinct value that its field defaults to
     // neither, so a projection field read from the wrong flat setting shows
     // up here instead of passing on a copied default.
-    let github = settings.github();
-    assert_eq!(github.issue_min_score, settings.github_issue_min_score);
+    let github = settings.filing();
+    assert_eq!(github.issue_min_score, settings.issue_min_score);
     assert_eq!(
         github.issue_min_proven_flakes,
-        settings.github_issue_min_proven_flakes
+        settings.issue_min_proven_flakes
     );
-    assert_eq!(
-        github.issue_min_failures,
-        settings.github_issue_min_failures
-    );
-    assert_eq!(github.issue_label, settings.github_issue_label);
-    assert_eq!(github.sync_batch, settings.github_sync_batch);
-    assert_eq!(github.fixed_streak, settings.github_fixed_streak);
-    assert_eq!(github.close_fixed, settings.github_close_fixed);
-    assert_eq!(github.reopen_days, settings.github_reopen_days);
+    assert_eq!(github.issue_min_failures, settings.issue_min_failures);
+    assert_eq!(github.sync_batch, settings.sync_batch);
+    assert_eq!(github.fixed_streak, settings.fixed_streak);
+    assert_eq!(github.close_fixed, settings.close_fixed);
+    assert_eq!(github.reopen_days, settings.reopen_days);
+    assert_eq!(github.sync_budget_seconds, settings.sync_budget_seconds);
+}
+
+/// Every old GitHub-named setting and what its refusal must name.
+const LEGACY_SETTINGS: [(&str, &str); 9] = [
+    (
+        "FLAKERADAR_GITHUB_TOKEN",
+        "enter the credential on the Trackers page",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_LABEL",
+        "set the label on the Trackers page",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_MIN_SCORE",
+        "use FLAKERADAR_ISSUE_MIN_SCORE",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES",
+        "use FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES",
+        "use FLAKERADAR_ISSUE_MIN_FAILURES",
+    ),
+    ("FLAKERADAR_GITHUB_SYNC_BATCH", "use FLAKERADAR_SYNC_BATCH"),
+    (
+        "FLAKERADAR_GITHUB_FIXED_STREAK",
+        "use FLAKERADAR_FIXED_STREAK",
+    ),
+    (
+        "FLAKERADAR_GITHUB_CLOSE_FIXED",
+        "use FLAKERADAR_CLOSE_FIXED",
+    ),
+    (
+        "FLAKERADAR_GITHUB_REOPEN_DAYS",
+        "use FLAKERADAR_REOPEN_DAYS",
+    ),
+];
+
+#[test]
+fn every_old_github_setting_stops_start_and_names_its_replacement() {
+    for (variable, replacement) in LEGACY_SETTINGS {
+        let values = map(&[(variable, "s3cret-old-value")]);
+        let error = Settings::from_map(&values).expect_err("an old name stops start-up");
+        assert!(
+            matches!(
+                &error,
+                SettingsError::LegacySetting {
+                    variable: named,
+                    ..
+                } if named == variable
+            ),
+            "{variable}: {error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains(variable), "{text}");
+        assert!(text.contains(replacement), "{text}");
+        assert!(!text.contains("s3cret-old-value"), "{text}");
+    }
+}
+
+#[test]
+fn an_old_setting_stops_start_from_dotenv_and_from_the_process_map() {
+    let missing =
+        std::env::temp_dir().join(format!("flakeradar-env-missing-{}", std::process::id()));
+    for (variable, _) in LEGACY_SETTINGS {
+        let path = dotenv_fixture("legacy", &format!("{variable}=s3cret-old-value\n"));
+        let from_file =
+            environment_values(&path, std::iter::empty()).expect("the .env fixture reads");
+        let error = Settings::from_map(&from_file).expect_err("a .env old name stops start");
+        assert!(
+            matches!(error, SettingsError::LegacySetting { .. }),
+            "{variable}: {error}"
+        );
+        assert!(!error.to_string().contains("s3cret-old-value"), "{error}");
+        std::fs::remove_file(&path).expect("the fixture is removed");
+
+        let from_process = environment_values(
+            &missing,
+            std::iter::once((variable.to_owned(), "s3cret-old-value".to_owned())),
+        )
+        .expect("the process map reads");
+        let error = Settings::from_map(&from_process).expect_err("a process old name stops start");
+        assert!(
+            matches!(error, SettingsError::LegacySetting { .. }),
+            "{variable}: {error}"
+        );
+        assert!(!error.to_string().contains("s3cret-old-value"), "{error}");
+    }
 }
 
 #[test]

@@ -39,6 +39,9 @@ impl std::ops::Deref for Client {
 
 /// The app with `settings` and a client a writing User of every Repo approved.
 async fn signed_in_app(db: &TestDb, settings: &[(&str, &str)]) -> Client {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let mut pairs = vec![("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)];
     pairs.extend_from_slice(settings);
     let app = app(db, &pairs);
@@ -346,8 +349,8 @@ async fn get_settings_answers_the_configured_thresholds_and_the_digest() {
     assert_eq!(result["flake_threshold"], 0.5);
     assert_eq!(result["broken_streak"], 3);
     assert_eq!(result["new_test_days"], 7);
-    assert_eq!(result["github"]["close_fixed"], false);
-    assert_eq!(result["github"]["min_score"], 0.3);
+    assert_eq!(result["filing"]["close_fixed"], false);
+    assert_eq!(result["filing"]["min_score"], 0.3);
     assert_eq!(result["digest"], "mon@09");
 }
 
@@ -1718,16 +1721,18 @@ async fn link_and_unlink_a_test_issue() {
     let flaky = seed(&db).await;
     let linked = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
     assert_eq!(linked["id"], flaky);
-    assert_eq!(linked["github_issue_number"], 31);
-    assert_eq!(
-        linked["github_issue_url"],
-        "https://github.com/andrewthetechie/writers-app/issues/31"
-    );
+    let issue = json!({
+        "tracker": "GitHub",
+        "tracker_kind": "github",
+        "key": "31",
+        "url": "https://github.com/andrewthetechie/writers-app/issues/31",
+        "state": "open",
+    });
+    assert_eq!(linked["issue"], issue);
     let got = call(&app, "get_test", json!({"test_id": flaky})).await;
-    assert_eq!(got["test"]["github_issue_number"], 31);
-    assert_eq!(got["test"]["github_issue_closed"], false);
+    assert_eq!(got["test"]["issue"], issue);
     let unlinked = call(&app, "unlink_issue", json!({"test_id": flaky})).await;
-    assert_eq!(unlinked["github_issue_number"], Value::Null);
+    assert_eq!(unlinked["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -1738,17 +1743,17 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let linked = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
-    assert_eq!(linked["github_issue_closed"], false);
+    assert_eq!(linked["issue"]["state"], "open");
     sea_orm::ConnectionTrait::execute_unprepared(
         db.connection(),
-        "UPDATE test_cases SET github_issue_closed = TRUE",
+        format!("UPDATE issue_links SET state = 'declined' WHERE test_case_id = {flaky}").as_str(),
     )
     .await
     .expect("the declined flag writes");
 
     let relinked = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
     assert_eq!(
-        relinked["github_issue_closed"], true,
+        relinked["issue"]["state"], "declined",
         "the tool reports the stored flag"
     );
 }
@@ -1761,14 +1766,16 @@ async fn link_and_unlink_a_job_issue() {
     let job = make_job(&pipeline).name("e2e").create(&db).await;
     let linked = call(&app, "link_issue", json!({"number": 9, "job_id": job.id})).await;
     assert_eq!(linked["id"], job.id);
-    assert_eq!(linked["github_issue_number"], 9);
-    assert_eq!(
-        linked["github_issue_url"],
-        "https://github.com/acme/app/issues/9"
-    );
-    assert_eq!(linked["github_issue_closed"], false);
+    let issue = json!({
+        "tracker": "GitHub",
+        "tracker_kind": "github",
+        "key": "9",
+        "url": "https://github.com/acme/app/issues/9",
+        "state": "open",
+    });
+    assert_eq!(linked["issue"], issue);
     let unlinked = call(&app, "unlink_issue", json!({"job_id": job.id})).await;
-    assert_eq!(unlinked["github_issue_number"], Value::Null);
+    assert_eq!(unlinked["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -1820,13 +1827,14 @@ async fn link_issue_refuses_what_the_rules_refuse() {
         "number must be between 1 and 2147483647",
     )
     .await;
-    refused(
+    let linked_gitlab = call(
         &app,
         "link_issue",
         json!({"number": 1, "job_id": gitlab.id}),
-        "Only Jobs of GitHub Pipelines can link a GitHub issue",
     )
     .await;
+    assert_eq!(linked_gitlab["id"], gitlab.id);
+    assert_eq!(linked_gitlab["issue"]["key"], "1");
     refused(
         &app,
         "unlink_issue",
@@ -1853,18 +1861,18 @@ async fn link_issue_url_must_be_the_tests_own_repo() {
         &app,
         "link_issue",
         json!({"number": 7, "test_id": flaky, "url": "https://github.com/other/repo/issues/7"}),
-        &format!("url must be {own_url}: the issue must be in the Test's own Repo"),
+        &format!("url must be {own_url}: the issue must be in the Test's Destination"),
     )
     .await;
     let got = call(&app, "get_test", json!({"test_id": flaky})).await;
-    assert_eq!(got["test"]["github_issue_number"], Value::Null);
+    assert_eq!(got["test"]["issue"], Value::Null);
     let linked = call(
         &app,
         "link_issue",
         json!({"number": 7, "test_id": flaky, "url": own_url}),
     )
     .await;
-    assert_eq!(linked["github_issue_number"], 7);
+    assert_eq!(linked["issue"]["key"], "7");
 }
 
 #[tokio::test]
@@ -1873,7 +1881,7 @@ async fn link_issue_refuses_a_conflict_unless_it_may_replace() {
     let app = mcp_app(&db).await;
     let flaky = seed(&db).await;
     let first = call(&app, "link_issue", json!({"number": 31, "test_id": flaky})).await;
-    assert_eq!(first["github_issue_number"], 31);
+    assert_eq!(first["issue"]["key"], "31");
     refused(
         &app,
         "link_issue",
@@ -1887,9 +1895,9 @@ async fn link_issue_refuses_a_conflict_unless_it_may_replace() {
         json!({"number": 32, "test_id": flaky, "replace": true}),
     )
     .await;
-    assert_eq!(replaced["github_issue_number"], 32);
+    assert_eq!(replaced["issue"]["key"], "32");
     let again = call(&app, "link_issue", json!({"number": 32, "test_id": flaky})).await;
-    assert_eq!(again["github_issue_number"], 32);
+    assert_eq!(again["issue"]["key"], "32");
 }
 
 #[tokio::test]
@@ -2244,6 +2252,24 @@ async fn a_failing_link_is_an_error_result() {
     )
     .await;
     let _ = assert_raised(&reply, "link_issue");
+}
+
+#[tokio::test]
+async fn a_failing_unlink_is_an_error_result() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let flaky = seed(&db).await;
+    sea_orm::ConnectionTrait::execute_unprepared(db.connection(), "DROP TABLE issue_links CASCADE")
+        .await
+        .expect("the table is dropped");
+    let reply = rpc(
+        &app,
+        "tools/call",
+        Some("unlink_issue"),
+        json!({"name": "unlink_issue", "arguments": {"test_id": flaky}}),
+    )
+    .await;
+    let _ = assert_raised(&reply, "unlink_issue");
 }
 
 #[tokio::test]

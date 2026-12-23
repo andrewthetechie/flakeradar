@@ -16,9 +16,12 @@ use axum::Router;
 use axum::http::{Method, StatusCode};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::EntityKind;
+use flakeradar_core::tracker::TrackerKind;
+use flakeradar_db::trackers::{self, NewTracker, RepoAssignmentChoice};
 use flakeradar_test_support::{
-    Reply, TestDb, link_of, make_job, make_pipeline, make_project, make_test_case,
-    request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
+    CapturedLog, Reply, TestDb, ensure_test_default_tracker, link_of, make_job, make_pipeline,
+    make_project, make_test_case, make_tracker, request_with_headers, send, settings, sign_in,
+    stamp, stamp_link, system_clock,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -82,9 +85,11 @@ async fn delete(app: &TestApp, uri: &str) -> Reply {
     request_with_headers(&app.app, Method::DELETE, uri, &[("X-API-Key", &app.token)]).await
 }
 
-/// The `github_issue_*` columns of one Test, as the database stores them.
 /// A Test whose Repo names the Project, so the derived issue url is `acme/app`.
 async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
+    let _ = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let project = make_project()
         .repo("acme/app")
         .project("default")
@@ -99,6 +104,9 @@ async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
 
 /// A Job whose Pipeline is GitHub's, so a GitHub issue can be linked to it.
 async fn one_job(db: &TestDb) -> flakeradar_db::entities::jobs::Model {
+    let _ = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let pipeline = make_pipeline()
         .repo("acme/app")
         .provider("github")
@@ -122,12 +130,14 @@ async fn linking_a_test_issue_stores_the_pair_and_the_url() {
     .await;
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
-    assert_eq!(body["github_issue_number"], json!(12));
-    assert_eq!(
-        body["github_issue_url"],
-        json!("https://github.com/acme/app/issues/12")
-    );
-    assert_eq!(body["github_issue_closed"], json!(false));
+    let issue = json!({
+        "tracker": "GitHub",
+        "tracker_kind": "github",
+        "key": "12",
+        "url": "https://github.com/acme/app/issues/12",
+        "state": "open",
+    });
+    assert_eq!(body["issue"], issue);
 
     // A front-door link is not FlakeRadar's own, so the admin delete never closes
     // it, and a new link is checked first.
@@ -146,8 +156,7 @@ async fn linking_a_test_issue_stores_the_pair_and_the_url() {
     assert!(!noted);
 
     let history = get_as(&app, &format!("/api/tests/{}/history", test.id)).await;
-    assert_eq!(history.json()["test"]["github_issue_number"], json!(12));
-    assert_eq!(history.json()["test"]["github_issue_closed"], json!(false));
+    assert_eq!(history.json()["test"]["issue"], issue);
 }
 
 #[tokio::test]
@@ -165,7 +174,7 @@ async fn the_same_number_twice_keeps_the_check_stamp() {
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now() WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now() WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -178,7 +187,7 @@ async fn the_same_number_twice_keeps_the_check_stamp() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_number"], json!(12));
+    assert_eq!(reply.json()["issue"]["key"], json!("12"));
     let link = link_of(&db, EntityKind::Test, test.id).await;
     let (_, _, checked, _, _) = (
         link.number,
@@ -228,8 +237,8 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now(), github_issue_closed = TRUE \
-             WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now(), state = 'declined' \
+             WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -243,8 +252,8 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
-        reply.json()["github_issue_closed"],
-        json!(true),
+        reply.json()["issue"]["state"],
+        json!("declined"),
         "the answer reports the stored flag"
     );
     let link = link_of(&db, EntityKind::Test, test.id).await;
@@ -293,7 +302,7 @@ async fn a_different_number_without_replace_is_a_conflict() {
     )
     .await;
     assert_eq!(replaced.status, StatusCode::OK);
-    assert_eq!(replaced.json()["github_issue_number"], json!(13));
+    assert_eq!(replaced.json()["issue"]["key"], json!("13"));
     assert_eq!(
         link_of(&db, EntityKind::Test, test.id).await.number,
         Some(13)
@@ -315,8 +324,8 @@ async fn replace_stores_the_new_number_and_resets_everything_that_went_with_the_
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now(), github_issue_closed = TRUE, \
-             github_issue_fixed_noted_at = now(), github_issue_filed = TRUE WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now(), state = 'declined', \
+             fixed_noted_at = now(), filed = TRUE WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -329,7 +338,7 @@ async fn replace_stores_the_new_number_and_resets_everything_that_went_with_the_
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_number"], json!(13));
+    assert_eq!(reply.json()["issue"]["key"], json!("13"));
     let link = link_of(&db, EntityKind::Test, test.id).await;
     let (number, filed, checked, closed, noted) = (
         link.number,
@@ -373,7 +382,7 @@ async fn a_url_must_be_the_issue_in_the_tests_own_repo() {
     assert_eq!(
         refused.json()["detail"],
         json!(
-            "url must be https://github.com/acme/app/issues/15: the issue must be in the Test's own Repo"
+            "url must be https://github.com/acme/app/issues/15: the issue must be in the Test's Destination"
         )
     );
 
@@ -387,7 +396,7 @@ async fn a_url_must_be_the_issue_in_the_tests_own_repo() {
     assert_eq!(
         not_a_url.json()["detail"],
         json!(
-            "url must be https://github.com/acme/app/issues/16: the issue must be in the Test's own Repo"
+            "url must be https://github.com/acme/app/issues/16: the issue must be in the Test's Destination"
         )
     );
     assert_eq!(
@@ -487,19 +496,24 @@ async fn unlinking_clears_both_halves_and_every_flag() {
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now(), github_issue_fixed_noted_at = now(), \
-             github_issue_filed = TRUE, github_issue_closed = TRUE WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now(), fixed_noted_at = now(), \
+             filed = TRUE, state = 'declined' WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
         .expect("the link's flags write");
 
-    let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    let (reply, logged) =
+        CapturedLog::during_call(delete(&app, &format!("/api/tests/{}/issue", test.id))).await;
     assert_eq!(reply.status, StatusCode::OK);
+    let unlinked = logged
+        .lines()
+        .find(|line| line.contains("unlinked an issue"))
+        .expect("the unlink is logged");
+    assert!(unlinked.contains("acme/app"), "{unlinked}");
+    assert!(unlinked.contains("number=12"), "{unlinked}");
     let body = reply.json();
-    assert_eq!(body["github_issue_number"], Value::Null);
-    assert_eq!(body["github_issue_url"], Value::Null);
-    assert_eq!(body["github_issue_closed"], json!(false));
+    assert_eq!(body["issue"], Value::Null);
     let link = link_of(&db, EntityKind::Test, test.id).await;
     let (number, filed, checked, closed, noted) = (
         link.number,
@@ -517,7 +531,7 @@ async fn unlinking_clears_both_halves_and_every_flag() {
     // A Test with no link unlinks just as well, and logs nothing.
     let again = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(again.status, StatusCode::OK);
-    assert_eq!(again.json()["github_issue_number"], Value::Null);
+    assert_eq!(again.json()["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -546,8 +560,11 @@ async fn an_unknown_test_or_job_is_a_404_naming_its_kind() {
 }
 
 #[tokio::test]
-async fn only_a_github_pipelines_job_can_link_an_issue() {
+async fn a_job_of_another_pipeline_provider_can_link_an_issue() {
     let db = TestDb::new().await.expect("a test database");
+    let _ = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let github = make_pipeline()
         .repo("acme/app")
         .provider("github")
@@ -560,11 +577,7 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
         .name(".gitlab-ci.yml")
         .create(&db)
         .await;
-    let other = make_job(&gitlab)
-        .name("deploy")
-        .github_issue_number(3)
-        .create(&db)
-        .await;
+    let other = make_job(&gitlab).name("deploy").create(&db).await;
     let app = test_app(&db);
 
     let linked = put(
@@ -575,30 +588,26 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
     .await;
     assert_eq!(linked.status, StatusCode::OK);
     assert_eq!(
-        linked.json()["github_issue_url"],
+        linked.json()["issue"]["url"],
         json!("https://github.com/acme/app/issues/20")
     );
 
-    let refused = put(
+    let linked_other = put(
         &app,
         &format!("/api/jobs/{}/issue", other.id),
         &json!({"number": 22}),
     )
     .await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        refused.json()["detail"],
-        json!("Only Jobs of GitHub Pipelines can link a GitHub issue")
-    );
+    assert_eq!(linked_other.status, StatusCode::OK);
     assert_eq!(
         link_of(&db, EntityKind::Job, other.id).await.number,
-        Some(3),
-        "the refused link leaves the Job alone"
+        Some(22),
+        "a Job from another CI provider links too"
     );
 
     let unlinked = delete(&app, &format!("/api/jobs/{}/issue", other.id)).await;
     assert_eq!(unlinked.status, StatusCode::OK);
-    assert_eq!(unlinked.json()["github_issue_number"], Value::Null);
+    assert_eq!(unlinked.json()["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -621,7 +630,7 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
     .await;
     assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(listed.json()["total"], json!(1));
-    assert_eq!(listed.json()["items"][0]["github_issue_number"], json!(12));
+    assert_eq!(listed.json()["items"][0]["issue"]["key"], json!("12"));
 
     delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     let after = get_as(
@@ -657,12 +666,16 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     )
     .await;
     assert_eq!(linked.status, StatusCode::OK, "{}", linked.text());
-    assert_eq!(linked.json()["github_issue_number"], json!(42));
     assert_eq!(
-        linked.json()["github_issue_url"],
-        json!("https://github.com/acme/app/issues/42")
+        linked.json()["issue"],
+        json!({
+            "tracker": "GitHub",
+            "tracker_kind": "github",
+            "key": "42",
+            "url": "https://github.com/acme/app/issues/42",
+            "state": "open",
+        })
     );
-    assert_eq!(linked.json()["github_issue_closed"], json!(false));
 
     // The whole answer, not just the three columns: the leaderboard reads the
     // same row after the write, and the two must agree field for field. The
@@ -679,9 +692,7 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
 
     let unlinked = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(unlinked.status, StatusCode::OK, "{}", unlinked.text());
-    assert_eq!(unlinked.json()["github_issue_number"], Value::Null);
-    assert_eq!(unlinked.json()["github_issue_url"], Value::Null);
-    assert_eq!(unlinked.json()["github_issue_closed"], json!(false));
+    assert_eq!(unlinked.json()["issue"], Value::Null);
 
     let page = get_as(&app, "/api/tests?repo=acme/app&include_stable=true").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text());
@@ -693,18 +704,24 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     );
 }
 
-/// Makes every Test row an `UPDATE` touches vanish at the end of that statement:
-/// the delete that commits between a write and the row that write reads back. The
-/// link engines' re-read is then the read that finds nothing.
-async fn vanish_each_updated_test(db: &TestDb) {
+/// Makes the Test vanish after a link write's audit entry lands: the delete that
+/// commits between a write and the row that write reads back. The link engines'
+/// re-read is then the read that finds nothing.
+async fn vanish_after_issue_write(db: &TestDb, test_id: i32) {
     for statement in [
-        "CREATE FUNCTION drop_updated_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN DELETE FROM test_cases WHERE id = NEW.id; RETURN NULL; END; $$",
-        "CREATE TRIGGER drop_updated_test AFTER UPDATE ON test_cases \
-         FOR EACH ROW EXECUTE FUNCTION drop_updated_test()",
+        format!(
+            "CREATE FUNCTION drop_issue_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.action IN ('issue.link', 'issue.unlink') \
+               AND NEW.target = 'test:{test_id}' THEN \
+               DELETE FROM test_cases WHERE id = {test_id}; END IF; \
+             RETURN NULL; END; $$"
+        ),
+        "CREATE TRIGGER drop_issue_test AFTER INSERT ON audit_events \
+         FOR EACH ROW EXECUTE FUNCTION drop_issue_test()"
+            .to_owned(),
     ] {
         db.connection()
-            .execute_unprepared(statement)
+            .execute_unprepared(statement.as_str())
             .await
             .expect("the vanish trigger installs");
     }
@@ -717,7 +734,7 @@ async fn a_link_whose_row_vanishes_before_the_read_back_is_a_404_that_stores_not
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
     let app = test_app(&db);
-    vanish_each_updated_test(&db).await;
+    vanish_after_issue_write(&db, test.id).await;
 
     let reply = put(
         &app,
@@ -744,7 +761,7 @@ async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_stand
     // unlink must leave behind.
     stamp_link(&db, EntityKind::Test, test.id, stamp().number(42)).await;
     let app = test_app(&db);
-    vanish_each_updated_test(&db).await;
+    vanish_after_issue_write(&db, test.id).await;
 
     let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
@@ -812,18 +829,248 @@ async fn replacing_a_link_puts_it_back_at_the_front_of_the_sync_rotation() {
         &json!({"number": 12}),
     )
     .await;
-    let rows = flakeradar_db::issue_links::linked_for_check(db.connection(), EntityKind::Test, 10)
+    let tracker_id = trackers::list_trackers(db.connection())
         .await
-        .expect("the rotation list reads");
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker")
+        .id;
+    let rows = flakeradar_db::issue_links::linked_for_check(
+        db.connection(),
+        EntityKind::Test,
+        tracker_id,
+        10,
+    )
+    .await
+    .expect("the rotation list reads");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].number, 12);
-    assert_eq!(rows[0].repo, "acme/app");
+    assert_eq!(rows[0].key, "12");
+    assert_eq!(rows[0].destination, "acme/app");
 
     delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
-    let empty = flakeradar_db::issue_links::linked_for_check(db.connection(), EntityKind::Test, 10)
-        .await
-        .expect("the rotation list reads");
+    let empty = flakeradar_db::issue_links::linked_for_check(
+        db.connection(),
+        EntityKind::Test,
+        tracker_id,
+        10,
+    )
+    .await
+    .expect("the rotation list reads");
     assert!(empty.is_empty(), "an unlinked row has nothing to look up");
+}
+
+#[tokio::test]
+async fn the_same_number_in_another_destination_is_a_conflict_unless_replaced() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let first = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("acme/triage".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+
+    let conflict = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text());
+    let replaced = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    assert_eq!(
+        replaced.json()["issue"]["url"],
+        json!("https://github.com/acme/triage/issues/12")
+    );
+}
+
+#[tokio::test]
+async fn the_same_number_on_another_tracker_is_a_conflict_unless_replaced() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let other = make_tracker()
+        .name("Other")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let first = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(other.id),
+            destination: Some("acme/app".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment changes");
+    let conflict = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text());
+    let replaced = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT tracker_id FROM issue_links WHERE test_case_id = $1",
+            [test.id.into()],
+        ))
+        .await
+        .expect("the link row reads")
+        .expect("the link row exists");
+    let stored: i32 = sea_orm::TryGetable::try_get(&row, "", "tracker_id").expect("a tracker id");
+    assert_eq!(
+        stored, other.id,
+        "the replacement moves to the assigned Tracker"
+    );
+}
+
+#[tokio::test]
+async fn a_mixed_case_destination_accepts_its_own_issue_url() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("Acme/Triage".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+    let expected = "https://github.com/Acme/Triage/issues/12";
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12, "url": expected}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["url"], json!(expected));
+}
+
+#[tokio::test]
+async fn a_link_route_refuses_a_disabled_tracker_with_422() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    trackers::set_tracker_enabled(
+        db.connection(),
+        tracker_id,
+        false,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("disables")
+    .expect("exists");
+    let app = test_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.text().contains("the Repo's Tracker is disabled"),
+        "{}",
+        reply.text()
+    );
+}
+
+#[tokio::test]
+async fn a_link_route_builds_the_url_on_a_stub_tracker_address() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let id = trackers::reserve_tracker_id(db.connection())
+        .await
+        .expect("an id is reserved");
+    let tracker = trackers::insert_tracker(
+        db.connection(),
+        id,
+        &NewTracker {
+            name: "Stub".to_owned(),
+            kind: TrackerKind::GitHub,
+            address: "http://127.0.0.1:9/prefix/".to_owned(),
+            issue_label: "flakeradar".to_owned(),
+            declined_label: "wontfix".to_owned(),
+            default_destination: None,
+            enabled: true,
+            is_default: false,
+            credential: None,
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker inserts");
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(tracker.id),
+            destination: None,
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment stores");
+    let expected = "http://127.0.0.1:9/prefix/acme/app/issues/9";
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 9, "url": expected}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["url"], json!(expected));
 }
 
 #[tokio::test]
@@ -857,10 +1104,15 @@ async fn linking_a_job_issue_stores_the_number_and_url() {
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
     assert_eq!(body["id"], json!(job.id));
-    assert_eq!(body["github_issue_number"], json!(42));
     assert_eq!(
-        body["github_issue_url"],
-        json!("https://github.com/acme/app/issues/42")
+        body["issue"],
+        json!({
+            "tracker": "GitHub",
+            "tracker_kind": "github",
+            "key": "42",
+            "url": "https://github.com/acme/app/issues/42",
+            "state": "open",
+        })
     );
 
     let link = link_of(&db, EntityKind::Job, job.id).await;
@@ -878,21 +1130,20 @@ async fn linking_a_job_issue_stores_the_number_and_url() {
     assert!(!noted);
 
     let history = get_as(&app, &format!("/api/jobs/{}/history", job.id)).await;
-    assert_eq!(history.json()["job"]["github_issue_number"], json!(42));
+    assert_eq!(history.json()["job"]["issue"]["key"], json!("42"));
 }
 
 #[tokio::test]
 async fn a_job_link_conflict_needs_replace() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE jobs SET github_issue_number = 4 WHERE id = $1",
-            [job.id.into()],
-        ))
-        .await
-        .expect("the seeded link writes");
+    stamp_link(
+        &db,
+        EntityKind::Job,
+        job.id,
+        stamp().number_filed_elsewhere(4),
+    )
+    .await;
     let app = test_app(&db);
 
     let conflict = put(
@@ -914,7 +1165,7 @@ async fn a_job_link_conflict_needs_replace() {
     )
     .await;
     assert_eq!(replaced.status, StatusCode::OK);
-    assert_eq!(replaced.json()["github_issue_number"], json!(5));
+    assert_eq!(replaced.json()["issue"]["key"], json!("5"));
     assert_eq!(link_of(&db, EntityKind::Job, job.id).await.number, Some(5));
 }
 
@@ -922,14 +1173,13 @@ async fn a_job_link_conflict_needs_replace() {
 async fn the_same_job_number_keeps_the_check_stamp() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE jobs SET github_issue_number = 5, github_issue_checked_at = now() WHERE id = $1",
-            [job.id.into()],
-        ))
-        .await
-        .expect("the seeded link writes");
+    stamp_link(
+        &db,
+        EntityKind::Job,
+        job.id,
+        stamp().number_filed_elsewhere(5).checked(),
+    )
+    .await;
     let app = test_app(&db);
     let before = link_of(&db, EntityKind::Job, job.id).await;
     assert!(before.checked(), "a seeded link is already checked");
@@ -941,7 +1191,7 @@ async fn the_same_job_number_keeps_the_check_stamp() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_number"], json!(5));
+    assert_eq!(reply.json()["issue"]["key"], json!("5"));
     let after = link_of(&db, EntityKind::Job, job.id).await;
     assert_eq!(after.number, Some(5));
     assert_eq!(
@@ -966,7 +1216,7 @@ async fn a_job_url_must_be_the_issue_in_its_own_repo() {
     assert_eq!(
         refused.json()["detail"],
         json!(
-            "url must be https://github.com/acme/app/issues/6: the issue must be in the Job's own Repo"
+            "url must be https://github.com/acme/app/issues/6: the issue must be in the Job's Destination"
         )
     );
     assert_eq!(link_of(&db, EntityKind::Job, job.id).await.number, None);
@@ -984,22 +1234,19 @@ async fn a_job_url_must_be_the_issue_in_its_own_repo() {
 async fn unlinking_a_job_clears_both_halves_and_its_provenance() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE jobs SET github_issue_number = 8, github_issue_filed = FALSE, \
-             github_issue_checked_at = now(), github_issue_closed = TRUE WHERE id = $1",
-            [job.id.into()],
-        ))
-        .await
-        .expect("the seeded link writes");
+    stamp_link(
+        &db,
+        EntityKind::Job,
+        job.id,
+        stamp().number_filed_elsewhere(8).checked().closed(),
+    )
+    .await;
     let app = test_app(&db);
 
     let reply = delete(&app, &format!("/api/jobs/{}/issue", job.id)).await;
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
-    assert_eq!(body["github_issue_number"], Value::Null);
-    assert_eq!(body["github_issue_url"], Value::Null);
+    assert_eq!(body["issue"], Value::Null);
     let link = link_of(&db, EntityKind::Job, job.id).await;
     let (number, filed, checked, closed, noted) = (
         link.number,
@@ -1016,7 +1263,7 @@ async fn unlinking_a_job_clears_both_halves_and_its_provenance() {
 
     let again = delete(&app, &format!("/api/jobs/{}/issue", job.id)).await;
     assert_eq!(again.status, StatusCode::OK);
-    assert_eq!(again.json()["github_issue_number"], Value::Null);
+    assert_eq!(again.json()["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -1067,7 +1314,7 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
         StatusCode::CONFLICT
     );
 
-    let linked = link_issue(
+    let (linked, logged) = CapturedLog::during_call(link_issue(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
         &flakeradar_core::auth::Caller::cli(),
@@ -1078,13 +1325,22 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
         None,
         false,
         &reads,
-    )
-    .await
-    .expect("a valid number links");
+    ))
+    .await;
+    let linked = linked.expect("a valid number links");
+    let linked_line = logged
+        .lines()
+        .find(|line| line.contains("linked an issue"))
+        .expect("the link is logged");
+    assert!(linked_line.contains("acme/app"), "{linked_line}");
+    assert!(linked_line.contains("number=11"), "{linked_line}");
     let flakeradar_db::issue_links::LinkedOut::Test(out) = linked else {
         panic!("a Test target answers a Test");
     };
-    assert_eq!(out.github_issue_number, Some(11));
+    assert_eq!(
+        out.issue.as_ref().map(|issue| issue.key.as_str()),
+        Some("11")
+    );
 }
 
 #[tokio::test]
@@ -1112,7 +1368,7 @@ async fn a_link_write_that_fails_midway_is_a_500() {
     for statement in [
         "CREATE FUNCTION refuse_link_write() RETURNS trigger AS $$ BEGIN \
          RAISE EXCEPTION 'the link write is broken'; END; $$ LANGUAGE plpgsql",
-        "CREATE TRIGGER refuse_link_write BEFORE UPDATE ON test_cases \
+        "CREATE TRIGGER refuse_link_write BEFORE INSERT ON issue_links \
          FOR EACH ROW EXECUTE FUNCTION refuse_link_write()",
     ] {
         db.connection()
@@ -1163,11 +1419,17 @@ async fn a_link_body_that_fails_while_it_is_read_is_a_500() {
 /// A stored close survives until a new link clears it, and `reopenable` answers
 /// only the rows that still hold one.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages three Repos and checks both clearing a close and the reopen read"
+)]
 async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
     use std::collections::BTreeMap;
 
     use chrono::{TimeZone as _, Utc};
-    use flakeradar_db::issue_links::{reopenable, store_filed_link};
+    use flakeradar_db::issue_links::{
+        IssueTarget, NewFiledLink, ReopenTarget, reopenable, store_filed_link,
+    };
 
     let db = TestDb::new().await.expect("a test database");
     let mut rows = Vec::new();
@@ -1193,15 +1455,23 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
             &db,
             EntityKind::Test,
             id,
-            stamp().number(11).last_closed(12, instant.fixed_offset()),
+            stamp().last_closed(12, instant.fixed_offset()),
         )
         .await;
     }
 
     // FlakeRadar files a new issue over the stored close.
-    store_filed_link(db.connection(), EntityKind::Test, i64::from(refiled), 13)
-        .await
-        .expect("the filed link stores");
+    store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: refiled,
+        },
+        NewFiledLink::from_number(13),
+        instant,
+    )
+    .await
+    .expect("the filed link stores");
     // A person links a new issue over the stored close.
     let reply = put(
         &test_app(&db),
@@ -1230,19 +1500,81 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
         "a row nobody re-links keeps its stored close"
     );
 
-    let found = reopenable(
+    let tracker_id = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker")
+        .id;
+    let targets: BTreeMap<i32, ReopenTarget> = [
+        (kept, "acme/kept"),
+        (refiled, "acme/refiled"),
+        (relinked, "acme/relinked"),
+    ]
+    .into_iter()
+    .map(|(id, destination)| {
+        (
+            id,
+            ReopenTarget {
+                tracker_id,
+                destination: destination.to_owned(),
+            },
+        )
+    })
+    .collect();
+    let found = reopenable(db.connection(), EntityKind::Test, &targets, 7, instant)
+        .await
+        .expect("the read answers");
+    assert_eq!(
+        found.keys().copied().collect::<Vec<_>>(),
+        vec![kept],
+        "only the row nobody relinked keeps its close"
+    );
+    assert_eq!(found[&kept].key, "12");
+
+    let empty = reopenable(
         db.connection(),
         EntityKind::Test,
-        &[kept, refiled, relinked],
+        &BTreeMap::new(),
         7,
         instant,
     )
     .await
-    .expect("the read answers");
-    assert_eq!(found, BTreeMap::from([(kept, 12)]));
-
-    let empty = reopenable(db.connection(), EntityKind::Test, &[], 7, instant)
-        .await
-        .expect("the empty read answers");
+    .expect("the empty read answers");
     assert!(empty.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_unlink_query_answers_the_plain_text_500() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    db.connection()
+        .execute_unprepared("DROP TABLE issue_links CASCADE")
+        .await
+        .expect("the table is dropped");
+    let reply = delete(&test_app(&db), &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(reply.status, 500);
+    assert_eq!(reply.text(), "Internal Server Error");
+}
+
+#[tokio::test]
+async fn linking_a_repo_that_uses_no_tracker_is_not_linkable() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET use_default_tracker = false, tracker_id = NULL \
+             WHERE name = 'acme/app'",
+        )
+        .await
+        .expect("the Repo uses no Tracker");
+    let reply = put(
+        &test_app(&db),
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["detail"], json!("the Repo uses no Tracker"));
 }

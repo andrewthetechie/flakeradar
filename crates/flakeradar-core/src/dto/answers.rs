@@ -21,6 +21,7 @@ use crate::dto::{optional_timestamp, timestamp};
 use crate::model::{
     ExecutionStatus, FailedJobOutcome, JobOutcome, ReportKind, ReportStatus, Tier, Trend,
 };
+use crate::tracker::IssueOut;
 use crate::types::{CiRunId, Fingerprint, Score};
 
 /// The response to an accepted upload.
@@ -134,8 +135,8 @@ pub struct RepoDeleteOut {
     pub repo: String,
     /// How much went with it.
     pub deleted: DeletedCountsOut,
-    /// Every GitHub issue number the removed rows stored.
-    pub github_issue_numbers: Vec<i64>,
+    /// Every Issue link key the removed rows stored.
+    pub issue_keys: Vec<String>,
 }
 
 /// The result of deleting a Project.
@@ -147,16 +148,11 @@ pub struct ProjectDeleteOut {
     pub project: String,
     /// How much went with it.
     pub deleted: DeletedCountsOut,
-    /// Every GitHub issue number the removed Tests stored.
-    pub github_issue_numbers: Vec<i64>,
+    /// Every Issue link key the removed Tests stored.
+    pub issue_keys: Vec<String>,
 }
 
 /// One Test as the leaderboard serves it.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "a flat wire DTO: broken, quarantined, new and github_issue_closed are \
-              independent answers, and the JSON shape is the contract"
-)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TestOut {
     /// The Test's id.
@@ -214,12 +210,8 @@ pub struct TestOut {
     pub acknowledged_until: Option<DateTime<Utc>>,
     /// Why a person acknowledged the Test.
     pub acknowledge_reason: Option<String>,
-    /// The GitHub issue the Test is linked to.
-    pub github_issue_number: Option<i64>,
-    /// The linked issue's url.
-    pub github_issue_url: Option<String>,
-    /// Whether the linked issue was closed as not planned.
-    pub github_issue_closed: bool,
+    /// The Issue link the Test carries, when it is linked.
+    pub issue: Option<IssueOut>,
     /// When the Test was first seen.
     #[serde(with = "timestamp")]
     pub first_seen_at: DateTime<Utc>,
@@ -396,12 +388,8 @@ pub struct JobOut {
     pub acknowledged_until: Option<DateTime<Utc>>,
     /// Why a person acknowledged the Job.
     pub acknowledge_reason: Option<String>,
-    /// The GitHub issue the Job is linked to.
-    pub github_issue_number: Option<i64>,
-    /// The linked issue's url, when the Pipeline is on GitHub.
-    pub github_issue_url: Option<String>,
-    /// Whether the linked issue was closed as not planned.
-    pub github_issue_closed: bool,
+    /// The Issue link the Job carries, when it is linked.
+    pub issue: Option<IssueOut>,
     /// How many CI runs the Job failed in within the impact window.
     pub impacted_runs: i64,
     /// How many non-default branches the Job's failures broke within the impact window.
@@ -584,8 +572,8 @@ pub struct ReportCountsOut {
 /// One failing Test in a CI run attempt.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "a flat wire DTO: broken, quarantined, infra_suspect, new and \
-              github_issue_closed are independent answers, and the JSON shape is the contract"
+    reason = "a flat wire DTO: broken, quarantined, infra_suspect and new are \
+              independent answers, and the JSON shape is the contract"
 )]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CiRunTestFailureOut {
@@ -627,12 +615,8 @@ pub struct CiRunTestFailureOut {
     pub broken: bool,
     /// Whether the Test is quarantined.
     pub quarantined: bool,
-    /// The GitHub issue the Test is linked to.
-    pub github_issue_number: Option<i64>,
-    /// The linked issue's url.
-    pub github_issue_url: Option<String>,
-    /// Whether the linked issue was closed as not planned.
-    pub github_issue_closed: bool,
+    /// The Issue link the Test carries, when it is linked.
+    pub issue: Option<IssueOut>,
     /// Whether the Test was first seen within the new-test window.
     pub new: bool,
 }
@@ -662,12 +646,8 @@ pub struct CiRunFailedJobOut {
     pub confirmed_flake_count: i64,
     /// Non-skipped Executions since the newest failure.
     pub clean_streak: i64,
-    /// The GitHub issue the Job is linked to.
-    pub github_issue_number: Option<i64>,
-    /// The linked issue's url, when the Pipeline is on GitHub.
-    pub github_issue_url: Option<String>,
-    /// Whether the linked issue was closed as not planned.
-    pub github_issue_closed: bool,
+    /// The Issue link the Job carries, when it is linked.
+    pub issue: Option<IssueOut>,
 }
 
 /// Every failure in one CI run attempt.

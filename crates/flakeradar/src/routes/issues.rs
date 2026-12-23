@@ -1,4 +1,4 @@
-//! The Issue link routes: link and unlink a GitHub issue on a Test or a Job.
+//! The Issue link routes: link and unlink an issue on a Test or a Job.
 //!
 //! Both write routes are token-protected. The rules and the response shape live
 //! in `flakeradar_db::issue_links`, so the MCP tools answer with the same text,
@@ -47,7 +47,7 @@ impl Validate for LinkQuery {
     }
 }
 
-/// Links a GitHub issue to a Test.
+/// Links an issue to a Test.
 ///
 /// # Errors
 ///
@@ -204,13 +204,12 @@ async fn clear_link(
     Ok(Json(out))
 }
 
-/// Links a GitHub issue to a Job.
+/// Links an issue to a Job.
 ///
 /// # Errors
 ///
 /// Answers 401 without the token, 404 for an unknown Job, 409 when another
-/// issue is linked, 422 when the Pipeline is not a GitHub one or another rule
-/// fails, and 500 when a query fails.
+/// issue is linked, 422 when a link rule fails, and 500 when a query fails.
 #[utoipa::path(
     put,
     path = "/api/jobs/{job_id}/issue",
@@ -225,7 +224,7 @@ async fn clear_link(
         (status = 200, body = JobOut),
         (status = 404, description = "Job not found"),
         (status = 409, description = "Job already links another issue"),
-        (status = 422, description = "Only a GitHub Pipeline's Job can link an issue")
+        (status = 422, description = "The number or url breaks a link rule")
     )
 ,
     security(("session" = []), ("api_token" = []), ("bearer" = []))

@@ -1,27 +1,33 @@
 import type { ReactNode, MouseEvent } from "react";
+import type { Issue } from "../api";
 import { safeHttpUrl } from "../safeUrl";
 
-/** Link to a Test's auto-filed GitHub issue; renders nothing until one exists. */
+/** The text label a non-open link state carries; open needs no label. */
+function issueStateLabel(state: Issue["state"]): string | null {
+  if (state === "declined") return "declined";
+  if (state === "moved") return "moved";
+  return null;
+}
+
+/** Link to a Test's or Job's issue on its Tracker; renders nothing until a link
+ *  exists (ADR 0018). A declined or moved link says so in text, not by color
+ *  alone, and the URL is always the Tracker's own — none is built here. */
 export function IssueLink({
-  number,
-  url,
-  closed,
+  issue,
   className,
   title,
   onClick,
   children,
 }: {
-  number: number | null;
-  url: string | null;
-  /** The linked issue was closed as not planned (CONTEXT.md). */
-  closed?: boolean;
+  issue: Issue | null;
   className?: string;
   title?: string;
   onClick?: (e: MouseEvent) => void;
   children: ReactNode;
 }) {
-  if (number == null) return null;
-  const href = safeHttpUrl(url);
+  if (issue == null) return null;
+  const href = safeHttpUrl(issue.url);
+  const state = issueStateLabel(issue.state);
   return (
     <a
       href={href ?? undefined}
@@ -32,7 +38,7 @@ export function IssueLink({
       title={title}
     >
       {children}
-      {closed ? " (closed as not planned)" : null}
+      {state ? ` (${state})` : null}
     </a>
   );
 }

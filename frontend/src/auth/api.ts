@@ -29,11 +29,10 @@ export interface Me {
   login_method: LoginMethod;
 }
 
-export interface AuthWarning {
-  code: "totp_key_unreadable" | "no_local_admin";
-  /** How many Users the problem affects; 0 when it affects no single User. */
-  affected: number;
-}
+export type AuthWarning =
+  | { code: "totp_key_unreadable"; affected: number }
+  | { code: "tracker_failing"; trackers: string[] }
+  | { code: "no_local_admin"; affected: number };
 
 /** The provider login button, when an identity provider is configured. */
 export interface ProviderLoginOut {
@@ -52,10 +51,18 @@ export interface AuthState {
   warnings?: AuthWarning[];
 }
 
-/** `{"detail": "..."}` is the error shape today; `code` carries the machine tag
- *  (`password_change_required`) some 403s add. */
+/** One entry of a 422 `detail` list (`ValidationIssue` in the contract). */
+interface ValidationIssue {
+  type?: string;
+  loc?: Array<string | number>;
+  msg?: string;
+}
+
+/** `{"detail": "..."}` is the error shape today; a 422 carries a list of
+ *  issues; `code` carries the machine tag (`password_change_required`) some
+ *  403s add. */
 interface ErrorBody {
-  detail?: string;
+  detail?: string | ValidationIssue[];
   code?: string;
 }
 
@@ -90,14 +97,33 @@ async function parseBody(resp: Response): Promise<ErrorBody | null> {
   }
 }
 
+/** The server's readable sentence: a hand-written `detail`, or a 422 issue
+ *  list folded into one line, each issue prefixed by its location. Null when
+ *  the body carried neither. */
+function readableDetail(detail: ErrorBody["detail"]): string | null {
+  if (typeof detail === "string") return detail === "" ? null : detail;
+  if (!Array.isArray(detail)) return null;
+  const parts = detail
+    .map((issue) => {
+      if (typeof issue === "string") return issue;
+      if (!issue || typeof issue !== "object") return "";
+      const msg = typeof issue.msg === "string" ? issue.msg : "";
+      const loc = Array.isArray(issue.loc) ? issue.loc.join(".") : "";
+      if (msg && loc) return `${loc}: ${msg}`;
+      return msg || loc;
+    })
+    .filter((part) => part !== "");
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
 function detailOf(url: string, status: number, body: ErrorBody | null): string {
-  return body?.detail ?? `${url} -> ${status}`;
+  return readableDetail(body?.detail) ?? `${url} -> ${status}`;
 }
 
 /** One JSON request of the signed-in API: 2xx answers parsed (204 → undefined),
  *  a 401 calls the unauthorized hook first, any failure throws ApiRequestError. */
 export async function request<T>(
-  method: "GET" | "POST" | "PATCH" | "DELETE",
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
   url: string,
   body?: unknown,
 ): Promise<T | undefined> {
@@ -153,7 +179,7 @@ async function postLoginJson(url: string, body: unknown): Promise<LoginOutcome> 
     return { kind: "rate_limited", retryAfterSeconds: retryAfterSeconds(resp) };
   return {
     kind: "invalid",
-    detail: parsed?.detail ?? `${url} -> ${resp.status}`,
+    detail: detailOf(url, resp.status, parsed),
     captchaRequired: (parsed as { captcha_required?: boolean } | null)?.captcha_required === true,
   };
 }
@@ -204,7 +230,7 @@ export async function previewLink(token: string): Promise<LinkPreviewOutcome> {
     return { kind: "rate_limited", retryAfterSeconds: retryAfterSeconds(resp) };
   }
   const parsed = await parseBody(resp);
-  return { kind: "invalid", detail: parsed?.detail ?? `/api/auth/link -> ${resp.status}` };
+  return { kind: "invalid", detail: detailOf("/api/auth/link", resp.status, parsed) };
 }
 
 /** What POST /api/auth/oidc/start answers. */
@@ -237,7 +263,7 @@ export async function startProviderLogin(
   return {
     kind: "failed",
     status: resp.status,
-    detail: parsed?.detail ?? `/api/auth/oidc/start -> ${resp.status}`,
+    detail: detailOf("/api/auth/oidc/start", resp.status, parsed),
   };
 }
 
@@ -352,7 +378,10 @@ export async function fetchAuthorize(query: string): Promise<AuthorizeAnswer> {
   if (resp.status === 404) return { kind: "unavailable" };
   if (resp.status === 401) witnessUnauthorized();
   const parsed = await parseBody(resp);
-  return { kind: "invalid", detail: parsed?.detail ?? "The sign-in request is not valid." };
+  return {
+    kind: "invalid",
+    detail: readableDetail(parsed?.detail) ?? "The sign-in request is not valid.",
+  };
 }
 
 /** POST /api/oauth/authorize — the one-shot decision. `request_id` is
