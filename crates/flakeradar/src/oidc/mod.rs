@@ -21,8 +21,9 @@ use openidconnect::core::{
 };
 use openidconnect::{
     AsyncHttpClient, AuthType, AuthorizationCode, ClientId, ClientSecret, HttpRequest,
-    HttpRequest as OidcHttpRequest, HttpResponse as OidcHttpResponse, IssuerUrl, Nonce,
-    OAuth2TokenResponse, PkceCodeVerifier, RedirectUrl, TokenResponse,
+    HttpRequest as OidcHttpRequest, HttpResponse as OidcHttpResponse, IssuerUrl,
+    JwsSigningAlgorithm as _, Nonce, OAuth2TokenResponse, PkceCodeVerifier, RedirectUrl,
+    RequestTokenError, TokenResponse,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -152,6 +153,9 @@ pub enum HttpError {
     /// The request failed.
     #[error("the provider request failed")]
     Failed,
+    /// The request timed out.
+    #[error("the provider request timed out")]
+    Timeout,
     /// The response exceeded its limit.
     #[error("the provider response was too large")]
     TooLarge,
@@ -161,8 +165,12 @@ pub enum HttpError {
 }
 
 impl HttpError {
-    fn from_reqwest(_error: reqwest::Error) -> Self {
-        Self::Failed
+    fn from_reqwest(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Failed
+        }
     }
 }
 
@@ -236,7 +244,7 @@ struct CachedProvider {
 
 struct Cache {
     provider: Option<CachedProvider>,
-    last_jwks_attempt: Option<DateTime<FixedOffset>>,
+    last_jwks_refresh: Option<DateTime<FixedOffset>>,
 }
 
 /// The OIDC provider client for one configured provider.
@@ -313,7 +321,7 @@ impl OidcClient {
             transport,
             cache: Mutex::new(Cache {
                 provider: None,
-                last_jwks_attempt: None,
+                last_jwks_refresh: None,
             }),
         })
     }
@@ -323,11 +331,8 @@ impl OidcClient {
     /// # Errors
     ///
     /// Returns a [`ProviderError`] when discovery or a URL fails.
-    pub async fn start(
-        &self,
-        now: DateTime<FixedOffset>,
-    ) -> Result<AuthorizationStart, ProviderError> {
-        let provider = self.provider(now).await?;
+    pub async fn start(&self) -> Result<AuthorizationStart, ProviderError> {
+        let provider = self.provider().await?;
         let state = random_secret();
         let nonce = random_secret();
         let pkce_verifier = random_secret();
@@ -365,7 +370,7 @@ impl OidcClient {
         expected: ExpectedLogin<'_>,
         now: DateTime<FixedOffset>,
     ) -> Result<VerifiedIdentity, ProviderError> {
-        let provider = self.provider(now).await?;
+        let provider = self.provider().await?;
         if provider.iss_parameter_supported && callback.issuer.is_none() {
             return Err(ProviderError::IssuerParameterMissing);
         }
@@ -401,7 +406,11 @@ impl OidcClient {
             .set_pkce_verifier(PkceCodeVerifier::new(expected.pkce_verifier.to_owned()))
             .request_async(&self.transport)
             .await
-            .map_err(|_| ProviderError::TokenExchange)?;
+            .map_err(|error| match error {
+                RequestTokenError::Request(HttpError::Timeout) => ProviderError::Timeout,
+                RequestTokenError::Request(HttpError::TooLarge) => ProviderError::ResponseTooLarge,
+                _ => ProviderError::TokenExchange,
+            })?;
         let id_token = token_response
             .id_token()
             .ok_or(ProviderError::MissingIdToken)?;
@@ -474,10 +483,13 @@ impl OidcClient {
         let allowed: Vec<CoreJwsSigningAlgorithm> = provider
             .metadata
             .id_token_signing_alg_values_supported()
-            .clone();
-        if !allowed.is_empty() {
-            verifier = verifier.set_allowed_algs(allowed);
-        }
+            .iter()
+            .filter(|alg| {
+                !alg.uses_shared_secret() && !matches!(alg, CoreJwsSigningAlgorithm::None)
+            })
+            .cloned()
+            .collect();
+        verifier = verifier.set_allowed_algs(allowed);
         let nonce = Nonce::new(nonce.to_owned());
         id_token.claims(&verifier, &nonce).map_err(|error| {
             use openidconnect::{ClaimsVerificationError, SignatureVerificationError};
@@ -496,7 +508,7 @@ impl OidcClient {
         })
     }
 
-    async fn provider(&self, now: DateTime<FixedOffset>) -> Result<CachedProvider, ProviderError> {
+    async fn provider(&self) -> Result<CachedProvider, ProviderError> {
         let mut cache = self.cache.lock().await;
         if let Some(provider) = &cache.provider {
             return Ok(provider.clone());
@@ -543,7 +555,6 @@ impl OidcClient {
             iss_parameter_supported,
         };
         cache.provider = Some(provider.clone());
-        cache.last_jwks_attempt = Some(now);
         Ok(provider)
     }
 
@@ -554,12 +565,12 @@ impl OidcClient {
     ) -> Result<CachedProvider, ProviderError> {
         let mut cache = self.cache.lock().await;
         if cache
-            .last_jwks_attempt
+            .last_jwks_refresh
             .is_some_and(|at| now - at < chrono::Duration::seconds(JWKS_REFRESH_SECONDS))
         {
             return Err(ProviderError::UnknownKey);
         }
-        cache.last_jwks_attempt = Some(now);
+        cache.last_jwks_refresh = Some(now);
         let jwks_url = current.metadata.jwks_uri().as_str().to_owned();
         let jwks = self.fetch_jwks(&jwks_url).await?;
         let metadata = current.metadata.clone().set_jwks(jwks.clone());

@@ -1396,10 +1396,13 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "chrono",
  "flakeradar",
  "flakeradar-core",
  "flakeradar-db",
+ "form_urlencoded",
+ "openidconnect",
  "sea-orm",
  "serde_json",
  "sha1",
@@ -1409,6 +1412,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
