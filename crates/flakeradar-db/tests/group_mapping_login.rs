@@ -12,7 +12,7 @@
 use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_core::group_mapping::MappingRule;
-use flakeradar_db::auth::UserPatch;
+use flakeradar_db::auth::{AuthError, UserPatch};
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::group_mapping::{preview_rules, replace_rules};
 use flakeradar_db::link;
@@ -363,10 +363,7 @@ async fn a_non_unique_identity_insert_error_rolls_back_the_first_login() {
     )
     .await
     .expect_err("the identity insert error is returned");
-    assert!(
-        matches!(error, flakeradar_db::auth::AuthError::Database(_)),
-        "{error:?}"
-    );
+    assert!(matches!(error, AuthError::Database(_)), "{error:?}");
     assert_eq!(
         count(&db, "users").await,
         users,
@@ -414,7 +411,7 @@ async fn a_stored_access_level_this_version_does_not_know_refuses_sign_in() {
     assert!(
         matches!(
             error,
-            flakeradar_db::auth::AuthError::Database(flakeradar_db::DbError::UnusableStoredValue {
+            AuthError::Database(flakeradar_db::DbError::UnusableStoredValue {
                 column: "access_level",
                 ..
             })
@@ -1630,6 +1627,64 @@ async fn a_sign_in_times_out_busy_without_writing_or_using_a_link() {
         count(&db, "audit_events").await,
         audits,
         "still no Audit row"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_cancelled_by_a_statement_timeout_is_an_error_without_writing() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let user = insert_user(&db, "ada", false, "read", true, &[], Some(Some(&["team"]))).await;
+    let target = insert_user(&db, "zero", true, "read", true, &[], None).await;
+    let link_id = make_link(&db, target, "zero-link", now).await;
+    let audits = count(&db, "audit_events").await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock(726300004)")
+        .await
+        .expect("the save holds the exclusive mapping lock");
+    let short = connect_session(db.url(), DbSettings::new(0.2).expect("a command timeout"))
+        .await
+        .expect("a short-timeout connection");
+    let error = federated::sign_in_with_wait(
+        &short,
+        &identity("zero", Some("zero"), known(&["team"])),
+        Some(link_id),
+        facts(),
+        now,
+        "10s",
+    )
+    .await
+    .expect_err("a cancelled lock wait is an error, not Busy");
+    holder.rollback().await.expect("the lock releases");
+    assert!(
+        matches!(error, AuthError::Database(_)),
+        "a statement timeout is a database error: {error:?}"
+    );
+    short.close().await.expect("the short-timeout pool closes");
+    assert_eq!(count(&db, "audit_events").await, audits, "no Audit row");
+    let (level, all, repos, _) = access_and_repos(&db, user).await;
+    assert_eq!(
+        (level, all, repos),
+        ("read".to_owned(), true, Vec::new()),
+        "nothing was written"
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {target}")).await,
+        0
+    );
+    assert!(
+        link::preview(db.connection(), "zero-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the link is not used"
     );
 }
 

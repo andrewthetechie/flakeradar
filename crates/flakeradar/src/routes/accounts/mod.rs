@@ -8,7 +8,7 @@
 
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use chrono::{DateTime, NaiveDate, TimeZone as _, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone as _, Utc};
 use flakeradar_core::auth::{AccessLevel, AuditOutcome, CallerKind};
 use flakeradar_db::audit::AuditFilter;
 use serde::Deserialize;
@@ -257,15 +257,12 @@ pub(super) fn parse_bound(text: &str, end_of_day: bool) -> Result<DateTime<Utc>,
     };
     if end_of_day {
         let next = day.succ_opt().unwrap_or(day);
-        let midnight = next
-            .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad date"))?;
-        Ok(Utc.from_utc_datetime(&midnight) - chrono::Duration::nanoseconds(1))
+        Ok(
+            Utc.from_utc_datetime(&next.and_time(NaiveTime::MIN))
+                - chrono::Duration::nanoseconds(1),
+        )
     } else {
-        let midnight = day
-            .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad date"))?;
-        Ok(Utc.from_utc_datetime(&midnight))
+        Ok(Utc.from_utc_datetime(&day.and_time(NaiveTime::MIN)))
     }
 }
 
