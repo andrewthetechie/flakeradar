@@ -1688,6 +1688,141 @@ async fn stub_an_address_ending_in_api_v1_uses_its_web_base_once() {
 }
 
 #[tokio::test]
+async fn a_real_forgejo_renamed_repository_moves_the_issue() {
+    let Some(real) = real_forgejo().await else {
+        return;
+    };
+    let destination = create_repo(&real, "rename").await;
+    let tracker = tracker_at(&real.base, &real.token);
+    let created = tracker
+        .create_issue(CreateIssue {
+            destination: &destination,
+            title: "rename",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the issue creates");
+    let reference = IssueRef {
+        tracker_id: 1,
+        destination: destination.clone(),
+        issue_id: created.issue_id,
+        key: created.key,
+        url: created.url,
+    };
+    let new_name = format!(
+        "{}-renamed",
+        destination
+            .split_once('/')
+            .expect("the destination is owner/repo")
+            .1
+    );
+    let renamed = admin_call(
+        &real,
+        Method::PATCH,
+        &format!("/api/v1/repos/{destination}"),
+        Some(json!({"name": new_name})),
+    )
+    .await;
+    let new_destination = renamed["full_name"]
+        .as_str()
+        .expect("the renamed repository has a full name")
+        .to_owned();
+    assert_eq!(
+        new_destination,
+        format!("{}/{new_name}", real.owner),
+        "the repository is renamed"
+    );
+    let states = tracker
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("the renamed issue reads");
+    assert!(
+        matches!(
+            states.first(),
+            Some(IssueOutcome::Moved {
+                to,
+                readable: Some(found)
+            }) if to == &new_destination && found.destination == new_destination
+        ),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_real_forgejo_private_repo_is_unreadable_to_another_account() {
+    let Some(real) = real_forgejo().await else {
+        return;
+    };
+    let suffix = REPO_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let repo_name = format!("private-{}-{suffix}", std::process::id());
+    let private = admin_call(
+        &real,
+        Method::POST,
+        "/api/v1/user/repos",
+        Some(json!({
+            "name": repo_name,
+            "auto_init": true,
+            "default_branch": "main",
+            "private": true
+        })),
+    )
+    .await;
+    let private_destination = private["full_name"]
+        .as_str()
+        .expect("the private repository has a full name")
+        .to_owned();
+    admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/repos/{private_destination}/issues"),
+        Some(json!({"title": "private", "body": "body"})),
+    )
+    .await;
+
+    let username = format!("sec{}-{suffix}", std::process::id());
+    admin_call(
+        &real,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(json!({
+            "username": username,
+            "email": format!("{username}@example.test"),
+            "password": "Second435Password!23",
+            "must_change_password": false,
+            "send_notify": false
+        })),
+    )
+    .await;
+    let token_reply = admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/admin/users/{username}/tokens"),
+        Some(json!({"name": "writeissue", "scopes": ["write:issue"]})),
+    )
+    .await;
+    let second_token = token_reply["sha1"]
+        .as_str()
+        .expect("the second account has a token")
+        .to_owned();
+    let tracker = tracker_at(&real.base, &second_token);
+    let reference = issue_ref(&private_destination, "1");
+    let states = tracker
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("the private issue reads as 404");
+    assert!(
+        matches!(
+            states.first(),
+            Some(IssueOutcome::NotFound {
+                destination_readable: false
+            })
+        ),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_real_forgejo_finds_an_issue_by_key_or_url_and_refuses_pull_requests() {
     let Some(real) = real_forgejo().await else {
         return;
