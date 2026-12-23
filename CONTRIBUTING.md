@@ -72,6 +72,24 @@ Each CI job that needs a database starts its own through
 `.github/postgres-version` names. The action assigns the connection URL to the
 environment variable the job already reads.
 
+## Documentation site
+
+The documentation site (https://andrewthetechie.github.io/flakeradar/) builds
+from the tracked Markdown, the OpenAPI document, the recorded MCP `tools/list`
+answer and a CLI help snapshot; nothing is edited by hand for the site.
+
+```bash
+scripts/docs-site.sh           # generate, build and check everything
+scripts/docs-site.sh preview   # serve it at http://127.0.0.1:8410/flakeradar/
+scripts/docs-site.sh test      # unit tests for the generators and checks
+```
+
+The build needs `uv` (it creates `site/.venv` from the committed `uv.lock`)
+and writes only under `target/`. Publishing runs from release tags; see
+[docs/publishing-the-site.md](docs/publishing-the-site.md). The `Documentation
+site` CI job builds and checks a PR the same way; Sphinx runs with warnings as
+errors, so a broken link or anchor fails it.
+
 ### Rust coverage
 
 CI measures line and branch coverage on a pinned nightly with
@@ -221,6 +239,7 @@ rather than one per package:
 | rust toolchain | `rust-toolchain.toml`, the Dockerfile's `rust:` builder image, `rust-version` in `Cargo.toml`, and the README badge |
 | javascript dependencies | everything in `frontend/package.json` |
 | github actions | every `uses:` reference, and the `node-version`, `python-version` and `runs-on` pins in the workflows |
+| python docs site | everything in `site/pyproject.toml`, plus the `uv` version the workflows pin |
 | docker images | the Dockerfile stages, `docker-compose.yml`, and any container image a workflow pins |
 
 A major bump rides in the same PR as the rest of its group. CI is the only

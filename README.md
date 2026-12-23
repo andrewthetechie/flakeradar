@@ -6,7 +6,8 @@
 
 FlakeRadar is a self-hosted service that finds flaky tests and flaky CI jobs.
 It is an open-source alternative to BuildPulse and Datadog CI Visibility for
-small engineering teams.
+small engineering teams. The documentation lives at
+[andrewthetechie.github.io/flakeradar](https://andrewthetechie.github.io/flakeradar/).
 
 When a developer re-runs a failed CI job and it passes, the evidence of a flaky
 test is usually lost. FlakeRadar keeps that evidence. It reads JUnit XML
