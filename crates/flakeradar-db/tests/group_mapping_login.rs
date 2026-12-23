@@ -15,8 +15,8 @@ use flakeradar_core::group_mapping::MappingRule;
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::group_mapping::{preview_rules, replace_rules};
 use flakeradar_db::link;
-use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
-use sea_orm::{ConnectionTrait, Statement};
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
+use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 
 fn rule(group: &str, level: AccessLevel, all: bool, repos: &[&str]) -> MappingRule {
     let scope = if all {
@@ -956,6 +956,18 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
     assert_eq!(preview.change, 200);
 
     let started = std::time::Instant::now();
+    let last_user = scalar(
+        &db,
+        "SELECT max(id)::bigint AS value FROM users WHERE username_key LIKE 'user-%'",
+    )
+    .await;
+    let blocker = db.connection().begin().await.expect("a transaction");
+    blocker
+        .execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {last_user} FOR UPDATE"
+        ))
+        .await
+        .expect("the test holds the last User row so the save keeps the mapping lock");
     let save_connection = db.connection().clone();
     let save_rules = new_rules.clone();
     let save_preview = preview;
@@ -972,6 +984,7 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
         )
         .await
     });
+    wait_for_exclusive_mapping_lock(&db).await;
     let mut logins = Vec::new();
     for index in 0..20 {
         let connection = db.connection().clone();
@@ -986,6 +999,8 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
             .await
         }));
     }
+    wait_for_lock_wait(&db, "pg_advisory_xact_lock_shared").await;
+    blocker.commit().await.expect("the save resumes");
     for login in logins {
         let outcome = login
             .await
@@ -1030,5 +1045,325 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
         (level.as_str(), all, repos),
         ("write", false, vec!["acme/x".to_owned()]),
         "a login after the save reads the new rules"
+    );
+}
+
+async fn wait_for_exclusive_mapping_lock(db: &TestDb) {
+    let connection = db.connection().clone();
+    wait_until("the save holds the exclusive mapping lock", || {
+        let connection = connection.clone();
+        async move {
+            let row = connection
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT count(*)::bigint AS n FROM pg_locks \
+                      WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+                        AND classid = 0 AND objid = 726300004"
+                        .to_owned(),
+                ))
+                .await
+                .expect("the lock probe runs")
+                .expect("one row");
+            row.try_get::<i64>("", "n").expect("count") > 0
+        }
+    })
+    .await;
+}
+
+async fn wait_for_lock_wait(db: &TestDb, sql_fragment: &str) {
+    let connection = db.connection().clone();
+    wait_until("a statement waits on the lock", || {
+        let connection = connection.clone();
+        let fragment = sql_fragment.to_owned();
+        async move {
+            let row = connection
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    format!(
+                        "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+                          WHERE datname = current_database() \
+                            AND wait_event_type = 'Lock' \
+                            AND query ILIKE '%{fragment}%'"
+                    ),
+                ))
+                .await
+                .expect("the lock probe runs")
+                .expect("one row");
+            row.try_get::<i64>("", "n").expect("count") > 0
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sign_in_times_out_busy_without_writing_or_using_a_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let user = insert_user(&db, "ada", false, "read", true, &[], Some(Some(&["team"]))).await;
+    let audits = count(&db, "audit_events").await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock(726300004)")
+        .await
+        .expect("the save holds the exclusive mapping lock");
+    let outcome = federated::sign_in_with_wait(
+        db.connection(),
+        &identity("ada", Some("ada"), known(&["team"])),
+        None,
+        facts(),
+        now,
+        "200ms",
+    )
+    .await
+    .expect("no database error");
+    holder.rollback().await.expect("the lock releases");
+    assert_eq!(outcome, SignInOutcome::Busy);
+    assert_eq!(count(&db, "audit_events").await, audits, "no Audit row");
+    let (level, all, repos, _) = access_and_repos(&db, user).await;
+    assert_eq!(
+        (level, all, repos),
+        ("read".to_owned(), true, Vec::new()),
+        "nothing was written"
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {user}")).await,
+        0
+    );
+
+    let target = insert_user(&db, "zero", true, "read", true, &[], None).await;
+    let link_id = make_link(&db, target, "zero-link", now).await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock(726300004)")
+        .await
+        .expect("the save holds the exclusive mapping lock");
+    let audits = count(&db, "audit_events").await;
+    let outcome = federated::sign_in_with_wait(
+        db.connection(),
+        &identity("zero", Some("zero"), known(&["team"])),
+        Some(link_id),
+        facts(),
+        now,
+        "200ms",
+    )
+    .await
+    .expect("no database error");
+    holder.rollback().await.expect("the lock releases");
+    assert_eq!(outcome, SignInOutcome::Busy);
+    assert!(
+        link::preview(db.connection(), "zero-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the link is not used"
+    );
+    assert_eq!(
+        count(&db, "audit_events").await,
+        audits,
+        "still no Audit row"
+    );
+}
+
+#[tokio::test]
+async fn empty_rules_allow_an_unknown_groups_admin_to_sign_in() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let fed_admin = insert_user(&db, "fed-admin", false, "admin", true, &[], Some(None)).await;
+    let preview = preview_rules(db.connection(), &[], None)
+        .await
+        .expect("preview");
+    assert_eq!(preview.unknown_groups, 1);
+    assert_eq!(preview.admins_local, 0);
+    assert_eq!(preview.admins_after, 1);
+    assert_eq!(preview.admins_unknown_groups, 0);
+    let saved = replace_rules(
+        db.connection(),
+        &[],
+        &preview,
+        &[],
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await;
+    assert!(saved.is_ok(), "{saved:?}");
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("fed-admin", Some("fed-admin"), Groups::Unknown),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(
+        matches!(outcome, SignInOutcome::SignedIn { user_id, .. } if user_id == fed_admin),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_first_logins_of_one_identity_answer_identity_in_use() {
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let mut saw_in_use = false;
+    for _ in 0..10 {
+        let db = TestDb::new().await.expect("a test database");
+        seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+        for _ in 0..5 {
+            let connection = db.connection().clone();
+            let _ =
+                tokio::spawn(async move { connection.execute_unprepared("SELECT 1").await }).await;
+        }
+        let first_identity = identity("sub-a", Some("alice"), known(&["team"]));
+        let second_identity = identity("sub-a", Some("alice"), known(&["team"]));
+        let (first, second) = tokio::join!(
+            federated::sign_in(db.connection(), &first_identity, None, facts(), now),
+            federated::sign_in(db.connection(), &second_identity, None, facts(), now),
+        );
+        let first = first.expect("no database error");
+        let second = second.expect("no database error");
+        for outcome in [&first, &second] {
+            assert!(
+                matches!(
+                    outcome,
+                    SignInOutcome::SignedIn { .. }
+                        | SignInOutcome::Refused(SignInRefusal::IdentityInUse)
+                ),
+                "{outcome:?}"
+            );
+            saw_in_use |= *outcome == SignInOutcome::Refused(SignInRefusal::IdentityInUse);
+        }
+        assert!(
+            matches!(first, SignInOutcome::SignedIn { .. })
+                || matches!(second, SignInOutcome::SignedIn { .. })
+        );
+        assert_eq!(
+            count(&db, "users WHERE username_key LIKE 'alice%'").await,
+            1,
+            "the rolled-back savepoint leaves no orphan User"
+        );
+    }
+    assert!(saw_in_use, "one lockstep login met the identity constraint");
+}
+
+#[tokio::test]
+async fn repeated_no_match_logins_do_not_audit_equal_access() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let user = insert_user(
+        &db,
+        "ada",
+        false,
+        "write",
+        false,
+        &["acme/x"],
+        Some(Some(&["team"])),
+    )
+    .await;
+    for _ in 0..3 {
+        let outcome = federated::sign_in(
+            db.connection(),
+            &identity("ada", Some("ada"), known(&["other"])),
+            None,
+            facts(),
+            now,
+        )
+        .await
+        .expect("verdict");
+        assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::NoGroupMatch));
+    }
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{user}' \
+                 AND detail->>'source' = 'group_mapping' \
+                 AND detail->'old' = detail->'new'"
+            )
+        )
+        .await,
+        0,
+        "no equal read-to-read Audit row"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{user}' \
+                 AND detail->>'source' = 'group_mapping'"
+            )
+        )
+        .await,
+        1,
+        "only the first loss changes access"
+    );
+}
+
+#[tokio::test]
+async fn a_change_at_login_keeps_sessions_and_grants() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Read, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let user = insert_user(
+        &db,
+        "ada",
+        false,
+        "write",
+        false,
+        &["acme/x", "acme/y"],
+        Some(Some(&["old"])),
+    )
+    .await;
+    insert_session_and_grant(&db, user, now).await;
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("ada", Some("ada"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(outcome, SignInOutcome::SignedIn { .. }));
+    let (level, all, repos, _) = access_and_repos(&db, user).await;
+    assert_eq!(
+        (level, all, repos),
+        ("read".to_owned(), false, vec!["acme/x".to_owned()])
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {user}")).await,
+        2
+    );
+    assert_eq!(
+        count(&db, &format!("oauth_grants WHERE user_id = {user}")).await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{user}' \
+                 AND detail->>'source' = 'group_mapping'"
+            )
+        )
+        .await,
+        1
     );
 }

@@ -26,13 +26,19 @@ use crate::error::DbError;
 use crate::group_mapping::{self, MAPPING_LOCK_KEY};
 use crate::link::{self, LinkClaim};
 use crate::oauth;
-use crate::sql::{get, one, optional_timestamp};
+use crate::sql::{get, one, optional_timestamp, repos_from_json};
 
 /// How many username candidates a first login tries before refusing.
 const USERNAME_ATTEMPTS: u32 = 50;
 
 /// The maximum username length the `users.username` column holds.
 const USERNAME_MAX_CHARS: usize = 100;
+
+/// How long a provider login waits for a Group mapping save to release the lock.
+///
+/// A longer wait answers [`SignInOutcome::Busy`]. A reverse proxy upstream
+/// timeout must exceed this wait so the browser receives the busy redirect.
+pub const SIGN_IN_LOCK_WAIT: &str = "10s";
 
 /// Why a provider login was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,28 +163,6 @@ fn groups_value(identity: &VerifiedIdentity) -> Value {
         Some(groups) => Value::Json(Some(Box::new(json!(groups)))),
         None => Value::Json(None),
     }
-}
-
-fn repos_from_json(value: &JsonValue) -> Result<Vec<String>, DbError> {
-    let JsonValue::Array(items) = value else {
-        return Err(DbError::UnusableStoredValue {
-            column: "repos",
-            what: "a JSON array of Repo names",
-            detail: format!("got {value}"),
-        });
-    };
-    let mut repos = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(name) = item.as_str() else {
-            return Err(DbError::UnusableStoredValue {
-                column: "repos",
-                what: "a JSON array of Repo names",
-                detail: format!("got {item}"),
-            });
-        };
-        repos.push(name.to_owned());
-    }
-    Ok(repos)
 }
 
 async fn lock_user(
@@ -359,6 +343,10 @@ async fn store_identity_groups(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the username loop, savepoint rollback and audit read best in one function"
+)]
 async fn create_first_login_user(
     transaction: &(impl ConnectionTrait + TransactionTrait),
     identity: &VerifiedIdentity,
@@ -375,11 +363,12 @@ async fn create_first_login_user(
     };
     let all_repos = mapped.scope.is_all();
     let repos = mapped.scope.repo_names();
+    let savepoint = transaction.begin().await?;
     let mut created: Option<(i64, String)> = None;
     for attempt in 1..=USERNAME_ATTEMPTS {
         let username = candidate_username(&base, attempt);
         let key = username_key(&username);
-        let row = transaction
+        let row = savepoint
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "INSERT INTO users \
@@ -402,10 +391,11 @@ async fn create_first_login_user(
         }
     }
     let Some((user_id, username)) = created else {
+        savepoint.rollback().await?;
         return Ok(Err(SignInRefusal::UsernameMissing));
     };
     for repo in &repos {
-        let _ = transaction
+        let _ = savepoint
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "INSERT INTO user_repos (user_id, repo_name) VALUES ($1, $2)",
@@ -413,7 +403,7 @@ async fn create_first_login_user(
             ))
             .await?;
     }
-    let _ = transaction
+    let identity_insert = savepoint
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "INSERT INTO user_identities \
@@ -427,7 +417,21 @@ async fn create_first_login_user(
                 Value::from(now),
             ],
         ))
-        .await?;
+        .await;
+    match identity_insert {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
+            savepoint.rollback().await?;
+            return Ok(Err(SignInRefusal::IdentityInUse));
+        }
+        Err(error) => return Err(AuthError::Database(DbError::Database(error))),
+    }
+    savepoint.commit().await?;
     audit::record(
         transaction,
         AuditRecord {
@@ -463,10 +467,6 @@ async fn create_first_login_user(
 /// # Errors
 ///
 /// Returns [`AuthError::Database`] when a statement fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the transaction's lock order and commit branches read best in one function"
-)]
 pub async fn sign_in(
     db: &(impl ConnectionTrait + TransactionTrait),
     identity: &VerifiedIdentity,
@@ -474,9 +474,33 @@ pub async fn sign_in(
     facts: SignInFacts<'_>,
     now: DateTimeWithTimeZone,
 ) -> Result<SignInOutcome, AuthError> {
+    sign_in_with_wait(db, identity, link, facts, now, SIGN_IN_LOCK_WAIT).await
+}
+
+/// [`sign_in`] with an explicit mapping-lock wait, such as `"10s"` or `"200ms"`.
+///
+/// # Errors
+///
+/// Returns [`AuthError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the transaction's lock order and commit branches read best in one function"
+)]
+pub async fn sign_in_with_wait(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    identity: &VerifiedIdentity,
+    link: Option<i64>,
+    facts: SignInFacts<'_>,
+    now: DateTimeWithTimeZone,
+    wait: &str,
+) -> Result<SignInOutcome, AuthError> {
     let transaction = db.begin().await?;
-    transaction
-        .execute_unprepared("SET LOCAL lock_timeout = '10s'")
+    let _ = transaction
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('lock_timeout', $1, true)",
+            vec![Value::from(wait.to_owned())],
+        ))
         .await?;
     let lock = transaction
         .execute_raw(Statement::from_sql_and_values(

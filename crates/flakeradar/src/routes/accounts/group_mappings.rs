@@ -12,7 +12,7 @@ use flakeradar_core::account::{
     GroupMappingListOut, GroupMappingPreviewIn, GroupMappingPreviewOut, GroupMappingRuleIn,
     GroupMappingRuleOut, GroupMappingSaveOut, GroupMappingUpdateIn,
 };
-use flakeradar_core::auth::{AccessLevel, CallerKind, Scope};
+use flakeradar_core::auth::{AccessLevel, Scope};
 use flakeradar_core::group_mapping::MappingRule;
 use flakeradar_db::group_mapping::{self, list_rules, preview_rules, replace_rules};
 
@@ -34,6 +34,12 @@ impl FromJsonObject for GroupMappingUpdateIn {
         decode_object(object)
     }
 }
+
+/// The most Group mapping rules one save accepts.
+///
+/// A save applies every rule in one transaction under the exclusive mapping
+/// lock. More rules would hold logins for longer than their lock wait allows.
+const MAX_RULES: usize = 500;
 
 fn invalid(message: &str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
@@ -83,6 +89,9 @@ fn validate_fields(
 }
 
 fn validate_rules(rules: Vec<GroupMappingRuleIn>) -> Result<Vec<MappingRule>, ApiError> {
+    if rules.len() > MAX_RULES {
+        return Err(invalid("at most 500 Group mapping rules are allowed"));
+    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(rules.len());
     for rule in rules {
@@ -150,7 +159,7 @@ pub async fn preview_group_mappings(
 ) -> RouteResult<Json<GroupMappingPreviewOut>> {
     admin(&state, &auth, "group_mapping.update", None).await?;
     let rules = validate_rules(body.rules)?;
-    let actor_user_id = actor_user_id(&auth);
+    let actor_user_id = group_mapping::actor_user_id(&auth.caller);
     let preview = preview_rules(state.pool(), &rules, actor_user_id).await?;
     Ok(Json(preview))
 }
@@ -182,10 +191,4 @@ pub async fn save_group_mappings(
     )
     .await?;
     Ok(Json(saved))
-}
-
-fn actor_user_id(auth: &Auth) -> Option<i64> {
-    (auth.caller.kind == CallerKind::User)
-        .then_some(auth.caller.id)
-        .flatten()
 }

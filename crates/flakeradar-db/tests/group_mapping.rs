@@ -415,6 +415,27 @@ async fn a_save_previews_and_applies_access_for_each_change_class() {
     assert_eq!(detail["old"]["access_level"], "write");
     assert_eq!(detail["new"]["access_level"], "read");
     assert_eq!(detail["new"]["all_repos"], false);
+
+    for (user_id, old_level, new_level, label) in [
+        (gain, "read", "write", "gain"),
+        (change, "read", "write", "change"),
+        (less, "write", "read", "less access"),
+    ] {
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "audit_events WHERE action = 'user.update' AND target = '{user_id}' \
+                     AND detail->>'source' = 'group_mapping' \
+                     AND detail->'old'->>'access_level' = '{old_level}' \
+                     AND detail->'new'->>'access_level' = '{new_level}'"
+                )
+            )
+            .await,
+            1,
+            "{label} writes one user.update"
+        );
+    }
 }
 
 #[tokio::test]
@@ -708,14 +729,14 @@ async fn empty_rules_keep_users_and_report_unknown_and_admin_numbers() {
             change: 0,
             unknown_groups: 2,
             admins_local: 1,
-            admins_after: 2,
-            admins_unknown_groups: 1,
+            admins_after: 3,
+            admins_unknown_groups: 0,
             actor_loses_access: false,
         },
-        "local admin plus the active federated admin with known groups can sign in"
+        "with empty rules the unknown-groups admin signs in, so admins_after counts them"
     );
     assert_eq!(
-        preview.admins_after + preview.admins_unknown_groups + 1,
+        preview.admins_after + 1,
         4,
         "the disabled admin is not an admin who can sign in"
     );
@@ -1080,4 +1101,78 @@ async fn admin_changes_while_a_save_waits_on_a_row_are_not_overwritten() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_patch_racing_a_link_conversion_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO group_mappings \
+             (group_name, access_level, all_repos, created_at, updated_at) \
+             VALUES ('team', 'write', true, now(), now())",
+        )
+        .await
+        .expect("a rule exists");
+    let user = insert_user(&db, "u", true, "read", true, &[], false, Identity::None).await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {user} FOR UPDATE"
+        ))
+        .await
+        .expect("the conversion holds the row");
+    let connection = db.connection().clone();
+    let patch = tokio::spawn(async move {
+        flakeradar_db::auth::update_user(
+            &connection,
+            user,
+            &UserPatch {
+                access_level: Some(AccessLevel::Write),
+                all_repos: Some(true),
+                repos: None,
+            },
+            &Caller::cli(),
+            None,
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait(&db, "SELECT password_hash IS NOT NULL AS local FROM users").await;
+    holder
+        .execute_unprepared(&format!(
+            "UPDATE users SET password_hash = NULL, access_level = 'write', all_repos = false \
+             WHERE id = {user}"
+        ))
+        .await
+        .expect("the conversion clears the password");
+    holder
+        .execute_unprepared(&format!(
+            "INSERT INTO user_identities \
+             (user_id, issuer, subject, groups, created_at, updated_at) \
+             VALUES ({user}, 'https://issuer.example', 'u', '[\"team\"]'::jsonb, now(), now())"
+        ))
+        .await
+        .expect("the identity");
+    holder
+        .execute_unprepared(&format!(
+            "INSERT INTO user_repos (user_id, repo_name) VALUES ({user}, 'acme/x')"
+        ))
+        .await
+        .expect("the mapped Repo");
+    holder.commit().await.expect("the conversion commits");
+    let error = patch
+        .await
+        .expect("the task finishes")
+        .expect_err("the PATCH is refused under rules");
+    assert!(
+        matches!(error, AuthError::Conflict(ref message) if message == "This User's access is set by the Group mapping"),
+        "{error:?}"
+    );
+    assert_eq!(
+        user_access(&db, user).await,
+        ("write".to_owned(), false, vec!["acme/x".to_owned()]),
+        "the mapped access and Scope stay"
+    );
 }

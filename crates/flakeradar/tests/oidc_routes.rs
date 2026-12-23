@@ -22,7 +22,7 @@ use flakeradar_db::link;
 use flakeradar_test_support::{
     MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, Reply, SteppedClock, TestDb, send, settings,
 };
-use sea_orm::ConnectionTrait as _;
+use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -1736,6 +1736,73 @@ async fn provider_refusals_from_the_group_mapping_redirect_with_their_codes() {
     );
     assert_eq!(
         audit_count(&db, "login", "failed", Some("username_missing")).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_busy_mapping_lock_redirects_with_provider_busy_and_spends_the_state() {
+    let provider = MockProvider::start().await;
+    let (db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/account"}), None).await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock(726300004)")
+        .await
+        .expect("a save holds the exclusive mapping lock");
+
+    let refused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    holder.rollback().await.expect("the save releases the lock");
+    assert_eq!(refused.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        refused.header("location").as_deref(),
+        Some("/login?provider_error=provider_busy")
+    );
+    assert!(
+        !set_cookies(&refused)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session=")),
+        "no session cookie"
+    );
+    assert_eq!(audit_count(&db, "login", "ok", None).await, 0);
+    assert_eq!(audit_count(&db, "login", "failed", None).await, 0);
+    assert_eq!(audit_count(&db, "login", "denied", None).await, 0);
+    let sessions: i64 = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*)::bigint AS value FROM sessions".to_owned(),
+        ))
+        .await
+        .expect("count")
+        .expect("row")
+        .try_get("", "value")
+        .expect("a value");
+    assert_eq!(sessions, 0);
+
+    let again = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        again.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+    assert_eq!(
+        audit_count(&db, "login", "failed", Some("login_expired")).await,
         1
     );
 }

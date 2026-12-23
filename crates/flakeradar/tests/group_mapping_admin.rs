@@ -630,3 +630,80 @@ async fn a_federated_admin_can_remove_own_access_but_not_the_last_admin() {
         1
     );
 }
+
+#[tokio::test]
+async fn the_rule_limit_is_500_and_a_full_save_round_trips() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = flakeradar_test_support::app(&db, &[]);
+    let admin = sign_in(&db, AccessLevel::Admin, None);
+    let full: Vec<Value> = (0..500)
+        .map(|index| rule(&format!("g{index}"), "read", false, &["acme/x"]))
+        .collect();
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/group-mappings/preview",
+        &headers(&admin.cookie),
+        Some(preview_body(&json!(full))),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let preview = reply.json();
+    assert_eq!(preview["admins_after"], 1);
+    let reply = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/group-mappings",
+        &headers(&admin.cookie),
+        Some(json!({
+            "rules": full,
+            "expected": preview,
+            "expected_before": []
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(
+        reply
+            .json()
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(500)
+    );
+    assert_eq!(count(&db, "group_mappings").await, 500);
+    assert_eq!(count(&db, "group_mapping_repos").await, 500);
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/admin/group-mappings",
+        &headers(&admin.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply
+            .json()
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(500)
+    );
+
+    let over: Vec<Value> = (0..501)
+        .map(|index| rule(&format!("h{index}"), "read", true, &[]))
+        .collect();
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/group-mappings/preview",
+        &headers(&admin.cookie),
+        Some(preview_body(&json!(over))),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        reply.json()["detail"],
+        "at most 500 Group mapping rules are allowed"
+    );
+}

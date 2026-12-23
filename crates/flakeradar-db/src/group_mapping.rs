@@ -24,7 +24,9 @@ use crate::audit::{self, AuditRecord};
 use crate::auth::AuthError;
 use crate::error::DbError;
 use crate::oauth;
-use crate::sql::{bigint_array, get, one, optional_timestamp, rows, text_array};
+use crate::sql::{
+    bigint_array, get, groups_from_json, one, optional_timestamp, repos_from_json, rows, text_array,
+};
 
 /// Advisory-lock key that serializes Group mapping saves against logins.
 ///
@@ -112,6 +114,7 @@ pub async fn preview_rules(
         &plans,
         local_admins,
         actor_user_id,
+        rules.is_empty(),
     ))
 }
 
@@ -167,7 +170,13 @@ pub async fn replace_rules(
     let local_admins = count_active_local_admins(&transaction).await?;
     let plans = plan_users(&users, &rules);
     let actor_user_id = actor_user_id(actor);
-    let preview = preview_from_plans(&users, &plans, local_admins, actor_user_id);
+    let preview = preview_from_plans(
+        &users,
+        &plans,
+        local_admins,
+        actor_user_id,
+        rules.is_empty(),
+    );
     if preview != *expected {
         transaction.rollback().await?;
         return Err(AuthError::Conflict(
@@ -220,6 +229,12 @@ pub async fn replace_rules(
                         repo_users.push(user.id);
                         repo_names.extend(target.scope.repo_names());
                     }
+                    audits.push((
+                        user.id,
+                        &user.username,
+                        user.current.clone(),
+                        target.clone(),
+                    ));
                 }
             }
         }
@@ -267,10 +282,10 @@ pub async fn replace_rules(
             )
             .await?;
             let _ = oauth::end_grants_for(&transaction, &lost, now).await?;
-            for (user_id, username, old, new) in audits {
-                record_access_update(&transaction, user_id, username, &old, &new, actor, ip, now)
-                    .await?;
-            }
+        }
+        for (user_id, username, old, new) in audits {
+            record_access_update(&transaction, user_id, username, &old, &new, actor, ip, now)
+                .await?;
         }
     }
 
@@ -414,6 +429,7 @@ fn preview_from_plans(
     plans: &[Plan],
     local_admins: u64,
     actor_user_id: Option<i64>,
+    rules_empty: bool,
 ) -> GroupMappingPreviewOut {
     let mut preview = GroupMappingPreviewOut {
         gain: 0,
@@ -430,7 +446,11 @@ fn preview_from_plans(
             Plan::Unknown => {
                 preview.unknown_groups += 1;
                 if !user.disabled && user.current.access_level.is_admin() {
-                    preview.admins_unknown_groups += 1;
+                    if rules_empty {
+                        preview.admins_after += 1;
+                    } else {
+                        preview.admins_unknown_groups += 1;
+                    }
                 }
             }
             Plan::Unchanged => {
@@ -465,7 +485,9 @@ fn preview_from_plans(
     preview
 }
 
-fn actor_user_id(actor: &Caller) -> Option<i64> {
+/// The User id of a User Caller, or `None` for other Caller kinds.
+#[must_use]
+pub fn actor_user_id(actor: &Caller) -> Option<i64> {
     (actor.kind == CallerKind::User)
         .then_some(actor.id)
         .flatten()
@@ -476,53 +498,6 @@ fn rule_scope(access_level: AccessLevel, all_repos: bool, repos: Vec<String>) ->
         Scope::All
     } else {
         Scope::Repos(repos.into_iter().collect())
-    }
-}
-
-fn repos_from_json(value: &JsonValue) -> Result<Vec<String>, DbError> {
-    let JsonValue::Array(items) = value else {
-        return Err(DbError::UnusableStoredValue {
-            column: "repos",
-            what: "a JSON array of Repo names",
-            detail: format!("got {value}"),
-        });
-    };
-    let mut repos = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(name) = item.as_str() else {
-            return Err(DbError::UnusableStoredValue {
-                column: "repos",
-                what: "a JSON array of Repo names",
-                detail: format!("got {item}"),
-            });
-        };
-        repos.push(name.to_owned());
-    }
-    Ok(repos)
-}
-
-fn groups_from_json(value: Option<JsonValue>) -> Result<Groups, DbError> {
-    match value {
-        None | Some(JsonValue::Null) => Ok(Groups::Unknown),
-        Some(JsonValue::Array(items)) => {
-            let mut groups = Vec::with_capacity(items.len());
-            for item in items {
-                let Some(name) = item.as_str() else {
-                    return Err(DbError::UnusableStoredValue {
-                        column: "groups",
-                        what: "a JSON array of strings",
-                        detail: format!("got {item}"),
-                    });
-                };
-                groups.push(name.to_owned());
-            }
-            Ok(Groups::Known(groups))
-        }
-        Some(other) => Err(DbError::UnusableStoredValue {
-            column: "groups",
-            what: "a JSON array of strings",
-            detail: format!("got {other}"),
-        }),
     }
 }
 
@@ -570,34 +545,46 @@ async fn write_rules(
     now: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
     exec(db, "DELETE FROM group_mappings", Vec::new()).await?;
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mappings: Vec<JsonValue> = rules
+        .iter()
+        .map(|rule| {
+            json!({
+                "group_name": rule.group,
+                "access_level": rule.access_level.as_str(),
+                "all_repos": rule.scope.is_all(),
+            })
+        })
+        .collect();
+    exec(
+        db,
+        "INSERT INTO group_mappings (group_name, access_level, all_repos, created_at, updated_at) \
+         SELECT r.group_name, r.access_level, r.all_repos, $1, $1 \
+           FROM jsonb_to_recordset($2::jsonb) \
+             AS r(group_name text, access_level text, all_repos boolean)",
+        vec![Value::from(now), Value::from(JsonValue::Array(mappings))],
+    )
+    .await?;
+    let mut repo_rows: Vec<JsonValue> = Vec::new();
     for rule in rules {
-        let row = one(
-            db,
-            "INSERT INTO group_mappings \
-             (group_name, access_level, all_repos, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $4) RETURNING id",
-            vec![
-                Value::from(rule.group.clone()),
-                Value::from(rule.access_level.as_str().to_owned()),
-                Value::from(rule.scope.is_all()),
-                Value::from(now),
-            ],
-        )
-        .await?
-        .ok_or_else(|| {
-            DbError::Database(sea_orm::DbErr::RecordNotFound(
-                "the inserted Group mapping answered no id".to_owned(),
-            ))
-        })?;
-        let mapping_id: i64 = get(&row, "id")?;
+        let group = rule.group.clone();
         for repo in rule.scope.repo_names() {
-            exec(
-                db,
-                "INSERT INTO group_mapping_repos (mapping_id, repo_name) VALUES ($1, $2)",
-                vec![Value::from(mapping_id), Value::from(repo)],
-            )
-            .await?;
+            repo_rows.push(json!({ "group_name": group, "repo_name": repo }));
         }
+    }
+    if !repo_rows.is_empty() {
+        exec(
+            db,
+            "INSERT INTO group_mapping_repos (mapping_id, repo_name) \
+             SELECT m.id, r.repo_name \
+               FROM jsonb_to_recordset($1::jsonb) \
+                 AS r(group_name text, repo_name text) \
+               JOIN group_mappings m ON m.group_name = r.group_name",
+            vec![Value::from(JsonValue::Array(repo_rows))],
+        )
+        .await?;
     }
     Ok(())
 }
@@ -718,6 +705,9 @@ pub(crate) async fn apply_no_access(
     now: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
     let placeholder = no_access_placeholder();
+    if *old == placeholder {
+        return end_no_access_connections(db, user_id, now).await;
+    }
     let _ = exec(
         db,
         "UPDATE users SET access_level = $2, all_repos = $3 WHERE id = $1",
@@ -734,6 +724,16 @@ pub(crate) async fn apply_no_access(
         vec![Value::from(user_id)],
     )
     .await?;
+    end_no_access_connections(db, user_id, now).await?;
+    record_access_update(db, user_id, username, old, &placeholder, actor, ip, now).await?;
+    Ok(())
+}
+
+async fn end_no_access_connections(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
     let _ = exec(
         db,
         "DELETE FROM sessions WHERE user_id = $1",
@@ -741,6 +741,5 @@ pub(crate) async fn apply_no_access(
     )
     .await?;
     let _ = oauth::end_grants_for(db, &[user_id], now).await?;
-    record_access_update(db, user_id, username, old, &placeholder, actor, ip, now).await?;
     Ok(())
 }

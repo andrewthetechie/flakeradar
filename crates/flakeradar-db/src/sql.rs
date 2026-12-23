@@ -17,9 +17,11 @@
 // Rust guideline compliant 2026-07-21
 
 use chrono::{DateTime, FixedOffset, Utc};
+use flakeradar_core::federated::Groups;
 use flakeradar_core::model::ExecutionStatus;
 use flakeradar_core::types::{CiRunId, Fingerprint, Score};
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, QueryResult, Statement, TryGetable, Value};
+use serde_json::Value as JsonValue;
 
 use crate::error::DbError;
 
@@ -184,6 +186,65 @@ pub fn text_array(names: &[String]) -> Value {
         sea_orm::sea_query::ArrayType::String,
         Some(Box::new(names.iter().cloned().map(Value::from).collect())),
     )
+}
+
+/// Reads a stored JSON array of Repo names.
+///
+/// # Errors
+///
+/// Returns [`DbError::UnusableStoredValue`] when the value is not an array of
+/// strings.
+pub(crate) fn repos_from_json(value: &JsonValue) -> Result<Vec<String>, DbError> {
+    let JsonValue::Array(items) = value else {
+        return Err(DbError::UnusableStoredValue {
+            column: "repos",
+            what: "a JSON array of Repo names",
+            detail: format!("got {value}"),
+        });
+    };
+    let mut repos = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(DbError::UnusableStoredValue {
+                column: "repos",
+                what: "a JSON array of Repo names",
+                detail: format!("got {item}"),
+            });
+        };
+        repos.push(name.to_owned());
+    }
+    Ok(repos)
+}
+
+/// Reads stored provider groups, where `None` means unknown.
+///
+/// # Errors
+///
+/// Returns [`DbError::UnusableStoredValue`] when the value is not an array of
+/// strings.
+pub(crate) fn groups_from_json(value: Option<JsonValue>) -> Result<Groups, DbError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(Groups::Unknown),
+        Some(JsonValue::Array(items)) => {
+            let mut groups = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(DbError::UnusableStoredValue {
+                        column: "groups",
+                        what: "a JSON array of strings",
+                        detail: format!("got {item}"),
+                    });
+                };
+                groups.push(name.to_owned());
+            }
+            Ok(Groups::Known(groups))
+        }
+        Some(other) => Err(DbError::UnusableStoredValue {
+            column: "groups",
+            what: "a JSON array of strings",
+            detail: format!("got {other}"),
+        }),
+    }
 }
 
 /// The `$n` placeholders from `start`, one per bind: `$3, $4, $5`.

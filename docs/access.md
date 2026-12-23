@@ -167,6 +167,10 @@ Open `/admin/group-mappings` to map provider groups to an Access level and a Sco
 
 Each rule holds one provider group name, an Access level (`read`, `write`, or `admin`), and a Scope. The group name is exact and case-sensitive. An admin rule always covers all Repos. Leading and trailing whitespace, empty names, control characters, names longer than 255 characters, and duplicate group names answer `422`. Repo names use the `owner/name` form, and `all_repos: true` with a non-empty Repo list answers `422`.
 
+A rule with `read`, `all_repos: false` and an empty Repo list is valid. It lets matching Users sign in with access to no Repo. The page labels it `sign-in only, no Repo`.
+
+A provider login waits up to 10 seconds for a Group mapping save to release the mapping lock. When the wait ends, it redirects to `/login?provider_error=provider_busy`. The redirect writes no Audit entry. Set any reverse proxy upstream timeout above 10 seconds, or the proxy answers `504` before that redirect.
+
 While at least one rule exists, the Group mapping alone sets the Access level and Scope of Federated Users. The Users page shows those fields as read-only with the hint `Set by Group mapping`. Local Users stay editable. An admin who creates a Federated User under rules gets a placeholder User at `read` with no Repo until the first provider login. With no rules, an admin sets the Access level and Scope by hand.
 
 When several rules match the provider groups, only the rules at the highest Access level count. Their Scopes combine. For example, `write` on X and `read` on all Repos give `write` on X only. `write` on X and `write` on Y give `write` on X and Y. `admin` and `read` on X give `admin` on all Repos.
