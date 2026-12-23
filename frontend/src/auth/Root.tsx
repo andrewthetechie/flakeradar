@@ -147,7 +147,11 @@ export default function Root() {
   // A non-admin on an admin path sees the dashboard: the pages below render
   // only for admins, and the URL needs no rewriting to enforce that.
   if (location.path.startsWith("/admin/") && me.access_level !== "admin") {
-    return <DashboardFrame me={me} auth={auth} />;
+    return (
+      <AuthContext.Provider value={auth}>
+        <DashboardFrame me={me} auth={auth} />
+      </AuthContext.Provider>
+    );
   }
 
   const page = (() => {

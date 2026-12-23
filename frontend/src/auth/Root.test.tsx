@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Root from "./Root";
 import { returnTargetFrom } from "./routes";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
+import { aTest } from "../test/fixtures";
 
 /** The file's waitFor with a roomy ceiling: the full suite runs 48 jsdom
  *  environments in parallel, and the 1s default has flaked under that load. */
@@ -204,6 +205,50 @@ describe("the shell", () => {
     stubAuthFetch([...stubSignedIn(aMe({ access_level: "write" }))]);
     render(<Root />);
     await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
+  });
+
+  it("a read-only User on an admin path gets the dashboard with the shell's context", async () => {
+    at("/admin/users");
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () => jsonResponse(200, anAuthState({ user: aMe({ access_level: "read" }) })),
+      ],
+      ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/summary", () => jsonResponse(200, emptySummary())],
+      [
+        "/api/tests",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aTest({
+                id: 1,
+                repo: "demo/shop",
+                project: "default",
+                fingerprint: "f",
+                classname: "c",
+                name: "renders",
+                tier: "flaky",
+                last_status: "failed",
+              }),
+            ],
+            total: 1,
+            page: 1,
+            page_size: 50,
+          }),
+      ],
+      ["/api/reports/summary", () => jsonResponse(200, { pending: 0, failed: 0 })],
+      ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
+      ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ]);
+    render(<Root />);
+    await wait(() =>
+      expect(screen.getByRole("heading", { name: "Flakiness leaderboard" })).toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: "ada" })).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "Quarantine" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Quarantine/ })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
   });
 

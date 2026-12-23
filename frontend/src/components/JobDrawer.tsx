@@ -31,7 +31,7 @@ export function JobDrawer({
   onOpenJob,
   onOpenCiRun,
   onAcknowledge,
-  canWrite = true,
+  canWrite = false,
 }: {
   jobId: number;
   history: JobHistory | null;
@@ -41,8 +41,8 @@ export function JobDrawer({
   onOpenCiRun: (repo: string, ciRun: string, attempt: number | null) => void;
   onAcknowledge: (job: Job) => void;
   /** False for a read-only User: the Acknowledge button is hidden (issue 430,
-   *  story 27). Only the dashboard passes this; the default keeps today's
-   *  controls for a bare test render. */
+   *  story 27). The default is false, so a render without the dashboard shows
+   *  no write controls. */
   canWrite?: boolean;
 }) {
   const loaded = history != null && history.job.id === jobId;

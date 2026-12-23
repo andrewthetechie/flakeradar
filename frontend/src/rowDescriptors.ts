@@ -288,7 +288,7 @@ export interface RowDrawerSlotOptions<K extends string> {
   onErrorChange?: (message: string | null) => void;
   handlers: DrawerHandlers;
   /** False for a read-only User: the drawers hide quarantine, acknowledge and
-   *  issue controls. */
+   *  issue controls. The default is false. */
   canWrite?: boolean;
 }
 
@@ -313,7 +313,7 @@ export function useRowDrawerSlot<K extends string = RowKind>(
     registry,
     onErrorChange,
     handlers,
-    canWrite = true,
+    canWrite = false,
   } = options;
   // The declaration this view displays, and the row it displays. Both are
   // derived from the view on every render, exactly as the two option pairs this

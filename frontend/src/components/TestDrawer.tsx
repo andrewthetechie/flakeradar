@@ -16,7 +16,7 @@ export function TestDrawer({
   onToggleAcknowledge,
   onOpenJob,
   onOpenCiRun,
-  canWrite = true,
+  canWrite = false,
 }: {
   testId: number;
   history: History | null;
@@ -26,8 +26,8 @@ export function TestDrawer({
   onOpenJob: (jobId: number) => void;
   onOpenCiRun: (repo: string, ciRun: string, attempt: number | null) => void;
   /** False for a read-only User: the Quarantine and Acknowledge buttons are
-   *  hidden, not disabled (issue 430, story 27). Only the dashboard passes
-   *  this; the default keeps today's controls for a bare test render. */
+   *  hidden, not disabled (issue 430, story 27). The default is false, so a
+   *  render without the dashboard shows no write controls. */
   canWrite?: boolean;
 }) {
   const loaded = history != null && history.test.id === testId;

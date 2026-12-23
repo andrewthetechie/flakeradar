@@ -5,6 +5,25 @@ import type { History, Job, JobHistory, TestCase, TestPage } from "./api";
 import { aJob, aTest } from "./test/fixtures";
 import { version } from "../package.json";
 import App from "./App";
+import { AuthContext, type AuthInfo } from "./auth/AuthContext";
+import { aMe } from "./test/authStub";
+
+const writeAuth: AuthInfo = {
+  me: aMe({ access_level: "write" }),
+  totpAvailable: true,
+  captchaAvailable: true,
+  warnings: [],
+  refresh: vi.fn(async () => {}),
+  signOut: vi.fn(async () => {}),
+};
+
+function renderApp() {
+  return render(
+    <AuthContext.Provider value={writeAuth}>
+      <App />
+    </AuthContext.Provider>,
+  );
+}
 
 /** A Tests leaderboard row with an explicit id and name, so assertions stay independent. */
 function testRow(id: number, name: string): TestCase {
@@ -284,7 +303,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?repo=a%2Fone");
-    render(<App />);
+    renderApp();
 
     // Browser Forward to another repo while the first request is still in flight.
     act(() => {
@@ -328,7 +347,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs");
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("e2e")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "jobs" })).toHaveAttribute("aria-pressed", "true");
     // The Jobs view gets its own search box, wired to the same q.
@@ -392,7 +411,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
 
     expect(await screen.findByText("passed on retry")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "login_page" })).toBeInTheDocument();
@@ -420,7 +439,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
 
     expect(
       await screen.findByText(/Could not reach the FlakeRadar API \(.*\/api\/ci-runs\/.*-> 500/),
@@ -439,7 +458,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 1, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99&attempt=3");
-    render(<App />);
+    renderApp();
 
     // The arm renders, naming the attempt the URL carries.
     expect(await screen.findByText(/has no reports for this CI run/)).toBeInTheDocument();
@@ -470,7 +489,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
     expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
 
@@ -505,7 +524,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     // The first load answered, so the rows are on screen and nothing is failing
@@ -552,7 +571,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
     expect(screen.getByRole("button", { name: "test_login" })).toBeInTheDocument();
 
@@ -586,7 +605,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=ci-run");
-    render(<App />);
+    renderApp();
 
     expect(await screen.findByText(/No CI run selected/)).toBeInTheDocument();
     // The hint names the exact query the developer must add.
@@ -601,7 +620,7 @@ describe("App", () => {
     vi.useFakeTimers();
     const urls = stubCiRunLoad({ pending: 2, processed: 1, failed: 0 });
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     // Only the App's bundle load reads the repos list, so it counts the App's
@@ -619,7 +638,7 @@ describe("App", () => {
     vi.useFakeTimers();
     const urls = stubCiRunLoad({ pending: 0, processed: 2, failed: 0 });
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
@@ -636,7 +655,7 @@ describe("App", () => {
     vi.useFakeTimers();
     const urls = stubCiRunLoad({ pending: 1, processed: 1, failed: 0 });
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
@@ -657,7 +676,7 @@ describe("App", () => {
     vi.useFakeTimers();
     const urls = stubCiRunLoad({ pending: 2, processed: 1, failed: 0 });
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     // Forward to the leaderboard, where the CI run answer stays in App state.
@@ -699,7 +718,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await act(async () => {});
     const appReads = () => urls.filter((u) => u.startsWith("/api/repos")).length;
     expect(appReads()).toBe(1);
@@ -761,7 +780,7 @@ describe("App", () => {
         });
       }),
     );
-    render(<App />);
+    renderApp();
     // With no repo selected there is nothing to open a run for.
     expect(screen.queryByLabelText("Open CI run")).toBeNull();
 
@@ -843,7 +862,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs&repo=x%2Fy&job=3");
-    render(<App />);
+    renderApp();
 
     await userEvent.click(await screen.findByRole("button", { name: "run 4242" }));
 
@@ -887,7 +906,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs&repo=x%2Fy&job=3");
-    render(<App />);
+    renderApp();
 
     // The history answer is held back until the leaderboard has painted, so
     // the refresh's setError(null) cannot wipe the banner the drawer raises.
@@ -930,7 +949,7 @@ describe("App", () => {
 
   it("surfaces a non-Error rejection from a Job drawer history as text", async () => {
     const { fail } = stubJobHistoryRejection();
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("e2e")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
@@ -956,7 +975,7 @@ describe("App", () => {
         return json(testsSummary);
       }),
     );
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByText("login"));
     await act(async () => {});
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -993,7 +1012,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs&pipeline=nightly.yml&issue=none");
-    render(<App />);
+    renderApp();
 
     expect(await screen.findByText("No jobs match.")).toBeInTheDocument();
     const jobsUrl = urls.filter((u) => u.startsWith("/api/jobs?")).at(-1);
@@ -1041,7 +1060,7 @@ describe("App", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs&q=e2e");
-    render(<App />);
+    renderApp();
 
     expect(await screen.findByText("No jobs match.")).toBeInTheDocument();
     expect(urls.filter((u) => u.startsWith("/api/jobs?")).at(-1)).toContain("q=e2e");
@@ -1058,7 +1077,7 @@ describe("App", () => {
     // Only `acknowledged` narrows here: `stable=1` is the excluded Show stable
     // toggle, so the empty state must come from the filter, not the stable value.
     window.history.replaceState(null, "", "/?stable=1&acknowledged=1");
-    render(<App />);
+    renderApp();
 
     expect(await screen.findByText("No tests match.")).toBeInTheDocument();
     expect(screen.queryByText(/No test data yet/)).toBeNull();
@@ -1088,7 +1107,7 @@ describe("App", () => {
         });
       }),
     );
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     const search = (url: string) => new URL(url, "http://localhost").searchParams.get("q");
@@ -1139,7 +1158,7 @@ describe("App", () => {
         });
       }),
     );
-    render(<App />);
+    renderApp();
     await act(async () => {});
     const testsUrl = () => urls.filter((u) => u.startsWith("/api/tests")).at(-1) ?? "";
     const param = (url: string, name: string) =>
@@ -1185,7 +1204,7 @@ describe("App", () => {
         return json(testsSummary);
       }),
     );
-    render(<App />);
+    renderApp();
     await act(async () => {});
     const lastUrl = (prefix: string) => urls.filter((u) => u.startsWith(prefix)).at(-1) ?? "";
     const param = (url: string, name: string) =>
@@ -1252,7 +1271,7 @@ describe("App", () => {
         });
       }),
     );
-    render(<App />);
+    renderApp();
     await act(async () => {});
     const lastUrl = (prefix: string) => urls.filter((u) => u.startsWith(prefix)).at(-1) ?? "";
     const param = (url: string, name: string) =>
@@ -1397,7 +1416,7 @@ describe("App", () => {
   // like the quarantine cases in App.refresh.test.tsx.
   it("the leaderboard Quarantine button opens the Quarantine dialog", async () => {
     stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Quarantine" }));
@@ -1406,7 +1425,7 @@ describe("App", () => {
 
   it("the drawer Quarantine button opens the Quarantine dialog", async () => {
     stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
 
@@ -1416,7 +1435,7 @@ describe("App", () => {
 
   it("un-quarantines with one click, posting the api's reset body", async () => {
     const { posts } = stubTests(true);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Un-quarantine" }));
@@ -1428,7 +1447,7 @@ describe("App", () => {
 
   it("a confirmed quarantine posts the reason and expiry the dialog collected", async () => {
     const { posts } = stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Quarantine" }));
@@ -1449,7 +1468,7 @@ describe("App", () => {
 
   it("reloads the Test drawer after quarantining, so it shows the new state", async () => {
     const { posts, histories, lists } = stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
     const historiesBefore = histories();
@@ -1480,7 +1499,7 @@ describe("App", () => {
 
   it("reloads the Test drawer after un-quarantining, clearing the lines it showed", async () => {
     const { posts, histories, lists } = stubTests(true);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
     const historiesBefore = histories();
@@ -1514,7 +1533,7 @@ describe("App", () => {
 
   it("the drawer Acknowledge button opens the Acknowledge dialog", async () => {
     stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
 
@@ -1524,7 +1543,7 @@ describe("App", () => {
 
   it("clears an acknowledgement with one click, posting the api's reset body", async () => {
     const { acks } = stubTests(false, "2999-01-01T00:00:00Z");
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
 
@@ -1537,7 +1556,7 @@ describe("App", () => {
 
   it("reloads the Test drawer after clearing an acknowledgement", async () => {
     const { acks, histories, lists } = stubTests(false, "2999-01-01T00:00:00Z");
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
     const historiesBefore = histories();
@@ -1562,7 +1581,7 @@ describe("App", () => {
 
   it("a confirmed Test acknowledgement posts the reason and duration the dialog collected", async () => {
     const { acks } = stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
 
@@ -1580,7 +1599,7 @@ describe("App", () => {
 
   it("reloads the Test drawer after acknowledging, so it shows the new state", async () => {
     const { acks, histories, lists } = stubTests(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
     const historiesBefore = histories();
@@ -1608,7 +1627,7 @@ describe("App", () => {
 
   it("a drawer closed while its mutation is in flight updates only the list", async () => {
     const { acks, histories, lists, finishPost } = stubSlowTestAcknowledgePost();
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
     const historiesBefore = histories();
@@ -1692,7 +1711,7 @@ describe("App", () => {
 
   it("closes the Test acknowledge dialog and shows the banner when the POST fails", async () => {
     stubFailingTestAcknowledgePost();
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
     const drawer = await openDrawer();
 
@@ -1764,7 +1783,7 @@ describe("App", () => {
       acknowledge_reason: null,
     });
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
     const drawer = await screen.findByRole("dialog", { name: "Job detail" });
     await within(drawer).findByRole("button", { name: "Acknowledge" });
     const historiesBefore = histories();
@@ -1839,7 +1858,7 @@ describe("App", () => {
   /** Opens Job 3's drawer on the Jobs view, like the leaderboard would. */
   async function openJobDrawer() {
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
     return await screen.findByRole("dialog", { name: "Job detail" });
   }
 
@@ -1853,7 +1872,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByText("login"));
     await act(async () => {});
 
@@ -1872,7 +1891,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByText("login"));
     await act(async () => {});
     expect(screen.getByRole("dialog", { name: "Test detail" })).toBeInTheDocument();
@@ -1892,7 +1911,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=jobs");
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByText("e2e"));
     await act(async () => {});
 
@@ -1910,7 +1929,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
     expect(await screen.findByRole("dialog", { name: "Job detail" })).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "Escape" });
@@ -1938,7 +1957,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByText("login"));
     await act(async () => {});
     await userEvent.click(
@@ -1963,7 +1982,7 @@ describe("App", () => {
       ["/api/summary", () => json(testsSummary)],
     ]);
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
     expect(await screen.findByRole("dialog", { name: "Job detail" })).toBeInTheDocument();
     await userEvent.click(
       await screen.findByRole("button", { name: "backend · test_login (failed)" }),
@@ -2007,7 +2026,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
     expect(await screen.findByRole("dialog", { name: "Job detail" })).toBeInTheDocument();
     await userEvent.click(
       await screen.findByRole("button", { name: ".github/workflows/ci.yml · test (ubuntu)" }),
@@ -2025,7 +2044,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     await userEvent.selectOptions(screen.getByLabelText("Repo"), "a/b");
@@ -2042,7 +2061,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await act(async () => {});
     const last = (prefix: string) => urls.filter((u) => u.startsWith(prefix)).at(-1) ?? "";
     const param = (url: string, name: string) =>
@@ -2073,7 +2092,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await act(async () => {});
     const param = (prefix: string, name: string) =>
       new URL(
@@ -2108,7 +2127,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     await act(async () => {});
 
     await userEvent.click(screen.getByRole("button", { name: /Next/ }));
@@ -2125,7 +2144,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     expect(await screen.findByRole("button", { name: "test_login" })).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("Attempt"), { target: { value: "3" } });
@@ -2143,7 +2162,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await screen.findByRole("button", { name: "test_login" });
     const first = urls.filter((u) => u.startsWith("/api/ci-runs/")).at(-1) ?? "";
     expect(first.startsWith("/api/ci-runs/99/failures?")).toBe(true);
@@ -2170,7 +2189,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99&attempt=3");
-    render(<App />);
+    renderApp();
     await screen.findByRole("button", { name: "test_login" });
     expect(screen.getByLabelText("Attempt")).toHaveValue(3);
 
@@ -2193,7 +2212,7 @@ describe("App", () => {
       ["/api/summary", () => json(testsSummary)],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByRole("button", { name: "test_login" }));
     await act(async () => {});
 
@@ -2212,7 +2231,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
     ]);
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
     await userEvent.click(await screen.findByRole("button", { name: /test \(ubuntu\)/ }));
     await act(async () => {});
 
@@ -2229,7 +2248,7 @@ describe("App", () => {
       ["/api/summary", () => json(testsSummary)],
     ]);
     window.history.replaceState(null, "", "/?repo=a%2Fb");
-    render(<App />);
+    renderApp();
 
     const input = await screen.findByLabelText("Open CI run");
     fireEvent.change(input, { target: { value: "   " } });
@@ -2245,7 +2264,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     // The footer must not show a partial ingest command: a copy that omits
@@ -2266,7 +2285,7 @@ describe("App", () => {
       ["/api/reports/summary", () => json({ pending: 0, failed: 0 })],
       ["/api/summary", () => json(testsSummary)],
     ]);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     // The version comes from package.json, not a literal: a release bump must

@@ -26,7 +26,7 @@ export function Leaderboard({
   selectedId,
   onSelect,
   onToggleQuarantine,
-  canWrite = true,
+  canWrite = false,
 }: {
   tests: TestCase[];
   scope: Scope;
@@ -38,8 +38,8 @@ export function Leaderboard({
   onSelect: (id: number) => void;
   onToggleQuarantine: (t: TestCase) => void;
   /** False for a read-only User: the Quarantine column and its buttons are
-   *  hidden, not disabled (issue 430, story 27). Only the dashboard passes
-   *  this; the default keeps today's controls for a bare test render. */
+   *  hidden, not disabled (issue 430, story 27). The default is false, so a
+   *  render without the dashboard shows no write controls. */
   canWrite?: boolean;
 }) {
   if (tests.length === 0) {

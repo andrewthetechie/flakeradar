@@ -984,10 +984,17 @@ test.describe("auth: what the signed-in user sees", () => {
     await page.keyboard.press("Escape");
     await shot(page, "10-readonly-dashboard");
 
-    // And /admin/users renders the dashboard instead of the Users page.
-    await page.goto("/admin/users");
-    await expect(page.getByRole("heading", { name: "Users" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+    // Each admin path renders the dashboard with the user menu and no write controls.
+    for (const path of ["/admin/users", "/admin/tokens", "/admin/audit"]) {
+      await page.goto(path);
+      await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
+      await expect(page.getByRole("heading", { name: /Users|API tokens|Audit log/ })).toHaveCount(
+        0,
+      );
+      await expect(page.getByRole("columnheader", { name: "Quarantine" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /Quarantine/ })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /viewer/ })).toBeVisible();
+    }
     mocks.assertNoUnmocked();
   });
 
