@@ -616,6 +616,41 @@ async fn a_slice_that_spends_its_budget_continues_at_once_until_the_pass_ends() 
 }
 
 #[tokio::test]
+async fn a_tiny_budget_still_checks_one_row_per_slice() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test_in(&db, "acme/app", "p1", "t1").await;
+    let second = flaky_test_in(&db, "acme/app", "p2", "t2").await;
+    stamp_link(&db, EntityKind::Test, first, stamp().number(11)).await;
+    stamp_link(&db, EntityKind::Test, second, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
+        .mount(&server)
+        .await;
+    let monotonic: flakeradar_db::clock::SharedMonotonic =
+        Arc::new(ScriptedMonotonic::new([0.0, 20.0]));
+    let (_, logged) = CapturedLog::during_call(sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[("FLAKERADAR_SYNC_BUDGET_SECONDS", "20")]),
+        &api(&server),
+        &system_clock(),
+        &monotonic,
+        &unstopped(),
+    ))
+    .await;
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/11", "/repos/acme/app/issues/12"],
+        "each slice checks at least one row"
+    );
+    let spent = lines_with(&logged, "budget");
+    assert!(
+        spent.iter().all(|line| !line.contains("checked=0")),
+        "no slice stops before checking a row: {logged}"
+    );
+}
+
+#[tokio::test]
 async fn a_thousand_links_are_all_checked_in_one_hourly_pass() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;

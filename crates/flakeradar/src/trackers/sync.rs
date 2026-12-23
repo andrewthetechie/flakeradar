@@ -200,7 +200,7 @@ async fn slice_tracker(
             state.done = true;
             break;
         }
-        if monotonic.now() - started >= budget {
+        if checked_in_slice > 0 && monotonic.now() - started >= budget {
             let left = state.rows.len() - state.next;
             tracing::info!(
                 name: "tracker.sync.budget_spent",
