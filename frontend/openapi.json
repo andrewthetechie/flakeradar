@@ -560,23 +560,15 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Job is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url, when the Pipeline is on GitHub.",
-            "type": [
-              "string",
-              "null"
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Job carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "job_id": {
@@ -620,8 +612,7 @@
           "tier",
           "flakiness_score",
           "confirmed_flake_count",
-          "clean_streak",
-          "github_issue_closed"
+          "clean_streak"
         ],
         "type": "object"
       },
@@ -744,28 +735,20 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Test is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "infra_suspect": {
             "description": "Whether the Run this failure came from is suspected infrastructure, and so left out of scoring (ADR 0013).",
             "type": "boolean"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Test carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "message": {
             "description": "The last failing Execution's message, first 1024 characters.",
@@ -828,7 +811,6 @@
           "fail_streak",
           "broken",
           "quarantined",
-          "github_issue_closed",
           "new"
         ],
         "type": "object"
@@ -1167,6 +1149,48 @@
         ],
         "type": "object"
       },
+      "IssueOut": {
+        "description": "The issue object every Test and Job answer carries for its Issue link.",
+        "properties": {
+          "key": {
+            "description": "The issue's display key within its Tracker.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/IssueState",
+            "description": "The link's state: open, declined or moved."
+          },
+          "tracker": {
+            "description": "The Tracker's name.",
+            "type": "string"
+          },
+          "tracker_kind": {
+            "$ref": "#/components/schemas/TrackerKind",
+            "description": "The Tracker's kind."
+          },
+          "url": {
+            "description": "The issue's URL.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tracker",
+          "tracker_kind",
+          "key",
+          "url",
+          "state"
+        ],
+        "type": "object"
+      },
+      "IssueState": {
+        "description": "The state an active Issue link reports; a remembered close is not a link.",
+        "enum": [
+          "open",
+          "declined",
+          "moved"
+        ],
+        "type": "string"
+      },
       "JobExecutionOut": {
         "description": "One Job execution in a Job's history.",
         "properties": {
@@ -1354,25 +1378,6 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Job is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url, when the Pipeline is on GitHub.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "id": {
             "description": "The Job's id.",
             "format": "int64",
@@ -1387,6 +1392,17 @@
             "description": "How many CI runs the Job failed in within the impact window.",
             "format": "int64",
             "type": "integer"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Job carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_seen_at": {
             "description": "When the Job last ran.",
@@ -1451,7 +1467,6 @@
           "last_status",
           "last_seen_at",
           "summary",
-          "github_issue_closed",
           "impacted_runs",
           "impacted_branches",
           "time_lost_seconds"
@@ -1911,11 +1926,10 @@
             "$ref": "#/components/schemas/DeletedCountsOut",
             "description": "How much went with it."
           },
-          "github_issue_numbers": {
-            "description": "Every GitHub issue number the removed Tests stored.",
+          "issue_keys": {
+            "description": "Every Issue link key the removed Tests stored.",
             "items": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             },
             "type": "array"
           },
@@ -1932,7 +1946,7 @@
           "repo",
           "project",
           "deleted",
-          "github_issue_numbers"
+          "issue_keys"
         ],
         "type": "object"
       },
@@ -2101,11 +2115,10 @@
             "$ref": "#/components/schemas/DeletedCountsOut",
             "description": "How much went with it."
           },
-          "github_issue_numbers": {
-            "description": "Every GitHub issue number the removed rows stored.",
+          "issue_keys": {
+            "description": "Every Issue link key the removed rows stored.",
             "items": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             },
             "type": "array"
           },
@@ -2117,7 +2130,7 @@
         "required": [
           "repo",
           "deleted",
-          "github_issue_numbers"
+          "issue_keys"
         ],
         "type": "object"
       },
@@ -2614,25 +2627,6 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Test is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "id": {
             "description": "The Test's id.",
             "format": "int64",
@@ -2647,6 +2641,17 @@
             "description": "How many CI runs the Test failed in within the impact window.",
             "format": "int64",
             "type": "integer"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Test carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_seen_at": {
             "description": "When the Test last ran.",
@@ -2750,7 +2755,6 @@
           "last_status",
           "last_seen_at",
           "quarantined",
-          "github_issue_closed",
           "first_seen_at",
           "new",
           "impacted_runs",
@@ -2834,6 +2838,16 @@
           "qr_svg"
         ],
         "type": "object"
+      },
+      "TrackerKind": {
+        "description": "The type of system a Tracker connects to.",
+        "enum": [
+          "github",
+          "gitlab",
+          "forgejo",
+          "plugin"
+        ],
+        "type": "string"
       },
       "Trend": {
         "description": "The direction a score moved over the last [`TREND_DAYS`](crate::helpers::TREND_DAYS) days.",
