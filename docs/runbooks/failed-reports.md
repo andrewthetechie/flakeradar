@@ -27,12 +27,13 @@ Read the `detail` field of the answer.
 
 | Status and `detail` | Fix |
 |---|---|
-| `401` | The token is missing, wrong, expired or revoked. [Create or rotate a token](../access.md#api-tokens). |
+| `401`, `Authentication required` | The token is missing, wrong, expired or revoked. [Create or rotate a token](../access.md#api-tokens). |
 | `403`, `This credential does not cover that Repo.` | Add the Repo to the token's Scope, or use the token for that Repo. |
-| `403`, another text | The token has `read` access. Use a `write` token. |
+| `403`, `Forbidden` | The token has `read` access. Use a `write` token. |
 | `400`, `Empty report body` | The CI step sent no file. Check the path of the JUnit XML. |
 | `413`, `Report exceeds 20 MB limit` | Split the test run, or remove captured output from the XML. |
-| `422` | A field of the request is wrong. `detail` names it. See [Ingest](../api.md#ingest). |
+| `422`, `Not a valid JUnit XML report` | The file is not JUnit XML, or it is cut off. Correct the file that your test runner writes. |
+| `422`, a list of fields | A query parameter is missing or wrong. `loc` names it. See [Ingest](../api.md#ingest). |
 
 After you fix the cause, run the CI job again. The server has no copy of a
 refused report.
@@ -41,7 +42,6 @@ refused report.
 
 | `error` starts with | Cause | Fix |
 |---|---|---|
-| `ParseError` | The file is not JUnit XML. | Correct the file in CI, delete the failed report, and upload again. |
 | `OperationalError` | A temporary database error. FlakeRadar already tried again. | Repair the database, then retry. |
 | `DBAPIError` or `DataError` | The database refused a value. | Read the server log. Retry after an upgrade or a correction, or delete the report. |
 

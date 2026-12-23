@@ -12,9 +12,17 @@ docker compose ps
 docker compose logs --tail 20 flakeradar
 ```
 
-The server writes one `ERROR` line with `flakeradar exited with a failure`. The
-text after `error=` names the cause. For a binary, run it in a terminal to see
-the same line.
+The server writes an `ERROR` line with `flakeradar exited with a failure`. The
+lines after `Caused by:` give the cause:
+
+```text
+ERROR flakeradar: flakeradar exited with a failure error=reading the settings
+
+Caused by:
+    FLAKERADAR_SCORE_WINDOW: expected 1 or more, got '0'
+```
+
+For a release binary, run it in a terminal to see the same lines.
 
 ## Fix
 
@@ -24,13 +32,13 @@ Find your message. Each variable is in `.env`.
 |---|---|---|
 | `FLAKERADAR_<NAME>: expected` | A setting has a value that FlakeRadar cannot use. The line shows the value. | Correct or remove the variable. See [Settings](../configuration.md#settings). |
 | `must be 32 bytes in base64` | The encryption key has the wrong form. | Restore the key from your copy. See [The encryption key is lost or changed](encryption-key.md). |
-| `or FLAKERADAR_ENCRYPTION_KEY` with `not both` | The key variable and its `_FILE` form are both set. | Remove one of them. |
+| `_FILE, not both` | A key variable and its `_FILE` form are both set. | Remove one of them. |
 | `reading the file FLAKERADAR_ENCRYPTION_KEY` | The server cannot read the key file. | Correct the path or the file permissions. |
 | `is not a FLAKERADAR_* assignment` | A line of `.env` is not `KEY=value`. The message gives the line number. | Correct that line. |
 | `must be a PostgreSQL URL` or `is not a URL` | `FLAKERADAR_DATABASE_URL` is wrong. | Use `postgresql://user:pass@host:5432/db`. |
 | `connecting to the database` | PostgreSQL is down, or the address or password is wrong. | See [The database is not reachable](#the-database-is-not-reachable). |
 | `this database was not created by FlakeRadar` | The database holds another application's tables. | Point `FLAKERADAR_DATABASE_URL` at an empty database. |
-| `migrating the database` | The database has migrations that this version does not know, or a migration failed. | Run the version that last migrated the database, or a newer one. |
+| `Migration file of version '...' is missing` | A newer version of FlakeRadar migrated this database. | Run that version or a newer one. To go back to the older version, [restore a backup](backup-restore.md) that you made before the upgrade. |
 | `binding` | Another process uses the port. | Stop that process, or set `FLAKERADAR_PORT`. |
 
 After you change `.env`, create the container again. `docker compose restart`

@@ -36,27 +36,34 @@ database. Data that arrived after the backup is lost.
 
 ### Docker Compose
 
-1. Stop the server. Keep the database in operation.
+1. If you lost `.env`, copy it back first. Docker Compose reads the database
+   password from it.
+
+   ```bash
+   cp ~/flakeradar-backup/env .env
+   ```
+
+2. Stop the server. Start the database and wait until it is ready.
 
    ```bash
    docker compose stop flakeradar
-   docker compose up -d db
+   docker compose up -d --wait db
    ```
 
-2. Replace the database with an empty one. This command deletes the current
+3. Replace the database with an empty one. This command deletes the current
    data, so check the dump first.
 
    ```bash
    docker compose exec -T db sh -c 'psql -U flakeradar -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE);" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER flakeradar;"'
    ```
 
-3. Load the dump.
+4. Load the dump.
 
    ```bash
    docker compose exec -T db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -q -v ON_ERROR_STOP=1' < ~/flakeradar-backup/flakeradar.sql
    ```
 
-4. If you lost `.env`, copy it back from the backup. Then start the server.
+5. Start the server.
 
    ```bash
    docker compose up -d flakeradar
@@ -73,7 +80,8 @@ psql "postgresql://flakeradar:PASSWORD@localhost:5432/postgres" -c 'CREATE DATAB
 psql "postgresql://flakeradar:PASSWORD@localhost:5432/flakeradar_restored" -q -v ON_ERROR_STOP=1 -f ~/flakeradar-backup/flakeradar.sql
 ```
 
-Set `FLAKERADAR_DATABASE_URL` to the new database, then start FlakeRadar.
+Set `FLAKERADAR_DATABASE_URL` to the new database, then start FlakeRadar. Give
+it the same `FLAKERADAR_ENCRYPTION_KEY` as before.
 
 ## Check that it worked
 

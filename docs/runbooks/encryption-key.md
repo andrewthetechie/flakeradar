@@ -69,12 +69,16 @@ and run `./flakeradar admin reset-password admin --clear-2fa`.
 
 ## Check that it worked
 
+The admin warning goes away when no unreadable secret remains. To check the log
+also, restart the server and search the new lines:
+
 ```bash
-docker compose logs --since 5m flakeradar | grep -c 'stored 2FA secrets cannot be read'
+docker compose restart flakeradar
+sleep 10
+docker compose logs --since 30s flakeradar | grep -c 'stored 2FA secrets cannot be read'
 ```
 
-After the last reset, restart the server once. The command then prints `0`, and
-the admin warning is gone.
+The command prints `0`.
 
 Keep a copy of the key with your [backup](backup-restore.md).
 
