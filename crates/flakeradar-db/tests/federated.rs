@@ -568,3 +568,86 @@ async fn concurrent_password_conversion_serializes_with_sign_in() {
     let _ = signed.expect("no database error from sign-in");
     reset.expect("no database error from reset");
 }
+
+#[tokio::test]
+async fn a_federated_session_ends_at_the_provider_login_age_but_a_local_one_does_not() {
+    let db = TestDb::new().await.expect("a test database");
+    let local = local_user(&db, "local", false).await;
+    let pending = pending_user(&db, "fed").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(db.connection(), pending, "link", &Caller::cli(), None, now)
+        .await
+        .expect("link");
+    let signed = federated::sign_in(
+        db.connection(),
+        &identity("sub"),
+        Some("link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("sign in");
+    let federated_secret = match signed {
+        SignInOutcome::SignedIn { secret, .. } => secret,
+        refused => panic!("expected SignedIn, got {refused:?}"),
+    };
+    let (_id, local_secret) = db_auth::create_session(db.connection(), local, now, None, None)
+        .await
+        .expect("local session");
+    let max_age = chrono::Duration::hours(24);
+    assert!(
+        db_auth::resolve_session(db.connection(), &federated_secret, now, max_age)
+            .await
+            .expect("resolve")
+            .is_some()
+    );
+    let later = now + chrono::Duration::hours(25);
+    assert!(
+        db_auth::resolve_session(db.connection(), &federated_secret, later, max_age)
+            .await
+            .expect("resolve")
+            .is_none(),
+        "a federated session ends after the provider-login age"
+    );
+    assert!(
+        db_auth::resolve_session(db.connection(), &local_secret, later, max_age)
+            .await
+            .expect("resolve")
+            .is_some(),
+        "a local session is unaffected"
+    );
+}
+
+#[tokio::test]
+async fn a_federated_user_cannot_sign_in_with_a_password() {
+    let db = TestDb::new().await.expect("a test database");
+    let pending = pending_user(&db, "fed").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(db.connection(), pending, "link", &Caller::cli(), None, now)
+        .await
+        .expect("link");
+    federated::sign_in(
+        db.connection(),
+        &identity("sub"),
+        Some("link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("linked");
+    let started = flakeradar_db::login::sign_in(
+        db.connection(),
+        flakeradar_db::login::SignIn {
+            user_id: pending,
+            password_hash: "not-a-password-hash",
+            ip: None,
+            user_agent: None,
+            previous_secret: None,
+        },
+        &Caller::cli(),
+        now,
+    )
+    .await
+    .expect("attempt");
+    assert_eq!(started, flakeradar_db::login::Started::Refused);
+}

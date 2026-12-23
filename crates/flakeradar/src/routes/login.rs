@@ -320,7 +320,15 @@ pub(crate) async fn auth_state(
     client: Client,
 ) -> RouteResult<Json<AuthStateOut>> {
     let session = match &client.cookie {
-        Some(secret) => auth::resolve_session(state.pool(), secret, state.clock().now()).await?,
+        Some(secret) => {
+            auth::resolve_session(
+                state.pool(),
+                secret,
+                state.clock().now(),
+                chrono::Duration::hours(flakeradar_db::oauth::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+            )
+            .await?
+        }
         None => None,
     };
     let keys = &state.settings().totp_keys;

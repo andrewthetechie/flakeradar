@@ -1349,17 +1349,20 @@ pub async fn resolve_session(
     db: &impl ConnectionTrait,
     secret: &str,
     now: DateTimeWithTimeZone,
+    provider_login_max_age: Duration,
 ) -> Result<Option<ResolvedSession>, AuthError> {
     let hash = hash_secret(secret);
     let created_cutoff = now - Duration::days(SESSION_TOTAL_DAYS);
     let idle_cutoff = now - Duration::days(SESSION_IDLE_DAYS);
+    let provider_cutoff = now - provider_login_max_age;
     let sql = format!(
         "SELECT s.id AS session_id, s.last_seen_at AS session_last_seen_at, {USER_COLUMNS_NEW}, \
                 COALESCE((SELECT json_agg(repo_name ORDER BY repo_name) FROM user_repos \
                            WHERE user_id = u.id), '[]'::json) AS repos \
            FROM sessions s JOIN users u ON u.id = s.user_id \
           WHERE s.secret_hash = $1 AND s.created_at > $2 AND s.last_seen_at > $3 \
-            AND s.user_id = u.id AND u.disabled_at IS NULL"
+            AND s.user_id = u.id AND u.disabled_at IS NULL \
+            AND (u.password_hash IS NOT NULL OR s.created_at > $4)"
     );
     let Some(row) = one(
         db,
@@ -1368,6 +1371,7 @@ pub async fn resolve_session(
             Value::from(hash),
             Value::from(created_cutoff),
             Value::from(idle_cutoff),
+            Value::from(provider_cutoff),
         ],
     )
     .await?

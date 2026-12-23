@@ -404,16 +404,22 @@ async fn database_auth_resolves_and_expires_sessions_and_tokens() {
             .await
             .expect("session");
     assert_eq!(session_id, 1);
-    let resolved = db_auth::resolve_session(db.connection(), &session_secret, instant())
-        .await
-        .expect("query")
-        .expect("session");
+    let resolved = db_auth::resolve_session(
+        db.connection(),
+        &session_secret,
+        instant(),
+        Duration::hours(24),
+    )
+    .await
+    .expect("query")
+    .expect("session");
     assert_eq!(resolved.user.id, user.id);
     assert!(
         db_auth::resolve_session(
             db.connection(),
             &session_secret,
-            instant() + Duration::minutes(2)
+            instant() + Duration::minutes(2),
+            Duration::hours(24)
         )
         .await
         .expect("query")
@@ -424,7 +430,8 @@ async fn database_auth_resolves_and_expires_sessions_and_tokens() {
         db_auth::resolve_session(
             db.connection(),
             &session_secret,
-            instant() + Duration::days(8)
+            instant() + Duration::days(8),
+            Duration::hours(24)
         )
         .await
         .expect("query")
@@ -434,7 +441,8 @@ async fn database_auth_resolves_and_expires_sessions_and_tokens() {
         db_auth::resolve_session(
             db.connection(),
             &session_secret,
-            instant() + Duration::days(31)
+            instant() + Duration::days(31),
+            Duration::hours(24)
         )
         .await
         .expect("query")

@@ -230,7 +230,14 @@ pub async fn resolve_request(
         if raw.is_empty() {
             return Err(authentication_required());
         }
-        let session = match resolve_session(state.pool(), &raw, now).await {
+        let session = match resolve_session(
+            state.pool(),
+            &raw,
+            now,
+            chrono::Duration::hours(flakeradar_db::oauth::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+        )
+        .await
+        {
             Ok(Some(session)) => session,
             Ok(None) => {
                 return Err(
