@@ -673,7 +673,7 @@ pub async fn find_user_by_username(
 
 /// Locks every active admin row in the transaction so concurrent admin
 /// changes serialize and cannot remove the last active admin together.
-async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<i64>, AuthError> {
+pub(crate) async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<i64>, AuthError> {
     let mut ids = Vec::new();
     for row in rows(
         db,

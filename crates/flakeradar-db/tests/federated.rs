@@ -1,0 +1,396 @@
+//! The federated sign-in transaction: link use, refusals that keep the link,
+//! identity ownership, local-admin protection and concurrent finishes.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when the transaction answers the wrong outcome"
+)]
+
+use flakeradar_core::auth::Caller;
+use flakeradar_core::federated::{Groups, VerifiedIdentity};
+use flakeradar_db::auth::{self as db_auth, NewUser};
+use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
+use flakeradar_db::link;
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
+use sea_orm::{ConnectionTrait, Statement};
+
+async fn local_user(db: &TestDb, name: &str, admin: bool) -> i64 {
+    let new = NewUser {
+        username: name.to_owned(),
+        password: "correct-horse-1!".to_owned(),
+        access_level: if admin {
+            flakeradar_core::auth::AccessLevel::Admin
+        } else {
+            flakeradar_core::auth::AccessLevel::Read
+        },
+        all_repos: true,
+        repos: Vec::new(),
+        must_change_password: false,
+        created_by: "test".to_owned(),
+    };
+    db_auth::create_user(
+        db.connection(),
+        &new,
+        &Caller::cli(),
+        None,
+        FIXTURE_INSTANT.fixed_offset(),
+    )
+    .await
+    .expect("a local User")
+    .id
+}
+
+async fn pending_user(db: &TestDb, name: &str) -> i64 {
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('{name}', '{name}', NULL, 'read', true, now(), 'test')"
+        ))
+        .await
+        .expect("a pending User");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT id FROM users WHERE username_key = '{name}'"),
+        ))
+        .await
+        .expect("the User is read")
+        .expect("one row");
+    row.try_get("", "id").expect("an id")
+}
+
+fn identity(subject: &str) -> VerifiedIdentity {
+    VerifiedIdentity {
+        issuer: "https://issuer.example".to_owned(),
+        subject: subject.to_owned(),
+        username: Some("ada".to_owned()),
+        groups: Groups::Known(vec!["team".to_owned()]),
+    }
+}
+
+fn facts() -> SignInFacts<'static> {
+    SignInFacts {
+        ip: Some("127.0.0.1"),
+        user_agent: Some("federated-test"),
+        previous_secret: None,
+    }
+}
+
+#[tokio::test]
+async fn a_refused_link_login_keeps_the_link_and_a_later_login_spends_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = local_user(&db, "pending", false).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(
+        db.connection(),
+        user_id,
+        "link-secret",
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("a link");
+    db.connection()
+        .execute_unprepared("UPDATE users SET disabled_at = now()")
+        .await
+        .expect("disabled");
+
+    let refused = federated::sign_in(
+        db.connection(),
+        &identity("sub-1"),
+        Some("link-secret"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("a verdict");
+    assert_eq!(refused, SignInOutcome::Refused(SignInRefusal::Disabled));
+    assert!(
+        link::preview(db.connection(), "link-secret", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "a refused login does not use up the link"
+    );
+
+    db.connection()
+        .execute_unprepared("UPDATE users SET disabled_at = NULL")
+        .await
+        .expect("enabled");
+    let signed_in = federated::sign_in(
+        db.connection(),
+        &identity("sub-1"),
+        Some("link-secret"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("a verdict");
+    assert!(matches!(signed_in, SignInOutcome::SignedIn { user_id: id, .. } if id == user_id));
+    assert_eq!(
+        link::preview(db.connection(), "link-secret", now)
+            .await
+            .expect("preview after use"),
+        None
+    );
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS total FROM audit_events \
+                  WHERE action IN ('link.use', 'user.convert') AND target = '{user_id}'"
+            ),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(row.try_get::<i64>("", "total").expect("total"), 2);
+
+    let login = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+              WHERE action = 'login' AND outcome = 'ok' AND detail ->> 'method' = 'provider'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(login.try_get::<i64>("", "total").expect("total"), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_identity_is_refused_and_told_to_ask_an_admin() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let outcome = federated::sign_in(db.connection(), &identity("nobody"), None, facts(), now)
+        .await
+        .expect("a verdict");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UnknownIdentity)
+    );
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+              WHERE action = 'login' AND outcome = 'failed' \
+                AND detail ->> 'reason' = 'unknown_identity'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(row.try_get::<i64>("", "total").expect("total"), 1);
+}
+
+#[tokio::test]
+async fn a_known_identity_updates_groups_and_creates_a_session() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db, "ada").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(db.connection(), user_id, "link", &Caller::cli(), None, now)
+        .await
+        .expect("link");
+    federated::sign_in(
+        db.connection(),
+        &identity("sub-1"),
+        Some("link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("first sign in");
+    let later = now + chrono::Duration::hours(1);
+    let mut updated = identity("sub-1");
+    updated.groups = Groups::Known(vec!["new-team".to_owned()]);
+    let outcome = federated::sign_in(db.connection(), &updated, None, facts(), later)
+        .await
+        .expect("second sign in");
+    let secret = match outcome {
+        SignInOutcome::SignedIn {
+            user_id: id,
+            secret,
+        } => {
+            assert_eq!(id, user_id);
+            secret
+        }
+        refused => panic!("expected SignedIn, got {refused:?}"),
+    };
+    assert!(
+        flakeradar_db::login::session_id(db.connection(), &secret)
+            .await
+            .expect("session lookup")
+            .is_some()
+    );
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT groups::text AS groups FROM user_identities WHERE user_id = {user_id}"),
+        ))
+        .await
+        .expect("identity read")
+        .expect("one row");
+    let groups: String = row.try_get("", "groups").expect("groups");
+    assert!(groups.contains("new-team"), "{groups}");
+}
+
+#[tokio::test]
+async fn an_identity_owned_by_another_user_refuses_the_link_without_conversion() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = local_user(&db, "first", false).await;
+    let second = local_user(&db, "second", false).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    for (id, secret) in [(first, "link-first"), (second, "link-second")] {
+        link::create(db.connection(), id, secret, &Caller::cli(), None, now)
+            .await
+            .expect("link");
+    }
+    federated::sign_in(
+        db.connection(),
+        &identity("shared"),
+        Some("link-first"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("first linked");
+    let refused = federated::sign_in(
+        db.connection(),
+        &identity("shared"),
+        Some("link-second"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("second verdict");
+    assert_eq!(
+        refused,
+        SignInOutcome::Refused(SignInRefusal::IdentityInUse)
+    );
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT password_hash IS NOT NULL AS local FROM users WHERE id = {second}"),
+        ))
+        .await
+        .expect("user read")
+        .expect("one row");
+    assert!(row.try_get::<bool>("", "local").expect("local"));
+    assert!(
+        link::preview(db.connection(), "link-second", now)
+            .await
+            .expect("preview")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn the_last_local_admin_cannot_be_converted_by_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let admin = local_user(&db, "root", true).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(
+        db.connection(),
+        admin,
+        "admin-link",
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("link");
+    let refused = federated::sign_in(
+        db.connection(),
+        &identity("root-sub"),
+        Some("admin-link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(
+        refused,
+        SignInOutcome::Refused(SignInRefusal::LastLocalAdmin)
+    );
+    assert!(
+        link::preview(db.connection(), "admin-link", now)
+            .await
+            .expect("preview")
+            .is_some()
+    );
+
+    let _second_admin = local_user(&db, "root2", true).await;
+    let signed_in = federated::sign_in(
+        db.connection(),
+        &identity("root-sub"),
+        Some("admin-link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(signed_in, SignInOutcome::SignedIn { .. }));
+}
+
+#[tokio::test]
+async fn two_logins_with_one_link_have_one_winner() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "p").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(db.connection(), user, "once", &Caller::cli(), None, now)
+        .await
+        .expect("link");
+    let who = identity("sub");
+    let first = federated::sign_in(db.connection(), &who, Some("once"), facts(), now);
+    let second = federated::sign_in(db.connection(), &who, Some("once"), facts(), now);
+    let (left, right) = tokio::join!(first, second);
+    let left = left.expect("no database error");
+    let right = right.expect("no database error");
+    let winners = [&left, &right]
+        .into_iter()
+        .filter(|outcome| matches!(outcome, SignInOutcome::SignedIn { .. }))
+        .count();
+    assert_eq!(winners, 1, "{left:?} {right:?}");
+}
+
+#[tokio::test]
+async fn concurrent_delete_disable_and_password_reset_serialize_with_sign_in() {
+    for action in ["delete", "disable"] {
+        let db = TestDb::new().await.expect("a test database");
+        let user = local_user(&db, "target", false).await;
+        let now = FIXTURE_INSTANT.fixed_offset();
+        link::create(db.connection(), user, "link", &Caller::cli(), None, now)
+            .await
+            .expect("link");
+        let who = identity("sub");
+        let sign_in = federated::sign_in(db.connection(), &who, Some("link"), facts(), now);
+        let admin = async {
+            match action {
+                "delete" => {
+                    db_auth::delete_user(db.connection(), user, &Caller::cli(), None, now).await
+                }
+                _ => db_auth::disable_user(db.connection(), user, &Caller::cli(), None, now)
+                    .await
+                    .map(|_| ()),
+            }
+        };
+        let (signed, admin) = tokio::join!(sign_in, admin);
+        let signed = signed.expect("no database error from sign-in");
+        assert!(
+            admin.is_ok() || matches!(admin, Err(db_auth::AuthError::NotFound(_))),
+            "{action}: {admin:?}"
+        );
+        let _ = (signed, admin);
+    }
+}

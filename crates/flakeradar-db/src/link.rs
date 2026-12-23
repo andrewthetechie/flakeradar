@@ -228,6 +228,28 @@ pub async fn active_expiry(
     row.map(|row| timestamp(&row, "expires_at")).transpose()
 }
 
+/// Reads the live link row for a hash without locking or spending it.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn peek(db: &impl ConnectionTrait, secret: &str) -> Result<Option<LinkRow>, DbError> {
+    let row = one(
+        db,
+        "SELECT id, user_id, expires_at FROM user_login_links WHERE secret_hash = $1".to_owned(),
+        vec![Value::from(hash_secret(secret))],
+    )
+    .await?;
+    row.map(|row| {
+        Ok(LinkRow {
+            id: get(&row, "id")?,
+            user_id: get(&row, "user_id")?,
+            expires_at: get(&row, "expires_at")?,
+        })
+    })
+    .transpose()
+}
+
 /// Locks a link row by its hash without spending it.
 ///
 /// Marks nothing used, so a refused login can roll back and leave the link

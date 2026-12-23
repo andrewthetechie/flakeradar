@@ -32,6 +32,7 @@ mod deletes;
 pub mod digest;
 mod entity;
 mod error;
+pub mod federated;
 pub mod filing;
 mod identity;
 pub mod issue_links;
