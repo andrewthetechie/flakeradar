@@ -157,7 +157,7 @@ async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
         .await;
     let test = make_test_case(&project)
         .classname("tests.test_parser")
-        .name("test_parse[case-1]<*>")
+        .name("test_parse[case-1]<*>@example.com")
         .flakiness_score(0.5)
         .confirmed_flake_count(2)
         .create(&db)
@@ -185,7 +185,7 @@ async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
     let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
     assert_eq!(
         body["title"],
-        json!("[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>")
+        json!("[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@example.com")
     );
 }
 

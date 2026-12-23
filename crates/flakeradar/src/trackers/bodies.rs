@@ -14,7 +14,7 @@ use flakeradar_core::{
 use flakeradar_db::filing::{JobRow, RecentExecution, TestRow};
 
 use crate::settings::Settings;
-use crate::trackers::text::{code_block, fit_body, safe_code, safe_inline, safe_line};
+use crate::trackers::text::{code_block, fit_body, plain_line, safe_code, safe_inline};
 
 /// How many recent Executions an issue body lists.
 ///
@@ -59,8 +59,8 @@ pub const GITHUB_BODY_MAX_CHARS: usize = 65_536;
 pub(crate) fn test_title(classname: &str, name: &str) -> String {
     format!(
         "[FlakeRadar] Flaky test: {}::{}",
-        safe_line(classname),
-        safe_line(name)
+        plain_line(classname),
+        plain_line(name)
     )
 }
 
@@ -68,8 +68,8 @@ pub(crate) fn test_title(classname: &str, name: &str) -> String {
 pub(crate) fn job_title(pipeline: &str, name: &str) -> String {
     format!(
         "[FlakeRadar] Flaky CI job: {} / {}",
-        safe_line(pipeline),
-        safe_line(name)
+        plain_line(pipeline),
+        plain_line(name)
     )
 }
 

@@ -43,6 +43,23 @@ pub fn safe_line(line: &str) -> String {
     out
 }
 
+/// Neutralizes one plain-text line: controls become spaces, nothing else changes.
+///
+/// Titles are rendered as plain text and notify nobody, so they keep `@` and a
+/// leading `/` without a zero-width break.
+#[must_use]
+pub fn plain_line(line: &str) -> String {
+    line.chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 /// Escapes report text used inside a line of Markdown.
 #[must_use]
 pub fn safe_inline(text: &str) -> String {
@@ -165,7 +182,7 @@ pub fn fit_body(body: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{code_block, fit_body, safe_code, safe_inline, safe_line};
+    use super::{code_block, fit_body, plain_line, safe_code, safe_inline, safe_line};
 
     /// A test or message value that tries Markdown, mentions and quick actions.
     const HOSTILE: &str = "a*b_c`[x](y)<b>&@team\n/close";
@@ -183,6 +200,15 @@ mod tests {
             safe.contains("b_c"),
             "intraword underscore stays readable: {safe}"
         );
+    }
+
+    #[test]
+    fn plain_lines_keep_at_signs_without_a_break() {
+        assert_eq!(
+            plain_line("test_x[user@example.com]\n/close"),
+            "test_x[user@example.com] /close"
+        );
+        assert!(!plain_line("@pytest.fixture").contains('\u{200b}'));
     }
 
     #[test]
