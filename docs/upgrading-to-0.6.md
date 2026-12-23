@@ -38,11 +38,16 @@ Run the Docker Compose commands on this page in the directory that holds
    after 0.6 started.
 
    With a release binary and your own PostgreSQL, save your environment file.
-   Then run the dump with your database URL:
+   The release-binary commands need `pg_dump` and `psql` of the same major
+   version as your server, or newer, on the host. Create the backup directory,
+   then run the dump with your database URL:
 
    ```bash
+   mkdir -p ~/flakeradar-backup
+   chmod 700 ~/flakeradar-backup
    test ! -e ~/flakeradar-backup/before-0.6.sql &&
      pg_dump "$FLAKERADAR_DATABASE_URL" --clean --if-exists > ~/flakeradar-backup/before-0.6.sql.part &&
+     tail -n 10 ~/flakeradar-backup/before-0.6.sql.part | grep -q 'PostgreSQL database dump complete' &&
      mv ~/flakeradar-backup/before-0.6.sql.part ~/flakeradar-backup/before-0.6.sql &&
      echo 'backup complete'
    ```
@@ -102,7 +107,7 @@ Run the Docker Compose commands on this page in the directory that holds
 
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
    Add a GitHub Tracker first when the list is empty (the first Tracker becomes
-   the default Tracker).
+   the default Tracker). A Tracker can also use the GitLab or Forgejo kind.
 
 8. Set the label on that Tracker when the old label was not `flakeradar`.
 
@@ -130,7 +135,8 @@ docker compose stop flakeradar &&
 
 With a release binary, stop 0.6. Restore `before-0.6.sql` as
 [Restore with a release binary](runbooks/backup-restore.md#release-binary)
-describes. Then start the 0.5.0 binary with the old environment.
+describes. The release-binary restore needs `psql` on the host. Then start the
+0.5.0 binary with the old environment.
 
 Until you enter the token, links are kept, and nothing is filed or checked.
 

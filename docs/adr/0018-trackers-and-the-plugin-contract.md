@@ -10,8 +10,8 @@ Repo uses one. GitHub, GitLab and Forgejo are built in. Any other system is a
 plugin: an HTTP service that implements FlakeRadar's versioned contract. The rules
 for when to file, comment, close and reopen exist once, outside the Trackers.
 
-Status in 0.6: the GitHub kind is implemented. The API refuses GitLab, Forgejo and
-the plugin kind until the rest of #435 lands.
+Status in 0.6: version 0.6 implements the GitHub, GitLab and Forgejo kinds. The
+API refuses the plugin kind until a plugin implementation lands.
 
 An **Issue link** stores its Tracker, its **Destination** and a stable ID beside the
 key and URL, because Jira and Linear keys change when an issue moves. This amends
