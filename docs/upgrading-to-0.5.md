@@ -135,6 +135,18 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
 
 13. Optionally, ask Users to enroll 2FA on `/account`. See [Turn on 2FA](access.md#turn-on-2fa).
 
+## Issue links and API fields
+
+The upgrade moves each existing Issue link and remembered close to a default
+GitHub Tracker. It creates that Tracker only when an Issue link or a remembered
+close already exists. The GitHub token, label and filing settings keep their
+names, and the token still comes from the environment.
+
+The API and MCP answers carry the link as an `issue` object with `tracker`,
+`tracker_kind`, `key`, `url` and `state`. The `github_issue_number`,
+`github_issue_url` and `github_issue_closed` fields no longer exist. The Repo
+and Project delete answers carry `issue_keys` instead of `github_issue_numbers`.
+
 ## If something goes wrong
 
 - `401` on API calls after the upgrade: the request has no valid credential. Send `X-API-Key` with a token, or sign in.

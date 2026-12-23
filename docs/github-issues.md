@@ -69,13 +69,13 @@ For a job, the failure count includes only unexplained failures.
 
 ## Duplicate issues
 
-FlakeRadar stores the number of the issue on the test or job. While the test or
-job has that link, FlakeRadar opens no new issue for it.
+FlakeRadar stores the Issue link on the test or job. While the test or job has
+that link, FlakeRadar opens no new issue for it.
 
 At each maintenance interval, FlakeRadar asks GitHub for the state of each
-stored issue. When an issue is closed as completed, FlakeRadar clears the
-stored number and remembers the close. When a later report makes the test or
-job flaky again within `GITHUB_REOPEN_DAYS` days (default `30`), FlakeRadar
+stored issue. When an issue is closed as completed, FlakeRadar clears the link
+and remembers the close. When a later report makes the test or job flaky again
+within `GITHUB_REOPEN_DAYS` days (default `30`), FlakeRadar
 reopens that issue with the comment "FlakeRadar reopened this issue: the flaky
 test or CI job it tracks is flaky again." instead of opening a new one. An
 issue that was deleted is never reopened: the next report opens a new issue.
@@ -83,9 +83,9 @@ Setting `FLAKERADAR_GITHUB_REOPEN_DAYS=0` turns reopening off, so every
 re-flake opens a new issue.
 
 An issue closed as not planned is the exception. The team has said that the
-flake is known and accepted. Thus FlakeRadar keeps the link, sets
-`github_issue_closed` on the test or job, and files nothing new. When someone
-reopens the issue, FlakeRadar clears the flag.
+flake is known and accepted. Thus FlakeRadar keeps the link, sets its state to
+`declined`, and files nothing new. When someone reopens the issue, FlakeRadar
+sets the state back to `open`.
 
 To file a new issue for a link that a not-planned close holds, remove the link
 with one of these:
@@ -94,13 +94,14 @@ with one of these:
 - `DELETE /api/jobs/{id}/issue`
 - the MCP tool `unlink_issue`
 
-This clears the link and the flag, and makes filing possible again.
+This clears the link, and makes filing possible again.
 
 The dashboard shows a link to the issue on the leaderboard row and in the
-detail panel. It marks a link that a not-planned close holds. The API and the
-MCP server also return the link as `github_issue_number`, `github_issue_url`
-and `github_issue_closed`, from `/api/tests`, `/api/tests/{id}/history`, and
-the `get_test` and `top_flaky_tests` tools.
+detail panel. It marks a link with state `declined`. The API and the MCP server
+return the link as an `issue` object with `tracker`, `tracker_kind`, `key`,
+`url` and `state` (`open`, `declined` or `moved`). The object is `null` when the
+test or job has no link. It appears in `/api/tests`, `/api/tests/{id}/history`,
+and the `get_test` and `top_flaky_tests` tools.
 
 ## When the fix holds
 
@@ -156,13 +157,14 @@ curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
 
 - For a job, use `/api/jobs/{id}/issue`. Get the id from `/api/tests`,
   `/api/jobs` or the MCP tools.
-- The issue must be in the repo of the test or job. `url` is optional. If you
-  send it, it must be the URL of that issue. Otherwise the request fails with
-  `422`.
+- The issue must be in the Repo or its Destination. On GitHub the Destination
+  is the Repo unless an admin sets another. `url` is optional. If you send it,
+  it must be the URL of that issue in the Destination. Otherwise the request
+  fails with `422`.
 - You can link an issue to a job only when its pipeline runs on GitHub Actions.
 - If the test or job already has a link to a different issue, the request fails
   with `409`. Add `?replace=true` to replace the link. The same number again
-  succeeds and changes nothing.
+  succeeds and keeps the existing link.
 - `DELETE` on the same path removes the link.
 - Agents can use the MCP tools `link_issue` and `unlink_issue`.
 

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Issues go to Trackers, and a custom one is an HTTP service

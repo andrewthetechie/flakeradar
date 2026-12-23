@@ -149,10 +149,10 @@ above 0 the results are not complete yet.
 Two tools write. When you (or another tool) filed a GitHub issue for a flaky
 test or job, call link_issue(number, test_id=... or job_id=...): FlakeRadar
 then shows the issue, files no duplicate, and clears the link when the issue
-closes. The issue must be in that test's or job's own repo. Check
-github_issue_number first: link_issue refuses to replace a different issue
-unless replace=true. unlink_issue removes a wrong link. Nothing else writes,
-and quarantine stays a human decision.
+closes. The issue must be in the Repo or its Destination. Check the test's or
+job's issue first: link_issue refuses to replace a different issue unless
+replace=true. unlink_issue removes a wrong link. Nothing else writes, and
+quarantine stays a human decision.
 Read get_settings before you explain a tier, a broken flag, a new flag or why
 no issue was filed: it answers the thresholds and windows this instance scores
 and files with, which are not always the defaults.

@@ -80,7 +80,7 @@ strategy:
     root: backend
 ```
 
-Each variant then has its own score, history, quarantine and GitHub issue. That
+Each variant then has its own score, history, quarantine and issue link. That
 is the cost as well as the gain: the same Test appears once per Project, and a
 quarantine applies to one Project's Test (it is stored under `repo` and
 `project`), as does the issue link, so a Test that is flaky on both variants
@@ -483,7 +483,7 @@ until `reports.pending` is 0. It then keeps only the failures with the
 - Tier and score.
 - Proven flakes.
 - Quarantined.
-- The GitHub issue link.
+- The Issue link.
 
 Above the table, it writes one line, for example
 `3 of 5 failures are known flaky tests`. A failure is known flaky when one of
