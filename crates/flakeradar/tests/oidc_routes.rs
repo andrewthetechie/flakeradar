@@ -801,7 +801,28 @@ async fn an_https_instance_sets_secure_cookies() {
     )
     .await;
     let header = started.reply.header("set-cookie").expect("cookie");
-    assert!(header.contains("Secure"), "{header}");
+    assert!(header.starts_with("__Host-flakeradar_oidc="), "{header}");
+    assert!(header.contains("; Path=/;"), "{header}");
+    assert!(header.ends_with("; Secure"), "{header}");
+    let value = started
+        .binding
+        .split_once('=')
+        .expect("a cookie pair")
+        .1
+        .to_owned();
+    let plain = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&format!("flakeradar_oidc={value}")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        plain.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
     let reply = callback(
         &app,
         Some(&provider),
@@ -811,11 +832,20 @@ async fn an_https_instance_sets_secure_cookies() {
         None,
     )
     .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
     let cookies = set_cookies(&reply);
     assert!(
         cookies.iter().any(
             |value| value.starts_with("__Host-flakeradar_session=") && value.contains("Secure")
         ),
+        "{cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|value| value.starts_with("__Host-flakeradar_oidc=;")
+                && value.contains("Path=/;")
+                && value.contains("Max-Age=0")),
         "{cookies:?}"
     );
 }

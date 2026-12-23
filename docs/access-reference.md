@@ -74,7 +74,7 @@ A sign-in creates a session with a random secret of 32 bytes in unpadded base64u
 
 A session expires after 7 days without use or 30 days in total. The server updates `last_seen_at` at most once a minute. An expired session answers `401`. A federated User's session also ends after the provider-login age (`FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS`, default 24, range 1 to 168). A local User's session is not affected by that age.
 
-A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate `flakeradar_oidc` cookie binds the request to the browser. The cookie is `HttpOnly`, `SameSite=Lax`, has `Path=/api/auth/oidc`, and is `Secure` on HTTPS. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
+A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate cookie binds the request to the browser. On HTTP the cookie is `flakeradar_oidc` with `Path=/api/auth/oidc`. On HTTPS it is `__Host-flakeradar_oidc` with `Path=/` and `Secure`. The cookie is `HttpOnly` and `SameSite=Lax`. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
 
 A session ends at once when:
 
