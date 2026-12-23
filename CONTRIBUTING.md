@@ -78,6 +78,11 @@ The documentation site (https://andrewthetechie.github.io/flakeradar/) builds
 from the tracked Markdown, the OpenAPI document, the recorded MCP `tools/list`
 answer and a CLI help snapshot; nothing is edited by hand for the site.
 
+A change that a user, an administrator or an API or MCP client can see must
+update the site in the same PR.
+[docs/agents/documentation-site.md](docs/agents/documentation-site.md) says
+which files to change and how to check them.
+
 ```bash
 scripts/docs-site.sh           # generate, build and check everything
 scripts/docs-site.sh preview   # serve it at http://127.0.0.1:8410/flakeradar/
