@@ -326,3 +326,79 @@ impl LeaderTask for TrackerWorker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use flakeradar_core::model::ReportStatus;
+    use flakeradar_db::processing::ProcessOutcome;
+    use flakeradar_test_support::TestDb;
+    use sea_orm::ConnectionTrait as _;
+    use tokio_util::sync::CancellationToken;
+
+    use super::TrackerWorker;
+    use crate::settings::Settings;
+    use crate::trackers::http::Http;
+    use crate::trackers::sync::SyncPass;
+
+    fn an_outcome() -> ProcessOutcome {
+        ProcessOutcome {
+            report_id: 1,
+            status: ReportStatus::Processed,
+            run_id: Some(1),
+            counts: None,
+            touched_test_ids: Vec::new(),
+            error: None,
+            touched_job_ids: Vec::new(),
+            tier_changes: Vec::new(),
+            retry_count: 0,
+        }
+    }
+
+    const TEST_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
+    fn settings() -> Settings {
+        let map = std::iter::once(("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        Settings::from_map(&map).expect("the test settings are valid")
+    }
+
+    #[tokio::test]
+    async fn an_outcome_reaching_a_cancelled_file_is_requeued_without_filing() {
+        let db = TestDb::new().await.expect("a test database");
+        let worker = TrackerWorker::new(
+            db.connection().clone(),
+            Arc::new(settings()),
+            Http::new().expect("http"),
+            Duration::from_secs(3600),
+        );
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert!(!worker.shared.file(an_outcome(), &stop).await);
+        assert_eq!(worker.queue().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_broken_registry_during_a_drain_requeues_once_and_stops() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared("ALTER TABLE trackers RENAME TO trackers_hidden")
+            .await
+            .expect("the table is hidden");
+        let settings = settings();
+        let worker = TrackerWorker::new(
+            db.connection().clone(),
+            Arc::new(settings.clone()),
+            Http::new().expect("http"),
+            Duration::from_secs(3600),
+        );
+        worker.shared.push(an_outcome());
+        let mut pass = SyncPass::start(db.connection(), &settings, &[]).await;
+        let stop = CancellationToken::new();
+        assert!(!worker.shared.advance_sync(&mut pass, &stop).await);
+        assert_eq!(worker.queue().len(), 1);
+    }
+}

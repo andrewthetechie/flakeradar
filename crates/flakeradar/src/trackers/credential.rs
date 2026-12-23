@@ -175,6 +175,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_keeps_plain_and_current_rows_and_marks_unreadable_ones() {
+        let db = TestDb::new().await.expect("a test database");
+        let new = keys().current.expect("a new key");
+        let old =
+            crate::totp_key::TotpKey::from_base64("MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=")
+                .expect("an old key");
+        for (name, default) in [("Plain", false), ("Current", true)] {
+            let id = flakeradar_db::trackers::reserve_tracker_id(db.connection())
+                .await
+                .expect("id");
+            let credential = (name == "Current")
+                .then(|| seal(&new, id, &TrackerToken::new("now")).expect("seals"));
+            flakeradar_db::trackers::insert_tracker(
+                db.connection(),
+                id,
+                &flakeradar_db::trackers::NewTracker {
+                    name: name.to_owned(),
+                    kind: TrackerKind::GitHub,
+                    address: "https://github.com".to_owned(),
+                    issue_label: "flakeradar".to_owned(),
+                    declined_label: "wontfix".to_owned(),
+                    default_destination: None,
+                    enabled: true,
+                    is_default: default,
+                    credential,
+                },
+                FIXTURE_INSTANT,
+            )
+            .await
+            .expect("the Tracker inserts");
+        }
+        let old_id = flakeradar_db::trackers::reserve_tracker_id(db.connection())
+            .await
+            .expect("id");
+        flakeradar_db::trackers::insert_tracker(
+            db.connection(),
+            old_id,
+            &flakeradar_db::trackers::NewTracker {
+                name: "Old".to_owned(),
+                kind: TrackerKind::GitHub,
+                address: "https://github.com".to_owned(),
+                issue_label: "flakeradar".to_owned(),
+                declined_label: "wontfix".to_owned(),
+                default_destination: None,
+                enabled: true,
+                is_default: false,
+                credential: seal(&old, old_id, &TrackerToken::new("old-token")),
+            },
+            FIXTURE_INSTANT,
+        )
+        .await
+        .expect("the old Tracker inserts");
+        super::prepare_credentials(db.connection(), &keys())
+            .await
+            .expect("prepare answers");
+        let rows = flakeradar_db::trackers::list_trackers(db.connection())
+            .await
+            .expect("reads");
+        assert!(
+            rows.iter()
+                .find(|row| row.name == "Plain")
+                .expect("Plain")
+                .last_error
+                .is_none()
+        );
+        assert!(
+            rows.iter()
+                .find(|row| row.name == "Current")
+                .expect("Current")
+                .last_error
+                .is_none()
+        );
+        assert!(
+            rows.iter()
+                .find(|row| row.name == "Old")
+                .expect("Old")
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("cannot be decrypted"))
+        );
+        super::prepare_credentials(db.connection(), &TotpKeys::default())
+            .await
+            .expect("prepare without keys answers");
+    }
+
+    #[tokio::test]
     async fn prepare_reseals_previous_key_and_marks_unreadable_rows() {
         let db = TestDb::new().await.expect("a test database");
         let old =

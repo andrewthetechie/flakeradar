@@ -486,6 +486,57 @@ async fn concurrent_updates_keep_the_locked_row_state() {
 }
 
 #[tokio::test]
+async fn missing_trackers_and_an_unknown_database_error_answer_none_and_database() {
+    let db = TestDb::new().await.expect("a test database");
+    assert_eq!(
+        trackers::tracker_credential(db.connection(), 999_999)
+            .await
+            .expect("the read answers"),
+        None
+    );
+    assert_eq!(
+        trackers::tracker_counts(db.connection(), 999_999)
+            .await
+            .expect("the counts answer"),
+        None
+    );
+    assert!(
+        trackers::update_tracker(
+            db.connection(),
+            999_999,
+            &TrackerPatch::default(),
+            FIXTURE_INSTANT
+        )
+        .await
+        .expect("the update answers")
+        .is_none()
+    );
+    for statement in [
+        "CREATE FUNCTION fail_tracker_insert() RETURNS trigger AS $$ BEGIN \
+         RAISE EXCEPTION 'the tracker write is broken'; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_tracker_insert BEFORE INSERT ON trackers \
+         FOR EACH ROW EXECUTE FUNCTION fail_tracker_insert()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the failing trigger installs");
+    }
+    let id = trackers::reserve_tracker_id(db.connection())
+        .await
+        .expect("an id is reserved");
+    let error = trackers::insert_tracker(
+        db.connection(),
+        id,
+        &github("Broken", false, None),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("the failed write is reported");
+    assert!(matches!(error, TrackerError::Database(_)), "{error}");
+}
+
+#[tokio::test]
 async fn two_simultaneous_defaults_answer_a_duplicate_name_error() {
     let db = TestDb::new().await.expect("a test database");
     let first_id = trackers::reserve_tracker_id(db.connection())

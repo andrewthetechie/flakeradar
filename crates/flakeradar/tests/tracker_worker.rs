@@ -294,11 +294,13 @@ async fn a_builder_called_after_the_task_started_is_a_no_op() {
     LeaderTask::start(&worker).await;
     // A builder that arrived late must not swap the shared state mid-flight: the
     // guard makes it a no-op, and the task keeps working with what it was built.
-    let worker = worker.with_clock(Arc::new(FixedClock::new(
-        Utc.with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
-            .unwrap()
-            .fixed_offset(),
-    )));
+    let worker = worker
+        .with_monotonic(Arc::new(ScriptedMonotonic::new([0.0])))
+        .with_clock(Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
+                .unwrap()
+                .fixed_offset(),
+        )));
 
     LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
     until_finished(worker.queue(), 1).await;

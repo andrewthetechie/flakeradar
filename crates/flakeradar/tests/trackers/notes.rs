@@ -418,6 +418,53 @@ async fn a_job_issue_is_noted_and_closed_with_the_same_wording() {
 }
 
 #[tokio::test]
+async fn a_note_skips_a_ready_tracker_with_no_rows() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(77).checked()).await;
+    set_clean_streak(&db, "test_cases", test, 5).await;
+    let server = MockServer::start().await;
+    let settings = fixed_settings(&[]);
+    let loaded = crate::support::trackers_for_with_token(
+        db.connection(),
+        &settings,
+        &api(&server),
+        Some(crate::support::TOKEN),
+    )
+    .await;
+    let _ = loaded;
+    flakeradar_test_support::make_tracker()
+        .name("Other")
+        .address(&server.uri())
+        .credential(crate::support::TOKEN)
+        .is_default(false)
+        .create(&db)
+        .await;
+    let loaded = flakeradar::trackers::registry::load(
+        db.connection(),
+        &settings.totp_keys,
+        &flakeradar::trackers::http::Http::new().expect("http"),
+    )
+    .await
+    .expect("loads");
+    let report = flakeradar::trackers::notes::note_fixed_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &loaded,
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(report.linked.is_empty());
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/77/comments"]
+    );
+}
+
+#[tokio::test]
 async fn a_note_ignores_a_row_with_no_live_note() {
     let db = TestDb::new().await.expect("a test database");
     let short = flaky_test_in(&db, "acme/app", "short", "short").await;

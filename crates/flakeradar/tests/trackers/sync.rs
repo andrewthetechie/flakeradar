@@ -616,6 +616,27 @@ async fn a_slice_that_spends_its_budget_continues_at_once_until_the_pass_ends() 
 }
 
 #[tokio::test]
+async fn a_sync_whose_stop_is_already_cancelled_makes_no_request() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test_in(&db, "acme/app", "p1", "t1").await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(11)).await;
+    let server = MockServer::start().await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    let report = sync_closed_issues(
+        db.connection(),
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &stop,
+    )
+    .await;
+    assert_eq!(report.stopped, Some(github::BatchStop::Stopped));
+    assert_eq!(requested_paths(&server).await, Vec::<String>::new());
+    assert!(!link_of(&db, EntityKind::Test, test).await.checked());
+}
+
+#[tokio::test]
 async fn a_tiny_budget_still_checks_one_row_per_slice() {
     let db = TestDb::new().await.expect("a test database");
     let first = flaky_test_in(&db, "acme/app", "p1", "t1").await;

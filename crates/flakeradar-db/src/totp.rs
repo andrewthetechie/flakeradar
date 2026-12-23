@@ -507,7 +507,63 @@ pub async fn reset(
 
 #[cfg(test)]
 mod tests {
-    use super::Confirmation;
+    use chrono::Utc;
+    use flakeradar_core::auth::{AccessLevel, Caller};
+    use flakeradar_test_support::TestDb;
+    use sea_orm::ConnectionTrait as _;
+
+    use super::{Confirmation, record};
+    use crate::auth::{NewUser, create_user};
+
+    #[tokio::test]
+    async fn a_non_object_audit_detail_keeps_its_shape_without_a_name() {
+        let db = TestDb::new().await.expect("a test database");
+        let actor = Caller::cli();
+        let now = Utc::now().fixed_offset();
+        let user = create_user(
+            db.connection(),
+            &NewUser {
+                username: "totp-audit".to_owned(),
+                password: "correct-horse-1!".to_owned(),
+                access_level: AccessLevel::Read,
+                all_repos: true,
+                repos: Vec::new(),
+                must_change_password: false,
+                created_by: "test".to_owned(),
+            },
+            &actor,
+            None,
+            now,
+        )
+        .await
+        .expect("the User is created");
+        record(
+            db.connection(),
+            "totp.test",
+            user.id,
+            &actor,
+            None,
+            now,
+            Some(serde_json::json!(["kept"])),
+        )
+        .await
+        .expect("the audit entry writes");
+        let row = db
+            .connection()
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT detail::text AS detail FROM audit_events WHERE action = 'totp.test' \
+                 ORDER BY id DESC LIMIT 1"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the audit row reads")
+            .expect("the audit row exists");
+        let detail: Option<String> = row.try_get("", "detail").expect("a detail");
+        let detail: serde_json::Value =
+            serde_json::from_str(detail.as_deref().expect("a detail")).expect("JSON detail");
+        assert_eq!(detail, serde_json::json!(["kept"]));
+    }
 
     #[test]
     fn a_confirmation_never_shows_the_session_secret_or_the_code_hashes() {

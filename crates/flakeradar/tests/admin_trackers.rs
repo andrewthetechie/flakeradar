@@ -20,7 +20,7 @@ use flakeradar_test_support::{
     settings, sign_in, stamp, stamp_link,
 };
 use sea_orm::ConnectionTrait as _;
-use sea_orm::{DbBackend, EntityTrait as _, Statement};
+use sea_orm::{Database, DbBackend, EntityTrait as _, Statement};
 use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -376,6 +376,145 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers every validation branch and missing Tracker refusal"
+)]
+async fn tracker_validation_missing_ids_and_empty_credentials_are_refused_or_unreadable() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com",
+            "credential": "ghs_secret_token"
+        }),
+    )
+    .await;
+    let id = json_id(&tracker);
+    for (body, needle) in [
+        (
+            json!({"name": "x".repeat(101), "kind": "github", "address": "https://github.com"}),
+            "name",
+        ),
+        (
+            json!({"name": "bad\u{1}", "kind": "github", "address": "https://github.com"}),
+            "printable",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "x".repeat(4097)}),
+            "at most",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "bad\ncred"}),
+            "control",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "ftp://example.com"}),
+            "must start with http:// or https://",
+        ),
+    ] {
+        let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(reply.text().contains(needle), "{}", reply.text());
+    }
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({
+            "kind": "github",
+            "declined_label": "other",
+            "default_destination": "acme/triage"
+        })),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(patched.json()["declined_label"], json!("other"));
+    assert_eq!(patched.json()["default_destination"], json!("acme/triage"));
+    let cleared = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"default_destination": null})),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    assert_eq!(cleared.json()["default_destination"], json!(null));
+    let replaced = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_new_token"})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    for (method, uri, body, status) in [
+        (
+            Method::PATCH,
+            format!("/api/admin/trackers/{id}"),
+            Some(json!({"name": "Renamed"})),
+            StatusCode::OK,
+        ),
+        (
+            Method::PATCH,
+            "/api/admin/trackers/999999".to_owned(),
+            Some(json!({"name": "Nope"})),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::PUT,
+            "/api/admin/trackers/999999/credential".to_owned(),
+            Some(json!({"credential": "ghs_new_token"})),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/admin/trackers/999999/test".to_owned(),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::DELETE,
+            "/api/admin/trackers/999999".to_owned(),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::GET,
+            "/api/admin/trackers/3000000000".to_owned(),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let reply = send_json(&app, method, &uri, body).await;
+        assert_eq!(reply.status, status, "{uri}: {}", reply.text());
+    }
+    let key = flakeradar::totp_key::TotpKey::from_base64(TEST_KEY).expect("the key");
+    let empty_sealed = flakeradar::trackers::credential::seal(
+        &key,
+        id,
+        &flakeradar::trackers::credential::TrackerToken::new(""),
+    )
+    .expect("seals");
+    trackers::replace_tracker_credential(db.connection(), id, &empty_sealed, FIXTURE_INSTANT)
+        .await
+        .expect("the empty credential stores");
+    let fetched = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.json()["has_credential"], json!(true));
+    assert_eq!(fetched.json()["credential_state"], json!("unreadable"));
+}
+
+#[tokio::test]
 async fn a_credential_needs_the_encryption_key() {
     let db = TestDb::new().await.expect("a test database");
     let no_key = app_with(&db, &[]);
@@ -455,6 +594,24 @@ async fn changing_the_address_with_live_links_needs_confirm_and_keeps_the_link()
     .await
     .expect("the link stores");
 
+    let unchanged = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": "https://github.com/"})),
+    )
+    .await;
+    assert_eq!(unchanged.status, StatusCode::OK, "{}", unchanged.text());
+    assert_eq!(unchanged.json()["has_credential"], json!(true));
+    let unchanged = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": "https://github.com/"})),
+    )
+    .await;
+    assert_eq!(unchanged.status, StatusCode::OK, "{}", unchanged.text());
+    assert_eq!(unchanged.json()["has_credential"], json!(true));
     let refused = send_json(
         &app,
         Method::PATCH,
@@ -789,6 +946,46 @@ async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assig
     )
     .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+
+    // A non-default Tracker with live links refuses without the default warning.
+    let live_other = create_tracker(
+        &app,
+        json!({"name": "OtherLive", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let live_other_id = json_id(&live_other);
+    let live2 = make_test_case(&project).name("live2").create(&db).await;
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: live2.id,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(live_other_id),
+            destination: Some("acme/app".to_owned()),
+            issue_id: "21".to_owned(),
+            key: "21".to_owned(),
+            url: "https://github.com/acme/app/issues/21".to_owned(),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the second link stores");
+    let refused_other = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{live_other_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(refused_other.status, StatusCode::CONFLICT);
+    let text = refused_other.text();
+    assert!(text.contains("1 live links"), "{text}");
+    assert!(
+        !text.contains("This is the default Tracker"),
+        "a non-default Tracker is not called the default: {text}"
+    );
 }
 
 #[tokio::test]
@@ -885,6 +1082,14 @@ async fn repo_assignment_routes_list_and_store_choices() {
         .is_default(false)
         .create(&db)
         .await;
+    let plugin_default = flakeradar_test_support::make_tracker()
+        .name("TriageDefault")
+        .kind("plugin")
+        .address("https://triage.example")
+        .default_destination("QA")
+        .is_default(false)
+        .create(&db)
+        .await;
 
     let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
@@ -936,6 +1141,16 @@ async fn repo_assignment_routes_list_and_store_choices() {
         ),
         (
             "/api/admin/repos/assignment?repo=acme%2Fone",
+            json!({"use_default_tracker": false, "tracker_id": plugin.id, "destination": "x".repeat(256)}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            json!({"use_default_tracker": false, "tracker_id": plugin.id, "destination": "bad\u{1}"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fone",
             json!({"use_default_tracker": false, "tracker_id": plugin.id}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -958,6 +1173,23 @@ async fn repo_assignment_routes_list_and_store_choices() {
         let reply = send_json(&app, Method::PUT, uri, Some(payload)).await;
         assert_eq!(reply.status, status, "{uri}: {}", reply.text());
     }
+    for (tracker_id, destination) in [
+        (plugin.id, Some(json!("acme/custom"))),
+        (plugin_default.id, None),
+    ] {
+        let mut body = json!({"use_default_tracker": false, "tracker_id": tracker_id});
+        if let Some(destination) = destination {
+            body["destination"] = destination;
+        }
+        let accepted = send_json(
+            &app,
+            Method::PUT,
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            Some(body),
+        )
+        .await;
+        assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
+    }
     let refused_plugin = send_json(
         &app,
         Method::PUT,
@@ -974,4 +1206,124 @@ async fn repo_assignment_routes_list_and_store_choices() {
         refused_plugin.text()
     );
     let _ = one;
+}
+
+#[tokio::test]
+async fn a_credential_replace_whose_tracker_vanishes_before_the_update_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com",
+            "credential": "ghs_secret_token"
+        }),
+    )
+    .await;
+    let id = json_id(&tracker);
+    for statement in [
+        "CREATE FUNCTION skip_tracker_update() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RETURN NULL; END; $$",
+        "CREATE TRIGGER skip_tracker_update BEFORE UPDATE ON trackers \
+         FOR EACH ROW EXECUTE FUNCTION skip_tracker_update()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the suppressing trigger installs");
+    }
+    let reply = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_new_token"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], json!("Tracker not found"));
+    let fetched = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text());
+    assert_eq!(fetched.json()["has_credential"], json!(true));
+    assert_eq!(fetched.json()["credential_state"], json!("ready"));
+    assert!(
+        !audit_actions(&db)
+            .await
+            .iter()
+            .any(|action| action == "tracker.credential"),
+        "the refused replace writes no Audit entry"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_whose_tracker_vanishes_between_statements_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let base = app(&db);
+    let tracker = create_tracker(
+        &base,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com"
+        }),
+    )
+    .await;
+    let id = json_id(&tracker);
+    for statement in [
+        "CREATE SCHEMA shadow",
+        "CREATE SEQUENCE shadow.tracker_selects",
+        "CREATE FUNCTION shadow.tracker_visible() RETURNS boolean LANGUAGE sql VOLATILE \
+         AS $$ SELECT nextval('shadow.tracker_selects') <= 2 $$",
+        "CREATE VIEW shadow.trackers AS SELECT * FROM public.trackers \
+         WHERE shadow.tracker_visible()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanishing view installs");
+    }
+    let url = format!("{}?options=-c%20search_path%3Dshadow%2Cpublic", db.url());
+    let shadow_pool = Database::connect(&url)
+        .await
+        .expect("the shadow connection opens");
+    let shadow = AdminApp {
+        app: build_app(
+            AppState::new(
+                shadow_pool,
+                Arc::new(settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)])),
+            )
+            .expect("app state"),
+        ),
+        cookie: base.cookie,
+    };
+    let reply = send_json(
+        &shadow,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], json!("Tracker not found"));
+    assert!(
+        trackers::tracker_row(db.connection(), id)
+            .await
+            .expect("the Tracker reads")
+            .is_some(),
+        "the rolled-back delete leaves the Tracker"
+    );
+    assert!(
+        !audit_actions(&db)
+            .await
+            .iter()
+            .any(|action| action == "tracker.delete"),
+        "the refused delete writes no Audit entry"
+    );
 }

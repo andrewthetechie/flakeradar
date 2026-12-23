@@ -565,6 +565,133 @@ mod tests {
         assert_eq!(without.text, "arrived");
     }
 
+    #[test]
+    fn more_address_and_request_url_refusals() {
+        let too_long = format!("https://example.com/{}", "a".repeat(2048));
+        assert!(matches!(
+            validate_address(&too_long),
+            Err(super::AddressError::TooLong)
+        ));
+        for address in [
+            "http://user@example.com",
+            "http://:pass@example.com",
+            "https://user:@example.com",
+        ] {
+            assert!(matches!(
+                validate_address(address),
+                Err(super::AddressError::UserInfo)
+            ));
+        }
+        let ftp = url::Url::parse("ftp://example.com").expect("a URL");
+        assert!(matches!(
+            super::validate_request_url(&ftp),
+            Err(super::HttpError::Address(_))
+        ));
+        for text in [
+            "http://user:pass@example.com",
+            "http://user@example.com",
+            "http://:pass@example.com",
+        ] {
+            let userinfo = url::Url::parse(text).expect("a URL");
+            assert!(matches!(
+                super::validate_request_url(&userinfo),
+                Err(super::HttpError::Address(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn scrub_bearer_leaves_an_empty_or_unfinished_header_alone() {
+        assert_eq!(super::scrub("Bearer ", ""), "Bearer ");
+        assert_eq!(super::scrub("bearer   ", ""), "bearer   ");
+        assert_eq!(super::scrub("Bearer\tval", ""), "Bearer ***");
+    }
+
+    #[tokio::test]
+    async fn redirect_edge_cases_and_bad_headers_are_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/noloc"))
+            .respond_with(ResponseTemplate::new(302))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/badloc"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "http://[::1"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/loop"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/loop"))
+            .mount(&server)
+            .await;
+        let http = Http::new().expect("client");
+        let answer = http
+            .send(
+                Method::GET,
+                &format!("{}/noloc", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect("a redirect without Location is the answer");
+        assert_eq!(answer.status, 302);
+        let bad = http
+            .send(
+                Method::GET,
+                &format!("{}/badloc", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("an invalid Location is refused");
+        assert!(matches!(bad, super::HttpError::Address(_)), "{bad}");
+        let looped = http
+            .send(
+                Method::GET,
+                &format!("{}/loop", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("too many redirects are refused");
+        assert!(
+            matches!(looped, super::HttpError::TooManyRedirects),
+            "{looped}"
+        );
+        let bad_name = http
+            .send(
+                Method::GET,
+                &format!("{}/noloc", server.uri()),
+                None,
+                &[("bad header", "x")],
+                None,
+            )
+            .await
+            .expect_err("an invalid header name is refused");
+        assert!(
+            matches!(bad_name, super::HttpError::Address(_)),
+            "{bad_name}"
+        );
+        let bad_value = http
+            .send(
+                Method::GET,
+                &format!("{}/noloc", server.uri()),
+                None,
+                &[("x-bad", "a\nb")],
+                None,
+            )
+            .await
+            .expect_err("an invalid header value is refused");
+        assert!(
+            matches!(bad_value, super::HttpError::Address(_)),
+            "{bad_value}"
+        );
+    }
+
     #[tokio::test]
     async fn a_response_over_the_cap_is_refused() {
         let server = MockServer::start().await;

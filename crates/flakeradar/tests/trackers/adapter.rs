@@ -778,3 +778,146 @@ async fn a_redirect_that_answers_not_found_is_moved_without_a_new_place() {
         "{outcomes:?}"
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one adapter scenario covers login, close-reason and bad-id branches"
+)]
+async fn login_validation_and_close_reasons_and_unusable_issue_ids_answer() {
+    use flakeradar::trackers::{CloseReason, IssueRef};
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let logins = std::sync::Arc::new(std::sync::Mutex::new(vec![
+        String::new(),
+        "x".repeat(101),
+        "bad\u{1}login".to_owned(),
+        "octocat".to_owned(),
+    ]));
+    let logins_for_stub = std::sync::Arc::clone(&logins);
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(move |_request: &wiremock::Request| {
+            let login = logins_for_stub
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(0);
+            ResponseTemplate::new(200).set_body_json(json!({"login": login}))
+        })
+        .mount(&server)
+        .await;
+    for (index, expected) in [
+        "Connected",
+        "Connected",
+        "Connected",
+        "Signed in as octocat",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tracker = make_tracker()
+            .name(&format!("Login{index}"))
+            .address(&server.uri())
+            .credential(TOKEN)
+            .is_default(false)
+            .create(&db)
+            .await;
+        let loaded = registry::load_one(
+            db.connection(),
+            &keys(),
+            &Http::new().expect("http"),
+            tracker.id,
+        )
+        .await
+        .expect("loads")
+        .expect("exists");
+        assert_eq!(
+            loaded
+                .ready()
+                .expect("ready")
+                .check_connection()
+                .await
+                .expect("answers"),
+            expected
+        );
+    }
+    let public = make_tracker()
+        .name("PublicGitHub")
+        .address("https://github.com/")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let row = flakeradar_db::trackers::tracker_row(db.connection(), public.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    let tracker = flakeradar::trackers::GithubTracker::new(
+        row,
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("builds");
+    assert!(format!("{tracker:?}").contains("https://api.github.com"));
+
+    let closes = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&closes)
+        .await;
+    let tracker = make_tracker()
+        .name("Closes")
+        .address(&closes.uri())
+        .credential(TOKEN)
+        .is_default(false)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: tracker.id,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "12".to_owned(),
+        url: String::new(),
+    };
+    for reason in [
+        CloseReason::Completed,
+        CloseReason::Declined,
+        CloseReason::NoReason,
+    ] {
+        client
+            .close(&issue, reason)
+            .await
+            .expect("the close answers");
+    }
+    let bad = IssueRef {
+        issue_id: "not-a-number".to_owned(),
+        ..issue.clone()
+    };
+    assert!(client.comment(&bad, "body").await.is_err());
+    assert!(client.close(&bad, CloseReason::NoReason).await.is_err());
+    assert!(client.reopen(&bad).await.is_err());
+    let requests = closes.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 3);
+    let reasons: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            serde_json::from_slice::<serde_json::Value>(&request.body)
+                .expect("JSON body")
+                .get("state_reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(reasons, vec!["completed", "not_planned", "none"]);
+}

@@ -215,6 +215,128 @@ async fn a_disabled_tracker_files_checks_and_notes_nothing_and_keeps_its_links()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the stop rule for filing and fixed notes with two Trackers"
+)]
+async fn two_stopping_trackers_keep_the_stop_and_file_and_note_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&server)
+        .await;
+    let a = make_tracker()
+        .name("A")
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let b = make_tracker()
+        .name("B")
+        .is_default(false)
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let a_file = flaky_test_in(&db, "acme/a").await;
+    let b_file = flaky_test_in(&db, "acme/b").await;
+    trackers::assign_repo(
+        db.connection(),
+        "acme/b",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(b.id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment stores");
+    let disabled = make_tracker()
+        .name("Disabled")
+        .is_default(false)
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    trackers::set_tracker_enabled(db.connection(), disabled.id, false, FIXTURE_INSTANT)
+        .await
+        .expect("disables")
+        .expect("exists");
+    let loaded: Vec<LoadedTracker> =
+        registry::load(db.connection(), &keys(), &Http::new().expect("http"))
+            .await
+            .expect("loads");
+    assert_eq!(loaded.len(), 3);
+
+    let stop = CancellationToken::new();
+    let clock = system_clock();
+    let filed = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[a_file, b_file],
+        &settings(),
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(
+        filed.stopped,
+        Some(flakeradar::trackers::BatchStop::RateLimited)
+    );
+
+    let (a_note, b_note) = (a_file, b_file);
+    for (test, tracker, destination, number) in [
+        (a_note, a.id, "acme/a", "71"),
+        (b_note, b.id, "acme/b", "72"),
+    ] {
+        issue_links::store_filed_link(
+            db.connection(),
+            IssueTarget {
+                entity: EntityKind::Test,
+                entity_id: test,
+            },
+            NewFiledLink {
+                tracker_id: Some(tracker),
+                destination: Some(destination.to_owned()),
+                issue_id: number.to_owned(),
+                key: number.to_owned(),
+                url: format!("https://github.com/{destination}/issues/{number}"),
+            },
+            FIXTURE_INSTANT,
+        )
+        .await
+        .expect("the link stores");
+    }
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE test_cases SET clean_streak = 3 WHERE id IN ({a_note}, {b_note})"
+        ))
+        .await
+        .expect("the streaks write");
+    let mut note_settings = settings();
+    note_settings.fixed_streak = 3;
+    let noted = flakeradar::trackers::note_fixed_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[a_note, b_note],
+        &note_settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert!(noted.linked.is_empty());
+    assert_eq!(
+        noted.stopped,
+        Some(flakeradar::trackers::BatchStop::RateLimited)
+    );
+}
+
+#[tokio::test]
 async fn post_delete_close_invokes_each_issues_own_tracker() {
     let db = TestDb::new().await.expect("a test database");
     let a_server = MockServer::start().await;
@@ -290,6 +412,31 @@ async fn post_delete_close_invokes_each_issues_own_tracker() {
         .await;
     assert_eq!(a_server.received_requests().await.expect("record").len(), 2);
     assert_eq!(b_server.received_requests().await.expect("record").len(), 2);
+}
+
+#[tokio::test]
+async fn post_delete_close_skips_a_missing_tracker_and_one_without_a_credential() {
+    let db = TestDb::new().await.expect("a test database");
+    let plain = make_tracker()
+        .name("Plain")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let filed = [
+        flakeradar_db::FiledIssue {
+            tracker_id: 999_999,
+            destination: "acme/app".to_owned(),
+            issue_id: "11".to_owned(),
+        },
+        flakeradar_db::FiledIssue {
+            tracker_id: plain.id,
+            destination: "acme/app".to_owned(),
+            issue_id: "22".to_owned(),
+        },
+    ];
+    let http = Http::new().expect("http");
+    flakeradar::trackers::sync::close_filed_for_trackers(db.connection(), &keys(), &http, &filed)
+        .await;
 }
 
 #[tokio::test]

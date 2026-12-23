@@ -109,6 +109,29 @@ async fn the_note_step_skips_the_link_this_same_pass_filed(kind: EntityKind) {
 }
 
 #[tokio::test]
+async fn a_processed_report_without_a_ready_tracker_does_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let loaded = flakeradar::trackers::registry::load(
+        db.connection(),
+        &flakeradar::totp_key::TotpKeys::default(),
+        &flakeradar::trackers::http::Http::new().expect("http"),
+    )
+    .await
+    .expect("the registry loads");
+    assert!(loaded.iter().all(|item| item.ready().is_none()));
+    flakeradar::trackers::hook::on_report_processed_with(
+        db.connection(),
+        &processed(&[test], &[]),
+        &gh_settings(&[]),
+        &loaded,
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn the_note_step_skips_the_link_this_same_pass_filed_for_a_test() {
     the_note_step_skips_the_link_this_same_pass_filed(EntityKind::Test).await;
 }

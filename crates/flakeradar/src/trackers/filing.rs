@@ -929,3 +929,118 @@ async fn commit_filed_link(
         issue_links::StoreFiled::TrackerGone => FiledLink::TrackerGone,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use flakeradar_core::model::EntityKind;
+    use flakeradar_core::tracker::TrackerKind;
+    use flakeradar_test_support::{TestDb, system_clock};
+
+    use super::{FileRequest, Filed, Health, file_one};
+    use crate::trackers::policy::{BatchStop, Verdict};
+    use crate::trackers::{
+        CloseReason, CreateIssue, CreatedIssue, IssueOutcome, IssueRef, Tracker, TrackerError,
+        TrackerLimits,
+    };
+
+    /// A Tracker whose `201` carries a verdict other than `Other`.
+    struct CreatedRateLimited;
+
+    impl Tracker for CreatedRateLimited {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+
+        fn kind(&self) -> TrackerKind {
+            TrackerKind::GitHub
+        }
+
+        fn limits(&self) -> TrackerLimits {
+            TrackerLimits {
+                body_max_chars: 100,
+                state_batch: 1,
+            }
+        }
+
+        fn check_connection(&self) -> crate::BoxFuture<'_, Result<String, TrackerError>> {
+            Box::pin(async { Ok("connected".to_owned()) })
+        }
+
+        fn create_issue<'a>(
+            &'a self,
+            _req: CreateIssue<'a>,
+        ) -> crate::BoxFuture<'a, Result<CreatedIssue, TrackerError>> {
+            Box::pin(async {
+                Err(TrackerError {
+                    verdict: Verdict::RateLimited,
+                    retry_after: Some(std::time::Duration::from_secs(60)),
+                    detail: "a rate-limited answer with status 201".to_owned(),
+                    remaining: Some("0".to_owned()),
+                    status: Some(201),
+                    unstamped: false,
+                })
+            })
+        }
+
+        fn comment<'a>(
+            &'a self,
+            _issue: &'a IssueRef,
+            _body: &'a str,
+        ) -> crate::BoxFuture<'a, Result<(), TrackerError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(
+            &'a self,
+            _issue: &'a IssueRef,
+            _reason: CloseReason,
+        ) -> crate::BoxFuture<'a, Result<(), TrackerError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reopen<'a>(
+            &'a self,
+            _issue: &'a IssueRef,
+        ) -> crate::BoxFuture<'a, Result<(), TrackerError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read_states<'a>(
+            &'a self,
+            _issues: &'a [IssueRef],
+        ) -> crate::BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_201_with_a_rate_limited_verdict_stops_after_its_own_rule() {
+        let db = TestDb::new().await.expect("a test database");
+        let request = FileRequest::new(
+            EntityKind::Test,
+            1,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        let clock = system_clock();
+        let mut health = Health::default();
+        let filed = file_one(
+            db.connection(),
+            &request,
+            &CreatedRateLimited,
+            "flakeradar",
+            &clock,
+            &mut health,
+        )
+        .await;
+        assert!(
+            matches!(filed, Filed::Stop(BatchStop::RateLimited)),
+            "a 201 with a rate-limit verdict stops the batch"
+        );
+        assert_eq!(
+            health.error.as_deref(),
+            Some("a rate-limited answer with status 201")
+        );
+    }
+}

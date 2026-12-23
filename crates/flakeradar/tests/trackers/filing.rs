@@ -3293,3 +3293,104 @@ async fn a_repo_that_uses_no_tracker_is_not_a_filing_candidate() {
         );
     }
 }
+
+/// A Tracker whose `201` answer carries the rate-limit verdict.
+struct CreatedRateLimited;
+
+impl github::Tracker for CreatedRateLimited {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+
+    fn kind(&self) -> flakeradar_core::tracker::TrackerKind {
+        flakeradar_core::tracker::TrackerKind::GitHub
+    }
+
+    fn limits(&self) -> github::TrackerLimits {
+        github::TrackerLimits {
+            body_max_chars: 100,
+            state_batch: 1,
+        }
+    }
+
+    fn check_connection(&self) -> flakeradar::BoxFuture<'_, Result<String, github::TrackerError>> {
+        Box::pin(async { Ok("connected".to_owned()) })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        _req: github::CreateIssue<'a>,
+    ) -> flakeradar::BoxFuture<'a, Result<github::CreatedIssue, github::TrackerError>> {
+        Box::pin(async {
+            Err(github::TrackerError {
+                verdict: github::Verdict::RateLimited,
+                retry_after: Some(std::time::Duration::from_secs(60)),
+                detail: "a rate-limited answer with status 201".to_owned(),
+                remaining: Some("0".to_owned()),
+                status: Some(201),
+                unstamped: false,
+            })
+        })
+    }
+
+    fn comment<'a>(
+        &'a self,
+        _issue: &'a github::IssueRef,
+        _body: &'a str,
+    ) -> flakeradar::BoxFuture<'a, Result<(), github::TrackerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close<'a>(
+        &'a self,
+        _issue: &'a github::IssueRef,
+        _reason: github::CloseReason,
+    ) -> flakeradar::BoxFuture<'a, Result<(), github::TrackerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reopen<'a>(
+        &'a self,
+        _issue: &'a github::IssueRef,
+    ) -> flakeradar::BoxFuture<'a, Result<(), github::TrackerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read_states<'a>(
+        &'a self,
+        _issues: &'a [github::IssueRef],
+    ) -> flakeradar::BoxFuture<'a, Result<Vec<github::IssueOutcome>, github::TrackerError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[tokio::test]
+async fn a_201_with_a_rate_limited_verdict_stops_the_batch() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker_id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let test = flaky_test(&db).await;
+    let row = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+        .await
+        .expect("the Tracker reads")
+        .expect("the Tracker exists");
+    let loaded = github::registry::LoadedTracker {
+        tracker: row,
+        client: Some(Arc::new(CreatedRateLimited)),
+        state: github::registry::TrackerState::Ready,
+    };
+    let report = github::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &[loaded],
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(report.stopped, Some(github::BatchStop::RateLimited));
+    assert!(report.linked.is_empty());
+    assert_eq!(link_of(&db, EntityKind::Test, test).await.number, None);
+}

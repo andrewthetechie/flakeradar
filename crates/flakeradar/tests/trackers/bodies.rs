@@ -297,6 +297,10 @@ async fn a_job_body_without_history_still_carries_the_table_heading() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one body names every outcome, runner and URL shape it can print"
+)]
 fn a_job_body_names_every_outcome_runner_and_link_it_has() {
     use flakeradar_core::{
         dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut, dto::RunnerStatOut,
@@ -362,6 +366,11 @@ fn a_job_body_names_every_outcome_runner_and_link_it_has() {
                 "ubuntu-latest",
             ),
             execution(JobOutcome::Failed, "https://ci.example.com/job/10", ""),
+            execution(JobOutcome::Passed, "", ""),
+            execution(JobOutcome::Failed, "https://ci.example.com/job/(1)", ""),
+            execution(JobOutcome::Failed, "https://ci.example.com/job/a b", ""),
+            execution(JobOutcome::Failed, "https://ci.example.com/job/a\u{1}b", ""),
+            execution(JobOutcome::Failed, "https://ci.example.com/job/a<b", ""),
         ],
         runners: vec![RunnerStatOut {
             labels: vec!["self-hosted".to_owned()],
@@ -388,6 +397,14 @@ fn a_job_body_names_every_outcome_runner_and_link_it_has() {
     assert!(
         body.contains("  - `self-hosted`: 1 unexplained of 2 executions"),
         "a runner with no name is named by its labels: {body}"
+    );
+    assert!(
+        body.contains("| — |"),
+        "an empty or unsafe Job URL has no link: {body}"
+    );
+    assert!(
+        !body.contains("job/a b") && !body.contains("job/a\u{1}b") && !body.contains("job/a<b"),
+        "whitespace, control and markup URL text never reaches the body: {body}"
     );
 }
 
@@ -687,4 +704,78 @@ fn a_body_uses_the_trackers_character_limit() {
         120,
     );
     assert!(body.chars().count() <= 120, "{body}");
+}
+
+#[test]
+fn a_job_body_names_a_runner_with_neither_name_nor_labels() {
+    use flakeradar_core::{
+        dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut, dto::RunnerStatOut,
+        model::JobOutcome,
+    };
+    let job = JobRow {
+        id: 3,
+        name: "unit".to_owned(),
+        flakiness_score: score(0.5),
+        confirmed_flake_count: 1,
+    };
+    let execution = JobExecutionOut {
+        id: 1,
+        status: "failed".to_owned(),
+        outcome: JobOutcome::Failed,
+        commit_sha: "a1b2c3d4".to_owned(),
+        branch: "main".to_owned(),
+        ci_run_id: CiRunId::new("9").expect("a CI run id"),
+        ci_run_attempt: 1,
+        ci_job_id: "unit".to_owned(),
+        url: String::new(),
+        runner_name: String::new(),
+        runner_labels: Vec::new(),
+        started_at: None,
+        completed_at: None,
+        created_at: FIXTURE_INSTANT,
+        explained_by: Vec::new(),
+        explained_by_jobs: Vec::new(),
+    };
+    let history = JobHistoryOut {
+        job: JobOut {
+            id: 3,
+            repo: "acme/app".to_owned(),
+            provider: "github".to_owned(),
+            pipeline: "ci".to_owned(),
+            name: "unit".to_owned(),
+            flakiness_score: Score::new(0.5).expect("a score"),
+            tier: flakeradar_core::model::Tier::Suspect,
+            confirmed_flake_count: 1,
+            clean_streak: 0,
+            trend: None,
+            last_status: "failed".to_owned(),
+            last_seen_at: FIXTURE_INSTANT,
+            summary: false,
+            acknowledged_until: None,
+            acknowledge_reason: None,
+            issue: None,
+            impacted_runs: 0,
+            impacted_branches: 0,
+            time_lost_seconds: 0.0,
+        },
+        unexplained_failures: 1,
+        explained_failures: 0,
+        executions: vec![execution],
+        runners: vec![RunnerStatOut {
+            labels: vec![String::new()],
+            runner_name: Some(String::new()),
+            executions: 1,
+            unexplained_failures: 1,
+        }],
+        score_history: Vec::new(),
+    };
+    let body = github::job_issue_body(
+        &job,
+        "ci",
+        "acme/app",
+        Some(&history),
+        &gh_settings(&[]),
+        BODY_MAX,
+    );
+    assert!(body.contains("(no labels)"), "{body}");
 }

@@ -872,6 +872,39 @@ async fn a_foreign_key_failure_from_an_unknown_constraint_is_a_database_error() 
 }
 
 #[tokio::test]
+async fn a_sqlstate_fk_failure_without_a_known_constraint_is_a_database_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    for statement in [
+        "CREATE FUNCTION fail_sqlstate_fk() RETURNS trigger AS $$ BEGIN \
+         RAISE EXCEPTION '23503 from an unknown constraint' USING ERRCODE = '23503'; END; $$ \
+         LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_sqlstate_fk BEFORE INSERT ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION fail_sqlstate_fk()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the trigger installs");
+    }
+    let failed = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(5),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("a SQLSTATE foreign-key failure with no known constraint is reported");
+    assert!(
+        matches!(failed, flakeradar_db::DbError::Database(_)),
+        "{failed}"
+    );
+}
+
+#[tokio::test]
 async fn record_check_moves_a_link_to_another_destination_and_issue() {
     let db = TestDb::new().await.expect("a test database");
     let test = stored_test(&db).await;

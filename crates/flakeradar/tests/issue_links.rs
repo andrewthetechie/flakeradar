@@ -20,8 +20,8 @@ use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::trackers::{self, NewTracker, RepoAssignmentChoice};
 use flakeradar_test_support::{
     CapturedLog, Reply, TestDb, ensure_test_default_tracker, link_of, make_job, make_pipeline,
-    make_project, make_test_case, request_with_headers, send, settings, sign_in, stamp, stamp_link,
-    system_clock,
+    make_project, make_test_case, make_tracker, request_with_headers, send, settings, sign_in,
+    stamp, stamp_link, system_clock,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -902,6 +902,66 @@ async fn the_same_number_in_another_destination_is_a_conflict_unless_replaced() 
     assert_eq!(
         replaced.json()["issue"]["url"],
         json!("https://github.com/acme/triage/issues/12")
+    );
+}
+
+#[tokio::test]
+async fn the_same_number_on_another_tracker_is_a_conflict_unless_replaced() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let other = make_tracker()
+        .name("Other")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let first = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(other.id),
+            destination: Some("acme/app".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment changes");
+    let conflict = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text());
+    let replaced = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT tracker_id FROM issue_links WHERE test_case_id = $1",
+            [test.id.into()],
+        ))
+        .await
+        .expect("the link row reads")
+        .expect("the link row exists");
+    let stored: i32 = sea_orm::TryGetable::try_get(&row, "", "tracker_id").expect("a tracker id");
+    assert_eq!(
+        stored, other.id,
+        "the replacement moves to the assigned Tracker"
     );
 }
 

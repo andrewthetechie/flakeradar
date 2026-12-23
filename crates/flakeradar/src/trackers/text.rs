@@ -261,4 +261,32 @@ mod tests {
             "tests.test_cart::test_total"
         );
     }
+
+    #[test]
+    fn controls_and_escapes_are_handled_in_every_text_helper() {
+        assert_eq!(safe_line("a\u{1}b\tc"), "a b c");
+        assert_eq!(plain_line("a\u{1}b\nc"), "a b c");
+        assert_eq!(safe_inline("a\\b~c|d_e_x_y"), "a\\\\b\\~c\\|d_e_x_y");
+        assert_eq!(safe_code("a\u{1}b`c"), "a b'c");
+        assert_eq!(plain_line("a_b"), "a_b");
+        assert_eq!(safe_inline("_lead_trail_"), "\\_lead_trail\\_");
+    }
+
+    #[test]
+    fn fit_body_handles_a_body_that_does_not_fit_the_first_line_or_fence_reserve() {
+        assert_eq!(fit_body("abcdef", 3), "abc");
+        assert_eq!(fit_body("```\nabcdefghij", 4), "\n```");
+        let balanced = fit_body("```\ncode\n```\n\nfooter text", 25);
+        assert!(balanced.chars().count() <= 25, "{balanced}");
+        assert!(balanced.contains("```"), "{balanced}");
+        let unclosed = fit_body("```\nabcdefghij", 8);
+        assert!(unclosed.ends_with("```"), "{unclosed}");
+        assert_eq!(fit_body("````\nabcdefghij", 4), "");
+        let closed = fit_body("```\ncode\n```\nlong tail here", 20);
+        assert!(closed.chars().count() <= 20, "{closed}");
+        let different = fit_body("```\n````\nlong tail here", 15);
+        assert!(different.ends_with("```"), "{different}");
+        let newline = fit_body("```\n\nabcdefghijkl", 9);
+        assert!(newline.ends_with("```"), "{newline}");
+    }
 }

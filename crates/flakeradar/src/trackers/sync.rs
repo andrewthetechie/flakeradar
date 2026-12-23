@@ -646,3 +646,39 @@ pub async fn close_filed_for_trackers(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use flakeradar_db::clock::{SharedClock, SharedMonotonic, SystemMonotonic};
+    use flakeradar_test_support::{TestDb, system_clock};
+    use tokio_util::sync::CancellationToken;
+
+    use super::SyncPass;
+    use crate::settings::Settings;
+
+    #[tokio::test]
+    async fn an_empty_sync_pass_logs_once_and_stays_done() {
+        let db = TestDb::new().await.expect("a test database");
+        let settings = Settings::default();
+        let clock: SharedClock = system_clock();
+        let monotonic: SharedMonotonic = Arc::new(SystemMonotonic::new());
+        let stop = CancellationToken::new();
+        let mut pass = SyncPass {
+            trackers: Vec::new(),
+            logged: false,
+        };
+        assert!(
+            !pass
+                .slice(db.connection(), &settings, &clock, &monotonic, &stop)
+                .await
+        );
+        assert!(
+            !pass
+                .slice(db.connection(), &settings, &clock, &monotonic, &stop)
+                .await
+        );
+        assert_eq!(pass.report().stopped, None);
+    }
+}
