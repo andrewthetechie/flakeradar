@@ -528,6 +528,77 @@ async fn an_empty_database_gets_no_tracker() {
     assert_eq!(count.try_get::<i64>("", "value").expect("count"), 0);
 }
 
+/// One migrated link row, checked field for field.
+struct ExpectedLink<'a> {
+    tracker_id: i32,
+    destination: &'a str,
+    issue_id: &'a str,
+    key: &'a str,
+    url: &'a str,
+    state: &'a str,
+    filed: bool,
+    checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    fixed_noted_at: Option<chrono::DateTime<chrono::Utc>>,
+    closed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The link row of `column` = `id`.
+fn find_link<'a>(
+    rows: &'a [sea_orm::QueryResult],
+    column: &str,
+    id: i32,
+) -> &'a sea_orm::QueryResult {
+    rows.iter()
+        .find(|row| {
+            row.try_get::<Option<i32>>("", column)
+                .expect("the target id reads")
+                == Some(id)
+        })
+        .expect("the link row exists")
+}
+
+/// Asserts every column a legacy link copies.
+fn assert_link_row(row: &sea_orm::QueryResult, expected: &ExpectedLink<'_>) {
+    assert_eq!(
+        row.try_get::<i32>("", "tracker_id").expect("tracker_id"),
+        expected.tracker_id
+    );
+    assert_eq!(
+        row.try_get::<String>("", "destination")
+            .expect("destination"),
+        expected.destination
+    );
+    assert_eq!(
+        row.try_get::<String>("", "issue_id").expect("issue_id"),
+        expected.issue_id
+    );
+    assert_eq!(row.try_get::<String>("", "key").expect("key"), expected.key);
+    assert_eq!(row.try_get::<String>("", "url").expect("url"), expected.url);
+    assert_eq!(
+        row.try_get::<String>("", "state").expect("state"),
+        expected.state
+    );
+    assert_eq!(
+        row.try_get::<bool>("", "filed").expect("filed"),
+        expected.filed
+    );
+    assert_eq!(
+        row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "checked_at")
+            .expect("checked_at"),
+        expected.checked_at
+    );
+    assert_eq!(
+        row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "fixed_noted_at")
+            .expect("fixed_noted_at"),
+        expected.fixed_noted_at
+    );
+    assert_eq!(
+        row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "closed_at")
+            .expect("closed_at"),
+        expected.closed_at
+    );
+}
+
 /// Every legacy link and remembered close on Tests and Jobs moves to a default
 /// GitHub Tracker, declined stays declined, and Repos get their forge.
 #[tokio::test]
@@ -556,7 +627,9 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
                github_issue_last_closed_number, github_issue_last_closed_at) VALUES \
                (1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'open', now(), now(), 11, true, '2026-11-01T10:00:00+00:00', false, '2026-11-02T10:00:00+00:00', NULL, NULL), \
                (2, 1, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'declined', now(), now(), 12, false, NULL, true, NULL, NULL, NULL), \
-               (3, 1, 'cccccccccccccccccccccccccccccccccccccccc', 'closed', now(), now(), NULL, NULL, NULL, false, NULL, 13, '2026-11-03T10:00:00+00:00');\
+               (3, 1, 'cccccccccccccccccccccccccccccccccccccccc', 'closed', now(), now(), NULL, NULL, NULL, false, NULL, 13, '2026-11-03T10:00:00+00:00'), \
+               (4, 1, 'dddddddddddddddddddddddddddddddddddddddd', 'null-filed', now(), now(), 14, NULL, NULL, false, NULL, NULL, NULL), \
+               (5, 1, 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'both', now(), now(), 15, true, NULL, false, NULL, 9, '2026-11-03T10:00:00+00:00');\
              INSERT INTO jobs (id, pipeline_id, name, last_seen_at, created_at, \
                github_issue_number, github_issue_filed, github_issue_checked_at, \
                github_issue_closed, github_issue_fixed_noted_at, \
@@ -575,7 +648,7 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
         .connection()
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT name, kind, address, issue_label, declined_label, enabled, is_default, \
+            "SELECT id, name, kind, address, issue_label, declined_label, enabled, is_default, \
                     credential_key_id FROM trackers"
                 .to_owned(),
         ))
@@ -601,6 +674,9 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
             .expect("credential"),
         None
     );
+    let tracker_id: i32 = tracker.try_get("", "id").expect("id");
+    assert!(tracker_id > 0);
+    let instant = |text: &str| parsed(text).with_timezone(&chrono::Utc);
     let forge = db
         .connection()
         .query_one_raw(Statement::from_string(
@@ -623,86 +699,151 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
         .connection()
         .query_all_raw(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT test_case_id, job_id, destination, issue_id, key, url, state, filed, \
-                    closed_at, checked_at, fixed_noted_at FROM issue_links \
+            "SELECT test_case_id, job_id, tracker_id, destination, issue_id, key, url, state, \
+                    filed, closed_at, checked_at, fixed_noted_at FROM issue_links \
               ORDER BY destination, test_case_id NULLS LAST, job_id"
                 .to_owned(),
         ))
         .await
         .expect("links read");
-    assert_eq!(rows.len(), 6);
-    let state_of =
-        |row: &sea_orm::QueryResult| -> String { row.try_get("", "state").expect("state") };
-    assert!(rows.iter().all(|row| {
-        row.try_get::<String>("", "destination")
-            .expect("destination")
-            == "acme/app"
-    }));
-    let open_test = rows
-        .iter()
-        .find(|row| row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(1))
-        .expect("open test link");
-    assert_eq!(state_of(open_test), "open");
-    assert_eq!(open_test.try_get::<String>("", "key").expect("key"), "11");
-    assert!(open_test.try_get::<bool>("", "filed").expect("filed"));
-    assert!(
-        open_test
-            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "checked_at")
-            .expect("checked")
-            .is_some()
+    assert_eq!(rows.len(), 8);
+    let open_test = find_link(&rows, "test_case_id", 1);
+    assert_link_row(
+        open_test,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "11",
+            key: "11",
+            url: "https://github.com/acme/app/issues/11",
+            state: "open",
+            filed: true,
+            checked_at: Some(instant(checked)),
+            fixed_noted_at: Some(instant(noted)),
+            closed_at: None,
+        },
     );
-    assert!(
-        open_test
-            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "fixed_noted_at")
-            .expect("noted")
-            .is_some()
+    let declined_test = find_link(&rows, "test_case_id", 2);
+    assert_link_row(
+        declined_test,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "12",
+            key: "12",
+            url: "https://github.com/acme/app/issues/12",
+            state: "declined",
+            filed: false,
+            checked_at: None,
+            fixed_noted_at: None,
+            closed_at: None,
+        },
     );
-    let declined_test = rows
-        .iter()
-        .find(|row| row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(2))
-        .expect("declined test link");
-    assert_eq!(state_of(declined_test), "declined");
+    let closed_test = find_link(&rows, "test_case_id", 3);
+    assert_link_row(
+        closed_test,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "13",
+            key: "13",
+            url: "https://github.com/acme/app/issues/13",
+            state: "closed",
+            filed: false,
+            checked_at: None,
+            fixed_noted_at: None,
+            closed_at: Some(instant(closed)),
+        },
+    );
+    let null_filed_test = find_link(&rows, "test_case_id", 4);
+    assert_link_row(
+        null_filed_test,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "14",
+            key: "14",
+            url: "https://github.com/acme/app/issues/14",
+            state: "open",
+            filed: false,
+            checked_at: None,
+            fixed_noted_at: None,
+            closed_at: None,
+        },
+    );
+    let both_test = find_link(&rows, "test_case_id", 5);
+    assert_link_row(
+        both_test,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "15",
+            key: "15",
+            url: "https://github.com/acme/app/issues/15",
+            state: "open",
+            filed: true,
+            checked_at: None,
+            fixed_noted_at: None,
+            closed_at: None,
+        },
+    );
     assert_eq!(
-        declined_test.try_get::<String>("", "key").expect("key"),
-        "12"
+        rows.iter()
+            .filter(|row| {
+                row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(5)
+            })
+            .count(),
+        1,
+        "a live link drops its remembered close"
     );
-    let closed_test = rows
-        .iter()
-        .find(|row| row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(3))
-        .expect("closed test link");
-    assert_eq!(state_of(closed_test), "closed");
-    assert_eq!(closed_test.try_get::<String>("", "key").expect("key"), "13");
-    assert_eq!(
-        closed_test
-            .try_get::<Option<String>>("", "url")
-            .expect("url")
-            .as_deref(),
-        Some("https://github.com/acme/app/issues/13")
+    let open_job = find_link(&rows, "job_id", 1);
+    assert_link_row(
+        open_job,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "21",
+            key: "21",
+            url: "https://github.com/acme/app/issues/21",
+            state: "open",
+            filed: true,
+            checked_at: Some(instant(checked)),
+            fixed_noted_at: Some(instant(noted)),
+            closed_at: None,
+        },
     );
-    assert!(
-        closed_test
-            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "closed_at")
-            .expect("closed_at")
-            .is_some()
+    let declined_job = find_link(&rows, "job_id", 2);
+    assert_link_row(
+        declined_job,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "22",
+            key: "22",
+            url: "https://github.com/acme/app/issues/22",
+            state: "declined",
+            filed: false,
+            checked_at: None,
+            fixed_noted_at: None,
+            closed_at: None,
+        },
     );
-    let open_job = rows
-        .iter()
-        .find(|row| row.try_get::<Option<i32>>("", "job_id").expect("id") == Some(1))
-        .expect("open job link");
-    assert_eq!(state_of(open_job), "open");
-    assert_eq!(open_job.try_get::<String>("", "key").expect("key"), "21");
-    let declined_job = rows
-        .iter()
-        .find(|row| row.try_get::<Option<i32>>("", "job_id").expect("id") == Some(2))
-        .expect("declined job link");
-    assert_eq!(state_of(declined_job), "declined");
-    let closed_job = rows
-        .iter()
-        .find(|row| row.try_get::<Option<i32>>("", "job_id").expect("id") == Some(3))
-        .expect("closed job link");
-    assert_eq!(state_of(closed_job), "closed");
-    assert_eq!(closed_job.try_get::<String>("", "key").expect("key"), "23");
-    let _ = (checked, noted, closed);
+    let closed_job = find_link(&rows, "job_id", 3);
+    assert_link_row(
+        closed_job,
+        &ExpectedLink {
+            tracker_id,
+            destination: "acme/app",
+            issue_id: "23",
+            key: "23",
+            url: "https://github.com/acme/app/issues/23",
+            state: "closed",
+            filed: false,
+            checked_at: None,
+            fixed_noted_at: None,
+            closed_at: Some(instant(closed)),
+        },
+    );
 }
 
 /// A failure half way through 0012 rolls the whole migration back.
