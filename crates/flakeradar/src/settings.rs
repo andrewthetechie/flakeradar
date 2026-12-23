@@ -573,7 +573,7 @@ pub struct Settings {
     pub github_issue_label: String,
     /// The Flakiness score a Test must reach before FlakeRadar files an issue.
     ///
-    /// Its shipped value is [`defaults::GITHUB_ISSUE_MIN_SCORE`], which says why it
+    /// Its shipped value is [`defaults::ISSUE_MIN_SCORE`], which says why it
     /// starts at the tier's score but is its own knob.
     pub github_issue_min_score: f64,
     /// The Proven flake count a Test must reach before an issue is filed. `0` skips the gate.
@@ -582,7 +582,7 @@ pub struct Settings {
     pub github_issue_min_failures: i64,
     /// How many linked Tests, and separately Jobs, one maintenance sync checks.
     ///
-    /// Its shipped value is [`defaults::GITHUB_SYNC_BATCH`], whose doc says what a
+    /// Its shipped value is [`defaults::SYNC_BATCH`], whose doc says what a
     /// change costs at GitHub.
     pub github_sync_batch: i64,
     /// The Clean streak at which FlakeRadar comments once that a fix appears to hold.
@@ -590,7 +590,7 @@ pub struct Settings {
     /// Whether to also close the issue whose fix appears to hold.
     pub github_close_fixed: bool,
     /// How many days a closed issue stays eligible to be reopened instead of
-    /// refiled; `0` disables reopening. Defaults to `defaults::GITHUB_REOPEN_DAYS`.
+    /// refiled; `0` disables reopening. Defaults to `defaults::REOPEN_DAYS`.
     pub github_reopen_days: i64,
     /// The public base URL of this instance, used for deep links. Empty means none.
     pub public_url: PublicUrl,
@@ -682,13 +682,13 @@ impl Default for Settings {
             new_test_days: defaults::NEW_TEST_DAYS,
             github_token: Secret::new(""),
             github_issue_label: "flakeradar".to_owned(),
-            github_issue_min_score: defaults::GITHUB_ISSUE_MIN_SCORE,
+            github_issue_min_score: defaults::ISSUE_MIN_SCORE,
             github_issue_min_proven_flakes: 0,
             github_issue_min_failures: 0,
-            github_sync_batch: defaults::GITHUB_SYNC_BATCH,
+            github_sync_batch: defaults::SYNC_BATCH,
             github_fixed_streak: 0,
             github_close_fixed: false,
-            github_reopen_days: defaults::GITHUB_REOPEN_DAYS,
+            github_reopen_days: defaults::REOPEN_DAYS,
             public_url: PublicUrl::default(),
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),

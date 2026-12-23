@@ -173,11 +173,15 @@ pub fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// The GitHub issue a Test or Job was filed as, if any.
+/// The issue URL on `web_base` for a Test or Job's issue number, if any.
+///
+/// `web_base` is the Tracker's web address without a trailing slash, so a
+/// self-hosted Tracker stores and accepts URLs on its own address.
 #[must_use]
-pub fn issue_url(repo: &str, number: Option<i64>) -> Option<String> {
+pub fn issue_url(web_base: &str, repo: &str, number: Option<i64>) -> Option<String> {
     let number = number?;
-    Some(format!("https://github.com/{repo}/issues/{number}"))
+    let base = web_base.trim_end_matches('/');
+    Some(format!("{base}/{repo}/issues/{number}"))
 }
 
 /// A reported file path made relative to the Repo root.

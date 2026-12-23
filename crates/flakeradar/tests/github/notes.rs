@@ -1585,8 +1585,15 @@ async fn an_unlink_after_a_rearm_clears_the_kept_stamp(kind: EntityKind) {
     assert_eq!(cleared.filed, None, "unlink drops the provenance");
     assert_eq!(cleared.number, None, "unlink drops the number");
     assert!(!cleared.checked(), "unlink drops the stamp the re-arm kept");
+    let tracker_id = flakeradar_db::trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker")
+        .id;
     assert!(
-        linked_for_check(db.connection(), kind, 10)
+        linked_for_check(db.connection(), kind, tracker_id, 10)
             .await
             .expect("the rotation reads")
             .is_empty(),

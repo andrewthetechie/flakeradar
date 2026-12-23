@@ -17,7 +17,8 @@ use flakeradar_db::issue_links::{
 };
 use flakeradar_db::trackers::{self, AssignmentError, ResolveAssignmentError};
 use flakeradar_test_support::{
-    FIXTURE_INSTANT, TestDb, link_of, make_project, make_test_case, make_tracker, stamp, stamp_link,
+    FIXTURE_INSTANT, TestDb, ensure_test_default_tracker, link_of, make_project, make_test_case,
+    make_tracker, stamp, stamp_link,
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{ActiveModelTrait as _, EntityTrait as _, IntoActiveModel as _, Set};
@@ -218,6 +219,9 @@ async fn reopenable_clamps_an_unrepresentable_window_and_keeps_the_edge_of_anoth
 
 /// One Test in `acme/app`, ready for a filed-link store to target.
 async fn stored_test(db: &TestDb) -> i32 {
+    let _ = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let project = make_project()
         .repo("acme/app")
         .project("default")
@@ -316,7 +320,7 @@ async fn store_filed_link_answers_entity_gone_when_the_row_vanishes_before_inser
 async fn store_filed_link_answers_tracker_gone_when_the_tracker_vanishes_before_insert() {
     let db = TestDb::new().await.expect("a test database");
     let test = stored_test(&db).await;
-    let tracker_id = trackers::ensure_default_github_tracker(db.connection(), FIXTURE_INSTANT)
+    let tracker_id = ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
     for statement in [
@@ -381,6 +385,33 @@ async fn resolve_assignment_refuses_a_repo_that_uses_no_tracker() {
 }
 
 #[tokio::test]
+async fn resolve_assignment_refuses_a_default_repo_when_no_default_tracker_exists() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project()
+        .repo("acme/no-default")
+        .project("default")
+        .create(&db)
+        .await;
+    let error = trackers::resolve_assignment(db.connection(), "acme/no-default", FIXTURE_INSTANT)
+        .await
+        .expect_err("a Repo using the default with none set is refused");
+    assert!(
+        matches!(
+            error,
+            ResolveAssignmentError::Refused(AssignmentError::NoDefaultTracker)
+        ),
+        "{error}"
+    );
+    assert!(
+        trackers::list_trackers(db.connection())
+            .await
+            .expect("trackers read")
+            .is_empty(),
+        "resolving never creates a Tracker"
+    );
+}
+
+#[tokio::test]
 async fn resolve_assignment_refuses_a_plugin_tracker_without_a_destination() {
     let db = TestDb::new().await.expect("a test database");
     let tracker = make_tracker()
@@ -436,93 +467,36 @@ async fn resolve_assignment_refuses_an_unknown_repo() {
 }
 
 #[tokio::test]
-async fn two_writers_share_one_default_github_tracker() {
+async fn store_filed_link_refuses_when_no_default_tracker_exists() {
     let db = TestDb::new().await.expect("a test database");
-    let mut tests = Vec::new();
-    for repo in ["acme/one", "acme/two", "acme/three"] {
-        let project = make_project()
-            .repo(repo)
-            .project("default")
-            .create(&db)
-            .await;
-        tests.push(
-            make_test_case(&project)
-                .name("test_total")
-                .classname("tests.test_cart")
-                .create(&db)
-                .await
-                .id,
-        );
-    }
-    let instant = FIXTURE_INSTANT;
-    let (first, second) = tokio::join!(
-        store_filed_link(
-            db.connection(),
-            IssueTarget {
-                entity: EntityKind::Test,
-                entity_id: tests[0],
-            },
-            NewFiledLink::from_number(1),
-            instant,
-        ),
-        store_filed_link(
-            db.connection(),
-            IssueTarget {
-                entity: EntityKind::Test,
-                entity_id: tests[1],
-            },
-            NewFiledLink::from_number(2),
-            instant,
-        ),
-    );
-    assert_eq!(first.expect("first store answers"), StoreFiled::Stored);
-    assert_eq!(second.expect("second store answers"), StoreFiled::Stored);
-    let trackers = trackers::list_trackers(db.connection())
+    let project = make_project()
+        .repo("acme/no-default")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("test_total")
+        .classname("tests.test_cart")
+        .create(&db)
         .await
-        .expect("trackers read");
-    assert_eq!(trackers.len(), 1, "two writers make one Tracker");
-    let tracker_id = trackers[0].id;
-    assert!(trackers[0].is_default);
-    for test in &tests[..2] {
-        let link = link_of(&db, EntityKind::Test, *test).await;
-        assert_eq!(link.number, Some(if *test == tests[0] { 1 } else { 2 }));
-        let link_tracker = db
-            .connection()
-            .query_one_raw(sea_orm::Statement::from_sql_and_values(
-                sea_orm::DbBackend::Postgres,
-                "SELECT tracker_id FROM issue_links WHERE test_case_id = $1",
-                [sea_orm::Value::from(*test)],
-            ))
-            .await
-            .expect("link reads")
-            .expect("link exists");
-        assert_eq!(
-            link_tracker
-                .try_get::<i32>("", "tracker_id")
-                .expect("tracker id"),
-            tracker_id
-        );
-    }
-    let third = store_filed_link(
+        .id;
+    let outcome = store_filed_link(
         db.connection(),
         IssueTarget {
             entity: EntityKind::Test,
-            entity_id: tests[2],
+            entity_id: test,
         },
-        NewFiledLink::from_number(3),
-        instant,
+        NewFiledLink::from_number(1),
+        FIXTURE_INSTANT,
     )
-    .await
-    .expect("third store answers");
-    assert_eq!(third, StoreFiled::Stored);
-    let trackers = trackers::list_trackers(db.connection())
-        .await
-        .expect("trackers read");
+    .await;
+    assert!(outcome.is_err(), "no Tracker is created implicitly");
     assert_eq!(
-        trackers.len(),
-        1,
-        "the third store reuses the default Tracker"
+        trackers::list_trackers(db.connection())
+            .await
+            .expect("trackers read")
+            .len(),
+        0,
+        "no Tracker row is created"
     );
-    let link = link_of(&db, EntityKind::Test, tests[2]).await;
-    assert_eq!(link.number, Some(3));
 }

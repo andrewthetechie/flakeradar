@@ -95,6 +95,9 @@ pub(crate) struct FlakyTest<'a> {
 
 /// One flaky Test with `identity`, and one failing Execution it can show.
 async fn seed_flaky_test(db: &TestDb, identity: FlakyTest<'_>) -> i32 {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let mut project = make_project().repo(identity.repo).project(identity.project);
     if let Some(root) = identity.root {
         project = project.root(root);
@@ -158,6 +161,9 @@ pub(crate) async fn flaky_test_in(db: &TestDb, repo: &str, project: &str, name: 
 
 /// One flaky github-provider Job in `acme/app`.
 pub(crate) async fn flaky_job(db: &TestDb) -> i32 {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let pipeline = make_pipeline()
         .repo("acme/app")
         .provider("github")
@@ -249,6 +255,9 @@ _Fingerprint: `25cdd150e8f4335ddfb17485d80e2defa6b56643`_";
 
 /// One flaky github-provider Job named `name` in `repo`, under `pipeline`.
 pub(crate) async fn flaky_job_in(db: &TestDb, repo: &str, pipeline: &str, name: &str) -> i32 {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let pipeline = make_pipeline()
         .repo(repo)
         .provider("github")

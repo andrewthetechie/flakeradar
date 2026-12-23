@@ -13,7 +13,6 @@ use chrono::Utc;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::filing::{self, FilingGate};
 use flakeradar_db::issue_links;
-use flakeradar_db::trackers;
 use flakeradar_db::{DbError, clock::SharedClock, reads::get_job};
 use sea_orm::{ConnectionTrait, TransactionSession as _, TransactionTrait};
 use tokio_util::sync::CancellationToken;
@@ -63,38 +62,6 @@ pub async fn file_for(
 ) -> BatchReport {
     if !api.configured() || ids.is_empty() {
         return BatchReport::default();
-    }
-    let now = clock.now().with_timezone(&Utc);
-    match db.begin().await {
-        Ok(tx) => match trackers::ensure_default_github_tracker(&tx, now).await {
-            Ok(_) => {
-                if let Err(error) = tx.commit().await {
-                    tracing::warn!(
-                        name: "github.filing.default_tracker_unwritable",
-                        error = %error,
-                        "GitHub issue filing could not commit the default Tracker",
-                    );
-                    return BatchReport::default();
-                }
-            }
-            Err(error) => {
-                let _ = tx.rollback().await;
-                tracing::warn!(
-                    name: "github.filing.default_tracker_unwritable",
-                    error = %error,
-                    "GitHub issue filing could not ensure the default Tracker",
-                );
-                return BatchReport::default();
-            }
-        },
-        Err(error) => {
-            tracing::warn!(
-                name: "github.filing.default_tracker_unwritable",
-                error = %error,
-                "GitHub issue filing could not open a transaction for the default Tracker",
-            );
-            return BatchReport::default();
-        }
     }
     let batch = requests(db, kind, ids, settings, clock).await;
     if batch.is_empty() {

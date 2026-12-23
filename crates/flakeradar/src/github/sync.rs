@@ -48,17 +48,34 @@ pub async fn sync_closed_issues(
         return report;
     }
     let batch = settings.github().sync_batch;
+    let tracker_ids: Vec<i32> = match flakeradar_db::trackers::list_trackers(db).await {
+        Ok(trackers) => trackers
+            .into_iter()
+            .filter(|tracker| tracker.enabled)
+            .map(|tracker| tracker.id)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(
+                name: "github.sync.rotation_unreadable",
+                error = %error,
+                "GitHub issue-state sync could not read Trackers",
+            );
+            return report;
+        }
+    };
     let mut rows: Vec<(EntityKind, issue_links::LinkedIssue)> = Vec::new();
-    for target in EntityKind::ALL {
-        match issue_links::linked_for_check(db, target, batch).await {
-            Ok(linked) => rows.extend(linked.into_iter().map(|row| (target, row))),
-            Err(error) => {
-                tracing::warn!(
-                    name: "github.sync.rotation_unreadable",
-                    error = %error,
-                    "GitHub issue-state sync could not read its rotation list",
-                );
-                return report;
+    for tracker_id in tracker_ids {
+        for target in EntityKind::ALL {
+            match issue_links::linked_for_check(db, target, tracker_id, batch).await {
+                Ok(linked) => rows.extend(linked.into_iter().map(|row| (target, row))),
+                Err(error) => {
+                    tracing::warn!(
+                        name: "github.sync.rotation_unreadable",
+                        error = %error,
+                        "GitHub issue-state sync could not read its rotation list",
+                    );
+                    return report;
+                }
             }
         }
     }

@@ -10,7 +10,8 @@
 
 use chrono::{DateTime, FixedOffset};
 use flakeradar_core::model::EntityKind;
-use flakeradar_db::trackers;
+use flakeradar_core::tracker::TrackerKind;
+use flakeradar_db::trackers::{self, NewTracker, TrackerError};
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, Value};
 
 use crate::{FIXTURE_INSTANT, TestDb, TestError};
@@ -65,6 +66,43 @@ fn target_column(kind: EntityKind) -> &'static str {
         EntityKind::Test => "test_case_id",
         EntityKind::Job => "job_id",
     }
+}
+
+/// The default GitHub Tracker's id, inserting it when the test database has none.
+///
+/// The server never creates a Tracker implicitly; fixtures that exercise filing
+/// or links call this explicitly to state the Tracker they assume.
+///
+/// # Errors
+///
+/// Returns [`TestError::Database`] when the Tracker cannot be created.
+pub async fn ensure_test_default_tracker(db: &impl ConnectionTrait) -> Result<i32, TestError> {
+    if let Some(tracker) = trackers::list_trackers(db)
+        .await?
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+    {
+        return Ok(tracker.id);
+    }
+    let id = trackers::reserve_tracker_id(db).await?;
+    let new = NewTracker {
+        name: "GitHub".to_owned(),
+        kind: TrackerKind::GitHub,
+        address: "https://github.com".to_owned(),
+        issue_label: "flakeradar".to_owned(),
+        declined_label: "wontfix".to_owned(),
+        default_destination: None,
+        enabled: true,
+        is_default: true,
+        credential: None,
+    };
+    trackers::insert_tracker(db, id, &new, FIXTURE_INSTANT)
+        .await
+        .map(|tracker| tracker.id)
+        .map_err(|error| match error {
+            TrackerError::Database(db_error) => TestError::Flakeradar(db_error),
+            other => TestError::Fixture(other.to_string()),
+        })
 }
 
 /// Reads one Test's or Job's Issue link.
@@ -214,7 +252,7 @@ pub(crate) async fn stage_builder_link(
     noted_at: Option<DateTime<FixedOffset>>,
 ) -> Result<(), TestError> {
     let repo = repo_of(db, kind, id).await?;
-    let tracker_id = trackers::ensure_default_github_tracker(db, FIXTURE_INSTANT).await?;
+    let tracker_id = ensure_test_default_tracker(db).await?;
     let destination = repo.clone();
     let url = format!("https://github.com/{destination}/issues/{number}");
     let column = target_column(kind);
@@ -248,7 +286,7 @@ pub async fn stamp_link(db: &TestDb, kind: EntityKind, id: i32, stamp: Stamp) {
     let repo = repo_of(db.connection(), kind, id)
         .await
         .expect("the entity row reads");
-    let tracker_id = trackers::ensure_default_github_tracker(db.connection(), FIXTURE_INSTANT)
+    let tracker_id = ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
     let column = target_column(kind);

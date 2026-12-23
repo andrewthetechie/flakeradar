@@ -74,6 +74,9 @@ async fn flaky_test(db: &TestDb) -> i32 {
 
 /// One flaky Test in `acme/app`, in the Project `project`.
 async fn flaky_test_in(db: &TestDb, project: &str) -> i32 {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let project = make_project()
         .repo("acme/app")
         .project(project)
@@ -89,6 +92,9 @@ async fn flaky_test_in(db: &TestDb, project: &str) -> i32 {
 
 /// One flaky github-provider Job in `acme/app`.
 async fn flaky_job(db: &TestDb) -> i32 {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let pipeline = make_pipeline()
         .repo("acme/app")
         .provider("github")
@@ -749,6 +755,9 @@ impl wiremock::Respond for GatedAnswer {
 
 /// Queues one flaky JUnit Report for `project` at `sha`.
 async fn queue_flaky(db: &TestDb, project: &projects::Model, sha: &str) {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     make_report(project, project.repo_id)
         .commit_sha(sha)
         .body(&make_junit(&[("t", "failed"), ("t", "passed")]))

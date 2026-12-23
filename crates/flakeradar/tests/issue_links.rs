@@ -16,6 +16,8 @@ use axum::Router;
 use axum::http::{Method, StatusCode};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::EntityKind;
+use flakeradar_core::tracker::TrackerKind;
+use flakeradar_db::trackers::{self, NewTracker, RepoAssignmentChoice};
 use flakeradar_test_support::{
     Reply, TestDb, link_of, make_job, make_pipeline, make_project, make_test_case,
     request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
@@ -84,6 +86,9 @@ async fn delete(app: &TestApp, uri: &str) -> Reply {
 
 /// A Test whose Repo names the Project, so the derived issue url is `acme/app`.
 async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let project = make_project()
         .repo("acme/app")
         .project("default")
@@ -98,6 +103,9 @@ async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
 
 /// A Job whose Pipeline is GitHub's, so a GitHub issue can be linked to it.
 async fn one_job(db: &TestDb) -> flakeradar_db::entities::jobs::Model {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let pipeline = make_pipeline()
         .repo("acme/app")
         .provider("github")
@@ -818,18 +826,129 @@ async fn replacing_a_link_puts_it_back_at_the_front_of_the_sync_rotation() {
         &json!({"number": 12}),
     )
     .await;
-    let rows = flakeradar_db::issue_links::linked_for_check(db.connection(), EntityKind::Test, 10)
+    let tracker_id = trackers::list_trackers(db.connection())
         .await
-        .expect("the rotation list reads");
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker")
+        .id;
+    let rows = flakeradar_db::issue_links::linked_for_check(
+        db.connection(),
+        EntityKind::Test,
+        tracker_id,
+        10,
+    )
+    .await
+    .expect("the rotation list reads");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key, "12");
     assert_eq!(rows[0].destination, "acme/app");
 
     delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
-    let empty = flakeradar_db::issue_links::linked_for_check(db.connection(), EntityKind::Test, 10)
-        .await
-        .expect("the rotation list reads");
+    let empty = flakeradar_db::issue_links::linked_for_check(
+        db.connection(),
+        EntityKind::Test,
+        tracker_id,
+        10,
+    )
+    .await
+    .expect("the rotation list reads");
     assert!(empty.is_empty(), "an unlinked row has nothing to look up");
+}
+
+#[tokio::test]
+async fn the_same_number_in_another_destination_is_a_conflict_unless_replaced() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let first = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("acme/triage".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+
+    let conflict = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text());
+    let replaced = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    assert_eq!(
+        replaced.json()["issue"]["url"],
+        json!("https://github.com/acme/triage/issues/12")
+    );
+}
+
+#[tokio::test]
+async fn a_link_route_builds_the_url_on_a_stub_tracker_address() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let id = trackers::reserve_tracker_id(db.connection())
+        .await
+        .expect("an id is reserved");
+    let tracker = trackers::insert_tracker(
+        db.connection(),
+        id,
+        &NewTracker {
+            name: "Stub".to_owned(),
+            kind: TrackerKind::GitHub,
+            address: "http://127.0.0.1:9/prefix/".to_owned(),
+            issue_label: "flakeradar".to_owned(),
+            declined_label: "wontfix".to_owned(),
+            default_destination: None,
+            enabled: true,
+            is_default: false,
+            credential: None,
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker inserts");
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(tracker.id),
+            destination: None,
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment stores");
+    let expected = "http://127.0.0.1:9/prefix/acme/app/issues/9";
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 9, "url": expected}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["url"], json!(expected));
 }
 
 #[tokio::test]
@@ -1253,7 +1372,7 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
         "a row nobody re-links keeps its stored close"
     );
 
-    let tracker_id = flakeradar_db::trackers::list_trackers(db.connection())
+    let tracker_id = trackers::list_trackers(db.connection())
         .await
         .expect("trackers read")
         .into_iter()

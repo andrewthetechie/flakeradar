@@ -245,7 +245,7 @@ pub struct JobCandidate {
 /// acknowledgement instant — so a caller takes the numbers from [`Fragment::bind`]
 /// instead of counting `$n` by hand.
 ///
-/// This comparison is the GitHub filing gate (`GITHUB_ISSUE_MIN_SCORE`): a score, not a
+/// This comparison is the filing gate (`ISSUE_MIN_SCORE`): a score, not a
 /// tier. A row whose tier is merely suspect files nothing, so `flaky_since` is not what
 /// these queries read.
 fn gate_clauses(
@@ -288,9 +288,9 @@ async fn resolved_for_repo(
         return Ok(found.clone());
     }
     let found = match trackers::resolve_assignment(db, repo, now).await {
-        Ok((tracker, destination)) => Some((tracker.id, destination)),
+        Ok((tracker, destination)) if tracker.enabled => Some((tracker.id, destination)),
+        Ok(_) | Err(ResolveAssignmentError::Refused(_)) => None,
         Err(ResolveAssignmentError::Database(error)) => return Err(error),
-        Err(ResolveAssignmentError::Refused(_)) => None,
     };
     let _ = cache.insert(repo.to_owned(), found.clone());
     Ok(found)

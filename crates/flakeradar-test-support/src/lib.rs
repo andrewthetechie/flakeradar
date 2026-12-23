@@ -67,7 +67,10 @@ pub use factories::{
 #[doc(inline)]
 pub use junit::make_junit;
 #[doc(inline)]
-pub use links::{IssueLink, Stamp, clear_note, link_of, link_table, stamp, stamp_link, stamp_note};
+pub use links::{
+    IssueLink, Stamp, clear_note, ensure_test_default_tracker, link_of, link_table, stamp,
+    stamp_link, stamp_note,
+};
 #[doc(inline)]
 pub use mcp::{
     MCP_CHALLENGE, MCP_PASSWORD, MCP_PROTOCOL, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER,

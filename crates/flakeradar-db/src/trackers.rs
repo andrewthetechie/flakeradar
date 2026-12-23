@@ -6,8 +6,7 @@
 //! only by the server's registry, so a DTO or log line can never print them.
 //!
 //! The migration creates a default GitHub Tracker only when legacy issues exist.
-//! A first stored Issue link on an install without one calls
-//! [`ensure_default_github_tracker`], whose insert is safe under two writers.
+//! Only an admin creates or changes Trackers.
 
 // Rust guideline compliant 2026-07-21
 
@@ -19,6 +18,112 @@ use sea_orm::{ConnectionTrait, DbErr, Value};
 
 use crate::error::DbError;
 use crate::sql::{get, one, optional_timestamp, rows, text_array};
+
+/// The sealed credential columns of one Tracker.
+///
+/// Debug prints no part of the sealed bytes, so a log line cannot expose them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedCredential {
+    /// The id of the key that sealed the credential.
+    pub key_id: String,
+    /// The AES-GCM nonce.
+    pub nonce: Vec<u8>,
+    /// The AES-GCM ciphertext.
+    pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for SealedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SealedCredential(..)")
+    }
+}
+
+/// The fields needed to insert a Tracker.
+#[derive(Debug, Clone)]
+pub struct NewTracker {
+    /// The Tracker's name.
+    pub name: String,
+    /// The Tracker's kind.
+    pub kind: TrackerKind,
+    /// The Tracker's address.
+    pub address: String,
+    /// The issue label.
+    pub issue_label: String,
+    /// The declined label.
+    pub declined_label: String,
+    /// The default Destination.
+    pub default_destination: Option<String>,
+    /// Whether the Tracker is enabled.
+    pub enabled: bool,
+    /// Whether the Tracker is the default.
+    pub is_default: bool,
+    /// The sealed credential, when one is stored.
+    pub credential: Option<SealedCredential>,
+}
+
+/// The fields a Tracker update may change.
+#[derive(Debug, Clone, Default)]
+pub struct TrackerPatch {
+    /// A new name.
+    pub name: Option<String>,
+    /// A new kind.
+    pub kind: Option<TrackerKind>,
+    /// A new address.
+    pub address: Option<String>,
+    /// A new issue label.
+    pub issue_label: Option<String>,
+    /// A new declined label.
+    pub declined_label: Option<String>,
+    /// A new default Destination.
+    pub default_destination: Option<Option<String>>,
+    /// A new enabled flag.
+    pub enabled: Option<bool>,
+    /// A new default flag.
+    pub is_default: Option<bool>,
+}
+
+/// The Repo's choice of Tracker and Destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoAssignmentChoice {
+    /// Whether the Repo uses the default Tracker.
+    pub use_default_tracker: bool,
+    /// The named Tracker, when the Repo uses one.
+    pub tracker_id: Option<i32>,
+    /// The Repo's own Destination override.
+    pub destination: Option<String>,
+}
+
+/// A refusal from a Tracker write.
+#[derive(Debug, thiserror::Error)]
+pub enum TrackerError {
+    /// The named Tracker or Repo does not exist.
+    #[error("{0}")]
+    NotFound(String),
+    /// Another Tracker already has that name.
+    #[error("{0}")]
+    DuplicateName(String),
+    /// A statement failed.
+    #[error(transparent)]
+    Database(#[from] DbError),
+}
+
+impl From<DbErr> for TrackerError {
+    fn from(error: DbErr) -> Self {
+        if error.to_string().contains("uq_trackers_name") {
+            return Self::DuplicateName("a Tracker with that name already exists".to_owned());
+        }
+        Self::Database(DbError::Database(error))
+    }
+}
+
+/// How many live links and assigned Repos a Tracker has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackerCounts {
+    /// Active Issue links (not remembered closes).
+    pub live_links: i64,
+    /// Repos that name this Tracker explicitly.
+    pub assigned_repos: i64,
+}
 
 /// One Tracker without its credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +152,21 @@ pub struct TrackerRow {
     pub last_error_at: Option<DateTime<Utc>>,
     /// The last failure text, never a credential.
     pub last_error: Option<String>,
+}
+
+impl TrackerRow {
+    /// The web address issue URLs use, without a trailing slash.
+    #[must_use]
+    pub fn web_base(&self) -> String {
+        let address = self.address.trim_end_matches('/');
+        if address.eq_ignore_ascii_case("https://github.com") {
+            return "https://github.com".to_owned();
+        }
+        address
+            .strip_suffix("/api/v3")
+            .unwrap_or(address)
+            .to_owned()
+    }
 }
 
 /// A Repo's Forge, when one is known.
@@ -82,6 +202,9 @@ pub enum AssignmentError {
     /// The Repo is set to use no Tracker.
     #[error("the Repo uses no Tracker")]
     NoTracker,
+    /// No default Tracker exists for a Repo that uses the default.
+    #[error("the Repo uses the default Tracker and none is set")]
+    NoDefaultTracker,
     /// The Repo needs a Destination for its plugin Tracker.
     #[error("the Repo's Destination is required")]
     MissingDestination,
@@ -175,46 +298,313 @@ pub async fn tracker_row(
     }
 }
 
-/// The default GitHub Tracker's id, creating it when none exists.
-///
-/// The insert runs in the caller's transaction and is a no-op when another writer
-/// already made a default or the name `GitHub`, so two first links cannot make
-/// two rows. The `GitHub` row is a Forge Tracker without a credential, which
-/// accepts links and builds URLs; a token still comes from the server's setting
-/// until PR 1b moves credentials onto Tracker rows.
+/// Every Tracker with its live-link and assigned-Repo counts, ordered by id.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Database`] when a statement fails or no default exists
-/// because another row already owns the name `GitHub`.
-pub async fn ensure_default_github_tracker(
+/// Returns [`DbError::Database`] when the statement fails, or
+/// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+pub async fn list_trackers_with_counts(
     db: &impl ConnectionTrait,
+) -> Result<Vec<(TrackerRow, TrackerCounts)>, DbError> {
+    let sql = "SELECT id AS tracker_id, name AS tracker_name, kind AS tracker_kind, \
+        address AS tracker_address, issue_label AS tracker_issue_label, \
+        declined_label AS tracker_declined_label, \
+        default_destination AS tracker_default_destination, enabled AS tracker_enabled, \
+        is_default AS tracker_is_default, last_success_at AS tracker_last_success_at, \
+        last_error_at AS tracker_last_error_at, last_error AS tracker_last_error, \
+        (SELECT count(*) FROM issue_links il \
+          WHERE il.tracker_id = trackers.id AND il.state <> 'closed') AS live_links, \
+        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos \
+        FROM trackers ORDER BY id";
+    let mut found = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        let Some(tracker) = tracker_row_from(&row, "tracker_")? else {
+            continue;
+        };
+        let counts = TrackerCounts {
+            live_links: get(&row, "live_links")?,
+            assigned_repos: get(&row, "assigned_repos")?,
+        };
+        found.push((tracker, counts));
+    }
+    Ok(found)
+}
+
+/// The credential columns of one Tracker, or `None` when it has no credential.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+pub async fn tracker_credential(
+    db: &impl ConnectionTrait,
+    id: i32,
+) -> Result<Option<SealedCredential>, DbError> {
+    let sql = "SELECT credential_key_id, credential_nonce, credential_ciphertext \
+        FROM trackers WHERE id = $1";
+    let Some(row) = one(db, sql.to_owned(), vec![Value::from(id)]).await? else {
+        return Ok(None);
+    };
+    let key_id: Option<String> = get(&row, "credential_key_id")?;
+    let nonce: Option<Vec<u8>> = get(&row, "credential_nonce")?;
+    let ciphertext: Option<Vec<u8>> = get(&row, "credential_ciphertext")?;
+    Ok(match (key_id, nonce, ciphertext) {
+        (Some(key_id), Some(nonce), Some(ciphertext)) => Some(SealedCredential {
+            key_id,
+            nonce,
+            ciphertext,
+        }),
+        _ => None,
+    })
+}
+
+/// Reserves the next Tracker id inside the caller's transaction.
+///
+/// The id is needed to bind a sealed credential to its row before insert.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the sequence cannot be read.
+pub async fn reserve_tracker_id(db: &impl ConnectionTrait) -> Result<i32, DbError> {
+    let row = one(
+        db,
+        "SELECT nextval(pg_get_serial_sequence('trackers', 'id'))::integer AS id".to_owned(),
+        Vec::new(),
+    )
+    .await?
+    .ok_or_else(|| {
+        DbError::Database(DbErr::RecordNotFound(
+            "the Tracker id sequence answered no row".to_owned(),
+        ))
+    })?;
+    get(&row, "id")
+}
+
+/// Inserts one Tracker with `id`.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::DuplicateName`] for a taken name and
+/// [`TrackerError::Database`] for a failed statement.
+pub async fn insert_tracker(
+    db: &impl ConnectionTrait,
+    id: i32,
+    new: &NewTracker,
     now: DateTime<Utc>,
-) -> Result<i32, DbError> {
-    let sql = "INSERT INTO trackers (name, kind, address, issue_label, declined_label, \
-        enabled, is_default, created_at, updated_at) \
-        SELECT 'GitHub', 'github', 'https://github.com', 'flakeradar', 'wontfix', \
-        true, true, $1, $1 \
-        WHERE NOT EXISTS (SELECT 1 FROM trackers WHERE is_default) \
-        ON CONFLICT DO NOTHING";
+) -> Result<TrackerRow, TrackerError> {
+    let (key_id, nonce, ciphertext) = match &new.credential {
+        Some(credential) => (
+            Some(credential.key_id.clone()),
+            Some(credential.nonce.clone()),
+            Some(credential.ciphertext.clone()),
+        ),
+        None => (None, None, None),
+    };
+    if new.is_default {
+        db.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE trackers SET is_default = false, updated_at = $1 WHERE is_default",
+            [Value::from(now)],
+        ))
+        .await?;
+    }
+    let sql = "INSERT INTO trackers (id, name, kind, address, issue_label, declined_label, \
+        default_destination, enabled, is_default, credential_key_id, credential_nonce, \
+        credential_ciphertext, created_at, updated_at) \
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)";
     db.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DbBackend::Postgres,
         sql,
-        [Value::from(now)],
+        [
+            Value::from(id),
+            Value::from(new.name.clone()),
+            Value::from(new.kind.as_str().to_owned()),
+            Value::from(new.address.clone()),
+            Value::from(new.issue_label.clone()),
+            Value::from(new.declined_label.clone()),
+            new.default_destination
+                .clone()
+                .map_or(Value::String(None), Value::from),
+            Value::from(new.enabled),
+            Value::from(new.is_default),
+            key_id.map_or(Value::String(None), Value::from),
+            nonce.map_or(Value::Bytes(None), Value::from),
+            ciphertext.map_or(Value::Bytes(None), Value::from),
+            Value::from(now),
+        ],
     ))
     .await?;
-    let row = one(
-        db,
-        "SELECT id FROM trackers WHERE is_default".to_owned(),
-        Vec::new(),
-    )
-    .await?;
-    match row {
-        Some(row) => get(&row, "id"),
-        None => Err(DbError::Database(DbErr::RecordNotFound(
-            "the default Tracker was not created".to_owned(),
-        ))),
+    tracker_row(db, id)
+        .await?
+        .ok_or_else(|| TrackerError::NotFound("Tracker not found".to_owned()))
+}
+
+/// Updates one Tracker, clearing its credential when its address or kind changes.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::NotFound`], [`TrackerError::DuplicateName`] or
+/// [`TrackerError::Database`].
+pub async fn update_tracker(
+    db: &impl ConnectionTrait,
+    id: i32,
+    patch: &TrackerPatch,
+    now: DateTime<Utc>,
+) -> Result<Option<TrackerRow>, TrackerError> {
+    let Some(current) = tracker_row(db, id).await? else {
+        return Ok(None);
+    };
+    let name = patch.name.clone().unwrap_or_else(|| current.name.clone());
+    let kind = patch.kind.unwrap_or(current.kind);
+    let address = patch
+        .address
+        .clone()
+        .unwrap_or_else(|| current.address.clone());
+    let issue_label = patch
+        .issue_label
+        .clone()
+        .unwrap_or_else(|| current.issue_label.clone());
+    let declined_label = patch
+        .declined_label
+        .clone()
+        .unwrap_or_else(|| current.declined_label.clone());
+    let default_destination = match &patch.default_destination {
+        Some(value) => value.clone(),
+        None => current.default_destination.clone(),
+    };
+    let enabled = patch.enabled.unwrap_or(current.enabled);
+    let is_default = patch.is_default.unwrap_or(current.is_default);
+    let clear = kind != current.kind
+        || address.trim_end_matches('/') != current.address.trim_end_matches('/');
+    if is_default {
+        db.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE trackers SET is_default = false, updated_at = $2 \
+             WHERE is_default AND id <> $1",
+            [Value::from(id), Value::from(now)],
+        ))
+        .await?;
     }
+    let sql = if clear {
+        "UPDATE trackers SET name = $2, kind = $3, address = $4, issue_label = $5, \
+         declined_label = $6, default_destination = $7, enabled = $8, is_default = $9, \
+         credential_key_id = NULL, credential_nonce = NULL, credential_ciphertext = NULL, \
+         updated_at = $10 WHERE id = $1"
+    } else {
+        "UPDATE trackers SET name = $2, kind = $3, address = $4, issue_label = $5, \
+         declined_label = $6, default_destination = $7, enabled = $8, is_default = $9, \
+         updated_at = $10 WHERE id = $1"
+    };
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        sql,
+        [
+            Value::from(id),
+            Value::from(name),
+            Value::from(kind.as_str().to_owned()),
+            Value::from(address),
+            Value::from(issue_label),
+            Value::from(declined_label),
+            default_destination.map_or(Value::String(None), Value::from),
+            Value::from(enabled),
+            Value::from(is_default),
+            Value::from(now),
+        ],
+    ))
+    .await?;
+    Ok(tracker_row(db, id).await?)
+}
+
+/// Replaces a Tracker's sealed credential in place, keeping its id and links.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::Database`] when the statement fails.
+pub async fn replace_tracker_credential(
+    db: &impl ConnectionTrait,
+    id: i32,
+    sealed: &SealedCredential,
+    now: DateTime<Utc>,
+) -> Result<bool, TrackerError> {
+    let done = db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE trackers SET credential_key_id = $2, credential_nonce = $3, \
+             credential_ciphertext = $4, updated_at = $5 WHERE id = $1",
+            [
+                Value::from(id),
+                Value::from(sealed.key_id.clone()),
+                Value::from(sealed.nonce.clone()),
+                Value::from(sealed.ciphertext.clone()),
+                Value::from(now),
+            ],
+        ))
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Sets one Tracker's enabled flag.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::Database`] when the statement fails.
+pub async fn set_tracker_enabled(
+    db: &impl ConnectionTrait,
+    id: i32,
+    enabled: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<TrackerRow>, TrackerError> {
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE trackers SET enabled = $2, updated_at = $3 WHERE id = $1",
+        [Value::from(id), Value::from(enabled), Value::from(now)],
+    ))
+    .await?;
+    Ok(tracker_row(db, id).await?)
+}
+
+/// The live-link and assigned-Repo counts of one Tracker.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::Database`] when the statement fails.
+pub async fn tracker_counts(
+    db: &impl ConnectionTrait,
+    id: i32,
+) -> Result<Option<TrackerCounts>, TrackerError> {
+    let sql = "SELECT \
+        (SELECT count(*) FROM issue_links il \
+          WHERE il.tracker_id = trackers.id AND il.state <> 'closed') AS live_links, \
+        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos \
+        FROM trackers WHERE id = $1";
+    let Some(row) = one(db, sql.to_owned(), vec![Value::from(id)]).await? else {
+        return Ok(None);
+    };
+    Ok(Some(TrackerCounts {
+        assigned_repos: get(&row, "assigned_repos")?,
+        live_links: get(&row, "live_links")?,
+    }))
+}
+
+/// Deletes one Tracker; its links, remembered closes and default flag cascade.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::Database`] when the statement fails.
+pub async fn delete_tracker(
+    db: &impl ConnectionTrait,
+    id: i32,
+) -> Result<Option<TrackerRow>, TrackerError> {
+    let Some(current) = tracker_row(db, id).await? else {
+        return Ok(None);
+    };
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "DELETE FROM trackers WHERE id = $1",
+        [Value::from(id)],
+    ))
+    .await?;
+    Ok(Some(current))
 }
 
 /// The Repo assignments for `repos`, keyed by Repo name.
@@ -246,36 +636,38 @@ pub async fn assignments_for_repos(
             ELSE manual.id END \
         WHERE r.name = ANY($1::TEXT[])";
     for row in rows(db, sql, vec![text_array(repos)]).await? {
-        let repo: String = get(&row, "repo_name")?;
-        let tracker = tracker_row_from(&row, "tracker_")?;
-        let destination: Option<String> = get(&row, "repo_destination")?;
-        let uses_default: bool = get(&row, "repo_uses_default")?;
-        let forge_kind: Option<String> = get(&row, "forge_kind")?;
-        let forge_address: Option<String> = get(&row, "forge_address")?;
-        let forge = match (forge_kind, forge_address) {
-            (Some(kind), Some(address)) => {
-                let kind =
-                    ForgeKind::from_wire(&kind).ok_or_else(|| DbError::UnusableStoredValue {
-                        column: "repos.forge_kind",
-                        what: "a Forge kind",
-                        detail: kind,
-                    })?;
-                Some(RepoForge { kind, address })
-            }
-            _ => None,
-        };
-        let _ = assignments.insert(
-            repo.clone(),
-            RepoAssignment {
-                repo,
-                tracker,
-                destination,
-                uses_default,
-                forge,
-            },
-        );
+        let assignment = assignment_from_row(&row)?;
+        let _ = assignments.insert(assignment.repo.clone(), assignment);
     }
     Ok(assignments)
+}
+
+/// Reads one assignment row selected with the tracker columns prefixed `tracker_`.
+fn assignment_from_row(row: &sea_orm::QueryResult) -> Result<RepoAssignment, DbError> {
+    let repo: String = get(row, "repo_name")?;
+    let tracker = tracker_row_from(row, "tracker_")?;
+    let destination: Option<String> = get(row, "repo_destination")?;
+    let uses_default: bool = get(row, "repo_uses_default")?;
+    let forge_kind: Option<String> = get(row, "forge_kind")?;
+    let forge_address: Option<String> = get(row, "forge_address")?;
+    let forge = match (forge_kind, forge_address) {
+        (Some(kind), Some(address)) => {
+            let kind = ForgeKind::from_wire(&kind).ok_or_else(|| DbError::UnusableStoredValue {
+                column: "repos.forge_kind",
+                what: "a Forge kind",
+                detail: kind,
+            })?;
+            Some(RepoForge { kind, address })
+        }
+        _ => None,
+    };
+    Ok(RepoAssignment {
+        repo,
+        tracker,
+        destination,
+        uses_default,
+        forge,
+    })
 }
 
 /// The Destination a Tracker and Repo pair resolves to, when one exists.
@@ -300,7 +692,7 @@ pub(crate) fn effective_destination(
 pub async fn resolve_assignment(
     db: &impl ConnectionTrait,
     repo: &str,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) -> Result<(TrackerRow, String), ResolveAssignmentError> {
     let mut assignments = assignments_for_repos(db, &[repo.to_owned()]).await?;
     let Some(assignment) = assignments.remove(repo) else {
@@ -312,19 +704,81 @@ pub async fn resolve_assignment(
                 .ok_or(AssignmentError::MissingDestination)?;
             Ok((tracker, destination))
         }
-        (None, true) => {
-            let id = ensure_default_github_tracker(db, now).await?;
-            let tracker = tracker_row(db, id).await?.ok_or_else(|| {
-                DbError::Database(DbErr::RecordNotFound(
-                    "the default Tracker was not created".to_owned(),
-                ))
-            })?;
-            let destination = effective_destination(&tracker, repo, assignment.destination)
-                .unwrap_or_else(|| repo.to_owned());
-            Ok((tracker, destination))
-        }
+        (None, true) => Err(AssignmentError::NoDefaultTracker.into()),
         (None, false) => Err(AssignmentError::NoTracker.into()),
     }
+}
+
+/// Every Repo's assignment, ordered by Repo name.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+pub async fn repo_assignments_all(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<RepoAssignment>, DbError> {
+    let sql = "SELECT r.name AS repo_name, r.destination AS repo_destination, \
+        r.use_default_tracker AS repo_uses_default, r.forge_kind, r.forge_address, \
+        tr.id AS tracker_id, tr.name AS tracker_name, tr.kind AS tracker_kind, \
+        tr.address AS tracker_address, tr.issue_label AS tracker_issue_label, \
+        tr.declined_label AS tracker_declined_label, \
+        tr.default_destination AS tracker_default_destination, \
+        tr.enabled AS tracker_enabled, tr.is_default AS tracker_is_default, \
+        tr.last_success_at AS tracker_last_success_at, \
+        tr.last_error_at AS tracker_last_error_at, tr.last_error AS tracker_last_error \
+        FROM repos r \
+        LEFT JOIN trackers manual ON manual.id = r.tracker_id \
+        LEFT JOIN trackers def ON def.is_default \
+        LEFT JOIN trackers tr ON tr.id = CASE WHEN r.use_default_tracker THEN def.id \
+            ELSE manual.id END \
+        ORDER BY r.name";
+    let mut found = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        found.push(assignment_from_row(&row)?);
+    }
+    Ok(found)
+}
+
+/// Writes one Repo's Tracker and Destination choice.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::NotFound`] for a missing Repo or named Tracker, and
+/// [`TrackerError::Database`] for a failed statement or refused combination.
+pub async fn assign_repo(
+    db: &impl ConnectionTrait,
+    repo: &str,
+    choice: &RepoAssignmentChoice,
+    _now: DateTime<Utc>,
+) -> Result<RepoAssignment, TrackerError> {
+    if let Some(tracker_id) = choice.tracker_id
+        && tracker_row(db, tracker_id).await?.is_none()
+    {
+        return Err(TrackerError::NotFound("Tracker not found".to_owned()));
+    }
+    let done = db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE repos SET use_default_tracker = $2, tracker_id = $3, destination = $4 \
+             WHERE name = $1",
+            [
+                Value::from(repo.to_owned()),
+                Value::from(choice.use_default_tracker),
+                choice.tracker_id.map_or(Value::Int(None), Value::from),
+                choice
+                    .destination
+                    .clone()
+                    .map_or(Value::String(None), Value::from),
+            ],
+        ))
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(TrackerError::NotFound(format!("Repo {repo} not found")));
+    }
+    let mut assignments = assignments_for_repos(db, &[repo.to_owned()]).await?;
+    assignments
+        .remove(repo)
+        .ok_or_else(|| TrackerError::NotFound(format!("Repo {repo} not found")))
 }
 
 /// Records a Tracker's last accepted batch.

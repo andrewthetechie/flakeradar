@@ -332,11 +332,13 @@ pub async fn link_of(
     active_link(db, target).await
 }
 
-/// Checks the link rules for `number` and its optional `url` against `destination`.
+/// Checks the link rules for `number` and its optional `url` against its Tracker
+/// and Destination.
 pub(crate) fn check_link(
     target: EntityKind,
     current: Option<&StoredLink>,
     number: i64,
+    tracker: &trackers::TrackerRow,
     destination: &str,
     url: Option<&str>,
     replace: bool,
@@ -346,7 +348,7 @@ pub(crate) fn check_link(
             "number must be between 1 and {MAX_ISSUE_NUMBER}"
         )));
     }
-    let expected = issue_url(destination, Some(number)).unwrap_or_default();
+    let expected = issue_url(&tracker.web_base(), destination, Some(number)).unwrap_or_default();
     if let Some(url) = url {
         let normalized = strip_wire_whitespace(url)
             .trim_end_matches('/')
@@ -358,8 +360,11 @@ pub(crate) fn check_link(
             )));
         }
     }
+    let wanted = number.to_string();
     if let Some(current) = current
-        && current.issue_id != number.to_string()
+        && (current.tracker_id != tracker.id
+            || current.destination != destination
+            || current.issue_id != wanted)
         && !replace
     {
         return Err(IssueLinkError::Conflict(format!(
@@ -436,7 +441,11 @@ async fn store_link_row(
     let target = issue_target.entity;
     let issue_id = number.to_string();
     let key = issue_id.clone();
-    let same = current.is_some_and(|link| link.issue_id == issue_id);
+    let same = current.is_some_and(|link| {
+        link.tracker_id == tracker_id
+            && link.destination == destination
+            && link.issue_id == issue_id
+    });
     if same {
         let column = target_column(target);
         let sql = format!(
@@ -548,11 +557,19 @@ pub async fn link_issue(
         }
     };
     let tracker_id = tracker.id;
-    if let Err(error) = check_link(target, current.as_ref(), number, &destination, url, replace) {
+    if let Err(error) = check_link(
+        target,
+        current.as_ref(),
+        number,
+        &tracker,
+        &destination,
+        url,
+        replace,
+    ) {
         transaction.rollback().await?;
         return Err(error.into());
     }
-    let link_url = issue_url(&destination, Some(number)).unwrap_or_default();
+    let link_url = issue_url(&tracker.web_base(), &destination, Some(number)).unwrap_or_default();
     store_link_row(
         &transaction,
         issue_target,
@@ -663,17 +680,19 @@ pub async fn unlink_issue(
 pub async fn linked_for_check(
     db: &impl ConnectionTrait,
     target: EntityKind,
+    tracker_id: i32,
     batch: i64,
 ) -> Result<Vec<LinkedIssue>, DbError> {
     let column = target_column(target);
     let sql = format!(
         "SELECT il.{column} AS entity_id, il.tracker_id, il.destination, il.issue_id, \
          il.key, il.url FROM issue_links il \
-         WHERE il.{column} IS NOT NULL AND il.state IN ('open', 'declined') \
-         ORDER BY il.checked_at ASC NULLS FIRST, il.id LIMIT $1"
+         WHERE il.tracker_id = $1 AND il.{column} IS NOT NULL \
+         AND il.state IN ('open', 'declined') \
+         ORDER BY il.checked_at ASC NULLS FIRST, il.id LIMIT $2"
     );
     let mut linked = Vec::new();
-    for row in rows(db, &sql, vec![Value::from(batch)]).await? {
+    for row in rows(db, &sql, vec![Value::from(tracker_id), Value::from(batch)]).await? {
         linked.push(LinkedIssue {
             entity_id: get(&row, "entity_id")?,
             tracker_id: get(&row, "tracker_id")?,
@@ -745,17 +764,20 @@ pub async fn store_filed_link(
     let Some(repo) = entity_repo(db, target).await? else {
         return Ok(StoreFiled::EntityGone);
     };
-    let (tracker_id, destination) = match (link.tracker_id, link.destination.clone()) {
-        (Some(tracker_id), Some(destination)) => (tracker_id, destination),
+    let (tracker, destination) = match (link.tracker_id, link.destination.clone()) {
+        (Some(tracker_id), Some(destination)) => {
+            let Some(tracker) = trackers::tracker_row(db, tracker_id).await? else {
+                return Ok(StoreFiled::TrackerGone);
+            };
+            (tracker, destination)
+        }
         (Some(tracker_id), None) => {
-            let tracker = trackers::tracker_row(db, tracker_id)
-                .await?
-                .ok_or_else(|| {
-                    DbError::Database(DbErr::RecordNotFound("Tracker not found".to_owned()))
-                })?;
+            let Some(tracker) = trackers::tracker_row(db, tracker_id).await? else {
+                return Ok(StoreFiled::TrackerGone);
+            };
             let destination =
                 trackers::effective_destination(&tracker, &repo, None).unwrap_or_default();
-            (tracker_id, destination)
+            (tracker, destination)
         }
         (None, provided_destination) => {
             let (tracker, resolved_destination) =
@@ -767,14 +789,15 @@ pub async fn store_filed_link(
                     }
                 };
             (
-                tracker.id,
+                tracker,
                 provided_destination.unwrap_or(resolved_destination),
             )
         }
     };
+    let tracker_id = tracker.id;
     let issue_url_value = if link.url.is_empty() {
         let number = link.issue_id.parse::<i64>().ok();
-        issue_url(&destination, number).unwrap_or_default()
+        issue_url(&tracker.web_base(), &destination, number).unwrap_or_default()
     } else {
         link.url.clone()
     };
