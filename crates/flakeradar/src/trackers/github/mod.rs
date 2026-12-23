@@ -13,6 +13,7 @@ use crate::trackers::{
     TrackerError, TrackerLimits,
 };
 use flakeradar_core::helpers::job_url;
+use flakeradar_core::text::strip_wire_whitespace;
 use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::trackers::TrackerRow;
 use reqwest::Method;
@@ -200,6 +201,96 @@ fn redirect_destination(answer: &Answer, issue: &IssueRef) -> String {
         .and_then(destination_from_url)
         .or_else(|| answer.final_url().and_then(destination_from_url))
         .unwrap_or_else(|| issue.destination.clone())
+}
+
+/// Parses a GitHub issue key such as `12` or `#12`.
+fn parse_key(key: &str) -> Result<i32, TrackerError> {
+    let text = strip_wire_whitespace(key);
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    let number = digits.parse::<i32>().ok().filter(|number| *number > 0);
+    number.ok_or_else(|| TrackerError {
+        verdict: Verdict::NotFound,
+        retry_after: None,
+        detail: "the issue key is not a GitHub issue number".to_owned(),
+        remaining: None,
+        status: None,
+        unstamped: false,
+    })
+}
+
+/// Parses a GitHub issue URL on `web_base` in `destination`.
+fn parse_url(url: &str, destination: &str, web_base: &str) -> Result<i32, TrackerError> {
+    let invalid = || TrackerError {
+        verdict: Verdict::NotFound,
+        retry_after: None,
+        detail: format!(
+            "url must be an issue in {destination}: the issue must be on the Repo's Tracker"
+        ),
+        remaining: None,
+        status: None,
+        unstamped: false,
+    };
+    let raw = job_url(url);
+    if raw.is_empty() {
+        return Err(invalid());
+    }
+    let parsed = url::Url::parse(&raw).map_err(|_error| invalid())?;
+    let base = url::Url::parse(web_base).map_err(|_error| invalid())?;
+    if parsed.origin() != base.origin() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(invalid());
+    }
+    let parts: Vec<&str> = parsed
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut reversed = parts.iter().rev();
+    let number = reversed
+        .next()
+        .and_then(|part| part.parse::<i32>().ok())
+        .filter(|number| *number > 0)
+        .ok_or_else(invalid)?;
+    if reversed.next().copied() != Some("issues") {
+        return Err(invalid());
+    }
+    let found_destination = reversed.rev().copied().collect::<Vec<_>>().join("/");
+    if !found_destination.eq_ignore_ascii_case(destination) {
+        return Err(invalid());
+    }
+    Ok(number)
+}
+
+/// The number a key and URL pair names, when they agree.
+fn requested_number(
+    destination: &str,
+    key: Option<&str>,
+    url: Option<&str>,
+    web_base: &str,
+) -> Result<i32, TrackerError> {
+    let from_key = key.map(parse_key).transpose()?;
+    let from_url = url
+        .map(|raw| parse_url(raw, destination, web_base))
+        .transpose()?;
+    match (from_key, from_url) {
+        (Some(key), Some(url)) if key != url => Err(TrackerError {
+            verdict: Verdict::NotFound,
+            retry_after: None,
+            detail: "the key and url name different GitHub issues".to_owned(),
+            remaining: None,
+            status: None,
+            unstamped: false,
+        }),
+        (Some(number), _) | (_, Some(number)) => Ok(number),
+        (None, None) => Err(TrackerError {
+            verdict: Verdict::NotFound,
+            retry_after: None,
+            detail: "a key or a url is required".to_owned(),
+            remaining: None,
+            status: None,
+            unstamped: false,
+        }),
+    }
 }
 
 impl Tracker for GithubTracker {
@@ -462,6 +553,53 @@ impl Tracker for GithubTracker {
                 }
             }
             Ok(outcomes)
+        })
+    }
+
+    fn find_issue<'a>(
+        &'a self,
+        destination: &'a str,
+        key: Option<&'a str>,
+        url: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<FoundIssue, TrackerError>> {
+        Box::pin(async move {
+            let number = requested_number(destination, key, url, &self.web_base)?;
+            let answer = self
+                .api
+                .get_issue(destination, number)
+                .await
+                .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "Redirected to another origin without the credential. Set the \
+                             address to the final URL."
+                        .to_owned(),
+                    remaining: None,
+                    status: Some(answer.status()),
+                    unstamped: false,
+                });
+            }
+            if answer.classify(Success::Fetched) != Verdict::Accepted {
+                return Err(failure(&answer, Success::Fetched));
+            }
+            let issue_ref = IssueRef {
+                tracker_id: self.row.id,
+                destination: destination.to_owned(),
+                issue_id: number.to_string(),
+                key: number.to_string(),
+                url: format!(
+                    "{}/{destination}/issues/{number}",
+                    self.web_base.trim_end_matches('/')
+                ),
+            };
+            Ok(found_issue(
+                &issue_ref,
+                &answer,
+                destination,
+                &self.web_base,
+            ))
         })
     }
 }

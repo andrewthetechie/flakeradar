@@ -56,6 +56,7 @@ use crate::BoxFuture;
 use crate::args;
 use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
+use crate::trackers::http::Http;
 
 mod prompts;
 mod tools;
@@ -281,6 +282,8 @@ pub struct McpServer {
     pool: DatabaseConnection,
     /// The configuration the tools read: the Flake threshold and the history window.
     settings: Arc<Settings>,
+    /// The shared Tracker HTTP client every outward call goes through.
+    http: Http,
     /// Where a tool that needs the current instant reads it.
     clock: SharedClock,
     /// The Caller the request resolved to, whose Scope every tool enforces.
@@ -297,12 +300,14 @@ impl McpServer {
     pub fn new(
         pool: DatabaseConnection,
         settings: Arc<Settings>,
+        http: Http,
         caller: Caller,
         client_ip: Option<String>,
     ) -> Self {
         Self {
             pool,
             settings,
+            http,
             clock: Arc::new(SystemClock),
             caller,
             client_ip,
@@ -365,6 +370,11 @@ impl McpServer {
     /// not the ones scoped to one read.
     pub(crate) fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The shared Tracker HTTP client every outward call goes through.
+    pub(crate) fn http(&self) -> &Http {
+        &self.http
     }
 
     /// Runs one tool by name over its arguments.

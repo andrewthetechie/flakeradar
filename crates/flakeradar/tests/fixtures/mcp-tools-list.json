@@ -513,9 +513,26 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Record that issue #number tracks a flaky test or job. Pass\nexactly one of test_id or job_id. The issue must be in the Repo (its\nDestination, once an admin can set one). FlakeRadar then shows the issue\nand files none of its own, and clears the link when the issue closes.\nFails when a different issue is already linked, unless replace=True.\nReturns the test or job.",
+      "description": "Record that an issue tracks a flaky test or job. Pass its\nnumber or key (#12) or its url, and exactly one of test_id or job_id. The issue\nmust be on the Repo's Tracker, in the Repo itself or in its Destination.\nWhen the Tracker has a credential, FlakeRadar reads the issue before storing\nthe link; if the Tracker cannot answer, the link is not stored and the call\nfails. FlakeRadar then shows the issue and files none of its own, and clears\nthe link when the issue closes. Fails when a different issue is already linked,\nunless replace=True. Returns the test or job.",
       "inputSchema": {
         "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "number"
+            ]
+          },
+          {
+            "required": [
+              "key"
+            ]
+          },
+          {
+            "required": [
+              "url"
+            ]
+          }
+        ],
         "properties": {
           "job_id": {
             "anyOf": [
@@ -528,8 +545,27 @@
             ],
             "default": null
           },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "number": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "replace": {
             "default": false,
@@ -558,9 +594,6 @@
             "default": null
           }
         },
-        "required": [
-          "number"
-        ],
         "type": "object"
       },
       "name": "link_issue",
