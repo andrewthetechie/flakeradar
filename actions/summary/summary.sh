@@ -204,8 +204,8 @@ markdown=$(jq -r \
              ((.tier) + " (" + ((.flakiness_score * 100) | floor / 100 | tostring) + ")") as $td |
              ((.confirmed_flake_count | tostring)) as $pf |
              (if .quarantined then "yes" else "no" end) as $q |
-             (if (.github_issue_url != null and .github_issue_url != "")
-                then "[#\(.github_issue_number)](\(.github_issue_url))" else "—" end) as $iss |
+             (if (.issue != null and .issue.url != "")
+                then "[\(.issue.key)](\(.issue.url))" else "—" end) as $iss |
              "| \($test) | \($st | esc) | \($td) | \($pf) | \($q) | \($iss) |"
            ) ] | join("\n") ))
       end
