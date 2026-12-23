@@ -1258,7 +1258,9 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
     // The pool has five connections: the blocker and the save hold two, and
     // the three remaining connections let three logins wait on the shared
     // lock. The other logins wait for a pool connection. The probe uses its
-    // own connection so it cannot compete with the logins for the pool.
+    // own connection so it cannot compete with the logins for the pool, and it
+    // is scoped to this database and the exclusive mode so a lock in another
+    // test database cannot look like the save.
     let probe = connect_session(db.url(), DbSettings::default())
         .await
         .expect("a separate probe connection");
@@ -1356,8 +1358,11 @@ async fn wait_for_exclusive_mapping_lock(db: &TestDb) {
                 .query_one_raw(Statement::from_string(
                     sea_orm::DbBackend::Postgres,
                     "SELECT count(*)::bigint AS n FROM pg_locks \
-                      WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
-                        AND classid = 0 AND objid = 726300004"
+                      WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' \
+                        AND granted AND objsubid = 1 \
+                        AND classid = 0 AND objid = 726300004 \
+                        AND database = (SELECT oid FROM pg_database \
+                                         WHERE datname = current_database())"
                         .to_owned(),
                 ))
                 .await
