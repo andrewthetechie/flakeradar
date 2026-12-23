@@ -120,7 +120,7 @@ class NoAuthHandler(plugin.PluginHandler):
 
 class HtmlProblemHandler(plugin.PluginHandler):
     def _send_problem(self, problem):
-        if getattr(self.server, "fault", "") == "problem-html":
+        if getattr(self.server, "fault", "") == "problem-html" and problem.status == 404:
             body = b"<html><body>not found</body></html>"
             self.send_response(problem.status)
             self.send_header("Content-Type", "text/html")
