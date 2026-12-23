@@ -505,3 +505,11 @@ fn an_issue_link_body_keeps_the_url_when_present() {
         Some("https://github.com/o/r/issues/14")
     );
 }
+
+#[test]
+fn a_job_url_that_is_not_a_string_is_an_issue() {
+    let mut body = valid_report();
+    body["jobs"][0]["url"] = json!(5);
+    let issues = validated(&body).expect_err("a url is a string");
+    assert_eq!(issues.len(), 1, "{issues:?}");
+}

@@ -1006,10 +1006,18 @@ fn warn(error: &DbError) {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Duration};
-    use flakeradar_db::audit::Target;
+    use std::sync::Arc;
 
-    use super::{CAPACITY, MAX_LOOKUPS, OTHER_SOURCES, PendingDenial, RefusalLimit, nobody};
+    use chrono::{DateTime, Duration, FixedOffset};
+    use flakeradar_core::auth::{AccessLevel, Caller, Scope};
+    use flakeradar_db::audit::Target;
+    use sea_orm::DatabaseConnection;
+
+    use super::{
+        CAPACITY, DenialJob, MAX_LOOKUPS, OTHER_SOURCES, OUTSIDE_SCOPE, PendingDenial,
+        REPO_SOURCES, RefusalLimit, Ticket, WRITE_TASKS, deny_miss, flush_on, nobody, shutdown,
+        write_on, write_spawned,
+    };
 
     #[test]
     fn the_subnets_of_one_48_share_an_entry_past_a_few() {
@@ -1196,5 +1204,251 @@ mod tests {
             stand_ins += usize::from(limit.claim_stand_in(&ticket).is_some());
         }
         assert_eq!(stand_ins, 1, "the last miss names the Caller");
+    }
+
+    fn start() -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant")
+    }
+
+    fn reader(id: i64) -> Caller {
+        Caller::api_token(id, "ci".to_owned(), AccessLevel::Read, Scope::All, id)
+    }
+
+    /// Evaluates the log fields too, as a configured server does.
+    fn logging() -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_test_writer()
+                .finish(),
+        )
+    }
+
+    #[test]
+    fn full_tables_drop_the_oldest_record_instead_of_growing() {
+        let limit = RefusalLimit::default();
+        // Entry-less counts of expired windows, twice over the capacity.
+        for round in 0..3 {
+            let now = start() + Duration::minutes(2 * round);
+            for n in 0..CAPACITY {
+                // The last round repeats the second's keys.
+                let ip = format!("10.{}.{}.{}", round.min(1), n / 256, n % 256);
+                for _ in 0..2 {
+                    let _ = limit.admit("a", "r", None, None, Some(&ip), now, None);
+                }
+            }
+        }
+        assert!(limit.state().carried.len() <= CAPACITY);
+
+        // More Callers naming a Repo than are remembered, all of them known, so a
+        // full window table has no anonymous window to drop either.
+        let now = start() + Duration::minutes(30);
+        for id in 0..i64::try_from(CAPACITY + 8).expect("a small number") {
+            let ip = format!("10.9.{}.{}", id / 256, id % 256);
+            let caller = reader(id);
+            let _ = limit.admit(
+                "a",
+                "r",
+                Some("acme/app"),
+                Some(&caller),
+                Some(&ip),
+                now,
+                None,
+            );
+        }
+        let state = limit.state();
+        assert!(state.repos.len() <= CAPACITY);
+        assert!(state.windows.len() <= CAPACITY + 1);
+    }
+
+    #[test]
+    fn a_named_repo_keeps_its_own_entry_and_each_refusal_its_own_network_count() {
+        let limit = RefusalLimit::default();
+        let caller = reader(1);
+        let admit =
+            |repo: &str| limit.admit("a", "r", Some(repo), Some(&caller), None, start(), None);
+        for n in 0..REPO_SOURCES {
+            assert!(admit(&format!("acme/{n}")).is_some());
+        }
+        assert!(admit("acme/0").is_none(), "already has its window");
+        assert!(admit("acme/late").is_some(), "the shared window");
+        assert!(admit("acme/later").is_none(), "which is shared");
+
+        for (action, reason) in [("b", "r"), ("c", "r"), ("b", "s")] {
+            let ip = Some("2001:db8:7:1::1");
+            assert!(
+                limit
+                    .admit(action, reason, None, None, ip, start(), None)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_ticket_of_an_ended_or_written_window_changes_nothing() {
+        let limit = RefusalLimit::default();
+        let admit = |ip, now| limit.admit("a", "r", None, None, Some(ip), now, None);
+        let later = start() + Duration::seconds(61);
+        let old = admit("192.0.2.1", start()).expect("due");
+        let new = admit("192.0.2.1", later).expect("a new window");
+        let stale = |ticket: &Ticket| {
+            limit.written(ticket, 1);
+            limit.failed(ticket);
+            limit.cancel(ticket);
+            assert!(limit.next_after_miss(ticket).is_none());
+            assert!(limit.claim_stand_in(ticket).is_none());
+        };
+        stale(&old);
+        assert!(
+            limit.claim_stand_in(&new).is_none(),
+            "its lookup is running"
+        );
+
+        limit.written(&new, 2);
+        limit.failed(&new);
+        limit.cancel(&new);
+        assert!(limit.next_after_miss(&new).is_none());
+        assert!(limit.claim_stand_in(&new).is_none());
+        assert!(limit.take_counts(true).is_empty(), "nothing was counted");
+
+        // A window that is gone.
+        let _ = admit("192.0.2.2", later + Duration::minutes(5));
+        stale(&new);
+
+        // A counted ticket is not counted again when its write fails.
+        let mut counted = admit("192.0.2.3", later).expect("due");
+        counted.counted = true;
+        limit.failed(&counted);
+        assert_eq!(limit.state().windows[&counted.key].suppressed, 0);
+
+        // A flush leaves a live window without an entry as it is.
+        let _ = admit("192.0.2.3", later);
+        let _ = admit("192.0.2.3", later);
+        assert!(limit.take_counts(true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_database_that_fails_keeps_the_counts_and_frees_the_key() {
+        let _log = logging();
+        let down = DatabaseConnection::default();
+        let limit = Arc::new(RefusalLimit::default());
+        let admit = || limit.admit("a", "r", None, None, Some("192.0.2.1"), start(), None);
+
+        // A failed entry write leaves the key due again.
+        let ticket = admit().expect("due");
+        write_on(&down, &limit, ticket, None, None, None, None, None).await;
+        let ticket = admit().expect("due again");
+
+        // A failed flush puts the counts back.
+        limit.written(&ticket, 7);
+        assert!(admit().is_none());
+        flush_on(&down, &limit, true).await;
+        let kept = limit.take_counts(true);
+        assert_eq!(kept.get(&7), Some(&2), "the failed write's and this one");
+
+        // A failed lookup releases the window without an entry.
+        let ip = Some("192.0.2.2");
+        deny_miss(
+            down.clone(),
+            &limit,
+            start(),
+            &reader(1),
+            ip,
+            "a",
+            Target::Test,
+            1,
+        );
+        limit
+            .take_worker()
+            .expect("a worker started")
+            .await
+            .expect("the worker ends");
+        let caller = reader(1);
+        assert!(
+            limit
+                .admit("a", OUTSIDE_SCOPE, None, Some(&caller), ip, start(), None)
+                .is_some()
+        );
+
+        // So does a failed stand-in.
+        let miss = PendingDenial {
+            caller: nobody(),
+            ip: None,
+            target: Target::Test,
+            id: 1,
+            at: start(),
+        };
+        let mut spent = None;
+        for _ in 0..MAX_LOOKUPS {
+            let ticket = limit
+                .admit("b", "r", None, None, ip, start(), Some(&miss))
+                .expect("within the budget");
+            let _ = limit.next_after_miss(&ticket);
+            spent = Some(ticket);
+        }
+        let ticket = spent.expect("the last lookup");
+        let key = ticket.key.clone();
+        limit
+            .stand_in(&DenialJob {
+                pool: down,
+                ticket,
+                caller: nobody(),
+                ip: None,
+                target: Target::Test,
+                id: 1,
+            })
+            .await;
+        let state = limit.state();
+        assert!(state.windows[&key].entry.is_none());
+        assert!(!state.windows[&key].in_flight);
+    }
+
+    #[tokio::test]
+    async fn a_write_past_the_task_bound_is_only_counted() {
+        let limit = Arc::new(RefusalLimit::default());
+        let permits = u32::try_from(WRITE_TASKS).expect("a small number");
+        let _all = Arc::clone(&limit.writes)
+            .acquire_many_owned(permits)
+            .await
+            .expect("the permits");
+        let ticket = limit
+            .admit("a", "r", None, None, None, start(), None)
+            .expect("due");
+        let key = ticket.key.clone();
+        let down = DatabaseConnection::default();
+        write_spawned(
+            down,
+            Arc::clone(&limit),
+            ticket,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(limit.state().windows[&key].suppressed, 1);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_gives_up_on_a_stuck_worker_and_a_slow_flush() {
+        let _log = logging();
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let limit = RefusalLimit::default();
+        let ticket = limit
+            .admit("a", "r", None, None, None, start(), None)
+            .expect("due");
+        limit.written(&ticket, 1);
+        assert!(
+            limit
+                .admit("a", "r", None, None, None, start(), None)
+                .is_none()
+        );
+        limit.background.lock().expect("the lock").worker =
+            Some(tokio::spawn(std::future::pending()));
+        shutdown(db.connection(), &limit, std::time::Duration::ZERO).await;
+        assert!(limit.take_worker().is_none());
     }
 }

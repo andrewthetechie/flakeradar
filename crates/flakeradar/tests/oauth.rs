@@ -2464,3 +2464,29 @@ async fn a_session_that_ended_meanwhile_decides_nothing() {
     assert!(decided.is_none(), "{decided:?}");
     assert_eq!(site.count("oauth_grants").await, 0);
 }
+
+#[tokio::test]
+async fn a_code_for_another_resource_is_refused_and_a_refused_write_survives_a_dead_audit_log() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let code = site.code(&cookie, &client_id).await;
+    // The grant names the resource of an earlier public URL.
+    site.run("UPDATE oauth_grants SET resource = 'https://old.example/mcp/'")
+        .await;
+    let refused = site.exchange(&client_id, &code, &[]).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "invalid_target");
+
+    let held = site.connected(&cookie).await;
+    site.run("ALTER TABLE audit_events RENAME TO audit_events_gone")
+        .await;
+    let link = json!({"test_id": 999_999, "number": 7});
+    let answer = site.tool(&held.access, "link_issue", link).await;
+    assert!(answer.contains("\"isError\":true"), "{answer}");
+}

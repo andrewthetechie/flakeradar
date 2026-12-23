@@ -409,7 +409,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{digest_task, webhook_task};
+    use super::{digest_task, is_loopback_host, warn_startup, webhook_task};
     use crate::settings::Settings;
 
     /// Settings built from `pairs`.
@@ -490,5 +490,36 @@ mod tests {
             .is_some(),
             "a schedule and one URL mean one digest task"
         );
+    }
+
+    #[test]
+    fn every_spelling_of_the_local_host_is_loopback() {
+        for host in ["localhost", " LocalHost ", "127.0.0.1", "[::1]", "::1"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "flake.example.com"] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn start_up_warnings_name_the_host_they_are_about() {
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_test_writer()
+                .finish(),
+        );
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        for pairs in [
+            [("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")],
+            [("FLAKERADAR_HOST", "0.0.0.0")],
+        ] {
+            warn_startup(db.connection(), &settings(&pairs))
+                .await
+                .expect("warnings never stop the start");
+        }
     }
 }
