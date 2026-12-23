@@ -1844,20 +1844,33 @@ async fn link_destination_and_state(db: &TestDb, id: i32) -> (String, String) {
 async fn a_gone_issue_in_a_repo_with_issues_off_keeps_its_link_and_reports_it() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test(&db).await;
+    let second = flaky_test_in(&db, "acme/app", "second", "second_gone").await;
     stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
+    stamp_link(&db, EntityKind::Test, second, stamp().number(13).checked()).await;
     let server = MockServer::start().await;
     mount_state(&server, ResponseTemplate::new(404)).await;
+    mount_issue(
+        &server,
+        "acme/app",
+        13,
+        ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
+    )
+    .await;
     mount_repo(&server, "acme/app", json!({"has_issues": false})).await;
 
     sync(&db, &server).await;
 
     assert_eq!(
         requested_paths(&server).await,
-        vec!["/repos/acme/app/issues/12", "/repos/acme/app"]
+        vec!["/repos/acme/app/issues/12", "/repos/acme/app"],
+        "a later row of an unreadable Destination makes no request"
     );
     let link = link_of(&db, EntityKind::Test, test).await;
     assert_eq!(link.number, Some(12), "issues off does not clear the link");
     assert!(link.checked(), "the row is stamped so it rotates");
+    let later = link_of(&db, EntityKind::Test, second).await;
+    assert_eq!(later.number, Some(13), "the later link stays too");
+    assert!(later.checked(), "the later row is kept and stamped");
     let trackers = flakeradar_db::trackers::list_trackers(db.connection())
         .await
         .expect("the Tracker reads");

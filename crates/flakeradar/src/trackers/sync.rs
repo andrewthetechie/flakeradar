@@ -2,6 +2,8 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::trackers::{mark_tracker_error, mark_tracker_success};
@@ -33,6 +35,7 @@ struct TrackerPass {
     report: BatchReport,
     accepted: bool,
     last_error: Option<String>,
+    unreadable_destinations: BTreeSet<String>,
     done: bool,
 }
 
@@ -87,6 +90,7 @@ impl SyncPass {
                 report: BatchReport::default(),
                 accepted: false,
                 last_error: None,
+                unreadable_destinations: BTreeSet::new(),
                 done,
             });
         }
@@ -214,6 +218,22 @@ async fn slice_tracker(
         let (target, row) = state.rows[state.next].clone();
         state.next += 1;
         checked_in_slice += 1;
+        if state.unreadable_destinations.contains(&row.destination) {
+            state.last_error =
+                Some("the issue is gone but its Destination cannot be read".to_owned());
+            record_check(
+                db,
+                target,
+                &row,
+                issue_links::Check::Kept {
+                    key: row.key.clone(),
+                    url: row.url.clone(),
+                },
+                now,
+            )
+            .await;
+            continue;
+        }
         if state.report.skipped.contains(&row.destination) {
             record_check(
                 db,
@@ -337,6 +357,9 @@ async fn slice_tracker(
                             );
                             issue_links::Check::Gone
                         } else {
+                            state
+                                .unreadable_destinations
+                                .insert(row.destination.clone());
                             state.last_error = Some(
                                 "the issue is gone but its Destination cannot be read".to_owned(),
                             );
