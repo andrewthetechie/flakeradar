@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{HeaderValue, Method, Request, StatusCode};
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::{AccessLevel, Caller};
@@ -1296,5 +1296,231 @@ async fn an_admin_sees_the_no_local_admin_banner_until_a_local_admin_exists() {
             .iter()
             .all(|warning| warning["code"] != json!("no_local_admin")),
         "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_callback_without_a_bound_browser_or_with_bad_cookies_answers_login_expired() {
+    let provider = MockProvider::start().await;
+    let (_db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let reply = callback(&app, Some(&provider), "state", Some("code"), None, None).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+
+    let malformed = call(
+        &app,
+        Method::GET,
+        "/api/auth/oidc/callback?code=code&state=state",
+        &[("host", "localhost:8000"), ("cookie", "foo; =bar; other=x")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        malformed.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+
+    let mut request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/auth/oidc/callback?code=code&state=state")
+        .header("host", "localhost:8000")
+        .body(Body::empty())
+        .expect("the request builds");
+    request.headers_mut().insert(
+        "cookie",
+        HeaderValue::from_bytes(b"flakeradar_oidc=\xff").expect("an opaque cookie"),
+    );
+    let reply = send(&app, request).await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+
+    let missing = call(
+        &app,
+        Method::GET,
+        "/api/auth/oidc/callback",
+        &[("host", "localhost:8000")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        missing.header("location").as_deref(),
+        Some("/login?provider_error=invalid_request")
+    );
+}
+
+#[tokio::test]
+async fn a_provider_start_failure_answers_502() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.redirect_discovery = true;
+    });
+    let (_db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let reply = call(
+        &app,
+        Method::POST,
+        "/api/auth/oidc/start",
+        &post_headers(ORIGIN),
+        Some(json!({"next": "/"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn callback_refusals_for_expired_used_identity_in_use_and_last_local_admin_redirect() {
+    let provider = MockProvider::start().await;
+
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-expired", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"link": "link-expired"}),
+        None,
+    )
+    .await;
+    db.connection()
+        .execute_unprepared("UPDATE user_login_links SET expires_at = '2020-01-01T00:00:00Z'")
+        .await
+        .expect("the link expires");
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=link_expired")
+    );
+
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-used", clock.now()).await;
+    let started = start(&app, &provider, ORIGIN, json!({"link": "link-used"}), None).await;
+    db.connection()
+        .execute_unprepared("UPDATE user_login_links SET used_at = now()")
+        .await
+        .expect("the link is spent");
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=link_used")
+    );
+
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let first = pending_user(&db, "first", clock.now()).await;
+    let second = pending_user(&db, "second", clock.now()).await;
+    add_link(&db, first, "link-first", clock.now()).await;
+    add_link(&db, second, "link-second", clock.now()).await;
+    let started = start(&app, &provider, ORIGIN, json!({"link": "link-first"}), None).await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"link": "link-second"}),
+        None,
+    )
+    .await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=identity_in_use")
+    );
+
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let admin = db_auth::create_user(
+        db.connection(),
+        &db_auth::NewUser {
+            username: "root".to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Admin,
+            all_repos: true,
+            repos: Vec::new(),
+            must_change_password: false,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        clock.now(),
+    )
+    .await
+    .expect("a local admin")
+    .id;
+    add_link(&db, admin, "link-admin", clock.now()).await;
+    let started = start(&app, &provider, ORIGIN, json!({"link": "link-admin"}), None).await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=last_local_admin")
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_provider_client_setting_fails_state_build_with_a_named_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let mut configured = settings(&[]);
+    configured.public_url = flakeradar::settings::PublicUrl::parse("https://flake.example.com");
+    configured.oidc = Some(flakeradar::settings::OidcSettings {
+        issuer: "http://id.example.com".to_owned(),
+        client_id: "client".to_owned(),
+        client_secret: flakeradar::settings::Secret::new("secret"),
+        button_label: "Sign in".to_owned(),
+        scopes: Vec::new(),
+        username_claim: "preferred_username".to_owned(),
+        groups_claim: "groups".to_owned(),
+        login_max_age_hours: 24,
+    });
+    let error = AppState::new(db.connection().clone(), Arc::new(configured))
+        .expect_err("an invalid provider client is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("identity provider client cannot be built"),
+        "{error}"
     );
 }

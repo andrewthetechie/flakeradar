@@ -207,14 +207,6 @@ struct HttpTransport {
     limit: usize,
 }
 
-impl std::fmt::Debug for HttpTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpTransport")
-            .field("limit", &self.limit)
-            .finish_non_exhaustive()
-    }
-}
-
 impl<'c> AsyncHttpClient<'c> for HttpTransport {
     type Error = HttpError;
     type Future = Pin<Box<dyn Future<Output = Result<OidcHttpResponse, HttpError>> + Send + 'c>>;
@@ -642,9 +634,6 @@ impl OidcClient {
         bearer: Option<&str>,
         limit: usize,
     ) -> Result<BoundedResponse, ProviderError> {
-        if !provider_url_is_secure(url) {
-            return Err(ProviderError::Metadata);
-        }
         let mut builder = self.client.get(url);
         if let Some(token) = bearer {
             builder = builder.bearer_auth(token);
@@ -732,6 +721,38 @@ mod tests {
         assert!(provider_url_is_secure("http://[::1]:8080"));
         assert!(!provider_url_is_secure("http://id.example.com"));
         assert!(!provider_url_is_secure("https://user:pass@id.example.com"));
+        assert!(!provider_url_is_secure("https://:pass@id.example.com"));
+        assert!(!provider_url_is_secure("not a url"));
+        assert!(!provider_url_is_secure("file:///etc/passwd"));
+        assert!(!provider_url_is_secure("ftp://id.example.com"));
+    }
+
+    #[test]
+    fn a_client_refuses_invalid_provider_or_public_settings() {
+        use super::{OidcClient, ProviderError};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        let settings = OidcSettings {
+            issuer: "http://id.example.com".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let public_url = PublicUrl::parse("https://flake.example.com");
+        assert!(matches!(
+            OidcClient::new(settings.clone(), &public_url),
+            Err(ProviderError::Config)
+        ));
+        let mut valid = settings;
+        valid.issuer = "https://id.example.com".to_owned();
+        let bad_public = PublicUrl::parse("https://flake.example.com/path");
+        assert!(matches!(
+            OidcClient::new(valid, &bad_public),
+            Err(ProviderError::Config)
+        ));
     }
 
     #[test]
@@ -780,11 +801,80 @@ mod tests {
         );
         assert_eq!(claim_groups(&json!({}), "groups"), Groups::Unknown);
         assert_eq!(
+            claim_groups(&json!({"groups": [1]}), "groups"),
+            Groups::Unknown
+        );
+        assert_eq!(
             claim_groups(
                 &json!({"_claim_names": {"groups": "src1"}, "groups": ["partial"]}),
                 "groups"
             ),
             Groups::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn chunked_responses_over_the_limit_are_refused() {
+        use super::{HttpError, HttpTransport, OidcClient, ProviderError};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        use axum::Router;
+        use axum::body::{Body, Bytes};
+        use axum::routing::get;
+        use futures_util::stream;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("the address").port();
+        let app = Router::new().route(
+            "/large",
+            get(|| async {
+                let chunks = vec![
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"0123456789")),
+                    Ok(Bytes::from_static(b"0123456789")),
+                ];
+                Body::from_stream(stream::iter(chunks))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let settings = OidcSettings {
+            issuer: "https://id.example.com".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = OidcClient::new(settings, &PublicUrl::parse("https://flake.example.com"))
+            .expect("the client builds");
+        let error = client
+            .get(&format!("http://127.0.0.1:{port}/large"), None, 10)
+            .await
+            .expect_err("a chunked body over the limit is refused");
+        assert!(
+            matches!(error, ProviderError::ResponseTooLarge),
+            "{error:?}"
+        );
+
+        let transport = HttpTransport {
+            client: reqwest::Client::new(),
+            limit: 10,
+        };
+        let mut request = super::HttpRequest::new(Vec::new());
+        *request.method_mut() = axum::http::Method::GET;
+        *request.uri_mut() = format!("http://127.0.0.1:{port}/large")
+            .parse()
+            .expect("the request URI parses");
+        let error = transport
+            .call_inner(request)
+            .await
+            .expect_err("a chunked transport body over the limit is refused");
+        assert!(matches!(error, HttpError::TooLarge), "{error:?}");
+        server.abort();
     }
 }

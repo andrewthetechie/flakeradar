@@ -516,3 +516,267 @@ async fn a_matching_azp_claim_is_accepted() {
         .await
         .expect("a matching azp succeeds");
 }
+
+#[tokio::test]
+async fn provider_metadata_and_key_and_userinfo_failures_are_refused() {
+    let provider = MockProvider::start().await;
+
+    provider.update(|config| {
+        config.metadata_bad_json = true;
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Metadata)
+    ));
+    provider.update(|config| {
+        config.metadata_bad_json = false;
+        config.metadata_padding_bytes = 2 * 1024 * 1024;
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::ResponseTooLarge)
+    ));
+    provider.update(|config| {
+        config.metadata_padding_bytes = 0;
+        config.authorization_endpoint = Some("http://evil.example/authorize".to_owned());
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Metadata)
+    ));
+    provider.update(|config| {
+        config.authorization_endpoint = None;
+        config.token_endpoint = Some("http://evil.example/token".to_owned());
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Metadata)
+    ));
+    provider.update(|config| {
+        config.token_endpoint = None;
+        config.jwks_uri = Some("http://evil.example/jwks".to_owned());
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Metadata)
+    ));
+    provider.update(|config| {
+        config.jwks_uri = None;
+        config.userinfo_endpoint = Some("http://evil.example/userinfo".to_owned());
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Metadata)
+    ));
+    provider.update(|config| {
+        config.userinfo_endpoint = None;
+        config.jwks_status = Some(500);
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Status)
+    ));
+    provider.update(|config| {
+        config.jwks_status = None;
+        config.jwks_bad_json = true;
+    });
+    assert!(matches!(
+        client_for(&provider).start().await,
+        Err(ProviderError::Jwks)
+    ));
+    provider.update(|config| {
+        config.jwks_bad_json = false;
+        config.username_in_id_token = false;
+        config.userinfo_status = Some(500);
+    });
+    assert!(matches!(
+        login_at(&client_for(&provider), &provider, instant(), None).await,
+        Err(ProviderError::UserInfo)
+    ));
+    provider.update(|config| {
+        config.userinfo_status = None;
+        config.userinfo_bad_json = true;
+    });
+    assert!(matches!(
+        login_at(&client_for(&provider), &provider, instant(), None).await,
+        Err(ProviderError::UserInfo)
+    ));
+}
+
+#[tokio::test]
+async fn a_token_endpoint_that_only_accepts_post_and_one_that_is_down_are_handled() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.token_auth_methods = Some(vec!["client_secret_post".to_owned()]);
+    });
+    login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect("post-only client authentication succeeds");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener.local_addr().expect("the address").port();
+    drop(listener);
+    provider.update(|config| {
+        config.token_auth_methods = Some(vec![
+            "client_secret_basic".to_owned(),
+            "client_secret_post".to_owned(),
+        ]);
+        config.token_endpoint = Some(format!("http://127.0.0.1:{port}/token"));
+    });
+    let error = login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect_err("an unreachable token endpoint is refused");
+    assert!(matches!(error, ProviderError::TokenExchange), "{error:?}");
+}
+
+#[tokio::test]
+async fn the_mock_provider_debug_and_base_are_usable() {
+    let provider = MockProvider::start().await;
+    let printed = format!("{provider:?}");
+    assert!(printed.contains(provider.base()), "{printed}");
+    assert_eq!(provider.base(), provider.issuer());
+    let client = client_for(&provider);
+    let _ = client.start().await.expect("the login starts");
+    assert_eq!(provider.discovery_requests(), 1);
+}
+
+#[tokio::test]
+async fn raw_token_requests_refuse_malformed_forms_and_wrong_verifiers() {
+    let provider = MockProvider::start().await;
+    let http = reqwest::Client::new();
+    let token_url = format!("{}/token", provider.base());
+    for (form, error) in [
+        ("grant_type=client_credentials", "unsupported_grant_type"),
+        ("grant_type=authorization_code", "invalid_request"),
+        (
+            "grant_type=authorization_code&code=missing&code_verifier=v",
+            "invalid_grant",
+        ),
+    ] {
+        let reply = http
+            .post(&token_url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form.to_owned())
+            .send()
+            .await
+            .expect("the token endpoint answers");
+        assert_eq!(reply.status(), reqwest::StatusCode::BAD_REQUEST, "{form}");
+        let body: serde_json::Value = reply.json().await.expect("a JSON error");
+        assert_eq!(body["error"], serde_json::json!(error), "{form}");
+    }
+    let authorize_url = url::Url::parse(&format!(
+        "{}/authorize?nonce=n&code_challenge=expected",
+        provider.base()
+    ))
+    .expect("an authorize URL");
+    let code = provider.authorize(&authorize_url);
+    let reply = http
+        .post(&token_url)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=authorization_code&code={code}&code_verifier=wrong"
+        ))
+        .send()
+        .await
+        .expect("the token endpoint answers");
+    assert_eq!(reply.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = reply.json().await.expect("a JSON error");
+    assert_eq!(body["error"], serde_json::json!("invalid_grant"));
+
+    let missing = http
+        .get(format!("{}/missing", provider.base()))
+        .send()
+        .await
+        .expect("the provider answers");
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(provider.other_requests(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_metadata_answer_times_out() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.metadata_delay_ms = Some(30_000);
+    });
+    let error = client_for(&provider)
+        .start()
+        .await
+        .expect_err("a slow discovery answer times out");
+    assert!(matches!(error, ProviderError::Timeout), "{error:?}");
+}
+
+#[tokio::test]
+async fn the_client_debug_output_names_the_issuer_and_hides_the_secret() {
+    let provider = MockProvider::start().await;
+    let printed = format!("{:?}", client_for(&provider));
+    assert!(printed.contains(provider.issuer()), "{printed}");
+    assert!(!printed.contains(MOCK_CLIENT_SECRET), "{printed}");
+}
+
+#[tokio::test]
+async fn userinfo_without_username_or_groups_leaves_them_missing() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.username = None;
+        config.username_in_id_token = true;
+    });
+    let identity = login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect("a login without a username succeeds");
+    assert_eq!(identity.username, None);
+    assert_eq!(identity.groups, Groups::Known(vec!["team-a".to_owned()]));
+
+    provider.update(|config| {
+        config.username_in_id_token = false;
+        config.groups = None;
+        config.groups_in_id_token = true;
+        config.userinfo_groups = None;
+    });
+    let identity = login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect("a login without groups in either source succeeds");
+    assert_eq!(identity.username, None);
+    assert_eq!(identity.groups, Groups::Unknown);
+}
+
+#[tokio::test]
+async fn a_corrupt_unsigned_token_and_missing_auth_methods_are_handled() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.alg = MockTokenAlgorithm::None;
+        config.corrupt_signature = true;
+    });
+    let error = login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect_err("an unsigned token is refused");
+    assert!(
+        matches!(error, ProviderError::UnsupportedAlgorithm),
+        "{error:?}"
+    );
+
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.token_auth_methods = None;
+    });
+    login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect("metadata without auth methods uses the default client authentication");
+}
+
+#[tokio::test]
+async fn metadata_with_no_signing_algorithms_fails_closed() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.algs = Vec::new();
+    });
+    let result = login_at(&client_for(&provider), &provider, instant(), None).await;
+    assert!(
+        matches!(
+            result,
+            Err(ProviderError::Metadata
+                | ProviderError::UnsupportedAlgorithm
+                | ProviderError::IdToken)
+        ),
+        "{result:?}"
+    );
+}

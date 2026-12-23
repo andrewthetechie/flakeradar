@@ -322,3 +322,38 @@ async fn creating_a_link_for_a_missing_user_is_not_found() {
     .await;
     assert!(matches!(result, Err(AuthError::NotFound(_))), "{result:?}");
 }
+
+#[tokio::test]
+async fn a_other_database_error_while_creating_a_link_is_not_a_conflict() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    link::create(db.connection(), user_id, "old-secret", &cli, None, now)
+        .await
+        .expect("the first link");
+    let refused_hash = db_auth::hash_secret("check-secret");
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION refuse_check_link() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.secret_hash = '{refused_hash}' THEN \
+                 RAISE EXCEPTION 'check violation' USING ERRCODE = '23514'; \
+               END IF; \
+               RETURN NEW; END $$; \
+             CREATE TRIGGER refuse_check_link BEFORE INSERT ON user_login_links \
+               FOR EACH ROW EXECUTE FUNCTION refuse_check_link();"
+        ))
+        .await
+        .expect("the check violation trigger installs");
+    let result = link::create(db.connection(), user_id, "check-secret", &cli, None, now).await;
+    assert!(
+        matches!(result, Err(AuthError::Database(_))),
+        "another database error stays a database error: {result:?}"
+    );
+    assert!(
+        link::preview(db.connection(), "old-secret", now)
+            .await
+            .expect("preview")
+            .is_some()
+    );
+}

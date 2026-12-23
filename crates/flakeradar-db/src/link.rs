@@ -345,3 +345,17 @@ pub async fn mark_used(
         .rows_affected();
     Ok(changed == 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_unique_violation;
+    use sea_orm::{DbErr, RuntimeErr};
+
+    #[test]
+    fn only_driver_unique_violations_are_unique_violations() {
+        assert!(!is_unique_violation(&DbErr::Custom("other".to_owned())));
+        assert!(!is_unique_violation(&DbErr::Exec(RuntimeErr::Internal(
+            "other".to_owned()
+        ))));
+    }
+}

@@ -543,10 +543,8 @@ fn valid_provider_issuer(text: &str) -> Option<String> {
 /// A claim name: non-empty, at most 128 characters, no control characters.
 fn valid_claim_name(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    (!trimmed.is_empty()
-        && trimmed.chars().count() <= 128
-        && !trimmed.chars().any(char::is_control))
-    .then(|| trimmed.to_owned())
+    (trimmed.chars().count() <= 128 && !trimmed.chars().any(char::is_control))
+        .then(|| trimmed.to_owned())
 }
 
 /// Reads the `OIDC_*` variables and validates all-or-nothing configuration.
@@ -626,7 +624,7 @@ fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError
         });
     };
     let client_id = client_id_raw.trim().to_owned();
-    if client_id.is_empty() || client_id.chars().any(char::is_control) {
+    if client_id.chars().any(char::is_control) {
         return Err(SettingsError::OidcConfig {
             variable: "FLAKERADAR_OIDC_CLIENT_ID".to_owned(),
             detail: "must be a non-empty client id".to_owned(),

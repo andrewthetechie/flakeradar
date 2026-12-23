@@ -445,6 +445,8 @@ mod tests {
         }
         let long = format!("/{}?q={}", "a".repeat(2000), "b".repeat(2000));
         assert_eq!(safe_return_target(&long, ORIGIN), "/");
+        assert_eq!(safe_return_target("/account", "not a url"), "/");
+        assert_eq!(safe_return_target("http://[", ORIGIN), "/");
     }
 
     #[test]

@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
 use crate::oauth;
-use crate::sql::{get, one, optional_timestamp, rows, timestamp};
+use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
 /// How long a new API token lasts when the request names no expiry.
 pub const DEFAULT_TOKEN_DAYS: i64 = 365;
@@ -651,14 +651,13 @@ pub async fn create_user_hashed(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some({
-                let mut facts = user_facts(new.access_level, all_repos, &repos);
-                if let Some(fields) = facts.as_object_mut() {
-                    let _ = fields.insert("name".to_owned(), json!(username));
-                    let _ = fields.insert("login_method".to_owned(), json!("local"));
-                }
-                facts
-            }),
+            detail: Some(json!({
+                "access_level": new.access_level.as_str(),
+                "all_repos": all_repos,
+                "repos": &repos,
+                "name": username,
+                "login_method": "local",
+            })),
             at: now,
         },
     )
@@ -744,14 +743,13 @@ pub async fn create_federated_user(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some({
-                let mut facts = user_facts(new.access_level, all_repos, &repos);
-                if let Some(fields) = facts.as_object_mut() {
-                    let _ = fields.insert("name".to_owned(), json!(username));
-                    let _ = fields.insert("login_method".to_owned(), json!("federated"));
-                }
-                facts
-            }),
+            detail: Some(json!({
+                "access_level": new.access_level.as_str(),
+                "all_repos": all_repos,
+                "repos": &repos,
+                "name": username,
+                "login_method": "federated",
+            })),
             at: now,
         },
     )
@@ -790,16 +788,14 @@ pub async fn list_users(
     offset: i64,
     now: DateTimeWithTimeZone,
 ) -> Result<(Vec<UserOut>, i64), AuthError> {
-    let total: i64 = match one(
+    let total_row = required_one(
         db,
         "SELECT count(*) AS total FROM users".to_owned(),
         Vec::new(),
+        "User count",
     )
-    .await?
-    {
-        Some(row) => get(&row, "total")?,
-        None => 0,
-    };
+    .await?;
+    let total: i64 = get(&total_row, "total")?;
     let sql = format!("SELECT {USER_COLUMNS} FROM users ORDER BY id LIMIT $1 OFFSET $2");
     let mut users = Vec::new();
     for row in rows(db, sql, vec![Value::from(limit), Value::from(offset)]).await? {
@@ -842,15 +838,15 @@ pub async fn find_user_by_username(
 ///
 /// Returns [`AuthError::Database`] when the query fails.
 pub async fn has_active_local_admin(db: &impl ConnectionTrait) -> Result<bool, AuthError> {
-    let row = one(
+    let row = required_one(
         db,
         "SELECT EXISTS (SELECT 1 FROM users WHERE access_level = 'admin' \
                         AND disabled_at IS NULL AND password_hash IS NOT NULL) AS present"
             .to_owned(),
         Vec::new(),
+        "active local admin check",
     )
-    .await?
-    .ok_or_else(|| AuthError::NotFound("admin check answered no row".to_owned()))?;
+    .await?;
     Ok(get(&row, "present")?)
 }
 
@@ -874,13 +870,13 @@ pub(crate) async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<
 
 /// Whether the User signs in with a local password.
 async fn is_local_user(db: &impl ConnectionTrait, user_id: i64) -> Result<bool, AuthError> {
-    let row = one(
+    let row = required_one(
         db,
         "SELECT password_hash IS NOT NULL AS local FROM users WHERE id = $1".to_owned(),
         vec![Value::from(user_id)],
+        "User password check",
     )
-    .await?
-    .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
+    .await?;
     Ok(get(&row, "local")?)
 }
 
@@ -1670,16 +1666,14 @@ pub async fn list_tokens(
     offset: i64,
     now: DateTimeWithTimeZone,
 ) -> Result<(Vec<ApiTokenOut>, i64), AuthError> {
-    let total: i64 = match one(
+    let total_row = required_one(
         db,
         "SELECT count(*) AS total FROM api_tokens".to_owned(),
         Vec::new(),
+        "API token count",
     )
-    .await?
-    {
-        Some(row) => get(&row, "total")?,
-        None => 0,
-    };
+    .await?;
+    let total: i64 = get(&total_row, "total")?;
     let sql = format!("SELECT {TOKEN_COLUMNS} FROM api_tokens ORDER BY id LIMIT $1 OFFSET $2");
     let mut tokens = Vec::new();
     for row in rows(db, sql, vec![Value::from(limit), Value::from(offset)]).await? {

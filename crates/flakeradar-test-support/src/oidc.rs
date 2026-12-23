@@ -96,6 +96,30 @@ pub struct MockProviderConfig {
     pub userinfo_groups: Option<Vec<String>>,
     /// The signing algorithms the metadata advertises.
     pub algs: Vec<String>,
+    /// Override the discovery document's authorization endpoint.
+    pub authorization_endpoint: Option<String>,
+    /// Override the discovery document's token endpoint.
+    pub token_endpoint: Option<String>,
+    /// Override the discovery document's JWKS URL.
+    pub jwks_uri: Option<String>,
+    /// Override the discovery document's UserInfo endpoint.
+    pub userinfo_endpoint: Option<String>,
+    /// The token endpoint auth methods the metadata advertises.
+    pub token_auth_methods: Option<Vec<String>>,
+    /// Extra bytes in the discovery document.
+    pub metadata_padding_bytes: usize,
+    /// A delay before answering discovery.
+    pub metadata_delay_ms: Option<u64>,
+    /// Whether discovery returns invalid JSON.
+    pub metadata_bad_json: bool,
+    /// A fixed status for the JWKS endpoint.
+    pub jwks_status: Option<u16>,
+    /// Whether the JWKS endpoint returns invalid JSON.
+    pub jwks_bad_json: bool,
+    /// A fixed status for the UserInfo endpoint.
+    pub userinfo_status: Option<u16>,
+    /// Whether UserInfo returns invalid JSON.
+    pub userinfo_bad_json: bool,
     /// Which test keys the JWKS serves, by index.
     pub jwks_keys: Vec<usize>,
     /// Which test key signs the next ID token.
@@ -187,26 +211,51 @@ async fn discovery(State(state): State<Shared>) -> Response {
     if redirect_discovery {
         return redirect();
     }
-    let issuer = config.metadata_issuer.unwrap_or_else(|| base.clone());
+    if let Some(ms) = config.metadata_delay_ms {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    if config.metadata_bad_json {
+        return (StatusCode::OK, "not json").into_response();
+    }
+    let issuer = config
+        .metadata_issuer
+        .clone()
+        .unwrap_or_else(|| base.clone());
+    let authorization_endpoint = config
+        .authorization_endpoint
+        .clone()
+        .unwrap_or_else(|| format!("{base}/authorize"));
+    let token_endpoint = config
+        .token_endpoint
+        .clone()
+        .unwrap_or_else(|| format!("{base}/token"));
+    let jwks_uri = config
+        .jwks_uri
+        .clone()
+        .unwrap_or_else(|| format!("{base}/jwks"));
     let mut document = json!({
         "issuer": issuer,
-        "authorization_endpoint": format!("{base}/authorize"),
-        "token_endpoint": format!("{base}/token"),
-        "jwks_uri": format!("{base}/jwks"),
+        "authorization_endpoint": authorization_endpoint,
+        "token_endpoint": token_endpoint,
+        "jwks_uri": jwks_uri,
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": config.algs,
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": config.iss_parameter_supported,
     });
-    if config.userinfo
-        && let Some(object) = document.as_object_mut()
-    {
-        let _ = object.insert(
-            "userinfo_endpoint".to_owned(),
-            Value::String(format!("{base}/userinfo")),
-        );
+    if let Some(methods) = config.token_auth_methods {
+        document["token_endpoint_auth_methods_supported"] = json!(methods);
+    }
+    if config.metadata_padding_bytes > 0 {
+        document["padding"] = Value::String("x".repeat(config.metadata_padding_bytes));
+    }
+    if config.userinfo {
+        let endpoint = config
+            .userinfo_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("{base}/userinfo"));
+        document["userinfo_endpoint"] = Value::String(endpoint);
     }
     Json(document).into_response()
 }
@@ -215,6 +264,13 @@ async fn jwks(State(state): State<Shared>) -> Response {
     let runtime = {
         let mut runtime = lock(&state);
         runtime.jwks_requests += 1;
+        if let Some(status) = runtime.config.jwks_status {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return (status, "{\"error\":\"server_error\"}").into_response();
+        }
+        if runtime.config.jwks_bad_json {
+            return (StatusCode::OK, "not json").into_response();
+        }
         let selected = runtime.config.jwks_keys.clone();
         let keys: Vec<_> = selected
             .iter()
@@ -304,30 +360,20 @@ async fn token(State(state): State<Shared>, _headers: HeaderMap, body: Bytes) ->
         "iat": 1_700_000_000_i64,
         "nonce": nonce,
     });
-    if let Some(object) = claims.as_object_mut() {
-        if let Some(azp) = &config.azp {
-            let _ = object.insert("azp".to_owned(), Value::String(azp.clone()));
-        }
-        if config.username_in_id_token
-            && let Some(username) = &config.username
-        {
-            let _ = object.insert(
-                config.username_claim_name.clone(),
-                Value::String(username.clone()),
-            );
-        }
-        if config.groups_in_id_token {
-            if config.groups_claim_names {
-                let _ = object.insert(
-                    "_claim_names".to_owned(),
-                    json!({ config.groups_claim_name.clone(): "src1" }),
-                );
-            } else if let Some(groups) = &config.groups {
-                let _ = object.insert(
-                    config.groups_claim_name.clone(),
-                    Value::Array(groups.iter().cloned().map(Value::String).collect()),
-                );
-            }
+    if let Some(azp) = &config.azp {
+        claims["azp"] = Value::String(azp.clone());
+    }
+    if config.username_in_id_token
+        && let Some(username) = &config.username
+    {
+        claims[config.username_claim_name.as_str()] = Value::String(username.clone());
+    }
+    if config.groups_in_id_token {
+        if config.groups_claim_names {
+            claims["_claim_names"] = json!({ config.groups_claim_name.clone(): "src1" });
+        } else if let Some(groups) = &config.groups {
+            claims[config.groups_claim_name.as_str()] =
+                Value::Array(groups.iter().cloned().map(Value::String).collect());
         }
     }
     let token = {
@@ -339,16 +385,11 @@ async fn token(State(state): State<Shared>, _headers: HeaderMap, body: Bytes) ->
         "token_type": "Bearer",
         "expires_in": 3600,
     });
-    if let Some(object) = response.as_object_mut() {
-        if config.include_id_token {
-            let _ = object.insert("id_token".to_owned(), Value::String(token));
-        }
-        if config.token_padding_bytes > 0 {
-            let _ = object.insert(
-                "padding".to_owned(),
-                Value::String("x".repeat(config.token_padding_bytes)),
-            );
-        }
+    if config.include_id_token {
+        response["id_token"] = Value::String(token);
+    }
+    if config.token_padding_bytes > 0 {
+        response["padding"] = Value::String("x".repeat(config.token_padding_bytes));
     }
     Json(response).into_response()
 }
@@ -364,10 +405,8 @@ fn sign_token(runtime: &Runtime, config: &MockProviderConfig, claims: &Value) ->
         Value::String(kid.to_owned())
     });
     let mut header = json!({"alg": alg, "typ": "JWT"});
-    if let Some(kid) = kid
-        && let Some(object) = header.as_object_mut()
-    {
-        let _ = object.insert("kid".to_owned(), kid);
+    if let Some(kid) = kid {
+        header["kid"] = kid;
     }
     let header_text = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
     let payload_text = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
@@ -419,29 +458,32 @@ async fn userinfo(State(state): State<Shared>) -> Response {
     if config.redirect_userinfo {
         return redirect();
     }
+    if let Some(status) = config.userinfo_status {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (status, "{\"error\":\"server_error\"}").into_response();
+    }
+    if config.userinfo_bad_json {
+        return (StatusCode::OK, "not json").into_response();
+    }
     let sub = config
         .userinfo_sub_override
         .clone()
         .unwrap_or_else(|| config.sub.clone());
     let mut document = json!({"sub": sub});
-    if let Some(object) = document.as_object_mut() {
-        if let Some(username) = config
-            .userinfo_username
-            .clone()
-            .or_else(|| config.username.clone())
-        {
-            let _ = object.insert(config.username_claim_name.clone(), Value::String(username));
-        }
-        if let Some(groups) = config
-            .userinfo_groups
-            .clone()
-            .or_else(|| config.groups.clone())
-        {
-            let _ = object.insert(
-                config.groups_claim_name,
-                Value::Array(groups.into_iter().map(Value::String).collect()),
-            );
-        }
+    if let Some(username) = config
+        .userinfo_username
+        .clone()
+        .or_else(|| config.username.clone())
+    {
+        document[config.username_claim_name.as_str()] = Value::String(username);
+    }
+    if let Some(groups) = config
+        .userinfo_groups
+        .clone()
+        .or_else(|| config.groups.clone())
+    {
+        document[config.groups_claim_name.as_str()] =
+            Value::Array(groups.into_iter().map(Value::String).collect());
     }
     Json(document).into_response()
 }
@@ -485,6 +527,21 @@ impl MockProvider {
             userinfo_username: None,
             userinfo_groups: None,
             algs: vec!["RS256".to_owned()],
+            authorization_endpoint: None,
+            token_endpoint: None,
+            jwks_uri: None,
+            userinfo_endpoint: None,
+            token_auth_methods: Some(vec![
+                "client_secret_basic".to_owned(),
+                "client_secret_post".to_owned(),
+            ]),
+            metadata_padding_bytes: 0,
+            metadata_delay_ms: None,
+            metadata_bad_json: false,
+            jwks_status: None,
+            jwks_bad_json: false,
+            userinfo_status: None,
+            userinfo_bad_json: false,
             jwks_keys: vec![0],
             signing_key: 0,
             alg: MockTokenAlgorithm::Rs256,

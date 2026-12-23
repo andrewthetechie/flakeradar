@@ -1241,6 +1241,10 @@ fn oidc_settings_validation_covers_each_rule_and_default() {
             "FLAKERADAR_OIDC_ISSUER",
         ),
         (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://:pass@id.example.com")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
             oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://id.example.com?x=1")]),
             "FLAKERADAR_OIDC_ISSUER",
         ),
@@ -1346,4 +1350,64 @@ fn oidc_settings_validation_covers_each_rule_and_default() {
         "{empty}"
     );
     let _ = std::fs::remove_file(&secret_path);
+}
+
+#[test]
+fn an_oidc_settings_debug_line_redacts_its_client_secret() {
+    let settings = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret-value"),
+    ]))
+    .expect("OIDC settings parse");
+    let printed = format!("{:?}", settings.oidc.as_ref().expect("OIDC settings"));
+    assert!(!printed.contains("top-secret-value"), "{printed}");
+    assert!(printed.contains("Secret(..)"), "{printed}");
+    assert!(printed.contains("https://id.example.com"), "{printed}");
+    assert_eq!(
+        super::PublicUrl::parse("ftp://flake.example.com").issuer(),
+        None
+    );
+}
+
+#[test]
+fn an_unreadable_oidc_secret_file_is_refused_by_name() {
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        (
+            "FLAKERADAR_OIDC_CLIENT_SECRET_FILE",
+            "/tmp/flakeradar-no-such-oidc-secret-file",
+        ),
+    ]))
+    .expect_err("an unreadable secret file is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("FLAKERADAR_OIDC_CLIENT_SECRET_FILE"),
+        "{error}"
+    );
+}
+
+#[test]
+fn every_single_oidc_variable_asks_for_the_issuer_first() {
+    for (variable, value) in [
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "secret"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET_FILE", "/tmp/no-file"),
+        ("FLAKERADAR_OIDC_BUTTON_LABEL", "Sign in"),
+        ("FLAKERADAR_OIDC_SCOPES", "profile"),
+        ("FLAKERADAR_OIDC_USERNAME_CLAIM", "username"),
+        ("FLAKERADAR_OIDC_GROUPS_CLAIM", "groups"),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "24"),
+    ] {
+        let error = Settings::from_map(&map(&[(variable, value)]))
+            .expect_err("a partial provider configuration is refused");
+        assert!(
+            error.to_string().contains("FLAKERADAR_OIDC_ISSUER"),
+            "{variable}: {error}"
+        );
+    }
 }

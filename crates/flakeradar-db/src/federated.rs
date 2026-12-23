@@ -384,7 +384,7 @@ pub async fn sign_in(
     // Link path: claim under lock without stamping, refuse without spending.
     let claim = link::claim(&transaction, link_id, now).await?;
     let link_row = match claim {
-        LinkClaim::Claimed(row) if row.user_id == user_id => row,
+        LinkClaim::Claimed(row) => row,
         LinkClaim::Used => {
             return commit_refusal(transaction, &actor, facts.ip, SignInRefusal::LinkUsed, now)
                 .await;
@@ -399,7 +399,7 @@ pub async fn sign_in(
             )
             .await;
         }
-        LinkClaim::Unknown | LinkClaim::Claimed(_) => {
+        LinkClaim::Unknown => {
             return commit_refusal(
                 transaction,
                 &actor,

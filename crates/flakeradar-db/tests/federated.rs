@@ -14,8 +14,8 @@ use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::link;
-use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
-use sea_orm::{ConnectionTrait, Statement};
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
+use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 
 async fn local_user(db: &TestDb, name: &str, admin: bool) -> i64 {
     let new = NewUser {
@@ -869,5 +869,324 @@ async fn a_federated_login_ends_the_previous_session_secret() {
             .expect("session lookup")
             .is_none(),
         "the previous session cookie no longer works"
+    );
+}
+
+#[tokio::test]
+async fn expired_used_unknown_and_groupless_link_logins_are_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let user = pending_user(&db, "p").await;
+
+    let expired_link = make_link(&db, user, "expired", now).await;
+    let later = now + chrono::Duration::days(8);
+    let expired = federated::sign_in(
+        db.connection(),
+        &identity("expired-sub"),
+        Some(expired_link),
+        facts(),
+        later,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(expired, SignInOutcome::Refused(SignInRefusal::LinkExpired));
+
+    let used_link = make_link(&db, user, "used", now).await;
+    let signed = federated::sign_in(
+        db.connection(),
+        &identity("used-sub"),
+        Some(used_link),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(signed, SignInOutcome::SignedIn { .. }));
+    let used = federated::sign_in(
+        db.connection(),
+        &identity("used-sub"),
+        Some(used_link),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(used, SignInOutcome::Refused(SignInRefusal::LinkUsed));
+
+    let unknown = federated::sign_in(
+        db.connection(),
+        &identity("unknown-sub"),
+        Some(999_999),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(unknown, SignInOutcome::Refused(SignInRefusal::LinkUnknown));
+
+    let groupless = pending_user(&db, "q").await;
+    let groupless_link = make_link(&db, groupless, "groupless", now).await;
+    let mut who = identity("groupless-sub");
+    who.groups = Groups::Unknown;
+    let signed = federated::sign_in(db.connection(), &who, Some(groupless_link), facts(), now)
+        .await
+        .expect("verdict");
+    assert!(matches!(signed, SignInOutcome::SignedIn { .. }));
+    let stored = db_auth::get_user(db.connection(), groupless, now)
+        .await
+        .expect("user read")
+        .expect("user");
+    assert_eq!(stored.provider_groups, None);
+}
+
+#[tokio::test]
+async fn federated_creation_checks_duplicates_scope_and_corrupt_groups() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let created = db_auth::create_federated_user(
+        db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "fed".to_owned(),
+            access_level: flakeradar_core::auth::AccessLevel::Read,
+            all_repos: false,
+            repos: vec!["acme/app".to_owned()],
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("a federated User with a scope");
+    assert_eq!(created.repos, ["acme/app"]);
+
+    let duplicate = db_auth::create_federated_user(
+        db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "FED".to_owned(),
+            access_level: flakeradar_core::auth::AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await;
+    assert!(matches!(duplicate, Err(db_auth::AuthError::Conflict(_))));
+
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO user_identities \
+             (user_id, issuer, subject, groups, created_at, updated_at) \
+             VALUES ({}, 'https://issuer.example', 'sub', '{{\"bad\": 1}}'::jsonb, now(), now())",
+            created.id
+        ))
+        .await
+        .expect("an identity with corrupt groups");
+    let error = db_auth::get_user(db.connection(), created.id, now)
+        .await
+        .expect_err("a JSON object is not a groups list");
+    assert!(error.to_string().contains("groups"), "{error}");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE user_identities SET groups = '[1]'::jsonb WHERE user_id = {}",
+            created.id
+        ))
+        .await
+        .expect("a non-string group item");
+    let error = db_auth::get_user(db.connection(), created.id, now)
+        .await
+        .expect_err("a number is not a group");
+    assert!(error.to_string().contains("groups"), "{error}");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE user_identities SET groups = NULL WHERE user_id = {}",
+            created.id
+        ))
+        .await
+        .expect("groups cleared");
+    assert!(
+        db_auth::verify_login(db.connection(), "fed", "a-password-1!", now)
+            .await
+            .expect("verify")
+            .is_none(),
+        "a federated User never matches a password"
+    );
+}
+
+async fn wait_for_user_row_lock(db: &TestDb) {
+    let probe = db.connection().clone();
+    wait_until("sign_in waits on the user row", || {
+        let probe = probe.clone();
+        async move {
+            let row = probe
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT count(*) AS total FROM pg_stat_activity \
+                      WHERE datname = current_database() \
+                        AND wait_event_type = 'Lock' \
+                        AND query ILIKE '%FROM users WHERE id = %FOR UPDATE%'"
+                        .to_owned(),
+                ))
+                .await
+                .expect("the lock probe runs")
+                .expect("one row");
+            row.try_get::<i64>("", "total").expect("total") > 0
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sign_in_refuses_when_rows_change_between_the_unlocked_read_and_the_lock() {
+    let now = FIXTURE_INSTANT.fixed_offset();
+
+    // The User is deleted after the link peek, before the User row is locked.
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "p").await;
+    let link_id = make_link(&db, user, "link", now).await;
+    let tx = db.connection().begin().await.expect("a transaction");
+    tx.execute_unprepared(&format!(
+        "SELECT id FROM users WHERE id = {user} FOR UPDATE"
+    ))
+    .await
+    .expect("the user row locks");
+    let task = tokio::spawn({
+        let connection = db.connection().clone();
+        async move {
+            federated::sign_in(
+                &connection,
+                &identity("gone-sub"),
+                Some(link_id),
+                facts(),
+                now,
+            )
+            .await
+        }
+    });
+    wait_for_user_row_lock(&db).await;
+    tx.execute_unprepared(&format!("DELETE FROM users WHERE id = {user}"))
+        .await
+        .expect("the user is deleted");
+    tx.commit().await.expect("the transaction commits");
+    let outcome = task
+        .await
+        .expect("the sign-in task finishes")
+        .expect("no database error");
+    assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::LinkUnknown));
+
+    // The link is deleted after the peek, before the link row is claimed.
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "p").await;
+    let link_id = make_link(&db, user, "link", now).await;
+    let tx = db.connection().begin().await.expect("a transaction");
+    tx.execute_unprepared(&format!(
+        "SELECT id FROM users WHERE id = {user} FOR UPDATE"
+    ))
+    .await
+    .expect("the user row locks");
+    let task = tokio::spawn({
+        let connection = db.connection().clone();
+        async move {
+            federated::sign_in(
+                &connection,
+                &identity("deleted-link-sub"),
+                Some(link_id),
+                facts(),
+                now,
+            )
+            .await
+        }
+    });
+    wait_for_user_row_lock(&db).await;
+    tx.execute_unprepared("DELETE FROM user_login_links")
+        .await
+        .expect("the link is deleted");
+    tx.commit().await.expect("the transaction commits");
+    let outcome = task
+        .await
+        .expect("the sign-in task finishes")
+        .expect("no database error");
+    assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::LinkUnknown));
+
+    // The identity moves to another User after the unlocked read.
+    let db = TestDb::new().await.expect("a test database");
+    let first = pending_user(&db, "first").await;
+    let second = pending_user(&db, "second").await;
+    let link_id = make_link(&db, first, "link", now).await;
+    let signed = federated::sign_in(
+        db.connection(),
+        &identity("moved-sub"),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(signed, SignInOutcome::SignedIn { .. }));
+    let tx = db.connection().begin().await.expect("a transaction");
+    tx.execute_unprepared(&format!(
+        "SELECT id FROM users WHERE id = {first} FOR UPDATE"
+    ))
+    .await
+    .expect("the user row locks");
+    let task = tokio::spawn({
+        let connection = db.connection().clone();
+        async move { federated::sign_in(&connection, &identity("moved-sub"), None, facts(), now).await }
+    });
+    wait_for_user_row_lock(&db).await;
+    tx.execute_unprepared(&format!(
+        "UPDATE user_identities SET user_id = {second} WHERE user_id = {first}"
+    ))
+    .await
+    .expect("the identity moves");
+    tx.commit().await.expect("the transaction commits");
+    let outcome = task
+        .await
+        .expect("the sign-in task finishes")
+        .expect("no database error");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UnknownIdentity)
+    );
+
+    // A known identity's User is deleted before its row is locked.
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "known").await;
+    let link_id = make_link(&db, user, "link", now).await;
+    let signed = federated::sign_in(
+        db.connection(),
+        &identity("known-sub"),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(signed, SignInOutcome::SignedIn { .. }));
+    let tx = db.connection().begin().await.expect("a transaction");
+    tx.execute_unprepared(&format!(
+        "SELECT id FROM users WHERE id = {user} FOR UPDATE"
+    ))
+    .await
+    .expect("the user row locks");
+    let task = tokio::spawn({
+        let connection = db.connection().clone();
+        async move { federated::sign_in(&connection, &identity("known-sub"), None, facts(), now).await }
+    });
+    wait_for_user_row_lock(&db).await;
+    tx.execute_unprepared(&format!("DELETE FROM users WHERE id = {user}"))
+        .await
+        .expect("the user is deleted");
+    tx.commit().await.expect("the transaction commits");
+    let outcome = task
+        .await
+        .expect("the sign-in task finishes")
+        .expect("no database error");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UnknownIdentity)
     );
 }
