@@ -713,3 +713,39 @@ async fn a_cross_origin_redirect_on_create_is_a_tracker_error() {
         "Redirected to another origin without the credential. Set the address to the final URL."
     );
 }
+
+#[tokio::test]
+async fn a_batch_answer_that_is_not_an_array_keeps_every_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "not a list"})))
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issues = [
+        IssueRef {
+            tracker_id: 1,
+            destination: "acme/app".to_owned(),
+            issue_id: "12".to_owned(),
+            key: "#12".to_owned(),
+            url: String::new(),
+        },
+        IssueRef {
+            tracker_id: 1,
+            destination: "acme/app".to_owned(),
+            issue_id: "13".to_owned(),
+            key: "#13".to_owned(),
+            url: String::new(),
+        },
+    ];
+    let outcomes = client.read_states(&issues).await.expect("reads");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, IssueOutcome::Unchanged(_))),
+        "{outcomes:?}"
+    );
+}

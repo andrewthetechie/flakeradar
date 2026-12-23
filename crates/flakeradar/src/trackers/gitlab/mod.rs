@@ -772,12 +772,13 @@ impl GitLabTracker {
         let verdict = answer.classify(Success::Fetched);
         match verdict {
             Verdict::Accepted => {
+                let Some(items) = answer.json_array() else {
+                    return Ok(issues.iter().map(|issue| unchanged(issue)).collect());
+                };
                 let mut found: BTreeMap<i32, &Value> = BTreeMap::new();
-                if let Some(items) = answer.json_array() {
-                    for item in items {
-                        if let Some(iid) = issue_iid(item) {
-                            found.insert(iid, item);
-                        }
+                for item in items {
+                    if let Some(iid) = issue_iid(item) {
+                        found.insert(iid, item);
                     }
                 }
                 let mut missing = false;
