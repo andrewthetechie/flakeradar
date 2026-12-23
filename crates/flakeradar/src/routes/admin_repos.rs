@@ -9,7 +9,7 @@ use flakeradar_core::auth::AuditOutcome;
 use flakeradar_core::dto::{
     LocSegment, RepoAssignmentIn, RepoAssignmentListOut, RepoAssignmentOut, ValidationIssue,
 };
-use flakeradar_core::identity::normalize_repo;
+use flakeradar_core::identity::{has_dot_part, normalize_repo};
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::trackers::{
@@ -196,6 +196,14 @@ pub async fn assign_repo(
                 r#type: "value_error".to_owned(),
                 loc: body_loc("destination"),
                 msg: "destination must be printable text".to_owned(),
+                input: None,
+                ctx: None,
+            });
+        } else if has_dot_part(destination) {
+            issues.push(ValidationIssue {
+                r#type: "value_error".to_owned(),
+                loc: body_loc("destination"),
+                msg: "destination must not contain a '.' or '..' path part".to_owned(),
                 input: None,
                 ctx: None,
             });

@@ -18,6 +18,7 @@ use flakeradar_core::dto::MAX_ISSUE_NUMBER;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::settings::Secret;
 use crate::trackers::http::{Http, HttpError};
@@ -277,6 +278,31 @@ fn scrubbed_transport(error: &HttpError, token: &str) -> String {
     }
 }
 
+/// Encodes every Destination part for a GitHub API path, refusing `.`, `..` and
+/// empty parts so a stored Destination cannot climb out of `/repos/`.
+fn destination_path(destination: &str) -> Result<String, TransportError> {
+    let mut url = Url::parse("https://destination.invalid").map_err(|_| invalid_destination())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|()| invalid_destination())?;
+        segments.pop_if_empty();
+        for part in destination.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(invalid_destination());
+            }
+            segments.push(part);
+        }
+    }
+    Ok(url.path().trim_start_matches('/').to_owned())
+}
+
+fn invalid_destination() -> TransportError {
+    TransportError {
+        message: "GitHub destination is not a valid Repo path".to_owned(),
+    }
+}
+
 impl Api {
     /// A client over `base`, presenting `token`.
     ///
@@ -379,6 +405,7 @@ impl Api {
         body: &str,
         label: &str,
     ) -> Result<Answer, TransportError> {
+        let repo = destination_path(repo)?;
         self.send(
             Method::POST,
             &format!("/repos/{repo}/issues"),
@@ -393,12 +420,14 @@ impl Api {
         repo: &str,
         number: i32,
     ) -> Result<Answer, TransportError> {
+        let repo = destination_path(repo)?;
         self.send(Method::GET, &format!("/repos/{repo}/issues/{number}"), None)
             .await
     }
 
     /// Fetches one Repo, to tell whether the token can read issues there.
     pub(super) async fn get_repo(&self, repo: &str) -> Result<Answer, TransportError> {
+        let repo = destination_path(repo)?;
         self.send(Method::GET, &format!("/repos/{repo}"), None)
             .await
     }
@@ -410,6 +439,7 @@ impl Api {
         number: i32,
         body: &str,
     ) -> Result<Answer, TransportError> {
+        let repo = destination_path(repo)?;
         self.send(
             Method::POST,
             &format!("/repos/{repo}/issues/{number}/comments"),
@@ -425,6 +455,7 @@ impl Api {
         number: i32,
         reason: Option<&str>,
     ) -> Result<Answer, TransportError> {
+        let repo = destination_path(repo)?;
         let body = match reason {
             Some(reason) => json!({"state": "closed", "state_reason": reason}),
             None => json!({"state": "closed"}),
@@ -443,6 +474,7 @@ impl Api {
         repo: &str,
         number: i32,
     ) -> Result<Answer, TransportError> {
+        let repo = destination_path(repo)?;
         self.send(
             Method::PATCH,
             &format!("/repos/{repo}/issues/{number}"),

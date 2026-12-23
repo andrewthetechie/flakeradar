@@ -12,6 +12,7 @@ use flakeradar_core::dto::{
     LocSegment, TrackerCreateIn, TrackerCredentialIn, TrackerCredentialState, TrackerListOut,
     TrackerOut, TrackerPatchIn, TrackerTestOut, ValidationIssue,
 };
+use flakeradar_core::identity::has_dot_part;
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::trackers::{
@@ -143,6 +144,15 @@ fn check_text(field: &str, value: &str, min: usize, max: usize, issues: &mut Vec
         ));
     } else if value.chars().any(char::is_control) {
         issues.push(value_error(field, "must be printable text"));
+    }
+}
+
+fn check_destination_parts(field: &str, value: &str, issues: &mut Vec<ValidationIssue>) {
+    if has_dot_part(value) {
+        issues.push(value_error(
+            field,
+            "must not contain a '.' or '..' path part",
+        ));
     }
 }
 
@@ -342,6 +352,7 @@ pub async fn create_tracker(
             DESTINATION_MAX,
             &mut issues,
         );
+        check_destination_parts("default_destination", destination, &mut issues);
     }
     if let Some(credential) = &body.credential {
         check_credential(credential, &mut issues);
@@ -440,6 +451,7 @@ pub async fn update_tracker(
             DESTINATION_MAX,
             &mut issues,
         );
+        check_destination_parts("default_destination", destination, &mut issues);
     }
     finish(issues)?;
     let now = state.clock().now().with_timezone(&Utc);

@@ -921,3 +921,82 @@ async fn login_validation_and_close_reasons_and_unusable_issue_ids_answer() {
         .collect();
     assert_eq!(reasons, vec!["completed", "not_planned", "none"]);
 }
+
+#[tokio::test]
+async fn a_destination_with_dot_parts_never_reaches_a_tracker_and_parts_are_encoded() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+
+    for destination in ["../..", "owner/../repo", "owner/./repo"] {
+        let refused = client
+            .create_issue(flakeradar::trackers::CreateIssue {
+                destination,
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("a dot part is refused before any request");
+        assert!(
+            refused.detail.contains("not a valid Repo path"),
+            "{destination}: {}",
+            refused.detail
+        );
+    }
+    let stored = flakeradar::trackers::IssueRef {
+        tracker_id: tracker.id,
+        destination: "owner/../repo".to_owned(),
+        issue_id: "8".to_owned(),
+        key: "8".to_owned(),
+        url: "https://github.com/owner/repo/issues/8".to_owned(),
+    };
+    assert!(
+        client
+            .read_states(std::slice::from_ref(&stored))
+            .await
+            .is_err(),
+        "a stored Destination with a dot part is refused before any request"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("a record")
+            .is_empty(),
+        "no request carried the credential to the refused destinations"
+    );
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
+        .mount(&server)
+        .await;
+    client
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/a#b?c%d",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the encoded destination creates an issue");
+    let requests = server.received_requests().await.expect("a record");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/repos/acme/a%23b%3Fc%25d/issues");
+    assert!(requests[0].url.query().is_none());
+    assert!(requests[0].url.fragment().is_none());
+}

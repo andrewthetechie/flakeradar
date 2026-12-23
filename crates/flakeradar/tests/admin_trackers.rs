@@ -1379,6 +1379,95 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
 }
 
 #[tokio::test]
+async fn a_destination_with_dot_parts_is_refused_on_assignments_and_trackers() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    make_project().repo("acme/one").create(&db).await;
+    for bad in ["..", "../..", "owner/../repo", "owner/./repo"] {
+        let reply = send_json(
+            &app,
+            Method::PUT,
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            Some(json!({"use_default_tracker": true, "destination": bad})),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            reply.text()
+        );
+        assert!(
+            reply
+                .text()
+                .contains("destination must not contain a '.' or '..' path part"),
+            "{bad}: {}",
+            reply.text()
+        );
+        let created = send_json(
+            &app,
+            Method::POST,
+            "/api/admin/trackers",
+            Some(json!({
+                "name": format!("Bad {bad}"),
+                "kind": "github",
+                "address": "https://github.com",
+                "default_destination": bad
+            })),
+        )
+        .await;
+        assert_eq!(
+            created.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            created.text()
+        );
+        assert!(
+            created
+                .text()
+                .contains("must not contain a '.' or '..' path part"),
+            "{bad}: {}",
+            created.text()
+        );
+    }
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com"
+        }),
+    )
+    .await;
+    let tracker_id = json_id(&tracker);
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{tracker_id}"),
+        Some(json!({"default_destination": "owner/../repo"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        patched
+            .text()
+            .contains("must not contain a '.' or '..' path part"),
+        "{}",
+        patched.text()
+    );
+
+    let nested = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fone",
+        Some(json!({"use_default_tracker": true, "destination": "group/sub/triage"})),
+    )
+    .await;
+    assert_eq!(nested.status, StatusCode::OK, "{}", nested.text());
+    assert_eq!(nested.json()["destination"], json!("group/sub/triage"));
+}
+
+#[tokio::test]
 async fn a_credential_replace_whose_tracker_vanishes_before_the_update_is_not_found() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
