@@ -14,12 +14,13 @@
 
 use std::collections::BTreeSet;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::{DecodeError, Engine as _};
 use flakeradar::totp::{new_secret, open, recovery_codes, seal};
 use flakeradar::totp_key::{TotpKey, TotpKeys};
 use flakeradar_db::auth::{
-    TOKEN_PREFIX, generate_token_secret, hash_password, hash_secret, random_secret, verify_password,
+    AuthError, TOKEN_PREFIX, generate_token_secret, hash_password, hash_secret, random_secret,
+    verify_password,
 };
 use flakeradar_db::totp::StoredTotp;
 
@@ -103,24 +104,27 @@ fn a_password_hashed_on_main_still_verifies_and_a_wrong_one_does_not() {
 #[test]
 fn a_new_password_hash_has_the_shape_main_wrote() {
     let password = PASSWORD_HASHES[0].0;
-    let salts: BTreeSet<String> = (0..2)
-        .map(|_| {
-            let hash = hash_password(password).expect("hashed");
-            let rest = hash.strip_prefix(HASH_PREFIX).expect("same parameters");
-            let (salt, output) = rest.split_once('$').expect("a salt and an output");
-            assert_eq!(STANDARD_NO_PAD.decode(salt).expect("base64").len(), 16);
-            assert_eq!(STANDARD_NO_PAD.decode(output).expect("base64").len(), 32);
-            assert!(verify_password(password, &hash).expect("readable"));
-            salt.to_owned()
-        })
-        .collect();
+    let salts: BTreeSet<String> = std::iter::repeat_with(|| {
+        let hash = hash_password(password).expect("hashed");
+        let rest = hash.strip_prefix(HASH_PREFIX).expect("same parameters");
+        let (salt, output) = rest.split_once('$').expect("a salt and an output");
+        assert_eq!(STANDARD_NO_PAD.decode(salt).expect("base64").len(), 16);
+        assert_eq!(STANDARD_NO_PAD.decode(output).expect("base64").len(), 32);
+        assert!(verify_password(password, &hash).expect("readable"));
+        salt.to_owned()
+    })
+    .take(2)
+    .collect();
     assert_eq!(salts.len(), 2, "each hash draws its own salt");
 }
 
 #[test]
 fn a_stored_value_that_is_no_hash_is_an_error_and_a_cut_one_never_verifies() {
     let (password, stored) = PASSWORD_HASHES[0];
-    assert!(verify_password(password, "not a hash").is_err());
+    assert!(matches!(
+        verify_password(password, "not a hash"),
+        Err(AuthError::Invalid(_))
+    ));
     let (without_output, _) = stored.rsplit_once('$').expect("an output");
     assert!(!verify_password(password, without_output).unwrap_or(false));
 }
@@ -146,11 +150,20 @@ fn a_secret_issued_on_main_keeps_its_digest_and_a_new_one_its_encoding() {
 fn the_secret_alphabet_is_decoded_as_strictly_as_before() {
     let secret = SECRET.0;
     assert_eq!(URL_SAFE_NO_PAD.decode(secret).expect("canonical").len(), 32);
-    // Padding, and a last symbol with bits past the 32nd byte.
-    assert!(URL_SAFE_NO_PAD.decode(format!("{secret}=")).is_err());
+    // Padding, a last symbol with bits past the 32nd byte, and the other alphabet.
     let trailing = format!("{}R", secret.strip_suffix('Q').expect("ends in Q"));
-    assert!(URL_SAFE_NO_PAD.decode(trailing).is_err());
-    assert!(URL_SAFE_NO_PAD.decode(secret.replace('-', "+")).is_err());
+    assert!(matches!(
+        URL_SAFE_NO_PAD.decode(format!("{secret}=")),
+        Err(DecodeError::InvalidPadding)
+    ));
+    assert!(matches!(
+        URL_SAFE_NO_PAD.decode(trailing),
+        Err(DecodeError::InvalidLastSymbol { .. })
+    ));
+    assert!(matches!(
+        URL_SAFE_NO_PAD.decode(secret.replace('-', "+")),
+        Err(DecodeError::InvalidByte(..))
+    ));
 }
 
 #[test]
