@@ -22,7 +22,7 @@ use flakeradar_test_support::{
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{Database, DbBackend, EntityTrait as _, Statement};
 use serde_json::{Value as Json, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn json_id(value: &Json) -> i32 {
@@ -1326,4 +1326,55 @@ async fn a_delete_whose_tracker_vanishes_between_statements_is_not_found() {
             .any(|action| action == "tracker.delete"),
         "the refused delete writes no Audit entry"
     );
+}
+
+#[tokio::test]
+async fn a_plugin_tracker_creates_seals_its_token_and_tests_its_contract() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header("authorization", "Bearer plugin-secret-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "Jira bridge",
+            "contract_version": "1.0",
+            "max_state_batch": 10,
+            "max_body_chars": 500
+        })))
+        .mount(&server)
+        .await;
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "Jira",
+            "kind": "plugin",
+            "address": server.uri(),
+            "default_destination": "QA",
+            "credential": "plugin-secret-token"
+        }),
+    )
+    .await;
+    assert_eq!(created["kind"], json!("plugin"));
+    assert_eq!(created["credential_state"], json!("ready"));
+    assert_eq!(created["default_destination"], json!("QA"));
+    assert!(!created.to_string().contains("plugin-secret-token"));
+    let id = json_id(&created);
+    let tested = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(tested.status, StatusCode::OK, "{}", tested.text());
+    assert_eq!(tested.json()["ok"], json!(true));
+    assert_eq!(
+        tested.json()["detail"],
+        json!("Connected to Jira bridge (contract 1.0)")
+    );
+    assert!(!tested.text().contains("plugin-secret-token"));
+    let actions = audit_actions(&db).await;
+    assert!(actions.iter().any(|action| action == "tracker.create"));
+    assert!(!actions.iter().any(|action| action == "tracker.test"));
 }

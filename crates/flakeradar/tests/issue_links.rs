@@ -1743,3 +1743,174 @@ async fn a_link_route_accepts_a_url_without_a_number_on_a_forge_without_credenti
         json!("https://github.com/acme/app/issues/14")
     );
 }
+
+/// Configures the default Tracker as a credentialled plugin for Destination QA.
+async fn credential_plugin_tracker(db: &TestDb, address: &str) -> i32 {
+    use flakeradar::totp_key::TotpKeys;
+    use flakeradar::trackers::credential::{self, TrackerToken};
+    use flakeradar_db::trackers::TrackerPatch;
+    use flakeradar_test_support::{FIXTURE_INSTANT, TEST_KEY};
+
+    let id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = trackers::update_tracker(
+        db.connection(),
+        id,
+        &TrackerPatch {
+            kind: Some(TrackerKind::Plugin),
+            address: Some(address.trim_end_matches('/').to_owned()),
+            default_destination: Some(Some("QA".to_owned())),
+            ..TrackerPatch::default()
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let keys = TotpKeys::from_map(
+        &std::iter::once(("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+    )
+    .expect("the test keys");
+    let key = keys.current.as_ref().expect("the current key");
+    let sealed = credential::seal(key, id, &TrackerToken::new("plugin-link-secret"))
+        .expect("the credential seals");
+    let _ = trackers::replace_tracker_credential(db.connection(), id, &sealed, FIXTURE_INSTANT)
+        .await
+        .expect("the credential stores");
+    id
+}
+
+struct PluginFindResponder;
+
+impl wiremock::Respond for PluginFindResponder {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        use wiremock::ResponseTemplate;
+        let body: Value = serde_json::from_slice(&request.body).expect("JSON find body");
+        let inside = body["key"] == json!("QA-12")
+            || body["url"] == json!("https://jira.example/browse/QA-12");
+        if inside {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "100",
+                "key": "QA-12",
+                "url": "https://jira.example/browse/QA-12",
+                "state": "open",
+                "close_reason": "none"
+            }))
+        } else {
+            ResponseTemplate::new(404).set_body_json(json!({
+                "type": "about:blank",
+                "title": "Not Found",
+                "status": 404,
+                "detail": "the issue is outside QA"
+            }))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_link_uses_find_by_key_or_url_without_another_project_call() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/find"))
+        .respond_with(PluginFindResponder)
+        .mount(&server)
+        .await;
+    credential_plugin_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+
+    let by_key = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "QA-12"}),
+    )
+    .await;
+    assert_eq!(by_key.status, StatusCode::OK, "{}", by_key.text());
+    assert_eq!(by_key.json()["issue"]["tracker_kind"], json!("plugin"));
+    assert_eq!(by_key.json()["issue"]["key"], json!("QA-12"));
+    assert_eq!(
+        by_key.json()["issue"]["url"],
+        json!("https://jira.example/browse/QA-12")
+    );
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).expect("JSON");
+    assert_eq!(body, json!({"destination": "QA", "key": "QA-12"}));
+
+    let by_url = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"url": "https://jira.example/browse/QA-12"}),
+    )
+    .await;
+    assert_eq!(by_url.status, StatusCode::OK, "{}", by_url.text());
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 2);
+    let body: Value = serde_json::from_slice(&requests[1].body).expect("JSON");
+    assert_eq!(
+        body,
+        json!({"destination": "QA", "url": "https://jira.example/browse/QA-12"})
+    );
+
+    let outside = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"key": "missing"}),
+    )
+    .await;
+    assert_eq!(
+        outside.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        outside.text()
+    );
+    assert!(
+        outside.text().contains("the issue is outside QA"),
+        "{}",
+        outside.text()
+    );
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 3, "no second project call is sent");
+    let body: Value = serde_json::from_slice(&requests[2].body).expect("JSON");
+    assert_eq!(body, json!({"destination": "QA", "key": "missing"}));
+}
+
+#[tokio::test]
+async fn a_plugin_link_without_a_credential_is_refused_without_a_request() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = wiremock::MockServer::start().await;
+    credential_plugin_tracker(&db, &server.uri()).await;
+    db.connection()
+        .execute_unprepared(
+            "UPDATE trackers SET credential_key_id = NULL, credential_nonce = NULL, \
+             credential_ciphertext = NULL WHERE is_default",
+        )
+        .await
+        .expect("the credential clears");
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "QA-12"}),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        reply.json()["detail"],
+        json!("the Tracker has no credential")
+    );
+    assert!(server.received_requests().await.expect("record").is_empty());
+}

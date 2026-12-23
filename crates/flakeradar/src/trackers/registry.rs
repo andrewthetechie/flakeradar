@@ -13,6 +13,7 @@ use crate::trackers::Tracker;
 use crate::trackers::credential::open;
 use crate::trackers::github::GithubTracker;
 use crate::trackers::http::Http;
+use crate::trackers::plugin::PluginTracker;
 
 /// Why a Tracker has no client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,8 @@ pub fn build(
         };
     }
     let state = match row.kind {
-        flakeradar_core::tracker::TrackerKind::GitHub => match credential {
+        flakeradar_core::tracker::TrackerKind::GitHub
+        | flakeradar_core::tracker::TrackerKind::Plugin => match credential {
             None => TrackerState::NoCredential,
             Some(sealed) => match open(keys, row.id, &sealed) {
                 Some(token) => {
@@ -81,15 +83,29 @@ pub fn build(
                     if token_secret.expose().is_empty() {
                         TrackerState::NoCredential
                     } else {
-                        match GithubTracker::new(row.clone(), token_secret, http.clone()) {
-                            Ok(client) => {
+                        match row.kind {
+                            flakeradar_core::tracker::TrackerKind::GitHub => {
+                                match GithubTracker::new(row.clone(), token_secret, http.clone()) {
+                                    Ok(client) => {
+                                        return LoadedTracker {
+                                            tracker: row,
+                                            client: Some(Arc::new(client)),
+                                            state: TrackerState::Ready,
+                                        };
+                                    }
+                                    Err(_) => TrackerState::UnreadableCredential,
+                                }
+                            }
+                            flakeradar_core::tracker::TrackerKind::Plugin => {
+                                let client =
+                                    PluginTracker::new(row.clone(), token_secret, http.clone());
                                 return LoadedTracker {
                                     tracker: row,
                                     client: Some(Arc::new(client)),
                                     state: TrackerState::Ready,
                                 };
                             }
-                            Err(_) => TrackerState::UnreadableCredential,
+                            _ => TrackerState::UnsupportedKind,
                         }
                     }
                 }

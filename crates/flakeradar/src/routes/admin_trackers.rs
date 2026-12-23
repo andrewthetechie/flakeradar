@@ -157,10 +157,10 @@ fn check_address(field: &str, value: &str, issues: &mut Vec<ValidationIssue>) ->
 }
 
 fn check_kind(kind: TrackerKind, issues: &mut Vec<ValidationIssue>) {
-    if kind != TrackerKind::GitHub {
+    if !matches!(kind, TrackerKind::GitHub | TrackerKind::Plugin) {
         issues.push(value_error(
             "kind",
-            "this version supports only the github Tracker kind",
+            "this version supports only the github and plugin Tracker kinds",
         ));
     }
 }

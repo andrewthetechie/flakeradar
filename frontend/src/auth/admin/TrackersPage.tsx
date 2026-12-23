@@ -26,8 +26,8 @@ import {
 import { ApiRequestError } from "../api";
 import type { TrackerKind } from "../../api";
 
-// Only the kind the server accepts in this release is offered here.
-const KINDS: readonly TrackerKind[] = ["github"];
+// The kinds the server accepts in this release.
+const KINDS: readonly TrackerKind[] = ["github", "plugin"];
 
 /** Server normalization: an address loses trailing slashes. */
 const normalizeAddress = (value: string) => value.trim().replace(/\/+$/, "");
@@ -579,6 +579,14 @@ function TrackerFormDialog({
             ))}
           </select>
         </label>
+        {kind === "plugin" && (
+          <p className="text-[11px] text-muted">
+            A plugin is an HTTP service that implements the Tracker plugin contract. Its credential
+            is the shared Bearer token FlakeRadar sends to the plugin; the Jira or Linear token
+            stays in the plugin. The declined label is unused because the plugin reports declined
+            itself.
+          </p>
+        )}
         <div>
           <label className="block text-xs text-text-2">
             Address

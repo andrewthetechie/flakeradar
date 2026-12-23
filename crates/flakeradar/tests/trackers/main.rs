@@ -22,6 +22,7 @@ mod client;
 mod filing;
 mod hook;
 mod notes;
+mod plugin;
 mod policy;
 mod shared;
 mod support;

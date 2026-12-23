@@ -29,6 +29,7 @@ pub use sync::{CLOSE_COMMENT, sync_closed_issues_for_clients, sync_closed_issues
 use std::time::Duration;
 
 use flakeradar_core::tracker::{IssueState, TrackerKind};
+use flakeradar_db::tracker_write_keys::IdempotencyKey;
 
 use crate::BoxFuture;
 
@@ -184,17 +185,38 @@ pub trait Tracker: Send + Sync {
     fn limits(&self) -> TrackerLimits;
     /// Tests credentials and returns a short success sentence.
     fn check_connection(&self) -> BoxFuture<'_, Result<String, TrackerError>>;
+    /// Whether the Tracker requires a persisted idempotency key for writes.
+    fn requires_idempotency_key(&self) -> bool {
+        false
+    }
     /// Creates one issue.
     fn create_issue<'a>(
         &'a self,
         req: CreateIssue<'a>,
     ) -> BoxFuture<'a, Result<CreatedIssue, TrackerError>>;
+    /// Creates one issue with `key` when the Tracker supports idempotency.
+    fn create_issue_with_key<'a>(
+        &'a self,
+        req: CreateIssue<'a>,
+        _key: &'a IdempotencyKey,
+    ) -> BoxFuture<'a, Result<CreatedIssue, TrackerError>> {
+        self.create_issue(req)
+    }
     /// Comments on one issue.
     fn comment<'a>(
         &'a self,
         issue: &'a IssueRef,
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), TrackerError>>;
+    /// Comments on one issue with `key` when the Tracker supports idempotency.
+    fn comment_with_key<'a>(
+        &'a self,
+        issue: &'a IssueRef,
+        body: &'a str,
+        _key: &'a IdempotencyKey,
+    ) -> BoxFuture<'a, Result<(), TrackerError>> {
+        self.comment(issue, body)
+    }
     /// Closes one issue with `reason`.
     fn close<'a>(
         &'a self,
