@@ -268,6 +268,7 @@ test.describe("ui: Tracker pages", () => {
     page,
     apiFailures,
   }) => {
+    let savedCredentialTests = 0;
     const trackers = [
       trackerFixture(),
       trackerFixture({
@@ -353,6 +354,14 @@ test.describe("ui: Tracker pages", () => {
           trackers[3]!.has_credential = true;
         },
         bodyFn: () => trackers[3],
+      },
+      {
+        match: /^\/api\/admin\/trackers\/9\/test$/,
+        method: "POST",
+        onCall: () => {
+          savedCredentialTests += 1;
+        },
+        body: { ok: true, detail: "Signed in as team-bot" },
       },
       {
         match: /^\/api\/admin\/trackers\/1\/test$/,
@@ -464,6 +473,9 @@ test.describe("ui: Tracker pages", () => {
     await credentialDialog.getByRole("button", { name: "Save credential" }).click();
     await expect(credentialDialog).toHaveCount(0);
     expect(credentialBody).toEqual({ credential: "ghp_ui_secret_value" });
+    // A saved credential is tested at once.
+    await expect(page.getByRole("status")).toContainText("Signed in as team-bot");
+    expect(savedCredentialTests).toBe(1);
     await expect(page.locator("body")).not.toContainText("ghp_ui_secret_value");
     await newRow.getByRole("button", { name: "Replace credential for team GitHub" }).click();
     const replaceDialog = page.getByRole("dialog", {
@@ -473,6 +485,7 @@ test.describe("ui: Tracker pages", () => {
     await replaceDialog.getByLabel("Credential").fill("ghp_replacement_value");
     await replaceDialog.getByRole("button", { name: "Save credential" }).click();
     await expect(replaceDialog).toHaveCount(0);
+    await expect.poll(() => savedCredentialTests).toBe(2);
 
     // Test connection writes its readable result.
     await firstRow.getByRole("button", { name: "Test connection to github.com" }).click();
