@@ -2,12 +2,12 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::time::{Duration, Instant};
-
 use chrono::{DateTime, Utc};
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::trackers::{mark_tracker_error, mark_tracker_success};
-use flakeradar_db::{clock::SharedClock, issue_links};
+use flakeradar_db::{
+    clock::SharedClock, clock::SharedMonotonic, clock::SystemMonotonic, issue_links,
+};
 use futures_util::StreamExt as _;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +24,119 @@ pub const CLOSE_COMMENT: &str = "FlakeRadar deleted the tracked flaky test or CI
 was filed for via the admin delete API, so the permalinks in this issue no longer resolve. \
 Closing it automatically; if the test or job is uploaded again, FlakeRadar files a fresh issue.";
 
+/// One Tracker's part of a sync pass: a snapshot of its rotation rows and
+/// where the pass has reached.
+struct TrackerPass {
+    loaded: LoadedTracker,
+    rows: Vec<(EntityKind, issue_links::LinkedIssue)>,
+    next: usize,
+    report: BatchReport,
+    accepted: bool,
+    last_error: Option<String>,
+    done: bool,
+}
+
+/// One issue-state sync pass, in wall-clock slices.
+///
+/// A pass snapshots at most `SYNC_BATCH` rows of each kind for each ready
+/// Tracker. Each [`SyncPass::slice`] works every Tracker for the configured
+/// wall-clock budget and leaves the rest for the next slice, so a long pass
+/// yields to queued filing between slices while still checking every due row of
+/// the pass.
+pub(crate) struct SyncPass {
+    trackers: Vec<TrackerPass>,
+    logged: bool,
+}
+
+impl SyncPass {
+    /// Snapshots the due rows of every ready, enabled Tracker.
+    pub(crate) async fn start(
+        db: &DatabaseConnection,
+        settings: &crate::settings::Settings,
+        trackers: &[LoadedTracker],
+    ) -> Self {
+        let batch = settings.filing().sync_batch;
+        let mut states = Vec::new();
+        for loaded in trackers
+            .iter()
+            .filter(|loaded| loaded.ready().is_some() && loaded.tracker.enabled)
+            .cloned()
+        {
+            let mut rows = Vec::new();
+            let mut failed = false;
+            for target in EntityKind::ALL {
+                match issue_links::linked_for_check(db, target, loaded.tracker.id, batch).await {
+                    Ok(linked) => rows.extend(linked.into_iter().map(|row| (target, row))),
+                    Err(error) => {
+                        tracing::warn!(
+                            name: "github.sync.rotation_unreadable",
+                            tracker = loaded.tracker.id,
+                            error = %error,
+                            "Tracker issue-state sync could not read its rotation list",
+                        );
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            let done = failed || rows.is_empty();
+            states.push(TrackerPass {
+                loaded,
+                rows,
+                next: 0,
+                report: BatchReport::default(),
+                accepted: false,
+                last_error: None,
+                done,
+            });
+        }
+        Self {
+            trackers: states,
+            logged: false,
+        }
+    }
+
+    /// Runs one wall-clock slice of every unfinished Tracker, answering whether
+    /// any row of this pass is still waiting.
+    pub(crate) async fn slice(
+        &mut self,
+        db: &DatabaseConnection,
+        settings: &crate::settings::Settings,
+        clock: &SharedClock,
+        monotonic: &SharedMonotonic,
+        stop: &CancellationToken,
+    ) -> bool {
+        let states = std::mem::take(&mut self.trackers);
+        let results = futures_util::stream::iter(states.into_iter().map(|state| async move {
+            slice_tracker(state, db, settings, clock, monotonic.as_ref(), stop).await
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+        self.trackers = results;
+        let pending = self.trackers.iter().any(|state| !state.done);
+        if !pending && !self.logged {
+            self.logged = true;
+            self.report().log(Operation::Sync);
+        }
+        pending
+    }
+
+    /// The pass's combined report so far.
+    pub(crate) fn report(&self) -> BatchReport {
+        let mut combined = BatchReport::default();
+        for state in &self.trackers {
+            combined
+                .skipped
+                .extend(state.report.skipped.iter().cloned());
+            if combined.stopped.is_none() {
+                combined.stopped = state.report.stopped;
+            }
+        }
+        combined
+    }
+}
+
 /// Checks stored links of every ready Tracker and re-arms the closed ones.
 ///
 /// Each Tracker gets its own rotation and wall-clock budget, so a slow or failing
@@ -35,83 +148,73 @@ pub async fn sync_closed_issues_for_clients(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) -> BatchReport {
-    let mut combined = BatchReport::default();
-    #[expect(
-        clippy::needless_collect,
-        reason = "owned clones keep the batch futures independent of the slice lifetime"
-    )]
-    let ready: Vec<LoadedTracker> = trackers
-        .iter()
-        .filter(|loaded| loaded.ready().is_some() && loaded.tracker.enabled)
-        .cloned()
-        .collect();
-    let results = futures_util::stream::iter(
-        ready
-            .into_iter()
-            .map(|loaded| async move { sync_tracker(db, settings, &loaded, clock, stop).await }),
-    )
-    .buffer_unordered(8)
-    .collect::<Vec<_>>()
-    .await;
-    for report in results {
-        combined.skipped.extend(report.skipped);
-        if combined.stopped.is_none() {
-            combined.stopped = report.stopped;
-        }
-    }
-    combined.log(Operation::Sync);
-    combined
+    let monotonic: SharedMonotonic = std::sync::Arc::new(SystemMonotonic::new());
+    sync_closed_issues_with_monotonic(db, settings, trackers, clock, &monotonic, stop).await
 }
 
-/// One Tracker's sync pass, bounded by the configured budget.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass states each outcome and each verdict once"
-)]
-async fn sync_tracker(
+/// The same pass, with the wall-clock budget read from `monotonic`.
+pub async fn sync_closed_issues_with_monotonic(
     db: &DatabaseConnection,
     settings: &crate::settings::Settings,
-    loaded: &LoadedTracker,
+    trackers: &[LoadedTracker],
     clock: &SharedClock,
+    monotonic: &SharedMonotonic,
     stop: &CancellationToken,
 ) -> BatchReport {
-    let mut report = BatchReport::default();
-    let Some(client) = loaded.ready() else {
-        return report;
-    };
-    let batch = settings.filing().sync_batch;
-    let budget = Duration::from_secs_f64(settings.filing().sync_budget_seconds.max(0.0));
-    let started = Instant::now();
-    let mut rows = Vec::new();
-    for target in EntityKind::ALL {
-        match issue_links::linked_for_check(db, target, loaded.tracker.id, batch).await {
-            Ok(linked) => rows.extend(linked.into_iter().map(|row| (target, row))),
-            Err(error) => {
-                tracing::warn!(
-                    name: "github.sync.rotation_unreadable",
-                    error = %error,
-                    "Tracker issue-state sync could not read its rotation list",
-                );
-                return report;
-            }
-        }
+    let mut pass = SyncPass::start(db, settings, trackers).await;
+    while pass.slice(db, settings, clock, monotonic, stop).await {}
+    pass.report()
+}
+
+/// Runs one Tracker in one slice, up to the configured budget.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one slice states each outcome and each verdict once"
+)]
+async fn slice_tracker(
+    mut state: TrackerPass,
+    db: &DatabaseConnection,
+    settings: &crate::settings::Settings,
+    clock: &SharedClock,
+    monotonic: &dyn flakeradar_db::clock::MonotonicClock,
+    stop: &CancellationToken,
+) -> TrackerPass {
+    if state.done {
+        return state;
     }
+    let Some(client) = state.loaded.client.clone() else {
+        state.done = true;
+        return state;
+    };
+    let budget = settings.filing().sync_budget_seconds.max(0.0);
+    let started = monotonic.now();
     let now = clock.now().with_timezone(&Utc);
-    let mut accepted = false;
-    let mut last_error: Option<String> = None;
-    for (target, row) in rows {
+    let mut checked_in_slice = 0_usize;
+    while state.next < state.rows.len() {
         if stop.is_cancelled() {
             tracing::info!(
                 name: "github.sync.stopped",
                 "stopping the Tracker issue-state sync: leadership ended",
             );
-            report.stopped = Some(BatchStop::Stopped);
+            state.report.stopped = Some(BatchStop::Stopped);
+            state.done = true;
             break;
         }
-        if started.elapsed() >= budget {
+        if monotonic.now() - started >= budget {
+            let left = state.rows.len() - state.next;
+            tracing::info!(
+                name: "tracker.sync.budget_spent",
+                tracker = state.loaded.tracker.id,
+                checked = checked_in_slice,
+                left,
+                "Tracker sync slice reached its budget; the rest waits for the next slice",
+            );
             break;
         }
-        if report.skipped.contains(&row.destination) {
+        let (target, row) = state.rows[state.next].clone();
+        state.next += 1;
+        checked_in_slice += 1;
+        if state.report.skipped.contains(&row.destination) {
             record_check(
                 db,
                 target,
@@ -139,7 +242,8 @@ async fn sync_tracker(
                 name: "github.sync.stopped",
                 "stopping the Tracker issue-state sync: leadership ended",
             );
-            report.stopped = Some(BatchStop::Stopped);
+            state.report.stopped = Some(BatchStop::Stopped);
+            state.done = true;
             break;
         };
         let checked = match result {
@@ -156,7 +260,7 @@ async fn sync_tracker(
                             | IssueOutcome::Unchanged(_)
                     )
                 }) {
-                    accepted = true;
+                    state.accepted = true;
                 }
                 match outcomes.into_iter().next() {
                     Some(IssueOutcome::Open(found)) => issue_links::Check::Open {
@@ -233,7 +337,7 @@ async fn sync_tracker(
                             );
                             issue_links::Check::Gone
                         } else {
-                            last_error = Some(
+                            state.last_error = Some(
                                 "the issue is gone but its Destination cannot be read".to_owned(),
                             );
                             tracing::warn!(
@@ -264,7 +368,7 @@ async fn sync_tracker(
                 }
             }
             Err(error) => {
-                last_error = Some(error.detail.clone());
+                state.last_error = Some(error.detail.clone());
                 match action(Operation::Sync, error.verdict) {
                     Action::Rearm => {
                         tracing::info!(
@@ -284,7 +388,7 @@ async fn sync_tracker(
                             body = %error.detail,
                             "GitHub issue-state sync skipped for this Destination"
                         );
-                        report.skipped.insert(row.destination.clone());
+                        state.report.skipped.insert(row.destination.clone());
                         issue_links::Check::Kept {
                             key: row.key.clone(),
                             url: row.url.clone(),
@@ -304,7 +408,8 @@ async fn sync_tracker(
                             name: "github.sync.rate_limited",
                             "GitHub rate limit in sync; stopping the batch",
                         );
-                        report.stopped = Some(batch_stop(error.verdict));
+                        state.report.stopped = Some(batch_stop(error.verdict));
+                        state.done = true;
                         break;
                     }
                 }
@@ -312,14 +417,19 @@ async fn sync_tracker(
         };
         record_check(db, target, &row, checked, now).await;
     }
-    let at = clock.now().with_timezone(&Utc);
-    if let Some(error) = last_error {
-        let _ = mark_tracker_error(db, loaded.tracker.id, at, &error).await;
+    if state.next >= state.rows.len() {
+        state.done = true;
     }
-    if accepted {
-        let _ = mark_tracker_success(db, loaded.tracker.id, at).await;
+    if state.done {
+        let at = clock.now().with_timezone(&Utc);
+        if let Some(error) = state.last_error.take() {
+            let _ = mark_tracker_error(db, state.loaded.tracker.id, at, &error).await;
+        }
+        if state.accepted {
+            let _ = mark_tracker_success(db, state.loaded.tracker.id, at).await;
+        }
     }
-    report
+    state
 }
 
 /// Writes one row's check, warning when the write cannot land.

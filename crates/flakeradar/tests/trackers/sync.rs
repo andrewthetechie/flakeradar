@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use chrono::{TimeZone as _, Utc};
 use flakeradar_db::clock::SharedClock;
-use flakeradar_test_support::{FixedClock, TestDb, system_clock};
+use flakeradar_test_support::{FixedClock, ScriptedMonotonic, TestDb, system_clock};
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{DbBackend, Statement, Value};
 use serde_json::{Value as Json, json};
@@ -23,7 +23,8 @@ use crate::support::{
     close_issues_after_removal_with_token, fail_link_stores, file_for, flaky_job, flaky_row,
     flaky_test, flaky_test_in, gh_settings, github_fixture, lines_with, link_of, mount_close,
     mount_create, mount_issue, mount_repo, mount_state, noted, requested_paths, stamp, stamp_link,
-    stamp_note, sync, sync_closed_issues, sync_closed_issues_with_token, sync_with, unstopped,
+    stamp_note, sync, sync_closed_issues, sync_closed_issues_with_monotonic,
+    sync_closed_issues_with_token, sync_with, trackers_for_with_token, unstopped,
 };
 
 #[tokio::test]
@@ -491,6 +492,130 @@ async fn the_sync_rotates_through_its_links_a_batch_at_a_time() {
         ],
         "the never-checked Test reaches the batch next to the oldest stamped one"
     );
+}
+
+#[tokio::test]
+async fn a_slice_that_spends_its_budget_continues_at_once_until_the_pass_ends() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test_in(&db, "acme/app", "p1", "t1").await;
+    let second = flaky_test_in(&db, "acme/app", "p2", "t2").await;
+    stamp_link(&db, EntityKind::Test, first, stamp().number(11)).await;
+    stamp_link(&db, EntityKind::Test, second, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
+        .mount(&server)
+        .await;
+    // First slice: start 0, row 11 0, budget check 25 (spent). Second slice:
+    // start 0, row 12 0.
+    let monotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 25.0, 0.0, 0.0]));
+    let monotonic_shared: flakeradar_db::clock::SharedMonotonic = monotonic;
+
+    let (report, logged) = CapturedLog::during_call(sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &monotonic_shared,
+        &unstopped(),
+    ))
+    .await;
+
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/11", "/repos/acme/app/issues/12"],
+        "the pass reaches the row the first slice left"
+    );
+    assert!(link_of(&db, EntityKind::Test, first).await.checked());
+    assert!(link_of(&db, EntityKind::Test, second).await.checked());
+    assert_eq!(report.stopped, None);
+    let spent = lines_with(&logged, "budget");
+    assert_eq!(spent.len(), 1, "the slice logs its spent budget: {logged}");
+    assert!(
+        spent[0].contains("checked=1") && spent[0].contains("left=1"),
+        "the log names what it checked and left: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_thousand_links_are_all_checked_in_one_hourly_pass() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
+        .mount(&server)
+        .await;
+    let project = flakeradar_test_support::make_project()
+        .repo("acme/app")
+        .project("bulk")
+        .create(&db)
+        .await;
+    let tracker_id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO test_cases (project_id, fingerprint, name, last_seen_at, first_seen_at) \
+             SELECT {}, md5('bulk-' || g), 't' || g, now(), now() FROM generate_series(1, 1000) g",
+            project.id
+        ))
+        .await
+        .expect("the test rows seed");
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO issue_links (test_case_id, tracker_id, destination, issue_id, key, url, \
+             state, filed) \
+             SELECT tc.id, {tracker_id}, 'acme/app', (1000 + tc.id)::text, \
+             (1000 + tc.id)::text, \
+             'https://github.com/acme/app/issues/' || (1000 + tc.id)::text, 'open', true \
+             FROM test_cases tc WHERE tc.project_id = {}",
+            project.id
+        ))
+        .await
+        .expect("the link rows seed");
+    // Every slice checks one row and then reads the budget as spent, so the pass
+    // must run 1000 slices to cover the install.
+    let mut readings = Vec::with_capacity(3000);
+    for _ in 0..1000 {
+        readings.extend([0.0, 0.0, 20.0]);
+    }
+    let monotonic: flakeradar_db::clock::SharedMonotonic =
+        Arc::new(ScriptedMonotonic::new(readings));
+
+    let loaded = trackers_for_with_token(
+        db.connection(),
+        &gh_settings(&[]),
+        &api(&server),
+        Some(crate::support::TOKEN),
+    )
+    .await;
+    flakeradar::trackers::sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[]),
+        &loaded,
+        &system_clock(),
+        &monotonic,
+        &unstopped(),
+    )
+    .await;
+
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        1000,
+        "every due link of the pass is checked"
+    );
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*) AS value FROM issue_links WHERE checked_at IS NOT NULL",
+            Vec::new(),
+        ))
+        .await
+        .expect("the count reads")
+        .expect("a count row");
+    let checked: i64 = row.try_get("", "value").expect("a count");
+    assert_eq!(checked, 1000, "every link carries its check stamp");
 }
 
 #[tokio::test]

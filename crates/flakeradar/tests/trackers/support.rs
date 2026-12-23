@@ -13,10 +13,13 @@ use flakeradar::trackers::hook::on_report_processed_with;
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::notes::note_fixed_for_clients;
 use flakeradar::trackers::registry::{self, LoadedTracker};
-use flakeradar::trackers::sync::{close_issues_for_client, sync_closed_issues_for_clients};
+use flakeradar::trackers::sync::{
+    close_issues_for_client, sync_closed_issues_for_clients,
+    sync_closed_issues_with_monotonic as sync_closed_issues_with_monotonic_for_clients,
+};
 use flakeradar::trackers::{IssueRef, RemovalReport};
 use flakeradar_core::{model::EntityKind, model::ReportStatus};
-use flakeradar_db::clock::SharedClock;
+use flakeradar_db::clock::{SharedClock, SharedMonotonic};
 use flakeradar_db::processing::ProcessOutcome;
 #[expect(
     unused_imports,
@@ -221,6 +224,20 @@ pub(crate) async fn sync_closed_issues(
     stop: &CancellationToken,
 ) -> BatchReport {
     sync_closed_issues_with_token(db, settings, base, Some(TOKEN), clock, stop).await
+}
+
+/// Syncs closed issues with the budget read from `monotonic`.
+pub(crate) async fn sync_closed_issues_with_monotonic(
+    db: &DatabaseConnection,
+    settings: &Settings,
+    base: &str,
+    clock: &SharedClock,
+    monotonic: &SharedMonotonic,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for_with_token(db, settings, base, Some(TOKEN)).await;
+    sync_closed_issues_with_monotonic_for_clients(db, settings, &loaded, clock, monotonic, stop)
+        .await
 }
 
 /// Runs the post-Report hook through the real Tracker registry.

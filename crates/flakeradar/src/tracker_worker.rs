@@ -21,7 +21,7 @@ use crate::settings::Settings;
 use crate::trackers::hook::on_report_processed_with;
 use crate::trackers::http::Http;
 use crate::trackers::registry;
-use crate::trackers::sync::sync_closed_issues_for_clients;
+use crate::trackers::sync::SyncPass;
 use crate::worker::{LeaderRun, LeaderTask};
 
 /// How many outcomes the queue holds before it drops the oldest.
@@ -53,8 +53,8 @@ impl std::fmt::Debug for Shared {
 
 impl Shared {
     fn seconds_until_sync(&self) -> Option<f64> {
-        let last = *guard(&self.last_sync);
-        let elapsed = self.monotonic.now() - last?;
+        let last = (*guard(&self.last_sync))?;
+        let elapsed = self.monotonic.now() - last;
         let interval = self.sync_interval.as_secs_f64();
         (elapsed < interval).then_some(interval - elapsed)
     }
@@ -112,19 +112,40 @@ impl Shared {
         .await;
     }
 
-    async fn sync(&self, stop: &CancellationToken) {
+    /// Starts a sync pass, or stamps the interval when the registry cannot be read.
+    async fn begin_sync(&self) -> Option<SyncPass> {
         let Some(loaded) = self.load().await else {
             // A failed read still counts as this interval's attempt, so a broken
             // database is retried once per interval rather than in a tight loop.
             *guard(&self.last_sync) = Some(self.monotonic.now());
-            return;
+            return None;
         };
-        sync_closed_issues_for_clients(&self.pool, &self.settings, &loaded, &self.clock, stop)
+        Some(SyncPass::start(&self.pool, &self.settings, &loaded).await)
+    }
+
+    /// Runs one slice of `pass` and drains the queue before the next slice.
+    async fn advance_sync(&self, pass: &mut SyncPass, stop: &CancellationToken) -> bool {
+        let pending = pass
+            .slice(
+                &self.pool,
+                &self.settings,
+                &self.clock,
+                &self.monotonic,
+                stop,
+            )
             .await;
-        // The next sync is one interval after this pass finishes. Marking the
-        // start would make a pass that takes longer than the interval run back to
-        // back and starve queued filings.
-        *guard(&self.last_sync) = Some(self.monotonic.now());
+        // A slice yields to queued filings: drain what is waiting now before
+        // the next slice continues this pass.
+        while let Some(outcome) = self.queue.pop() {
+            self.file(outcome, stop).await;
+            self.queue.finish();
+        }
+        if !pending {
+            // The next sync is one interval after the whole pass finishes. Marking
+            // the start or each slice would make a long pass run back to back.
+            *guard(&self.last_sync) = Some(self.monotonic.now());
+        }
+        pending
     }
 
     async fn next_outcome(
@@ -147,14 +168,29 @@ impl Shared {
     }
 
     async fn run(&self, cancel: &CancellationToken) {
+        let mut pass: Option<SyncPass> = None;
         while !cancel.is_cancelled() {
-            match self.seconds_until_sync() {
-                None => self.sync(cancel).await,
-                Some(seconds) => {
-                    if let Some(outcome) = self.next_outcome(seconds, cancel).await {
-                        self.file(outcome, cancel).await;
-                        self.queue.finish();
+            if pass.is_none() {
+                match self.seconds_until_sync() {
+                    None => {
+                        pass = self.begin_sync().await;
+                        if pass.is_none() {
+                            continue;
+                        }
                     }
+                    Some(seconds) => {
+                        if let Some(outcome) = self.next_outcome(seconds, cancel).await {
+                            self.file(outcome, cancel).await;
+                            self.queue.finish();
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(current) = pass.as_mut() {
+                let pending = self.advance_sync(current, cancel).await;
+                if !pending {
+                    pass = None;
                 }
             }
         }

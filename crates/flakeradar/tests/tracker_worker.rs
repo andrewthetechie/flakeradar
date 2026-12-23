@@ -31,10 +31,10 @@ use flakeradar_db::{
     processing::ProcessingSettings,
 };
 use flakeradar_test_support::{
-    CapturedLog, FixedClock, ScriptedMonotonic, TestDb, Unanswered, app, database_name, dropped,
-    end_session, link_of, lock_holder, lock_holder_pid, lock_is_free, make_job, make_junit,
-    make_pipeline, make_project, make_report, make_test_case, post, queued, sign_in, stamp,
-    stamp_link, until_finished, wait_until, within,
+    CapturedLog, FixedClock, ManualMonotonic, ScriptedMonotonic, TestDb, Unanswered, app,
+    database_name, dropped, end_session, link_of, lock_holder, lock_holder_pid, lock_is_free,
+    make_job, make_junit, make_pipeline, make_project, make_report, make_test_case, post, queued,
+    sign_in, stamp, stamp_link, until_finished, wait_until, within,
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{
@@ -1856,6 +1856,66 @@ async fn stopping_waits_for_a_filing_post_and_keeps_its_link() {
         stored_number(&db, next).await,
         None,
         "the batch stopped after the POST it could not interrupt"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_sync_slice_lets_a_queued_filing_run_before_the_next_slice() {
+    let db = TestDb::new().await.expect("a test database");
+    let _first = linked_test_in(&db, "acme/a", 12).await;
+    let _second = linked_test_in(&db, "acme/b", 13).await;
+    let test = flaky_test(&db).await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/a/issues/12"))
+        .respond_with(GatedAnswer::state(arrived, release_rx, "open"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/b/issues/13"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 77})))
+        .mount(&server)
+        .await;
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let shared: flakeradar_db::clock::SharedMonotonic = Arc::clone(&monotonic) as _;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await
+    .with_monotonic(shared);
+
+    LeaderTask::start(&worker).await;
+    arrived_rx.await.expect("the first sync GET is in flight");
+    LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
+    monotonic.set(25.0);
+    release_tx.send(()).expect("the stub is released");
+    wait_until("the next slice checks the second link", || async {
+        requested_calls(&server)
+            .await
+            .iter()
+            .any(|(method, path)| method == "GET" && path == "/repos/acme/b/issues/13")
+    })
+    .await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![
+            ("GET".to_owned(), "/repos/acme/a/issues/12".to_owned()),
+            ("POST".to_owned(), "/repos/acme/app/issues".to_owned()),
+            ("GET".to_owned(), "/repos/acme/b/issues/13".to_owned()),
+        ],
+        "the queued filing runs between the two sync slices"
     );
 }
 

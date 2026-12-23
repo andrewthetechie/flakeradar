@@ -25,7 +25,7 @@ pub use github::{
 };
 pub use notes::note_fixed_for_clients;
 pub use policy::{Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action};
-pub use sync::{CLOSE_COMMENT, sync_closed_issues_for_clients};
+pub use sync::{CLOSE_COMMENT, sync_closed_issues_for_clients, sync_closed_issues_with_monotonic};
 
 use std::time::Duration;
 
