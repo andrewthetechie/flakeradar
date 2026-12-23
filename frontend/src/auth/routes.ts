@@ -91,6 +91,7 @@ export function isAuthPage(path: string): boolean {
  */
 export function safeReturnTarget(raw: string | null | undefined): string {
   if (!raw) return "/";
+  if (raw.length > 2048) return "/";
   if (raw.includes("\\")) return "/";
   // Control characters disappear inside the URL parser and can turn a path
   // into a protocol-relative URL, so they are refused before it runs. `Cc` is
@@ -99,7 +100,11 @@ export function safeReturnTarget(raw: string | null | undefined): string {
   try {
     const url = new URL(raw, window.location.origin);
     if (url.origin !== window.location.origin) return "/";
-    return `${url.pathname}${url.search}${url.hash}`;
+    const target = `${url.pathname}${url.search}${url.hash}`;
+    // The URL parser collapses `.` and `..` segments, so a same-origin target
+    // such as `/..//evil.example` can become `//evil.example`. Refuse it.
+    if (target.startsWith("//")) return "/";
+    return target;
   } catch {
     return "/";
   }

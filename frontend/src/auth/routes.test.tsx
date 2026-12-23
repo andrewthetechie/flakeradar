@@ -26,6 +26,11 @@ describe("safeReturnTarget", () => {
     expect(safeReturnTarget("https://evil.example/")).toBe("/");
     expect(safeReturnTarget("//evil.example")).toBe("/");
     expect(safeReturnTarget("/\\evil.example")).toBe("/");
+    expect(safeReturnTarget("/..//evil.example")).toBe("/");
+    expect(safeReturnTarget("/.%2e//evil.example")).toBe("/");
+    expect(safeReturnTarget("/%2e%2e//evil.example")).toBe("/");
+    expect(safeReturnTarget("/a/..//evil.example/x")).toBe("/");
+    expect(safeReturnTarget(`/${"a".repeat(2048)}`)).toBe("/");
     // Control characters vanish inside the URL parser and can turn a path
     // into a protocol-relative URL; they are refused before it runs.
     expect(safeReturnTarget("/\t/evil.example")).toBe("/");
