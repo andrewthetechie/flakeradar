@@ -537,9 +537,9 @@ impl Fixture {
             .replace("{id}", "999999");
         if path == "/api/quarantine" {
             uri.push_str("?repo=acme/one&project=default");
-        } else if path == "/api/admin/repos/assignment" {
-            uri.push_str("?repo=acme/one");
-        } else if path == "/api/ci-runs/{ci_run_id}/failures" {
+        } else if path == "/api/admin/repos/assignment"
+            || path == "/api/ci-runs/{ci_run_id}/failures"
+        {
             uri.push_str("?repo=acme/one");
         } else if path == "/api/ingest" {
             uri.push_str("?repo=acme/one&commit_sha=matrix&project=default");
@@ -592,14 +592,15 @@ impl Fixture {
                 "all_repos": true,
                 "repos": []
             })),
-            ("PATCH", "/api/admin/tokens/{id}") => Some(json!({"name": "renamed"})),
+            ("PATCH", "/api/admin/tokens/{id}" | "/api/admin/trackers/{id}") => {
+                Some(json!({"name": "renamed"}))
+            }
             ("POST", "/api/admin/tokens/{id}/rotate") => Some(json!({})),
             ("POST", "/api/admin/trackers") => Some(json!({
                 "name": "matrix-new-tracker",
                 "kind": "github",
                 "address": "https://github.com"
             })),
-            ("PATCH", "/api/admin/trackers/{id}") => Some(json!({"name": "renamed"})),
             ("PUT", "/api/admin/trackers/{id}/credential") => {
                 Some(json!({"credential": "ghs_matrix_token"}))
             }

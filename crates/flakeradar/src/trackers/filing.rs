@@ -167,68 +167,7 @@ async fn requests(
             .get(&candidate.tracker_id())
             .copied()
             .unwrap_or(usize::MAX);
-        let (title, body) = match &candidate {
-            Candidate::Test(c) => {
-                let read = filing::recent_executions(db, c.test.id, BODY_EXECUTIONS).await;
-                let recent = match read {
-                    Ok(recent) => recent,
-                    Err(error) => {
-                        tracing::warn!(
-                            name: "tracker.filing.test_executions_unreadable",
-                            error = %error,
-                            "Tracker issue filing could not read a Test's Executions",
-                        );
-                        Vec::new()
-                    }
-                };
-                (
-                    test_title(&c.test.classname, &c.test.name),
-                    test_issue_body(
-                        &c.test,
-                        &recent,
-                        &c.repo,
-                        &c.project,
-                        &c.root,
-                        settings,
-                        body_max_chars,
-                    ),
-                )
-            }
-            Candidate::Job(c) => {
-                let read = get_job(
-                    db,
-                    &flakeradar_db::reads::Scope::for_access(flakeradar_core::auth::Scope::all()),
-                    i64::from(c.job.id),
-                    &settings.reads(std::sync::Arc::clone(clock)),
-                    BODY_EXECUTIONS,
-                )
-                .await;
-                let history = match read {
-                    Ok(history) => history,
-                    Err(error) => {
-                        tracing::warn!(
-                            name: "tracker.filing.job_executions_unreadable",
-                            error = %error,
-                            repo = %c.repo,
-                            entity_id = c.job.id,
-                            "Tracker issue filing could not read a Job's Executions"
-                        );
-                        None
-                    }
-                };
-                (
-                    job_title(&c.pipeline, &c.job.name),
-                    job_issue_body(
-                        &c.job,
-                        &c.pipeline,
-                        &c.repo,
-                        history.as_ref(),
-                        settings,
-                        body_max_chars,
-                    ),
-                )
-            }
-        };
+        let (title, body) = candidate_issue(db, &candidate, settings, clock, body_max_chars).await;
         batch.push(FileRequest {
             reopen: reopen.get(&candidate.id()).cloned(),
             tracker_id: candidate.tracker_id(),
@@ -243,6 +182,78 @@ async fn requests(
         });
     }
     batch
+}
+
+/// Renders one Test's or Job's issue title and body.
+async fn candidate_issue(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    candidate: &Candidate,
+    settings: &Settings,
+    clock: &SharedClock,
+    body_max_chars: usize,
+) -> (String, String) {
+    match candidate {
+        Candidate::Test(c) => {
+            let read = filing::recent_executions(db, c.test.id, BODY_EXECUTIONS).await;
+            let recent = match read {
+                Ok(recent) => recent,
+                Err(error) => {
+                    tracing::warn!(
+                        name: "tracker.filing.test_executions_unreadable",
+                        error = %error,
+                        "Tracker issue filing could not read a Test's Executions",
+                    );
+                    Vec::new()
+                }
+            };
+            (
+                test_title(&c.test.classname, &c.test.name),
+                test_issue_body(
+                    &c.test,
+                    &recent,
+                    &c.repo,
+                    &c.project,
+                    &c.root,
+                    settings,
+                    body_max_chars,
+                ),
+            )
+        }
+        Candidate::Job(c) => {
+            let read = get_job(
+                db,
+                &flakeradar_db::reads::Scope::for_access(flakeradar_core::auth::Scope::all()),
+                i64::from(c.job.id),
+                &settings.reads(std::sync::Arc::clone(clock)),
+                BODY_EXECUTIONS,
+            )
+            .await;
+            let history = match read {
+                Ok(history) => history,
+                Err(error) => {
+                    tracing::warn!(
+                        name: "tracker.filing.job_executions_unreadable",
+                        error = %error,
+                        repo = %c.repo,
+                        entity_id = c.job.id,
+                        "Tracker issue filing could not read a Job's Executions"
+                    );
+                    None
+                }
+            };
+            (
+                job_title(&c.pipeline, &c.job.name),
+                job_issue_body(
+                    &c.job,
+                    &c.pipeline,
+                    &c.repo,
+                    history.as_ref(),
+                    settings,
+                    body_max_chars,
+                ),
+            )
+        }
+    }
 }
 
 /// The issue numbers a reopen may revive, keyed by the entity id that remembers them.

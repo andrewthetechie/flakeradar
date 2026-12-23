@@ -23,9 +23,9 @@ pub enum Verdict {
     Other,
     /// No answer at all.
     ///
-    /// [`Answer::classify`](super::client::Answer::classify) never returns this: a
-    /// caller turns a [`TransportError`] into it, so a
-    /// batch's policy covers it too.
+    /// [`Answer::classify`](crate::trackers::github::Answer::classify) never returns
+    /// this: a caller turns a [`TransportError`](crate::trackers::TransportError)
+    /// into it, so a batch's policy covers it too.
     Unreachable,
 }
 

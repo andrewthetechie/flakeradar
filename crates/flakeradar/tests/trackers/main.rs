@@ -11,6 +11,7 @@
 
 #![expect(
     clippy::expect_used,
+    clippy::panic,
     reason = "a test fails loudly when a stub or an answer does not behave"
 )]
 

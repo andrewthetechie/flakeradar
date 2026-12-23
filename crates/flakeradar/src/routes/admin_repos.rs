@@ -61,7 +61,7 @@ impl Validate for RepoQuery {
     fn validate(&self) -> crate::error::ApiResult<()> {
         normalize_repo(&self.repo)
             .map(|_| ())
-            .map_err(|error| identity_error(&error).into())
+            .map_err(|error| identity_error(&error))
     }
 }
 

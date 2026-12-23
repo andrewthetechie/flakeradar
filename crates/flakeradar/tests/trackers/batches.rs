@@ -497,6 +497,10 @@ async fn one_trackers_sync_stop_leaves_another_trackers_links_checked() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages a move and a new filing across two Trackers"
+)]
 async fn reassigning_a_repo_keeps_the_old_link_and_files_new_flakes_on_the_new_tracker() {
     let db = TestDb::new().await.expect("a test database");
     let a_server = MockServer::start().await;

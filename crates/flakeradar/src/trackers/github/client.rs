@@ -68,8 +68,8 @@ pub struct TransportError {
 impl Answer {
     /// One answer, with its body parsed the single time every accessor reads it.
     #[must_use]
-    pub fn new(status: u16, headers: HeaderMap, text: String) -> Self {
-        let body = serde_json::from_str::<Value>(&text)
+    pub fn new(status: u16, headers: HeaderMap, text: &str) -> Self {
+        let body = serde_json::from_str::<Value>(text)
             .ok()
             .filter(Value::is_object);
         Self {
@@ -82,27 +82,6 @@ impl Answer {
             cross_origin_redirect: false,
             redirected: false,
         }
-    }
-
-    /// Builds an answer carrying the shared HTTP redirect metadata.
-    #[must_use]
-    pub(crate) fn from_http(
-        status: u16,
-        headers: HeaderMap,
-        text: String,
-        token: Secret,
-        location: Option<String>,
-        final_url: String,
-        cross_origin_redirect: bool,
-        redirected: bool,
-    ) -> Self {
-        let mut answer = Self::new(status, headers, text);
-        answer.token = token;
-        answer.location = location;
-        answer.final_url = Some(final_url);
-        answer.cross_origin_redirect = cross_origin_redirect;
-        answer.redirected = redirected;
-        answer
     }
 
     /// `text` with credentials masked and capped for a log line or detail.
@@ -383,16 +362,13 @@ impl Api {
             .map_err(|error| TransportError {
                 message: scrubbed_transport(&error, self.token.expose()),
             })?;
-        Ok(Answer::from_http(
-            answer.status,
-            answer.headers,
-            answer.text,
-            self.token.clone(),
-            answer.location,
-            answer.final_url,
-            answer.cross_origin_redirect,
-            answer.redirected,
-        ))
+        let mut parsed = Answer::new(answer.status, answer.headers, &answer.text);
+        parsed.token = self.token.clone();
+        parsed.location = answer.location;
+        parsed.final_url = Some(answer.final_url);
+        parsed.cross_origin_redirect = answer.cross_origin_redirect;
+        parsed.redirected = answer.redirected;
+        Ok(parsed)
     }
 
     /// Creates one issue in `repo`.

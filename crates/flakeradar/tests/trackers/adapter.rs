@@ -312,6 +312,10 @@ async fn create_issue_builds_urls_from_html_url_or_the_web_base_and_scrubs_error
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the four documented GitHub answers end to end"
+)]
 async fn full_documented_answers_parse_from_the_whole_body() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;

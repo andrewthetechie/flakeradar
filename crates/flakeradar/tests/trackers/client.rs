@@ -23,7 +23,7 @@ fn an_issue_state_reason_that_is_not_text_reads_as_none() {
     let answer = github::Answer::new(
         200,
         wiremock::http::HeaderMap::new(),
-        json!({"state": "closed", "state_reason": 42}).to_string(),
+        &json!({"state": "closed", "state_reason": 42}).to_string(),
     );
     assert_eq!(answer.state_reason(), None);
     assert_eq!(answer.issue_state().as_deref(), Some("closed"));
@@ -105,7 +105,7 @@ fn an_echoing_answer_debug_omits_its_body_and_token() {
     let answer = github::Answer::new(
         401,
         reqwest::header::HeaderMap::new(),
-        format!("Authorization: Bearer {TOKEN}"),
+        &format!("Authorization: Bearer {TOKEN}"),
     );
     let debug = format!("{answer:?}");
     assert!(!debug.contains(TOKEN), "{debug}");
@@ -170,7 +170,7 @@ fn the_remaining_rate_limit_is_the_header_or_unknown() {
                 reqwest::header::HeaderValue::from_str(value).expect("a header value"),
             );
         }
-        github::Answer::new(403, map, String::new())
+        github::Answer::new(403, map, "")
     };
 
     assert_eq!(
@@ -192,7 +192,7 @@ async fn a_rate_limit_classifies_only_throttling() {
                 reqwest::header::HeaderValue::from_str(value).expect("a header value"),
             );
         }
-        github::Answer::new(status, map, text.to_owned())
+        github::Answer::new(status, map, text)
     };
 
     assert!(answer(429, &[], "").rate_limited());

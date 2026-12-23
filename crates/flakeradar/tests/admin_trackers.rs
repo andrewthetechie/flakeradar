@@ -25,6 +25,10 @@ use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+fn json_id(value: &Json) -> i32 {
+    i32::try_from(value["id"].as_i64().expect("an id")).expect("the Tracker id fits i32")
+}
+
 struct AdminApp {
     app: Router,
     cookie: String,
@@ -116,6 +120,10 @@ async fn audit_actions(db: &TestDb) -> Vec<String> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test walks every admin Tracker write, its Audit entry and its scrubbed answer"
+)]
 async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
@@ -136,7 +144,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
         }),
     )
     .await;
-    let id = created["id"].as_i64().expect("an id") as i32;
+    let id = json_id(&created);
     assert_eq!(created["name"], json!("Docs"));
     assert_eq!(created["address"], json!("https://github.com"));
     assert_eq!(created["has_credential"], json!(true));
@@ -255,7 +263,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
         json!({"name": "Second", "kind": "github", "address": "https://github.com", "is_default": true}),
     )
     .await;
-    let second_id = second["id"].as_i64().expect("an id") as i32;
+    let second_id = json_id(&second);
     let first_after = send_json(
         &app,
         Method::GET,
@@ -380,7 +388,7 @@ async fn a_credential_needs_the_encryption_key() {
         json!({"name": "Plain", "kind": "github", "address": "https://github.com"}),
     )
     .await;
-    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let id = json_id(&tracker);
     assert_eq!(tracker["has_credential"], json!(false));
     let refused = send_json(
         &no_key,
@@ -411,7 +419,7 @@ async fn changing_the_address_with_live_links_needs_confirm_and_keeps_the_link()
         }),
     )
     .await;
-    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let id = json_id(&tracker);
     let project = make_project().repo("acme/app").create(&db).await;
     let test = make_test_case(&project).create(&db).await;
     flakeradar_db::issue_links::store_filed_link(
@@ -462,6 +470,10 @@ async fn changing_the_address_with_live_links_needs_confirm_and_keeps_the_link()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the test route outcomes and health timestamps"
+)]
 async fn a_test_route_writes_health_and_never_an_audit_entry() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
@@ -484,7 +496,7 @@ async fn a_test_route_writes_health_and_never_an_audit_entry() {
         }),
     )
     .await;
-    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let id = json_id(&tracker);
     let tested = send_json(
         &app,
         Method::POST,
@@ -585,7 +597,7 @@ async fn a_test_route_writes_health_and_never_an_audit_entry() {
         json!({"name": "Plain", "kind": "github", "address": failed_server.uri()}),
     )
     .await;
-    let plain_id = plain["id"].as_i64().expect("an id") as i32;
+    let plain_id = json_id(&plain);
     let no_credential = send_json(
         &app,
         Method::POST,
@@ -623,6 +635,10 @@ async fn a_test_route_writes_health_and_never_an_audit_entry() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the confirm refusal and the delete cascade"
+)]
 async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assignments() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
@@ -631,7 +647,7 @@ async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assig
         json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
     )
     .await;
-    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let id = json_id(&tracker);
     let project = make_project().repo("acme/app").create(&db).await;
     let live = make_test_case(&project).name("live").create(&db).await;
     let closed = make_test_case(&project).name("closed").create(&db).await;
@@ -724,7 +740,7 @@ async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assig
         json!({"name": "Other", "kind": "github", "address": "https://github.com"}),
     )
     .await;
-    let other_id = other["id"].as_i64().expect("an id") as i32;
+    let other_id = json_id(&other);
     let closed2 = make_test_case(&project).name("closed2").create(&db).await;
     stamp_link(
         &db,
@@ -820,7 +836,7 @@ async fn repo_assignment_routes_list_and_store_choices() {
         }),
     )
     .await;
-    let tracker_id = tracker["id"].as_i64().expect("an id") as i32;
+    let tracker_id = json_id(&tracker);
 
     let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());

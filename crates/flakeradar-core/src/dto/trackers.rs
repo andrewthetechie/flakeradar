@@ -140,6 +140,10 @@ impl std::fmt::Debug for TrackerCreateIn {
 }
 
 /// Reads an optional string where `null` clears it and an absent field keeps it.
+#[expect(
+    clippy::option_option,
+    reason = "None keeps the field unchanged while Some(None) clears it"
+)]
 fn nullable_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<String>>, D::Error> {

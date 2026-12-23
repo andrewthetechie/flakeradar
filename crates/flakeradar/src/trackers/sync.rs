@@ -215,7 +215,9 @@ async fn slice_tracker(
             );
             break;
         }
-        let (target, row) = state.rows[state.next].clone();
+        let Some((target, row)) = state.rows.get(state.next).cloned() else {
+            break;
+        };
         state.next += 1;
         checked_in_slice += 1;
         if state.unreadable_destinations.contains(&row.destination) {

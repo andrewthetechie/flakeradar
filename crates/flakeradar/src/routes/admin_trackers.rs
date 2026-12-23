@@ -243,8 +243,11 @@ fn tracker_out(
     }
 }
 
-fn tracker_id(path: &TrackerPath) -> RouteResult<i32> {
-    i32::try_from(path.id).map_err(|_| RouteError::NotFound("Tracker not found".to_owned()))
+fn tracker_id(path: TrackerPath) -> RouteResult<i32> {
+    let Ok(id) = i32::try_from(path.id) else {
+        return Err(RouteError::NotFound("Tracker not found".to_owned()));
+    };
+    Ok(id)
 }
 
 async fn load_out(state: &AppState, id: i32) -> RouteResult<TrackerOut> {
@@ -305,7 +308,7 @@ pub async fn get_tracker(
     auth: Auth,
     ApiPath(path): ApiPath<TrackerPath>,
 ) -> RouteResult<Json<TrackerOut>> {
-    let id = tracker_id(&path)?;
+    let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.read", Some(&id.to_string())).await?;
     Ok(Json(load_out(&state, id).await?))
 }
@@ -347,7 +350,9 @@ pub async fn create_tracker(
         check_credential(credential, &mut issues);
     }
     finish(issues)?;
-    let address = address.expect("a validated address exists");
+    let Some(address) = address else {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "address is required").into());
+    };
     let key = if body.credential.is_some() {
         Some(require_key(&state)?)
     } else {
@@ -411,7 +416,7 @@ pub async fn update_tracker(
     ApiQuery(confirm): ApiQuery<ConfirmQuery>,
     ApiJson(body): ApiJson<TrackerPatchIn>,
 ) -> RouteResult<Json<TrackerOut>> {
-    let id = tracker_id(&path)?;
+    let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.update", Some(&id.to_string())).await?;
     let mut issues = Vec::new();
     if let Some(name) = &body.name {
@@ -464,7 +469,7 @@ pub async fn update_tracker(
         )
         .into());
     }
-    let patch = TrackerPatch {
+    let changes = TrackerPatch {
         name: body.name,
         kind: body.kind,
         address,
@@ -474,7 +479,7 @@ pub async fn update_tracker(
         enabled: body.enabled,
         is_default: body.is_default,
     };
-    let updated = trackers::update_tracker(&tx, id, &patch, now)
+    let updated = trackers::update_tracker(&tx, id, &changes, now)
         .await?
         .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
     let target = id.to_string();
@@ -509,7 +514,7 @@ pub async fn replace_credential(
     ApiPath(path): ApiPath<TrackerPath>,
     ApiJson(body): ApiJson<TrackerCredentialIn>,
 ) -> RouteResult<Json<TrackerOut>> {
-    let id = tracker_id(&path)?;
+    let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.credential", Some(&id.to_string())).await?;
     let mut issues = Vec::new();
     check_credential(&body.credential, &mut issues);
@@ -555,7 +560,7 @@ async fn set_enabled_route(
     path: &TrackerPath,
     enabled: bool,
 ) -> RouteResult<Json<TrackerOut>> {
-    let id = tracker_id(path)?;
+    let id = tracker_id(*path)?;
     let action = if enabled {
         "tracker.enable"
     } else {
@@ -627,7 +632,7 @@ pub async fn delete_tracker(
     ApiPath(path): ApiPath<TrackerPath>,
     ApiQuery(confirm): ApiQuery<ConfirmQuery>,
 ) -> RouteResult<StatusCode> {
-    let id = tracker_id(&path)?;
+    let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.delete", Some(&id.to_string())).await?;
     let tx = state.pool().begin().await?;
     let counts = trackers::tracker_counts(&tx, id)
@@ -679,7 +684,7 @@ pub async fn test_tracker(
     auth: Auth,
     ApiPath(path): ApiPath<TrackerPath>,
 ) -> RouteResult<Json<TrackerTestOut>> {
-    let id = tracker_id(&path)?;
+    let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.test", Some(&id.to_string())).await?;
     let loaded = registry::load_one(state.pool(), &state.settings().totp_keys, state.http(), id)
         .await?
