@@ -603,7 +603,9 @@ describe("App", () => {
 
     expect(await screen.findByText(/No CI run selected/)).toBeInTheDocument();
     // The hint names the exact query the developer must add.
-    expect(screen.getByText(/\?view=ci-run&repo=owner\/name&ci_run=12345678/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/\?view=ci-run&repo=group\/subgroup\/name&ci_run=12345678/),
+    ).toBeInTheDocument();
     // No leaderboard and no run fetch: the view is inert until a run is given,
     // and the bundle load issues no failures request either.
     expect(screen.queryByText("Flakiness leaderboard")).not.toBeInTheDocument();
