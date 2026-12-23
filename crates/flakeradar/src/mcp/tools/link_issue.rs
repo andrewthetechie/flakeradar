@@ -24,10 +24,11 @@ pub(super) const TITLE: &str = "Link Issue";
 /// The description a client shows.
 pub(super) const DESCRIPTION: &str =
     "Record that GitHub issue #number tracks a flaky test or job. Pass
-exactly one of test_id or job_id. The issue must be in the Repo or its
-Destination. FlakeRadar then shows the issue and files none of its own,
-and clears the link when the issue closes. Fails when a different issue
-is already linked, unless replace=True. Returns the test or job.";
+exactly one of test_id or job_id. The issue must be in the Repo (its
+Destination, once an admin can set one). FlakeRadar then shows the issue
+and files none of its own, and clears the link when the issue closes.
+Fails when a different issue is already linked, unless replace=True.
+Returns the test or job.";
 
 /// Whether this tool answers a list, wrapped in `{"result": …}`.
 ///

@@ -157,10 +157,10 @@ curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
 
 - For a job, use `/api/jobs/{id}/issue`. Get the id from `/api/tests`,
   `/api/jobs` or the MCP tools.
-- The issue must be in the Repo or its Destination. On GitHub the Destination
-  is the Repo unless an admin sets another. `url` is optional. If you send it,
-  it must be the URL of that issue in the Destination. Otherwise the request
-  fails with `422`.
+- The issue must be in the Repo (its Destination, once an admin can set one).
+  On GitHub the Destination is the Repo until then. `url` is optional. If you
+  send it, it must be the URL of that issue in the Destination. Otherwise the
+  request fails with `422`.
 - You can link an issue to a job only when its pipeline runs on GitHub Actions.
 - If the test or job already has a link to a different issue, the request fails
   with `409`. Add `?replace=true` to replace the link. The same number again

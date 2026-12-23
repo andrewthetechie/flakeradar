@@ -28,4 +28,4 @@ A close is not always a re-arm. When the sync finds the issue closed as `not_pla
 
 ## Amendment (2026-12-22, issue #435)
 
-An Issue link is no longer only a GitHub issue number in the Test's or Job's own Repo. It names an issue on the Repo's Tracker, in the Repo or in its Destination, and Jobs of any CI provider can have one. A 404 clears a link only when the token can still read issues in that Destination. See [ADR 0018](0018-trackers-and-the-plugin-contract.md).
+From PR 1b, an Issue link is no longer only a GitHub issue number in the Test's or Job's own Repo. It names an issue on the Repo's Tracker, in the Repo or in its Destination, and Jobs of any CI provider can have one. A 404 clears a link only when the token can still read issues in that Destination. See [ADR 0018](0018-trackers-and-the-plugin-contract.md).

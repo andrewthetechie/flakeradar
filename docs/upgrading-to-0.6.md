@@ -23,8 +23,8 @@ read fails on the dropped columns. Do not start an older server after 0.6 has
 migrated. To roll back, stop 0.6, restore the backup, and start 0.5.0.
 
 The migration creates a default GitHub Tracker only when a legacy Issue link or
-remembered close exists. On GitHub the Destination is the Repo unless an admin
-sets another. The GitHub token, label and filing settings keep their names, and
+remembered close exists. On GitHub the Destination is the Repo until an admin
+can set one. The GitHub token, label and filing settings keep their names, and
 the token still comes from the environment.
 
 ## API and MCP changes
