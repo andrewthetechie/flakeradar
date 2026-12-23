@@ -181,18 +181,18 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
         ),
         (
             json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": " ghs_secret"}),
-            "whitespace",
+            "without spaces",
         ),
         (
             json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "   "}),
-            "whitespace",
+            "without spaces",
         ),
     ] {
         let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(reply.text().contains(needle), "{}", reply.text());
     }
-    for (credential, needle) in [(" ghs_secret", "whitespace"), ("   ", "whitespace")] {
+    for (credential, needle) in [(" ghs_secret", "without spaces"), ("   ", "without spaces")] {
         let reply = send_json(
             &app,
             Method::PUT,
@@ -409,7 +409,15 @@ async fn tracker_validation_missing_ids_and_empty_credentials_are_refused_or_unr
         ),
         (
             json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "bad\ncred"}),
-            "control",
+            "visible ASCII",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "ghs_t\u{f6}ken"}),
+            "visible ASCII",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "ghs token"}),
+            "visible ASCII",
         ),
         (
             json!({"name": "Bad", "kind": "github", "address": "ftp://example.com"}),
@@ -512,6 +520,52 @@ async fn tracker_validation_missing_ids_and_empty_credentials_are_refused_or_unr
     assert_eq!(fetched.status, StatusCode::OK);
     assert_eq!(fetched.json()["has_credential"], json!(true));
     assert_eq!(fetched.json()["credential_state"], json!("unreadable"));
+}
+
+#[tokio::test]
+async fn a_credential_sent_without_the_json_type_is_not_repeated() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = json_id(&tracker);
+    for (method, uri) in [
+        (Method::POST, "/api/admin/trackers".to_owned()),
+        (Method::PUT, format!("/api/admin/trackers/{id}/credential")),
+    ] {
+        for (content_type, body, status) in [
+            (
+                "text/plain",
+                r#"{"credential":"ghs_secret_value"}"#,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "application/json",
+                r#""ghs_secret_value""#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(&uri)
+                .header("cookie", app.cookie.as_str())
+                .header("origin", "http://localhost:5173")
+                .header("host", "localhost:5173")
+                .header("content-type", content_type)
+                .body(axum::body::Body::from(body))
+                .expect("a request");
+            let reply = send(&app.app, request).await;
+            assert_eq!(reply.status, status, "{uri}: {}", reply.text());
+            assert!(
+                !reply.text().contains("ghs_secret_value"),
+                "{}",
+                reply.text()
+            );
+        }
+    }
 }
 
 #[tokio::test]

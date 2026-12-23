@@ -14,10 +14,13 @@
 
 use axum::Router;
 use axum::http::{Method, StatusCode};
+use flakeradar::totp_key::{TotpKey, TotpKeys};
+use flakeradar::trackers::credential::prepare_credentials;
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::trackers;
 use flakeradar_test_support::{
-    FIXTURE_INSTANT, Reply, TestDb, app, make_tracker, request_with_headers, sign_in,
+    FIXTURE_INSTANT, Reply, TEST_KEY, TestDb, app, make_tracker, request_with_headers, send,
+    sign_in,
 };
 use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::json;
@@ -159,12 +162,9 @@ async fn an_unreadable_credential_fails_but_a_tracker_without_one_does_not() {
     ));
 
     // Start-up with no key cannot open the stored credential and marks it failed.
-    flakeradar::trackers::credential::prepare_credentials(
-        db.connection(),
-        &flakeradar::totp_key::TotpKeys::default(),
-    )
-    .await
-    .expect("prepare answers without stopping the server");
+    prepare_credentials(db.connection(), &TotpKeys::default())
+        .await
+        .expect("prepare answers without stopping the server");
     let state = auth_state(&router, &admin.cookie).await;
     assert_eq!(
         state.json()["warnings"],
@@ -179,6 +179,88 @@ async fn an_unreadable_credential_fails_but_a_tracker_without_one_does_not() {
         &reply,
         "flakeradar_tracker_failing{tracker=\"NoCred\"} 0"
     ));
+}
+
+#[tokio::test]
+async fn a_repair_of_the_credential_clears_the_last_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = make_tracker()
+        .name("Broken")
+        .credential("ghs_old_token")
+        .create(&db)
+        .await;
+    let admin = sign_in(&db, AccessLevel::Admin, None);
+    let router = app(&db, &[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]);
+    let fail = || async {
+        trackers::mark_tracker_error(db.connection(), tracker.id, FIXTURE_INSTANT, "401")
+            .await
+            .expect("the failure stores");
+        let state = auth_state(&router, &admin.cookie).await;
+        assert_eq!(state.json()["warnings"][0]["code"], "tracker_failing");
+    };
+    let headers = [
+        ("cookie", admin.cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+        ("content-type", "application/json"),
+    ];
+    for (method, uri, body) in [
+        (
+            Method::PUT,
+            format!("/api/admin/trackers/{}/credential", tracker.id),
+            json!({"credential": "ghs_new_token"}),
+        ),
+        // A new address removes the credential, and its error with it.
+        (
+            Method::PATCH,
+            format!("/api/admin/trackers/{}", tracker.id),
+            json!({"address": "https://github.example"}),
+        ),
+    ] {
+        fail().await;
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let reply = send(
+            &router,
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("a request"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.json()["last_error"], json!(null));
+        assert_eq!(reply.json()["last_error_at"], json!(null));
+        let state = auth_state(&router, &admin.cookie).await;
+        assert_eq!(state.json()["warnings"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn sealing_under_a_new_key_clears_the_last_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = make_tracker()
+        .name("Rotated")
+        .credential("ghs_old_token")
+        .create(&db)
+        .await;
+    trackers::mark_tracker_error(db.connection(), tracker.id, FIXTURE_INSTANT, "boom")
+        .await
+        .expect("the failure stores");
+    let keys = TotpKeys {
+        current: TotpKey::from_base64("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
+        previous: TotpKey::from_base64(TEST_KEY),
+    };
+    prepare_credentials(db.connection(), &keys)
+        .await
+        .expect("prepare seals again");
+    let row = trackers::tracker_row(db.connection(), tracker.id)
+        .await
+        .expect("the Tracker reads")
+        .expect("the Tracker exists");
+    assert_eq!(row.last_error, None);
+    assert_eq!(row.last_error_at, None);
 }
 
 #[tokio::test]
