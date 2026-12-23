@@ -17,6 +17,7 @@ use crate::auth::{
     AuthError, SESSION_IDLE_DAYS, SESSION_TOTAL_DAYS, create_session, hash_secret, random_secret,
 };
 use crate::error::DbError;
+use crate::link;
 use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
@@ -530,6 +531,15 @@ pub async fn change_password(
         &transaction,
         "DELETE FROM login_tickets WHERE user_id = $1",
         vec![Value::from(user_id)],
+    )
+    .await?;
+    let _ = link::cancel_unused(
+        &transaction,
+        user_id,
+        actor,
+        ip,
+        now,
+        Some("password.change"),
     )
     .await?;
     audit::record(

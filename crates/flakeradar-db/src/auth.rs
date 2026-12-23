@@ -29,6 +29,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
+use crate::link;
 use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
@@ -946,6 +947,9 @@ pub async fn update_user(
         new_access.is_admin(),
     )?;
     let scope = scope_of(new_all, &source_repos, new_access.is_admin())?;
+    let scope_changed = current.access_level != new_access
+        || current.all_repos != scope.is_all()
+        || current.repos != scope.repo_names();
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -966,6 +970,10 @@ pub async fn update_user(
             &scope.repo_names(),
         )
         .await?;
+    }
+    if scope_changed {
+        let _ =
+            link::cancel_unused(&transaction, user_id, actor, ip, now, Some("user.update")).await?;
     }
     audit::record(
         &transaction,
@@ -1028,6 +1036,8 @@ pub async fn disable_user(
                 "DELETE FROM sessions WHERE user_id = $1",
                 vec![Value::from(user_id)],
             ))
+            .await?;
+        let _ = link::cancel_unused(&transaction, user_id, actor, ip, now, Some("user.disable"))
             .await?;
         audit::record(
             &transaction,
@@ -1218,14 +1228,16 @@ pub async fn set_password_hash(
                 ))
                 .await?;
         }
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM user_login_links WHERE user_id = $1 AND used_at IS NULL",
-                vec![Value::from(user_id)],
-            ))
-            .await?;
     }
+    let _ = link::cancel_unused(
+        &transaction,
+        user_id,
+        actor,
+        ip,
+        now,
+        Some("password.reset"),
+    )
+    .await?;
     let ended = oauth::end_grants(&transaction, user_id, now).await?;
     transaction
         .execute_raw(Statement::from_sql_and_values(

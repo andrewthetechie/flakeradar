@@ -155,7 +155,17 @@ Only active local admins count for the last admin rule. A federated admin does n
 
 Behind a reverse proxy, list the proxy in `FLAKERADAR_TRUSTED_PROXIES`. Without that entry, every client shares the proxy address for the login and provider limits, and one client can spend the limit for everyone.
 
-To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login?link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link. The page reads the secret from the address and clears it from the address bar. The secret travels only in request bodies and never appears in logs, the `Referer` header or the provider URL.
+To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login#link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link. The page reads the secret from the address and clears it from the address bar. The secret travels only in request bodies and never appears in logs, the `Referer` header or the provider URL.
+
+An unused link also ends at these changes:
+
+- An admin or the CLI sets a password.
+- The User changes the password.
+- An admin disables the User.
+- An admin resets 2FA, or the User turns 2FA on or off.
+- An admin changes the User's Access level or Scope.
+
+After one of these changes, the admin page says that FlakeRadar cancelled the link.
 
 A local User keeps the password until the link is used. The conversion then deletes the password, 2FA and recovery codes, and ends earlier sessions and MCP connections. The User keeps the same User id, Access level and Scope.
 

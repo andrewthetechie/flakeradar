@@ -234,6 +234,41 @@ describe("UsersPage", () => {
     expect(await screen.findByRole("button", { name: "Send link" })).toBeInTheDocument();
   });
 
+  it("says an admin action cancelled the unused sign-in link", async () => {
+    const user = userEvent.setup();
+    let disabled = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/disable" && init?.method === "POST") {
+          disabled = true;
+          return Promise.resolve(jsonResponse(200, aUser({ disabled_at: "2026-07-21T12:00:00Z" })));
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [
+              aUser({
+                link_expires_at: disabled ? null : "2026-07-29T12:00:00Z",
+                disabled_at: disabled ? "2026-07-21T12:00:00Z" : null,
+              }),
+            ],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Disable" }));
+    const dialog = await screen.findByRole("dialog", { name: "Disable bob" });
+    await user.click(within(dialog).getByRole("button", { name: "Disable" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "The unused sign-in link for bob was cancelled.",
+      ),
+    );
+  });
+
   it("announces a refused link and a refused cancel", async () => {
     const user = userEvent.setup();
     let linkAttempt = 0;

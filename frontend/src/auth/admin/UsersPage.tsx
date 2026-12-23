@@ -57,6 +57,7 @@ export function UsersPage() {
   const [{ page: pageNumber }, setPageNumber] = useQueryState(parseListUrl, serializeListUrl);
   const [page, setPage] = useState<UserPage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AdminUser | null>(null);
   const [confirming, setConfirming] = useState<{
@@ -108,6 +109,7 @@ export function UsersPage() {
     setLinkingId(user.id);
     try {
       const created = await createUserLink(user.id);
+      setNotice(null);
       await reload();
       setLinkDialog({
         user,
@@ -157,6 +159,7 @@ export function UsersPage() {
     setError(null);
     try {
       await cancelUserLink(user.id);
+      setNotice(null);
       await reload();
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.detail : String(e));
@@ -170,6 +173,14 @@ export function UsersPage() {
       <h1 className="mb-3 text-lg font-semibold tracking-tight">Users</h1>
       <AdminNav current="/admin/users" />
       <AdminError message={error} />
+      {notice && (
+        <p
+          role="status"
+          className="mb-3 rounded-md border border-line bg-surface-2 px-3 py-2 text-[13px]"
+        >
+          {notice}
+        </p>
+      )}
       <AdminSection
         title="All users"
         hint="Access level and Scope; the last active admin cannot be removed."
@@ -366,7 +377,8 @@ export function UsersPage() {
         <UserFormDialog
           label="Create user"
           onClose={() => setCreating(false)}
-          onSaved={async () => {
+          onSaved={async (message) => {
+            setNotice(message);
             setCreating(false);
             await reload();
           }}
@@ -377,14 +389,22 @@ export function UsersPage() {
           label={`Edit ${editing.username}`}
           user={editing}
           onClose={() => setEditing(null)}
-          onSaved={async () => {
+          onSaved={async (message) => {
+            setNotice(message);
             setEditing(null);
             await reload();
           }}
         />
       )}
       {resetting && (
-        <ResetPasswordDialog user={resetting} onClose={() => setResetting(null)} onSaved={reload} />
+        <ResetPasswordDialog
+          user={resetting}
+          onClose={() => setResetting(null)}
+          onSaved={async (message) => {
+            setNotice(message);
+            await reload();
+          }}
+        />
       )}
       {linkDialog && (
         <LinkDialog
@@ -438,6 +458,11 @@ export function UsersPage() {
               else if (kind === "disable") await disableUser(user.id);
               else if (kind === "enable") await enableUser(user.id);
               else await adminResetTotp(user.id);
+              setNotice(
+                (kind === "disable" || kind === "reset-totp") && user.link_expires_at
+                  ? linkCancelledMessage(user)
+                  : null,
+              );
               await reload();
             })
           }
@@ -449,6 +474,14 @@ export function UsersPage() {
 
 function isFederated(user: AdminUser): boolean {
   return user.login_method === "federated";
+}
+
+function linkCancelledMessage(user: AdminUser): string {
+  return `The unused sign-in link for ${user.username} was cancelled.`;
+}
+
+function normalizedRepos(repos: string[]): string[] {
+  return [...new Set(repos.map((repo) => repo.trim().toLowerCase()))].sort();
 }
 
 function groupsText(groups: string[] | null | undefined): string {
@@ -539,7 +572,7 @@ function UserFormDialog({
   label: string;
   user?: AdminUser;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (message: string | null) => Promise<void>;
 }) {
   const [username, setUsername] = useState(user?.username ?? "");
   const [password, setPassword] = useState("");
@@ -575,7 +608,12 @@ function UserFormDialog({
           repos: effectiveAll ? [] : repos,
         });
       }
-      await onSaved();
+      const scopeChanged =
+        user != null &&
+        (accessLevel !== user.access_level ||
+          effectiveAll !== user.all_repos ||
+          normalizedRepos(repos).join("\n") !== normalizedRepos(user.repos).join("\n"));
+      await onSaved(user?.link_expires_at && scopeChanged ? linkCancelledMessage(user) : null);
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.detail : String(e));
     } finally {
@@ -718,7 +756,7 @@ function ResetPasswordDialog({
 }: {
   user: AdminUser;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (message: string | null) => Promise<void>;
 }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -762,7 +800,7 @@ function ResetPasswordDialog({
               setError(null);
               try {
                 await adminSetPassword(user.id, password);
-                await onSaved();
+                await onSaved(user.link_expires_at ? linkCancelledMessage(user) : null);
                 onClose();
               } catch (e) {
                 setError(e instanceof ApiRequestError ? e.detail : String(e));

@@ -172,6 +172,17 @@ A `user.*` or `token.*` entry names its target in `detail.name`. An update recor
 
 A `login` entry records `detail.method` as `password` or `provider`. A refused provider login records the reason in `detail.reason`: `disabled`, `link_unknown`, `link_expired`, `link_used`, `identity_in_use`, `unknown_identity`, `last_local_admin`, `login_expired`, `invalid_request`, `provider_refused`, `provider_failed`, `provider_unavailable` or `provider_disabled`.
 
+FlakeRadar cancels an unused sign-in link when an account change makes it stale. It records `link.cancel` with `detail.reason` for these changes:
+
+- `password.reset`: an admin or the CLI sets a password.
+- `password.change`: the User changes the password.
+- `user.disable`: an admin disables the User.
+- `totp.reset`: an admin resets 2FA.
+- `totp.enable` or `totp.disable`: the User turns 2FA on or off.
+- `user.update`: an admin changes the User's Access level or Scope.
+
+A direct cancellation by an admin has no `detail.reason`.
+
 `login.second_factor_required` has outcome `ok`. It records a correct password that still needs the second factor.
 
 A read count uses the stored Repo name. The server does not count a read that names an unknown Repo or a Repo outside the Scope. An MCP read counts under the Repo that the tool asked for or answered.

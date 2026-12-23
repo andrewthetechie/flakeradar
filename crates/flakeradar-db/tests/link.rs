@@ -14,6 +14,7 @@ use flakeradar_core::auth::Caller;
 use flakeradar_db::auth::{self as db_auth, AuthError};
 use flakeradar_db::link::{self, LinkClaim};
 use flakeradar_db::oidc_login::{self, NewLoginRequest};
+use flakeradar_db::totp::{self, Confirmation, StoredTotp};
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
 use sea_orm::ConnectionTrait;
 
@@ -356,4 +357,90 @@ async fn a_other_database_error_while_creating_a_link_is_not_a_conflict() {
             .expect("preview")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_user_enabling_or_disabling_2fa_cancels_a_live_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    let sealed = StoredTotp {
+        user_id,
+        key_id: "key".to_owned(),
+        nonce: vec![1],
+        ciphertext: vec![2],
+        confirmed: false,
+    };
+    totp::start(db.connection(), &sealed, now)
+        .await
+        .expect("a pending secret");
+    link::create(db.connection(), user_id, "enable-link", &cli, None, now)
+        .await
+        .expect("the link");
+    assert!(
+        totp::confirm(
+            db.connection(),
+            &sealed,
+            Confirmation {
+                step: 1,
+                code_hashes: &[],
+                keep_secret: "",
+            },
+            &cli,
+            None,
+            now,
+        )
+        .await
+        .expect("2FA turns on")
+    );
+    assert!(
+        link::preview(db.connection(), "enable-link", now)
+            .await
+            .expect("preview")
+            .is_none()
+    );
+    let enable_reason = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT detail ->> 'reason' AS reason FROM audit_events \
+                  WHERE action = 'link.cancel' AND target = '{user_id}' ORDER BY id DESC LIMIT 1"
+            ),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row")
+        .try_get::<String>("", "reason")
+        .expect("a reason");
+    assert_eq!(enable_reason, "totp.enable");
+
+    link::create(db.connection(), user_id, "disable-link", &cli, None, now)
+        .await
+        .expect("the replacement link");
+    totp::disable(db.connection(), user_id, &cli, None, now)
+        .await
+        .expect("2FA turns off");
+    assert!(
+        link::preview(db.connection(), "disable-link", now)
+            .await
+            .expect("preview")
+            .is_none()
+    );
+    let disable_reason = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT detail ->> 'reason' AS reason FROM audit_events \
+                  WHERE action = 'link.cancel' AND target = '{user_id}' ORDER BY id DESC LIMIT 1"
+            ),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row")
+        .try_get::<String>("", "reason")
+        .expect("a reason");
+    assert_eq!(disable_reason, "totp.disable");
 }
