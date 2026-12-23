@@ -9,9 +9,9 @@ working for a reader of the built pages, so it rewrites them to ``blob``
 URLs on GitHub. A target that does not exist in the checkout is a warning,
 which ``-W`` turns into a build failure.
 
-Links point at the commit being built (``GITHUB_SHA``) when it is set, so a
-release tag's site links to that tag's sources; a local build links to
-``main``.
+Links point at the tag or branch being built (``SITE_SOURCE_REF``, set by
+the publishing workflow), at the checkout commit (``GITHUB_SHA``) when
+nothing else is named, and at ``main`` in a local build.
 """
 
 from pathlib import Path
@@ -21,16 +21,16 @@ from docutils import nodes
 from sphinx.transforms import SphinxTransform
 from sphinx.util import logging
 
+from generate import source_ref
+
 LOG = logging.getLogger(__name__)
 
 REPO_SLUG = "andrewthetechie/flakeradar"
 
 
 def github_ref() -> str:
-    """The ref links point at: the built commit, or ``main`` locally."""
-    import os
-
-    return os.environ.get("GITHUB_SHA", "main")
+    """The ref links point at: the built tag or branch, commit, or ``main``."""
+    return source_ref()
 
 
 def github_link(repo: Path, source: Path, target: str) -> str | None:

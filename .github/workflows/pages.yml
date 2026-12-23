@@ -12,6 +12,11 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
+# One publish at a time, and never cancel a deploy that is mid-flight.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -21,15 +26,15 @@ env:
   UV_VERSION: 0.14.0
 
 jobs:
-  publish:
-    name: Build and publish the site
+  # Everything that runs code from crates/ or PyPI lives here, with read-only
+  # permissions. Only the deploy job holds the publishing permissions, and it
+  # runs nothing but actions/deploy-pages.
+  build:
+    name: Build the site
     runs-on: ubuntu-26.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     permissions:
-      pages: write
-      id-token: write
+      contents: read
+      pages: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -49,18 +54,10 @@ jobs:
                 "Full steps: docs/publishing-the-site.md."
               exit 1
             fi
-            # The token may not hold Pages read (the API then answers 403).
-            # configure-pages below fails with its own message in that case.
+            # The token may not hold Pages read (the API then answers 403);
+            # the deploy job fails with its own message in that case.
             echo "Pages status unreadable with this token; continuing: $answer"
           fi
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v6
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: "cargo"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10
@@ -69,9 +66,11 @@ jobs:
           enable-cache: true
 
       - name: Build the site
-        # The links that leave the site point at the tag being built.
+        # The links that leave the site point at the tag or branch being
+        # built. No Cargo cache: the publishing build compiles everything
+        # from the lockfile, like the release does.
         env:
-          GITHUB_SHA: ${{ github.ref_name }}
+          SITE_SOURCE_REF: ${{ github.ref_name }}
         run: scripts/docs-site.sh
 
       - name: Upload the site
@@ -79,6 +78,17 @@ jobs:
         with:
           path: target/site
 
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deploy
         uses: actions/deploy-pages@v5

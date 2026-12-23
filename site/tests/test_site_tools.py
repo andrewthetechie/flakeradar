@@ -6,6 +6,7 @@ Run with: python3 -m unittest discover -s site/tests -v
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -140,6 +141,38 @@ class CheckTests(unittest.TestCase):
     def test_a_fragment_only_link_is_ignored(self):
         (self.out / "index.html").write_text('<a href="#here">x</a>', encoding="utf-8")
         self.assertEqual(check.check(self.out), [])
+
+
+class SourceRefTests(unittest.TestCase):
+    """The link ref prefers SITE_SOURCE_REF, then GITHUB_SHA, then main."""
+
+    def setUp(self):
+        self._saved = {
+            name: os.environ.get(name)
+            for name in ["SITE_SOURCE_REF", "GITHUB_SHA"]
+        }
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    def test_site_source_ref_wins(self):
+        os.environ["SITE_SOURCE_REF"] = "v1.2.3"
+        os.environ["GITHUB_SHA"] = "abc123"
+        self.assertEqual(generate.source_ref(), "v1.2.3")
+
+    def test_github_sha_is_the_fallback(self):
+        os.environ.pop("SITE_SOURCE_REF", None)
+        os.environ["GITHUB_SHA"] = "abc123"
+        self.assertEqual(generate.source_ref(), "abc123")
+
+    def test_main_is_the_local_default(self):
+        os.environ.pop("SITE_SOURCE_REF", None)
+        os.environ.pop("GITHUB_SHA", None)
+        self.assertEqual(generate.source_ref(), "main")
 
 
 class RepoLinksTests(unittest.TestCase):

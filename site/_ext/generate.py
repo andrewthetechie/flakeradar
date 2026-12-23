@@ -27,6 +27,7 @@ input changed without a rebuild, or plain to write the files.
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -51,6 +52,20 @@ EMPTY_LOGO = "data:image/gif;base64,R0lGODlhAQABAAAAACw="
 
 # The workspace crates rustdoc documents, in dependency order.
 CRATES = ["flakeradar", "flakeradar_core", "flakeradar_db", "flakeradar_test_support"]
+
+
+def source_ref() -> str:
+    """The ref that links to sources point at.
+
+    The workflow sets ``SITE_SOURCE_REF`` to the tag or branch it builds;
+    ``GITHUB_SHA`` covers CI builds that set neither, and a local build links
+    to ``main``.
+    """
+    return (
+        os.environ.get("SITE_SOURCE_REF")
+        or os.environ.get("GITHUB_SHA")
+        or "main"
+    )
 
 
 def release_version() -> str:
