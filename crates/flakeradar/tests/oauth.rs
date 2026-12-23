@@ -30,7 +30,8 @@ use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
 use flakeradar_test_support::{
     CapturedLog, MCP_CHALLENGE, MCP_PASSWORD, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER,
-    Reply, TestDb, make_project, make_test_case, mcp_call, send, settings, wait_until,
+    Reply, TestDb, ensure_test_default_tracker, make_project, make_test_case, mcp_call, send,
+    settings, wait_until,
 };
 use reqwest::Url;
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
@@ -153,6 +154,9 @@ fn app_over(db: &TestDb, clock: &StepClock, pairs: &[(&str, &str)]) -> (Router, 
 
 async fn site_with(pairs: &[(&str, &str)]) -> Site {
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let clock = StepClock::new();
     let (app, fetches) = app_over(&db, &clock, pairs);
     Site {
@@ -165,6 +169,9 @@ async fn site_with(pairs: &[(&str, &str)]) -> Site {
 
 async fn site_with_resolver(pairs: &[(&str, &str)], resolver: Arc<dyn Resolve>) -> Site {
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let clock = StepClock::new();
     let (app, fetches) = app_with_resolver(&db, &clock, pairs, resolver);
     Site {

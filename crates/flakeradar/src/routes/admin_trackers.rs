@@ -173,7 +173,7 @@ fn check_credential(value: &str, issues: &mut Vec<ValidationIssue>) {
             "credential",
             format!("credential must be at most {CREDENTIAL_MAX} bytes"),
         ));
-    } else if value.trim() != value || value.trim().is_empty() {
+    } else if value.trim() != value {
         issues.push(value_error(
             "credential",
             "credential must not start or end with whitespace",
@@ -204,6 +204,7 @@ fn require_key(state: &AppState) -> RouteResult<&crate::totp_key::TotpKey> {
     })
 }
 
+/// Whether the stored credential alone opens with the configured keys.
 fn credential_state(
     keys: &TotpKeys,
     id: i32,
@@ -251,13 +252,9 @@ fn tracker_id(path: TrackerPath) -> RouteResult<i32> {
 }
 
 async fn load_out(state: &AppState, id: i32) -> RouteResult<TrackerOut> {
-    let row = trackers::tracker_row(state.pool(), id)
+    let (row, counts, sealed) = trackers::tracker_for_admin(state.pool(), id)
         .await?
         .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
-    let counts = trackers::tracker_counts(state.pool(), id)
-        .await?
-        .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
-    let sealed = trackers::tracker_credential(state.pool(), id).await?;
     let state_name = credential_state(&state.settings().totp_keys, id, sealed.as_ref());
     Ok(tracker_out(row, counts, state_name))
 }
@@ -635,18 +632,25 @@ pub async fn delete_tracker(
     let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.delete", Some(&id.to_string())).await?;
     let tx = state.pool().begin().await?;
+    let row = trackers::tracker_row_for_update(&tx, id)
+        .await?
+        .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
     let counts = trackers::tracker_counts(&tx, id)
         .await?
         .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
     if counts.live_links > 0 && !confirm.confirm {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "Tracker has {} live links and {} assigned Repos; pass confirm=true to delete it",
-                counts.live_links, counts.assigned_repos
-            ),
-        )
-        .into());
+        let mut detail = format!(
+            "Tracker has {} live links and {} assigned Repos; pass confirm=true to delete it",
+            counts.live_links, counts.assigned_repos
+        );
+        if row.is_default {
+            detail.push_str(
+                " This is the default Tracker. Every Repo that uses the default (those with no \
+                 choice of their own) has no Tracker after the delete and files nothing until \
+                 you choose another default.",
+            );
+        }
+        return Err(ApiError::new(StatusCode::CONFLICT, detail).into());
     }
     if trackers::delete_tracker(&tx, id).await?.is_none() {
         return Err(RouteError::NotFound("Tracker not found".to_owned()));

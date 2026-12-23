@@ -584,9 +584,9 @@ async fn a_slice_that_spends_its_budget_continues_at_once_until_the_pass_ends() 
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
         .mount(&server)
         .await;
-    // First slice: start 0, row 11 0, budget check 25 (spent). Second slice:
-    // start 0, row 12 0.
-    let monotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 25.0, 0.0, 0.0]));
+    // First slice: start 0, then budget check 25 after row 11. Second slice:
+    // start 0, row 12.
+    let monotonic = Arc::new(ScriptedMonotonic::new([0.0, 25.0, 0.0]));
     let monotonic_shared: flakeradar_db::clock::SharedMonotonic = monotonic;
 
     let (report, logged) = CapturedLog::during_call(sync_closed_issues_with_monotonic(
@@ -1808,7 +1808,7 @@ async fn the_sync_refreshes_a_links_key_and_url_from_a_valid_answer() {
         ResponseTemplate::new(200).set_body_json(json!({
             "state": "open",
             "number": 77,
-            "html_url": "https://github.com/acme/app/issues/77",
+            "html_url": format!("{}/acme/app/issues/77", server.uri()),
         })),
     )
     .await;
@@ -1819,7 +1819,7 @@ async fn the_sync_refreshes_a_links_key_and_url_from_a_valid_answer() {
     assert_eq!(link.number, Some(77), "the key follows the answer's number");
     assert_eq!(
         link.url.as_deref(),
-        Some("https://github.com/acme/app/issues/77"),
+        Some(format!("{}/acme/app/issues/77", server.uri()).as_str()),
         "the URL follows a usable http(s) answer"
     );
 }
@@ -1971,7 +1971,7 @@ async fn a_renamed_repo_moves_the_link_to_its_new_destination() {
             "number": 12,
             "state": "open",
             "repository_url": format!("{}/repos/acme/new", server.uri()),
-            "html_url": "https://github.com/acme/new/issues/12"
+            "html_url": format!("{}/acme/new/issues/12", server.uri())
         })))
         .mount(&server)
         .await;
@@ -1987,7 +1987,7 @@ async fn a_renamed_repo_moves_the_link_to_its_new_destination() {
     );
     assert_eq!(
         link.url.as_deref(),
-        Some("https://github.com/acme/new/issues/12")
+        Some(format!("{}/acme/new/issues/12", server.uri()).as_str())
     );
 }
 

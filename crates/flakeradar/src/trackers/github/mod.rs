@@ -372,7 +372,7 @@ impl Tracker for GithubTracker {
         Box::pin(async move {
             let Ok(number) = issue.issue_id.parse::<i32>() else {
                 return Err(TrackerError {
-                    verdict: Verdict::Other,
+                    verdict: Verdict::NotFound,
                     retry_after: None,
                     detail: "the stored issue id is not a GitHub issue number".to_owned(),
                     remaining: None,

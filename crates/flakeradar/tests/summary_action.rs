@@ -335,6 +335,9 @@ async fn listed_failure(db: &TestDb, app: &Router, name: &str) -> Value {
 
 /// Links GitHub issue `number` to one Test through the write API.
 async fn link_test_issue(db: &TestDb, app: &Router, test_id: i64, number: i64) {
+    flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let token = sign_in(db, AccessLevel::Write, None).token;
     let request = axum::http::Request::builder()
         .method(Method::PUT)

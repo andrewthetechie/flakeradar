@@ -6,7 +6,7 @@
 //! over when the leader stops or its connection dies.
 //!
 //! The loop claims one Report at a time, prunes at most once per interval, and
-//! hands each outcome to the [`LeaderTask`]s that need it — the GitHub and
+//! hands each outcome to the [`LeaderTask`]s that need it — the Tracker and
 //! Webhook work — without waiting for their I/O. Hands over are
 //! non-blocking, so a slow or hanging external call cannot stop processing. When
 //! leadership ends, the leader tasks stop *before* the lock is released, so a

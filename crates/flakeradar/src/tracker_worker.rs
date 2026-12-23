@@ -1,9 +1,25 @@
 //! The leader-only Tracker task: files issues and re-arms closed links.
 //!
-//! Every outgoing Tracker call runs here, never in the processor loop. The task
-//! drains the queue and runs the issue-state sync once per interval, the first
-//! time at start-up. Each pass reloads its Trackers from the database, so admin
-//! changes apply without a restart.
+//! Every outgoing Tracker call runs here, never in the processor loop, so a slow
+//! or hanging Tracker API cannot delay Report processing. The processor hands
+//! outcomes over with a non-blocking [`TrackerWorker::enqueue`]; the task drains
+//! the queue and runs the issue-state sync once per interval, the first time at
+//! start-up. Each pass reloads its Trackers from the database, so admin changes
+//! apply without a restart.
+//!
+//! Queue contents live in this process only: if it dies, outcomes that were
+//! queued but not filed are lost, which is accepted because the next Report that
+//! touches the Test or Job files it. The queue is bounded, so a Tracker outage
+//! cannot grow it without limit: past the bound the oldest outcome is dropped,
+//! logged, and the stalest news loses, as the Notification queue does.
+//!
+//! The task stops when leadership does. A sync's `GET` ends at once, because it
+//! is read-only and a retry costs nothing. A call that changes something at the
+//! Tracker runs to its answer and the batch stops after it: the issue-creating
+//! `POST` through storing its link, and a fixed note's comment through its stamp
+//! and the close it asks for. Cancelling one of those mid-flight could strand an
+//! issue, post the same comment again on the next Report, or leave a fixed issue
+//! open, so a stop waits for at most the one request that was in flight.
 
 // Rust guideline compliant 2026-07-21
 
@@ -30,7 +46,7 @@ pub const QUEUE_MAX: usize = 1000;
 /// How long a requeued outcome waits before its next try.
 ///
 /// A database that is starting again must not be hammered, and a read that was
-/// just denied must not be retried in a tight loop. It follows the worker's own
+/// just denied must not be retried in a tight loop. It uses the default worker
 /// poll delay.
 const RETRY_DELAY: Duration = flakeradar_core::defaults::WORKER_POLL;
 
@@ -102,6 +118,10 @@ impl Shared {
     /// Files one outcome, answering `false` when the registry could not be read
     /// and the outcome went back on the queue.
     async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) -> bool {
+        if stop.is_cancelled() {
+            self.push(outcome);
+            return false;
+        }
         let Some(loaded) = self.load().await else {
             tracing::warn!(
                 name: "tracker.registry_requeued",
@@ -147,7 +167,10 @@ impl Shared {
         // A slice yields to queued filings: drain what is waiting now before
         // the next slice continues this pass. A requeued outcome stays queued
         // for the main loop, never in a tight retry here.
-        while let Some(outcome) = self.queue.pop() {
+        while !stop.is_cancelled() {
+            let Some(outcome) = self.queue.pop() else {
+                break;
+            };
             if !self.file(outcome, stop).await {
                 break;
             }

@@ -45,7 +45,7 @@ impl TrackerToken {
         &self.0
     }
 
-    /// Converts to the settings carrier used by the GitHub client.
+    /// Converts to the settings carrier used by the Tracker client.
     #[must_use]
     pub fn to_secret(&self) -> Secret {
         Secret::new(self.0.clone())

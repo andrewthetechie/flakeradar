@@ -7,7 +7,7 @@
 //! live links. Every check writes in one guarded statement keyed by the target,
 //! Tracker and issue id, so a relink or unlink mid-check is never overwritten.
 //!
-//! The REST routes and MCP tools link and unlink, the GitHub filer stores the
+//! The REST routes and MCP tools link and unlink, the Tracker filer stores the
 //! issue it just filed, and the issue-state sync takes its rotation list from
 //! [`linked_for_check`]. The rescore reset clears the fixed-note stamp through
 //! [`clear_fixed_notes`] after its bulk update.
@@ -186,7 +186,7 @@ pub struct NewFiledLink {
 }
 
 impl NewFiledLink {
-    /// A GitHub issue number for the Repo's own Destination.
+    /// An issue number for the Repo's own Destination on a Forge Tracker.
     #[must_use]
     pub fn from_number(number: i32) -> Self {
         Self {

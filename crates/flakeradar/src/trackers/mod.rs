@@ -47,7 +47,7 @@ pub struct TrackerSettings {
     pub close_fixed: bool,
     /// How many days a closed issue stays eligible to be reopened.
     pub reopen_days: i64,
-    /// The wall-clock budget of one sync pass for one Tracker, in seconds.
+    /// The wall-clock budget of one sync slice for one Tracker, in seconds.
     pub sync_budget_seconds: f64,
 }
 

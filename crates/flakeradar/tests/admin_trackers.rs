@@ -183,8 +183,23 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": " ghs_secret"}),
             "whitespace",
         ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": "   "}),
+            "whitespace",
+        ),
     ] {
         let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(reply.text().contains(needle), "{}", reply.text());
+    }
+    for (credential, needle) in [(" ghs_secret", "whitespace"), ("   ", "whitespace")] {
+        let reply = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/admin/trackers/{id}/credential"),
+            Some(json!({"credential": credential})),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(reply.text().contains(needle), "{}", reply.text());
     }
@@ -632,6 +647,11 @@ async fn a_test_route_writes_health_and_never_an_audit_entry() {
         "{}",
         unreadable.text()
     );
+    let listed = send_json(&other_app, Method::GET, "/api/admin/trackers", None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let items = listed.json();
+    assert_eq!(items["items"][0]["has_credential"], json!(true));
+    assert_eq!(items["items"][0]["credential_state"], json!("unreadable"));
 }
 
 #[tokio::test]
@@ -644,7 +664,7 @@ async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assig
     let app = app(&db);
     let tracker = create_tracker(
         &app,
-        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com", "is_default": true}),
     )
     .await;
     let id = json_id(&tracker);
@@ -706,6 +726,11 @@ async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assig
     let text = refused.text();
     assert!(
         text.contains("1 live links") && text.contains("1 assigned Repos"),
+        "{text}"
+    );
+    assert!(
+        text.contains("This is the default Tracker")
+            && text.contains("has no Tracker after the delete"),
         "{text}"
     );
 
@@ -788,10 +813,22 @@ async fn only_an_admin_session_reaches_the_tracker_routes_and_denials_are_audite
     )
     .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let denied_repos = request_with_headers(
+        &router,
+        Method::GET,
+        "/api/admin/repos",
+        &[("x-api-key", &writer.token)],
+    )
+    .await;
+    assert_eq!(denied_repos.status, StatusCode::FORBIDDEN);
     let actions = audit_actions(&db).await;
     assert!(
         actions.iter().any(|action| action == "tracker.read"),
         "a denial is audited: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action == "repo.read"),
+        "the Repos denial is audited as repo.read: {actions:?}"
     );
     let writer_cookie = sign_in(&db, AccessLevel::Write, None).cookie;
     let request = axum::http::Request::builder()
@@ -819,6 +856,10 @@ async fn only_an_admin_session_reaches_the_tracker_routes_and_denials_are_audite
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the Repo assignment routes and every refusal"
+)]
 async fn repo_assignment_routes_list_and_store_choices() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
@@ -837,6 +878,13 @@ async fn repo_assignment_routes_list_and_store_choices() {
     )
     .await;
     let tracker_id = json_id(&tracker);
+    let plugin = flakeradar_test_support::make_tracker()
+        .name("Triage")
+        .kind("plugin")
+        .address("https://triage.example")
+        .is_default(false)
+        .create(&db)
+        .await;
 
     let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
@@ -888,6 +936,11 @@ async fn repo_assignment_routes_list_and_store_choices() {
         ),
         (
             "/api/admin/repos/assignment?repo=acme%2Fone",
+            json!({"use_default_tracker": false, "tracker_id": plugin.id}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fone",
             json!({"use_default_tracker": false, "tracker_id": 99999}),
             StatusCode::NOT_FOUND,
         ),
@@ -905,5 +958,20 @@ async fn repo_assignment_routes_list_and_store_choices() {
         let reply = send_json(&app, Method::PUT, uri, Some(payload)).await;
         assert_eq!(reply.status, status, "{uri}: {}", reply.text());
     }
+    let refused_plugin = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fone",
+        Some(json!({"use_default_tracker": false, "tracker_id": plugin.id})),
+    )
+    .await;
+    assert_eq!(refused_plugin.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused_plugin
+            .text()
+            .contains("the plugin Tracker needs a Destination for this Repo"),
+        "{}",
+        refused_plugin.text()
+    );
     let _ = one;
 }

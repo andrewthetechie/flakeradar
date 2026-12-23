@@ -1,6 +1,6 @@
 //! The bounded queue a leader task drains.
 //!
-//! Both leader tasks take their work from a queue of their own: the GitHub task
+//! Both leader tasks take their work from a queue of their own: the Tracker task
 //! from the outcomes the processor hands it, the Notification task from the
 //! Tier changes of those outcomes. Neither may grow without limit during an
 //! outage, so both drop the oldest batch when full, and both report what they

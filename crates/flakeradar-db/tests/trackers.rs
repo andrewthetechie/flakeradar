@@ -441,25 +441,23 @@ async fn a_success_clears_the_error_and_its_time() {
 async fn concurrent_updates_keep_the_locked_row_state() {
     let db = TestDb::new().await.expect("a test database");
     let id = insert(&db, &github("GitHub", false, None)).await;
-    let default_patch = TrackerPatch {
-        is_default: Some(true),
-        ..TrackerPatch::default()
-    };
-    let updated = trackers::update_tracker(db.connection(), id, &default_patch, FIXTURE_INSTANT)
-        .await
-        .expect("the update answers")
-        .expect("the Tracker exists");
-    assert!(updated.row.is_default);
-    // That helper ran outside `first`; now hold the row lock in a real transaction.
-    let locked = db.connection().begin().await.expect("locked transaction");
-    trackers::update_tracker(&locked, id, &default_patch, FIXTURE_INSTANT)
-        .await
-        .expect("the locked update answers")
-        .expect("the Tracker exists");
+    let first = db.connection().begin().await.expect("first transaction");
+    trackers::update_tracker(
+        &first,
+        id,
+        &TrackerPatch {
+            is_default: Some(true),
+            ..TrackerPatch::default()
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the first update answers")
+    .expect("the Tracker exists");
     let connection = db.connection().clone();
     let second = tokio::spawn(async move {
         let tx = connection.begin().await.expect("second transaction");
-        let result = trackers::update_tracker(
+        trackers::update_tracker(
             &tx,
             id,
             &TrackerPatch {
@@ -468,12 +466,13 @@ async fn concurrent_updates_keep_the_locked_row_state() {
             },
             FIXTURE_INSTANT,
         )
-        .await;
-        result.expect("the second update answers").expect("exists");
+        .await
+        .expect("the second update answers")
+        .expect("exists");
         tx.commit().await.expect("second commit");
     });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    locked.commit().await.expect("first commit");
+    first.commit().await.expect("first commit");
     second.await.expect("the second task joins");
     let row = trackers::tracker_row(db.connection(), id)
         .await

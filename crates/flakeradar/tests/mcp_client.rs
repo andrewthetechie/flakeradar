@@ -25,7 +25,8 @@
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::entities::test_cases;
 use flakeradar_test_support::{
-    MCP_PUBLIC_URL, TestDb, app, make_project, make_test_case, mcp_sign_in,
+    MCP_PUBLIC_URL, TestDb, app, ensure_test_default_tracker, make_project, make_test_case,
+    mcp_sign_in,
 };
 
 use rmcp::RoleClient;
@@ -248,6 +249,9 @@ async fn a_real_mcp_client_reads_every_ci_run_refusal() {
 #[tokio::test]
 async fn a_real_mcp_client_links_and_unlinks_an_issue() {
     let db = TestDb::new().await.expect("a test database is available");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let test_id = seed(&db).await;
     let (client, serving) = connect(&db).await;
 

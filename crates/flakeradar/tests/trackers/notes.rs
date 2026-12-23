@@ -24,7 +24,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use crate::support::{
     CREATED, CapturedLog, Loopback, api, clean_streak_of, clear_note, file_for, fixed_settings,
     flaky_job, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, link_table,
-    mount_comment, mount_create, mount_issue, mount_patch, mount_state, note_fixed_for,
+    mount_comment, mount_create, mount_issue, mount_patch, note_fixed_for,
     note_fixed_for_with_token, note_row, noted, requested_calls, requested_paths, set_clean_streak,
     stage_mid_request, stamp, stamp_link, stamp_note, sync, sync_with, unstopped,
 };
@@ -1676,8 +1676,10 @@ async fn an_unlink_rearms_a_declined_link_and_the_filer_files_it_again() {
     assert!(!link.closed, "a fresh link starts unflagged");
 
     let resync = MockServer::start().await;
-    mount_state(
+    mount_issue(
         &resync,
+        "acme/app",
+        77,
         ResponseTemplate::new(200).set_body_json(json!({"state": "open"})),
     )
     .await;

@@ -10,6 +10,7 @@ use flakeradar_core::dto::{
     LocSegment, RepoAssignmentIn, RepoAssignmentListOut, RepoAssignmentOut, ValidationIssue,
 };
 use flakeradar_core::identity::normalize_repo;
+use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::trackers::{self, RepoAssignment, RepoAssignmentChoice};
 use sea_orm::TransactionTrait as _;
@@ -179,6 +180,21 @@ pub async fn assign_repo(
                 ctx: None,
             });
         }
+    }
+    if issues.is_empty()
+        && let Some(tracker_id) = body.tracker_id
+        && let Some(tracker) = trackers::tracker_row(state.pool(), tracker_id).await?
+        && tracker.kind == TrackerKind::Plugin
+        && body.destination.is_none()
+        && tracker.default_destination.is_none()
+    {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: "the plugin Tracker needs a Destination for this Repo".to_owned(),
+            input: None,
+            ctx: None,
+        });
     }
     if !issues.is_empty() {
         return Err(ApiError::unprocessable(issues).into());

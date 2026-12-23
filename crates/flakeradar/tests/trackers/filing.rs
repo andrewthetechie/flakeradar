@@ -1651,7 +1651,7 @@ async fn a_flaky_job_is_filed_with_its_pipeline_and_unexplained_failures() {
 }
 
 #[tokio::test]
-async fn a_job_of_another_provider_is_never_filed() {
+async fn a_job_of_another_provider_is_filed() {
     let db = TestDb::new().await.expect("a test database");
     let pipeline = make_pipeline()
         .repo("acme/app")
@@ -1661,28 +1661,29 @@ async fn a_job_of_another_provider_is_never_filed() {
         .await;
     let job = make_job(&pipeline).flakiness_score(0.9).create(&db).await;
     let server = MockServer::start().await;
+    mount_create(
+        &server,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 41})),
+    )
+    .await;
 
-    assert!(
-        file_for(
-            db.connection(),
-            EntityKind::Job,
-            &[job.id],
-            &gh_settings(&[]),
-            &api(&server),
-            &system_clock(),
-            &unstopped()
-        )
-        .await
-        .linked
-        .is_empty()
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Job,
+        &[job.id],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(filed.linked.into_iter().collect::<Vec<_>>(), vec![job.id]);
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "a Job of another CI provider files through the Repo's Tracker"
     );
-    assert!(
-        server
-            .received_requests()
-            .await
-            .expect("a record")
-            .is_empty()
-    );
+    assert_eq!(link_of(&db, EntityKind::Job, job.id).await.number, Some(41));
 }
 
 /// A filing and a note batch whose candidate read fails: both report an empty

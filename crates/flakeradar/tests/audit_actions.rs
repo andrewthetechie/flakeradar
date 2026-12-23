@@ -19,8 +19,9 @@ use flakeradar_core::auth::{AccessLevel, Caller};
 use flakeradar_db::audit::{self, AuditFilter};
 use flakeradar_db::auth::{self as db_auth, NewToken, NewUser};
 use flakeradar_test_support::{
-    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_junit, make_pipeline, make_project,
-    make_report, make_run, make_test_case, mcp_call, mcp_sign_in, post, send, settings,
+    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, ensure_test_default_tracker, make_job, make_junit,
+    make_pipeline, make_project, make_report, make_run, make_test_case, mcp_call, mcp_sign_in,
+    post, send, settings,
 };
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
@@ -122,6 +123,9 @@ async fn send_json(
 )]
 async fn every_write_action_records_an_audit_entry() {
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let one = make_project()
         .repo("acme/one")
         .project("default")

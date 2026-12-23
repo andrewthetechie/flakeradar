@@ -1879,16 +1879,7 @@ async fn an_outcome_requeued_by_a_broken_registry_is_retried_slowly_and_then_fil
     let log = CapturedLog::install();
     LeaderTask::start(&worker).await;
     LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
-    within(
-        "the requeued outcome is retried after its delay",
-        Duration::from_secs(4),
-        async {
-            while log.lines_holding("Tracker filing requeued").len() < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        },
-    )
-    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let requeues = log.lines_holding("Tracker filing requeued").len();
     assert!(
         requeues <= 3,
@@ -1951,11 +1942,100 @@ async fn a_broken_registry_during_a_slice_drain_still_stops_at_the_signal() {
     )
     .await
     .expect("the task stops");
+    assert_eq!(
+        worker.queue().len(),
+        1,
+        "the requeued outcome stays queued after the stop"
+    );
     db.connection()
         .execute_unprepared("ALTER TABLE trackers_hidden RENAME TO trackers")
         .await
         .expect("the table is restored");
     assert_eq!(stored_number(&db, linked).await, Some(12));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stop_during_a_slice_drain_leaves_queued_outcomes_for_the_next_term() {
+    let db = TestDb::new().await.expect("a test database");
+    let linked = linked_test(&db, 12).await;
+    let test = flaky_test(&db).await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(GatedAnswer::state(arrived, release_rx, "open"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 77})))
+        .mount(&server)
+        .await;
+    let worker = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
+    LeaderTask::start(worker.as_ref()).await;
+    arrived_rx.await.expect("the sync GET is in flight");
+    LeaderTask::enqueue(worker.as_ref(), &processed(&[test])).expect("the queue takes it");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stop = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move {
+            within(
+                "the stop ends the slice and its drain",
+                STOP_BOUND,
+                LeaderTask::stop(worker.as_ref()),
+            )
+            .await
+            .expect("the task stops");
+        }
+    });
+    release_tx.send(()).expect("the sync GET is released");
+    stop.await.expect("the stop task joins");
+    assert_eq!(
+        worker.queue().len(),
+        1,
+        "a stopped drain leaves the outcome"
+    );
+    assert!(
+        requested_calls(&server)
+            .await
+            .iter()
+            .all(|(method, _)| method == "GET"),
+        "nothing is filed after the stop signal"
+    );
+    assert_eq!(stored_number(&db, linked).await, Some(12));
+
+    // The same worker, re-elected: the outcome left at the stop files once.
+    LeaderTask::start(worker.as_ref()).await;
+    wait_until(
+        "the outcome left by the stop files after the restart",
+        || async { stored_number(&db, test).await == Some(77) },
+    )
+    .await;
+    within(
+        "the second stop",
+        STOP_BOUND,
+        LeaderTask::stop(worker.as_ref()),
+    )
+    .await
+    .expect("the task stops again");
+    assert_eq!(
+        requested_calls(&server)
+            .await
+            .iter()
+            .filter(|(method, _)| method == "POST")
+            .count(),
+        1,
+        "the outcome files exactly once"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

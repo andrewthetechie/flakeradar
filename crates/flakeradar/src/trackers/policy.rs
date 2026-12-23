@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What GitHub said, as one verdict every operation reads the same way.
+/// What the Tracker said, as one verdict every operation reads the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// The 2xx the call asked for.
     Accepted,
-    /// GitHub is throttling: a `429`, or a `403` that rides a rate limit.
+    /// The Tracker is throttling: a `429`, or a `403` that rides a rate limit.
     RateLimited,
     /// `401`: bad credentials.
     Unauthorized,
@@ -29,7 +29,7 @@ pub enum Verdict {
     Unreachable,
 }
 
-/// One of the four GitHub operations a verdict is judged for.
+/// One of the Tracker operations a verdict is judged for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     /// Creating an issue for a Test or a Job.
@@ -46,7 +46,7 @@ pub enum Operation {
     Reopen,
 }
 
-/// What one operation does when GitHub answers with one verdict.
+/// What one operation does when the Tracker answers with one verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Act on the answer: file the issue, or read the issue's state.
@@ -64,7 +64,7 @@ pub enum Action {
 /// Why a batch ended before its last row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchStop {
-    /// GitHub is throttling, which ends every batch.
+    /// The Tracker is throttling, which ends every batch.
     RateLimited,
     /// Nothing answered, so the rest of the batch is not worth trying.
     Unreachable,
@@ -105,7 +105,7 @@ impl BatchReport {
 pub struct RemovalReport {
     /// The issue numbers whose comment landed and which were then closed.
     pub closed: BTreeSet<i32>,
-    /// The issue numbers nothing was closed for, with GitHub's answer.
+    /// The issue numbers nothing was closed for, with the Tracker's answer.
     ///
     /// A [`Verdict::NotFound`] or [`Verdict::Gone`] here is the issue already
     /// being gone, which is the outcome this batch wanted; anything else left the
