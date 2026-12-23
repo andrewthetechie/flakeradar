@@ -51,7 +51,7 @@ impl FromJsonObject for RepoAssignmentIn {
     }
 }
 
-/// The `repo=owner/name` query parameter.
+/// The `repo` query parameter, a Repo name of two or more parts.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoQuery {
     /// The Repo's name.
@@ -142,7 +142,7 @@ pub async fn list_repo_assignments(
 /// # Errors
 ///
 /// Answers the admin session, 404, 422 or a database refusal.
-#[utoipa::path(put, path = "/api/admin/repos/assignment", tag = "admin", params(("repo" = String, Query, description = "The Repo's owner/name")), request_body = RepoAssignmentIn, responses((status = 200, body = RepoAssignmentOut), (status = 404, description = "Repo or Tracker not found"), (status = 422, description = "A field or combination breaks its rule")), security(("session" = [])))]
+#[utoipa::path(put, path = "/api/admin/repos/assignment", tag = "admin", params(("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name")), request_body = RepoAssignmentIn, responses((status = 200, body = RepoAssignmentOut), (status = 404, description = "Repo or Tracker not found"), (status = 422, description = "A field or combination breaks its rule")), security(("session" = [])))]
 pub async fn assign_repo(
     State(state): State<AppState>,
     auth: Auth,

@@ -13,7 +13,7 @@ here. When FlakeRadar cannot be reached it writes one line and skips nothing, so
 a FlakeRadar outage never fails or hides a test run.
 
 Set ``FLAKERADAR_URL`` to the server, ``FLAKERADAR_REPO`` to the repo as
-``owner/name`` (``GITHUB_REPOSITORY`` is used when it is empty),
+``owner/name`` or ``group/subgroup/name`` (``GITHUB_REPOSITORY`` is used when it is empty),
 ``FLAKERADAR_TOKEN`` to the API token, and ``FLAKERADAR_PROJECT`` to the
 project. When the URL or the repo is empty the plugin does nothing and prints
 nothing. Under pytest-xdist there is one session per worker, so each worker

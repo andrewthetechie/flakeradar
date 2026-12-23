@@ -1,8 +1,9 @@
 //! Repo, Project and Project-root naming rules.
 //!
-//! A Repo is a lowercase `owner/name`, a Project is a lowercase name unique
-//! within its Repo (`default` when omitted), and a Provider is a short lowercase
-//! label such as `github`. See `CONTEXT.md` and ADR 0001.
+//! A Repo is a lowercase path of two or more parts, such as `owner/name` or
+//! `group/subgroup/app`, a Project is a lowercase name unique within its Repo
+//! (`default` when omitted), and a Provider is a short lowercase label such as
+//! `github`. See `CONTEXT.md` and ADR 0001.
 
 // Rust guideline compliant 2026-07-21
 
@@ -25,8 +26,8 @@ fn naming_rule(pattern: &str) -> Regex {
     Regex::new(pattern).expect("naming rule compiles")
 }
 
-/// A Repo name must look like a lowercase `owner/name`.
-static REPO_RE: LazyLock<Regex> = LazyLock::new(|| naming_rule("^[a-z0-9_.-]+/[a-z0-9_.-]+$"));
+/// A Repo name is two or more lowercase parts separated by one slash each.
+static REPO_RE: LazyLock<Regex> = LazyLock::new(|| naming_rule("^[a-z0-9_.-]+(?:/[a-z0-9_.-]+)+$"));
 
 /// The longest a Repo name may be, in code points.
 ///
@@ -34,7 +35,7 @@ static REPO_RE: LazyLock<Regex> = LazyLock::new(|| naming_rule("^[a-z0-9_.-]+/[a
 /// request validator answers the 422 that names the field before this rule sees
 /// the text, and the rule is what refuses a name that reaches it any other way.
 /// Widening it is a schema change, not a constant change; narrowing it would
-/// refuse a real `owner/name` that every stored Report already carries. The
+/// refuse a real Repo path that every stored Report already carries. The
 /// ingest, read and MCP routes reach it through `NAME_MAX`, which states the same
 /// bound as the published contract.
 const REPO_MAX: usize = 255;
@@ -48,8 +49,8 @@ static PROVIDER_RE: LazyLock<Regex> = LazyLock::new(|| naming_rule("^[a-z0-9_-]{
 /// A Repo, Project, Project-root or Provider name the server cannot accept.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdentityError {
-    /// The Repo is not a lowercase `owner/name`.
-    #[error("repo must look like 'owner/name', got '{raw}'")]
+    /// The Repo is not a lowercase path of two or more parts.
+    #[error("repo must look like 'owner/name' or 'group/subgroup/name', got '{raw}'")]
     Repo {
         /// The value as it was given, before normalizing.
         raw: String,
@@ -74,12 +75,12 @@ pub enum IdentityError {
     },
 }
 
-/// Normalizes a Repo name to lowercase `owner/name`.
+/// Normalizes a Repo name to a lowercase path of two or more parts.
 ///
 /// # Errors
 ///
 /// Returns [`IdentityError::Repo`] when the value will not fit the `repos.name`
-/// column or does not match `owner/name`.
+/// column, does not match two or more parts, or has a `.` or `..` part.
 ///
 /// # Examples
 ///
@@ -88,10 +89,17 @@ pub enum IdentityError {
 ///     flakeradar_core::identity::normalize_repo("  Acme/App ").unwrap(),
 ///     "acme/app"
 /// );
+/// assert_eq!(
+///     flakeradar_core::identity::normalize_repo("Group/Sub/App").unwrap(),
+///     "group/sub/app"
+/// );
 /// ```
 pub fn normalize_repo(raw: &str) -> Result<String, IdentityError> {
     let value = strip_wire_whitespace(raw).to_lowercase();
-    if value.chars().count() > REPO_MAX || !REPO_RE.is_match(&value) {
+    let valid = value.chars().count() <= REPO_MAX
+        && REPO_RE.is_match(&value)
+        && !value.split('/').any(|part| part == "." || part == "..");
+    if !valid {
         return Err(IdentityError::Repo {
             raw: raw.to_owned(),
         });

@@ -434,7 +434,7 @@ async fn the_prompts_are_the_one_the_wire_declares() {
             },
             {
                 "name": "repo",
-                "description": "The Repo's owner/name",
+                "description": "The Repo's name, such as owner/name or group/subgroup/name",
             },
         ]),
         "only `test_id` is required: {prompt}"
@@ -766,7 +766,7 @@ async fn list_projects_answers_the_identity_rule_for_a_bad_repo_name() {
         &app,
         "list_projects",
         json!({"repo": "acme"}),
-        "repo must look like 'owner/name', got 'acme'",
+        "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
     )
     .await;
 }
@@ -1348,7 +1348,7 @@ async fn the_jobs_tools_read_a_mixed_case_repo_and_refuse_a_bad_name() {
             &app,
             tool,
             arguments,
-            "repo must look like 'owner/name', got 'acme'",
+            "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
         )
         .await;
     }
@@ -1642,7 +1642,7 @@ async fn ci_run_failures_answers_the_identity_rule_for_a_bad_repo_name() {
         &app,
         "ci_run_failures",
         json!({"repo": "acme", "ci_run_id": "100"}),
-        "repo must look like 'owner/name', got 'acme'",
+        "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
     )
     .await;
 }

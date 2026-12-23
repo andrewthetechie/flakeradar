@@ -317,7 +317,7 @@ pub(crate) fn fixed_settings(pairs: &[(&str, &str)]) -> Settings {
 /// serves.
 #[derive(Debug)]
 pub(crate) struct FlakyTest<'a> {
-    /// The `owner/name` the Test belongs to.
+    /// The Repo name, such as `owner/name` or `group/subgroup/name`, the Test belongs to.
     pub repo: &'a str,
     /// The Project the Test lives in.
     pub project: &'a str,

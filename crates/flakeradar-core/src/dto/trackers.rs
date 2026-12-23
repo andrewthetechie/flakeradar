@@ -201,7 +201,7 @@ impl std::fmt::Debug for TrackerCredentialIn {
 /// One Repo's Tracker and Destination assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RepoAssignmentOut {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// Whether the Repo uses the default Tracker.
     pub use_default_tracker: bool,

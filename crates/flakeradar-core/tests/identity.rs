@@ -13,17 +13,39 @@ use flakeradar_core::{
 };
 
 #[test]
-fn normalize_repo_lowercases_and_trims() {
+fn normalize_repo_lowercases_and_trims_two_or_more_parts() {
     assert_eq!(
         normalize_repo("  AndrewTheTechie/Writers-App ").unwrap(),
         "andrewthetechie/writers-app"
     );
-    for bad in ["", "writers-app", "a/b/c", "a b/c", "owner/"] {
+    assert_eq!(normalize_repo("Group/Sub/App").unwrap(), "group/sub/app");
+    assert_eq!(
+        normalize_repo("a/b/c/d").unwrap(),
+        "a/b/c/d",
+        "any depth of two or more parts is accepted"
+    );
+    for bad in [
+        "",
+        "writers-app",
+        "a b/c",
+        "owner/",
+        "/owner",
+        "a//b",
+        "a/b/",
+        "a/./b",
+        "a/../b",
+        "acme/..",
+        "../app",
+        "..",
+        ".",
+    ] {
         assert!(
             matches!(normalize_repo(bad), Err(IdentityError::Repo { .. })),
             "{bad:?} must be rejected"
         );
     }
+    assert_eq!(normalize_repo("a.b/c.d").unwrap(), "a.b/c.d");
+    assert_eq!(normalize_repo("a/b.c/d").unwrap(), "a/b.c/d");
 }
 
 #[test]
@@ -91,7 +113,7 @@ fn normalize_provider_lowercases_and_validates() {
 fn errors_name_the_raw_value() {
     assert_eq!(
         normalize_repo("a b/c").unwrap_err().to_string(),
-        "repo must look like 'owner/name', got 'a b/c'"
+        "repo must look like 'owner/name' or 'group/subgroup/name', got 'a b/c'"
     );
     assert_eq!(
         normalize_project(Some("front end"))

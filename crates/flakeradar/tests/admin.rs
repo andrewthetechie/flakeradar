@@ -802,7 +802,7 @@ async fn malformed_names_are_refused_before_anything_is_deleted() {
         .as_str()
         .expect("a detail")
         .to_owned();
-    assert!(detail.contains("owner/name"), "{detail}");
+    assert!(detail.contains("group/subgroup/name"), "{detail}");
 
     let bad_project = delete(&app, "/api/repos/acme/app/projects/bad*project").await;
     assert_eq!(bad_project.status, StatusCode::UNPROCESSABLE_ENTITY);

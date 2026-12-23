@@ -47,7 +47,7 @@ struct GetJobArgs {
     /// The Job's id, when the caller has one.
     #[serde(default, deserialize_with = "lax_optional_integer")]
     job_id: Option<i64>,
-    /// The Repo's `owner/name`, for a lookup by name.
+    /// The Repo's `owner/name` or `group/subgroup/name`, for a lookup by name.
     #[serde(default)]
     repo: Option<String>,
     /// The Job's name, for a lookup by name.

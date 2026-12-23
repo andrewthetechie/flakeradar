@@ -113,7 +113,8 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A snapshot in `tests/contract.rs` holds the whole `initialize` answer, so a
 /// change here shows up in review as a change to that file.
 pub const INSTRUCTIONS: &str = "FlakeRadar tracks flaky tests from CI JUnit reports.
-Vocabulary: a Repo is 'owner/name'; a Project is a test suite inside a Repo
+Vocabulary: a Repo is a path of two or more parts such as 'owner/name' or
+'group/subgroup/name'; a Project is a test suite inside a Repo
 (e.g. frontend, backend, e2e; 'default' when a repo has one suite).
 Tier: 'flaky' (it reached the Flake threshold and its score has not yet fallen below the lower Recover threshold), 'suspect' (score above 0, not flaky), 'stable' (score 0, not flaky).
 A 'proven flake' is a commit where the same test both passed and failed.

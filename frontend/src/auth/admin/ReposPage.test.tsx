@@ -108,7 +108,7 @@ describe("ReposPage", () => {
     await screen.findAllByText("acme/app");
     expect(screen.getAllByText("demo/shop")[0]).toBeInTheDocument();
 
-    // Project delete: type owner/name/project.
+    // Project delete: type the full Repo path and project.
     const appRow = screen
       .getAllByRole("listitem")
       .find((li) => li.textContent?.startsWith("acme/app"))!;
@@ -120,7 +120,7 @@ describe("ReposPage", () => {
     await user.click(confirm);
     await vi.waitFor(() => expect(deletes).toEqual(["/api/repos/acme/app/projects/web"]));
 
-    // Repo delete: type owner/name.
+    // Repo delete: type the full Repo path.
     const shopRow = screen
       .getAllByRole("listitem")
       .find((li) => li.textContent?.startsWith("demo/shop"))!;

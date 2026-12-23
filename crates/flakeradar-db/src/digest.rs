@@ -113,7 +113,7 @@ pub async fn weekly_digest(
     Ok(digests)
 }
 
-/// Every Repo's `owner/name`, in the order the digest answers them.
+/// Every Repo's `owner/name` or `group/subgroup/name`, in the order the digest answers them.
 async fn repo_names(db: &impl ConnectionTrait) -> Result<Vec<String>, DbError> {
     let stored = rows(db, "SELECT name FROM repos ORDER BY name", Vec::new()).await?;
     let mut names = Vec::with_capacity(stored.len());

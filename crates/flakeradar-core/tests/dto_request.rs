@@ -83,7 +83,7 @@ fn a_bad_repo_is_a_value_error_with_the_wire_wording() {
                 LocSegment::Field("body".to_owned()),
                 LocSegment::Field("repo".to_owned())
             ],
-            msg: "Value error, repo must look like 'owner/name', got 'Not A Repo'".to_owned(),
+            msg: "Value error, repo must look like 'owner/name' or 'group/subgroup/name', got 'Not A Repo'".to_owned(),
             input: Some(Value::from("Not A Repo")),
             ctx: None,
         }]

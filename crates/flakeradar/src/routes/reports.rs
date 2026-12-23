@@ -105,7 +105,7 @@ pub fn router() -> Router<AppState> {
 /// The query parameters of `POST /api/ingest`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IngestQuery {
-    /// The Repo's `owner/name`, normalized on the way in.
+    /// The Repo's `owner/name` or `group/subgroup/name`, normalized on the way in.
     repo: String,
     /// The Project's name; `default` when the upload names none.
     #[serde(default)]
@@ -439,7 +439,7 @@ impl Validate for ListQuery {
     tag = "reports",
     params(
         ("x-api-key" = Option<String>, Header, description = "An API token secret"),
-        ("repo" = String, Query, description = "The Repo's owner/name"),
+        ("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("project" = Option<String>, Query, description = "The Project's name; default when omitted"),
         ("root" = Option<String>, Query, description = "The Project root, repo-relative"),
         ("line_base" = Option<i64>, Query, description = "The runner's line numbering: 1 or 0"),

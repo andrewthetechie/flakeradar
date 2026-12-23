@@ -66,7 +66,7 @@ impl Candidate {
         }
     }
 
-    /// The Repo's `owner/name` the candidate belongs to.
+    /// The Repo's `owner/name` or `group/subgroup/name` the candidate belongs to.
     fn repo(&self) -> &str {
         match self {
             Self::Test(candidate) => &candidate.repo,

@@ -1977,7 +1977,7 @@ async fn the_quarantine_list_rejects_unusable_names() {
         bad_repo.json()["detail"]
             .as_str()
             .expect("a detail")
-            .contains("repo must look like 'owner/name'")
+            .contains("repo must look like 'owner/name' or 'group/subgroup/name', got")
     );
     let bad_project = request_with_headers(
         &app,

@@ -55,7 +55,7 @@ pub async fn get_test(
     let link_scope = Scope::for_repo(Some(test.repo.clone()))
         .map_err(|error| DbError::UnusableStoredValue {
             column: "name",
-            what: "a lowercase owner/name",
+            what: "a lowercase Repo path",
             detail: error.to_string(),
         })?
         .with_access(query_scope.access().clone());

@@ -92,7 +92,7 @@ pub fn make_project() -> ProjectBuilder {
 }
 
 impl ProjectBuilder {
-    /// Sets the Repo's `owner/name`, creating the Repo when it is new.
+    /// Sets the Repo's `owner/name` or `group/subgroup/name`, creating the Repo when it is new.
     #[must_use]
     pub fn repo(mut self, repo: &str) -> Self {
         repo.clone_into(&mut self.repo);

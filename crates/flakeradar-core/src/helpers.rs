@@ -208,7 +208,7 @@ pub fn repo_path(root: &str, file: &str) -> String {
 /// belongs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocationRef<'a> {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: &'a str,
     /// The commit SHA the path is read at.
     pub commit_sha: &'a str,

@@ -46,7 +46,7 @@ pub struct ReportOut {
     pub id: i64,
     /// `junit` or `pipeline`.
     pub kind: ReportKind,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Project's name, or `None` for a Pipeline report.
     pub project: Option<String>,
@@ -109,7 +109,7 @@ pub struct ProjectOut {
 /// One Repo and its Projects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RepoOut {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub name: String,
     /// Every Project in the Repo.
     pub projects: Vec<ProjectOut>,
@@ -157,7 +157,7 @@ pub struct ProjectDeleteOut {
 pub struct TestOut {
     /// The Test's id.
     pub id: i64,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Project's name.
     pub project: String,
@@ -352,7 +352,7 @@ pub struct HistoryOut {
 pub struct JobOut {
     /// The Job's id.
     pub id: i64,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The CI provider's label.
     pub provider: String,
@@ -653,7 +653,7 @@ pub struct CiRunFailedJobOut {
 /// Every failure in one CI run attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CiRunFailuresOut {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The CI provider's run id.
     pub ci_run_id: CiRunId,
