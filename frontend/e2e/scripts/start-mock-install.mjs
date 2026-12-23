@@ -11,7 +11,8 @@
 // FULLY SEEDED before the first test navigates: the seeder posts 44 Reports and
 // waits for the queue to drain, and `waitForSeeded` re-reads the counts the
 // tests then assert. The returned function stops the binary and removes the
-// container.
+// container. A pinned Keycloak container is started from the realm fixture,
+// waited for with a time limit, and removed with the install.
 //
 // Run it as a command to hold the same install for writing tests by hand:
 //
@@ -20,6 +21,7 @@
 //   FLAKERADAR_BIN    the binary to run (default: newest build under target/)
 //   E2E_CORE_PORT     the dashboard's port (default 8543)
 //   E2E_PG_PORT       postgres's host port (default 15432)
+//   E2E_KEYCLOAK_PORT Keycloak's host port (default 18080)
 //   E2E_DATABASE_URL  Postgres to use instead of starting a container, for the
 //                     database CI's test-postgres action starts. The database
 //                     must be empty: a second seed would double every count the
@@ -167,6 +169,11 @@ async function startPostgres() {
 }
 
 async function startKeycloak() {
+  if (PORT !== 8543) {
+    throw new Error(
+      `keycloak-realm.json registers the redirect URI on port 8543; unset E2E_CORE_PORT (got ${PORT}) or change the fixture`,
+    );
+  }
   try {
     run("docker", ["rm", "-f", KEYCLOAK_CONTAINER]);
   } catch {
@@ -192,7 +199,8 @@ async function startKeycloak() {
     "--import-realm",
     "--http-port=8080",
   ]);
-  // 120 half-second checks: one minute for the realm import and first start.
+  // 240 half-second checks: two minutes for the realm import and first start
+  // on a shared runner.
   await waitFor(
     async () => {
       const reply = await fetch(`${KEYCLOAK_ISSUER}/.well-known/openid-configuration`);
@@ -201,7 +209,7 @@ async function startKeycloak() {
       return metadata.issuer === KEYCLOAK_ISSUER;
     },
     `${KEYCLOAK_IMAGE} to import the flakeradar realm`,
-    120,
+    240,
   );
 }
 

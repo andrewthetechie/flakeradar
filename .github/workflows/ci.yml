@@ -886,7 +886,7 @@ jobs:
       needs.changes.outputs.relevant == 'true') &&
       needs.frontend-dist.result == 'success'
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: frontend

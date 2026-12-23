@@ -154,8 +154,9 @@ and applies only the floors.
 
 Two Chromium projects, both against the built `frontend/dist`, both in
 `frontend/`. Vitest covers the components; these cover the running dashboard, and
-CI's `Frontend UI (Playwright, mocked)` and `Dashboard e2e (Playwright, mock
-install)` jobs are what keep it working.
+CI's `Frontend UI (Playwright, mocked)`, `Dashboard e2e (Playwright, mock
+install)` and `Provider login (Playwright, Keycloak)` jobs are what keep it
+working.
 
 ```bash
 cd frontend
@@ -163,15 +164,16 @@ npm ci && npm run build
 npx playwright install chromium     # once; the version is pinned in package.json
 
 npx playwright test --project=ui    # dist, with every /api/* call mocked from e2e/fixtures/
-npx playwright test --project=e2e   # the real binary, a throwaway postgres, seeded by samples/simulate_ci.py
+npx playwright test --project=e2e   # the real binary, a throwaway postgres and a digest-pinned Keycloak, seeded by samples/simulate_ci.py
 ```
 
 `--project=e2e` needs a built binary as well as `dist`, because it loads the
 page out of the binary rather than from a dev server, so run `cargo build -p
 flakeradar` after `npm run build` (`build.rs` embeds whatever `frontend/dist`
 held at build time). It then starts and stops everything itself: one
-`postgres:19-alpine` container, the server, the seed, and the teardown. To hold
-that same install open while writing a test, run `node
+`postgres:19-alpine` container, one `quay.io/keycloak/keycloak` container (realm
+imported from `e2e/fixtures/keycloak-realm.json`), the server, the seed, and the
+teardown removes both containers. To hold that same install open while writing a test, run `node
 e2e/scripts/start-mock-install.mjs` and stop it with Ctrl-C; `node
 e2e/scripts/serve-dist.mjs` is the `ui` project's static server on its own.
 

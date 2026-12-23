@@ -3,8 +3,14 @@
 // `start-mock-install.mjs`, which also imports the realm fixture and starts the
 // server with the OIDC settings. The tests share one install and change the
 // provider user's group, so they run in order.
+//
+// The stopped-provider test must run before anything on this server starts a
+// provider login: the server caches discovery after the first start, and with
+// a warm cache the button sends the browser to the dead provider instead of
+// answering 503. No spec that sorts before this file may click the provider
+// button.
 import { execFileSync } from "node:child_process";
-import { expect, type BrowserContext, type Page } from "@playwright/test";
+import { expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { ADMIN, ORIGIN, signInAsAdmin } from "./install";
 import { test } from "./sharedFixture";
 
@@ -18,12 +24,56 @@ const REALM = "flakeradar";
 const PROVIDER_PASSWORD = "Keycloak-password-1!";
 const PROVIDER_BUTTON = "Sign in with Keycloak";
 const RULES = [
-  { group: "team-a", access_level: "write", all_repos: true, repos: [] },
-  { group: "team-b", access_level: "read", all_repos: true, repos: [] },
+  { group: "/team-a", access_level: "write", all_repos: true, repos: [] },
+  { group: "/team-b", access_level: "read", all_repos: true, repos: [] },
 ];
 
 const patiently = expect.configure({ timeout: 45_000 });
 test.describe.configure({ mode: "serial", timeout: 180_000 });
+
+/** Script errors, console errors and `/api/*` answers of 400 or more on
+ *  FlakeRadar's own pages. These pages come from `browser.newContext()`, which
+ *  the shared fixture never watches (it watches the `page` fixture), so the
+ *  file keeps its own list and checks it after every test, like
+ *  `auth-e2e.spec.ts`. A test names what it expects in `declared`. */
+const broken: string[] = [];
+const declared: { path: string; status: number }[] = [];
+
+async function visitor(browser: Browser): Promise<Page> {
+  const context = await browser.newContext({ baseURL: ORIGIN });
+  const page = await context.newPage();
+  const ours = (value: string | undefined): URL | null => {
+    try {
+      const url = new URL(value ?? "");
+      return url.origin === ORIGIN ? url : null;
+    } catch {
+      return null;
+    }
+  };
+  const expected = (url: URL, status?: number) =>
+    url.pathname.startsWith("/api/") &&
+    declared.some((f) => f.path === url.pathname && (status === undefined || f.status === status));
+  page.on("pageerror", (error) => broken.push(`pageerror: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() !== "error") return;
+    const url = ours(message.location().url);
+    if (!url) return;
+    const status = Number(/status of (\d{3})/.exec(message.text())?.[1]);
+    if (status && expected(url, status)) return; // Chromium's own line for a declared /api answer
+    broken.push(`console: ${message.text()}`);
+  });
+  page.on("response", (response) => {
+    const url = ours(response.url());
+    if (!url || response.status() < 400 || expected(url, response.status())) return;
+    broken.push(`${url.pathname} -> ${response.status()}`);
+  });
+  return page;
+}
+
+test.afterEach(() => {
+  declared.length = 0;
+  expect(broken.splice(0)).toEqual([]);
+});
 
 let adminContext: BrowserContext;
 
@@ -71,7 +121,7 @@ async function keycloakUser(token: string, username: string): Promise<{ id: stri
   return found;
 }
 
-async function moveProviderUser(token: string, username: string, groupName: string) {
+async function moveProviderUser(token: string, username: string, groupPath: string) {
   const user = await keycloakUser(token, username);
   const current = (await keycloakAdmin(token, `/users/${user.id}/groups`)) as {
     id: string;
@@ -80,9 +130,11 @@ async function moveProviderUser(token: string, username: string, groupName: stri
   for (const group of current) {
     await keycloakAdmin(token, `/users/${user.id}/groups/${group.id}`, { method: "DELETE" });
   }
-  const groups = (await keycloakAdmin(token, "/groups")) as { id: string; name: string }[];
-  const target = groups.find((group) => group.name === groupName);
-  if (!target) throw new Error(`Keycloak group ${groupName} not found`);
+  const groups = (await keycloakAdmin(token, "/groups")) as { id: string; name: string; path?: string }[];
+  const target = groups.find(
+    (group) => (group.path ?? `/${group.name}`) === groupPath || group.name === groupPath.replace(/^\//, ""),
+  );
+  if (!target) throw new Error(`Keycloak group ${groupPath} not found`);
   await keycloakAdmin(token, `/users/${user.id}/groups/${target.id}`, { method: "PUT" });
 }
 
@@ -150,6 +202,15 @@ async function providerLogin(page: Page, username: string): Promise<void> {
   await page.waitForLoadState("networkidle");
 }
 
+/** The link secret may be in the query string or the fragment (`#link=`).
+ *  Read both so this test survives the fragment change on the link branch. */
+function linkSecret(url: string): string {
+  const parsed = new URL(url);
+  const query = parsed.searchParams.get("link");
+  if (query) return query;
+  return new URLSearchParams(parsed.hash.replace(/^#/, "")).get("link") ?? "";
+}
+
 async function createCarolLink(): Promise<{ id: number; url: string }> {
   const created = await adminContext.request.post(`${ORIGIN}/api/admin/users`, {
     headers: { origin: ORIGIN },
@@ -197,14 +258,15 @@ test.afterAll(async () => {
 test("a stopped provider shows an error while password login still works", async ({
   browser,
 }) => {
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   try {
     await page.goto("/login");
     await patiently(page.getByRole("button", { name: PROVIDER_BUTTON })).toBeVisible();
     execFileSync("docker", ["stop", KEYCLOAK_CONTAINER]);
     await expect.poll(keycloakRunning, { timeout: 30_000 }).toBe(false);
 
+    declared.push({ path: "/api/auth/oidc/start", status: 503 });
     await page.getByRole("button", { name: PROVIDER_BUTTON }).click();
     const alert = page.getByRole("alert");
     await patiently(alert).toContainText("FlakeRadar could not reach the identity provider.");
@@ -228,8 +290,8 @@ test("a stopped provider shows an error while password login still works", async
 test("a first login with a matching group creates the User and returns to the linked page", async ({
   browser,
 }) => {
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   const target = "/?repo=demo%2Fshop&view=jobs";
   await page.goto(target);
   await patiently(page).toHaveURL(/\/login\?next=/);
@@ -246,8 +308,8 @@ test("a first login with a matching group creates the User and returns to the li
 });
 
 test("a group with no matching rule is refused and creates no User", async ({ browser }) => {
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   await page.goto("/login");
   await providerLogin(page, "nobody");
   await patiently(page).toHaveURL(/\/login\?provider_error=no_group_match$/);
@@ -264,9 +326,9 @@ test("a group with no matching rule is refused and creates no User", async ({ br
 
 test("a changed provider group applies on the next login", async ({ browser }) => {
   const token = await keycloakAdminToken();
-  await moveProviderUser(token, "alice", "team-b");
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  await moveProviderUser(token, "alice", "/team-b");
+  const page = await visitor(browser);
+  const context = page.context();
   await page.goto("/login");
   await providerLogin(page, "alice");
   expect((await stateOf(context)).user).toMatchObject({
@@ -279,7 +341,26 @@ test("a changed provider group applies on the next login", async ({ browser }) =
     await adminContext.request.get(`${ORIGIN}/api/admin/users?page_size=100`)
   ).json()) as { items: { username: string; provider_groups: string[] | null }[] };
   const alice = users.items.find((user) => user.username === "alice");
-  expect(alice?.provider_groups).toEqual(["team-b"]);
+  expect(alice?.provider_groups).toEqual(["/team-b"]);
+  await context.close();
+});
+
+test("a member of the nested /other/team-a group matches no /team-a rule", async ({
+  browser,
+}) => {
+  const page = await visitor(browser);
+  const context = page.context();
+  await page.goto("/login");
+  await providerLogin(page, "nested");
+  await patiently(page).toHaveURL(/\/login\?provider_error=no_group_match$/);
+  await expect(page.getByRole("alert")).toContainText(
+    "None of your groups grants access to FlakeRadar. Ask an admin to add your group to the Group mapping.",
+  );
+  expect((await stateOf(context)).user).toBeNull();
+  const users = (await (
+    await adminContext.request.get(`${ORIGIN}/api/admin/users?page_size=100`)
+  ).json()) as { items: { username: string }[] };
+  expect(users.items.map((user) => user.username)).not.toContain("nested");
   await context.close();
 });
 
@@ -287,10 +368,10 @@ test("a single-use link to a present User converts that User and keeps the secre
   browser,
 }) => {
   const { id, url } = await createCarolLink();
-  const secret = new URL(url).searchParams.get("link") ?? "";
+  const secret = linkSecret(url);
   expect(secret).not.toBe("");
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   const requests: string[] = [];
   page.on("request", (request) => requests.push(request.url()));
   await page.goto(url);
@@ -321,8 +402,8 @@ test("a single-use link to a present User converts that User and keeps the secre
 test("a federated User logs out with the provider note and signs in again through the provider", async ({
   browser,
 }) => {
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   await page.goto("/login");
   await providerLogin(page, "alice");
   await patiently(page.getByRole("button", { name: "alice", exact: true })).toBeVisible();
@@ -344,8 +425,8 @@ test("a federated User logs out with the provider note and signs in again throug
 });
 
 test("a callback with a wrong issuer is refused", async ({ browser }) => {
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   await page.route(/login-actions\/authenticate/, async (route) => {
     const response = await route.fetch({ maxRedirects: 0 });
     const headers = { ...response.headers() };
@@ -380,8 +461,8 @@ test("a callback with a wrong issuer is refused", async ({ browser }) => {
 test("a person disabled at the provider cannot sign in", async ({ browser }) => {
   const token = await keycloakAdminToken();
   await setProviderUserEnabled(token, "alice", false);
-  const context = await browser.newContext({ baseURL: ORIGIN });
-  const page = await context.newPage();
+  const page = await visitor(browser);
+  const context = page.context();
   try {
     await page.goto("/login");
     await page.getByRole("button", { name: PROVIDER_BUTTON }).click();
