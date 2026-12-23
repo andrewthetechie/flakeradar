@@ -1536,6 +1536,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await expect(named).toContainText(
       "If this User has a password, the password and two-factor codes stop working.",
     );
+    await expect(named).not.toContainText("Group mapping");
     const providerButton = page.getByRole("button", { name: "Sign in with Keycloak" });
     await expect(providerButton).toBeFocused();
     // While the valid link is open, the password form sits behind its toggle.
@@ -1869,10 +1870,15 @@ test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
     ]);
     await page.goto("/admin/group-mappings");
     await expect(page.getByRole("heading", { name: "Group mapping" })).toBeVisible();
-    await expect(page.getByText("Group mappings")).toHaveAttribute("aria-current", "page");
+    await expect(
+      page.getByRole("navigation", { name: "Admin pages" }).getByText("Group mapping"),
+    ).toHaveAttribute("aria-current", "page");
     await expect(page.getByRole("row").filter({ hasText: "team-a" })).toBeVisible();
     await expect(page.getByRole("row").filter({ hasText: "team-b" })).toContainText("acme/web");
     await expect(page.getByRole("link", { name: "Users" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+    await expect(page.getByText("Unsaved changes")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
     await shot(page, "21-group-mapping-rules");
 
     // Add a rule: the group name, a non-admin Repo list and Save rule.
@@ -1905,32 +1911,34 @@ test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
     rules = rules.filter((rule) => rule.group !== "team-b");
     await expect.poll(() => previewBodies.length).toBeGreaterThan(0);
     expect(previewBodies.at(-1)).toEqual({ rules });
+    await expect(page.getByText("Unsaved changes")).toBeVisible();
     await expect(page.getByText("2 Users gain access.")).toBeVisible();
-    await expect(page.getByText("1 Users lose access completely.")).toBeVisible();
+    await expect(page.getByText("1 User loses access completely.")).toBeVisible();
     await expect(page.getByText("3 Users get less or different access.")).toBeVisible();
     await expect(
-      page.getByText("1 Users have unknown groups and keep their access until their next login."),
+      page.getByText(
+        "1 User has not signed in through the provider since groups were set up, or it sent none. They keep their access until their next login.",
+      ),
     ).toBeVisible();
     await expect(
       page.getByText("Users with unknown groups keep their access until their next login."),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("After this save, 1 admin can sign in: 0 local, 1 through the provider."),
     ).toBeVisible();
     await shot(page, "22-group-mapping-preview");
 
     await page.getByRole("button", { name: "Save", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Save Group mapping" });
-    await expect(dialog).toContainText(
-      "After this save, 1 admins can sign in: 0 local, 1 through the provider.",
-    );
-    await expect(dialog).toContainText(
-      "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
-    );
-    await expect(dialog).toContainText(
-      "1 admins have unknown groups and cannot sign in until the provider sends groups.",
-    );
-    await expect(dialog).toContainText("1 Users must sign in again; their MCP connections end.");
-    await expect(dialog).toContainText(
+    const dialogLines = await dialog.locator("p").allTextContents();
+    expect(dialogLines).toEqual([
       "This save ends your own session and MCP connections. You must sign in again through the provider.",
-    );
+      "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
+      "1 admin has unknown groups and cannot sign in until the provider sends groups.",
+      "1 User must sign in again; their MCP connections end.",
+      "After this save, 1 admin can sign in: 0 local, 1 through the provider.",
+    ]);
+    expect(await dialog.locator("p").first().getAttribute("class")).toContain("border-critical/60");
     await shot(page, "23-group-mapping-confirm");
     await dialog.getByRole("button", { name: "Save changes" }).click();
     await expect.poll(() => saveBodies.length).toBe(1);
@@ -1948,8 +1956,9 @@ test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
     await expect(saved).toContainText("5 Users lose access completely.");
     await expect(saved).toContainText("6 Users get less or different access.");
     await expect(saved).toContainText(
-      "7 Users have unknown groups and keep their access until their next login.",
+      "7 Users have not signed in through the provider since groups were set up, or it sent none. They keep their access until their next login.",
     );
+    await expect(page.getByText("Unsaved changes")).toHaveCount(0);
     await shot(page, "24-group-mapping-saved");
     mocks.assertNoUnmocked();
   });
@@ -1989,7 +1998,7 @@ test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
     await page.setViewportSize({ width: 375, height: 720 });
     await page.goto("/admin/group-mappings");
     await expect(page.getByRole("heading", { name: "Group mapping" })).toBeVisible();
-    await expect(page.getByText("1 Users gain access.")).toBeVisible();
+    await expect(page.getByText("1 User gains access.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Add rule" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
     const overflow = await page.evaluate(

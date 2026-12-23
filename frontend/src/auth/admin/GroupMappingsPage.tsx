@@ -9,12 +9,14 @@ import { AdminNav } from "./AdminNav";
 import { AccessPill, AdminError, AdminSection } from "./pieces";
 import { scopeSentence } from "./scopeSentence";
 import {
+  adminCountLine,
   confirmationLines,
   countLines,
   GROUP_HELP,
   GROUP_MAPPING_INTRO,
   groupProblem,
   rulesAreValid,
+  sameRules,
 } from "./groupMapping";
 import {
   fetchGroupMappings,
@@ -106,8 +108,19 @@ export function GroupMappingsPage() {
     };
   }, [loaded, valid, rules, rulesKey, previewRound]);
 
+  const dirty = loaded && !sameRules(rules, baseRules);
   const matchedPreview = valid && previewFor === rulesKey ? preview : null;
-  const saveDisabled = matchedPreview === null || matchedPreview.admins_after === 0;
+  const saveDisabled = matchedPreview === null || matchedPreview.admins_after === 0 || !dirty;
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   const previewAgain = () => {
     setPageError(null);
@@ -162,6 +175,11 @@ export function GroupMappingsPage() {
       <h1 className="mb-3 text-lg font-semibold tracking-tight">Group mapping</h1>
       <AdminNav current="/admin/group-mappings" />
       <AdminError message={loadError ?? pageError} />
+      {dirty && (
+        <p role="status" className="mb-3 text-xs text-signal">
+          Unsaved changes
+        </p>
+      )}
       {saved && (
         <div
           role="status"
@@ -291,9 +309,7 @@ export function GroupMappingsPage() {
                         <li key={line}>{line}</li>
                       ))}
                     </ul>
-                    <p className="mt-1 text-xs text-muted">
-                      Users with unknown groups keep their access until their next login.
-                    </p>
+                    <p className="mt-2 text-text-2">{adminCountLine(preview)}</p>
                     {preview.admins_after === 0 && (
                       <p
                         role="alert"
@@ -336,7 +352,16 @@ export function GroupMappingsPage() {
           body={
             <div className="flex flex-col gap-2">
               {confirmationLines(confirming).map((line) => (
-                <p key={line}>{line}</p>
+                <p
+                  key={line.text}
+                  className={
+                    line.warning
+                      ? "rounded-md border border-critical/60 bg-critical/10 px-3 py-2 text-[13px]"
+                      : undefined
+                  }
+                >
+                  {line.text}
+                </p>
               ))}
             </div>
           }

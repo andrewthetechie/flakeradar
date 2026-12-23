@@ -3,7 +3,7 @@
 // behaves with middle-click like any other link.
 const TABS = [
   { path: "/admin/users", label: "Users" },
-  { path: "/admin/group-mappings", label: "Group mappings" },
+  { path: "/admin/group-mappings", label: "Group mapping" },
   { path: "/admin/tokens", label: "API tokens" },
   { path: "/admin/repos", label: "Repos" },
   { path: "/admin/audit", label: "Audit log" },

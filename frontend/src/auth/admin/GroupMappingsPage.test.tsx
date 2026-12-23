@@ -101,6 +101,15 @@ function stubMappingFetch(
 
 const saveDialog = () => screen.getByRole("dialog", { name: "Save Group mapping" });
 
+const unsaved = () => screen.queryByText("Unsaved changes");
+
+async function editRuleGroup(user: ReturnType<typeof userEvent.setup>, to: string) {
+  await user.click(screen.getByRole("button", { name: "Edit rule for team-a" }));
+  const dialog = screen.getByRole("dialog", { name: "Edit rule for team-a" });
+  fireEvent.change(within(dialog).getByLabelText("Group"), { target: { value: to } });
+  await user.click(within(dialog).getByRole("button", { name: "Save rule" }));
+}
+
 describe("GroupMappingsPage loading and empty state", () => {
   it("explains what a Group mapping does when there are no rules, and previews them", async () => {
     const server = stubMappingFetch({
@@ -113,18 +122,26 @@ describe("GroupMappingsPage loading and empty state", () => {
     render(<GroupMappingsPage />);
     expect(await screen.findByText(/turns a group from the identity provider/)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Group mapping" })).toBeInTheDocument();
-    expect(screen.getByText("Group mappings")).toHaveAttribute("aria-current", "page");
+    expect(
+      within(screen.getByRole("navigation", { name: "Admin pages" })).getByText("Group mapping"),
+    ).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText("2 Users gain access.")).toBeInTheDocument();
-    expect(screen.getByText("1 Users lose access completely.")).toBeInTheDocument();
+    expect(screen.getByText("1 User loses access completely.")).toBeInTheDocument();
     expect(screen.getByText("3 Users get less or different access.")).toBeInTheDocument();
     expect(
-      screen.getByText("4 Users have unknown groups and keep their access until their next login."),
+      screen.getByText(
+        "4 Users have not signed in through the provider since groups were set up, or it sent none. They keep their access until their next login.",
+      ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Users with unknown groups keep their access until their next login."),
+      screen.queryByText("Users with unknown groups keep their access until their next login."),
+    ).toBeNull();
+    expect(
+      screen.getByText("After this save, 2 admins can sign in: 1 local, 1 through the provider."),
     ).toBeInTheDocument();
     expect(server.previewCalls).toBe(1);
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(unsaved()).toBeNull();
   });
 
   it("shows a load error from the server detail and from an unreachable server", async () => {
@@ -318,7 +335,11 @@ describe("GroupMappingsPage preview", () => {
     });
     render(<GroupMappingsPage />);
     expect(await screen.findByText("2 Users gain access.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(unsaved()).toBeNull();
+    await editRuleGroup(user, "team-changed");
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
     const before = server.previewCalls;
 
     previewReply = () => jsonResponse(422, { detail: "bad repo" });
@@ -332,7 +353,7 @@ describe("GroupMappingsPage preview", () => {
     const pending = new Promise<Response>((resolve) => (release = resolve));
     previewReply = () => pending;
     await user.click(screen.getByRole("button", { name: "Preview again" }));
-    expect(screen.getByRole("status")).toHaveTextContent("Checking what these rules do…");
+    expect(screen.getByText("Checking what these rules do…")).toBeInTheDocument();
     release(jsonResponse(200, aPreview({ gain: 9 })));
     expect(await screen.findByText("9 Users gain access.")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
@@ -409,42 +430,44 @@ describe("GroupMappingsPage saving", () => {
       save: () => jsonResponse(200, saved),
     });
     render(<GroupMappingsPage />);
-    expect(await screen.findByText("1 Users gain access.")).toBeInTheDocument();
+    expect(await screen.findByText("1 User gains access.")).toBeInTheDocument();
+    await editRuleGroup(user, "team-a2");
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(within(saveDialog()).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(server.saveCalls).toBe(0);
     await user.click(screen.getByRole("button", { name: "Save" }));
     const dialog = saveDialog();
-    expect(dialog).toHaveTextContent(
-      "After this save, 1 admins can sign in: 0 local, 1 through the provider.",
-    );
-    expect(dialog).toHaveTextContent(
-      "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
-    );
-    expect(dialog).toHaveTextContent(
-      "2 admins have unknown groups and cannot sign in until the provider sends groups.",
-    );
-    expect(dialog).toHaveTextContent("2 Users must sign in again; their MCP connections end.");
-    expect(dialog).toHaveTextContent(
+    const lines = Array.from(dialog.querySelectorAll("p"));
+    expect(lines.map((line) => line.textContent)).toEqual([
       "This save ends your own session and MCP connections. You must sign in again through the provider.",
-    );
+      "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
+      "2 admins have unknown groups and cannot sign in until the provider sends groups.",
+      "2 Users must sign in again; their MCP connections end.",
+      "After this save, 1 admin can sign in: 0 local, 1 through the provider.",
+    ]);
+    expect(lines[0]!.className).toContain("border-critical/60");
+    expect(lines[1]!.className).toContain("border-critical/60");
+    expect(lines[4]!.className).not.toContain("border-critical/60");
     await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
     await vi.waitFor(() => expect(server.saveCalls).toBe(1));
     expect(server.saveBodies[0]).toEqual({
-      rules: initial,
+      rules: [aRule({ group: "team-a2" })],
       expected: confirmed,
       expected_before: initial,
     });
-    expect(await screen.findByRole("status")).toHaveTextContent("Group mapping saved.");
-    expect(screen.getByRole("status")).toHaveTextContent("5 Users gain access.");
-    expect(screen.getByRole("status")).toHaveTextContent("6 Users lose access completely.");
-    expect(screen.getByRole("status")).toHaveTextContent("7 Users get less or different access.");
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "8 Users have unknown groups and keep their access until their next login.",
+    const savedPanel = (await screen.findByText("Group mapping saved.")).parentElement!;
+    expect(savedPanel).toHaveTextContent("5 Users gain access.");
+    expect(savedPanel).toHaveTextContent("6 Users lose access completely.");
+    expect(savedPanel).toHaveTextContent("7 Users get less or different access.");
+    expect(savedPanel).toHaveTextContent(
+      "8 Users have not signed in through the provider since groups were set up, or it sent none. They keep their access until their next login.",
     );
     expect(await screen.findByText("team-b")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(unsaved()).toBeNull();
   });
 
   it("disables Save and shows the no-admin warning on the page and in the dialog words", async () => {
@@ -459,11 +482,18 @@ describe("GroupMappingsPage saving", () => {
       "This save leaves no admin who can sign in. Add an admin rule or a local admin first.",
     );
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(
+      screen.getByText("After this save, 0 admins can sign in: 0 local, 0 through the provider."),
+    ).toBeInTheDocument();
+    await editRuleGroup(user, "team-changed");
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     // The dialog body carries the same sentence for the helper that renders it.
     const { confirmationLines } = await import("./groupMapping");
-    expect(confirmationLines(aPreview({ admins_local: 0, admins_after: 0 }))).toContain(
-      "This save leaves no admin who can sign in. Add an admin rule or a local admin first.",
-    );
+    expect(confirmationLines(aPreview({ admins_local: 0, admins_after: 0 }))).toContainEqual({
+      text: "This save leaves no admin who can sign in. Add an admin rule or a local admin first.",
+      warning: true,
+    });
     // No dialog can be opened while Save is disabled.
     expect(screen.queryByRole("dialog")).toBeNull();
     await user.tab();
@@ -472,6 +502,7 @@ describe("GroupMappingsPage saving", () => {
   it("shows a 409 detail, reloads the starting rules and previews again before the next save", async () => {
     const user = userEvent.setup();
     const initial = [aRule()];
+    const ourRules = [aRule({ group: "team-ours" })];
     const otherAdminRules = [aRule({ group: "team-b", all_repos: true })];
     const firstPreview = aPreview({ gain: 1 });
     const secondPreview = aPreview({ gain: 2 });
@@ -496,7 +527,7 @@ describe("GroupMappingsPage saving", () => {
             detail: "The Group mapping changed since the preview. Preview again.",
           });
         return jsonResponse(200, {
-          rules: initial,
+          rules: ourRules,
           gain: 2,
           lose: 0,
           change: 0,
@@ -505,7 +536,9 @@ describe("GroupMappingsPage saving", () => {
       },
     });
     render(<GroupMappingsPage />);
-    expect(await screen.findByText("1 Users gain access.")).toBeInTheDocument();
+    expect(await screen.findByText("1 User gains access.")).toBeInTheDocument();
+    await editRuleGroup(user, "team-ours");
+    expect(await screen.findByText("2 Users gain access.")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(within(saveDialog()).getByRole("button", { name: "Save changes" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -513,17 +546,23 @@ describe("GroupMappingsPage saving", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(server.listCalls).toBe(2);
-    expect(await screen.findByText("2 Users gain access.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    expect(server.saveBodies[0]).toEqual({
+      rules: ourRules,
+      expected: secondPreview,
+      expected_before: initial,
+    });
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(within(saveDialog()).getByRole("button", { name: "Save changes" }));
     await vi.waitFor(() => expect(server.saveCalls).toBe(2));
     expect(server.saveBodies[1]).toEqual({
-      rules: initial,
+      rules: ourRules,
       expected: secondPreview,
       expected_before: otherAdminRules,
     });
-    expect(await screen.findByRole("status")).toHaveTextContent("2 Users gain access.");
+    expect(screen.getByText("Group mapping saved.").parentElement).toHaveTextContent(
+      "2 Users gain access.",
+    );
   });
 
   it("still previews again when the rule list cannot be reloaded after a 409", async () => {
@@ -539,7 +578,9 @@ describe("GroupMappingsPage saving", () => {
         jsonResponse(409, { detail: "The Users changed since the preview. Preview again." }),
     });
     render(<GroupMappingsPage />);
-    expect(await screen.findByText("0 Users gain access.")).toBeInTheDocument();
+    expect(await screen.findByText("This changes nobody's access.")).toBeInTheDocument();
+    await editRuleGroup(user, "team-changed");
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
     const before = server.previewCalls;
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(within(saveDialog()).getByRole("button", { name: "Save changes" }));
@@ -557,7 +598,9 @@ describe("GroupMappingsPage saving", () => {
       save: () => jsonResponse(422, { detail: "repo must look like 'owner/name'" }),
     });
     render(<GroupMappingsPage />);
-    expect(await screen.findByText("0 Users gain access.")).toBeInTheDocument();
+    expect(await screen.findByText("This changes nobody's access.")).toBeInTheDocument();
+    await editRuleGroup(user, "team-changed");
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
     const before = server.previewCalls;
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(within(saveDialog()).getByRole("button", { name: "Save changes" }));
@@ -577,10 +620,43 @@ describe("GroupMappingsPage saving", () => {
       save: () => Promise.reject(new Error("offline")),
     });
     render(<GroupMappingsPage />);
-    expect(await screen.findByText("0 Users gain access.")).toBeInTheDocument();
+    expect(await screen.findByText("This changes nobody's access.")).toBeInTheDocument();
+    await editRuleGroup(user, "team-changed");
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(within(saveDialog()).getByRole("button", { name: "Save changes" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("marks unsaved changes, disables Save, and asks before leaving the page", async () => {
+    const user = userEvent.setup();
+    stubMappingFetch({
+      list: () => jsonResponse(200, { rules: [aRule()] }),
+    });
+    render(<GroupMappingsPage />);
+    expect(await screen.findByText("This changes nobody's access.")).toBeInTheDocument();
+    const clean = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(clean);
+    expect(clean.defaultPrevented).toBe(false);
+    expect(unsaved()).toBeNull();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    await editRuleGroup(user, "team-changed");
+    expect(await screen.findByText("Unsaved changes")).toBeInTheDocument();
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    const dirty = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(dirty);
+    expect(dirty.defaultPrevented).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Edit rule for team-changed" }));
+    const back = screen.getByRole("dialog", { name: "Edit rule for team-changed" });
+    fireEvent.change(within(back).getByLabelText("Group"), { target: { value: "team-a" } });
+    await user.click(within(back).getByRole("button", { name: "Save rule" }));
+    await vi.waitFor(() => expect(unsaved()).toBeNull());
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    const cleanAgain = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(cleanAgain);
+    expect(cleanAgain.defaultPrevented).toBe(false);
   });
 });
