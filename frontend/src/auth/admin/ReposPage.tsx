@@ -103,7 +103,9 @@ export function ReposPage() {
                         <span className="font-mono [overflow-wrap:anywhere]">
                           {breakable(repo.name)}
                         </span>
-                        {assignment && <AssignmentSummary assignment={assignment} />}
+                        {assignment && (
+                          <AssignmentSummary assignment={assignment} trackers={trackers} />
+                        )}
                       </div>
                       <div className="flex flex-wrap gap-1">
                         {assignment && (
@@ -197,8 +199,17 @@ export function ReposPage() {
 
 /** The current choice, effective Tracker and effective Destination of one
  *  Repo, plus the notice when a plugin Tracker resolves to no Destination. */
-function AssignmentSummary({ assignment }: { assignment: RepoAssignment }) {
+function AssignmentSummary({
+  assignment,
+  trackers,
+}: {
+  assignment: RepoAssignment;
+  trackers: TrackerInfo[];
+}) {
   const noTracker = assignment.effective_tracker_name == null;
+  const effectiveTracker = trackers.find(
+    (tracker) => tracker.id === assignment.effective_tracker_id,
+  );
   const pluginNeedsDestination =
     assignment.effective_tracker_kind === "plugin" && assignment.effective_destination == null;
   const choice = assignment.use_default_tracker
@@ -216,6 +227,7 @@ function AssignmentSummary({ assignment }: { assignment: RepoAssignment }) {
             <dt>Tracker in use</dt>
             <dd>
               {`${assignment.effective_tracker_name} (${trackerKindLabel(assignment.effective_tracker_kind)})`}
+              {effectiveTracker != null && !effectiveTracker.enabled ? " — disabled" : ""}
             </dd>
           </>
         )}

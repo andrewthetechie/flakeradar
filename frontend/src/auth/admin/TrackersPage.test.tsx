@@ -187,19 +187,33 @@ describe("TrackersPage", () => {
     expect(first).toHaveTextContent("4");
     expect(first).toHaveTextContent("stored");
     expect(first).toHaveTextContent("Jul 21");
-    expect(within(first).getByRole("button", { name: "Replace credential" })).toBeInTheDocument();
-    expect(within(first).getByRole("button", { name: "Disable" })).toBeInTheDocument();
+    expect(within(first).getByRole("button", { name: "Edit github.com" })).toBeInTheDocument();
+    expect(
+      within(first).getByRole("button", { name: "Replace credential for github.com" }),
+    ).toBeInTheDocument();
+    expect(
+      within(first).getByRole("button", { name: "Test connection to github.com" }),
+    ).toBeInTheDocument();
+    expect(within(first).getByRole("button", { name: "Disable github.com" })).toBeInTheDocument();
+    expect(within(first).getByRole("button", { name: "Delete github.com" })).toBeInTheDocument();
 
     const old = rowOf("old GitLab");
     expect(old).toHaveTextContent("disabled");
     expect(old).toHaveTextContent("No credential is stored.");
     expect(old).toHaveTextContent("Last error: HTTP 401 Unauthorized");
-    expect(within(old).getByRole("button", { name: "Set credential" })).toBeInTheDocument();
-    expect(within(old).getByRole("button", { name: "Enable" })).toBeInTheDocument();
+    expect(within(old).getByRole("button", { name: "Edit old GitLab" })).toBeInTheDocument();
+    expect(
+      within(old).getByRole("button", { name: "Set credential for old GitLab" }),
+    ).toBeInTheDocument();
+    expect(
+      within(old).getByRole("button", { name: "Test connection to old GitLab" }),
+    ).toBeInTheDocument();
+    expect(within(old).getByRole("button", { name: "Enable old GitLab" })).toBeInTheDocument();
+    expect(within(old).getByRole("button", { name: "Delete old GitLab" })).toBeInTheDocument();
 
     const broken = rowOf("broken");
     expect(broken).toHaveTextContent(
-      "The stored credential cannot be decrypted. Enter a new credential to restore this Tracker.",
+      "The stored credential cannot be decrypted. Set the key that sealed it, or enter a new credential.",
     );
     expect(broken).not.toHaveTextContent("Last error:");
   });
@@ -273,6 +287,27 @@ describe("TrackersPage", () => {
     );
     render(<TrackersPage />);
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+  });
+
+  it("starts a new Tracker off as default before the list has loaded", async () => {
+    const user = userEvent.setup();
+    let resolveFetch!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      ),
+    );
+    render(<TrackersPage />);
+    await user.click(screen.getByRole("button", { name: "Create Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Create Tracker" });
+    expect(within(dialog).getByLabelText("Default Tracker")).not.toBeChecked();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    resolveFetch(jsonResponse(200, { items: [], total: 0 }));
+    expect(await screen.findByText(/No Trackers yet/)).toBeInTheDocument();
   });
 
   it("starts a new Tracker off as default when another Tracker is already default", async () => {
@@ -365,7 +400,7 @@ describe("TrackersPage", () => {
     const server = fakeServer([aTracker({ default_destination: "acme/triage", is_default: true })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
+    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit github.com" }));
     const dialog = screen.getByRole("dialog", { name: "Edit github.com" });
     const save = within(dialog).getByRole("button", { name: "Save" });
     expect(save).toBeDisabled();
@@ -401,7 +436,7 @@ describe("TrackersPage", () => {
     const server = fakeServer([aTracker({ link_count: 2 })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
+    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit github.com" }));
     const dialog = screen.getByRole("dialog", { name: "Edit github.com" });
     expect(
       within(dialog).getByText(
@@ -420,6 +455,9 @@ describe("TrackersPage", () => {
     expect(
       within(dialog).getByLabelText(/Change the address while 2 live Issue links/),
     ).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(
+      "Existing links are checked on the new address next; ones not found there are cleared.",
+    );
     await user.click(within(dialog).getByLabelText(/Change the address while 2 live Issue links/));
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
     await vi.waitFor(() =>
@@ -437,7 +475,7 @@ describe("TrackersPage", () => {
     fakeServer([aTracker({ link_count: 1 })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
+    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit github.com" }));
     const dialog = screen.getByRole("dialog", { name: "Edit github.com" });
     await user.clear(within(dialog).getByLabelText("Address"));
     await user.type(within(dialog).getByLabelText("Address"), "https://github.example");
@@ -461,7 +499,7 @@ describe("TrackersPage", () => {
     );
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
+    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit github.com" }));
     const dialog = screen.getByRole("dialog", { name: "Edit github.com" });
     expect(
       within(dialog).queryByText(
@@ -475,7 +513,7 @@ describe("TrackersPage", () => {
     expect(server.calls.filter((c) => c.init?.method === "PATCH")).toHaveLength(1);
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
+    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit github.com" }));
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -500,12 +538,17 @@ describe("TrackersPage", () => {
     const server = fakeServer([aTracker({ has_credential: false, credential_state: "none" })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Set credential" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Set credential for github.com" }),
+    );
     let dialog = screen.getByRole("dialog", { name: "Set credential for github.com" });
     let input = within(dialog).getByLabelText("Credential");
     expect(input).toHaveValue("");
     expect(input).toHaveAttribute("type", "password");
     expect(input).toHaveAttribute("autocomplete", "new-password");
+    expect(input).toHaveAttribute("data-lpignore", "true");
+    expect(input).toHaveAttribute("data-1p-ignore", "true");
+    expect(input).toHaveAttribute("data-bwignore", "true");
     expect(within(dialog).getByRole("button", { name: "Save credential" })).toBeDisabled();
     await user.type(input, "ghp_secret_value");
     await user.click(within(dialog).getByRole("button", { name: "Save credential" }));
@@ -519,11 +562,15 @@ describe("TrackersPage", () => {
     expect(document.body.textContent).not.toContain("ghp_secret_value");
     expect(window.location.href).not.toContain("ghp_secret_value");
     expect(
-      within(rowOf("github.com")).getByRole("button", { name: "Replace credential" }),
+      within(rowOf("github.com")).getByRole("button", {
+        name: "Replace credential for github.com",
+      }),
     ).toBeInTheDocument();
 
     await user.click(
-      within(rowOf("github.com")).getByRole("button", { name: "Replace credential" }),
+      within(rowOf("github.com")).getByRole("button", {
+        name: "Replace credential for github.com",
+      }),
     );
     dialog = screen.getByRole("dialog", { name: "Replace credential for github.com" });
     input = within(dialog).getByLabelText("Credential");
@@ -548,7 +595,9 @@ describe("TrackersPage", () => {
     );
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Set credential" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Set credential for github.com" }),
+    );
     const dialog = screen.getByRole("dialog", { name: "Set credential for github.com" });
     await user.type(within(dialog).getByLabelText("Credential"), "token");
     await user.click(within(dialog).getByRole("button", { name: "Save credential" }));
@@ -572,16 +621,22 @@ describe("TrackersPage", () => {
     });
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Test connection" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Test connection to github.com" }),
+    );
     expect(await screen.findByRole("status")).toHaveTextContent(
       "github.com: Test connection passed — Signed in as ada",
     );
     expect(server.calls.filter((c) => c.url === "/api/admin/trackers/1/test")).toHaveLength(1);
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Test connection" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Test connection to github.com" }),
+    );
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "github.com: Test connection failed — 401 Bad credentials",
     );
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Test connection" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Test connection to github.com" }),
+    );
     await vi.waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(
         "the stored credential cannot be decrypted",
@@ -599,7 +654,9 @@ describe("TrackersPage", () => {
     });
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Disable" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Disable github.com" }),
+    );
     expect(await screen.findByRole("alert")).toHaveTextContent("cannot disable the last Tracker");
     expect(server.calls.some((c) => c.url === "/api/admin/trackers/1/disable")).toBe(true);
     cleanup();
@@ -607,9 +664,13 @@ describe("TrackersPage", () => {
     fakeServer([aTracker()]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Disable" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Disable github.com" }),
+    );
     await vi.waitFor(() => expect(rowOf("github.com")).toHaveTextContent("disabled"));
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Enable" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Enable github.com" }),
+    );
     await vi.waitFor(() => expect(rowOf("github.com")).toHaveTextContent("enabled"));
   });
 
@@ -618,12 +679,21 @@ describe("TrackersPage", () => {
     const server = fakeServer([aTracker({ link_count: 3, assigned_repos: 2 })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Delete" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Delete github.com" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "Delete github.com" });
     expect(dialog).toHaveTextContent("3 live Issue links");
     expect(dialog).toHaveTextContent("2 assigned Repos");
+    expect(dialog).toHaveTextContent("This is the default Tracker.");
+    expect(dialog).toHaveTextContent(
+      "Every Repo that uses the default (those with no choice of their own) has no Tracker after the delete and files nothing until you choose another default.",
+    );
     expect(dialog).toHaveTextContent("This cannot be undone");
-    await user.click(within(dialog).getByRole("button", { name: "Delete Tracker" }));
+    const confirm = within(dialog).getByRole("button", { name: "Delete Tracker" });
+    expect(confirm).toBeDisabled();
+    await user.type(within(dialog).getByLabelText("Type github.com to confirm"), "github.com");
+    await user.click(confirm);
     await vi.waitFor(() =>
       expect(server.calls.some((c) => c.init?.method === "DELETE")).toBe(true),
     );
@@ -635,20 +705,28 @@ describe("TrackersPage", () => {
 
   it("uses singular counts and shows a delete refusal", async () => {
     const user = userEvent.setup();
-    fakeServer([aTracker({ link_count: 1, assigned_repos: 1 })], [], (method, _url, path) => {
-      if (method === "DELETE" && path === "/api/admin/trackers/1") {
-        return jsonResponse(409, {
-          detail: "Tracker has 1 live links and 1 assigned Repos; pass confirm=true to delete it",
-        });
-      }
-      return undefined;
-    });
+    fakeServer(
+      [aTracker({ link_count: 1, assigned_repos: 1, is_default: false })],
+      [],
+      (method, _url, path) => {
+        if (method === "DELETE" && path === "/api/admin/trackers/1") {
+          return jsonResponse(409, {
+            detail: "Tracker has 1 live links and 1 assigned Repos; pass confirm=true to delete it",
+          });
+        }
+        return undefined;
+      },
+    );
     render(<TrackersPage />);
     await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Delete" }));
+    await user.click(
+      within(rowOf("github.com")).getByRole("button", { name: "Delete github.com" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "Delete github.com" });
     expect(dialog).toHaveTextContent("1 live Issue link");
     expect(dialog).toHaveTextContent("1 assigned Repo");
+    expect(dialog).not.toHaveTextContent("This is the default Tracker.");
+    await user.type(within(dialog).getByLabelText("Type github.com to confirm"), "github.com");
     await user.click(within(dialog).getByRole("button", { name: "Delete Tracker" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("pass confirm=true");
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));

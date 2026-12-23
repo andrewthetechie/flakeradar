@@ -171,7 +171,7 @@ export function TrackersPage() {
       {creating && (
         <TrackerFormDialog
           label="Create Tracker"
-          hasDefault={hasDefault}
+          hasDefault={trackers == null || hasDefault}
           onClose={() => setCreating(false)}
           onSaved={async () => {
             setCreating(false);
@@ -226,10 +226,18 @@ export function TrackersPage() {
                 {deleting.assigned_repos === 1 ? "" : "s"} lose this Tracker and file nothing until
                 assigned another.
               </p>
+              {deleting.is_default && (
+                <p className="mt-2">
+                  This is the default Tracker. Every Repo that uses the default (those with no
+                  choice of their own) has no Tracker after the delete and files nothing until you
+                  choose another default.
+                </p>
+              )}
               <p className="mt-2">This cannot be undone.</p>
             </>
           }
           confirmText="Delete Tracker"
+          typeToConfirm={deleting.name}
           busy={confirmDelete.busy}
           error={confirmDelete.error}
           onClose={() => setDeleting(null)}
@@ -323,8 +331,8 @@ function TrackerRow({
           )}
           {unreadable && (
             <p className="mt-2 rounded-md border border-critical/60 bg-critical/10 px-2.5 py-1.5 text-xs">
-              The stored credential cannot be decrypted. Enter a new credential to restore this
-              Tracker.
+              The stored credential cannot be decrypted. Set the key that sealed it, or enter a new
+              credential.
             </p>
           )}
           {tracker.last_error != null && !unreadable && (
@@ -334,19 +342,46 @@ function TrackerRow({
           )}
         </div>
         <div className="flex flex-wrap gap-1">
-          <button type="button" className="btn" onClick={onEdit}>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`Edit ${tracker.name}`}
+            onClick={onEdit}
+          >
             Edit
           </button>
-          <button type="button" className="btn" onClick={onCredential}>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`${tracker.has_credential ? "Replace" : "Set"} credential for ${tracker.name}`}
+            onClick={onCredential}
+          >
             {tracker.has_credential ? "Replace credential" : "Set credential"}
           </button>
-          <button type="button" className="btn" onClick={onTest} disabled={busy}>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`Test connection to ${tracker.name}`}
+            onClick={onTest}
+            disabled={busy}
+          >
             {testing ? "Testing…" : "Test connection"}
           </button>
-          <button type="button" className="btn" onClick={onToggleEnabled} disabled={busy}>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`${tracker.enabled ? "Disable" : "Enable"} ${tracker.name}`}
+            onClick={onToggleEnabled}
+            disabled={busy}
+          >
             {tracker.enabled ? "Disable" : "Enable"}
           </button>
-          <button type="button" className="btn border-critical/60 text-critical" onClick={onDelete}>
+          <button
+            type="button"
+            className="btn border-critical/60 text-critical"
+            aria-label={`Delete ${tracker.name}`}
+            onClick={onDelete}
+          >
             Delete
           </button>
         </div>
@@ -642,7 +677,8 @@ function TrackerFormDialog({
             <span>
               Change the address while {tracker.link_count} live Issue link
               {tracker.link_count === 1 ? "" : "s"} still point at the old address. The links are
-              kept.
+              kept. Existing links are checked on the new address next; ones not found there are
+              cleared.
             </span>
           </label>
         )}
@@ -715,6 +751,8 @@ function CredentialDialog({
               autoComplete="new-password"
               spellCheck={false}
               data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
               aria-describedby="tracker-credential-hint"
               onChange={(e) => setCredential(e.target.value)}
             />

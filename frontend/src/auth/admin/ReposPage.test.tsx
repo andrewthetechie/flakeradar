@@ -145,7 +145,13 @@ describe("ReposPage", () => {
         is_default: false,
         default_destination: null,
       }),
-      aTracker({ id: 3, name: "team GitLab", kind: "gitlab", is_default: false }),
+      aTracker({
+        id: 3,
+        name: "team GitLab",
+        kind: "gitlab",
+        is_default: false,
+        enabled: false,
+      }),
     ];
     stubBackend({
       repos: [
@@ -235,6 +241,7 @@ describe("ReposPage", () => {
 
     const overrideRow = screen.getAllByText("acme/override")[0]!.closest("li")!;
     expect(overrideRow).toHaveTextContent("Named Tracker: team GitLab");
+    expect(overrideRow).toHaveTextContent("team GitLab (GitLab) — disabled");
     expect(overrideRow).toHaveTextContent("group/triage");
 
     const missingRow = screen.getAllByText("acme/missing")[0]!.closest("li")!;

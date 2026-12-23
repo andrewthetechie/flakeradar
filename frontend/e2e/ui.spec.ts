@@ -390,7 +390,11 @@ test.describe("ui: Tracker pages", () => {
     await page.goto("/admin/trackers");
     await expect(page.getByRole("heading", { name: "Trackers", exact: true })).toBeVisible();
     await expect(page.getByText("No credential is stored.")).toBeVisible();
-    await expect(page.getByText("The stored credential cannot be decrypted.")).toBeVisible();
+    await expect(
+      page.getByText(
+        "The stored credential cannot be decrypted. Set the key that sealed it, or enter a new credential.",
+      ),
+    ).toBeVisible();
     await expect(page.getByText("Last error: HTTP 401 Unauthorized")).toBeVisible();
     await shot(page, "trackers-page");
 
@@ -405,18 +409,23 @@ test.describe("ui: Tracker pages", () => {
 
     // Edit: the credential warning before saving, and the dialog shot.
     const firstRow = page.getByRole("listitem").filter({ hasText: "github.com" }).first();
-    await firstRow.getByRole("button", { name: "Edit", exact: true }).click();
+    await firstRow.getByRole("button", { name: "Edit github.com" }).click();
     const editDialog = page.getByRole("dialog", { name: "Edit github.com" });
     await expect(
       editDialog.getByText(
         "Changing the address or the kind removes the credential. Enter it again.",
       ),
     ).toBeVisible();
-    await shot(page, "tracker-edit-dialog");
     await editDialog.getByLabel("Address").fill("https://github.example");
     await expect(editDialog.getByRole("alert")).toContainText(
       "Changing the address or the kind removes the credential.",
     );
+    await expect(
+      editDialog.getByText(
+        "Existing links are checked on the new address next; ones not found there are cleared.",
+      ),
+    ).toBeVisible();
+    await shot(page, "tracker-edit-dialog");
     await editDialog.getByRole("button", { name: "Cancel" }).click();
 
     // Create dialog with the shared form.
@@ -442,16 +451,19 @@ test.describe("ui: Tracker pages", () => {
 
     // Set credential: screenshot, save, field is empty again and never shown.
     const newRow = page.getByRole("listitem").filter({ hasText: "team GitHub" }).first();
-    await newRow.getByRole("button", { name: "Set credential" }).click();
+    await newRow.getByRole("button", { name: "Set credential for team GitHub" }).click();
     const credentialDialog = page.getByRole("dialog", { name: "Set credential for team GitHub" });
-    await expect(credentialDialog.getByLabel("Credential")).toHaveValue("");
+    const credentialInput = credentialDialog.getByLabel("Credential");
+    await expect(credentialInput).toHaveValue("");
+    await expect(credentialInput).toHaveAttribute("data-1p-ignore", "true");
+    await expect(credentialInput).toHaveAttribute("data-bwignore", "true");
     await shot(page, "tracker-credential-dialog");
     await credentialDialog.getByLabel("Credential").fill("ghp_ui_secret_value");
     await credentialDialog.getByRole("button", { name: "Save credential" }).click();
     await expect(credentialDialog).toHaveCount(0);
     expect(credentialBody).toEqual({ credential: "ghp_ui_secret_value" });
     await expect(page.locator("body")).not.toContainText("ghp_ui_secret_value");
-    await newRow.getByRole("button", { name: "Replace credential" }).click();
+    await newRow.getByRole("button", { name: "Replace credential for team GitHub" }).click();
     const replaceDialog = page.getByRole("dialog", {
       name: "Replace credential for team GitHub",
     });
@@ -461,23 +473,27 @@ test.describe("ui: Tracker pages", () => {
     await expect(replaceDialog).toHaveCount(0);
 
     // Test connection writes its readable result.
-    await firstRow.getByRole("button", { name: "Test connection" }).click();
+    await firstRow.getByRole("button", { name: "Test connection to github.com" }).click();
     await expect(page.getByRole("status")).toContainText("Signed in as ada");
     await shot(page, "tracker-test-result");
 
     // Disable and enable.
-    await firstRow.getByRole("button", { name: "Disable" }).click();
+    await firstRow.getByRole("button", { name: "Disable github.com" }).click();
     await expect(firstRow).toContainText("disabled");
-    await firstRow.getByRole("button", { name: "Enable" }).click();
+    await firstRow.getByRole("button", { name: "Enable github.com" }).click();
     await expect(firstRow).toContainText("enabled");
 
     // Delete confirmation shows both counts before deleting.
-    await firstRow.getByRole("button", { name: "Delete", exact: true }).click();
+    await firstRow.getByRole("button", { name: "Delete github.com" }).click();
     const deleteDialog = page.getByRole("dialog", { name: "Delete github.com" });
     await expect(deleteDialog).toContainText("3 live Issue links");
     await expect(deleteDialog).toContainText("2 assigned Repos");
+    await expect(deleteDialog).toContainText("This is the default Tracker.");
+    const deleteConfirm = deleteDialog.getByRole("button", { name: "Delete Tracker" });
+    await expect(deleteConfirm).toBeDisabled();
+    await deleteDialog.getByLabel("Type github.com to confirm").fill("github.com");
     await shot(page, "tracker-delete-dialog");
-    await deleteDialog.getByRole("button", { name: "Delete Tracker" }).click();
+    await deleteConfirm.click();
     await expect(deleteDialog).toHaveCount(0);
     await expect(page.getByText("github.com", { exact: true })).toHaveCount(0);
     expect(patchedBody).toBeNull();
