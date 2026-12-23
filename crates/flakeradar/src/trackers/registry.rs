@@ -9,7 +9,7 @@ use flakeradar_db::trackers::{self, SealedCredential, TrackerRow};
 use sea_orm::ConnectionTrait;
 
 use crate::totp_key::TotpKeys;
-use crate::trackers::credential::{TrackerToken, open};
+use crate::trackers::credential::open;
 use crate::trackers::github::GithubTracker;
 use crate::trackers::http::Http;
 use crate::trackers::{Tracker, TrackerLimits};
@@ -132,6 +132,3 @@ pub async fn load_one(
 pub fn limits_of(tracker: &LoadedTracker) -> Option<TrackerLimits> {
     tracker.ready().map(Tracker::limits)
 }
-
-/// The token type is kept in the registry module for future kinds.
-pub type Token = TrackerToken;

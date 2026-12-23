@@ -17,9 +17,7 @@ use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::trackers::TrackerRow;
 use reqwest::Method;
 
-pub use client::{
-    API_BASE, API_VERSION, Answer, Api, RESPONSE_TEXT_MAX, Success, TIMEOUT_SECONDS, TransportError,
-};
+pub use client::{API_BASE, API_VERSION, Answer, Api, Success, TransportError};
 
 /// The largest issue body GitHub accepts, in code points.
 const BODY_MAX_CHARS: usize = 65_536;

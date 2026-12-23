@@ -19,10 +19,7 @@ pub use bodies::{
     test_issue_body,
 };
 pub use filing::REOPEN_COMMENT;
-pub use github::{
-    API_BASE, API_VERSION, Answer, Api, GithubTracker, RESPONSE_TEXT_MAX, Success, TIMEOUT_SECONDS,
-    TransportError,
-};
+pub use github::{API_BASE, API_VERSION, Answer, Api, GithubTracker, Success, TransportError};
 pub use notes::note_fixed_for_clients;
 pub use policy::{Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action};
 pub use sync::{CLOSE_COMMENT, sync_closed_issues_for_clients, sync_closed_issues_with_monotonic};

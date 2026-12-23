@@ -39,7 +39,7 @@ impl TrackerToken {
         Self(value.into())
     }
 
-    /// The token text for the one place that builds a request header.
+    /// The token text for sealing, opening and the client's [`Secret`].
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0

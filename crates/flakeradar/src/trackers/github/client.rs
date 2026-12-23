@@ -29,25 +29,6 @@ pub const API_BASE: &str = "https://api.github.com";
 /// The issue API version every request asks for.
 pub const API_VERSION: &str = "2022-11-28";
 
-/// The request timeout every call uses.
-///
-/// One call is one small REST request against GitHub's API, which answers in
-/// well under a second; fifteen seconds bounds a filing batch's stall on a
-/// black-holed connection. It is also the lateness a stop can tolerate: the
-/// issue-creating `POST` is the one call left to finish, so it is the longest a
-/// shutdown waits. Raising it delays shutdown and blocks the filing batch;
-/// lowering it fails a request a slow GitHub would have answered.
-pub const TIMEOUT_SECONDS: u64 = 15;
-
-/// How many characters of a response body a log line keeps.
-///
-/// A failed call logs what the endpoint said, which is a JSON error object or an
-/// HTML error page: 300 code points holds the message and drops the page. The
-/// text can quote a request, so a longer excerpt is also more log to scrub.
-/// Raising it puts whole error pages in the log; lowering it cuts the message
-/// that says why GitHub refused.
-pub const RESPONSE_TEXT_MAX: usize = 300;
-
 /// One HTTP answer, whatever its status.
 ///
 /// The body is read as text and as the JSON object it holds, and only
@@ -58,7 +39,6 @@ pub const RESPONSE_TEXT_MAX: usize = 300;
 pub struct Answer {
     status: u16,
     headers: HeaderMap,
-    text: String,
     body: Option<Value>,
     token: Secret,
     location: Option<String>,
@@ -95,7 +75,6 @@ impl Answer {
         Self {
             status,
             headers,
-            text,
             body,
             token: Secret::new(String::new()),
             location: None,
@@ -252,12 +231,6 @@ impl Answer {
             .and_then(|body| body.get("message"))
             .map_or_default(|message| message.to_string().to_lowercase());
         message.contains("rate limit")
-    }
-
-    /// The body text a log line keeps.
-    #[must_use]
-    pub fn short_text(&self) -> String {
-        self.text.chars().take(RESPONSE_TEXT_MAX).collect()
     }
 
     /// The remaining rate limit, as a log line prints it.
