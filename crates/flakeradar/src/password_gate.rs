@@ -2,19 +2,22 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::net::SocketAddr;
+
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use flakeradar_core::auth::Caller;
 use flakeradar_db::auth::resolve_session;
 use serde_json::json;
 
 use crate::app::AppState;
-use crate::caller::session_cookie;
+use crate::caller::{client_ip, has_bearer_authorization, session_cookie};
 use crate::error::ApiError;
 use crate::middleware::API_KEY_HEADER;
+use crate::refusals::{self, AUTH_REFUSED};
 
 /// Whether `path` answers a User who still has an admin-set password.
 fn allowed(path: &str) -> bool {
@@ -32,14 +35,33 @@ fn allowed(path: &str) -> bool {
 ///
 /// A request that carries a token is that token's, not the cookie's.
 pub async fn enforce(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let headers = request.headers();
+    let headers = request.headers().clone();
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
     if !allowed(request.uri().path())
-        && !headers.contains_key(AUTHORIZATION)
+        && !has_bearer_authorization(&headers)
         && !headers.contains_key(API_KEY_HEADER)
-        && let Some(secret) = session_cookie(headers, state.settings())
+        && let Some(secret) = session_cookie(&headers, state.settings())
     {
         match resolve_session(state.pool(), &secret, state.clock().now()).await {
             Ok(Some(session)) if session.user.must_change_password => {
+                let ip = client_ip(peer, &headers, state.settings().trusted_proxy_nets());
+                let user = Caller::user(
+                    session.user.id,
+                    session.user.username,
+                    session.access,
+                    session.scope,
+                );
+                refusals::record(
+                    &state,
+                    AUTH_REFUSED,
+                    "password_change_required",
+                    Some(&user),
+                    ip.as_deref(),
+                )
+                .await;
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({

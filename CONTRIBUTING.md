@@ -13,16 +13,19 @@ FlakeRadar is one Rust binary plus PostgreSQL. The React app stays a separate
 project in `frontend/`.
 
 ```bash
-# PostgreSQL
-docker run -d --name flakeradar-pg -p 5432:5432 \
-  -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD=flakeradar -e POSTGRES_DB=flakeradar \
+# PostgreSQL listens on loopback only, with a password generated for this container.
+PG_PASSWORD="$(openssl rand -hex 24)"
+docker run -d --name flakeradar-pg -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=flakeradar -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=flakeradar \
   postgres:19-alpine
+DATABASE_URL="postgresql://flakeradar:$PG_PASSWORD@127.0.0.1:5432/flakeradar"
 
 # The server. The crate embeds frontend/dist when it exists, so build the
 # dashboard first if you want it served from the binary; `cargo` never runs npm.
 (cd frontend && npm ci && npm run build)
-FLAKERADAR_ALLOW_INSECURE=1 \
-FLAKERADAR_DATABASE_URL=postgresql://flakeradar:flakeradar@localhost:5432/flakeradar \
+FLAKERADAR_DATABASE_URL="$DATABASE_URL" \
+  cargo run -p flakeradar -- admin create admin   # prompts for a password
+FLAKERADAR_DATABASE_URL="$DATABASE_URL" \
   cargo run -p flakeradar
 
 # Frontend, with hot reload against the server above
@@ -305,11 +308,13 @@ npm: build the dashboard first, or let CI's `frontend-dist` artifact do it, as
 - Webhook Notifications ([ADR 0009](docs/adr/0009-webhook-notifications.md)).
 - One Rust binary replaces the Python server
   ([ADR 0010](docs/adr/0010-rust-rewrite.md)).
-- The read APIs and the quarantine toggle are unauthenticated by design,
-  because the dashboard is expected to be on a private network. The CI
-  endpoints, the Issue link endpoints (`PUT`/`DELETE …/issue`), the admin
-  Repo/Project delete (`DELETE /api/repos/…`) and the MCP server need the
-  token.
+- Every request needs a credential: a signed-in User or an API token
+  ([Users, tokens and Scopes](docs/access.md)). Reads and the quarantine list
+  take read access. Uploads and the Issue link endpoints (`PUT`/`DELETE
+  …/issue`) take write access. The admin endpoints need a signed-in admin.
+  MCP takes OAuth only. When you work on the auth code, keep the contract in
+  mind. Never log a password, code, token or cookie, and never include one in
+  Debug output, errors or audit entries.
 - The UI marks each Execution status with a shape (filled circle, filled
   square, filled diamond, hollow circle) as well as a color. Green and red are
   hard to tell apart with deuteranopia, so color never carries meaning alone.

@@ -26,7 +26,6 @@ use flakeradar_test_support::{
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 
-const SHARED: &str = "shared-test-token";
 const PASSWORD: &str = "correct-horse-1!";
 const ORIGIN: &str = "http://localhost:5173";
 
@@ -37,9 +36,7 @@ fn instant() -> DateTime<FixedOffset> {
 
 /// The settings every app in this file starts with.
 fn test_settings(pairs: &[(&str, &str)]) -> flakeradar::settings::Settings {
-    let mut all = pairs.to_vec();
-    all.push(("FLAKERADAR_API_TOKEN", SHARED));
-    settings(&all)
+    settings(pairs)
 }
 
 /// The app over `db` with a fixed clock and `pairs` of settings.
@@ -151,18 +148,20 @@ async fn admin_users_require_a_session_and_protect_the_last_admin() {
     let reader_cookie = cookie_for(&db, reader.id).await;
     let app = app_at(&db, &[], instant());
 
-    // No credential, a legacy token, and a non-admin session are all refused.
+    // No credential and a bad credential are one 401; a non-admin session is 403.
     let reply = get(&app, "/api/admin/users").await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.json(), json!({"detail": "Authentication required"}));
     let reply = send_json(
         &app,
         Method::GET,
         "/api/admin/users",
-        &[("x-api-key", SHARED)],
+        &[("x-api-key", "not-a-real-token")],
         None,
     )
     .await;
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.json(), json!({"detail": "Authentication required"}));
     let reply = send_json(
         &app,
         Method::GET,

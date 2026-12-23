@@ -41,7 +41,6 @@ use sea_orm::Related;
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
-const SHARED: &str = "shared-test-token";
 const ORIGIN: &str = "http://localhost:5173";
 
 fn instant() -> DateTime<FixedOffset> {
@@ -57,7 +56,7 @@ fn tracing_on() {
 }
 
 fn test_settings() -> flakeradar::settings::Settings {
-    settings(&[("FLAKERADAR_API_TOKEN", SHARED)])
+    settings(&[])
 }
 
 fn app(db: &TestDb) -> Router {
@@ -467,8 +466,8 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
     assert_eq!(reply.json()["token"]["expires_at"], Value::Null);
 
-    // Delete routes allow an admin session and legacy token, and refuse new
-    // tokens and non-admin sessions.
+    // Delete routes allow an admin session only and refuse API tokens and
+    // non-admin sessions; a stale shared token is simply an invalid credential.
     for headers in [
         vec![("x-api-key", write_token.as_str())],
         vec![
@@ -484,11 +483,11 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         &app,
         Method::DELETE,
         "/api/repos/acme/app",
-        &[("x-api-key", SHARED)],
+        &[("x-api-key", "stale-shared-token")],
         None,
     )
     .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     let reply = send_json(
         &app,
         Method::DELETE,
@@ -665,13 +664,13 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     let state = AppState::new(db.connection().clone(), Arc::new(test_settings()))
         .expect("state")
         .with_clock(Arc::new(FixedClock::new(instant())));
-    let auth = Auth::from_request_parts(&mut parts, &state)
+    let error = Auth::from_request_parts(&mut parts, &state)
         .await
-        .expect("anonymous auth resolves");
-    assert!(!auth.presented);
+        .expect_err("a request with no credential is refused");
+    assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
 
-    // Closed database: Caller lookups log the resolver failure and open routes
-    // log their query failure, both answering their documented status.
+    // Closed database: Caller lookups log the resolver failure and answer 500;
+    // a request with no credential needs no lookup and stays 401.
     let pool = db.connection().clone();
     let closed_state = AppState::new(pool.clone(), Arc::new(test_settings()))
         .expect("state")
@@ -688,7 +687,7 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     .await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
     let reply = send_json(&closed, Method::GET, "/api/tests", &[], None).await;
-    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     let reply = send_json(
         &closed,
         Method::GET,
@@ -743,15 +742,15 @@ async fn scoped_job_history_and_update_user_branches_are_covered() {
         admin1.id,
         &UserPatch {
             access_level: Some(AccessLevel::Read),
-            all_repos: None,
-            repos: None,
+            all_repos: Some(false),
+            repos: Some(vec!["acme/one".to_owned()]),
         },
         &Caller::cli(),
         None,
         instant(),
     )
     .await
-    .expect("disabled admin may be demoted");
+    .expect("disabled admin may be demoted with a Scope");
     assert_eq!(demoted.access_level, AccessLevel::Read);
     let regular = seed_user(&db, "regular", AccessLevel::Read, false, &["acme/one"]).await;
     let all = db_auth::update_user(

@@ -10,50 +10,67 @@
     reason = "a test fails loudly when ingest answers something else"
 )]
 
+use std::ops::Deref;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use chrono::{DateTime, FixedOffset, TimeZone as _, Utc};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::entities::{projects, reports, repos};
 use flakeradar_test_support::{
     FIXTURE_INSTANT, FixedClock, Reply, TestDb, app_with, get, make_junit, make_project, post,
-    request, send, settings,
+    request, request_with_headers, send, settings, sign_in,
 };
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait as _, DbErr, EntityTrait, PaginatorTrait as _, QueryFilter,
-    QueryOrder,
+    ColumnTrait, ConnectionTrait as _, EntityTrait, PaginatorTrait as _, QueryFilter, QueryOrder,
 };
 use serde_json::{Value, json};
 
-/// The token the tests present.
-const TOKEN: &str = "ingest-token";
-
-/// The settings every test runs with: a known token and nothing else.
-fn test_settings() -> flakeradar::settings::Settings {
-    settings(&[("FLAKERADAR_API_TOKEN", TOKEN)])
+/// An app over a test database with a write caller.
+struct TestApp {
+    app: Router,
+    token: String,
 }
 
-/// An app over `db` with the test's settings.
-fn test_app(db: &TestDb) -> Router {
-    app_with(db, test_settings())
+impl Deref for TestApp {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.app
+    }
+}
+
+/// A new write caller's API token for every Repo.
+fn write_token(db: &TestDb) -> String {
+    sign_in(db, AccessLevel::Write, None).token
+}
+
+/// An app over `db`.
+fn test_app(db: &TestDb) -> TestApp {
+    TestApp {
+        app: app_with(db, settings(&[])),
+        token: write_token(db),
+    }
+}
+
+/// A GET as an all-Repos write caller.
+async fn get_as(app: &TestApp, uri: &str) -> Reply {
+    request_with_headers(&app.app, Method::GET, uri, &[("x-api-key", &app.token)]).await
 }
 
 /// The app over `db`, on a clock that always reads `instant`.
-fn app_at(db: &TestDb, instant: DateTime<FixedOffset>) -> Router {
-    let state = flakeradar::app::AppState::new(
-        db.connection().clone(),
-        std::sync::Arc::new(test_settings()),
-    )
-    .expect("the app state builds")
-    .with_clock(std::sync::Arc::new(FixedClock::new(instant)));
-    flakeradar::app::build_app(state)
-}
-
-/// The headers an authorised upload sends.
-fn auth() -> [(&'static str, &'static str); 1] {
-    [("x-api-key", TOKEN)]
+fn app_at(db: &TestDb, instant: DateTime<FixedOffset>) -> TestApp {
+    let state =
+        flakeradar::app::AppState::new(db.connection().clone(), std::sync::Arc::new(settings(&[])))
+            .expect("the app state builds")
+            .with_clock(std::sync::Arc::new(FixedClock::new(instant)));
+    TestApp {
+        app: flakeradar::app::build_app(state),
+        token: write_token(db),
+    }
 }
 
 /// One ingest request, before its body and headers are chosen.
@@ -76,15 +93,15 @@ fn ingest_uri(params: &[(&str, &str)]) -> String {
     format!("/api/ingest?{}", query.join("&"))
 }
 
-/// Uploads `body` to `/api/ingest` with the test's token.
-async fn ingest(app: &Router, params: &[(&str, &str)], body: Vec<u8>) -> Reply {
+/// Uploads `body` to `/api/ingest` with the app's token.
+async fn ingest(app: &TestApp, params: &[(&str, &str)], body: Vec<u8>) -> Reply {
     let request = axum::http::Request::builder()
         .method(Method::POST)
         .uri(ingest_uri(params))
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", &app.token)
         .body(Body::from(body))
         .expect("the fixture request builds");
-    send(app, request).await
+    send(&app.app, request).await
 }
 
 /// One uploaded report: a single passing Test.
@@ -107,10 +124,7 @@ async fn ingest_requires_token() {
     let db = TestDb::new().await.expect("a test database is available");
     let reply = post(&test_app(&db), &ingest_uri(&[]), &[], passing_report()).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        reply.json(),
-        json!({"detail": "Invalid or missing X-API-Key"})
-    );
+    assert_eq!(reply.json(), json!({"detail": "Authentication required"}));
     assert_eq!(stored_reports(&db).await.len(), 0);
 }
 
@@ -143,7 +157,10 @@ async fn a_pipeline_report_is_stamped_with_the_states_clock() {
     let reply = post(
         &app_at(&db, instant),
         "/api/ingest/pipeline",
-        &[("x-api-key", TOKEN), ("content-type", "application/json")],
+        &[
+            ("x-api-key", write_token(&db).as_str()),
+            ("content-type", "application/json"),
+        ],
         pipeline_report_body(&json!({})),
     )
     .await;
@@ -417,7 +434,7 @@ async fn ingest_defaults_branch_and_ci_run_id() {
     );
 
     // The served Report carries the same two defaults.
-    let served = get(&app, &format!("/api/reports/{}", report.id)).await;
+    let served = get_as(&app, &format!("/api/reports/{}", report.id)).await;
     assert_eq!(served.status, StatusCode::OK);
     assert_eq!(served.json()["branch"], json!("main"));
     assert_eq!(served.json()["ci_run_id"], json!(""));
@@ -554,7 +571,7 @@ async fn ingest_multipart_upload() {
     let request = axum::http::Request::builder()
         .method(Method::POST)
         .uri(ingest_uri(&[]))
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", write_token(&db))
         .header(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
@@ -581,7 +598,7 @@ async fn ingest_multipart_without_the_file_field_is_an_empty_report() {
     let request = axum::http::Request::builder()
         .method(Method::POST)
         .uri(ingest_uri(&[]))
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", write_token(&db))
         .header(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
@@ -613,7 +630,7 @@ async fn ingest_multipart_with_a_garbage_header_is_a_bad_request() {
     let request = axum::http::Request::builder()
         .method(Method::POST)
         .uri(ingest_uri(&[]))
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", write_token(&db))
         .header(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
@@ -638,7 +655,7 @@ async fn ingest_raw_body_any_content_type() {
         let request = axum::http::Request::builder()
             .method(Method::POST)
             .uri(ingest_uri(&[("commit_sha", content_type)]))
-            .header("x-api-key", TOKEN)
+            .header("x-api-key", write_token(&db))
             .header("content-type", content_type)
             .body(Body::from(passing_report()))
             .expect("the fixture request builds");
@@ -658,7 +675,7 @@ async fn ingest_rejects_missing_repo() {
     let reply = post(
         &test_app(&db),
         "/api/ingest?commit_sha=s",
-        &auth(),
+        &[("x-api-key", write_token(&db).as_str())],
         passing_report(),
     )
     .await;
@@ -701,7 +718,13 @@ async fn ingest_rejects_bad_names() {
 async fn ingest_rejects_empty_and_garbage() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = test_app(&db);
-    let empty = post(&app, &ingest_uri(&[]), &auth(), Body::empty()).await;
+    let empty = post(
+        &app,
+        &ingest_uri(&[]),
+        &[("x-api-key", write_token(&db).as_str())],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(empty.status, StatusCode::BAD_REQUEST);
     assert_eq!(empty.json(), json!({"detail": "Empty report body"}));
 
@@ -929,15 +952,14 @@ async fn ingest_duplicate_check_keys_on_line_base() {
 async fn ingest_answers_a_database_failure_as_a_server_error() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = test_app(&db);
-    let reply = {
-        db.connection()
-            .clone()
-            .close()
-            .await
-            .map_err(|error| DbErr::Custom(error.to_string()))
-            .expect("the pool closes");
-        ingest(&app, &[], passing_report()).await
-    };
+    db.connection()
+        .execute_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "DROP TABLE reports",
+        ))
+        .await
+        .expect("the reports table is dropped");
+    let reply = ingest(&app, &[], passing_report()).await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(reply.text(), "Internal Server Error");
 }
@@ -948,7 +970,10 @@ async fn a_valid_pipeline_report_is_queued() {
     let reply = post(
         &test_app(&db),
         "/api/ingest/pipeline",
-        &[("x-api-key", TOKEN), ("content-type", "application/json")],
+        &[
+            ("x-api-key", write_token(&db).as_str()),
+            ("content-type", "application/json"),
+        ],
         pipeline_report_body(&json!({})),
     )
     .await;
@@ -1004,11 +1029,14 @@ fn pipeline_report_body(over: &Value) -> Vec<u8> {
 }
 
 /// Posts a Pipeline report body to the route.
-async fn pipeline(app: &Router, over: &Value) -> Reply {
+async fn pipeline(app: &TestApp, over: &Value) -> Reply {
     post(
-        app,
+        &app.app,
         "/api/ingest/pipeline",
-        &[("x-api-key", TOKEN), ("content-type", "application/json")],
+        &[
+            ("x-api-key", &app.token),
+            ("content-type", "application/json"),
+        ],
         pipeline_report_body(over),
     )
     .await
@@ -1038,6 +1066,69 @@ async fn pipeline_ingest_strips_names() {
     assert_eq!(report.pipeline.as_deref(), Some("ci.yml"));
     assert_eq!(report.branch, "feat");
     assert_eq!(report.default_branch, None);
+}
+
+#[tokio::test]
+async fn non_http_job_urls_are_dropped_and_the_report_is_kept() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let reply = pipeline(
+        &test_app(&db),
+        &json!({
+            "jobs": [
+                {
+                    "ci_job_id": "1",
+                    "name": "script",
+                    "status": "passed",
+                    "url": "javascript:alert(1)"
+                },
+                {
+                    "ci_job_id": "2",
+                    "name": "data",
+                    "status": "passed",
+                    "url": "data:text/html,<script>alert(1)</script>"
+                },
+                {
+                    "ci_job_id": "3",
+                    "name": "relative",
+                    "status": "passed",
+                    "url": "//evil.example/job"
+                },
+                {
+                    "ci_job_id": "4",
+                    "name": "http",
+                    "status": "passed",
+                    "url": "http://ci.example/job/4"
+                },
+                {
+                    "ci_job_id": "5",
+                    "name": "https",
+                    "status": "passed",
+                    "url": "https://ci.example/job/5"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    let stored = stored_reports(&db).await;
+    let report = stored.first().expect("the Report is kept");
+    let body: Value = serde_json::from_slice(&report.body).expect("the stored Report body is JSON");
+    let urls: Vec<&str> = body["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .map(|job| job["url"].as_str().expect("a url"))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "",
+            "",
+            "",
+            "http://ci.example/job/4",
+            "https://ci.example/job/5"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1116,7 +1207,7 @@ async fn pipeline_ingest_rejects_a_body_that_is_not_json() {
     let reply = post(
         &test_app(&db),
         "/api/ingest/pipeline",
-        &[("x-api-key", TOKEN)],
+        &[("x-api-key", write_token(&db).as_str())],
         Body::from("not json"),
     )
     .await;
@@ -1204,7 +1295,7 @@ async fn the_writers_app_request_shape_is_accepted() {
              pipeline=.github%2Fworkflows%2Fci.yml&ci_run_id=12345&\
              ci_run_attempt=1&ci_job_id=100&default_branch=main",
         )
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", write_token(&db))
         .header("content-type", "application/xml")
         .body(Body::from(passing_report()))
         .expect("the fixture request builds");
@@ -1223,12 +1314,12 @@ async fn the_reports_routes_answer_an_empty_queue() {
     // read as an id.
     let db = TestDb::new().await.expect("a test database is available");
     let app = test_app(&db);
-    let summary = get(&app, "/api/reports/summary").await;
+    let summary = get_as(&app, "/api/reports/summary").await;
     assert_eq!(summary.status, StatusCode::OK);
     assert_eq!(summary.json(), json!({"pending": 0, "failed": 0}));
-    let list = get(&app, "/api/reports").await;
+    let list = get_as(&app, "/api/reports").await;
     assert_eq!(list.json(), json!([]));
-    let missing = get(&app, "/api/reports/999").await;
+    let missing = get_as(&app, "/api/reports/999").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert_eq!(missing.json(), json!({"detail": "Report not found"}));
     let request_reply = request(&app, Method::DELETE, "/api/reports/999").await;
@@ -1244,7 +1335,10 @@ async fn pipeline_ingest_cuts_off_an_oversized_body() {
     let reply = post(
         &test_app(&db),
         "/api/ingest/pipeline",
-        &[("x-api-key", TOKEN), ("content-type", "application/json")],
+        &[
+            ("x-api-key", write_token(&db).as_str()),
+            ("content-type", "application/json"),
+        ],
         Body::from(body),
     )
     .await;
@@ -1254,6 +1348,46 @@ async fn pipeline_ingest_cuts_off_an_oversized_body() {
         json!("Request body exceeds the size limit")
     );
     assert_eq!(stored_reports(&db).await.len(), 0);
+}
+
+#[tokio::test]
+async fn refused_uploads_answer_before_reading_the_body() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let read_only = sign_in(&db, AccessLevel::Read, None).token;
+    let out_of_scope = sign_in(&db, AccessLevel::Write, Some(&["acme/other"])).token;
+    let failing = || {
+        futures_util::stream::iter(vec![Err::<axum::body::Bytes, _>(std::io::Error::other(
+            "the body was read",
+        ))])
+    };
+
+    for token in [&read_only, &out_of_scope] {
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(ingest_uri(&[("repo", "acme/app")]))
+            .header("x-api-key", token.as_str())
+            .header("content-type", "application/xml")
+            .body(Body::from_stream(failing()))
+            .expect("the fixture request builds");
+        let reply = send(&app.app, request).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    }
+
+    let request = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/ingest/pipeline")
+        .header("x-api-key", read_only.as_str())
+        .header("content-type", "application/json")
+        .body(Body::from_stream(failing()))
+        .expect("the fixture request builds");
+    let reply = send(&app.app, request).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::FORBIDDEN,
+        "the pipeline upload refuses a read-only token before the body: {}",
+        reply.text()
+    );
 }
 
 #[tokio::test]
@@ -1268,7 +1402,7 @@ async fn ingest_answers_a_body_that_fails_while_it_is_read() {
     let request = axum::http::Request::builder()
         .method(Method::POST)
         .uri(ingest_uri(&[]))
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", write_token(&db))
         .body(Body::from_stream(stream))
         .expect("the fixture request builds");
     let reply = send(&test_app(&db), request).await;
@@ -1291,7 +1425,7 @@ async fn pipeline_ingest_answers_a_body_that_fails_while_it_is_read() {
     let request = axum::http::Request::builder()
         .method(Method::POST)
         .uri("/api/ingest/pipeline")
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", write_token(&db))
         .header("content-type", "application/json")
         .body(Body::from_stream(stream))
         .expect("the fixture request builds");
@@ -1328,7 +1462,7 @@ async fn a_reports_list_counts_only_the_rows_it_holds() {
     .exec(db.connection())
     .await
     .expect("a Report");
-    let summary = get(&test_app(&db), "/api/reports/summary").await;
+    let summary = get_as(&test_app(&db), "/api/reports/summary").await;
     assert_eq!(summary.json(), json!({"pending": 1, "failed": 0}));
     assert_eq!(
         reports::Entity::find()
@@ -1364,7 +1498,7 @@ async fn a_processed_report_agrees_with_the_route() {
 
     let report = stored_reports(&db).await;
     let report = report.first().expect("one Report");
-    let served = get(&app, &format!("/api/reports/{}", report.id)).await;
+    let served = get_as(&app, &format!("/api/reports/{}", report.id)).await;
     assert_eq!(served.status, StatusCode::OK);
     assert_eq!(served.json()["status"], json!("processed"));
     assert_eq!(served.json()["error"], Value::Null);

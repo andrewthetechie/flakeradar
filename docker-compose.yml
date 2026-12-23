@@ -12,7 +12,10 @@ services:
       # and the healthcheck read it on every start.
       POSTGRES_DB: ${POSTGRES_DB:-flakeradar}
     volumes:
-      - flakeradar-pg:/var/lib/postgresql/data
+      # New name and mount point for PostgreSQL 19. The old flakeradar-pg volume
+      # has its data at the root of /var/lib/postgresql/data; Postgres 19 would
+      # start an empty database beside those files if that volume were reused.
+      - flakeradar-db:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U flakeradar -d $${POSTGRES_DB}"]
       interval: 5s
@@ -20,6 +23,10 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # After the first start, create the first admin (it prompts for a password):
+  #   docker compose run --rm flakeradar admin create admin
+  # Sign in at http://127.0.0.1:8000 and create API tokens on /admin/tokens.
+  # See docs/access.md for the model and docs/upgrading-to-0.5.md for the upgrade order.
   flakeradar:
     build:
       context: .
@@ -37,4 +44,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  flakeradar-pg:
+  flakeradar-db:

@@ -4,6 +4,7 @@ import { formatWhen } from "../format";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
 import { isAcknowledged } from "./resultCells";
+import { safeHttpUrl } from "../safeUrl";
 import { Sparkline } from "./Sparkline";
 import { StatusMark } from "./StatusMark";
 import { SummaryBadge } from "./SummaryBadge";
@@ -145,79 +146,82 @@ export function JobDrawer({
               </tr>
             </thead>
             <tbody>
-              {history.executions.map((e) => (
-                <tr
-                  key={e.id}
-                  className="border-b border-line tabular-nums whitespace-nowrap [&>td]:py-2 [&>td]:pr-3"
-                >
-                  <td className="min-w-32">
-                    <div className="flex items-center gap-1.5 whitespace-nowrap">
-                      <OutcomeCell e={e} />
-                      <button
-                        type="button"
-                        onClick={() => onOpenCiRun(job.repo, e.ci_run_id, e.ci_run_attempt)}
-                        className="text-link underline-offset-2 hover:underline"
-                        title={`Open CI run ${e.ci_run_id}, attempt ${e.ci_run_attempt}`}
-                      >
-                        run {e.ci_run_id}
-                      </button>
-                      <span className="text-muted">attempt {e.ci_run_attempt}</span>
-                    </div>
-                    {e.outcome === "explained" && e.explained_by.length > 0 && (
-                      <div className="mt-1 flex flex-wrap gap-1 whitespace-normal">
-                        {e.explained_by.map((t) => (
-                          <button
-                            key={t.test_id}
-                            type="button"
-                            onClick={() => onOpenTest(t.test_id)}
-                            className="rounded border border-line bg-surface px-1.5 py-0.5 text-xs text-link hover:underline"
-                            title="Open this Test"
-                          >
-                            {t.project} · {t.name} ({t.status})
-                          </button>
-                        ))}
+              {history.executions.map((e) => {
+                const executionUrl = safeHttpUrl(e.url);
+                return (
+                  <tr
+                    key={e.id}
+                    className="border-b border-line tabular-nums whitespace-nowrap [&>td]:py-2 [&>td]:pr-3"
+                  >
+                    <td className="min-w-32">
+                      <div className="flex items-center gap-1.5 whitespace-nowrap">
+                        <OutcomeCell e={e} />
+                        <button
+                          type="button"
+                          onClick={() => onOpenCiRun(job.repo, e.ci_run_id, e.ci_run_attempt)}
+                          className="text-link underline-offset-2 hover:underline"
+                          title={`Open CI run ${e.ci_run_id}, attempt ${e.ci_run_attempt}`}
+                        >
+                          run {e.ci_run_id}
+                        </button>
+                        <span className="text-muted">attempt {e.ci_run_attempt}</span>
                       </div>
-                    )}
-                    {e.outcome === "explained" && e.explained_by_jobs.length > 0 && (
-                      <div className="mt-1 flex flex-wrap gap-1 whitespace-normal">
-                        {e.explained_by_jobs.map((j, i) => (
-                          <button
-                            key={`${j.job_id}-${i}`}
-                            type="button"
-                            onClick={() => onOpenJob(j.job_id)}
-                            className="rounded border border-line bg-surface px-1.5 py-0.5 text-xs text-link hover:underline"
-                            title="Open this Job"
-                          >
-                            {j.pipeline} · {j.name}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </td>
-                  <td className="font-mono">{e.commit_sha.slice(0, 10)}</td>
-                  <td>{e.branch}</td>
-                  <td className="whitespace-nowrap">
-                    <div>{e.runner_name || "—"}</div>
-                    {e.runner_labels.length > 0 && (
-                      <div className="text-muted">{e.runner_labels.join(", ")}</div>
-                    )}
-                  </td>
-                  <td>
-                    {e.url ? (
-                      <a
-                        className="text-link underline-offset-2 hover:underline"
-                        href={e.url}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        {formatWhen(e.created_at)}
-                      </a>
-                    ) : (
-                      formatWhen(e.created_at)
-                    )}
-                  </td>
-                </tr>
-              ))}
+                      {e.outcome === "explained" && e.explained_by.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1 whitespace-normal">
+                          {e.explained_by.map((t) => (
+                            <button
+                              key={t.test_id}
+                              type="button"
+                              onClick={() => onOpenTest(t.test_id)}
+                              className="rounded border border-line bg-surface px-1.5 py-0.5 text-xs text-link hover:underline"
+                              title="Open this Test"
+                            >
+                              {t.project} · {t.name} ({t.status})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {e.outcome === "explained" && e.explained_by_jobs.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1 whitespace-normal">
+                          {e.explained_by_jobs.map((j, i) => (
+                            <button
+                              key={`${j.job_id}-${i}`}
+                              type="button"
+                              onClick={() => onOpenJob(j.job_id)}
+                              className="rounded border border-line bg-surface px-1.5 py-0.5 text-xs text-link hover:underline"
+                              title="Open this Job"
+                            >
+                              {j.pipeline} · {j.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="font-mono">{e.commit_sha.slice(0, 10)}</td>
+                    <td>{e.branch}</td>
+                    <td className="whitespace-nowrap">
+                      <div>{e.runner_name || "—"}</div>
+                      {e.runner_labels.length > 0 && (
+                        <div className="text-muted">{e.runner_labels.join(", ")}</div>
+                      )}
+                    </td>
+                    <td>
+                      {executionUrl ? (
+                        <a
+                          className="text-link underline-offset-2 hover:underline"
+                          href={executionUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {formatWhen(e.created_at)}
+                        </a>
+                      ) : (
+                        formatWhen(e.created_at)
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </>

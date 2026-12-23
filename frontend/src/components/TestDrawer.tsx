@@ -1,6 +1,7 @@
 import type { History, TestCase } from "../api";
 import { breakable } from "../breakable";
 import { daysUntil } from "../format";
+import { safeHttpUrl } from "../safeUrl";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
 import { BrokenPill, isAcknowledged } from "./resultCells";
@@ -31,6 +32,7 @@ export function TestDrawer({
 }) {
   const loaded = history != null && history.test.id === testId;
   const loc = history?.location;
+  const locUrl = safeHttpUrl(loc?.url);
   return (
     <Overlay
       variant="drawer"
@@ -67,10 +69,10 @@ export function TestDrawer({
                 <span className="font-sans text-muted">
                   Location not reported by the test runner
                 </span>
-              ) : loc.url ? (
+              ) : locUrl ? (
                 <a
                   className="text-link underline-offset-2 hover:underline"
-                  href={loc.url}
+                  href={locUrl}
                   target="_blank"
                   rel="noreferrer"
                 >

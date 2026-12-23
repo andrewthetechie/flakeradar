@@ -61,12 +61,6 @@ impl FromRequestParts<AppState> for Signed {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let auth = Auth::from_request_parts(parts, state).await?;
-        if !auth.presented {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Authentication required",
-            ));
-        }
         match auth.caller.id {
             // Only a User signs in with a cookie, so the cookie says which kind.
             Some(user_id) if auth.via_cookie => Ok(Self {
@@ -147,8 +141,11 @@ impl std::fmt::Debug for PasswordBody {
 ///
 /// # Errors
 ///
-/// Answers a password that breaks the policy, or a database failure.
-#[utoipa::path(post, path = "/api/account/password", tag = "account", responses((status = 204, description = "Changed"), (status = 403, description = "The current password is wrong")))]
+/// Answers 422 for a password that breaks the policy or matches the current
+/// one, 403 for a wrong current password, or a database failure.
+#[utoipa::path(post, path = "/api/account/password", tag = "account", responses((status = 204, description = "Changed"), (status = 403, description = "The current password is wrong"), (status = 422, description = "The new password breaks the policy or matches the current one")),
+    security(("session" = []))
+)]
 pub(crate) async fn change_password(
     State(state): State<AppState>,
     signed: Signed,
@@ -158,6 +155,13 @@ pub(crate) async fn change_password(
     bounded(&body.new_password)?;
     validate_password(&body.new_password)
         .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    if body.new_password == body.current_password {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The new password must differ from the current password",
+        )
+        .into());
+    }
     let user =
         match confirm_password(&state, &signed, body.current_password, "password.change").await? {
             Ok(user) => user,
@@ -205,7 +209,9 @@ fn already_on() -> RouteError {
 ///
 /// Answers 409 when no key is configured or 2FA is already on, or a database
 /// failure.
-#[utoipa::path(post, path = "/api/account/totp/start", tag = "account", responses((status = 200, body = TotpStartOut), (status = 409, description = "2FA is not available or already on")))]
+#[utoipa::path(post, path = "/api/account/totp/start", tag = "account", responses((status = 200, body = TotpStartOut), (status = 409, description = "2FA is not available or already on")),
+    security(("session" = []))
+)]
 pub(crate) async fn totp_start(
     State(state): State<AppState>,
     signed: Signed,
@@ -255,10 +261,13 @@ impl std::fmt::Debug for CodeBody {
 /// # Errors
 ///
 /// Answers 409 with no enrollment under way, or a database failure.
-#[utoipa::path(post, path = "/api/account/totp/confirm", tag = "account", responses((status = 200, body = RecoveryCodesOut), (status = 403, description = "Wrong code"), (status = 409, description = "No enrollment under way")))]
+#[utoipa::path(post, path = "/api/account/totp/confirm", tag = "account", responses((status = 200, body = RecoveryCodesOut), (status = 403, description = "Wrong code"), (status = 409, description = "No enrollment under way")),
+    security(("session" = []))
+)]
 pub(crate) async fn totp_confirm(
     State(state): State<AppState>,
     signed: Signed,
+    client: Client,
     SecretJson(body): SecretJson<CodeBody>,
 ) -> RouteResult<Response> {
     let ip = signed.client_ip.as_deref();
@@ -310,8 +319,11 @@ pub(crate) async fn totp_confirm(
     if !totp_store::confirm(
         state.pool(),
         &sealed,
-        step,
-        &hashes,
+        totp_store::Confirmation {
+            step,
+            code_hashes: &hashes,
+            keep_secret: client.cookie.as_deref().unwrap_or_default(),
+        },
         &signed.caller,
         ip,
         now,
@@ -334,7 +346,9 @@ pub(crate) async fn totp_confirm(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/api/account/totp/disable", tag = "account", responses((status = 204, description = "2FA is off"), (status = 403, description = "The current password is wrong")))]
+#[utoipa::path(post, path = "/api/account/totp/disable", tag = "account", responses((status = 204, description = "2FA is off"), (status = 403, description = "The current password is wrong")),
+    security(("session" = []))
+)]
 pub(crate) async fn totp_disable(
     State(state): State<AppState>,
     signed: Signed,
@@ -361,7 +375,9 @@ pub(crate) async fn totp_disable(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(get, path = "/api/account/sessions", tag = "account", responses((status = 200, body = SessionListOut)))]
+#[utoipa::path(get, path = "/api/account/sessions", tag = "account", responses((status = 200, body = SessionListOut)),
+    security(("session" = []))
+)]
 pub(crate) async fn sessions(
     State(state): State<AppState>,
     signed: Signed,
@@ -397,7 +413,9 @@ pub struct SessionPath {
 /// # Errors
 ///
 /// Answers 404 for a session that is not the User's, or a database failure.
-#[utoipa::path(delete, path = "/api/account/sessions/{id}", tag = "account", params(("id" = i64, Path, description = "The session's id")), responses((status = 204, description = "Ended"), (status = 404, description = "Session not found")))]
+#[utoipa::path(delete, path = "/api/account/sessions/{id}", tag = "account", params(("id" = i64, Path, description = "The session's id")), responses((status = 204, description = "Ended"), (status = 404, description = "Session not found")),
+    security(("session" = []))
+)]
 pub(crate) async fn end_session(
     State(state): State<AppState>,
     signed: Signed,
@@ -449,7 +467,9 @@ impl Validate for ActivityQuery {
 /// # Errors
 ///
 /// Answers a bad page or a database failure.
-#[utoipa::path(get, path = "/api/account/activity", tag = "account", responses((status = 200, body = AuditEventListOut)))]
+#[utoipa::path(get, path = "/api/account/activity", tag = "account", responses((status = 200, body = AuditEventListOut)),
+    security(("session" = []))
+)]
 pub(crate) async fn activity(
     State(state): State<AppState>,
     signed: Signed,

@@ -23,14 +23,9 @@ use flakeradar_core::lax::text_int;
 use flakeradar_core::notify::WebhookFormat;
 use serde_json::Value;
 use thiserror::Error;
+use url::Url;
 
 use crate::totp_key::{TotpKeyError, TotpKeys};
-
-/// The token a fresh install ships with, which start-up refuses to keep.
-///
-/// A real deployment must set `FLAKERADAR_API_TOKEN`; the default exists only so
-/// a throwaway local demo can start with `FLAKERADAR_ALLOW_INSECURE=1`.
-pub const DEFAULT_INSECURE_TOKEN: &str = "changeme";
 
 /// The database a fresh install expects.
 pub const DEFAULT_DATABASE_URL: &str =
@@ -38,9 +33,9 @@ pub const DEFAULT_DATABASE_URL: &str =
 
 /// The address the server binds when nothing says otherwise.
 ///
-/// Loopback, because every read API is unauthenticated by design: a self-hosted
-/// instance must not be reachable from the network until its operator asks for
-/// it. The container image sets `FLAKERADAR_HOST=0.0.0.0` instead.
+/// Loopback, so a self-hosted instance is not reachable from the network until
+/// its operator asks for it. The container image sets `FLAKERADAR_HOST=0.0.0.0`
+/// instead.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 
 /// The port the server binds when nothing says otherwise.
@@ -75,6 +70,100 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// The public URL setting, parsed once into a normalized origin.
+///
+/// The scheme and host are compared in lower case and a default port is dropped,
+/// so `HTTPS://Flake.Example.com:443` has the same origin as
+/// `https://flake.example.com`. The original text stays for links.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublicUrl {
+    text: String,
+    parsed: Option<Url>,
+}
+
+impl PublicUrl {
+    /// Parses `value` after trimming surrounding whitespace.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        let text = value.trim().to_owned();
+        let parsed = Url::parse(&text).ok();
+        Self { text, parsed }
+    }
+
+    /// Refuses a setting that names no `http` or `https` origin.
+    ///
+    /// No browser sends an `Origin` such a value matches, so every sign-in would
+    /// answer 403. An unset value is accepted.
+    fn check(&self) -> Result<(), SettingsError> {
+        let web = self
+            .parsed
+            .as_ref()
+            .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some());
+        if web || self.text.is_empty() {
+            return Ok(());
+        }
+        Err(SettingsError::InvalidValue {
+            variable: "FLAKERADAR_PUBLIC_URL".to_owned(),
+            value: self.text.clone(),
+            expected: "an http:// or https:// URL such as https://flakeradar.example.com",
+        })
+    }
+
+    /// The setting as written, without surrounding whitespace.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the setting is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The normalized origin, with no path, query or fragment.
+    #[must_use]
+    pub fn origin(&self) -> Option<String> {
+        self.parsed
+            .as_ref()
+            .map(|url| url.origin().ascii_serialization())
+    }
+
+    /// Whether the setting names an HTTPS origin.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.parsed
+            .as_ref()
+            .is_some_and(|url| url.scheme() == "https" && url.host().is_some())
+    }
+
+    /// The OAuth issuer this setting names, when it can be one.
+    ///
+    /// It can when it is an `https` URL, or an `http` URL of the local host,
+    /// with no path, query or user information. The answer has no trailing slash.
+    #[must_use]
+    pub fn issuer(&self) -> Option<String> {
+        let url = self.parsed.as_ref()?;
+        let secure = match url.scheme() {
+            "https" => url.host().is_some(),
+            "http" => crate::oauth::redirect::is_loopback(url),
+            _ => false,
+        };
+        let bare = url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none();
+        (secure && bare).then(|| url.origin().ascii_serialization())
+    }
+}
+
+impl fmt::Display for PublicUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// Why the configuration cannot be used.
 #[derive(Debug, Error)]
 pub enum SettingsError {
@@ -102,7 +191,7 @@ pub enum SettingsError {
         /// What the field accepts, in words.
         expected: String,
     },
-    /// A TOTP key setting cannot be used.
+    /// An encryption key setting cannot be used.
     #[error(transparent)]
     TotpKey(#[from] TotpKeyError),
     /// The database URL is not a PostgreSQL URL.
@@ -130,12 +219,6 @@ pub enum SettingsError {
         /// The 1-based number of the line that does not parse.
         line: usize,
     },
-    /// The shipped default token is still in use without the opt-in.
-    #[error(
-        "FLAKERADAR_API_TOKEN is still the default 'changeme'. Set a real token (see .env.example) \
-         or set FLAKERADAR_ALLOW_INSECURE=1 for a throwaway local demo."
-    )]
-    InsecureToken,
 }
 
 /// The variable holding one setting.
@@ -472,8 +555,6 @@ fn read_github(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsErr
 /// it under a running request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The shared token CI systems send, and MCP clients send as a Bearer token.
-    pub api_token: Secret,
     /// The PostgreSQL URL, in any of the spellings [`flakeradar_db::connect`] takes.
     ///
     /// It is a [`Secret`] because it holds the database password.
@@ -512,7 +593,7 @@ pub struct Settings {
     /// refiled; `0` disables reopening. Defaults to `defaults::GITHUB_REOPEN_DAYS`.
     pub github_reopen_days: i64,
     /// The public base URL of this instance, used for deep links. Empty means none.
-    pub public_url: String,
+    pub public_url: PublicUrl,
     /// Comma-separated IP addresses or CIDRs whose forwarded client IP headers
     /// are trusted. Empty means no proxy is trusted.
     pub trusted_proxies: String,
@@ -520,10 +601,11 @@ pub struct Settings {
     pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
     /// Whether MCP sign-in fetches Client ID Metadata Documents.
     pub oauth_client_metadata: bool,
-    /// The keys that seal TOTP secrets, from `FLAKERADAR_TOTP_KEY`,
-    /// `FLAKERADAR_TOTP_KEY_PREVIOUS` or their `_FILE` forms.
+    /// The encryption keys, which today seal TOTP secrets, from
+    /// `FLAKERADAR_ENCRYPTION_KEY`, `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` or
+    /// their `_FILE` forms.
     pub totp_keys: TotpKeys,
-    /// How many days Audit log entries and daily read counts are kept.
+    /// How many days Audit log entries and daily read counts are kept; at least 1.
     pub audit_retention_days: i64,
     /// The Flakiness score at or above which a Test or Job counts as flaky.
     pub flake_threshold: f64,
@@ -593,7 +675,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            api_token: Secret::new(DEFAULT_INSECURE_TOKEN),
             database_url: Secret::new(DEFAULT_DATABASE_URL),
             score_window: defaults::SCORE_WINDOW,
             score_decay: defaults::SCORE_DECAY,
@@ -608,7 +689,7 @@ impl Default for Settings {
             github_fixed_streak: 0,
             github_close_fixed: false,
             github_reopen_days: defaults::GITHUB_REOPEN_DAYS,
-            public_url: String::new(),
+            public_url: PublicUrl::default(),
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),
             oauth_client_metadata: true,
@@ -697,10 +778,6 @@ impl Settings {
         let raw = Raw { values };
         let mut settings = Self::default();
         set_if_some(
-            &mut settings.api_token,
-            raw.text("API_TOKEN").map(Secret::new),
-        );
-        set_if_some(
             &mut settings.database_url,
             raw.text("DATABASE_URL").map(Secret::new),
         );
@@ -709,7 +786,10 @@ impl Settings {
         set_if_some(&mut settings.broken_streak, raw.whole("BROKEN_STREAK")?);
         set_if_some(&mut settings.new_test_days, raw.whole("NEW_TEST_DAYS")?);
         read_github(&mut settings, &raw)?;
-        set_if_some(&mut settings.public_url, raw.text("PUBLIC_URL"));
+        set_if_some(
+            &mut settings.public_url,
+            raw.text("PUBLIC_URL").map(|text| PublicUrl::parse(&text)),
+        );
         settings.totp_keys = TotpKeys::from_map(values)?;
         set_if_some(&mut settings.trusted_proxies, raw.text("TRUSTED_PROXIES"));
         set_if_some(
@@ -779,6 +859,7 @@ impl Settings {
         set_if_some(&mut settings.host, raw.text("HOST"));
         set_if_some(&mut settings.port, raw.port("PORT")?);
         settings.validate()?;
+        settings.public_url.check()?;
         settings.trusted_proxy_ranges = parse_trusted_proxies(&settings.trusted_proxies)?;
         settings.check_database_url()?;
         Ok(settings)
@@ -787,16 +868,17 @@ impl Settings {
     /// Reads `.env` from `path`, with real variables winning.
     ///
     /// The file is only a convenience: a value in `process` overrides it, and a
-    /// missing file is not an error. `FLAKERADAR_ALLOW_INSECURE` is not read
-    /// here: [`check_api_token`] reads it from the process environment, so a value
-    /// in `.env` can never lift the default-token refusal.
+    /// missing file is not an error. A removed authentication variable found in
+    /// either the file or the process logs one warning and is otherwise ignored.
     ///
     /// # Errors
     ///
     /// Returns [`SettingsError::EnvFile`] when the file exists but cannot be read
     /// or parsed, and the same errors [`Settings::from_map`] gives.
     pub fn from_env() -> Result<Self, SettingsError> {
-        Self::from_map(&environment_values(Path::new(".env"), std::env::vars())?)
+        let values = environment_values(Path::new(".env"), std::env::vars())?;
+        warn_removed_settings(&values);
+        Self::from_map(&values)
     }
 
     /// Refuses a value that no configuration of its field could mean.
@@ -866,7 +948,7 @@ impl Settings {
             &self.score_history_retention_days,
             &0,
         )?;
-        at_least("AUDIT_RETENTION_DAYS", &self.audit_retention_days, &0)?;
+        at_least("AUDIT_RETENTION_DAYS", &self.audit_retention_days, &1)?;
         let _ = parse_trusted_proxies(&self.trusted_proxies)?;
         at_least("PRUNE_BATCH", &self.prune_batch, &1)?;
         wait_of("PRUNE_TIME_BUDGET_SECONDS", self.prune_time_budget_seconds)?;
@@ -961,59 +1043,26 @@ impl Settings {
     }
 }
 
-/// The variable that allows the shipped default token for a throwaway demo.
-///
-/// It is not a [`Settings`] field, because it can only lift the default-token
-/// refusal and never configures the server. It is read from the process
-/// environment rather than from `.env`, so a file in the checkout cannot lift the
-/// refusal on its own.
-pub const ALLOW_INSECURE_VARIABLE: &str = "FLAKERADAR_ALLOW_INSECURE";
+/// The two variables that no longer configure the server.
+pub const REMOVED_VARIABLES: [&str; 2] = ["FLAKERADAR_API_TOKEN", "FLAKERADAR_ALLOW_INSECURE"];
 
-/// Refuses the shipped default token unless the operator opted in.
+/// Warns once when a removed authentication setting is still present.
 ///
-/// `allow_insecure` is the raw value of [`ALLOW_INSECURE_VARIABLE`], or `None`
-/// when the variable is unset. When it opts in, a warning names the default
-/// token, because the running instance is open to anyone who reaches it.
-///
-/// # Errors
-///
-/// Returns [`SettingsError::InsecureToken`] when `token` is the shipped default
-/// and the opt-in is not `1`.
-pub fn check_api_token(token: &str, allow_insecure: Option<&str>) -> Result<(), SettingsError> {
-    if token != DEFAULT_INSECURE_TOKEN {
-        return Ok(());
+/// The variable names are logged, never their values: `FLAKERADAR_API_TOKEN`
+/// held a secret. Startup continues because the new authentication path needs no
+/// migration and refusing to start would strand an upgrade.
+const REMOVED_SETTINGS_WARNING: &str = "removed authentication settings are ignored; use Users and API tokens instead (see docs/upgrading-to-0.5.md)";
+
+fn warn_removed_settings(values: &BTreeMap<String, String>) {
+    let present: Vec<&str> = REMOVED_VARIABLES
+        .into_iter()
+        .filter(|name| values.contains_key(*name))
+        .collect();
+    if present.is_empty() {
+        return;
     }
-    if allow_insecure.map(str::trim) == Some("1") {
-        tracing::warn!(
-            name: "settings.token_default",
-            { token.is_default = true },
-            "FLAKERADAR_API_TOKEN is the default 'changeme' — set a real token.",
-        );
-        return Ok(());
-    }
-    Err(SettingsError::InsecureToken)
-}
-
-/// Whether a [`Settings`] token is the shipped default.
-#[must_use]
-pub fn is_default_token(token: &str) -> bool {
-    token == DEFAULT_INSECURE_TOKEN
-}
-
-/// Refuses to serve with the shipped default token, unless the operator opted in.
-///
-/// This is the start-up gate the binary runs before it touches the database, so
-/// an instance left on `changeme` never answers a request.
-///
-/// # Errors
-///
-/// Returns [`SettingsError::InsecureToken`] when the token is the default and
-/// `allow_insecure` is not `1`.
-pub fn assert_secure_token(
-    settings: &Settings,
-    allow_insecure: Option<&str>,
-) -> Result<(), SettingsError> {
-    check_api_token(settings.api_token.expose(), allow_insecure)
+    let variables = present.join(", ");
+    tracing::warn!(name: "settings.removed", variables = %variables, message = REMOVED_SETTINGS_WARNING);
 }
 
 /// The variables from the `.env` file at `path` overlaid with `process`.

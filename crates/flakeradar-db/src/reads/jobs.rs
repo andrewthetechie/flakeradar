@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::{
     dto::ExplainingTestOut, dto::JobExecutionOut, dto::JobHistoryOut, dto::JobOut,
-    dto::JobSummaryOut, dto::RunnerStatOut, helpers::trend_for, model::EntityKind,
-    model::JobOutcome, model::JobStatus, types::CiRunAttempt,
+    dto::JobSummaryOut, dto::RunnerStatOut, helpers::job_url, helpers::trend_for,
+    model::EntityKind, model::JobOutcome, model::JobStatus, types::CiRunAttempt,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 use serde_json::Value as JsonValue;
@@ -155,7 +155,7 @@ fn job_executions_out(
             ci_run_id: ci_run_id(&get::<String>(execution, "ci_run_id")?, "ci_run_id")?,
             ci_run_attempt: i64::from(get::<i32>(execution, "ci_run_attempt")?),
             ci_job_id,
-            url: get(execution, "url")?,
+            url: job_url(&get::<String>(execution, "url")?),
             runner_name: get(execution, "runner_name")?,
             runner_labels: runner_labels(execution)?,
             started_at: optional_timestamp(execution, "started_at")?,

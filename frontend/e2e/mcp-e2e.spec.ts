@@ -47,6 +47,11 @@ class Callback {
     return this.seen[0].searchParams;
   }
 
+  /** How many callbacks the browser reached (0 proves nothing was approved). */
+  get hits(): number {
+    return this.seen.length;
+  }
+
   close(): void {
     this.server.closeAllConnections();
     this.server.close();
@@ -145,13 +150,21 @@ async function openApproval(page: Page, url: string, clientName: string) {
   await patiently(page.getByRole("heading", { name: clientName })).toBeVisible();
 }
 
+/** Arms the deliberate approval guard with a real pointer move inside the page. */
+async function armDecision(page: Page, name = "Approve") {
+  await page.mouse.move(20, 20);
+  await patiently(page.getByRole("button", { name })).toBeEnabled();
+}
+
 /** Signs a client in through the browser and answers its access token. */
 async function connect(page: Page, clientName: string, readOnly: boolean): Promise<string> {
   const callback = await Callback.listen();
   try {
     const client = await startSignIn(clientName, callback);
     await openApproval(page, client.authorizeUrl, clientName);
-    if (readOnly) await page.getByRole("checkbox", { name: /Read only/ }).check();
+    // Read only is selected by default; Full access is the explicit choice.
+    if (!readOnly) await page.getByRole("radio", { name: /Full access/ }).check();
+    await armDecision(page);
     await page.getByRole("button", { name: "Approve" }).click();
     const answer = await callback.answer();
     // The callback has the answer before the browser finishes the redirect, and
@@ -196,6 +209,7 @@ test("a denied client gets access_denied and no code", async ({ page }) => {
   try {
     const client = await startSignIn("Denied agent", callback);
     await openApproval(page, client.authorizeUrl, "Denied agent");
+    await armDecision(page, "Deny");
     await page.getByRole("button", { name: "Deny" }).click();
     const answer = await callback.answer();
     // The callback has the answer before the browser finishes the redirect, and
@@ -231,4 +245,84 @@ test("a read-only grant reads and cannot write", async ({ page }) => {
     .getByRole("row")
     .filter({ hasText: "Reading agent" });
   await patiently(row).toContainText("read-only");
+});
+
+test("a popup double-click attack cannot approve an authorization request", async ({
+  page,
+  context,
+}) => {
+  const callback = await Callback.listen();
+  try {
+    const client = await startSignIn("Double click agent", callback);
+    // Sign the browser context in, so the attack page's navigation reaches the
+    // approval page with a live session, as a signed-in visitor would.
+    const login = await context.request.post(`${ORIGIN}/api/auth/login`, {
+      headers: { origin: ORIGIN },
+      data: ADMIN,
+    });
+    expect(login.ok()).toBe(true);
+
+    // The attacker's page opens a popup over itself and then turns itself into
+    // the approval URL. The first press of the user's double-click closes the
+    // popup; the second lands on the page below, where Approve sits.
+    await context.route("http://attacker.test/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/atk") {
+        void route.fulfill({
+          status: 200,
+          contentType: "text/html",
+          body: `<!doctype html><link rel="icon" href="data:,">
+            <h1>Win a prize</h1>
+            <button id="b" style="font-size:30px">Start</button>
+            <script>
+              document.getElementById("b").addEventListener("click", () => {
+                window.open("/pop", "pop", "width=1280,height=720,left=0,top=0");
+                setTimeout(() => { location.href = ${JSON.stringify(client.authorizeUrl)}; }, 50);
+              });
+            </script>`,
+        });
+        return;
+      }
+      void route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: `<!doctype html><link rel="icon" href="data:,">
+          <h1>Double-click here</h1>
+          <script>addEventListener("mousedown", () => window.close());</script>`,
+      });
+    });
+
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/oauth/authorize"
+      ) {
+        posts.push(request.url());
+      }
+    });
+    await page.goto("http://attacker.test/atk");
+    const popupPromise = context.waitForEvent("page");
+    await page.click("#b");
+    const popup = await popupPromise;
+    await patiently(page.getByRole("heading", { name: "Double click agent" })).toBeVisible();
+    const approve = page.getByRole("button", { name: "Approve" });
+    const box = await approve.boundingBox();
+    expect(box).not.toBeNull();
+    const x = (box?.x ?? 0) + (box?.width ?? 0) / 2;
+    const y = (box?.y ?? 0) + (box?.height ?? 0) / 2;
+    await popup.mouse.move(x, y);
+    const closed = popup.waitForEvent("close");
+    await popup.mouse.down().catch(() => {});
+    await closed;
+    // The second press of the double-click arrives immediately after focus
+    // returns; the guard must still hold the buttons down.
+    await page.mouse.click(x, y);
+    await page.waitForTimeout(1200);
+    expect(page.url()).toContain("/oauth/authorize");
+    expect(callback.hits).toBe(0);
+    expect(posts).toEqual([]);
+  } finally {
+    callback.close();
+  }
 });

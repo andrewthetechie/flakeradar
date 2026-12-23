@@ -251,6 +251,16 @@ describe("JobDrawer", () => {
     expect(link).toHaveAttribute("href", "https://github.com/acme/app/actions/runs/2/jobs/J2");
   });
 
+  it("never renders a non-http execution URL as a link", () => {
+    renderDrawer({
+      executions: history.executions.map((e) => ({
+        ...e,
+        url: e.id === 2 ? "javascript:alert(1)" : "data:text/html,<script>x</script>",
+      })),
+    });
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
   it("does not close on another key", () => {
     const { onClose } = renderDrawer();
     fireEvent.keyDown(window, { key: "Enter" });

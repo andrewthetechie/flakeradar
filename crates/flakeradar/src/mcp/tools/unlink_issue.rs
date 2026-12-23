@@ -10,10 +10,11 @@ use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use flakeradar_db::issue_links;
+use flakeradar_db::issue_links::{self, IssueLinkError, LinkError};
 
 use crate::mcp::{
-    BoxFuture, McpServer, ToolAnswer, ToolResult, lax_optional_integer, nullable, one_target, parse,
+    BoxFuture, McpServer, ToolAnswer, ToolFailure, ToolResult, lax_optional_integer, nullable,
+    one_target, parse,
 };
 
 /// The tool's name on the wire.
@@ -76,7 +77,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
     Box::pin(async move {
         let args: UnlinkIssueArgs = parse(arguments)?;
         let (kind, id) = one_target(args.test_id, args.job_id)?;
-        let linked = issue_links::unlink_issue(
+        let linked = match issue_links::unlink_issue(
             server.pool(),
             &server.caller().scope,
             server.caller(),
@@ -85,7 +86,15 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
             id,
             &server.read_settings(),
         )
-        .await?;
+        .await
+        {
+            Ok(linked) => linked,
+            Err(LinkError::Refused(IssueLinkError::NotFound(detail))) => {
+                server.deny_miss("issue.unlink", flakeradar_db::audit::Target::from(kind), id);
+                return Err(ToolFailure::Missing(detail));
+            }
+            Err(error) => return Err(error.into()),
+        };
         ToolAnswer::shaped(LISTS, &linked)
     })
 }

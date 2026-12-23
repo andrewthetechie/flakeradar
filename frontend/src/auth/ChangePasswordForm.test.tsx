@@ -46,6 +46,24 @@ describe("ChangePasswordForm", () => {
     expect(screen.getByRole("button", { name: "Change password" })).toBeDisabled();
   });
 
+  it("refuses a new password equal to the current one before sending", async () => {
+    const user = userEvent.setup();
+    const onSaved = vi.fn(async () => {});
+    const urls = stubAuthFetch([]);
+    render(<ChangePasswordForm onSaved={onSaved} />);
+    await fill(user, "Good-enough-1!", "Good-enough-1!");
+    expect(screen.getByRole("button", { name: "Change password" })).toBeDisabled();
+    expect(
+      screen.getByText(/new password must be different from your current password/i),
+    ).toBeInTheDocument();
+    await user.clear(screen.getByLabelText("New password"));
+    await user.type(screen.getByLabelText("New password"), "Other-enough-2!");
+    await user.clear(screen.getByLabelText("Repeat new password"));
+    await user.type(screen.getByLabelText("Repeat new password"), "Other-enough-2!");
+    expect(screen.getByRole("button", { name: "Change password" })).toBeEnabled();
+    expect(urls).toEqual([]);
+  });
+
   it("sends current and new, then refreshes", async () => {
     const user = userEvent.setup();
     const onSaved = vi.fn(async () => {});

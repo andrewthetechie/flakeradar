@@ -77,22 +77,24 @@ FlakeRadar is one binary plus a PostgreSQL database. Docker Compose runs both.
 In a clone of this repository:
 
 ```bash
-cp .env.example .env
-# Set FLAKERADAR_API_TOKEN in .env. To make a token: openssl rand -base64 32
-docker compose up --build
+cp .env.example .env      # set FLAKERADAR_PUBLIC_URL and POSTGRES_PASSWORD
+docker compose up --build -d
+docker compose run --rm flakeradar admin create admin   # prompts for a password
 ```
 
-Open `http://localhost:8000`. The dashboard, the API and the MCP server are on
-this address.
-
-To load demo data, run the sample script. It needs Python and the `httpx`
-package:
+Sign in at `http://localhost:8000` with that admin, then create an API token
+with write access on `/admin/tokens`. Load demo data with the token secret
+(Python and `httpx` needed):
 
 ```bash
-python samples/simulate_ci.py http://localhost:8000 "<your FLAKERADAR_API_TOKEN>"
+FLAKERADAR_TOKEN="<the token secret>" python samples/simulate_ci.py http://localhost:8000
 ```
 
 Then open `http://localhost:8000/?repo=demo/shop`.
+
+[Users, tokens and Scopes](docs/access.md) covers the first admin on a bare
+binary or plain Docker, the scripted bootstrap, Users, 2FA, and the Audit log.
+[docs/upgrading-to-0.5.md](docs/upgrading-to-0.5.md) covers an older install.
 
 To run the release binary without Docker, or to build from source, see
 [Deploy FlakeRadar](docs/deployment.md).
@@ -127,6 +129,7 @@ has the full guide:
 |---|---|
 | [Deploy FlakeRadar](docs/deployment.md) | Docker Compose, the release binary, building from source, replicas. |
 | [Configuration](docs/configuration.md) | Each `FLAKERADAR_` setting and its default, and logging. |
+| [Users, tokens and Scopes](docs/access.md) | The first admin, Users, 2FA, API tokens, Scopes, and the Audit log. |
 | [Monitoring](docs/monitoring.md) | Health checks and Prometheus metrics. |
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |

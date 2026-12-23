@@ -5,6 +5,10 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const assign = vi.fn();
+const trustedEvents = vi.hoisted(() => new WeakSet<Event>());
+vi.mock("./trustedEvent", () => ({
+  isTrustedEvent: (event: Event) => trustedEvents.has(event),
+}));
 vi.mock("./redirect", () => ({
   assign: (url: string) => assign(url),
   isWebUrl: (url: string) => /^https?:/i.test(url),
@@ -81,13 +85,33 @@ function stubAuthorize(reply: () => AuthorizeAnswer) {
   return { posts };
 }
 
-beforeEach(() => at("/oauth/authorize?response_type=code&client_id=client-1"));
+beforeEach(() => {
+  at("/oauth/authorize?response_type=code&client_id=client-1");
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+});
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   assign.mockReset();
   at("/");
 });
+
+/** A real user gesture (jsdom events are untrusted unless marked). */
+function realGesture(key = "Tab") {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true });
+  trustedEvents.add(event);
+  document.dispatchEvent(event);
+}
+
+/** Arms the one-second guard and waits for both decision buttons to enable. */
+async function waitReady() {
+  realGesture();
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled(), {
+    timeout: 3000,
+  });
+}
 
 describe("AuthorizePage", () => {
   it("shows the signed-in user, the client, its redirect host and the access in words", async () => {
@@ -97,10 +121,10 @@ describe("AuthorizePage", () => {
     expect(screen.getByText(/Signed in as/)).toHaveTextContent("ada");
     expect(screen.getByText("cursor://ide.cursor.sh/callback")).toBeInTheDocument();
     expect(screen.getByText(/read access, plus MCP write tools/)).toBeInTheDocument();
-    // Write requested and possible: the read-only choice is free.
-    const checkbox = screen.getByRole("checkbox", { name: /Read only/ });
-    expect(checkbox).not.toBeChecked();
-    expect(checkbox).not.toBeDisabled();
+    // Write requested and possible: Read only is chosen by default.
+    expect(screen.getByRole("radio", { name: /Read only/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Read only/ })).not.toBeDisabled();
+    expect(screen.getByRole("radio", { name: /Full access/ })).not.toBeChecked();
   });
 
   it("warns when the client name is unverified, and stays quiet when verified", async () => {
@@ -131,9 +155,10 @@ describe("AuthorizePage", () => {
   it("forces Read only on, with the reason, when only read was requested", async () => {
     stubAuthorize(() => okAnswer({ requested: "read" }));
     renderPage();
-    const checkbox = await screen.findByRole("checkbox", { name: /Read only/ });
-    expect(checkbox).toBeChecked();
-    expect(checkbox).toBeDisabled();
+    const readOnly = await screen.findByRole("radio", { name: /Read only/ });
+    expect(readOnly).toBeChecked();
+    expect(readOnly).toBeDisabled();
+    expect(screen.getByRole("radio", { name: /Full access/ })).toBeDisabled();
     expect(screen.getByText(/asked only for read access/)).toBeInTheDocument();
     expect(screen.getByText(/read-only access to your Repos/)).toBeInTheDocument();
   });
@@ -141,9 +166,9 @@ describe("AuthorizePage", () => {
   it("forces Read only on when the account cannot write", async () => {
     stubAuthorize(() => okAnswer({ can_write: false }));
     renderPage();
-    const checkbox = await screen.findByRole("checkbox", { name: /Read only/ });
-    expect(checkbox).toBeChecked();
-    expect(checkbox).toBeDisabled();
+    const readOnly = await screen.findByRole("radio", { name: /Read only/ });
+    expect(readOnly).toBeChecked();
+    expect(readOnly).toBeDisabled();
     expect(screen.getByText(/account cannot write/)).toBeInTheDocument();
   });
 
@@ -160,7 +185,9 @@ describe("AuthorizePage", () => {
     });
     renderPage();
     await screen.findByText("Cursor");
-    // Leave Read only unticked: the approval carries write.
+    // Choose Full access: the approval carries write.
+    await user.click(screen.getByRole("radio", { name: /Full access/ }));
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     // While the decision is in flight, both buttons are down: a second
     // submission is impossible, and the request_id goes out once.
@@ -181,22 +208,40 @@ describe("AuthorizePage", () => {
     const { posts } = stubAuthorize(() => okAnswer({ requested: "read" }));
     renderPage();
     await screen.findByText("Cursor");
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Deny" }));
     await vi.waitFor(() => expect(posts.length).toBe(1));
     expect(posts[0]).toEqual({ request_id: "req-1", decision: "deny", read_only: true });
     expect(await screen.findByText(/The decision was sent/)).toBeInTheDocument();
   });
 
-  it("ticking Read only off and on changes the approval it sends", async () => {
+  it("sends read_only true when Read only is chosen, and false for Full access", async () => {
     const user = userEvent.setup();
     const { posts } = stubAuthorize(() => okAnswer());
     renderPage();
     await screen.findByText("Cursor");
-    await user.click(screen.getByRole("checkbox", { name: /Read only/ })); // tick: read-only
+    await user.click(screen.getByRole("radio", { name: /Full access/ }));
+    expect(screen.getByText(/Full access adds MCP write tools/)).toBeInTheDocument();
+    await waitReady();
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await vi.waitFor(() => expect(posts.length).toBe(1));
+    expect(posts[0]).toEqual({ request_id: "req-1", decision: "approve", read_only: false });
+    expect(await screen.findByText(/This page can be closed/)).toBeInTheDocument();
+  });
+
+  it("switching from Full access back to Read only sends read_only true", async () => {
+    const user = userEvent.setup();
+    const { posts } = stubAuthorize(() => okAnswer());
+    renderPage();
+    await screen.findByText("Cursor");
+    await user.click(screen.getByRole("radio", { name: /Full access/ }));
+    await user.click(screen.getByRole("radio", { name: /Read only/ }));
+    expect(screen.getByRole("radio", { name: /Read only/ })).toBeChecked();
+    expect(screen.queryByText(/Full access adds MCP write tools/)).toBeNull();
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     await vi.waitFor(() => expect(posts.length).toBe(1));
     expect(posts[0]).toEqual({ request_id: "req-1", decision: "approve", read_only: true });
-    expect(await screen.findByText(/This page can be closed/)).toBeInTheDocument();
   });
 
   it("refuses a dangerous redirect scheme instead of opening it", async () => {
@@ -209,6 +254,7 @@ describe("AuthorizePage", () => {
     });
     renderPage();
     await screen.findByText("Cursor");
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("redirect this page refuses to open");
@@ -247,6 +293,7 @@ describe("AuthorizePage", () => {
     });
     renderPage();
     await screen.findByText("Cursor");
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     expect(await screen.findByText("already used")).toBeInTheDocument();
     // The failure releases the guard: the user may try Deny instead.
@@ -295,6 +342,7 @@ describe("AuthorizePage failures", () => {
     const { posts } = stubAuthorize(() => okAnswer());
     renderPage();
     await screen.findByText("Cursor");
+    await waitReady();
     const approve = screen.getByRole("button", { name: "Approve" });
     await act(async () => {
       approve.click();
@@ -313,6 +361,7 @@ describe("AuthorizePage failures", () => {
     );
     renderPage();
     await screen.findByText("Cursor");
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
     expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
@@ -345,9 +394,96 @@ describe("AuthorizePage rendering details", () => {
     stubAuthorize(() => okAnswer({ requested: "read" }));
     renderPage();
     await screen.findByText("Cursor");
+    await waitReady();
     await user.click(screen.getByRole("button", { name: "Deny" }));
     const status = await screen.findByText(/^The decision was sent/);
     expect(status).toHaveAttribute("role", "status");
     void within;
+  });
+});
+
+describe("AuthorizePage: deliberate decision guard (finding F-DBLCLICK)", () => {
+  beforeEach(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it("keeps Approve and Deny disabled until focused and visible for a second and a real gesture", async () => {
+    stubAuthorize(() => okAnswer({ requested: "read" }));
+    renderPage();
+    await screen.findByText("Cursor");
+    const approve = screen.getByRole("button", { name: "Approve" });
+    const deny = screen.getByRole("button", { name: "Deny" });
+    expect(approve).toBeDisabled();
+    expect(deny).toBeDisabled();
+    expect(approve).toHaveAccessibleDescription(/visible and focused/);
+    expect(deny).toHaveAccessibleDescription(/visible and focused/);
+
+    // Time alone does not arm it, and synthetic events do not count.
+    await sleep(1100);
+    expect(approve).toBeDisabled();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    document.dispatchEvent(new MouseEvent("pointermove", { bubbles: true }));
+    await sleep(50);
+    expect(approve).toBeDisabled();
+
+    // A real gesture after the second has passed arms both.
+    realGesture();
+    await vi.waitFor(() => expect(approve).toBeEnabled());
+    expect(deny).toBeEnabled();
+  });
+
+  it("restarts the wait and the gesture requirement after focus returns", async () => {
+    stubAuthorize(() => okAnswer({ requested: "read" }));
+    renderPage();
+    await screen.findByText("Cursor");
+    const approve = screen.getByRole("button", { name: "Approve" });
+    realGesture();
+    await sleep(300);
+    window.dispatchEvent(new Event("blur"));
+    expect(approve).toBeDisabled();
+
+    await sleep(1100);
+    expect(approve).toBeDisabled();
+    window.dispatchEvent(new Event("focus"));
+    await sleep(1100);
+    // The earlier gesture no longer counts after the break.
+    expect(approve).toBeDisabled();
+    realGesture();
+    await vi.waitFor(() => expect(approve).toBeEnabled());
+  });
+
+  it("steady clicks for three seconds with a moving pointer approve nothing", async () => {
+    const { posts } = stubAuthorize(() => okAnswer({ requested: "read" }));
+    renderPage();
+    await screen.findByText("Cursor");
+    const approve = screen.getByRole("button", { name: "Approve" });
+    const deny = screen.getByRole("button", { name: "Deny" });
+    for (let elapsed = 0; elapsed < 3000; elapsed += 125) {
+      for (const type of ["pointermove", "pointerdown"]) {
+        const event = new MouseEvent(type, { bubbles: true });
+        trustedEvents.add(event);
+        document.dispatchEvent(event);
+      }
+      approve.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await sleep(125);
+    }
+    expect(approve).toBeDisabled();
+    expect(deny).toBeDisabled();
+    expect(posts).toEqual([]);
+  });
+
+  it("offers Read only and Full access with Read only selected when write is requested", async () => {
+    stubAuthorize(() => okAnswer({ requested: "write" }));
+    renderPage();
+    await screen.findByText("Cursor");
+    expect(screen.getByRole("radio", { name: /Read only/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Full access/ })).not.toBeChecked();
   });
 });

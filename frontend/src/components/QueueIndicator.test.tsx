@@ -82,7 +82,8 @@ describe("QueueIndicator", () => {
     });
     expect(screen.getByText("3 days ago")).toBeInTheDocument();
     const dismiss = screen.getByText(/curl -X DELETE/);
-    expect(dismiss).toHaveTextContent('-H "X-API-Key: $FLAKERADAR_API_TOKEN"');
+    expect(dismiss).toHaveTextContent('-H "X-API-Key: $FLAKERADAR_TOKEN"');
+    expect(dismiss).not.toHaveTextContent(["FLAKERADAR", "API_TOKEN"].join("_"));
     expect(dismiss).toHaveTextContent("/api/reports/<id>");
   });
 

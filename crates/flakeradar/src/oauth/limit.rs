@@ -1,4 +1,4 @@
-//! The limit on registrations from all addresses together.
+//! The limits on registrations, and on the metadata fetches one User starts.
 
 // Rust guideline compliant 2026-07-21
 
@@ -12,8 +12,18 @@ use governor::middleware::NoOpMiddleware;
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
 
-/// Registrations that may arrive at once. Well above the per-address burst, so
-/// one address cannot use up everybody's share.
+/// Registrations one address may send at once, and how long one more takes.
+/// The refill is a tenth of everybody's, so no address can use that up.
+pub(crate) const ADDRESS_REGISTRATIONS: (u32, Duration) = (10, Duration::from_secs(60));
+
+/// The same for one IPv6 /48: a fifth of the shared burst and of its refill.
+pub(crate) const NETWORK_REGISTRATIONS: (u32, Duration) = (20, Duration::from_secs(30));
+
+/// Metadata fetches one User may start at once, and how long one more takes. A
+/// document is remembered, so signing a client in seldom needs a second one.
+pub(crate) const USER_FETCHES: (u32, Duration) = (5, Duration::from_secs(10));
+
+/// Registrations that may arrive at once from everybody.
 const BURST: u32 = 100;
 
 /// How often one more is allowed.

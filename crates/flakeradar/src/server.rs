@@ -8,7 +8,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use crate::app::{AppState, build_app};
 use crate::digest::DigestWorker;
 use crate::github::Api;
 use crate::github_worker::GitHubWorker;
+use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
 use crate::webhooks::WebhookWorker;
 use crate::worker::{AdvisoryLock, LeaderTask, ReportWorker, RetentionPrune};
@@ -36,6 +37,7 @@ pub struct Server {
     app: Router,
     pool: DatabaseConnection,
     worker: Arc<ReportWorker>,
+    refusals: Arc<RefusalLimit>,
 }
 
 /// The Notification task, built only when at least one Webhook URL is configured.
@@ -50,7 +52,7 @@ fn webhook_task(settings: &Settings) -> anyhow::Result<Option<Arc<WebhookWorker>
     Ok(Some(Arc::new(WebhookWorker::new(
         target.urls,
         target.format,
-        &settings.public_url,
+        settings.public_url.as_str(),
     )?)))
 }
 
@@ -83,6 +85,57 @@ fn digest_task(
     .map(|worker| Some(Arc::new(worker)))
 }
 
+/// Logs the start-up conditions an operator must know about and cannot hear from
+/// a later request.
+///
+/// A fresh install with no User is told how to create the first admin, because
+/// there is no default account and every closed route answers 401. An HTTPS
+/// public URL with no trusted proxy shares one client address between every
+/// client for the login limits, which would let one address throttle all logins.
+/// A listener beyond loopback without an HTTPS public URL leaves the session
+/// cookie without `Secure` and turns the login captcha off.
+const NO_USERS_WARNING: &str =
+    "no User exists yet; create the first admin with: flakeradar admin create <username>";
+const SHARED_ADDRESS_WARNING: &str = "PUBLIC_URL is https and TRUSTED_PROXIES is empty; every client shares one address for the login limits";
+const NON_LOOPBACK_HTTP_WARNING: &str = "the server listens on more than loopback and PUBLIC_URL is not https; the session cookie is not Secure and the login captcha is off; set PUBLIC_URL to this instance's https:// URL";
+
+/// Whether a bind host listens only on loopback.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether `settings` names an HTTPS public URL.
+fn has_https_public_url(settings: &Settings) -> bool {
+    settings.public_url.is_https()
+}
+
+async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow::Result<()> {
+    if flakeradar_db::login::setup_required(pool)
+        .await
+        .context("checking whether any User exists")?
+    {
+        tracing::warn!(name: "server.no_users", message = NO_USERS_WARNING);
+    }
+    if has_https_public_url(settings) && settings.trusted_proxy_nets().is_empty() {
+        tracing::warn!(
+            name: "server.trusted_proxies_missing",
+            message = SHARED_ADDRESS_WARNING
+        );
+    }
+    if !is_loopback_host(&settings.host) && !has_https_public_url(settings) {
+        tracing::warn!(
+            name: "server.non_loopback_without_https",
+            host = %settings.host,
+            message = NON_LOOPBACK_HTTP_WARNING
+        );
+    }
+    Ok(())
+}
+
 /// How long the graceful drain waits for in-flight requests before it is abandoned.
 ///
 /// `axum::serve`'s graceful shutdown waits for open requests indefinitely, so a
@@ -95,6 +148,16 @@ fn digest_task(
 /// before the orchestrator sends SIGTERM. Raising it above 30 s would let the
 /// orchestrator kill the process mid-drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long each refusal shutdown step waits.
+///
+/// After the 25 s HTTP drain, 5 s remain in the 30 s Kubernetes grace period;
+/// two steps at this bound leave room to stop the Report worker and close the
+/// pool. The steps run first, because the worker's stop waits on whatever
+/// Report or leader call is in flight and has no bound of its own. Raising it
+/// risks the orchestrator's kill during shutdown; lowering it can drop queued
+/// denials and pending counts under a slow database.
+const REFUSAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
 
 impl Server {
     /// Connects, migrates the database, builds the app and binds the socket.
@@ -141,11 +204,13 @@ impl Server {
         crate::totp::prepare(&pool, &settings.totp_keys)
             .await
             .context("checking the stored 2FA secrets")?;
+        warn_startup(&pool, &settings).await?;
         let mut state = AppState::new(pool.clone(), Arc::new(settings.clone()))?
             .with_assets(crate::assets::embedded());
         if let Some(signal) = signal {
             state = state.with_request_signal(signal);
         }
+        let refusals = state.shared_refusals();
         let app = build_app(state);
         let requested = format!("{}:{}", settings.host, settings.port);
         let listener = TcpListener::bind(&requested)
@@ -207,6 +272,7 @@ impl Server {
             app,
             pool,
             worker,
+            refusals,
         })
     }
 
@@ -244,6 +310,7 @@ impl Server {
             app,
             pool,
             worker,
+            refusals: Arc::default(),
         })
     }
 
@@ -317,6 +384,7 @@ impl Server {
                 ))
             }
         };
+        refusals::shutdown(&self.pool, &self.refusals, REFUSAL_SHUTDOWN_TIMEOUT).await;
         self.worker.stop().await;
         if let Err(error) = self.pool.close().await {
             tracing::warn!(
@@ -341,7 +409,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{digest_task, webhook_task};
+    use super::{digest_task, is_loopback_host, warn_startup, webhook_task};
     use crate::settings::Settings;
 
     /// Settings built from `pairs`.
@@ -422,5 +490,36 @@ mod tests {
             .is_some(),
             "a schedule and one URL mean one digest task"
         );
+    }
+
+    #[test]
+    fn every_spelling_of_the_local_host_is_loopback() {
+        for host in ["localhost", " LocalHost ", "127.0.0.1", "[::1]", "::1"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "flake.example.com"] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn start_up_warnings_name_the_host_they_are_about() {
+        let _log = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_test_writer()
+                .finish(),
+        );
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        for pairs in [
+            [("FLAKERADAR_PUBLIC_URL", "https://flake.example.com")],
+            [("FLAKERADAR_HOST", "0.0.0.0")],
+        ] {
+            warn_startup(db.connection(), &settings(&pairs))
+                .await
+                .expect("warnings never stop the start");
+        }
     }
 }

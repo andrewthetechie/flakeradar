@@ -26,25 +26,27 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request};
 use chrono::NaiveDateTime;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::dto::QuarantineItem;
 use flakeradar_db::processing::ProcessingSettings;
 use flakeradar_test_support::{
-    TestDb, app, get, make_project, make_test_case, request_with_headers,
+    Reply, TestDb, app, make_project, make_test_case, request_with_headers, sign_in,
 };
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The token every request presents, as a configured instance requires.
-const TOKEN: &str = "consumer-token";
-
 /// The settings a consumer test runs with.
 fn settings_pairs() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("FLAKERADAR_API_TOKEN", TOKEN),
         ("FLAKERADAR_WEBHOOK_URLS", ""),
         ("FLAKERADAR_GITHUB_TOKEN", ""),
     ]
+}
+
+/// A GET as an all-Repos read caller.
+async fn get_as(app: &Router, token: &str, uri: &str) -> Reply {
+    request_with_headers(app, Method::GET, uri, &[("x-api-key", token)]).await
 }
 
 /// A pytest JUnit report, shaped as writers-app's `backend` suite writes it.
@@ -95,6 +97,7 @@ async fn send(app: &Router, request: Request<Body>) -> (u16, Value) {
 /// its order, with the values a writers-app run computes.
 async fn upload_as_the_report_action(
     app: &Router,
+    token: &str,
     repo: &str,
     commit_sha: &str,
     ci_run_id: &str,
@@ -108,7 +111,7 @@ async fn upload_as_the_report_action(
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!("/api/ingest?{query}"))
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", token)
         .header("content-type", "application/xml")
         .body(Body::from(junit.to_owned()))
         .expect("the upload request builds");
@@ -135,8 +138,10 @@ async fn process_all(db: &TestDb) {
 async fn the_writers_app_curl_upload_reaches_a_processed_run() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db, &settings_pairs());
+    let token = sign_in(&db, AccessLevel::Write, None).token;
     let report_id = upload_as_the_report_action(
         &app,
+        &token,
         "andrewthetechie/writers-app",
         "4f2c1d9",
         "42001",
@@ -148,7 +153,7 @@ async fn the_writers_app_curl_upload_reaches_a_processed_run() {
     .await;
     process_all(&db).await;
 
-    let report = get(&app, &format!("/api/reports/{report_id}")).await;
+    let report = get_as(&app, &token, &format!("/api/reports/{report_id}")).await;
     assert_eq!(report.status, 200);
     let report = report.json();
     assert_eq!(report["status"], "processed");
@@ -165,8 +170,9 @@ async fn the_writers_app_curl_upload_reaches_a_processed_run() {
     // The dashboard, the summary action and Fabro read the Tests this Run
     // produced, so the upload's Project root, Pipeline and metadata must be
     // visible there.
-    let page = get(
+    let page = get_as(
         &app,
+        &token,
         "/api/tests?repo=andrewthetechie%2Fwriters-app&include_stable=true",
     )
     .await;
@@ -234,10 +240,11 @@ fn jobs_payload(commit_sha: &str, ci_run_id: &str) -> Value {
 async fn the_writers_app_jobs_upload_lands_as_job_executions() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db, &settings_pairs());
+    let token = sign_in(&db, AccessLevel::Write, None).token;
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/ingest/pipeline")
-        .header("x-api-key", TOKEN)
+        .header("x-api-key", &token)
         .header("content-type", "application/json")
         .body(Body::from(jobs_payload("4f2c1d9", "42002").to_string()))
         .expect("the jobs upload builds");
@@ -246,8 +253,9 @@ async fn the_writers_app_jobs_upload_lands_as_job_executions() {
     assert_eq!(body.get("status"), Some(&json!("pending")), "{body}");
     process_all(&db).await;
 
-    let page = get(
+    let page = get_as(
         &app,
+        &token,
         "/api/jobs?repo=andrewthetechie%2Fwriters-app&include_stable=true",
     )
     .await;
@@ -265,7 +273,7 @@ async fn the_writers_app_jobs_upload_lands_as_job_executions() {
     assert_eq!(job["last_status"], "failed");
     // No Report named this Job's Tests, so the failure is unexplained and is
     // the one that counts against its Flakiness score.
-    let history = get(&app, &format!("/api/jobs/{}/history", job["id"])).await;
+    let history = get_as(&app, &token, &format!("/api/jobs/{}/history", job["id"])).await;
     assert_eq!(history.status, 200);
     let history = history.json();
     assert_eq!(history["unexplained_failures"], 1, "{history}");
@@ -278,7 +286,12 @@ async fn the_writers_app_jobs_upload_lands_as_job_executions() {
     assert_eq!(summary["summary"], true);
     // A failed Summary Job is explained by the failed non-summary Job in the
     // same CI run attempt, so it does not count against its own score.
-    let history = get(&app, &format!("/api/jobs/{}/history", summary["id"])).await;
+    let history = get_as(
+        &app,
+        &token,
+        &format!("/api/jobs/{}/history", summary["id"]),
+    )
+    .await;
     let history = history.json();
     assert_eq!(history["unexplained_failures"], 0, "{history}");
     assert_eq!(history["explained_failures"], 1, "{history}");
@@ -389,10 +402,12 @@ struct FabroFailedJob {
 async fn fabro_reads_every_field_of_the_test_reads_through_the_writers_app_payloads() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db, &settings_pairs());
+    let token = sign_in(&db, AccessLevel::Write, None).token;
     // The same commit twice: the Test passes in the first Report and fails in
     // the second, which is a Proven flake and puts it in the flaky tier.
     upload_as_the_report_action(
         &app,
+        &token,
         "andrewthetechie/writers-app",
         "4f2c1d9",
         "42001",
@@ -404,6 +419,7 @@ async fn fabro_reads_every_field_of_the_test_reads_through_the_writers_app_paylo
     .await;
     let failing_id = upload_as_the_report_action(
         &app,
+        &token,
         "andrewthetechie/writers-app",
         "4f2c1d9",
         "42002",
@@ -415,13 +431,15 @@ async fn fabro_reads_every_field_of_the_test_reads_through_the_writers_app_paylo
     .await;
     process_all(&db).await;
     assert_eq!(
-        get(&app, &format!("/api/reports/{failing_id}"))
+        get_as(&app, &token, &format!("/api/reports/{failing_id}"))
             .await
             .json()["status"],
         "processed"
     );
 
-    let page = get(&app, "/api/tests?include_stable=true").await.json();
+    let page = get_as(&app, &token, "/api/tests?include_stable=true")
+        .await
+        .json();
     let items: Vec<FabroTest> =
         serde_json::from_value(page["items"].clone()).expect("Fabro's struct reads the page");
     assert_eq!(items.len(), 2, "{page}");
@@ -452,7 +470,7 @@ async fn fabro_reads_every_field_of_the_test_reads_through_the_writers_app_paylo
     assert!(flaked.flakiness_score > 0.0);
 
     let history: FabroHistory = serde_json::from_value(
-        get(&app, &format!("/api/tests/{}/history", flaked.id))
+        get_as(&app, &token, &format!("/api/tests/{}/history", flaked.id))
             .await
             .json(),
     )
@@ -476,10 +494,12 @@ async fn fabro_reads_every_field_of_the_test_reads_through_the_writers_app_paylo
 async fn fabro_reads_a_ci_runs_failures_through_the_writers_app_payloads() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db, &settings_pairs());
+    let token = sign_in(&db, AccessLevel::Write, None).token;
     // The same commit passes first and then fails, so the CI run's failure is a
     // Test FlakeRadar already knows as flaky: the case that decides a merge.
     upload_as_the_report_action(
         &app,
+        &token,
         "andrewthetechie/writers-app",
         "4f2c1d9",
         "42001",
@@ -488,6 +508,7 @@ async fn fabro_reads_a_ci_runs_failures_through_the_writers_app_payloads() {
     .await;
     let failing_id = upload_as_the_report_action(
         &app,
+        &token,
         "andrewthetechie/writers-app",
         "4f2c1d9",
         "42002",
@@ -496,15 +517,16 @@ async fn fabro_reads_a_ci_runs_failures_through_the_writers_app_payloads() {
     .await;
     process_all(&db).await;
     assert_eq!(
-        get(&app, &format!("/api/reports/{failing_id}"))
+        get_as(&app, &token, &format!("/api/reports/{failing_id}"))
             .await
             .json()["status"],
         "processed"
     );
 
     let failures: FabroFailures = serde_json::from_value(
-        get(
+        get_as(
             &app,
+            &token,
             "/api/ci-runs/42002/failures?repo=andrewthetechie%2Fwriters-app",
         )
         .await
@@ -596,6 +618,7 @@ fn quarantine_fixtures() -> Vec<(String, String)> {
 async fn every_quarantine_sample_fixture_has_the_keys_the_endpoint_answers() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db, &settings_pairs());
+    let token = sign_in(&db, AccessLevel::Read, None).token;
     let project = make_project()
         .repo("acme/app")
         .project("default")
@@ -611,7 +634,7 @@ async fn every_quarantine_sample_fixture_has_the_keys_the_endpoint_answers() {
         &app,
         Method::GET,
         "/api/quarantine?repo=acme/app",
-        &[("X-API-Key", TOKEN)],
+        &[("X-API-Key", &token)],
     )
     .await;
     assert_eq!(reply.status, 200, "{}", reply.text());

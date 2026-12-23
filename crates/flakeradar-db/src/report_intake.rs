@@ -583,7 +583,7 @@ enum FailedGuard {
     /// No Report has this id.
     NotFound,
     /// The Report exists, but its Repo is outside the Caller's Scope.
-    OutOfScope(Box<StoredReport>),
+    OutOfScope,
     /// The Report exists and holds some other status.
     NotFailed,
     /// The Report, loaded and Failed.
@@ -600,7 +600,7 @@ async fn load_failed(
 ) -> Result<FailedGuard, DbError> {
     Ok(match stored_report_unscoped(db, report_id).await? {
         None => FailedGuard::NotFound,
-        Some(stored) if !access.contains(&stored.repo) => FailedGuard::OutOfScope(Box::new(stored)),
+        Some(stored) if !access.contains(&stored.repo) => FailedGuard::OutOfScope,
         Some(stored) if stored.report.status == ReportStatus::Failed.as_str() => {
             FailedGuard::Failed(Box::new(stored))
         }
@@ -651,26 +651,8 @@ pub async fn retry_failed_report(
 ) -> Result<RetryAnswer, DbError> {
     let transaction = db.begin().await?;
     let mut stored = match load_failed(&transaction, access, report_id).await? {
-        FailedGuard::NotFound => {
+        FailedGuard::NotFound | FailedGuard::OutOfScope => {
             transaction.rollback().await?;
-            return Ok(RetryAnswer::NotFound);
-        }
-        FailedGuard::OutOfScope(stored) => {
-            transaction.rollback().await?;
-            let _ = audit::record(
-                db,
-                AuditRecord {
-                    caller,
-                    ip,
-                    action: "report.retry",
-                    repo: Some(&stored.repo),
-                    target: Some(&report_id.to_string()),
-                    outcome: AuditOutcome::Denied,
-                    detail: None,
-                    at: now,
-                },
-            )
-            .await;
             return Ok(RetryAnswer::NotFound);
         }
         FailedGuard::NotFailed => {
@@ -715,26 +697,8 @@ pub async fn dismiss_failed_report(
 ) -> Result<DismissAnswer, DbError> {
     let transaction = db.begin().await?;
     let (id, repo) = match load_failed(&transaction, access, report_id).await? {
-        FailedGuard::NotFound => {
+        FailedGuard::NotFound | FailedGuard::OutOfScope => {
             transaction.rollback().await?;
-            return Ok(DismissAnswer::NotFound);
-        }
-        FailedGuard::OutOfScope(stored) => {
-            transaction.rollback().await?;
-            let _ = audit::record(
-                db,
-                AuditRecord {
-                    caller,
-                    ip,
-                    action: "report.delete",
-                    repo: Some(&stored.repo),
-                    target: Some(&report_id.to_string()),
-                    outcome: AuditOutcome::Denied,
-                    detail: None,
-                    at: now,
-                },
-            )
-            .await;
             return Ok(DismissAnswer::NotFound);
         }
         FailedGuard::NotFailed => {

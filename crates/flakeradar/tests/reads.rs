@@ -12,15 +12,58 @@
     reason = "a test fails loudly when a fixture or an answer does not behave"
 )]
 
+use std::ops::Deref;
+
+use axum::Router;
+use axum::http::{HeaderValue, header};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, Utc};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    FixedClock, Reply, TestDb, app, get, make_execution, make_project, make_run, make_test_case,
-    make_test_score, request_with_headers, send, settings,
+    FixedClock, Reply, SignedIn, TestDb, get, make_execution, make_project, make_run,
+    make_test_case, make_test_score, request_with_headers, send, settings, sign_in,
 };
 
 use sea_orm::ConnectionTrait as _;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use serde_json::{Value, json};
+
+/// The app over `db`, with `pairs` of settings.
+fn raw_app(db: &TestDb, pairs: &[(&str, &str)]) -> Router {
+    flakeradar_test_support::app(db, pairs)
+}
+
+/// Inserts a signed-in write user's cookie when the request names no credential.
+fn with_caller(router: Router, caller: SignedIn) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let caller = caller.clone();
+            async move {
+                let headers = request.headers_mut();
+                if !headers.contains_key(header::COOKIE)
+                    && !headers.contains_key(header::AUTHORIZATION)
+                    && !headers.contains_key("x-api-key")
+                {
+                    headers.insert(
+                        header::COOKIE,
+                        HeaderValue::from_str(&caller.cookie).expect("a cookie value"),
+                    );
+                    headers.insert(
+                        header::ORIGIN,
+                        HeaderValue::from_static("http://localhost:5173"),
+                    );
+                    headers.insert(header::HOST, HeaderValue::from_static("localhost:5173"));
+                }
+                next.run(request).await
+            }
+        },
+    ))
+}
+
+/// An app over `db` with a write User caller of every Repo.
+fn app(db: &TestDb, pairs: &[(&str, &str)]) -> Router {
+    let caller = sign_in(db, AccessLevel::Write, None);
+    with_caller(raw_app(db, pairs), caller)
+}
 
 /// A timestamp `hours` before now, as the database stores it.
 fn hours_ago(hours: i64) -> DateTimeWithTimeZone {
@@ -402,12 +445,13 @@ async fn the_broken_filter_lists_broken_stable_tests() {
 }
 
 /// The app over `db`, on a clock that always reads `instant`.
-fn app_at(db: &TestDb, instant: DateTime<FixedOffset>) -> axum::Router {
+fn app_at(db: &TestDb, instant: DateTime<FixedOffset>) -> Router {
     let state =
         flakeradar::app::AppState::new(db.connection().clone(), std::sync::Arc::new(settings(&[])))
             .expect("the app state builds")
             .with_clock(std::sync::Arc::new(FixedClock::new(instant)));
-    flakeradar::app::build_app(state)
+    let caller = sign_in(db, AccessLevel::Write, None);
+    with_caller(flakeradar::app::build_app(state), caller)
 }
 
 #[tokio::test]
@@ -1236,7 +1280,7 @@ async fn a_test_that_never_failed_has_a_path_but_no_url() {
 
 /// Sends a POST with a JSON body, as the frontend does.
 async fn post(
-    app: &axum::Router,
+    app: &Router,
     uri: &str,
     headers: &[(&str, &str)],
     body: impl Into<axum::body::Body>,
@@ -1251,12 +1295,38 @@ async fn post(
     flakeradar_test_support::post(app, uri, &all, body).await
 }
 
-/// The token the tests present to the quarantine route.
-const AUTH: &str = "test-token";
+/// A raw app plus a write caller, for tests that assert the anonymous answer.
+struct TokenApp {
+    app: Router,
+    token: String,
+    cookie: String,
+}
 
-/// The app with the shared token set, so the quarantine list answers.
-fn token_app(db: &TestDb) -> axum::Router {
-    app(db, &[("FLAKERADAR_API_TOKEN", AUTH)])
+impl Deref for TokenApp {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.app
+    }
+}
+
+/// The cookie and same-origin headers a User write needs.
+fn human_headers(app: &TokenApp) -> [(&'static str, &str); 3] {
+    [
+        ("cookie", &app.cookie),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ]
+}
+
+/// The raw app and a write caller.
+fn token_app(db: &TestDb) -> TokenApp {
+    let caller = sign_in(db, AccessLevel::Write, None);
+    TokenApp {
+        app: raw_app(db, &[]),
+        token: caller.token,
+        cookie: caller.cookie,
+    }
 }
 
 #[tokio::test]
@@ -1282,7 +1352,7 @@ async fn quarantine_toggles_and_lists_one_project() {
     let on = post(
         &app,
         &format!("/api/tests/{test_id}/quarantine"),
-        &[],
+        &human_headers(&app),
         json!({"quarantined": true}).to_string(),
     )
     .await;
@@ -1293,9 +1363,14 @@ async fn quarantine_toggles_and_lists_one_project() {
 
     let url = "/api/quarantine?repo=andrewthetechie/writers-app&project=frontend";
     assert_eq!(get(&app, url).await.status, 401);
-    let items = request_with_headers(&app, axum::http::Method::GET, url, &[("X-API-Key", AUTH)])
-        .await
-        .json();
+    let items = request_with_headers(
+        &app,
+        axum::http::Method::GET,
+        url,
+        &[("X-API-Key", &app.token)],
+    )
+    .await
+    .json();
     assert_eq!(
         items,
         json!([{
@@ -1314,7 +1389,7 @@ async fn quarantine_toggles_and_lists_one_project() {
     let reason_on = post(
         &app,
         &format!("/api/tests/{test_id}/quarantine"),
-        &[],
+        &human_headers(&app),
         json!({"quarantined": true, "reason": "flaky on windows", "expires_in_days": 7})
             .to_string(),
     )
@@ -1330,9 +1405,14 @@ async fn quarantine_toggles_and_lists_one_project() {
     let expected = Utc::now() + Duration::days(7);
     assert!((expires.with_timezone(&Utc) - expected).abs() < Duration::minutes(5));
 
-    let items = request_with_headers(&app, axum::http::Method::GET, url, &[("X-API-Key", AUTH)])
-        .await
-        .json();
+    let items = request_with_headers(
+        &app,
+        axum::http::Method::GET,
+        url,
+        &[("X-API-Key", &app.token)],
+    )
+    .await
+    .json();
     assert_eq!(items[0]["reason"], "flaky on windows");
     assert_eq!(
         items[0]["expires_at"],
@@ -1343,7 +1423,7 @@ async fn quarantine_toggles_and_lists_one_project() {
         let bad = post(
             &app,
             &format!("/api/tests/{test_id}/quarantine"),
-            &[],
+            &human_headers(&app),
             json!({"quarantined": true, "expires_in_days": days}).to_string(),
         )
         .await;
@@ -1356,7 +1436,7 @@ async fn quarantine_toggles_and_lists_one_project() {
     let long_reason = post(
         &app,
         &format!("/api/tests/{test_id}/quarantine"),
-        &[],
+        &human_headers(&app),
         json!({"quarantined": true, "reason": "x".repeat(501)}).to_string(),
     )
     .await;
@@ -1367,15 +1447,20 @@ async fn quarantine_toggles_and_lists_one_project() {
     );
 
     // A rejected body never touched the stored decision.
-    let items = request_with_headers(&app, axum::http::Method::GET, url, &[("X-API-Key", AUTH)])
-        .await
-        .json();
+    let items = request_with_headers(
+        &app,
+        axum::http::Method::GET,
+        url,
+        &[("X-API-Key", &app.token)],
+    )
+    .await
+    .json();
     assert_eq!(items[0]["reason"], "flaky on windows");
 
     let re_on = post(
         &app,
         &format!("/api/tests/{test_id}/quarantine"),
-        &[],
+        &human_headers(&app),
         json!({"quarantined": true}).to_string(),
     )
     .await;
@@ -1386,7 +1471,7 @@ async fn quarantine_toggles_and_lists_one_project() {
         &app,
         axum::http::Method::GET,
         "/api/quarantine?repo=andrewthetechie/writers-app",
-        &[("X-API-Key", AUTH)],
+        &[("X-API-Key", &app.token)],
     )
     .await
     .json();
@@ -1396,7 +1481,7 @@ async fn quarantine_toggles_and_lists_one_project() {
             &app,
             axum::http::Method::GET,
             "/api/quarantine?project=frontend",
-            &[("X-API-Key", AUTH)],
+            &[("X-API-Key", &app.token)],
         )
         .await
         .status,
@@ -1406,7 +1491,7 @@ async fn quarantine_toggles_and_lists_one_project() {
     let off = post(
         &app,
         &format!("/api/tests/{test_id}/quarantine"),
-        &[],
+        &human_headers(&app),
         json!({"quarantined": false}).to_string(),
     )
     .await;
@@ -1418,7 +1503,7 @@ async fn quarantine_toggles_and_lists_one_project() {
         post(
             &app,
             "/api/tests/9999/quarantine",
-            &[],
+            &human_headers(&app),
             json!({"quarantined": true}).to_string(),
         )
         .await
@@ -1428,6 +1513,10 @@ async fn quarantine_toggles_and_lists_one_project() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture proves the whole acknowledge contract in order"
+)]
 async fn acknowledge_sets_and_clears_one_test() {
     let db = TestDb::new().await.expect("a test database");
     let test_id = seed_detail(&db, None, None, "frontend").await;
@@ -1437,7 +1526,7 @@ async fn acknowledge_sets_and_clears_one_test() {
     let on = post(
         &app,
         &url,
-        &[],
+        &human_headers(&app),
         json!({"acknowledged": true, "reason": "known, fix in #12", "days": 7}).to_string(),
     )
     .await;
@@ -1450,9 +1539,14 @@ async fn acknowledge_sets_and_clears_one_test() {
     assert!((until.with_timezone(&Utc) - expected).abs() < Duration::minutes(5));
 
     // The stored row carries the decision, as the Test's history serves it.
-    let stored = get(&app, &format!("/api/tests/{test_id}/history"))
-        .await
-        .json();
+    let stored = request_with_headers(
+        &app.app,
+        axum::http::Method::GET,
+        &format!("/api/tests/{test_id}/history"),
+        &[("X-API-Key", &app.token)],
+    )
+    .await
+    .json();
     assert_eq!(stored["test"]["acknowledge_reason"], "known, fix in #12");
     assert_eq!(
         stored["test"]["acknowledged_until"],
@@ -1463,21 +1557,27 @@ async fn acknowledge_sets_and_clears_one_test() {
         let bad = post(
             &app,
             &url,
-            &[],
+            &human_headers(&app),
             json!({"acknowledged": true, "days": days}).to_string(),
         )
         .await;
         assert_eq!(bad.status, 422);
         assert_eq!(bad.json()["detail"][0]["loc"], json!(["body", "days"]));
     }
-    let missing = post(&app, &url, &[], json!({"acknowledged": true}).to_string()).await;
+    let missing = post(
+        &app,
+        &url,
+        &human_headers(&app),
+        json!({"acknowledged": true}).to_string(),
+    )
+    .await;
     assert_eq!(missing.status, 422);
     assert_eq!(missing.json()["detail"][0]["type"], "missing");
     assert_eq!(missing.json()["detail"][0]["loc"], json!(["body", "days"]));
     let long_reason = post(
         &app,
         &url,
-        &[],
+        &human_headers(&app),
         json!({"acknowledged": true, "reason": "x".repeat(501), "days": 7}).to_string(),
     )
     .await;
@@ -1488,9 +1588,14 @@ async fn acknowledge_sets_and_clears_one_test() {
     );
 
     // A rejected body never touched the stored acknowledgement.
-    let stored = get(&app, &format!("/api/tests/{test_id}/history"))
-        .await
-        .json();
+    let stored = request_with_headers(
+        &app.app,
+        axum::http::Method::GET,
+        &format!("/api/tests/{test_id}/history"),
+        &[("X-API-Key", &app.token)],
+    )
+    .await
+    .json();
     assert_eq!(stored["test"]["acknowledge_reason"], "known, fix in #12");
     assert_eq!(
         stored["test"]["acknowledged_until"],
@@ -1501,21 +1606,27 @@ async fn acknowledge_sets_and_clears_one_test() {
     let re_on = post(
         &app,
         &url,
-        &[],
+        &human_headers(&app),
         json!({"acknowledged": true, "days": 7}).to_string(),
     )
     .await;
     assert_eq!(re_on.status, 200);
     assert_eq!(re_on.json()["acknowledge_reason"], Value::Null);
 
-    let off = post(&app, &url, &[], json!({"acknowledged": false}).to_string()).await;
+    let off = post(
+        &app,
+        &url,
+        &human_headers(&app),
+        json!({"acknowledged": false}).to_string(),
+    )
+    .await;
     assert_eq!(off.json()["acknowledged_until"], Value::Null);
     assert_eq!(off.json()["acknowledge_reason"], Value::Null);
     assert_eq!(
         post(
             &app,
             "/api/tests/999999/acknowledge",
-            &[],
+            &human_headers(&app),
             json!({"acknowledged": true, "days": 7}).to_string(),
         )
         .await
@@ -1659,7 +1770,7 @@ async fn quarantine_takes_the_lax_boolean_and_404s_a_missing_test() {
         let reply = post(
             &app,
             "/api/tests/9999/quarantine",
-            &[],
+            &human_headers(&app),
             json!({"quarantined": spelling}).to_string(),
         )
         .await;
@@ -1683,7 +1794,7 @@ async fn quarantine_takes_the_lax_boolean_and_404s_a_missing_test() {
         let reply = post(
             &app,
             "/api/tests/9999/quarantine",
-            &[],
+            &human_headers(&app),
             json!({"quarantined": spelling}).to_string(),
         )
         .await;
@@ -1696,7 +1807,7 @@ async fn quarantine_takes_the_lax_boolean_and_404s_a_missing_test() {
         );
     }
     // A missing Test is not reached with no body at all.
-    let empty = post(&app, "/api/tests/9999/quarantine", &[], "").await;
+    let empty = post(&app, "/api/tests/9999/quarantine", &human_headers(&app), "").await;
     assert_eq!(empty.status, 422);
     assert_eq!(empty.json()["detail"][0]["type"], "missing");
 }
@@ -1835,10 +1946,13 @@ async fn a_quarantine_body_that_fails_while_it_is_read_answers_the_500() {
     let request = axum::http::Request::builder()
         .method(axum::http::Method::POST)
         .uri("/api/tests/9999/quarantine")
+        .header("cookie", &app.cookie)
+        .header("origin", "http://localhost:5173")
+        .header("host", "localhost:5173")
         .header("content-type", "application/json")
         .body(axum::body::Body::from_stream(stream))
         .expect("the fixture request builds");
-    let reply = send(&app, request).await;
+    let reply = send(&app.app, request).await;
     assert_eq!(reply.status, 500);
     assert!(
         reply.text().contains("Reading the request body failed"),
@@ -1855,7 +1969,7 @@ async fn the_quarantine_list_rejects_unusable_names() {
         &app,
         axum::http::Method::GET,
         "/api/quarantine?repo=not-a-repo",
-        &[("X-API-Key", AUTH)],
+        &[("X-API-Key", &app.token)],
     )
     .await;
     assert_eq!(bad_repo.status, 422);
@@ -1869,7 +1983,7 @@ async fn the_quarantine_list_rejects_unusable_names() {
         &app,
         axum::http::Method::GET,
         "/api/quarantine?repo=acme/app&project=Bad%20Name!",
-        &[("X-API-Key", AUTH)],
+        &[("X-API-Key", &app.token)],
     )
     .await;
     assert_eq!(bad_project.status, 422);
@@ -2047,7 +2161,7 @@ async fn the_quarantine_route_needs_the_token_and_nothing_else() {
         &app,
         axum::http::Method::GET,
         "/api/quarantine?repo=acme/app",
-        &[("X-API-Key", AUTH)],
+        &[("X-API-Key", &app.token)],
     )
     .await;
     assert_eq!(reply.status, 200);
@@ -2064,16 +2178,22 @@ async fn a_scope_that_fails_its_length_rule_is_a_422() {
         format!("/api/tests?repo={long_repo}"),
         format!("/api/quarantine?repo={long_repo}"),
     ] {
-        let reply =
-            request_with_headers(&app, axum::http::Method::GET, &path, &[("X-API-Key", AUTH)])
-                .await;
+        let reply = request_with_headers(
+            &app,
+            axum::http::Method::GET,
+            &path,
+            &[("X-API-Key", &app.token)],
+        )
+        .await;
         assert_eq!(reply.status, 422, "{path}");
         assert_eq!(reply.json()["detail"][0]["loc"], json!(["query", "repo"]));
     }
     let long_project = "b".repeat(101);
-    let reply = get(
-        &app,
+    let reply = request_with_headers(
+        &app.app,
+        axum::http::Method::GET,
         &format!("/api/summary?repo=acme/app&project={long_project}"),
+        &[("X-API-Key", &app.token)],
     )
     .await;
     assert_eq!(reply.status, 422);
@@ -2082,14 +2202,26 @@ async fn a_scope_that_fails_its_length_rule_is_a_422() {
         json!(["query", "project"])
     );
     let long_file = "c".repeat(1025);
-    let reply = get(&app, &format!("/api/tests?file={long_file}")).await;
+    let reply = request_with_headers(
+        &app.app,
+        axum::http::Method::GET,
+        &format!("/api/tests?file={long_file}"),
+        &[("X-API-Key", &app.token)],
+    )
+    .await;
     assert_eq!(reply.status, 422);
     assert_eq!(reply.json()["detail"][0]["loc"], json!(["query", "file"]));
 }
 
 /// One authenticated `GET /api/quarantine`, as the runner sends it.
-async fn quarantine_get(app: &axum::Router, uri: &str) -> Reply {
-    request_with_headers(app, axum::http::Method::GET, uri, &[("X-API-Key", AUTH)]).await
+async fn quarantine_get(app: &TokenApp, uri: &str) -> Reply {
+    request_with_headers(
+        &app.app,
+        axum::http::Method::GET,
+        uri,
+        &[("X-API-Key", &app.token)],
+    )
+    .await
 }
 
 /// The names a quarantine listing answers, in the order it lists them.

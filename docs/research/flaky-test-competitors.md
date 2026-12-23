@@ -419,9 +419,9 @@ and GitHub PR comments. No algorithm or threshold.
 - **Quarantine:** a human toggle in the dashboard with optional reason and
   expiry (never, 7, 14, 30 days); `GET /api/quarantine` gives the runner a
   **skip** list; maintenance clears expired quarantines; never automatic; not
-  in MCP. `docs/concepts.md#quarantine`, `CONTEXT.md`. Runner-side consumers
-  are planned in open issues #139–#145. The toggle endpoint has no auth
-  (`docs/api.md`).
+  in MCP. `docs/concepts.md#quarantine`, `CONTEXT.md`. Open issues #139–#145
+  plan the runner-side consumers. The toggle endpoint needs a signed-in User
+  with write access (`docs/api.md`).
 - **GitHub issues:** automatic filing behind a gate (min score, min proven
   flakes, min failures); dedupe by issue link; sync clears the link on
   completed/deleted and keeps it on `not_planned`; optional "fix appears to
@@ -431,8 +431,8 @@ and GitHub PR comments. No algorithm or threshold.
 - **Notifications:** `test.flaky`, `test.recovered`, `job.flaky`,
   `job.recovered` on threshold crossings; JSON or Slack text; best effort, no
   outbox. `docs/notifications.md`, `docs/adr/0009-webhook-notifications.md`.
-- **MCP:** 11 tools, 9 read and 2 write (`link_issue`, `unlink_issue`); "quarantine
-  stays a human decision". `docs/mcp.md`.
+- **MCP:** 12 tools, 10 read and 2 write (`link_issue`, `unlink_issue`), with
+  OAuth sign-in as a User. "quarantine stays a human decision". `docs/mcp.md`.
 - **Dashboard:** repo/project picker, paginated leaderboards for tests and
   jobs, filters (category, quarantined, has issue, new, file, query), detail
   panel with sparkline, CI run view, shareable URLs. `README.md`,
@@ -492,8 +492,8 @@ means the docs read do not describe it. Trunk includes snapshot 4.
 | Broken / escalation events | no | yes (status changed) | no | no | ADR 0009: broken sends nothing. |
 | Weekly digest | yes (beta) | partial (on request) | no | no | |
 | Guaranteed webhook delivery | not described | yes (Svix retries) | n/a | no | ADR 0009 names an outbox as the first change. |
-| Audit / event timeline | partial (state changes notified) | yes | no | no | FlakeRadar has no user identity. |
-| Permissions on quarantine | not described | yes | partial (PAT) | no | Quarantine toggle is unauthenticated by design. |
+| Audit / event timeline | partial (state changes notified) | yes | no | yes | FlakeRadar: Audit log with Caller, Repo, action, outcome and daily read counts. |
+| Permissions on quarantine | not described | yes | partial (PAT) | yes | Quarantine needs a signed-in User with write access. |
 | Aggregate trend charts | yes (metric, dashboards) | yes | partial | partial | FlakeRadar: Prometheus tier gauges; per-test sparkline. |
 | MCP read tools | yes | yes | no | yes | |
 | MCP write: quarantine/state | yes (with approval) | no | no | no | **Conflicts with FlakeRadar design.** |
@@ -727,9 +727,9 @@ or a model change.
   logs.
 - **FlakeRadar today:** no labels; no record of quarantine changes, tier
   changes or issue links over time (score history is numbers only).
-- **Constraint:** FlakeRadar has no user identity, and the quarantine toggle has
-  no auth by design (internal deployment). An audit log could record "what and
-  when", but not "who".
+- **Constraint:** Version 0.4 had no user identity and its quarantine toggle
+  was open. Version 0.5 adds Users, Callers, an Audit log and a signed-in write
+  User for quarantine.
 
 ### 5.19 MCP additions — S each
 

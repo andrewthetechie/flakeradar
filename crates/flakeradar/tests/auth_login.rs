@@ -389,6 +389,36 @@ async fn an_https_instance_sets_a_secure_host_cookie() {
 }
 
 #[tokio::test]
+async fn a_mixed_case_or_default_port_public_url_is_https_everywhere() {
+    for url in [
+        "HTTPS://Flake.Example.com",
+        "https://flake.example.com:443",
+        "HTTPS://Flake.Example.com:443",
+    ] {
+        let site = site(&[("FLAKERADAR_PUBLIC_URL", url)]).await;
+        site.user("ada", AccessLevel::Read, false).await;
+        let reply = site.login("ada", PASSWORD).await;
+        assert_eq!(reply.status, StatusCode::OK, "{url}: {}", reply.text());
+        let header = reply.header("set-cookie").expect("a cookie");
+        assert!(
+            header.starts_with("__Host-flakeradar_session="),
+            "{url}: {header}"
+        );
+        assert!(header.ends_with("; Secure"), "{url}: {header}");
+        let state = site.get("/api/auth/state", None).await.json();
+        assert_eq!(state["captcha_available"], true, "{url}");
+        for attempt in 1..=3 {
+            let refused = site.login("ada", "wrong-password-1!").await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{url}");
+            assert_eq!(refused.json()["captcha_required"], attempt == 3, "{url}");
+        }
+        let challenged = site.login("ada", PASSWORD).await;
+        assert_eq!(challenged.status, StatusCode::UNAUTHORIZED, "{url}");
+        assert_eq!(challenged.json()["captcha_required"], true, "{url}");
+    }
+}
+
+#[tokio::test]
 async fn unknown_wrong_and_disabled_answer_alike_and_are_audited_without_secrets() {
     let site = site(&[]).await;
     site.user("ada", AccessLevel::Read, false).await;
@@ -548,7 +578,7 @@ async fn one_address_cannot_stop_a_login_from_another_over_https() {
 
 #[tokio::test]
 async fn the_second_step_and_account_routes_have_their_own_limits() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let (_, codes) = site.enroll(&cookie).await;
@@ -576,7 +606,7 @@ async fn the_second_step_and_account_routes_have_their_own_limits() {
 
 #[tokio::test]
 async fn twenty_wrong_codes_block_codes_but_not_recovery_codes() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("Root", AccessLevel::Admin, false).await;
     let ada = site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
@@ -639,7 +669,7 @@ async fn twenty_wrong_codes_block_codes_but_not_recovery_codes() {
 
 #[tokio::test]
 async fn an_admin_reset_lifts_a_block() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("Root", AccessLevel::Admin, false).await;
     let ada = site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
@@ -900,7 +930,11 @@ async fn totp_needs_a_key_and_the_password() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
-    let app = app_over(&site.db, &site.clock, &[("FLAKERADAR_TOTP_KEY", KEY_A)]);
+    let app = app_over(
+        &site.db,
+        &site.clock,
+        &[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)],
+    );
     let reply = call(
         &app,
         Method::POST,
@@ -925,7 +959,7 @@ async fn totp_needs_a_key_and_the_password() {
 
 #[tokio::test]
 async fn a_code_and_a_ticket_work_once_and_a_ticket_has_limits() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let (secret, codes) = site.enroll(&cookie).await;
@@ -994,7 +1028,7 @@ async fn a_code_and_a_ticket_work_once_and_a_ticket_has_limits() {
 
 #[tokio::test]
 async fn racing_requests_spend_each_single_use_item_once() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let (secret, codes) = site.enroll(&cookie).await;
@@ -1051,14 +1085,14 @@ async fn racing_requests_spend_each_single_use_item_once() {
 
 #[tokio::test]
 async fn an_unreadable_key_never_skips_the_second_step() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("Root", AccessLevel::Admin, false).await;
     site.user("ada", AccessLevel::Read, false).await;
     let admin = site.signed_in("root").await;
     let cookie = site.signed_in("ada").await;
     let (secret, codes) = site.enroll(&cookie).await;
 
-    for pairs in [&[("FLAKERADAR_TOTP_KEY", KEY_B)][..], &[]] {
+    for pairs in [&[("FLAKERADAR_ENCRYPTION_KEY", KEY_B)][..], &[]] {
         let app = app_over(&site.db, &site.clock, pairs);
         let reply = call(
             &app,
@@ -1110,14 +1144,14 @@ async fn an_unreadable_key_never_skips_the_second_step() {
     }
 
     let rotated = [
-        ("FLAKERADAR_TOTP_KEY", KEY_B),
-        ("FLAKERADAR_TOTP_KEY_PREVIOUS", KEY_A),
+        ("FLAKERADAR_ENCRYPTION_KEY", KEY_B),
+        ("FLAKERADAR_ENCRYPTION_KEY_PREVIOUS", KEY_A),
     ];
     let keys = settings(&rotated).totp_keys;
     flakeradar::totp::prepare(site.db.connection(), &keys)
         .await
         .expect("re-encrypted");
-    let only_new = settings(&[("FLAKERADAR_TOTP_KEY", KEY_B)]).totp_keys;
+    let only_new = settings(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_B)]).totp_keys;
     let unreadable = flakeradar::totp::unreadable(site.db.connection(), &only_new)
         .await
         .expect("counted");
@@ -1126,7 +1160,7 @@ async fn an_unreadable_key_never_skips_the_second_step() {
 
 #[tokio::test]
 async fn disable_and_both_resets_remove_the_second_factor() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("Root", AccessLevel::Admin, false).await;
     let ada = site.user("ada", AccessLevel::Read, false).await;
     let admin = site.signed_in("root").await;
@@ -1221,6 +1255,26 @@ async fn an_admin_set_password_must_be_changed_before_anything_else() {
         .post(
             "/api/account/password",
             Some(&cookie),
+            change(PASSWORD, PASSWORD),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        site.get("/api/tests", Some(&cookie)).await.status,
+        StatusCode::FORBIDDEN,
+        "the forced-change gate stays closed after the same password"
+    );
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&cookie),
             change(PASSWORD, NEW_PASSWORD),
         )
         .await;
@@ -1306,11 +1360,12 @@ async fn a_user_sees_and_ends_their_own_sessions_and_reads_their_activity() {
 
 #[test]
 fn totp_keys_come_from_a_variable_or_a_file_and_never_print() {
-    let file = std::env::temp_dir().join(format!("flakeradar-totp-key-{}", std::process::id()));
+    let file =
+        std::env::temp_dir().join(format!("flakeradar-encryption-key-{}", std::process::id()));
     std::fs::write(&file, format!("{KEY_A}\n")).expect("written");
     let path = file.to_string_lossy().into_owned();
-    let from_file = settings(&[("FLAKERADAR_TOTP_KEY_FILE", &path)]);
-    let from_value = settings(&[("FLAKERADAR_TOTP_KEY", KEY_A)]);
+    let from_file = settings(&[("FLAKERADAR_ENCRYPTION_KEY_FILE", &path)]);
+    let from_value = settings(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]);
     assert_eq!(from_file.totp_keys, from_value.totp_keys);
     let printed = format!("{from_value:?}");
     assert!(
@@ -1328,18 +1383,18 @@ fn totp_keys_come_from_a_variable_or_a_file_and_never_print() {
             .to_string()
     };
     let both = refusal(&[
-        ("FLAKERADAR_TOTP_KEY", KEY_A),
-        ("FLAKERADAR_TOTP_KEY_FILE", &path),
+        ("FLAKERADAR_ENCRYPTION_KEY", KEY_A),
+        ("FLAKERADAR_ENCRYPTION_KEY_FILE", &path),
     ]);
     assert!(both.contains("not both"), "{both}");
-    let short = refusal(&[("FLAKERADAR_TOTP_KEY_PREVIOUS", "c2hvcnQ=")]);
+    let short = refusal(&[("FLAKERADAR_ENCRYPTION_KEY_PREVIOUS", "c2hvcnQ=")]);
     assert!(
         short.contains("32 bytes") && !short.contains("c2hvcnQ="),
         "{short}"
     );
     std::fs::remove_file(&file).expect("removed");
-    let missing = refusal(&[("FLAKERADAR_TOTP_KEY_FILE", &path)]);
-    assert!(missing.contains("TOTP_KEY_FILE"), "{missing}");
+    let missing = refusal(&[("FLAKERADAR_ENCRYPTION_KEY_FILE", &path)]);
+    assert!(missing.contains("ENCRYPTION_KEY_FILE"), "{missing}");
 }
 
 #[test]
@@ -1425,19 +1480,16 @@ async fn request_bodies_and_the_ticket_answer_never_print_their_secrets() {
 
 #[tokio::test]
 async fn account_routes_refuse_a_token_and_each_wrong_step() {
-    let site = site(&[
-        ("FLAKERADAR_TOTP_KEY", KEY_A),
-        ("FLAKERADAR_API_TOKEN", "shared-token"),
-    ])
-    .await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
 
-    let token = Request::builder()
+    let token = flakeradar_test_support::sign_in(&site.db, AccessLevel::Read, None).token;
+    let request = Request::builder()
         .uri("/api/account/sessions")
-        .header("x-api-key", "shared-token")
+        .header("x-api-key", token)
         .body(Body::empty())
         .expect("the request builds");
-    assert_eq!(send(&site.app, token).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(send(&site.app, request).await.status, StatusCode::FORBIDDEN);
 
     let cookie = site.signed_in("ada").await;
     let cookie = Some(cookie.as_str());
@@ -1464,7 +1516,11 @@ async fn account_routes_refuse_a_token_and_each_wrong_step() {
     let reply = site.post("/api/account/totp/confirm", cookie, wrong).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "wrong code");
     // Another key cannot open the enrollment the first one sealed.
-    let other = app_over(&site.db, &site.clock, &[("FLAKERADAR_TOTP_KEY", KEY_B)]);
+    let other = app_over(
+        &site.db,
+        &site.clock,
+        &[("FLAKERADAR_ENCRYPTION_KEY", KEY_B)],
+    );
     let code = json!({"code": site.code(&secret)});
     let reply = call(
         &other,
@@ -1503,6 +1559,137 @@ async fn account_routes_refuse_a_token_and_each_wrong_step() {
 }
 
 #[tokio::test]
+async fn a_new_password_must_differ_from_the_current_one() {
+    let site = site(&[]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let same = json!({"current_password": PASSWORD, "new_password": PASSWORD});
+    let reply = site
+        .post("/api/account/password", Some(&cookie), same.clone())
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(site.login("ada", PASSWORD).await.status, StatusCode::OK);
+
+    site.user("bob", AccessLevel::Read, true).await;
+    let forced = site.signed_in("bob").await;
+    let reply = site
+        .post("/api/account/password", Some(&forced), same)
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("differ from the current password")),
+        "{}",
+        reply.text()
+    );
+    let state = site.get("/api/auth/state", Some(&forced)).await.json();
+    assert_eq!(state["user"]["must_change_password"], true);
+    assert_eq!(
+        site.get("/api/tests", Some(&forced)).await.status,
+        StatusCode::FORBIDDEN,
+        "the forced-change gate stays closed"
+    );
+    let reply = site
+        .post(
+            "/api/account/password",
+            Some(&forced),
+            json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn enabling_2fa_ends_other_sessions_and_mcp_grants() {
+    let public = flakeradar_test_support::MCP_PUBLIC_URL;
+    let site = site(&[
+        ("FLAKERADAR_ENCRYPTION_KEY", KEY_A),
+        ("FLAKERADAR_PUBLIC_URL", public),
+    ])
+    .await;
+    let signed =
+        flakeradar_test_support::mcp_sign_in(&site.app, &site.db, "ada", AccessLevel::Write, &[])
+            .await;
+    let login = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({"username": "ada", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let other = cookie_of(&login);
+    assert_ne!(other, signed.cookie);
+
+    let start = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/account/totp/start",
+        Some(&signed.cookie),
+        Some(json!({"current_password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let secret = text_of(&start.json(), "secret");
+    let confirm = call_at(
+        &site.app,
+        public,
+        Method::POST,
+        "/api/account/totp/confirm",
+        Some(&signed.cookie),
+        Some(json!({"code": site.code(&secret)})),
+    )
+    .await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.text());
+
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&signed.cookie))
+            .await
+            .status,
+        StatusCode::OK,
+        "the session that enabled 2FA stays"
+    );
+    assert_eq!(
+        site.get("/api/account/sessions", Some(&other)).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the User's other sessions end"
+    );
+    let mcp = flakeradar_test_support::mcp_call(
+        &site.app,
+        &signed.access_token,
+        "tools/list",
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        mcp.status,
+        StatusCode::UNAUTHORIZED,
+        "the MCP grant ends: {}",
+        mcp.text()
+    );
+    assert_eq!(
+        site.count(
+            "audit_events WHERE action = 'totp.enable' \
+             AND detail->>'mcp_grants_ended' = '1'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn two_password_changes_at_once_change_it_once() {
     let site = site(&[]).await;
     site.user("ada", AccessLevel::Read, false).await;
@@ -1521,7 +1708,7 @@ async fn two_password_changes_at_once_change_it_once() {
 
 #[tokio::test]
 async fn a_ticket_stops_working_when_the_user_changes_under_it() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let (secret, _) = site.enroll(&cookie).await;
@@ -1551,7 +1738,7 @@ async fn a_ticket_stops_working_when_the_user_changes_under_it() {
 
 #[tokio::test]
 async fn the_second_step_is_limited_by_address_and_by_user() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let _ = site.enroll(&cookie).await;
@@ -1581,7 +1768,7 @@ async fn the_second_step_is_limited_by_address_and_by_user() {
 #[tokio::test]
 async fn a_failing_database_answers_without_details() {
     let _log = logged();
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("Root", AccessLevel::Admin, false).await;
     let admin = site.signed_in("root").await;
     let db = site.db.connection();
@@ -1635,7 +1822,7 @@ const ENABLE: &str = "UPDATE users SET disabled_at = NULL";
 
 #[tokio::test]
 async fn a_change_that_overtakes_a_sign_in_refuses_it() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
 
     let reply = overtaken(&site, DISABLE, site.login("ada", PASSWORD)).await;
@@ -1668,8 +1855,84 @@ async fn a_change_that_overtakes_a_sign_in_refuses_it() {
 }
 
 #[tokio::test]
+async fn a_2fa_confirmation_that_overtakes_a_password_sign_in_asks_for_the_second_step() {
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let start = site
+        .post(
+            "/api/account/totp/start",
+            Some(&cookie),
+            json!({"current_password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let secret = text_of(&start.json(), "secret");
+
+    // The held transaction takes the users row lock and confirms the pending
+    // secret, as another request can while this sign-in waits for the lock.
+    let confirm = "WITH locked AS (SELECT id FROM users WHERE username_key = 'ada' FOR UPDATE) \
+         UPDATE user_totp SET confirmed_at = now() FROM locked \
+         WHERE user_totp.user_id = locked.id";
+    let reply = overtaken(&site, confirm, site.login("ada", PASSWORD)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["status"], "totp_required");
+    assert!(reply.header("set-cookie").is_none(), "no session yet");
+    assert_eq!(
+        site.count("sessions").await,
+        1,
+        "the password step made no session"
+    );
+    assert_eq!(
+        site.count("audit_events WHERE action = 'login' AND outcome = 'failed'")
+            .await,
+        0,
+        "no failed password was counted"
+    );
+    assert_eq!(
+        site.count(
+            "audit_events WHERE action = 'login.second_factor_required' \
+             AND outcome = 'ok' AND caller_name = 'ada'"
+        )
+        .await,
+        1
+    );
+
+    let ticket = text_of(&reply.json(), "ticket");
+    let second = site
+        .second(json!({"ticket": ticket, "code": site.code(&secret)}))
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(site.count("sessions").await, 2, "the second step made one");
+}
+
+#[tokio::test]
+async fn a_code_checked_against_a_replaced_secret_makes_no_session() {
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let (secret, _) = site.enroll(&cookie).await;
+    let ticket = site.ticket("ada").await;
+
+    // The code is checked against the old secret, then the held transaction
+    // replaces the secret before the second step can take the users row lock.
+    let change = "WITH locked AS (SELECT id FROM users WHERE username_key = 'ada' FOR UPDATE) \
+         UPDATE user_totp SET ciphertext = '\\x00'::bytea FROM locked \
+         WHERE user_totp.user_id = locked.id";
+    let second = site.second(json!({"ticket": ticket, "code": site.code(&secret)}));
+    let reply = overtaken(&site, change, second).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+    assert_eq!(reply.json()["detail"], "Invalid code");
+    assert_eq!(
+        site.count("sessions").await,
+        1,
+        "only the session that enrolled"
+    );
+}
+
+#[tokio::test]
 async fn a_confirmation_that_overtakes_another_leaves_2fa_on_once() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let start = json!({"current_password": PASSWORD});
@@ -1730,7 +1993,7 @@ async fn an_api_token_from_the_table_has_no_account() {
 #[tokio::test]
 async fn start_up_reseals_nothing_current_and_reports_only_confirmed_secrets() {
     let _log = logged();
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     site.user("bea", AccessLevel::Read, false).await;
     let ada = site.signed_in("ada").await;
@@ -1741,11 +2004,11 @@ async fn start_up_reseals_nothing_current_and_reports_only_confirmed_secrets() {
         .post("/api/account/totp/start", Some(&bea), start)
         .await;
     let db = site.db.connection();
-    let current = settings(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).totp_keys;
+    let current = settings(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).totp_keys;
     flakeradar::totp::prepare(db, &current)
         .await
         .expect("nothing to do");
-    let other = settings(&[("FLAKERADAR_TOTP_KEY", KEY_B)]).totp_keys;
+    let other = settings(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_B)]).totp_keys;
     flakeradar::totp::prepare(db, &other)
         .await
         .expect("only reported");
@@ -1803,7 +2066,7 @@ async fn competing(site: &Site, event: &str, body: &str) {
 
 #[tokio::test]
 async fn a_second_step_overtaken_after_its_checks_makes_no_session() {
-    let site = site(&[("FLAKERADAR_TOTP_KEY", KEY_A)]).await;
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
     site.user("ada", AccessLevel::Read, false).await;
     let cookie = site.signed_in("ada").await;
     let (secret, _) = site.enroll(&cookie).await;
@@ -1843,4 +2106,18 @@ async fn a_user_deleted_as_they_sign_in_gets_no_cookie() {
     let reply = site.login("ada", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
     assert!(reply.header("set-cookie").is_none());
+}
+
+#[tokio::test]
+async fn a_right_password_that_stops_at_the_second_factor_is_recorded() {
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let _ = site.enroll(&cookie).await;
+
+    let _ = site.ticket("ada").await;
+
+    let entry = "audit_events WHERE action = 'login.second_factor_required' \
+                 AND outcome = 'ok' AND caller_name = 'ada'";
+    assert_eq!(site.count(entry).await, 1);
 }

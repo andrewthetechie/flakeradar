@@ -1,7 +1,8 @@
 # Reports every job of the listed workflows to FlakeRadar after each attempt.
 # Copy to .github/workflows/flakeradar-jobs.yml on your DEFAULT branch
 # (workflow_run only fires from there). List workflows by their `name:`
-# (exact names, no globs). Needs FLAKERADAR_URL and FLAKERADAR_TOKEN secrets.
+# (exact names, no globs). Needs FLAKERADAR_URL and FLAKERADAR_TOKEN secrets —
+# FLAKERADAR_TOKEN is an API token with write access for the pipeline reports.
 #
 # SUMMARY_JOBS lists the summary jobs that run no tests and only report whether
 # the jobs they `needs` succeeded (the alls-green pattern). Their failure is

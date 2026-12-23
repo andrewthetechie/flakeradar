@@ -7,9 +7,6 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv6Addr};
-
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, Scope};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -63,10 +60,6 @@ const REFRESHES_PER_HOUR: i64 = 30;
 /// Rotations one grant may make in a day, which bounds the spent tokens kept to
 /// recognize a replay: each stays until it would have expired.
 const REFRESHES_PER_DAY: i64 = 200;
-
-/// The advisory lock namespace that keeps one refusal entry per minute.
-const REFUSAL_LOCK_SPACE: i32 = 726_300_004;
-
 /// The advisory lock that keeps [`UNUSED_CLIENTS_MAX`] under concurrency.
 const REGISTRATION_LOCK_KEY: i64 = 726_300_003;
 
@@ -1358,90 +1351,4 @@ pub async fn client_name(
     )
     .await?;
     row.map(|row| get(&row, "client_name")).transpose()
-}
-
-/// Records a refused request as `action`, outcome `denied`.
-///
-/// One entry covers a source and a reason for a minute, and counts in
-/// `suppressed` the ones it stands for, so a flood cannot fill the log. A source
-/// is an address, or the /64 of an IPv6 one. No part of the request is kept.
-///
-/// # Errors
-///
-/// Returns [`DbError::Database`] when a statement fails.
-pub async fn record_refusal(
-    db: &(impl ConnectionTrait + TransactionTrait),
-    action: &str,
-    reason: &str,
-    client_name: Option<&str>,
-    ip: Option<&str>,
-    now: DateTimeWithTimeZone,
-) -> Result<(), DbError> {
-    let source = source_of(ip);
-    let transaction = db.begin().await?;
-    let _ = exec(
-        &transaction,
-        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-        vec![
-            Value::from(REFUSAL_LOCK_SPACE),
-            Value::from(format!("{action} {reason} {source}")),
-        ],
-    )
-    .await?;
-    let counted = exec(
-        &transaction,
-        "UPDATE audit_events SET detail = jsonb_set(detail, '{suppressed}', \
-                to_jsonb((detail->>'suppressed')::bigint + 1)) \
-         WHERE id = (SELECT id FROM audit_events \
-              WHERE at > $1 AND action = $2 AND outcome = 'denied' AND caller_kind = 'anonymous' \
-                AND detail->>'reason' = $3 AND detail->>'source' = $4 \
-              ORDER BY at DESC, id DESC LIMIT 1)",
-        vec![
-            Value::from(now - Duration::minutes(1)),
-            Value::from(action.to_owned()),
-            Value::from(reason.to_owned()),
-            Value::from(source.clone()),
-        ],
-    )
-    .await?;
-    if counted == 0 {
-        let mut caller = nobody();
-        caller.client_name = client_name.map(str::to_owned);
-        audit::record(
-            &transaction,
-            AuditRecord {
-                caller: &caller,
-                ip,
-                action,
-                repo: None,
-                target: None,
-                outcome: AuditOutcome::Denied,
-                detail: Some(json!({ "reason": reason, "source": source, "suppressed": 0 })),
-                at: now,
-            },
-        )
-        .await?;
-    }
-    transaction.commit().await?;
-    Ok(())
-}
-
-/// What refusals from `ip` are counted under. One host can walk its IPv6 /64.
-fn source_of(ip: Option<&str>) -> String {
-    let text = ip.unwrap_or_default();
-    match text.parse::<IpAddr>() {
-        Ok(IpAddr::V6(v6)) => {
-            let [a, b, c, d, ..] = v6.segments();
-            format!("{}/64", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
-        }
-        _ => text.to_owned(),
-    }
-}
-
-/// The Caller of a request that proved nothing.
-fn nobody() -> Caller {
-    let mut caller = Caller::unauthenticated_unrestricted();
-    caller.access = AccessLevel::Read;
-    caller.scope = Scope::Repos(BTreeSet::new());
-    caller
 }

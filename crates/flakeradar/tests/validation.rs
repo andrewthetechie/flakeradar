@@ -17,20 +17,40 @@
 )]
 
 use std::fmt::Write as _;
+use std::ops::Deref;
 
+use axum::Router;
 use axum::http::StatusCode;
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    Reply, TestDb, app_with, get, make_project, make_test_case, post, send, settings,
+    Reply, TestDb, app_with, make_project, make_test_case, post, send, settings, sign_in,
 };
 
 use serde_json::{Value, json};
 
-/// The token the tests present.
-const TOKEN: &str = "validation-token";
+/// An app over `db` with a write caller.
+struct TestApp {
+    app: Router,
+    token: String,
+    cookie: String,
+}
 
-/// An app over `db` with the test's token.
-fn test_app(db: &TestDb) -> axum::Router {
-    app_with(db, settings(&[("FLAKERADAR_API_TOKEN", TOKEN)]))
+impl Deref for TestApp {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.app
+    }
+}
+
+/// An app over `db` with a write caller of every Repo.
+fn test_app(db: &TestDb) -> TestApp {
+    let caller = sign_in(db, AccessLevel::Write, None);
+    TestApp {
+        app: app_with(db, settings(&[])),
+        token: caller.token,
+        cookie: caller.cookie,
+    }
 }
 
 /// The `(type, loc)` of every issue a 422 carries, which is what the `detail`
@@ -81,18 +101,15 @@ fn one_job(field: &str, value: &Value) -> Value {
 }
 
 /// Sends `body` as JSON with the token, as `method`, to `uri`.
-async fn send_json(
-    app: &axum::Router,
-    method: axum::http::Method,
-    uri: &str,
-    body: &Value,
-) -> Reply {
+async fn send_json(app: &TestApp, method: axum::http::Method, uri: &str, body: &Value) -> Reply {
     send(
-        app,
+        &app.app,
         axum::http::Request::builder()
             .method(method)
             .uri(uri)
-            .header("x-api-key", TOKEN)
+            .header("cookie", &app.cookie)
+            .header("origin", "http://localhost:5173")
+            .header("host", "localhost:5173")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .expect("the fixture request builds"),
@@ -121,16 +138,19 @@ fn pipeline_payload(over: &Value) -> Vec<u8> {
 }
 
 /// Posts one Pipeline report body to the route, `over` replacing its fields.
-async fn pipeline(app: &axum::Router, over: &Value) -> Reply {
+async fn pipeline(app: &TestApp, over: &Value) -> Reply {
     pipeline_body(app, &pipeline_payload(over)).await
 }
 
 /// Posts the exact Pipeline report body `body`.
-async fn pipeline_body(app: &axum::Router, body: &[u8]) -> Reply {
+async fn pipeline_body(app: &TestApp, body: &[u8]) -> Reply {
     post(
-        app,
+        &app.app,
         "/api/ingest/pipeline",
-        &[("x-api-key", TOKEN), ("content-type", "application/json")],
+        &[
+            ("x-api-key", &app.token),
+            ("content-type", "application/json"),
+        ],
         body.to_vec(),
     )
     .await
@@ -174,13 +194,13 @@ async fn newest_report_attempt(db: &TestDb) -> Option<i32> {
 }
 
 /// A `GET` with the token, for a route behind it.
-async fn authorised_get(app: &axum::Router, uri: &str) -> Reply {
+async fn authorised_get(app: &TestApp, uri: &str) -> Reply {
     send(
-        app,
+        &app.app,
         axum::http::Request::builder()
             .method(axum::http::Method::GET)
             .uri(uri)
-            .header("x-api-key", TOKEN)
+            .header("x-api-key", &app.token)
             .body(axum::body::Body::empty())
             .expect("the fixture request builds"),
     )
@@ -360,14 +380,14 @@ async fn a_pipeline_attempt_past_the_column_is_a_bad_request() {
 }
 
 /// Posts `value` as one Job's `field` and answers the value the body stored.
-async fn stored_timestamp(app: &axum::Router, db: &TestDb, field: &str, value: &Value) -> Value {
+async fn stored_timestamp(app: &TestApp, db: &TestDb, field: &str, value: &Value) -> Value {
     let reply = pipeline(app, &json!({"jobs": [one_job(field, value)]})).await;
     assert_accepted(&reply, value);
     stored_pipeline(db).await.body["jobs"][0][field].clone()
 }
 
 /// Posts `value` as one Job's `field` and answers the reply.
-async fn refused_timestamp(app: &axum::Router, field: &str, value: &Value) -> Reply {
+async fn refused_timestamp(app: &TestApp, field: &str, value: &Value) -> Reply {
     pipeline(app, &json!({"jobs": [one_job(field, value)]})).await
 }
 
@@ -539,7 +559,7 @@ async fn nul_in_a_query_is_refused() {
         "/api/tests?file=a%00b",
         "/api/jobs?pipeline=a%00b",
     ] {
-        let reply = get(&app, uri).await;
+        let reply = authorised_get(&app, uri).await;
         assert_eq!(
             reply.status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -550,7 +570,7 @@ async fn nul_in_a_query_is_refused() {
     let reply = post(
         &app,
         "/api/ingest?repo=acme/app&commit_sha=abc%00",
-        &[("x-api-key", TOKEN), ("content-type", "application/xml")],
+        &[("x-api-key", &app.token), ("content-type", "application/xml")],
         "<testsuites><testsuite name=\"s\" tests=\"1\"><testcase classname=\"c\" name=\"t\"/></testsuite></testsuites>",
     )
     .await;
@@ -577,7 +597,7 @@ async fn a_query_integer_takes_the_documented_forms() {
         ("/api/jobs?page=2.0", 2, 50),
         ("/api/tests?new_within_days=7.0", 1, 50),
     ] {
-        let reply = get(&app, uri).await;
+        let reply = authorised_get(&app, uri).await;
         assert_eq!(reply.status, StatusCode::OK, "{uri}: {}", reply.text());
         assert_eq!(reply.json()["page"], json!(page), "{uri}");
         assert_eq!(reply.json()["page_size"], json!(page_size), "{uri}");
@@ -597,11 +617,7 @@ async fn a_query_integer_takes_the_documented_forms() {
         "/api/tests?page=",
         "/api/reports?limit=true",
     ] {
-        let reply = if uri.starts_with("/api/reports") {
-            authorised_get(&app, uri).await
-        } else {
-            get(&app, uri).await
-        };
+        let reply = authorised_get(&app, uri).await;
         assert_eq!(
             reply.status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -669,7 +685,7 @@ async fn a_query_issue_carries_the_value_the_request_sent() {
             }]),
         ),
     ] {
-        let reply = get(&app, uri).await;
+        let reply = authorised_get(&app, uri).await;
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
         assert_eq!(reply.json()["detail"], expected, "{uri}");
     }
@@ -690,18 +706,18 @@ async fn a_query_issue_carries_the_value_the_request_sent() {
 async fn a_repeated_query_parameter_takes_the_last_value() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = test_app(&db);
-    let reply = get(&app, "/api/tests?page=1&page=2").await;
+    let reply = authorised_get(&app, "/api/tests?page=1&page=2").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(reply.json()["page"], json!(2));
-    let reply = get(&app, "/api/jobs?page=1&page=2&page=3").await;
+    let reply = authorised_get(&app, "/api/jobs?page=1&page=2&page=3").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(reply.json()["page"], json!(3));
-    let reply = get(&app, "/api/tests?include_stable=false&include_stable=true").await;
+    let reply = authorised_get(&app, "/api/tests?include_stable=false&include_stable=true").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     // A name that comes back between other names keeps its first position and its
     // last value, and a query holding thousands of names behaves the same: that
     // is the shape the name lookup is built for, not a timing claim.
-    let reply = get(&app, "/api/tests?page=1&page_size=10&page=2").await;
+    let reply = authorised_get(&app, "/api/tests?page=1&page_size=10&page=2").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(reply.json()["page"], json!(2));
     assert_eq!(reply.json()["page_size"], json!(10));
@@ -710,7 +726,7 @@ async fn a_repeated_query_parameter_takes_the_last_value() {
         write!(query, "&k{name}={name}").expect("the query builds");
     }
     query.push_str("&page=3");
-    let reply = get(&app, &format!("/api/tests?{query}")).await;
+    let reply = authorised_get(&app, &format!("/api/tests?{query}")).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(reply.json()["page"], json!(3));
 }
@@ -728,11 +744,11 @@ async fn a_page_whose_offset_does_not_fit_is_refused() {
         "/api/jobs?page=9223372036854775807",
         "/api/jobs?page=4611686018427387905&page_size=4",
     ] {
-        let reply = get(&app, uri).await;
+        let reply = authorised_get(&app, uri).await;
         assert_refused(&reply, "less_than_equal", json!(["query", "page"]), uri);
     }
     // The same page size at the largest accepted page is served.
-    let reply = get(&app, "/api/tests?page=1000000&page_size=100").await;
+    let reply = authorised_get(&app, "/api/tests?page=1000000&page_size=100").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
 }
 
@@ -747,7 +763,10 @@ async fn the_ingest_attempt_takes_the_documented_forms() {
         let reply = post(
             &app,
             &uri,
-            &[("x-api-key", TOKEN), ("content-type", "application/xml")],
+            &[
+                ("x-api-key", &app.token),
+                ("content-type", "application/xml"),
+            ],
             report,
         )
         .await;
@@ -758,7 +777,10 @@ async fn the_ingest_attempt_takes_the_documented_forms() {
     let reply = post(
         &app,
         "/api/ingest?repo=acme/app&commit_sha=abc&ci_run_attempt=3000000000",
-        &[("x-api-key", TOKEN), ("content-type", "application/xml")],
+        &[
+            ("x-api-key", &app.token),
+            ("content-type", "application/xml"),
+        ],
         report,
     )
     .await;

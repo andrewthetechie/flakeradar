@@ -570,6 +570,7 @@ describe("admin pages", () => {
     await cancel(user);
     await press(user, "Create token");
     await user.type(within(dialog()).getByLabelText("Name"), "new");
+    await user.click(within(dialog()).getByLabelText("All repos"));
     await inDialog(user, "Create token");
     expect(await within(dialog()).findByText(/offline/)).toBeInTheDocument();
   });

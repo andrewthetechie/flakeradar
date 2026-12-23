@@ -1,26 +1,28 @@
 //! Caller resolution from the session cookie, X-API-Key or Bearer token.
 //!
 //! One resolver turns a request's credentials into a [`Caller`] with its Access
-//! level and Scope. A request with no credential gets the unrestricted Caller
-//! this PR only, from [`Caller::unauthenticated_unrestricted`]. A presented
-//! credential that does not resolve is a 401.
+//! level and Scope, or answers 401. There is no anonymous or shared-token path:
+//! a route that may answer without a Caller is named in [`crate::open`].
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
-use flakeradar_core::auth::Caller;
-use flakeradar_db::audit;
-use flakeradar_db::auth::{SECURE_SESSION_COOKIE, SESSION_COOKIE, resolve_session, resolve_token};
+use flakeradar_core::auth::{AccessLevel, Caller, Scope};
+use flakeradar_db::auth::{
+    SECURE_SESSION_COOKIE, SESSION_COOKIE, resolve_session, resolve_token, token_of_secret,
+};
 use ipnet::IpNet;
 
 use crate::app::AppState;
 use crate::error::ApiError;
-use crate::middleware::{API_KEY_HEADER, INVALID_TOKEN_DETAIL, constant_time_eq};
+use crate::middleware::{API_KEY_HEADER, AUTHENTICATION_REQUIRED};
+use crate::refusals::{self, AUTH_REFUSED};
 use crate::settings::Settings;
 
 /// A resolved Caller with the request facts its Audit entries carry.
@@ -30,8 +32,6 @@ pub struct Auth {
     pub caller: Caller,
     /// The client's IP address, when the socket or a trusted proxy named it.
     pub client_ip: Option<String>,
-    /// Whether a credential was presented at all.
-    pub presented: bool,
     /// Whether the credential was the session cookie.
     pub via_cookie: bool,
 }
@@ -45,7 +45,7 @@ impl Auth {
     pub async fn require_write_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         target: Option<&str>,
         repo: &str,
     ) -> Result<(), ApiError> {
@@ -72,7 +72,7 @@ impl Auth {
     pub async fn require_write_level_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         repo: Option<&str>,
         target: Option<&str>,
     ) -> Result<(), ApiError> {
@@ -91,7 +91,7 @@ impl Auth {
     pub async fn require_human_write_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         repo: Option<&str>,
         target: Option<&str>,
     ) -> Result<(), ApiError> {
@@ -113,7 +113,7 @@ impl Auth {
     pub async fn require_all_repos_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
     ) -> Result<(), ApiError> {
         if self.caller.covers_all_repos() {
             return Ok(());
@@ -134,17 +134,11 @@ impl Auth {
     pub async fn require_admin_session_for(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         target: Option<&str>,
     ) -> Result<(), ApiError> {
         if self.caller.is_admin_session() {
             return Ok(());
-        }
-        if !self.presented || self.caller.kind == flakeradar_core::auth::CallerKind::Anonymous {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Authentication required",
-            ));
         }
         self.record_denial(state, action, None, target).await;
         Err(ApiError::new(
@@ -153,22 +147,21 @@ impl Auth {
         ))
     }
 
-    /// Records one denied request in the Audit log, best effort.
+    /// Records one denied request in the Audit log through the refusal limit.
     pub async fn record_denial(
         &self,
         state: &AppState,
-        action: &str,
+        action: &'static str,
         repo: Option<&str>,
         target: Option<&str>,
     ) {
-        audit::record_denied(
-            state.pool(),
+        refusals::record_known(
+            state,
             &self.caller,
             self.client_ip.as_deref(),
             action,
             repo,
             target,
-            state.clock().now(),
         )
         .await;
     }
@@ -178,7 +171,7 @@ impl Auth {
 ///
 /// # Errors
 ///
-/// Returns 401 for a presented credential that does not resolve and 403 for a
+/// Returns 401 for a missing or unusable credential and 403 for a
 /// cookie-authenticated write without a matching Origin.
 pub async fn resolve_request(
     state: &AppState,
@@ -198,27 +191,20 @@ pub async fn resolve_request(
         .map(|value| value.to_str().map(str::to_owned));
     let cookie = session_cookie(headers, state.settings());
 
-    let token_presented = api_key.is_some() || authorization.is_some();
+    let bearer_presented = authorization.as_ref().is_some_and(|value| match value {
+        Ok(text) => bearer_scheme(text),
+        Err(_) => true,
+    });
+    let token_presented = api_key.is_some() || bearer_presented;
     if token_presented {
         let raw = match (&api_key, &authorization) {
-            (Some(Ok(value)), _) if !value.is_empty() => value.clone(),
-            (None, Some(Ok(value))) => bearer_token(value).ok_or_else(token_invalid)?,
-            _ => return Err(token_invalid()),
+            (Some(Ok(value)), _) => Some(value.clone()),
+            (None, Some(Ok(value))) => bearer_token(value),
+            _ => None,
         };
-        if raw.is_empty() {
-            return Err(token_invalid());
-        }
-        if constant_time_eq(
-            raw.as_bytes(),
-            state.settings().api_token.expose().as_bytes(),
-        ) {
-            return Ok(Auth {
-                caller: Caller::legacy_token(),
-                client_ip,
-                presented: true,
-                via_cookie: false,
-            });
-        }
+        let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+            return Err(refuse_credential(state, "invalid_token", client_ip.as_deref()).await);
+        };
         match resolve_token(state.pool(), &raw, now).await {
             Ok(Some(found)) => {
                 return Ok(Auth {
@@ -230,25 +216,44 @@ pub async fn resolve_request(
                         found.secret_id,
                     ),
                     client_ip,
-                    presented: true,
                     via_cookie: false,
                 });
             }
-            Ok(None) => return Err(token_invalid()),
+            Ok(None) => {
+                return Err(refuse_token(state, &raw, client_ip.as_deref()).await);
+            }
             Err(error) => return Err(internal(&error)),
         }
     }
 
     if let Some(raw) = cookie {
         if raw.is_empty() {
-            return Err(token_invalid());
+            return Err(authentication_required());
         }
         let session = match resolve_session(state.pool(), &raw, now).await {
             Ok(Some(session)) => session,
-            Ok(None) => return Err(token_invalid()),
+            Ok(None) => {
+                return Err(
+                    refuse_credential(state, "invalid_session", client_ip.as_deref()).await,
+                );
+            }
             Err(error) => return Err(internal(&error)),
         };
         if is_write(method) && !origin_matches(headers, state) {
+            let user = Caller::user(
+                session.user.id,
+                session.user.username,
+                session.access,
+                session.scope,
+            );
+            refusals::record(
+                state,
+                AUTH_REFUSED,
+                "foreign_origin",
+                Some(&user),
+                client_ip.as_deref(),
+            )
+            .await;
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "A cookie-authenticated write needs a matching Origin",
@@ -262,22 +267,43 @@ pub async fn resolve_request(
                 session.scope,
             ),
             client_ip,
-            presented: true,
             via_cookie: true,
         });
     }
 
-    Ok(Auth {
-        caller: Caller::unauthenticated_unrestricted(),
-        client_ip,
-        presented: false,
-        via_cookie: false,
-    })
+    Err(authentication_required())
 }
 
-/// The 401 every unresolved credential answers.
-fn token_invalid() -> ApiError {
-    ApiError::new(StatusCode::UNAUTHORIZED, INVALID_TOKEN_DETAIL)
+/// The 401 of a credential that was presented and refused, after auditing it.
+async fn refuse_credential(state: &AppState, reason: &'static str, ip: Option<&str>) -> ApiError {
+    refusals::record(state, AUTH_REFUSED, reason, None, ip).await;
+    authentication_required()
+}
+
+/// [`refuse_credential`] for an API token, naming the token when the secret is
+/// one of a token that is revoked, expired or rotated away.
+async fn refuse_token(state: &AppState, secret: &str, ip: Option<&str>) -> ApiError {
+    let known = match token_of_secret(state.pool(), secret).await {
+        Ok(known) => known,
+        Err(error) => return internal(&error),
+    };
+    let known = known.map(|(id, name, secret_id)| {
+        Caller::api_token(
+            id,
+            name,
+            AccessLevel::Read,
+            Scope::Repos(BTreeSet::new()),
+            secret_id,
+        )
+    });
+    refusals::record(state, AUTH_REFUSED, "invalid_token", known.as_ref(), ip).await;
+    authentication_required()
+}
+
+/// The one 401 a missing or invalid credential answers with.
+#[must_use]
+pub fn authentication_required() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, AUTHENTICATION_REQUIRED)
 }
 
 /// The 500 a resolver lookup failure answers.
@@ -290,6 +316,20 @@ fn internal(error: &impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
 }
 
+/// Whether an `Authorization` header names the Bearer scheme.
+pub(crate) fn bearer_scheme(value: &str) -> bool {
+    let scheme = value.split_once(' ').map_or(value, |(scheme, _)| scheme);
+    scheme.eq_ignore_ascii_case("bearer")
+}
+
+/// Whether a request carries an `Authorization: Bearer …` header.
+pub(crate) fn has_bearer_authorization(headers: &HeaderMap) -> bool {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(bearer_scheme)
+}
+
 /// The credentials of an `Authorization: Bearer …` header.
 pub(crate) fn bearer_token(value: &str) -> Option<String> {
     let (scheme, token) = value.split_once(' ')?;
@@ -300,7 +340,7 @@ pub(crate) fn bearer_token(value: &str) -> Option<String> {
 
 /// Whether this instance is reached over HTTPS.
 pub(crate) fn is_https(settings: &Settings) -> bool {
-    settings.public_url.trim().starts_with("https://")
+    settings.public_url.is_https()
 }
 
 /// The name of this instance's session cookie.
@@ -356,9 +396,10 @@ fn origin_matches_settings(headers: &HeaderMap, settings: &Settings) -> bool {
     if origin.is_empty() || origin == "null" {
         return false;
     }
-    let public_url = settings.public_url.trim();
-    if !public_url.is_empty() {
-        return url_origin(public_url)
+    if !settings.public_url.is_empty() {
+        return settings
+            .public_url
+            .origin()
             .is_some_and(|expected| expected.eq_ignore_ascii_case(origin));
     }
     let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
@@ -366,14 +407,6 @@ fn origin_matches_settings(headers: &HeaderMap, settings: &Settings) -> bool {
     };
     origin.eq_ignore_ascii_case(&format!("http://{host}"))
         || origin.eq_ignore_ascii_case(&format!("https://{host}"))
-}
-
-/// The scheme and authority of an absolute URL.
-fn url_origin(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")?;
-    let rest = url.get(scheme_end + 3..)?;
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    url.get(..scheme_end + 3 + authority_end)
 }
 
 /// The client IP from the socket peer, trusting `X-Forwarded-For` only when the
@@ -440,10 +473,8 @@ mod tests {
     use flakeradar_core::auth::{AccessLevel, Caller, Scope};
     use ipnet::IpNet;
 
-    use super::{
-        Auth, bearer_token, client_ip, origin_matches_settings, session_cookie, url_origin,
-    };
-    use crate::settings::Settings;
+    use super::{Auth, bearer_token, client_ip, origin_matches_settings, session_cookie};
+    use crate::settings::{PublicUrl, Settings};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -454,15 +485,6 @@ mod tests {
             );
         }
         map
-    }
-
-    fn human_admin() -> Auth {
-        Auth {
-            caller: Caller::legacy_token(),
-            client_ip: None,
-            presented: true,
-            via_cookie: false,
-        }
     }
 
     #[test]
@@ -521,18 +543,24 @@ mod tests {
     }
 
     #[test]
-    fn a_public_url_origin_drops_its_path() {
-        assert_eq!(
-            url_origin("https://flake.example.com/app?x=1"),
-            Some("https://flake.example.com")
-        );
-        assert_eq!(url_origin("not a url"), None);
+    fn a_public_url_origin_drops_its_path_and_normalizes_scheme_host_and_port() {
+        for url in [
+            "https://flake.example.com/app?x=1",
+            "HTTPS://Flake.Example.com:443/app?x=1",
+        ] {
+            assert_eq!(
+                PublicUrl::parse(url).origin().as_deref(),
+                Some("https://flake.example.com"),
+                "{url}"
+            );
+        }
+        assert_eq!(PublicUrl::parse("not a url").origin(), None);
     }
 
     #[test]
     fn an_origin_must_match_the_host_public_url_or_configured_origins() {
         let settings = Settings {
-            public_url: "https://flake.example.com/app".to_owned(),
+            public_url: PublicUrl::parse("https://flake.example.com/app"),
             cors_origins: "http://localhost:5173".to_owned(),
             ..Settings::default()
         };
@@ -575,7 +603,7 @@ mod tests {
             &settings
         ));
         let no_public = Settings {
-            public_url: String::new(),
+            public_url: PublicUrl::default(),
             ..Settings::default()
         };
         assert!(
@@ -588,7 +616,7 @@ mod tests {
     fn the_cookie_header_parser_skips_other_cookies_and_broken_values() {
         let http = Settings::default();
         let https = Settings {
-            public_url: "https://flake.example.com".to_owned(),
+            public_url: PublicUrl::parse("https://flake.example.com"),
             ..Settings::default()
         };
         assert_eq!(
@@ -647,7 +675,6 @@ mod tests {
                 Scope::from_repos(["acme/app".to_owned()]).expect("scope"),
             ),
             client_ip: None,
-            presented: true,
             via_cookie: true,
         };
         let write_on_read_scope = Auth {
@@ -659,13 +686,11 @@ mod tests {
                 1,
             ),
             client_ip: None,
-            presented: true,
             via_cookie: false,
         };
         let read_only = Auth {
             caller: Caller::api_token(3, "ci", AccessLevel::Read, Scope::all(), 1),
             client_ip: None,
-            presented: true,
             via_cookie: false,
         };
         write_on_read_scope
@@ -700,14 +725,17 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        read_limited
-            .require_human_write_for(&state, "test.quarantine", None, Some("1"))
-            .await
-            .expect("a User may make a human write");
+        assert_eq!(
+            read_limited
+                .require_human_write_for(&state, "test.quarantine", None, Some("1"))
+                .await
+                .expect_err("a read-only User cannot make a human write")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         let token_human_refusal = Auth {
             caller: Caller::api_token(5, "ci", AccessLevel::Write, Scope::all(), 2),
             client_ip: None,
-            presented: true,
             via_cookie: false,
         };
         assert_eq!(
@@ -718,10 +746,14 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        human_admin()
-            .require_human_write_for(&state, "test.quarantine", None, None)
-            .await
-            .expect("legacy may still make a human write");
+        Auth {
+            caller: Caller::user(6, "root", AccessLevel::Admin, Scope::all()),
+            client_ip: None,
+            via_cookie: true,
+        }
+        .require_human_write_for(&state, "test.quarantine", None, None)
+        .await
+        .expect("an admin User may make a human write");
         read_only
             .require_all_repos_for(&state, "read.metrics")
             .await
@@ -742,38 +774,9 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        let anonymous = Auth {
-            caller: Caller::unauthenticated_unrestricted(),
-            client_ip: None,
-            presented: false,
-            via_cookie: false,
-        };
-        assert_eq!(
-            anonymous
-                .require_admin_session_for(&state, "user.create", None)
-                .await
-                .expect_err("missing")
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let anonymous_presented = Auth {
-            caller: Caller::unauthenticated_unrestricted(),
-            client_ip: None,
-            presented: true,
-            via_cookie: false,
-        };
-        assert_eq!(
-            anonymous_presented
-                .require_admin_session_for(&state, "user.create", None)
-                .await
-                .expect_err("anonymous")
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
         let admin = Auth {
             caller: Caller::user(4, "root", AccessLevel::Admin, Scope::all()),
             client_ip: None,
-            presented: true,
             via_cookie: true,
         };
         admin

@@ -8,10 +8,10 @@
 // Rust guideline compliant 2026-07-21
 
 use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::{Router, middleware};
 use flakeradar_core::{
     classify::FailureCategory, dto::AcknowledgeIn, dto::CiRunFailuresOut, dto::FinishIssues,
     dto::HistoryOut, dto::Issues, dto::JobHistoryOut, dto::JobOut, dto::JobPage,
@@ -50,16 +50,11 @@ use crate::args;
 use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, query_loc};
-use crate::middleware::require_token;
 use crate::routes::{JobPath, TestPath};
 use flakeradar_db::audit;
 
 /// The dashboard's read routes.
-///
-/// `GET /api/quarantine` is the only one behind the shared token: a runner reads
-/// the skip list with the same token it uploads with.
-pub fn router(state: AppState) -> Router<AppState> {
-    let token = middleware::from_fn_with_state(state, require_token);
+pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/repos", get(repos))
         .route("/api/tests", get(tests))
@@ -67,7 +62,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/tests/{test_id}/history", get(test_history))
         .route("/api/tests/{test_id}/quarantine", post(quarantine_test))
         .route("/api/tests/{test_id}/acknowledge", post(acknowledge_test))
-        .route("/api/quarantine", get(quarantine).layer(token))
+        .route("/api/quarantine", get(quarantine))
         // Declared before /api/jobs/{job_id}/... so "summary" is not read as an id.
         .route("/api/jobs/summary", get(jobs_summary))
         .route("/api/jobs", get(jobs))
@@ -481,6 +476,8 @@ impl Validate for QuarantineQuery {
     path = "/api/repos",
     tag = "reads",
     responses((status = 200, body = Vec<RepoOut>))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Json<Vec<RepoOut>>> {
     let query_scope = Scope::for_access(auth.caller.scope.clone());
@@ -523,6 +520,8 @@ pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Jso
         ("broken" = Option<bool>, Query, description = "Only Tests whose Fail streak reached the broken threshold")
     ),
     responses((status = 200, body = TestPage))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn tests(
     State(state): State<AppState>,
@@ -566,6 +565,8 @@ pub async fn tests(
         ("project" = Option<String>, Query, description = "The Project's name, which needs a repo")
     ),
     responses((status = 200, body = SummaryOut))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn test_summary(
     State(state): State<AppState>,
@@ -607,6 +608,8 @@ pub async fn test_summary(
         (status = 200, body = HistoryOut),
         (status = 404, description = "Test not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn test_history(
     State(state): State<AppState>,
@@ -623,19 +626,26 @@ pub async fn test_history(
         query.executions_limit(),
     )
     .await?;
-    match history {
-        Some(history) => {
-            audit::record_read(
-                state.pool(),
-                &auth.caller,
-                Some(&history.test.repo),
-                "read.tests",
-                state.clock().now(),
-            )
-            .await;
-            Ok(Json(history))
-        }
-        None => Err(RouteError::NotFound("Test not found".to_owned())),
+    if let Some(history) = history {
+        audit::record_read(
+            state.pool(),
+            &auth.caller,
+            Some(&history.test.repo),
+            "read.tests",
+            state.clock().now(),
+        )
+        .await;
+        Ok(Json(history))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "read.tests",
+            audit::Target::Test,
+            path.test_id,
+        );
+        Err(RouteError::NotFound("Test not found".to_owned()))
     }
 }
 
@@ -656,6 +666,8 @@ pub async fn test_history(
         (status = 404, description = "Test not found"),
         (status = 422, description = "A reason over 500 characters or an expiry outside 1-365 days")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn quarantine_test(
     State(state): State<AppState>,
@@ -667,16 +679,18 @@ pub async fn quarantine_test(
         &state,
         "test.quarantine",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     auth.require_write_level_for(
         &state,
         "test.quarantine",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
+    let decision = decision::decision(body);
+    let action = decision.action(EntityKind::Test);
     let stored = decision::set_decision(
         state.pool(),
         &auth.caller.scope,
@@ -684,13 +698,22 @@ pub async fn quarantine_test(
         auth.client_ip.as_deref(),
         EntityKind::Test,
         path.test_id,
-        decision::decision(body),
+        decision,
         &read_settings(&state),
     )
     .await?;
-    match stored {
-        Some(test) => Ok(Json(test)),
-        None => Err(RouteError::NotFound("Test not found".to_owned())),
+    if let Some(test) = stored {
+        Ok(Json(test))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            action,
+            audit::Target::Test,
+            path.test_id,
+        );
+        Err(RouteError::NotFound("Test not found".to_owned()))
     }
 }
 
@@ -711,6 +734,8 @@ pub async fn quarantine_test(
         (status = 404, description = "Test not found"),
         (status = 422, description = "A reason over 500 characters or a day count outside 1-30 days")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn acknowledge_test(
     State(state): State<AppState>,
@@ -722,14 +747,14 @@ pub async fn acknowledge_test(
         &state,
         "test.acknowledge",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     auth.require_write_level_for(
         &state,
         "test.acknowledge",
         None,
-        Some(&path.test_id.to_string()),
+        Some(&format!("test:{}", path.test_id)),
     )
     .await?;
     write_acknowledge(
@@ -757,6 +782,8 @@ async fn write_acknowledge(
     body: AcknowledgeIn,
     not_found: &str,
 ) -> RouteResult<Json<DecisionOut>> {
+    let decision = decision::decision(body);
+    let action = decision.action(kind);
     let stored = decision::set_decision(
         state.pool(),
         &auth.caller.scope,
@@ -764,13 +791,22 @@ async fn write_acknowledge(
         auth.client_ip.as_deref(),
         kind,
         id,
-        decision::decision(body),
+        decision,
         &read_settings(state),
     )
     .await?;
-    match stored {
-        Some(out) => Ok(Json(out)),
-        None => Err(RouteError::NotFound(not_found.to_owned())),
+    if let Some(out) = stored {
+        Ok(Json(out))
+    } else {
+        crate::refusals::deny_miss_on(
+            state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            action,
+            audit::Target::from(kind),
+            id,
+        );
+        Err(RouteError::NotFound(not_found.to_owned()))
     }
 }
 
@@ -785,11 +821,13 @@ async fn write_acknowledge(
     path = "/api/quarantine",
     tag = "reads",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("repo" = String, Query, description = "The Repo's owner/name"),
         ("project" = Option<String>, Query, description = "The Project's name; default when omitted")
     ),
     responses((status = 200, body = Vec<QuarantineItem>))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn quarantine(
     State(state): State<AppState>,
@@ -842,6 +880,8 @@ pub async fn quarantine(
         ("new_within_days" = Option<i64>, Query, description = "Only Jobs that became flaky in this many days, 1-90")
     ),
     responses((status = 200, body = JobPage))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn jobs(
     State(state): State<AppState>,
@@ -880,6 +920,8 @@ pub async fn jobs(
     tag = "reads",
     params(("repo" = Option<String>, Query, description = "The Repo's owner/name")),
     responses((status = 200, body = JobSummaryOut))
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn jobs_summary(
     State(state): State<AppState>,
@@ -919,6 +961,8 @@ pub async fn jobs_summary(
         (status = 200, body = JobHistoryOut),
         (status = 404, description = "Job not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn job_history(
     State(state): State<AppState>,
@@ -935,19 +979,26 @@ pub async fn job_history(
         query.executions_limit(),
     )
     .await?;
-    match history {
-        Some(history) => {
-            audit::record_read(
-                state.pool(),
-                &auth.caller,
-                Some(&history.job.repo),
-                "read.jobs",
-                state.clock().now(),
-            )
-            .await;
-            Ok(Json(history))
-        }
-        None => Err(RouteError::NotFound("Job not found".to_owned())),
+    if let Some(history) = history {
+        audit::record_read(
+            state.pool(),
+            &auth.caller,
+            Some(&history.job.repo),
+            "read.jobs",
+            state.clock().now(),
+        )
+        .await;
+        Ok(Json(history))
+    } else {
+        crate::refusals::deny_miss_on(
+            &state,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            "read.jobs",
+            audit::Target::Job,
+            path.job_id,
+        );
+        Err(RouteError::NotFound("Job not found".to_owned()))
     }
 }
 
@@ -968,6 +1019,8 @@ pub async fn job_history(
         (status = 404, description = "Job not found"),
         (status = 422, description = "A reason over 500 characters or a day count outside 1-30 days")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn acknowledge_job(
     State(state): State<AppState>,
@@ -979,14 +1032,14 @@ pub async fn acknowledge_job(
         &state,
         "job.acknowledge",
         None,
-        Some(&path.job_id.to_string()),
+        Some(&format!("job:{}", path.job_id)),
     )
     .await?;
     auth.require_write_level_for(
         &state,
         "job.acknowledge",
         None,
-        Some(&path.job_id.to_string()),
+        Some(&format!("job:{}", path.job_id)),
     )
     .await?;
     write_acknowledge(
@@ -1019,6 +1072,8 @@ pub async fn acknowledge_job(
         (status = 200, body = CiRunFailuresOut),
         (status = 404, description = "Repo, CI run or CI run attempt not found")
     )
+,
+    security(("session" = []), ("api_token" = []), ("bearer" = []))
 )]
 pub async fn ci_run(
     State(state): State<AppState>,

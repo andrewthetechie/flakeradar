@@ -11,15 +11,17 @@
     reason = "a test fails loudly when a fixture or an answer does not behave"
 )]
 
+use std::ops::Deref;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::http::{Method, StatusCode};
 use flakeradar::{app::AppState, app::build_app, github::Api};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    CapturedLog, Reply, TestDb, block_on_db, get, make_execution, make_job, make_job_execution,
+    CapturedLog, Reply, TestDb, block_on_db, make_execution, make_job, make_job_execution,
     make_pipeline, make_project, make_report, make_run, make_test_case, request,
-    request_with_headers, settings,
+    request_with_headers, settings, sign_in,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -29,35 +31,73 @@ use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// The token every admin route needs.
-const TOKEN: &str = "test-token";
-
 /// The GitHub token the closer presents, which no log line may carry.
 const GITHUB_TOKEN: &str = "ghs_super_secret_token";
 
+/// An app over `db` with an admin User session and a write API token.
+struct TestApp {
+    app: Router,
+    cookie: String,
+    token: String,
+}
+
+impl Deref for TestApp {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.app
+    }
+}
+
+/// Wraps `router` with a signed-in admin caller for `db`.
+fn test_app(db: &TestDb, router: Router) -> TestApp {
+    let caller = sign_in(db, AccessLevel::Admin, None);
+    TestApp {
+        app: router,
+        cookie: caller.cookie,
+        token: caller.token,
+    }
+}
+
 /// An app whose GitHub client talks to `base`.
-fn app_with_github(db: &TestDb, base: &str) -> Router {
-    let settings = settings(&[("FLAKERADAR_API_TOKEN", TOKEN)]);
+fn app_with_github(db: &TestDb, base: &str) -> TestApp {
     let api = Api::new(flakeradar::settings::Secret::new(GITHUB_TOKEN), base)
         .expect("the HTTP client builds");
-    build_app(
-        AppState::new(db.connection().clone(), Arc::new(settings))
+    let router = build_app(
+        AppState::new(db.connection().clone(), Arc::new(settings(&[])))
             .expect("the app state builds")
             .with_github(api),
-    )
+    );
+    test_app(db, router)
 }
 
 /// An app whose GitHub client is configured but points nowhere reachable.
-fn app_without_github(db: &TestDb) -> Router {
-    let settings = settings(&[("FLAKERADAR_API_TOKEN", TOKEN)]);
-    build_app(
-        AppState::new(db.connection().clone(), Arc::new(settings)).expect("the app state builds"),
-    )
+fn app_without_github(db: &TestDb) -> TestApp {
+    let router = build_app(
+        AppState::new(db.connection().clone(), Arc::new(settings(&[])))
+            .expect("the app state builds"),
+    );
+    test_app(db, router)
 }
 
-/// Sends one authorized `DELETE`.
-async fn delete(app: &Router, uri: &str) -> Reply {
-    request_with_headers(app, Method::DELETE, uri, &[("X-API-Key", TOKEN)]).await
+/// Sends one authorized admin `DELETE`.
+async fn delete(app: &TestApp, uri: &str) -> Reply {
+    request_with_headers(
+        &app.app,
+        Method::DELETE,
+        uri,
+        &[
+            ("cookie", &app.cookie),
+            ("origin", "http://localhost:5173"),
+            ("host", "localhost:5173"),
+        ],
+    )
+    .await
+}
+
+/// A GET as the app's caller.
+async fn get_as(app: &TestApp, uri: &str) -> Reply {
+    request_with_headers(&app.app, Method::GET, uri, &[("x-api-key", &app.token)]).await
 }
 
 /// The number of rows in `table`, optionally where `id = $1`.
@@ -135,8 +175,8 @@ async fn raise_on_delete(db: &TestDb, table: &str, sqlstate: &str) {
 }
 
 /// The Projects the Repos listing names for one Repo.
-async fn projects_of(app: &Router, repo: &str) -> Vec<String> {
-    let reply = get(app, "/api/repos").await;
+async fn projects_of(app: &TestApp, repo: &str) -> Vec<String> {
+    let reply = get_as(app, "/api/repos").await;
     reply
         .json()
         .as_array()
@@ -225,7 +265,7 @@ async fn deleting_a_project_removes_only_its_own_rows() {
     );
     assert_eq!(projects_of(&app, "acme/app").await, vec!["frontend"]);
 
-    let listed = get(&app, "/api/reports").await;
+    let listed = get_as(&app, "/api/reports").await;
     let ids: Vec<i64> = listed
         .json()
         .as_array()
@@ -300,7 +340,7 @@ async fn deleting_a_repo_removes_everything_in_it() {
     ] {
         assert_eq!(count(&db, table, None).await, 0, "{table} is empty");
     }
-    assert_eq!(get(&app, "/api/repos").await.json(), json!([]));
+    assert_eq!(get_as(&app, "/api/repos").await.json(), json!([]));
 }
 
 #[tokio::test]
@@ -657,11 +697,11 @@ async fn the_admin_routes_need_the_token() {
         "/api/repos/acme/app/projects/backend",
     ] {
         assert_eq!(
-            request(&app, Method::DELETE, uri).await.status,
+            request(&app.app, Method::DELETE, uri).await.status,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            request_with_headers(&app, Method::DELETE, uri, &[("X-API-Key", "wrong")])
+            request_with_headers(&app.app, Method::DELETE, uri, &[("X-API-Key", "wrong")])
                 .await
                 .status,
             StatusCode::UNAUTHORIZED

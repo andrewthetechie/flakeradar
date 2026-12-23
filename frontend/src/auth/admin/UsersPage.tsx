@@ -326,16 +326,14 @@ function UserFormDialog({
   const [username, setUsername] = useState(user?.username ?? "");
   const [password, setPassword] = useState("");
   const [accessLevel, setAccessLevel] = useState<AccessLevel>(user?.access_level ?? "read");
-  const [allRepos, setAllRepos] = useState(user?.all_repos ?? true);
+  const [allRepos, setAllRepos] = useState(user?.all_repos ?? false);
   const [repos, setRepos] = useState<string[]>(user?.repos ?? []);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const admin = accessLevel === "admin";
   const effectiveAll = admin ? true : allRepos;
-  const ready =
-    username.trim() !== "" &&
-    (user != null || password.length > 0) &&
-    (effectiveAll || repos.length > 0);
+  const scopeReady = effectiveAll || repos.length > 0;
+  const ready = username.trim() !== "" && (user != null || password.length > 0) && scopeReady;
 
   const save = async () => {
     setWorking(true);
@@ -412,7 +410,12 @@ function UserFormDialog({
                   name="access-level"
                   className="size-3.5 accent-(--signal)"
                   checked={accessLevel === level}
-                  onChange={() => setAccessLevel(level)}
+                  onChange={() => {
+                    if (accessLevel === "admin" && level !== "admin") {
+                      setAllRepos(false);
+                    }
+                    setAccessLevel(level);
+                  }}
                 />
                 {level}
               </label>
@@ -428,6 +431,11 @@ function UserFormDialog({
               allRepos={effectiveAll}
               onAllReposChange={setAllRepos}
             />
+            {!scopeReady && (
+              <p id="user-scope-reason" className="mt-1 text-[11px] text-critical">
+                Choose all repos or add at least one repo to the scope.
+              </p>
+            )}
           </fieldset>
         )}
         {admin && <p className="text-xs text-muted">An admin always has all repos.</p>}
@@ -439,6 +447,7 @@ function UserFormDialog({
             type="button"
             className="btn"
             disabled={!ready || working}
+            aria-describedby={!scopeReady ? "user-scope-reason" : undefined}
             onClick={() => void save()}
           >
             {working ? "Saving…" : "Save"}

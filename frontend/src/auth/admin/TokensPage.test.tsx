@@ -109,6 +109,34 @@ describe("TokensPage", () => {
     expect(screen.getByText(/in \d+ days/)).toBeInTheDocument();
   });
 
+  it("starts a new token as read with no Repo and keeps Create disabled until a Scope is chosen", async () => {
+    const user = userEvent.setup();
+    stubAuthFetch([["/api/admin/tokens", () => listReply([])]]);
+    render(<TokensPage />);
+    await user.click(await screen.findByRole("button", { name: "Create token" }));
+    const dialog = screen.getByRole("dialog", { name: "Create token" });
+    expect(within(dialog).getByRole("radio", { name: "read" })).toBeChecked();
+    expect(within(dialog).getByRole("radio", { name: "write" })).not.toBeChecked();
+    const allRepos = within(dialog).getByLabelText(/All repos/);
+    expect(allRepos).not.toBeChecked();
+    const create = within(dialog).getByRole("button", { name: "Create token" });
+    expect(create).toBeDisabled();
+    expect(within(dialog).getByText(/Choose all repos or add at least one repo/)).toBeVisible();
+    await user.type(within(dialog).getByLabelText("Name"), "ci / new");
+    expect(create).toBeDisabled();
+    // All repos is an explicit choice...
+    await user.click(allRepos);
+    expect(create).toBeEnabled();
+    await user.click(allRepos);
+    expect(create).toBeDisabled();
+    // ...or naming a Repo enables it.
+    await user.type(
+      within(dialog).getByLabelText("Repo name to add to the scope"),
+      "acme/new{Enter}",
+    );
+    expect(create).toBeEnabled();
+  });
+
   it("creates a token and shows the secret exactly once", async () => {
     const user = userEvent.setup();
     let posted: unknown = null;
@@ -132,7 +160,6 @@ describe("TokensPage", () => {
     await user.click(await screen.findByRole("button", { name: "Create token" }));
     const dialog = screen.getByRole("dialog", { name: "Create token" });
     await user.type(within(dialog).getByLabelText("Name"), "ci / new");
-    await user.click(within(dialog).getByLabelText(/All repos/));
     await user.type(
       within(dialog).getByLabelText("Repo name to add to the scope"),
       "acme/new{Enter}",
@@ -142,7 +169,7 @@ describe("TokensPage", () => {
     await vi.waitFor(() => expect(posted).not.toBeNull());
     expect(posted).toMatchObject({
       name: "ci / new",
-      access_level: "write",
+      access_level: "read",
       all_repos: false,
       repos: ["acme/new"],
     });
@@ -218,7 +245,6 @@ describe("TokensPage", () => {
     await user.click(await screen.findByRole("button", { name: "Create token" }));
     const dialog = screen.getByRole("dialog", { name: "Create token" });
     await user.type(within(dialog).getByLabelText("Name"), "ci / dated");
-    await user.click(within(dialog).getByText("All repos"));
     await user.type(
       within(dialog).getByLabelText("Repo name to add to the scope"),
       "acme/x{Enter}",

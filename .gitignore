@@ -16,6 +16,10 @@ samples/quarantine/playwright/**/node_modules/
 # Env
 .env
 
+# Admin password written by scripts/bootstrap-auth.sh in the current directory.
+flakeradar-admin-password.txt
+flakeradar-admin-password.txt.tmp.*
+
 # OS/editor
 .DS_Store
 Thumbs.db

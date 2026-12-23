@@ -107,6 +107,30 @@ function View({
 }
 
 describe("CiRunView", () => {
+  it("never renders a non-http failed job URL as a link", () => {
+    render(
+      <View
+        run={data({
+          failures: [],
+          failed_jobs: [failedJob({ url: "javascript:alert(1)" })],
+        })}
+      />,
+    );
+    expect(screen.queryByRole("link", { name: "CI job" })).toBeNull();
+  });
+
+  it("never renders a data: failed job URL as a link", () => {
+    render(
+      <View
+        run={data({
+          failures: [],
+          failed_jobs: [failedJob({ url: "data:text/html,<script>x</script>" })],
+        })}
+      />,
+    );
+    expect(screen.queryByRole("link", { name: "CI job" })).toBeNull();
+  });
+
   it("warns when a report of the CI run failed to process", () => {
     render(<View run={data({ reports: { pending: 0, processed: 1, failed: 1 } })} />);
     expect(screen.getByText(/1 report failed to process/)).toBeInTheDocument();

@@ -20,7 +20,7 @@ flakeradar:report:
   image: python:3.12-alpine  # the reporter uses only the Python standard library
   # Set these CI/CD variables (Settings > CI/CD > Variables, masked + protected):
   #   FLAKERADAR_URL   the base URL of your FlakeRadar, e.g. https://flakeradar.example.com
-  #   FLAKERADAR_TOKEN your FlakeRadar API token (FLAKERADAR_API_TOKEN), sent as X-API-Key
+  #   FLAKERADAR_TOKEN your FlakeRadar API token with write access, sent as X-API-Key
   #   GITLAB_TOKEN     project access token, Reporter role, read_api scope.
   # CI_JOB_TOKEN cannot be used here: in the Jobs API GitLab's job token may call
   # only GET /job, so it cannot list a pipeline's jobs — a read_api token is required.
@@ -76,6 +76,10 @@ flakeradar:report:
 #         --data-urlencode "default_branch=$CI_DEFAULT_BRANCH" \
 #         "http://query.invalid/" 2>/dev/null || true)
 #       QUERY=${QUERY#'http://query.invalid/?'}
+#       HEADER=$(mktemp)
+#       chmod 600 "$HEADER"
+#       trap 'rm -f "$HEADER"' EXIT
+#       printf 'X-API-Key: %s\n' "$FLAKERADAR_TOKEN" > "$HEADER"
 #       curl --fail-with-body -sS --retry 5 --retry-all-errors --retry-delay 2 -X POST \
 #         "$FLAKERADAR_URL/api/ingest?$QUERY" \
-#         -H "X-API-Key: $FLAKERADAR_TOKEN" -H "Content-Type: application/xml" --data-binary @junit.xml
+#         -H "@$HEADER" -H "Content-Type: application/xml" --data-binary @junit.xml

@@ -61,3 +61,43 @@ fn any_other_database_url_is_refused_with_the_documented_text() {
         );
     }
 }
+
+#[test]
+fn audit_retention_days_refuses_zero_with_a_clear_message() {
+    let error = read(&[("FLAKERADAR_AUDIT_RETENTION_DAYS", "0")])
+        .expect_err("zero would erase the whole Audit log at every prune");
+    assert!(matches!(error, SettingsError::OutOfRange { .. }));
+    assert_eq!(
+        error.to_string(),
+        "FLAKERADAR_AUDIT_RETENTION_DAYS: expected 1 or more, got '0'"
+    );
+    assert_eq!(
+        read(&[("FLAKERADAR_AUDIT_RETENTION_DAYS", "1")])
+            .expect("one day is the minimum")
+            .audit_retention_days,
+        1
+    );
+}
+
+#[test]
+fn a_public_url_without_an_http_origin_stops_the_start() {
+    for url in ["flake.example.com", "localhost:8000", "ftp://localhost"] {
+        let error = read(&[("FLAKERADAR_PUBLIC_URL", url)])
+            .expect_err("no browser sends an Origin this setting matches");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "FLAKERADAR_PUBLIC_URL: expected an http:// or https:// URL such as \
+                 https://flakeradar.example.com, got '{url}'"
+            )
+        );
+    }
+    for url in [
+        "",
+        "  ",
+        "http://localhost:8000",
+        "https://flake.example.com/radar",
+    ] {
+        let _ = read(&[("FLAKERADAR_PUBLIC_URL", url)]).expect("usable or unset");
+    }
+}

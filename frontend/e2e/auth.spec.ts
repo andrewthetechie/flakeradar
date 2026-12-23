@@ -395,7 +395,11 @@ test.describe("auth: login flows", () => {
     ]) {
       await expect(page.getByText(rule)).toBeVisible();
     }
-    await page.getByLabel("Current password").fill("set-by-admin");
+    await page.getByLabel("Current password").fill("Initial-password-1!");
+    await page.getByLabel("New password", { exact: true }).fill("Initial-password-1!");
+    await page.getByLabel("Repeat new password").fill("Initial-password-1!");
+    await expect(page.getByText(/must be different from your current password/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Change password" })).toBeDisabled();
     await page.getByLabel("New password", { exact: true }).fill("my own long 1!");
     await page.getByLabel("Repeat new password").fill("my own long 1!");
     await page.getByRole("button", { name: "Change password" }).click();
@@ -518,19 +522,36 @@ test.describe("auth: the account page", () => {
     const qr = page.getByRole("img", { name: /QR code/ });
     await expect(qr).toBeVisible();
     const src = await qr.getAttribute("src");
-    expect(src?.startsWith("data:image/svg+xml;base64,")).toBe(true);
+    expect(src?.startsWith("blob:")).toBe(true);
+    expect(src).not.toContain("data:");
+    expect(src).not.toContain("ABCDEF234567");
     await expect(page.getByText("ABCDEF234567")).toBeVisible();
     await page.getByLabel("Code from the app").fill("987654");
     await page.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("Recovery codes")).toBeVisible();
+    await expect(page.getByText(/other sessions and MCP clients have ended/i)).toBeVisible();
     await expect(
       page.getByText("Shown once. Store it now — it cannot be displayed again."),
     ).toBeVisible();
     await expect(page.getByText("aaaa-bbbb-1111")).toBeVisible();
-    await expect(page.getByRole("link", { name: "Download" })).toHaveAttribute(
-      "download",
-      "flakeradar-recovery-codes.txt",
+    const downloadLink = page.getByRole("link", { name: "Download" });
+    await expect(downloadLink).toHaveAttribute("download", "flakeradar-recovery-codes.txt");
+    const blobHref = await downloadLink.getAttribute("href");
+    expect(blobHref?.startsWith("blob:")).toBe(true);
+    expect(blobHref).not.toContain("aaaa-bbbb-1111");
+    // No recovery code is carried in any data: or http(s) URL in the page.
+    const urls = await page.evaluate(() =>
+      [...document.querySelectorAll("[href], [src]")].map(
+        (el) => el.getAttribute("href") ?? el.getAttribute("src") ?? "",
+      ),
     );
+    for (const code of ["aaaa-bbbb-1111", "cccc-dddd-2222"]) {
+      expect(urls.filter((url) => url.includes(code))).toEqual([]);
+    }
+    const downloadPromise = page.waitForEvent("download");
+    await downloadLink.click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("flakeradar-recovery-codes.txt");
     await page.getByRole("button", { name: "I saved my codes" }).click();
     await expect(page.getByText("On — codes required at sign-in.")).toBeVisible();
     await shot(page, "05-account");
@@ -554,7 +575,7 @@ test.describe("auth: the account page", () => {
     ]);
     await page.goto("/account");
     await expect(
-      page.getByText(/Not available: the server has no TOTP encryption key configured/),
+      page.getByText(/Not available: the server has no encryption key configured/),
     ).toBeVisible();
     await expect(page.getByRole("button", { name: "Set up 2FA" })).toHaveCount(0);
     mocks.assertNoUnmocked();
@@ -624,10 +645,15 @@ test.describe("auth: the admin pages", () => {
     const dialog = page.getByRole("dialog", { name: "Create user" });
     await dialog.getByLabel("Username").fill("carol");
     await dialog.getByLabel("Initial password").fill("set-by-admin-1!");
+    // A new User starts as read with no Scope; Save waits for an explicit Scope.
+    await expect(dialog.getByRole("radio", { name: "read" })).toBeChecked();
+    await expect(dialog.getByLabel(/All repos/)).not.toBeChecked();
+    await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+    await expect(dialog.getByText(/Choose all repos or add at least one repo/)).toBeVisible();
     await dialog.getByRole("radio", { name: "write" }).check();
-    await dialog.getByText("All repos").click();
     await dialog.getByLabel("Repo name to add to the scope").fill("acme/web");
     await dialog.getByRole("button", { name: "Add" }).click();
+    await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
     await dialog.getByRole("button", { name: "Save" }).click();
     expect(createdBodies[0]).toEqual({
       username: "carol",
@@ -712,6 +738,7 @@ test.describe("auth: the admin pages", () => {
       },
     ];
     const rotateBodies: unknown[] = [];
+    const createdBodies: unknown[] = [];
     let revoked = 0;
     const mocks = mockApi(page, apiFailures, [
       { match: /^\/api\/repos$/, body: readFixture("repos") },
@@ -730,6 +757,7 @@ test.describe("auth: the admin pages", () => {
       {
         match: /^\/api\/admin\/tokens$/,
         method: "POST",
+        onCall: (req) => createdBodies.push(req.postDataJSON()),
         body: {
           token: { ...tokens[0], id: 12, name: "ci / brand-new", repos: ["acme/never-uploaded"] },
           secret: "flkr_created_secret",
@@ -753,11 +781,22 @@ test.describe("auth: the admin pages", () => {
     // Create with a Scope naming a Repo that does not exist yet.
     await page.getByRole("button", { name: "Create token" }).click();
     const dialog = page.getByRole("dialog", { name: "Create token" });
-    await dialog.getByLabel("Name").fill("ci / brand-new");
-    await dialog.getByText("All repos").click();
+    await dialog.getByLabel("Name", { exact: true }).fill("ci / brand-new");
+    // A new token starts as read with no Scope; Create waits for an explicit Scope.
+    await expect(dialog.getByRole("radio", { name: "read" })).toBeChecked();
+    await expect(dialog.getByLabel(/All repos/)).not.toBeChecked();
+    await expect(dialog.getByRole("button", { name: "Create token" })).toBeDisabled();
+    await expect(dialog.getByText(/Choose all repos or add at least one repo/)).toBeVisible();
     await dialog.getByLabel("Repo name to add to the scope").fill("acme/never-uploaded");
     await dialog.getByRole("button", { name: "Add" }).click();
+    await expect(dialog.getByRole("button", { name: "Create token" })).toBeEnabled();
     await dialog.getByRole("button", { name: "Create token" }).click();
+    expect(createdBodies[0]).toMatchObject({
+      name: "ci / brand-new",
+      access_level: "read",
+      all_repos: false,
+      repos: ["acme/never-uploaded"],
+    });
     await expect(page.getByText(/Secret for/)).toBeVisible();
     await expect(page.getByText("flkr_created_secret")).toBeVisible();
     await page.getByRole("button", { name: "I stored the secret" }).click();
@@ -908,7 +947,7 @@ test.describe("auth: what the signed-in user sees", () => {
     const banner = page.getByRole("alert");
     await expect(banner).toContainText("2FA secrets cannot be decrypted.");
     await expect(banner).toContainText("2 users have");
-    await expect(banner).toContainText("TOTP_KEY_PREVIOUS");
+    await expect(banner).toContainText("ENCRYPTION_KEY_PREVIOUS");
     await shot(page, "09-totp-banner");
     mocks.assertNoUnmocked();
   });
@@ -1009,6 +1048,13 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
   const authorizeQuery =
     "response_type=code&client_id=cursor-1&scope=mcp%3Awrite&code_challenge=abc";
 
+  /** Moves the pointer inside the approval page and waits for the deliberate
+   *  one-second guard to arm the decision buttons. */
+  async function armDecision(page: Page, name = "Approve") {
+    await page.mouse.move(20, 20);
+    await expect(page.getByRole("button", { name })).toBeEnabled({ timeout: 5000 });
+  }
+
   function authorizeMocks(signedIn: () => boolean): Mock[] {
     return [
       {
@@ -1072,8 +1118,9 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     await expect(page.getByText("cursor://ide.cursor.sh/callback")).toBeVisible();
     // The name is unverified: the plain warning shows.
     await expect(page.getByText(/name is unverified/)).toBeVisible();
-    // Write requested and possible: Read only is offered, off by default.
-    await expect(page.getByRole("checkbox", { name: /Read only/ })).not.toBeChecked();
+    // Write requested and possible: the User chooses access, Read only by default.
+    await expect(page.getByRole("radio", { name: /Read only/ })).toBeChecked();
+    await expect(page.getByRole("radio", { name: /Full access/ })).not.toBeChecked();
     await expect(page.getByText(/read access, plus MCP write tools/)).toBeVisible();
     await shot(page, "12-oauth-authorize");
     void gets;
@@ -1124,6 +1171,8 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     );
     await page.goto(`/oauth/authorize?${authorizeQuery}`);
     await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    await page.getByRole("radio", { name: /Full access/ }).check();
+    await armDecision(page);
     await page.getByRole("button", { name: "Approve" }).click();
     // The browser was handed to the redirect the server answered with.
     await page.waitForURL("https://app.example/callback?code=xyz");
@@ -1165,14 +1214,106 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     await page.goto(`/oauth/authorize?${authorizeQuery}`);
     await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
     // Read was requested: Read only is forced on and explained.
-    await expect(page.getByRole("checkbox", { name: /Read only/ })).toBeChecked();
-    await expect(page.getByRole("checkbox", { name: /Read only/ })).toBeDisabled();
+    await expect(page.getByRole("radio", { name: /Read only/ })).toBeChecked();
+    await expect(page.getByRole("radio", { name: /Read only/ })).toBeDisabled();
+    await expect(page.getByRole("radio", { name: /Full access/ })).toBeDisabled();
     await expect(page.getByText(/asked only for read access/)).toBeVisible();
+    await armDecision(page, "Deny");
     await page.getByRole("button", { name: "Deny" }).click();
     expect(posts).toEqual([{ request_id: "req-9", decision: "deny", read_only: true }]);
     // The app scheme hands off to the OS and leaves this page open.
     await expect(page.getByText(/This page can be closed/)).toBeVisible();
     await shot(page, "13-oauth-handed-off");
+    mocks.assertNoUnmocked();
+  });
+
+  test("the decision buttons stay disabled for a second, need a real gesture, and say why", async ({
+    page,
+    apiFailures,
+  }) => {
+    const posts: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      ...authorizeMocks(() => true),
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "POST",
+        onCall: (req) => posts.push(req.postDataJSON()),
+        body: { redirect_to: "https://app.example/callback?code=xyz" },
+      },
+    ]);
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    const approve = page.getByRole("button", { name: "Approve" });
+    const deny = page.getByRole("button", { name: "Deny" });
+    await expect(approve).toBeDisabled();
+    await expect(deny).toBeDisabled();
+    await expect(approve).toHaveAttribute("aria-describedby", "decision-guard-reason");
+    await expect(page.getByText(/visible and focused for one second/)).toBeVisible();
+    // A click within 500 ms of load does nothing.
+    await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === "Approve",
+      );
+      (button as HTMLButtonElement | undefined)?.click();
+    });
+    await page.waitForTimeout(300);
+    expect(posts).toEqual([]);
+    await expect(approve).toBeDisabled();
+
+    // A synthetic pointermove does not count; a real key press does.
+    await page.evaluate(() => {
+      document.dispatchEvent(new MouseEvent("pointermove", { bubbles: true }));
+    });
+    await page.waitForTimeout(900);
+    await expect(approve).toBeDisabled();
+    await page.keyboard.press("Tab");
+    await expect(approve).toBeEnabled({ timeout: 2000 });
+    await expect(deny).toBeEnabled();
+  });
+
+  test("a keyboard-only user can arm the page and approve with Enter", async ({
+    page,
+    apiFailures,
+  }) => {
+    const posts: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      ...authorizeMocks(() => true),
+      {
+        match: /^\/api\/oauth\/authorize$/,
+        method: "POST",
+        onCall: (req) => posts.push(req.postDataJSON()),
+        body: { redirect_to: "https://app.example/callback?code=xyz" },
+      },
+    ]);
+    await page.route("https://app.example/**", (route) =>
+      route.fulfill({ status: 200, contentType: "text/html", body: "<p>app</p>" }),
+    );
+    await page.goto(`/oauth/authorize?${authorizeQuery}`);
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    // The first Tab is the real key press that arms the guard after the second.
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("button", { name: "Approve" })).toBeEnabled({ timeout: 3000 });
+    for (let i = 0; i < 12; i++) {
+      const focused = await page.evaluate(() => document.activeElement?.textContent?.trim());
+      if (focused === "Approve") break;
+      await page.keyboard.press("Tab");
+    }
+    await expect(page.getByRole("button", { name: "Approve" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.waitForURL("https://app.example/callback?code=xyz");
+    expect(posts).toEqual([{ request_id: "req-9", decision: "approve", read_only: true }]);
+  });
+
+  test("a client that names no scope still gets the read-only vs full choice, read-only selected", async ({
+    page,
+    apiFailures,
+  }) => {
+    const noScope = "response_type=code&client_id=cursor-1&code_challenge=abc";
+    const mocks = mockApi(page, apiFailures, [...authorizeMocks(() => true)]);
+    await page.goto(`/oauth/authorize?${noScope}`);
+    await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    await expect(page.getByRole("radio", { name: /Read only/ })).toBeChecked();
+    await expect(page.getByRole("radio", { name: /Full access/ })).not.toBeChecked();
     mocks.assertNoUnmocked();
   });
 
@@ -1194,6 +1335,7 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     ]);
     await page.goto(`/oauth/authorize?${authorizeQuery}`);
     await expect(page.getByRole("heading", { name: "Cursor" })).toBeVisible();
+    await armDecision(page);
     await page.getByRole("button", { name: "Approve" }).click();
     await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
     await page.getByRole("button", { name: "Deny" }).click({ force: true });
@@ -1274,7 +1416,9 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
     ]);
     await page.goto("/account");
     await expect(
-      page.getByText(/MCP sign-in is unavailable: FLAKERADAR_PUBLIC_URL must be set to an https URL/),
+      page.getByText(
+        /MCP sign-in is unavailable: FLAKERADAR_PUBLIC_URL must be set to an https URL/,
+      ),
     ).toBeVisible();
     mocks.assertNoUnmocked();
   });

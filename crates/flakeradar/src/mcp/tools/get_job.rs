@@ -121,7 +121,10 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         )
         .await?
         else {
-            return Err(ToolFailure::Tool(format!("No job with id {job_id}.")));
+            if args.job_id.is_some() {
+                server.deny_miss("read.mcp", flakeradar_db::audit::Target::Job, job_id);
+            }
+            return Err(ToolFailure::Missing(format!("No job with id {job_id}.")));
         };
         ToolAnswer::shaped(
             LISTS,

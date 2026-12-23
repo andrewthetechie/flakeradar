@@ -59,10 +59,15 @@ query=$(jq -rn \
    | map(.k + "=" + (.v | @uri))
    | join("&")')
 
-# The API key is sent only when a token is set.
+# The API key is sent only when a token is set, from a private header file.
+header_file=""
+trap 'if [[ -n "$header_file" ]]; then rm -f "$header_file"; fi' EXIT
 curl_args=(--fail-with-body -sS --max-time 10)
 if [[ -n "$token" ]]; then
-  curl_args+=(-H "X-API-Key: ${token}")
+  header_file="$(mktemp)"
+  chmod 600 "$header_file"
+  printf 'X-API-Key: %s\n' "${token}" > "$header_file"
+  curl_args+=(-H "@${header_file}")
 fi
 
 # Fail open on a connection error, a timeout or a non-2xx answer. The `if !`

@@ -2,6 +2,8 @@
 status: accepted
 ---
 
+**Status:** partly superseded by [ADR 0015](0015-every-read-needs-a-caller.md): every request for Repo data needs a Caller.
+
 # Replace the Python backend with one Rust binary, cut over by fresh install
 
 **Update (2026-11-30):** The cutover is complete. The suite that replayed the Python server's recorded answers, the check of the schema against that server's dump, and the support for its `postgresql+asyncpg://` URL are removed. The binary still refuses a database that holds FlakeRadar table names and no `seaql_migrations` table, which covers a database the Python server created. The answers that outside readers depend on are now pinned by snapshots of this server's own output.
@@ -23,6 +25,6 @@ The cutover is a fresh install: there is no import tool, and the binary refuses 
 
 - The supported targets are Linux, macOS and Windows on x86-64, and Linux and macOS on ARM64. Windows ARM64 is not a target, because its GitHub runner image has no PostgreSQL to smoke test against.
 - The MCP server is stateless, so it works across replicas with no sticky routing. No tool uses session state.
-- The bare binary binds to `127.0.0.1` by default, because the read APIs and quarantine are unauthenticated by design. The container image binds to `0.0.0.0`.
+- The bare binary binds to `127.0.0.1` by default. The container image binds to `0.0.0.0`.
 - Rust coverage replaces the Python gate: line and branch coverage on a pinned nightly, with floors and a no-decrease check against `main`.
 - After merge, FlakeRadar needs a new Fabro sandbox image with Rust, Node and PostgreSQL before Fabro can work on this repo again.
