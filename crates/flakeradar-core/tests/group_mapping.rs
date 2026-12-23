@@ -103,10 +103,7 @@ fn the_prd_examples_use_only_the_highest_level_and_combine_repos() {
 
     let admin = rule("boss", AccessLevel::Admin, true, &[]);
     assert_eq!(
-        evaluate(
-            &[admin, write_x.clone(), read_all],
-            &known(&["boss", "x", "r"])
-        ),
+        evaluate(&[admin, write_x, read_all], &known(&["boss", "x", "r"])),
         access(AccessLevel::Admin, Scope::All),
         "admin and read on X gives admin on all Repos"
     );

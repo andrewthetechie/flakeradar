@@ -52,7 +52,7 @@ const SELECT_USERS_FOR_UPDATE: &str = "SELECT u.id, u.username, u.access_level, 
    FROM users u LEFT JOIN user_identities i ON i.user_id = u.id \
   WHERE u.password_hash IS NULL ORDER BY u.id FOR UPDATE OF u";
 
-/// Lists the stored rules ordered by group name.
+/// Lists the stored rules ordered by group name in byte order.
 ///
 /// # Errors
 ///
@@ -66,7 +66,7 @@ pub async fn list_rules(db: &impl ConnectionTrait) -> Result<Vec<MappingRule>, D
                 COALESCE((SELECT jsonb_agg(r.repo_name ORDER BY r.repo_name) \
                             FROM group_mapping_repos r WHERE r.mapping_id = m.id), \
                          '[]'::jsonb) AS repos \
-           FROM group_mappings m ORDER BY m.group_name",
+           FROM group_mappings m ORDER BY m.group_name COLLATE \"C\"",
         Vec::new(),
     )
     .await?

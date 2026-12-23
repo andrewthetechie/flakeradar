@@ -439,6 +439,212 @@ async fn a_save_previews_and_applies_access_for_each_change_class() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one save checks active, disabled and unknown admins plus all-Repos clearing"
+)]
+async fn a_save_promotes_admins_clears_repo_lists_and_skips_unknown_admins() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let _local_admin = insert_user(
+        &db,
+        "admin",
+        true,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    let future_admin = insert_user(
+        &db,
+        "future-admin",
+        false,
+        "read",
+        false,
+        &["acme/old"],
+        false,
+        Identity::Known(&["boss"]),
+    )
+    .await;
+    let disabled_admin = insert_user(
+        &db,
+        "disabled-admin",
+        false,
+        "read",
+        true,
+        &[],
+        true,
+        Identity::Known(&["boss"]),
+    )
+    .await;
+    let all_reader = insert_user(
+        &db,
+        "all-reader",
+        false,
+        "read",
+        false,
+        &["acme/old"],
+        false,
+        Identity::Known(&["team"]),
+    )
+    .await;
+    let unknown_admin = insert_user(
+        &db,
+        "unknown-admin",
+        false,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::Unknown,
+    )
+    .await;
+    let _disabled_unknown_admin = insert_user(
+        &db,
+        "disabled-unknown-admin",
+        false,
+        "admin",
+        true,
+        &[],
+        true,
+        Identity::Unknown,
+    )
+    .await;
+    let rules = [
+        rule("boss", AccessLevel::Admin, true, &[]),
+        rule("team", AccessLevel::Read, true, &[]),
+    ];
+    let preview = preview_rules(db.connection(), &rules, None)
+        .await
+        .expect("preview");
+    assert_eq!(
+        preview.admins_after, 2,
+        "only active admins who can sign in"
+    );
+    assert_eq!(preview.admins_unknown_groups, 1);
+    assert_eq!(preview.unknown_groups, 2);
+    replace_rules(
+        db.connection(),
+        &rules,
+        &preview,
+        &[],
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("save");
+    assert_eq!(
+        user_access(&db, future_admin).await,
+        ("admin".to_owned(), true, Vec::new())
+    );
+    assert_eq!(
+        user_access(&db, disabled_admin).await,
+        ("admin".to_owned(), true, Vec::new())
+    );
+    assert_eq!(
+        user_access(&db, all_reader).await,
+        ("read".to_owned(), true, Vec::new()),
+        "an all-Repos rule clears the old Repo list"
+    );
+    assert_eq!(
+        user_access(&db, unknown_admin).await,
+        ("admin".to_owned(), true, Vec::new()),
+        "an unknown-groups User keeps the stored access"
+    );
+}
+
+#[tokio::test]
+async fn list_rules_refuses_an_unknown_access_level_and_treats_admin_as_all_repos() {
+    let db = TestDb::new().await.expect("a test database");
+    db.connection()
+        .execute_unprepared(
+            "ALTER TABLE group_mappings DROP CONSTRAINT ck_group_mappings_access_level; \
+             ALTER TABLE group_mappings DROP CONSTRAINT ck_group_mappings_admin_all_repos",
+        )
+        .await
+        .expect("the stored-value checks are removed for the test rows");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO group_mappings \
+             (group_name, access_level, all_repos, created_at, updated_at) \
+             VALUES ('bad', 'owner', true, now(), now())",
+        )
+        .await
+        .expect("a rule with an unknown level");
+    let error = list_rules(db.connection())
+        .await
+        .expect_err("an unknown stored level is refused");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::DbError::UnusableStoredValue {
+                column: "access_level",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    db.connection()
+        .execute_unprepared("DELETE FROM group_mappings")
+        .await
+        .expect("the bad rule is removed");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO group_mappings \
+             (group_name, access_level, all_repos, created_at, updated_at) \
+             VALUES ('boss', 'admin', false, now(), now())",
+        )
+        .await
+        .expect("an admin rule with all_repos false");
+    let rules = list_rules(db.connection()).await.expect("list");
+    assert_eq!(rules[0].scope, Scope::All, "an admin rule covers all Repos");
+}
+
+#[tokio::test]
+async fn load_users_refuses_an_unknown_stored_access_level() {
+    let db = TestDb::new().await.expect("a test database");
+    db.connection()
+        .execute_unprepared("ALTER TABLE users DROP CONSTRAINT ck_users_access_level")
+        .await
+        .expect("the stored-value check is removed for the test row");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, \
+              created_at, created_by_name) \
+             VALUES ('broken', 'broken', NULL, 'owner', true, now(), 'test')",
+        )
+        .await
+        .expect("a User with an unknown level");
+    let error = preview_rules(db.connection(), &[], None)
+        .await
+        .expect_err("an unknown stored level is refused");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::DbError::UnusableStoredValue {
+                column: "access_level",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn ending_grants_for_no_users_is_a_no_op() {
+    let db = TestDb::new().await.expect("a test database");
+    let ended =
+        flakeradar_db::oauth::end_grants_for(db.connection(), &[], FIXTURE_INSTANT.fixed_offset())
+            .await
+            .expect("end grants");
+    assert_eq!(ended, 0);
+}
+
+#[tokio::test]
 async fn a_save_refuses_a_stale_preview_or_old_rule_list() {
     let db = TestDb::new().await.expect("a test database");
     let now = FIXTURE_INSTANT.fixed_offset();
@@ -635,6 +841,68 @@ async fn a_federated_admin_can_remove_their_own_access_and_loses_sessions() {
         count(&db, "audit_events WHERE action = 'group_mapping.update'").await,
         1
     );
+}
+
+#[tokio::test]
+async fn rules_keep_byte_order_under_a_non_byte_collation() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    db.connection()
+        .execute_unprepared(
+            "ALTER TABLE group_mappings \
+             ALTER COLUMN group_name TYPE text COLLATE \"und-x-icu\"",
+        )
+        .await
+        .expect("the group column takes a collation that differs from byte order");
+    let _admin = insert_user(
+        &db,
+        "admin",
+        true,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    let rules = [
+        rule("Team-B", AccessLevel::Read, true, &[]),
+        rule("Team-a", AccessLevel::Write, false, &["acme/x"]),
+    ];
+    let preview = preview_rules(db.connection(), &rules, None)
+        .await
+        .expect("preview");
+    replace_rules(
+        db.connection(),
+        &rules,
+        &preview,
+        &[],
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("first save");
+    let stored = list_rules(db.connection()).await.expect("list");
+    assert_eq!(
+        stored
+            .iter()
+            .map(|rule| rule.group.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Team-B", "Team-a"],
+        "the list stays in byte order"
+    );
+    replace_rules(
+        db.connection(),
+        &rules,
+        &preview,
+        &stored,
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("a save whose expected_before came from the list still matches");
 }
 
 #[tokio::test]
@@ -896,6 +1164,71 @@ async fn wait_for_lock_wait(db: &TestDb, sql_fragment: &str) {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_patch_whose_target_is_deleted_while_it_waits_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let _admin = insert_user(
+        &db,
+        "admin",
+        true,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    let target = insert_user(
+        &db,
+        "target",
+        true,
+        "read",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {target} FOR UPDATE"
+        ))
+        .await
+        .expect("the holder locks the target row");
+    let connection = db.connection().clone();
+    let patch = tokio::spawn(async move {
+        flakeradar_db::auth::update_user(
+            &connection,
+            target,
+            &UserPatch {
+                access_level: Some(AccessLevel::Write),
+                all_repos: Some(true),
+                repos: None,
+            },
+            &Caller::cli(),
+            None,
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait(&db, "SELECT password_hash IS NOT NULL AS local FROM users").await;
+    holder
+        .execute_unprepared(&format!("DELETE FROM users WHERE id = {target}"))
+        .await
+        .expect("the target is deleted");
+    holder.commit().await.expect("the delete commits");
+    let error = patch
+        .await
+        .expect("the patch task finishes")
+        .expect_err("the deleted target is not found");
+    assert!(
+        matches!(error, AuthError::NotFound(ref message) if message == "User not found"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

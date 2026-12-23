@@ -887,6 +887,9 @@ fn guard_last_admin(active_admins: &[i64], target: &UserOut, local: bool) -> Res
 /// Updates a User's Access level, all-Repos flag or Repo list, auditing
 /// `user.update` in the same transaction.
 ///
+/// The change takes the shared mapping lock before any row lock, so it cannot
+/// form a lock cycle with a login or a save.
+///
 /// # Errors
 ///
 /// Returns [`AuthError::NotFound`], [`AuthError::Invalid`] or
@@ -904,11 +907,6 @@ pub async fn update_user(
     now: DateTimeWithTimeZone,
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
-    let active_admins = lock_active_admins(&transaction).await?;
-    let Some(current) = load_user(&transaction, user_id, now).await? else {
-        transaction.rollback().await?;
-        return Err(AuthError::NotFound("User not found".to_owned()));
-    };
     let _ = transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -917,6 +915,11 @@ pub async fn update_user(
         ))
         .await?;
     let rules = group_mapping::list_rules(&transaction).await?;
+    let active_admins = lock_active_admins(&transaction).await?;
+    let Some(current) = load_user(&transaction, user_id, now).await? else {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("User not found".to_owned()));
+    };
     let Some(locked_local) = one(
         &transaction,
         "SELECT password_hash IS NOT NULL AS local FROM users WHERE id = $1 FOR UPDATE".to_owned(),

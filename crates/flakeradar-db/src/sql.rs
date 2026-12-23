@@ -667,6 +667,38 @@ mod tests {
     }
 
     #[test]
+    fn repos_from_json_refuses_a_non_array_and_a_non_string_entry() {
+        let not_array = serde_json::json!({"acme/x": true});
+        let refused = repos_from_json(&not_array).expect_err("a non-array is refused");
+        assert!(
+            matches!(
+                refused,
+                DbError::UnusableStoredValue {
+                    column: "repos",
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let bad_entry = serde_json::json!(["acme/x", 7]);
+        let refused = repos_from_json(&bad_entry).expect_err("a non-string is refused");
+        assert!(
+            matches!(
+                refused,
+                DbError::UnusableStoredValue {
+                    column: "repos",
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            repos_from_json(&serde_json::json!(["acme/x"])).expect("a valid Repo array"),
+            vec!["acme/x".to_owned()]
+        );
+    }
+
+    #[test]
     fn a_refused_condition_is_reported_at_the_call_that_asked_for_it() {
         let call = line!();
         let refused = refusal(|| Binds::new().condition(spent_more_than_it_holds()));

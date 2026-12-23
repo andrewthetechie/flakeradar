@@ -8,7 +8,7 @@ const PROVIDER_ERRORS = new Map<string, string>([
   ["link_used", "This link is already used. Ask an admin to send you a new link."],
   [
     "identity_in_use",
-    "This provider identity belongs to another User. Ask an admin to check the User and the link.",
+    "This provider identity belongs to another User, or you signed in twice at once. Try again, or ask an admin to check the User and the link.",
   ],
   [
     "unknown_identity",

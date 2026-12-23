@@ -269,6 +269,9 @@ describe("provider refusals and notes", () => {
     expect(providerErrorMessage("login_expired")).toBe(
       "This login started in another tab or browser. Start again.",
     );
+    expect(providerErrorMessage("identity_in_use")).toBe(
+      "This provider identity belongs to another User, or you signed in twice at once. Try again, or ask an admin to check the User and the link.",
+    );
     expect(providerErrorMessage("provider_refused")).toContain("identity provider refused");
     expect(providerErrorMessage("unknown_groups")).toBe(
       "The identity provider did not send a groups claim FlakeRadar can use. Ask an operator to check the provider settings, or sign in with your password.",

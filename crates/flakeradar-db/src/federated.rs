@@ -959,3 +959,31 @@ pub async fn sign_in_with_wait(
         secret: session_secret,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    //! Error classification needs driver failures no statement of ours raises, so
+    //! the arms are checked against the errors a driver reports.
+
+    use sea_orm::sqlx::error::Error as SqlxError;
+    use sea_orm::{DbErr, RuntimeErr};
+
+    use super::is_lock_timeout;
+
+    #[test]
+    fn only_a_lock_timeout_sqlstate_is_a_lock_timeout() {
+        assert!(!is_lock_timeout(&DbErr::RecordNotFound(
+            "missing".to_owned()
+        )));
+        assert!(!is_lock_timeout(&DbErr::Custom("other".to_owned())));
+        assert!(!is_lock_timeout(&DbErr::Query(RuntimeErr::Internal(
+            "the driver gave up".to_owned()
+        ))));
+        assert!(!is_lock_timeout(&DbErr::Exec(RuntimeErr::SqlxError(
+            SqlxError::RowNotFound.into()
+        ))));
+        assert!(!is_lock_timeout(&DbErr::Exec(RuntimeErr::SqlxError(
+            SqlxError::Protocol("55P03".to_owned()).into()
+        ))));
+    }
+}

@@ -168,6 +168,10 @@ async fn admin_routes_require_an_admin_session_and_validate_rules() {
             "control",
         ),
         (
+            preview_body(&json!([rule("team\u{0007}x", "read", true, &[])])),
+            "control inside",
+        ),
+        (
             preview_body(&json!([rule(&"g".repeat(256), "read", true, &[])])),
             "long",
         ),
@@ -237,6 +241,34 @@ async fn admin_routes_require_an_admin_session_and_validate_rules() {
         0,
         "preview writes no Audit entry"
     );
+
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/group-mappings/preview",
+        &headers(&admin.cookie),
+        Some(preview_body(&json!([rule("boss", "admin", true, &[])]))),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+
+    let reply = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/group-mappings",
+        &headers(&admin.cookie),
+        Some(json!({
+            "rules": [],
+            "expected": preview,
+            "expected_before": [
+                rule("team", "read", true, &[]),
+                rule("team", "write", true, &[])
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["detail"], "group names must be unique");
 }
 
 async fn create_federated(

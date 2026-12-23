@@ -12,6 +12,7 @@
 use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_core::group_mapping::MappingRule;
+use flakeradar_db::auth::UserPatch;
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::group_mapping::{preview_rules, replace_rules};
 use flakeradar_db::link;
@@ -232,6 +233,132 @@ async fn make_link(
         .expect("preview")
         .expect("a live link")
         .link_id
+}
+
+#[tokio::test]
+async fn an_unknown_identity_with_unknown_groups_is_refused_under_rules() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let users = count(&db, "users").await;
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("stranger", Some("stranger"), Groups::Unknown),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UnknownGroups)
+    );
+    assert_eq!(count(&db, "users").await, users, "no User is created");
+    assert_eq!(count(&db, "user_identities").await, 0);
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'failed' \
+             AND detail->>'reason' = 'unknown_groups'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_non_unique_identity_insert_error_rolls_back_the_first_login() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_identity() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'identity insert refused for this test'; END $$",
+        )
+        .await
+        .expect("the trigger function");
+    db.connection()
+        .execute_unprepared(
+            "CREATE TRIGGER refuse_identity BEFORE INSERT ON user_identities \
+             FOR EACH ROW EXECUTE FUNCTION refuse_identity()",
+        )
+        .await
+        .expect("the trigger");
+    let users = count(&db, "users").await;
+    let error = federated::sign_in(
+        db.connection(),
+        &identity("sub-new", Some("new-user"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect_err("the identity insert error is returned");
+    assert!(
+        matches!(error, flakeradar_db::auth::AuthError::Database(_)),
+        "{error:?}"
+    );
+    assert_eq!(
+        count(&db, "users").await,
+        users,
+        "the savepoint rolled back"
+    );
+    assert_eq!(
+        count(&db, "audit_events WHERE action = 'user.create'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_stored_access_level_this_version_does_not_know_refuses_sign_in() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    db.connection()
+        .execute_unprepared("ALTER TABLE users DROP CONSTRAINT ck_users_access_level")
+        .await
+        .expect("the stored-value check is removed for the test row");
+    let user = insert_user(
+        &db,
+        "broken",
+        false,
+        "read",
+        true,
+        &[],
+        Some(Some(&["team"])),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE users SET access_level = 'owner' WHERE id = {user}"
+        ))
+        .await
+        .expect("a User with an unknown level");
+    let error = federated::sign_in(
+        db.connection(),
+        &identity("broken", Some("broken"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect_err("an unknown stored level refuses sign-in");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::auth::AuthError::Database(flakeradar_db::DbError::UnusableStoredValue {
+                column: "access_level",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -1093,6 +1220,158 @@ async fn wait_for_lock_wait(db: &TestDb, sql_fragment: &str) {
         }
     })
     .await;
+}
+
+async fn wait_for_lock_wait_count(db: &TestDb, sql_fragment: &str, expected: i64) {
+    let connection = db.connection().clone();
+    wait_until("the statements wait on the lock", || {
+        let connection = connection.clone();
+        let fragment = sql_fragment.to_owned();
+        async move {
+            let row = connection
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    format!(
+                        "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+                          WHERE datname = current_database() \
+                            AND wait_event_type = 'Lock' \
+                            AND query ILIKE '%{fragment}%'"
+                    ),
+                ))
+                .await
+                .expect("the lock probe runs")
+                .expect("one row");
+            row.try_get::<i64>("", "n").expect("count") >= expected
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_save_a_link_login_and_a_patch_do_not_form_a_lock_cycle() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let admin = insert_user(&db, "admin", true, "admin", true, &[], None).await;
+    let target = insert_user(&db, "patch-target", true, "read", true, &[], None).await;
+    let link_user = insert_user(&db, "link-user", true, "read", true, &[], None).await;
+    let link_id = make_link(&db, link_user, "cycle-link", now).await;
+    let preview = preview_rules(db.connection(), &[], None)
+        .await
+        .expect("preview");
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {admin} FOR UPDATE"
+        ))
+        .await
+        .expect("the blocker holds the local admin row");
+    let connection = db.connection().clone();
+    let patch = tokio::spawn(async move {
+        flakeradar_db::auth::update_user(
+            &connection,
+            target,
+            &UserPatch {
+                access_level: Some(AccessLevel::Write),
+                all_repos: Some(true),
+                repos: None,
+            },
+            &Caller::cli(),
+            None,
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait(&db, "access_level =").await;
+    let held_by_patch = scalar(
+        &db,
+        "SELECT count(*)::bigint AS value \
+           FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+          WHERE a.datname = current_database() \
+            AND a.wait_event_type = 'Lock' \
+            AND a.query ILIKE '%access_level =%' \
+            AND l.locktype = 'advisory' AND l.mode = 'ShareLock' AND l.granted \
+            AND l.classid = 0 AND l.objid = 726300004 AND l.objsubid = 1",
+    )
+    .await;
+    assert_eq!(
+        held_by_patch, 1,
+        "the PATCH holds the shared mapping lock while it waits on an admin row"
+    );
+    let connection = db.connection().clone();
+    let login = tokio::spawn(async move {
+        federated::sign_in(
+            &connection,
+            &identity("link-sub", Some("link-user"), known(&[])),
+            Some(link_id),
+            facts(),
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait_count(&db, "access_level =", 2).await;
+    let connection = db.connection().clone();
+    let save = tokio::spawn(async move {
+        replace_rules(&connection, &[], &preview, &[], &Caller::cli(), None, now).await
+    });
+    wait_for_lock_wait(&db, "pg_advisory_xact_lock($1)").await;
+    holder.rollback().await.expect("the blocker releases");
+    let patch = patch.await.expect("the patch task finishes");
+    assert!(patch.is_ok(), "the patch completes: {patch:?}");
+    let login = login.await.expect("the login task finishes");
+    assert!(
+        matches!(login, Ok(SignInOutcome::SignedIn { user_id, .. }) if user_id == link_user),
+        "the link login completes: {login:?}"
+    );
+    let save = save.await.expect("the save task finishes");
+    assert!(save.is_ok(), "the save completes: {save:?}");
+}
+
+#[tokio::test]
+async fn a_link_that_moves_to_another_user_before_the_claim_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let admin = insert_user(&db, "admin", true, "admin", true, &[], None).await;
+    let first = insert_user(&db, "first", true, "read", true, &[], None).await;
+    let second = insert_user(&db, "second", true, "read", true, &[], None).await;
+    let link_id = make_link(&db, first, "move-link", now).await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {admin} FOR UPDATE"
+        ))
+        .await
+        .expect("the blocker holds the local admin row");
+    let connection = db.connection().clone();
+    let login = tokio::spawn(async move {
+        federated::sign_in(
+            &connection,
+            &identity("move-sub", Some("mover"), known(&[])),
+            Some(link_id),
+            facts(),
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait(&db, "access_level =").await;
+    holder
+        .execute_unprepared(&format!(
+            "UPDATE user_login_links SET user_id = {second} WHERE id = {link_id}"
+        ))
+        .await
+        .expect("the link moves to another User");
+    holder.commit().await.expect("the move commits");
+    let outcome = login
+        .await
+        .expect("the login task finishes")
+        .expect("no database error");
+    assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::LinkUnknown));
+    assert!(
+        link::preview(db.connection(), "move-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the moved link is not spent"
+    );
 }
 
 #[tokio::test]
