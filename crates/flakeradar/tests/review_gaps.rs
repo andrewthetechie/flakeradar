@@ -112,3 +112,25 @@ async fn a_forwarded_header_warns_only_for_a_known_untrusted_peer() {
         assert_eq!(send(&app, request).await.status, StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn a_user_deleted_under_a_request_signs_in_nowhere_and_resets_cleanly() {
+    let db = TestDb::new().await.expect("a test database");
+    let caller = flakeradar_core::auth::Caller::cli();
+    let now =
+        chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+    let facts = flakeradar_db::login::SignIn {
+        user_id: 999_999,
+        password_hash: "gone",
+        previous_secret: None,
+        ip: None,
+        user_agent: None,
+    };
+    let started = flakeradar_db::login::sign_in(db.connection(), facts, &caller, now)
+        .await
+        .expect("a missing User is a refusal");
+    assert!(matches!(started, flakeradar_db::login::Started::Refused));
+    flakeradar_db::totp::reset(db.connection(), 999_999, &caller, None, now)
+        .await
+        .expect("there is nothing to reset");
+}

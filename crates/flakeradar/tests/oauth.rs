@@ -708,6 +708,12 @@ async fn a_metadata_document_client_signs_in_with_one_fetch() {
     let held = tokens(&issued, CIMD_ID);
     assert_eq!(site.mcp_status(&held.access).await, StatusCode::OK);
     assert_eq!(site.fetches.load(Ordering::SeqCst), 1, "cached");
+    let again = site.get(&query(CIMD_ID, CIMD_REDIRECT, &[]), &cookie).await;
+    assert_eq!(
+        again.status,
+        StatusCode::OK,
+        "a remembered client spends no lookup"
+    );
 
     site.clock.advance(Duration::minutes(6));
     let _ = site.get(&query(CIMD_ID, CIMD_REDIRECT, &[]), &cookie).await;
@@ -2486,7 +2492,10 @@ async fn a_code_for_another_resource_is_refused_and_a_refused_write_survives_a_d
     let held = site.connected(&cookie).await;
     site.run("ALTER TABLE audit_events RENAME TO audit_events_gone")
         .await;
-    let link = json!({"test_id": 999_999, "number": 7});
-    let answer = site.tool(&held.access, "link_issue", link).await;
+    // Neither a Test nor a Job named: the tool refuses it, and that refusal
+    // is the entry that cannot be written.
+    let answer = site
+        .tool(&held.access, "link_issue", json!({"number": 7}))
+        .await;
     assert!(answer.contains("\"isError\":true"), "{answer}");
 }

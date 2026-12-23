@@ -392,3 +392,45 @@ async fn ci_run_failed_jobs(
     }
     Ok(failed)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use flakeradar_core::model::ExecutionStatus;
+    use flakeradar_test_support::TestDb;
+    use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+
+    use super::{PairExecution, ci_run_failure_item};
+    use crate::reads::ReadSettings;
+
+    /// The pair's rows can change between the two reads, which only a delete or
+    /// a rewrite by another writer does.
+    #[tokio::test]
+    async fn a_pair_that_lost_its_failing_executions_is_left_out() {
+        let db = TestDb::new().await.expect("a test database");
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT 1 AS test_id, 2 AS run_id",
+            ))
+            .await
+            .expect("the query runs")
+            .expect("one row");
+        let passed = PairExecution {
+            status: ExecutionStatus::Passed,
+            failure_category: None,
+            message: String::new(),
+        };
+        for executions in [None, Some(Vec::new()), Some(vec![passed])] {
+            let by_pair: BTreeMap<_, _> = executions
+                .into_iter()
+                .map(|found| ((1, 2), found))
+                .collect();
+            let item = ci_run_failure_item(&row, "acme/app", &by_pair, &ReadSettings::default())
+                .expect("the row reads");
+            assert!(item.is_none(), "{by_pair:?}");
+        }
+    }
+}

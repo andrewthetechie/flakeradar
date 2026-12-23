@@ -639,3 +639,30 @@ fn without_trailing_slash(uri: &Uri) -> Option<String> {
 fn leaves_origin(path: &str) -> bool {
     path.starts_with("//") || path.starts_with("/\\")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use super::AppState;
+
+    #[tokio::test]
+    async fn a_poisoned_warning_set_stays_quiet_instead_of_panicking() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let settings = crate::settings::Settings::from_map(&std::collections::BTreeMap::new())
+            .expect("the defaults are valid");
+        let state = AppState::new(db.connection().clone(), Arc::new(settings))
+            .expect("the app state builds");
+        let warned = Arc::clone(&state.forwarded_peer_warned);
+        let poisoned = std::thread::spawn(move || {
+            let _held = warned.lock().expect("not yet poisoned");
+            std::panic::resume_unwind(Box::new("poison the lock"));
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(!state.claim_forwarded_peer_warning(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+}
