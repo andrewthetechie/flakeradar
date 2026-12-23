@@ -145,6 +145,7 @@ The CLI has no sign-in. Any person with the binary or image, the database URL, a
 
 ## Identity provider login
 
+To connect a provider, follow [Set up an identity provider](oidc/index.md).
 An operator can connect one OIDC identity provider with the `FLAKERADAR_OIDC_*` settings. The login page then shows the provider button above the password form. Password login stays available below it, and no setting turns it off.
 
 A User is either a local User or a federated User. A local User signs in with a FlakeRadar password. A federated User signs in only through the identity provider and has no FlakeRadar password, 2FA or recovery codes. FlakeRadar trusts the provider for the second factor.
