@@ -21,6 +21,7 @@ For a release binary, search its log for `GitHub`.
 | `GitHub unreachable, skipping issue filing` | The server cannot connect to `api.github.com`. | Allow outbound HTTPS from the server. |
 | `GitHub rate limit; stopping the filing batch` | GitHub limits the token. | Wait. A later report starts filing again. |
 | `GitHub issue creation failed` | GitHub refused the issue. The line has the status and the answer. | Read the answer. |
+| `Tracker issue creation skipped for this Repo` with `Forgejo answered 404` (a Forgejo Tracker) | Issues are off in the repository, or the account of the token cannot see it. | Turn issues on in the repository, or give the account of the token access to it. |
 
 If no line explains it, check in this order:
 

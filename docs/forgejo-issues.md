@@ -11,10 +11,13 @@ Forgejo server's web address, such as `https://codeberg.org`, or the address of
 a self-hosted server. When the server runs under a subpath, include the subpath
 in the address, such as `https://forgejo.example.com/forgejo`.
 
-Create a personal access token with the `write:issue` scope on the repositories
-where FlakeRadar files issues. Enter the token as the Tracker's credential. The
-credential is stored encrypted with `FLAKERADAR_ENCRYPTION_KEY` and is never
-shown again.
+Create a personal access token with the `write:issue` scope for an account that
+can read and write issues in the repositories where FlakeRadar files issues.
+Enter the token as the Tracker's credential. The credential is stored encrypted
+with `FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Test connection checks
+that the token can read issues on the server. A token with only `read:issue`
+passes the test. The first filing then fails with `403`, and the Trackers page
+shows the error.
 
 Set the issue label and the declined label on the Tracker. A new Tracker uses
 `flakeradar` and `wontfix`. FlakeRadar creates a missing issue label in each
@@ -22,8 +25,8 @@ Destination and reuses one that exists. Forgejo assigns labels by numeric ID,
 and it drops an unknown ID without an error. FlakeRadar checks the label after
 it creates an issue and adds the label again when the answer did not apply it.
 
-Gitea may work with a Forgejo Tracker when its address is set, but it is not
-tested.
+FlakeRadar is tested against Forgejo 17. Gitea may work with a Forgejo Tracker
+when its address is set, but it is not tested.
 
 ## Declined issues
 
@@ -31,9 +34,8 @@ A maintainer on Forgejo marks an issue as accepted, and therefore declined, by
 closing it with the Tracker's declined label. FlakeRadar reads a closed issue
 with that label as declined: it keeps the link, marks the link `declined`, and
 files no new issue. When someone reopens the issue, the link is open again.
-When FlakeRadar closes an issue as declined, it adds the declined label and then
-closes the issue. When it closes an issue as completed, it removes the declined
-label so that the close counts as completed.
+When it closes an issue as completed, it removes the declined label so that the
+close counts as completed.
 
 ## Issues turned off
 

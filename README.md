@@ -59,7 +59,7 @@ A solo developer with a 30-second test suite does not need FlakeRadar.
 - A quarantine list tells your test runner which tests to skip.
 - An MCP server gives AI agents the worst flaky tests, with the data to fix
   them.
-- Optional GitHub issues and Slack or webhook notifications tell you when a
+- Optional GitHub or Forgejo issues and Slack or webhook notifications tell you when a
   test or job becomes flaky. You can also link issues that other tools or
   people filed.
 - The dashboard has a repo and project picker, a paginated leaderboard of
@@ -136,6 +136,7 @@ has the full guide:
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |
 | [GitHub issues](docs/github-issues.md) | Automatic issue filing, the filing gate, and linking issues filed elsewhere. |
+| [Forgejo issues](docs/forgejo-issues.md) | Filing issues on Forgejo or Codeberg, the declined label, and the rule for a 404. |
 | [Notifications](docs/notifications.md) | Slack and webhook messages when a test or job becomes flaky or recovers. |
 | [MCP server for agents](docs/mcp.md) | Connecting an AI agent, and the tools it can use. |
 | [API reference](docs/api.md) | Each HTTP endpoint. |
