@@ -870,7 +870,8 @@ mod tests {
         let error = metadata_endpoints_are_secure(&metadata, false)
             .expect_err("loopback HTTP is refused for an HTTPS issuer");
         assert!(matches!(error, ProviderError::Metadata), "{error:?}");
-        assert!(metadata_endpoints_are_secure(&metadata, true).is_ok());
+        metadata_endpoints_are_secure(&metadata, true)
+            .expect("a loopback issuer accepts loopback HTTP endpoints");
     }
 
     #[test]

@@ -1424,7 +1424,10 @@ async fn access_or_scope_changes_cancel_a_live_link_but_an_identical_patch_does_
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert!(link_is_live(&app, "unchanged-link").await);
-    assert!(link_cancel_reasons(&db, unchanged).await.is_empty());
+    assert_eq!(
+        link_cancel_reasons(&db, unchanged).await,
+        Vec::<String>::new()
+    );
 }
 
 #[tokio::test]

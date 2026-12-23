@@ -1155,6 +1155,33 @@ pub async fn delete_user(
     Ok(())
 }
 
+/// Removes the provider identity and 2FA data when a User becomes local.
+async fn remove_federated_login_state(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+) -> Result<(), AuthError> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM user_identities WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    ))
+    .await?;
+    for table in [
+        "user_totp",
+        "recovery_codes",
+        "totp_failures",
+        "login_tickets",
+    ] {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!("DELETE FROM {table} WHERE user_id = $1"),
+            vec![Value::from(user_id)],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
 /// Sets a User's password, ends every session and audits `password.reset`.
 ///
 /// `must_change_password` says whether the User must choose another password at
@@ -1207,27 +1234,7 @@ pub async fn set_password_hash(
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     if federated {
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM user_identities WHERE user_id = $1",
-                vec![Value::from(user_id)],
-            ))
-            .await?;
-        for table in [
-            "user_totp",
-            "recovery_codes",
-            "totp_failures",
-            "login_tickets",
-        ] {
-            transaction
-                .execute_raw(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    format!("DELETE FROM {table} WHERE user_id = $1"),
-                    vec![Value::from(user_id)],
-                ))
-                .await?;
-        }
+        remove_federated_login_state(&transaction, user_id).await?;
     }
     let _ = link::cancel_unused(
         &transaction,
