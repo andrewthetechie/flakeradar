@@ -11,6 +11,7 @@ use flakeradar_core::account::GroupMappingPreviewOut;
 use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_core::group_mapping::MappingRule;
 use flakeradar_db::auth::{AuthError, UserPatch};
+use flakeradar_db::delete_repo;
 use flakeradar_db::group_mapping::{list_rules, preview_rules, replace_rules};
 use flakeradar_db::link;
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
@@ -962,6 +963,60 @@ async fn a_federated_admin_can_remove_their_own_access_and_loses_sessions() {
     assert_eq!(
         count(&db, "audit_events WHERE action = 'group_mapping.update'").await,
         1
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_repo_keeps_a_rule_that_names_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let local_admin = insert_user(
+        &db,
+        "admin",
+        true,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    db.connection()
+        .execute_unprepared("INSERT INTO repos (name, created_at) VALUES ('acme/one', now())")
+        .await
+        .expect("a Repo inserts");
+    let rules = [rule("team-write", AccessLevel::Write, false, &["acme/one"])];
+    let preview = preview_rules(db.connection(), &rules, Some(local_admin))
+        .await
+        .expect("preview");
+    replace_rules(
+        db.connection(),
+        &rules,
+        &preview,
+        &[],
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("the rule saves beside the Repo");
+
+    let deleted = delete_repo(
+        db.connection(),
+        &Scope::all(),
+        &Caller::cli(),
+        None,
+        now,
+        "acme/one",
+    )
+    .await
+    .expect("the delete succeeds")
+    .expect("the Repo exists");
+    assert_eq!(deleted.out.repo, "acme/one");
+    assert_eq!(
+        list_rules(db.connection()).await.expect("list"),
+        rules,
+        "a rule keeps a Repo name that has no Repo row yet"
     );
 }
 
