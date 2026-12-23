@@ -23,6 +23,9 @@ pub use client::{API_BASE, API_VERSION, Answer, Api, Success, TransportError};
 /// The largest issue body GitHub accepts, in code points.
 const BODY_MAX_CHARS: usize = 65_536;
 
+/// The largest issue title GitHub accepts, in characters.
+const TITLE_MAX_CHARS: usize = 256;
+
 /// The local Tracker HTTP response adapter.
 #[derive(Clone)]
 pub struct GithubTracker {
@@ -318,6 +321,7 @@ impl Tracker for GithubTracker {
 
     fn limits(&self) -> TrackerLimits {
         TrackerLimits {
+            title_max_chars: TITLE_MAX_CHARS,
             body_max_chars: BODY_MAX_CHARS,
             state_batch: 1,
         }

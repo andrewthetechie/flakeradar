@@ -193,9 +193,9 @@ Tracker without a credential accepts links and builds the URL.
 
 - For a job, use `/api/jobs/{id}/issue`. Get the id from `/api/tests`,
   `/api/jobs` or the MCP tools.
-- The issue must be in the Repo's Destination. `url` is optional. If you send
-  it, it must be the URL of that issue in the Destination. Otherwise the request
-  fails with `422`.
+- The issue must be in the Repo itself or in its Destination. `url` is optional.
+  If you send it, it must be the URL of that issue in the Repo or Destination.
+  Otherwise the request fails with `422`.
 - If the test or job already has a link to a different issue, the request fails
   with `409`. Add `?replace=true` to replace the link. The same number again
   succeeds and keeps the existing link.

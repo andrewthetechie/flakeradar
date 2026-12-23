@@ -1939,3 +1939,205 @@ async fn a_gitlab_nested_repo_link_accepts_urls_and_strips_the_rest_suffix() {
         json!("https://gitlab.example/group/sub/app/-/issues/13")
     );
 }
+
+#[tokio::test]
+async fn a_moved_gitlab_issue_named_by_key_is_not_linked_in_the_repo_destination() {
+    use flakeradar::totp_key::TotpKeys;
+    use flakeradar::trackers::credential::{self, TrackerToken};
+    use flakeradar_db::trackers::TrackerPatch;
+    use flakeradar_test_support::{FIXTURE_INSTANT, TEST_KEY};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/group%2Fsub%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 10012,
+            "iid": 12,
+            "project_id": 4,
+            "state": "closed",
+            "labels": [],
+            "moved_to_id": 99,
+            "web_url": format!("{}/group/sub/app/-/issues/12", server.uri()),
+            "references": {"short": "#12"},
+        })))
+        .mount(&server)
+        .await;
+    let id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = trackers::update_tracker(
+        db.connection(),
+        id,
+        &TrackerPatch {
+            kind: Some(TrackerKind::GitLab),
+            address: Some(server.uri()),
+            ..TrackerPatch::default()
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let keys = TotpKeys::from_map(
+        &std::iter::once(("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+    )
+    .expect("the test keys");
+    let sealed = credential::seal(
+        keys.current.as_ref().expect("the current key"),
+        id,
+        &TrackerToken::new("glpat_link_secret"),
+    )
+    .expect("the credential seals");
+    let _ = trackers::replace_tracker_credential(db.connection(), id, &sealed, FIXTURE_INSTANT)
+        .await
+        .expect("the credential stores");
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("group/sub/app".to_owned()),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "#12"}),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1, "the Repo fallback is not tried");
+    assert_eq!(
+        requests[0].url.path(),
+        "/api/v4/projects/group%2Fsub%2Fapp/issues/12"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+}
+
+#[tokio::test]
+async fn a_rate_limited_gitlab_find_answers_503_on_the_link_route() {
+    use flakeradar::totp_key::TotpKeys;
+    use flakeradar::trackers::credential::{self, TrackerToken};
+    use flakeradar_db::trackers::TrackerPatch;
+    use flakeradar_test_support::{FIXTURE_INSTANT, TEST_KEY};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "60")
+                .insert_header("ratelimit-remaining", "0")
+                .set_body_json(json!({"message": "slow down"})),
+        )
+        .mount(&server)
+        .await;
+    let id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = trackers::update_tracker(
+        db.connection(),
+        id,
+        &TrackerPatch {
+            kind: Some(TrackerKind::GitLab),
+            address: Some(server.uri()),
+            ..TrackerPatch::default()
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let keys = TotpKeys::from_map(
+        &std::iter::once(("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+    )
+    .expect("the test keys");
+    let sealed = credential::seal(
+        keys.current.as_ref().expect("the current key"),
+        id,
+        &TrackerToken::new("glpat_link_secret"),
+    )
+    .expect("the credential seals");
+    let _ = trackers::replace_tracker_credential(db.connection(), id, &sealed, FIXTURE_INSTANT)
+        .await
+        .expect("the credential stores");
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "#12"}),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    assert!(reply.text().contains("not stored"), "{}", reply.text());
+    assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+}
+
+#[tokio::test]
+async fn a_credential_refusal_on_find_answers_503_and_records_the_tracker_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    for status in [401, 403] {
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/12"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(json!({"message": "refused"})),
+            )
+            .mount(&server)
+            .await;
+    }
+    credential_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "12"}),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    let tracker = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker");
+    assert!(tracker.last_error.is_some(), "{tracker:?}");
+    assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+}

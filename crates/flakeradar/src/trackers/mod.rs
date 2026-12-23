@@ -58,6 +58,8 @@ pub struct TrackerSettings {
 /// The size limits one Tracker advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackerLimits {
+    /// Largest issue title the Tracker accepts, in characters.
+    pub title_max_chars: usize,
     /// Largest issue body the Tracker accepts, in characters.
     pub body_max_chars: usize,
     /// How many issue states one `read_states` call may carry.

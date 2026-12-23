@@ -402,6 +402,27 @@ describe("TrackersPage", () => {
     expect(address).toHaveAttribute("placeholder", "https://codeberg.org");
   });
 
+  it("keeps a custom address and covers the kind defaults both ways", async () => {
+    const user = userEvent.setup();
+    fakeServer([]);
+    render(<TrackersPage />);
+    await user.click(await screen.findByRole("button", { name: "Create Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Create Tracker" });
+    const kind = within(dialog).getByLabelText("Kind");
+    const address = within(dialog).getByLabelText("Address");
+    await user.selectOptions(kind, "gitlab");
+    expect(address).toHaveValue("https://gitlab.com");
+    await user.selectOptions(kind, "github");
+    expect(address).toHaveValue("https://github.com");
+    await user.clear(address);
+    await user.type(address, "https://example.com/gitlab");
+    await user.selectOptions(kind, "gitlab");
+    expect(address).toHaveValue("https://example.com/gitlab");
+    fireEvent.change(kind, { target: { value: "forgejo" } });
+    expect(address).toHaveValue("https://example.com/gitlab");
+    expect(address).toHaveAttribute("placeholder", "https://codeberg.org");
+  });
+
   it("shows a readable creation refusal and keeps the dialog open", async () => {
     const user = userEvent.setup();
     fakeServer([], [], (method, _url, path) => {

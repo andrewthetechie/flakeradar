@@ -1710,3 +1710,50 @@ async fn an_admin_creates_a_gitlab_tracker_with_its_web_address() {
     assert_eq!(created["has_credential"], json!(true));
     assert!(!created.to_string().contains("glpat_secret_token"));
 }
+
+#[tokio::test]
+async fn an_admin_cannot_save_a_gitlab_label_with_a_comma() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    for field in ["issue_label", "declined_label"] {
+        let mut body = json!({
+            "name": format!("GitLab-{field}"),
+            "kind": "gitlab",
+            "address": "https://gitlab.com",
+            "credential": "glpat_secret_token",
+        });
+        body[field] = json!("won't fix, ever");
+        let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.text()
+        );
+        assert!(reply.text().contains("commas"), "{}", reply.text());
+    }
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitLab ok",
+            "kind": "gitlab",
+            "address": "https://gitlab.com",
+            "credential": "glpat_secret_token",
+        }),
+    )
+    .await;
+    let id = json_id(&created);
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"issue_label": "a,b"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+}

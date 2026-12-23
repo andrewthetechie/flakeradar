@@ -155,6 +155,43 @@ async fn a_nested_group_path_is_url_encoded_in_every_request() {
 }
 
 #[tokio::test]
+async fn a_completed_close_removes_a_leftover_declined_label() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let url = format!("{}/acme/app/-/issues/12", server.uri());
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(
+            12,
+            "closed",
+            &[],
+            None,
+            &url,
+        )))
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url,
+    };
+    client
+        .close(&issue, CloseReason::Completed)
+        .await
+        .expect("closes");
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    let payload = create_payload(&requests[0]);
+    assert_eq!(payload["state_event"], json!("close"));
+    assert_eq!(payload["remove_labels"], json!("wontfix"));
+    assert!(payload.get("add_labels").is_none());
+}
+
+#[tokio::test]
 async fn moved_to_id_wins_over_a_closed_declined_label() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
@@ -556,4 +593,209 @@ async fn find_issue_reads_by_key_or_work_item_url() {
         server.received_requests().await.expect("record").len(),
         before
     );
+}
+
+#[tokio::test]
+async fn a_cross_origin_redirect_on_a_read_is_a_tracker_error_not_a_move() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let url = format!("{}/acme/app/-/issues/12", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/elsewhere", other.uri()).as_str()),
+        )
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url,
+    };
+    let error = client
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect_err("a cross-origin redirect is a Tracker error");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+    assert_eq!(error.status, Some(302));
+}
+
+#[tokio::test]
+async fn a_same_origin_redirect_to_a_gone_issue_keeps_the_link_and_reports_the_lost_access() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{base}/api/v4/projects/987/issues/12").as_str(),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/987/issues/12"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{base}/api/v4/projects/987").as_str()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/987"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url: format!("{base}/acme/app/-/issues/12"),
+    };
+    let outcomes = client
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect("a 404 after a same-origin redirect is a missing issue");
+    assert!(matches!(
+        outcomes.first(),
+        Some(IssueOutcome::NotFound {
+            destination_readable: false
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_cross_origin_redirect_on_create_is_a_tracker_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/elsewhere", other.uri()).as_str()),
+        )
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a cross-origin redirect is refused");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+}
+
+#[tokio::test]
+async fn a_batch_answer_that_is_not_an_array_keeps_every_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "not a list"})))
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issues = [
+        IssueRef {
+            tracker_id: 1,
+            destination: "acme/app".to_owned(),
+            issue_id: "12".to_owned(),
+            key: "#12".to_owned(),
+            url: String::new(),
+        },
+        IssueRef {
+            tracker_id: 1,
+            destination: "acme/app".to_owned(),
+            issue_id: "13".to_owned(),
+            key: "#13".to_owned(),
+            url: String::new(),
+        },
+    ];
+    let outcomes = client.read_states(&issues).await.expect("reads");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, IssueOutcome::Unchanged(_))),
+        "{outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn scope_and_expiry_error_shapes_name_their_description() {
+    for (status, body, expected) in [
+        (
+            403,
+            json!({
+                "error": "insufficient_scope",
+                "error_description": "The request requires higher privileges than provided by the access token.",
+                "scope": "ai_workflows mcp api",
+            }),
+            "higher privileges",
+        ),
+        (
+            401,
+            json!({
+                "error": "invalid_token",
+                "error_description": "Token is expired. You can either do re-authorization or token refresh.",
+            }),
+            "Token is expired",
+        ),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let (_tracker, loaded) = client(&db, &server).await;
+        let error = loaded
+            .ready()
+            .expect("ready")
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("refused");
+        assert!(error.detail.contains(expected), "{}", error.detail);
+        assert!(
+            error.detail.contains(&status.to_string()),
+            "{}",
+            error.detail
+        );
+        assert!(!error.detail.contains(TOKEN), "{}", error.detail);
+    }
 }

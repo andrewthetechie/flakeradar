@@ -206,17 +206,23 @@ fn build_without_credential(
 }
 
 /// Maps one adapter failure to the route's refusal or 503.
+///
+/// A refused credential or permission is the admin's problem, so it answers
+/// 503, like any other Tracker failure, and not a 422 the caller cannot fix.
 fn tracker_failure(error: crate::trackers::TrackerError) -> LinkServiceError {
     match error.verdict {
-        Verdict::NotFound | Verdict::Unauthorized | Verdict::RepoDenied | Verdict::Gone => {
+        Verdict::NotFound | Verdict::Gone => {
             LinkError::Refused(IssueLinkError::NotLinkable(error.detail)).into()
         }
-        Verdict::Accepted | Verdict::RateLimited | Verdict::Unreachable | Verdict::Other => {
-            LinkServiceError::Unavailable(format!(
-                "The Tracker could not check the issue; the link was not stored: {}",
-                error.detail
-            ))
-        }
+        Verdict::Accepted
+        | Verdict::RateLimited
+        | Verdict::Unauthorized
+        | Verdict::RepoDenied
+        | Verdict::Unreachable
+        | Verdict::Other => LinkServiceError::Unavailable(format!(
+            "The Tracker could not check the issue; the link was not stored: {}",
+            error.detail
+        )),
     }
 }
 
@@ -335,7 +341,22 @@ async fn link_with_client(
         destination = context.repo.clone();
         result = Ok(found);
     }
-    let found = result.map_err(tracker_failure)?;
+    let found = match result {
+        Ok(found) => found,
+        Err(error) => {
+            if matches!(error.verdict, Verdict::Unauthorized | Verdict::RepoDenied) {
+                let now = call.reads.clock.now().with_timezone(&Utc);
+                let _ = flakeradar_db::trackers::mark_tracker_error(
+                    call.db,
+                    context.tracker.id,
+                    now,
+                    &error.detail,
+                )
+                .await;
+            }
+            return Err(tracker_failure(error));
+        }
+    };
     if !destination.eq_ignore_ascii_case(&context.destination)
         && !destination.eq_ignore_ascii_case(&context.repo)
     {
