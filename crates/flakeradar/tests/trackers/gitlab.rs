@@ -557,3 +557,122 @@ async fn find_issue_reads_by_key_or_work_item_url() {
         before
     );
 }
+
+#[tokio::test]
+async fn a_cross_origin_redirect_on_a_read_is_a_tracker_error_not_a_move() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let url = format!("{}/acme/app/-/issues/12", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/elsewhere", other.uri()).as_str()),
+        )
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url,
+    };
+    let error = client
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect_err("a cross-origin redirect is a Tracker error");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+    assert_eq!(error.status, Some(302));
+}
+
+#[tokio::test]
+async fn a_same_origin_redirect_to_a_gone_issue_keeps_the_link_and_reports_the_lost_access() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{base}/api/v4/projects/987/issues/12").as_str(),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/987/issues/12"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{base}/api/v4/projects/987").as_str()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/987"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url: format!("{base}/acme/app/-/issues/12"),
+    };
+    let outcomes = client
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect("a 404 after a same-origin redirect is a missing issue");
+    assert!(matches!(
+        outcomes.first(),
+        Some(IssueOutcome::NotFound {
+            destination_readable: false
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_cross_origin_redirect_on_create_is_a_tracker_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/elsewhere", other.uri()).as_str()),
+        )
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a cross-origin redirect is refused");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+}

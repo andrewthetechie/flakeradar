@@ -115,6 +115,20 @@ fn unreachable(error: TransportError) -> TrackerError {
     }
 }
 
+/// A redirect across origins, which the client leaves unfollowed with the credential attached.
+fn cross_origin_redirect(answer: &Answer) -> TrackerError {
+    TrackerError {
+        verdict: Verdict::Other,
+        retry_after: None,
+        detail: "Redirected to another origin without the credential. Set the address to the \
+                 final URL."
+            .to_owned(),
+        remaining: None,
+        status: Some(answer.status()),
+        unstamped: false,
+    }
+}
+
 /// A `FoundIssue` built from a stored row when the answer has no usable state.
 fn unchanged(issue: &IssueRef) -> IssueOutcome {
     IssueOutcome::Unchanged(FoundIssue {
@@ -284,23 +298,6 @@ fn outcome_of(
     }
 }
 
-/// The Destination a redirect URL names, when its path holds `/{destination}/-/`.
-fn destination_from_url(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    let (before, _) = parsed.path().split_once("/-/")?;
-    let destination = before.trim_matches('/');
-    (!destination.is_empty()).then(|| destination.to_owned())
-}
-
-/// The Destination a redirect points at, or the issue's own when the URL has none.
-fn redirect_destination(answer: &Answer, issue: &IssueRef) -> String {
-    answer
-        .location()
-        .and_then(destination_from_url)
-        .or_else(|| answer.final_url().and_then(destination_from_url))
-        .unwrap_or_else(|| issue.destination.clone())
-}
-
 /// Whether a project answer says issues can be read there.
 fn project_issues_readable(object: Option<&Value>) -> bool {
     let Some(object) = object else {
@@ -435,16 +432,7 @@ impl Tracker for GitLabTracker {
         Box::pin(async move {
             let answer = self.api.get_user().await.map_err(unreachable)?;
             if answer.cross_origin_redirect() {
-                return Err(TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail: "Redirected to another origin without the credential. Set the \
-                             address to the final URL."
-                        .to_owned(),
-                    remaining: None,
-                    status: Some(answer.status()),
-                    unstamped: false,
-                });
+                return Err(cross_origin_redirect(&answer));
             }
             if answer.classify(Success::Fetched) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Fetched));
@@ -476,6 +464,9 @@ impl Tracker for GitLabTracker {
                 .create_issue(req.destination, req.title, req.body, req.label)
                 .await
                 .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(cross_origin_redirect(&answer));
+            }
             if answer.classify(Success::Created) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Created));
             }
@@ -676,16 +667,7 @@ impl Tracker for GitLabTracker {
                 .await
                 .map_err(unreachable)?;
             if answer.cross_origin_redirect() {
-                return Err(TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail: "Redirected to another origin without the credential. Set the \
-                             address to the final URL."
-                        .to_owned(),
-                    remaining: None,
-                    status: Some(answer.status()),
-                    unstamped: false,
-                });
+                return Err(cross_origin_redirect(&answer));
             }
             if answer.classify(Success::Fetched) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Fetched));
@@ -742,23 +724,9 @@ impl GitLabTracker {
             .await
             .map_err(unreachable)?;
         if answer.cross_origin_redirect() {
-            return Ok(IssueOutcome::Moved {
-                to: redirect_destination(&answer, issue),
-                readable: None,
-            });
+            return Err(cross_origin_redirect(&answer));
         }
         let verdict = answer.classify(Success::Fetched);
-        if answer.redirected()
-            && matches!(
-                verdict,
-                Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound
-            )
-        {
-            return Ok(IssueOutcome::Moved {
-                to: redirect_destination(&answer, issue),
-                readable: None,
-            });
-        }
         match verdict {
             Verdict::Accepted => {
                 let Some(object) = answer.json_object() else {
@@ -798,29 +766,9 @@ impl GitLabTracker {
             .await
             .map_err(unreachable)?;
         if answer.cross_origin_redirect() {
-            return Ok(issues
-                .iter()
-                .map(|issue| IssueOutcome::Moved {
-                    to: redirect_destination(&answer, issue),
-                    readable: None,
-                })
-                .collect());
+            return Err(cross_origin_redirect(&answer));
         }
         let verdict = answer.classify(Success::Fetched);
-        if answer.redirected()
-            && matches!(
-                verdict,
-                Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound
-            )
-        {
-            return Ok(issues
-                .iter()
-                .map(|issue| IssueOutcome::Moved {
-                    to: redirect_destination(&answer, issue),
-                    readable: None,
-                })
-                .collect());
-        }
         match verdict {
             Verdict::Accepted => {
                 let mut found: BTreeMap<i32, &Value> = BTreeMap::new();
