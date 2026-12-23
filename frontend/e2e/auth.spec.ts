@@ -1935,7 +1935,7 @@ test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
       "This save ends your own session and MCP connections. You must sign in again through the provider.",
       "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
       "1 admin has unknown groups and cannot sign in until the provider sends groups.",
-      "1 User must sign in again; their MCP connections end.",
+      "1 User loses access completely: they are signed out, their MCP connections end, and they cannot sign in until a rule matches one of their groups.",
       "After this save, 1 admin can sign in: 0 local, 1 through the provider.",
     ]);
     expect(await dialog.locator("p").first().getAttribute("class")).toContain("border-critical/60");

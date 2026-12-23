@@ -445,7 +445,7 @@ describe("GroupMappingsPage saving", () => {
       "This save ends your own session and MCP connections. You must sign in again through the provider.",
       "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
       "2 admins have unknown groups and cannot sign in until the provider sends groups.",
-      "2 Users must sign in again; their MCP connections end.",
+      "2 Users lose access completely: they are signed out, their MCP connections end, and they cannot sign in until a rule matches one of their groups.",
       "After this save, 1 admin can sign in: 0 local, 1 through the provider.",
     ]);
     expect(lines[0]!.className).toContain("border-critical/60");

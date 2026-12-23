@@ -128,8 +128,8 @@ export function confirmationLines(preview: GroupMappingPreview): ConfirmationLin
     lines.push({
       text:
         preview.lose === 1
-          ? "1 User must sign in again; their MCP connections end."
-          : `${preview.lose} Users must sign in again; their MCP connections end.`,
+          ? "1 User loses access completely: they are signed out, their MCP connections end, and they cannot sign in until a rule matches one of their groups."
+          : `${preview.lose} Users lose access completely: they are signed out, their MCP connections end, and they cannot sign in until a rule matches one of their groups.`,
       warning: true,
     });
   }

@@ -150,7 +150,7 @@ describe("confirmationLines", () => {
         warning: true,
       },
       {
-        text: "1 User must sign in again; their MCP connections end.",
+        text: "1 User loses access completely: they are signed out, their MCP connections end, and they cannot sign in until a rule matches one of their groups.",
         warning: true,
       },
       {
@@ -179,7 +179,10 @@ describe("confirmationLines", () => {
         text: "3 admins have unknown groups and cannot sign in until the provider sends groups.",
         warning: true,
       },
-      { text: "2 Users must sign in again; their MCP connections end.", warning: true },
+      {
+        text: "2 Users lose access completely: they are signed out, their MCP connections end, and they cannot sign in until a rule matches one of their groups.",
+        warning: true,
+      },
       {
         text: "After this save, 2 admins can sign in: 0 local, 2 through the provider.",
         warning: false,
