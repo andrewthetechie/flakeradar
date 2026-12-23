@@ -48,6 +48,7 @@ docs/github-issues
 docs/notifications
 docs/monitoring
 docs/upgrading-to-0.5
+docs/upgrading-to-0.6
 ```
 
 ```{toctree}
