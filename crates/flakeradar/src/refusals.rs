@@ -193,11 +193,8 @@ impl State {
         if window.suppressed == 0 {
             return;
         }
-        if carried.len() >= CAPACITY
-            && !carried.contains_key(&key)
-            && let Some(oldest) = carried.keys().next().cloned()
-        {
-            let _ = carried.remove(&oldest);
+        if carried.len() >= CAPACITY {
+            let _ = carried.pop_first();
         }
         *carried.entry(key).or_default() += window.suppressed;
         window.suppressed = 0;
@@ -221,6 +218,24 @@ impl State {
         repos.retain(|_, window| now - window.opened < WINDOW);
     }
 
+    /// Drops one window of a full table: an anonymous one when there is one, so
+    /// that a known Caller keeps its name instead of merging with another.
+    fn make_room(&mut self) {
+        let anonymous = self
+            .windows
+            .keys()
+            .find(|key| key.caller.is_none())
+            .cloned();
+        let dropped = match anonymous {
+            Some(key) => self.windows.remove_entry(&key),
+            None => self.windows.pop_first(),
+        };
+        // The table is full, so there was a window to drop.
+        let _: Option<()> = dropped.map(|(key, mut window)| {
+            Self::drop_window(&mut self.settled, &mut self.carried, key, &mut window);
+        });
+    }
+
     /// Whether `repo` stays in its key, recording it for the window.
     fn keep_repo(
         &mut self,
@@ -242,10 +257,8 @@ impl State {
             }
             return false;
         }
-        if self.repos.len() >= CAPACITY
-            && let Some(oldest) = self.repos.keys().next().cloned()
-        {
-            let _ = self.repos.remove(&oldest);
+        if self.repos.len() >= CAPACITY {
+            let _ = self.repos.pop_first();
         }
         let mut names = BTreeSet::new();
         let _ = names.insert(repo.to_owned());
@@ -353,25 +366,7 @@ impl RefusalLimit {
         if !state.windows.contains_key(&key) && state.windows.len() >= CAPACITY {
             OTHER_SOURCES.clone_into(&mut key.source);
             if !state.windows.contains_key(&key) {
-                // Keep a known Caller's name: make room by dropping an anonymous
-                // window rather than merging it into one with another Caller.
-                let victim = state
-                    .windows
-                    .iter()
-                    .find(|(other, _)| other.caller.is_none())
-                    .map(|(other, _)| other.clone())
-                    .or_else(|| state.windows.keys().next().cloned());
-                if let Some(victim) = victim {
-                    let State {
-                        windows,
-                        settled,
-                        carried,
-                        ..
-                    } = &mut *state;
-                    if let Some((victim_key, mut window)) = windows.remove_entry(&victim) {
-                        State::drop_window(settled, carried, victim_key, &mut window);
-                    }
-                }
+                state.make_room();
             }
         }
         let State {
