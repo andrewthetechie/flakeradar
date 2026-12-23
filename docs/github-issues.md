@@ -32,6 +32,9 @@ error, FlakeRadar stops that batch.
 
 To turn off this feature, leave the token empty.
 
+If an issue that you expect is missing, follow
+[GitHub issues are not filed](runbooks/issues-not-filed.md).
+
 ## Filing gate
 
 `FLAKERADAR_FLAKE_THRESHOLD` makes a test or job flaky — it stays flaky until its

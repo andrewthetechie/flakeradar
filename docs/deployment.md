@@ -13,7 +13,9 @@ You can run FlakeRadar in three ways:
 - [From source](#from-source) is for development.
 
 After you deploy, read [Configuration](configuration.md) and
-[Monitoring](monitoring.md).
+[Monitoring](monitoring.md). Set up a
+[database backup](runbooks/backup-restore.md). If the server stops at start-up,
+follow [The server does not start](runbooks/server-does-not-start.md).
 
 ## Network access
 
