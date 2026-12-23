@@ -870,13 +870,13 @@ pub(crate) async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<
 
 /// Whether the User signs in with a local password.
 async fn is_local_user(db: &impl ConnectionTrait, user_id: i64) -> Result<bool, AuthError> {
-    let row = required_one(
+    let row = one(
         db,
         "SELECT password_hash IS NOT NULL AS local FROM users WHERE id = $1".to_owned(),
         vec![Value::from(user_id)],
-        "User password check",
     )
-    .await?;
+    .await?
+    .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     Ok(get(&row, "local")?)
 }
 
@@ -2052,8 +2052,12 @@ pub fn password_matches(password: &str, hash: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, hash_secret, token_hint, user_scope, username_key, validate_username};
+    use super::{
+        AuthError, hash_secret, is_local_user, token_hint, user_scope, username_key,
+        validate_username,
+    };
     use flakeradar_core::auth::{AccessLevel, UserOut};
+    use flakeradar_test_support::TestDb;
 
     #[test]
     fn a_token_hint_is_the_last_four_characters() {
@@ -2099,5 +2103,12 @@ mod tests {
         assert_eq!(username_key("  Alice "), "alice");
         assert_eq!(validate_username("Alice").expect("valid"), "Alice");
         assert!(matches!(validate_username(" "), Err(AuthError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn the_local_password_check_reports_a_vanished_user_as_not_found() {
+        let db = TestDb::new().await.expect("a test database");
+        let result = is_local_user(db.connection(), 999_999).await;
+        assert!(matches!(result, Err(AuthError::NotFound(_))), "{result:?}");
     }
 }

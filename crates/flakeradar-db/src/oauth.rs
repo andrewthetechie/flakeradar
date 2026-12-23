@@ -19,7 +19,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::audit::{self, AuditRecord};
 use crate::auth::{hash_secret, random_secret};
 use crate::error::DbError;
-use crate::sql::{get, one, optional_timestamp, rows, timestamp};
+use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
 /// How long an authorization request waits for the User's decision.
 pub const REQUEST_MINUTES: i64 = 10;
@@ -945,18 +945,17 @@ pub async fn refresh(
         transaction.commit().await?;
         return Ok(Err(Refusal::Grant));
     }
-    let stale = one(
+    let row = required_one(
         &transaction,
         "SELECT password_hash, last_provider_login_at FROM users WHERE id = $1".to_owned(),
         vec![Value::from(grant.user_id)],
+        "User provider login age",
     )
     .await?;
-    if let Some(row) = stale {
-        let federated = get::<Option<String>>(&row, "password_hash")?.is_none();
-        let last = optional_timestamp(&row, "last_provider_login_at")?;
-        if federated && last.is_none_or(|at| at <= now.to_utc() - provider_login_max_age) {
-            return Ok(Err(Refusal::ProviderLoginStale));
-        }
+    let federated = get::<Option<String>>(&row, "password_hash")?.is_none();
+    let last = optional_timestamp(&row, "last_provider_login_at")?;
+    if federated && last.is_none_or(|at| at <= now.to_utc() - provider_login_max_age) {
+        return Ok(Err(Refusal::ProviderLoginStale));
     }
     if timestamp(&token, "expires_at")? <= now.to_utc() || grant.blocked {
         return Ok(Err(Refusal::Grant));

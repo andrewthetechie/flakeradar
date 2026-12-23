@@ -634,6 +634,9 @@ impl OidcClient {
         bearer: Option<&str>,
         limit: usize,
     ) -> Result<BoundedResponse, ProviderError> {
+        if !provider_url_is_secure(url) {
+            return Err(ProviderError::Metadata);
+        }
         let mut builder = self.client.get(url);
         if let Some(token) = bearer {
             builder = builder.bearer_auth(token);
@@ -811,6 +814,33 @@ mod tests {
             ),
             Groups::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn a_get_refuses_an_insecure_url_before_any_request() {
+        use super::{OidcClient, ProviderError};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        let settings = OidcSettings {
+            issuer: "https://id.example.com".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = OidcClient::new(settings, &PublicUrl::parse("https://flake.example.com"))
+            .expect("the client builds");
+        let error = client
+            .get(
+                "http://id.example.com/.well-known/openid-configuration",
+                None,
+                1024,
+            )
+            .await
+            .expect_err("an insecure URL is refused");
+        assert!(matches!(error, ProviderError::Metadata), "{error:?}");
     }
 
     #[tokio::test]

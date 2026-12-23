@@ -11,8 +11,8 @@ use anyhow::Context as _;
 use super::LineCounted;
 use super::{
     DEFAULT_DATABASE_URL, DEFAULT_HOST, DEFAULT_PORT, DigestSchedule, REMOVED_VARIABLES, Secret,
-    Settings, SettingsError, WebhookFormat, dotenv_values, environment_values,
-    warn_removed_settings,
+    Settings, SettingsError, WebhookFormat, dotenv_values, environment_values, valid_claim_name,
+    valid_client_id, warn_removed_settings,
 };
 
 /// Every variable `Settings::from_map` reads, without the `FLAKERADAR_`
@@ -91,6 +91,22 @@ fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect()
+}
+
+#[test]
+fn claim_names_and_client_ids_are_non_empty_with_no_controls() {
+    assert_eq!(
+        valid_claim_name(" preferred_username "),
+        Some("preferred_username".to_owned())
+    );
+    assert_eq!(valid_claim_name("   "), None);
+    assert_eq!(valid_claim_name(""), None);
+    assert_eq!(valid_claim_name(&"a".repeat(129)), None);
+    assert_eq!(valid_claim_name("a\u{7}b"), None);
+    assert_eq!(valid_client_id(" client "), Some("client".to_owned()));
+    assert_eq!(valid_client_id("   "), None);
+    assert_eq!(valid_client_id(""), None);
+    assert_eq!(valid_client_id("cli\nent"), None);
 }
 
 /// The log lines `body` writes, captured from a subscriber installed for it.

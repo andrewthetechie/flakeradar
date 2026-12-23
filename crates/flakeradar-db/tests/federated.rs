@@ -11,7 +11,7 @@
 
 use flakeradar_core::auth::Caller;
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
-use flakeradar_db::auth::{self as db_auth, NewUser};
+use flakeradar_db::auth::{self as db_auth, AuthError, NewUser};
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::link;
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
@@ -172,6 +172,55 @@ async fn a_refused_link_login_keeps_the_link_and_a_later_login_spends_it() {
         .expect("audit read")
         .expect("one row");
     assert_eq!(login.try_get::<i64>("", "total").expect("total"), 1);
+}
+
+#[tokio::test]
+async fn a_claimed_link_that_cannot_be_spent_rolls_the_login_back() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db, "pending").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let link_id = make_link(&db, user_id, "link-secret", now).await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION skip_link_use() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RETURN NULL; END; $$; \
+             CREATE TRIGGER skip_link_use BEFORE UPDATE ON user_login_links \
+             FOR EACH ROW EXECUTE FUNCTION skip_link_use();",
+        )
+        .await
+        .expect("the link update blocker installs");
+
+    let result = federated::sign_in(
+        db.connection(),
+        &identity("sub-1"),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(AuthError::Database(_))),
+        "a link that was not spent fails the login: {result:?}"
+    );
+    let identities = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM user_identities".to_owned(),
+        ))
+        .await
+        .expect("identity count")
+        .expect("one row")
+        .try_get::<i64>("", "total")
+        .expect("total");
+    assert_eq!(identities, 0, "the rolled-back login writes no identity");
+    assert!(
+        link::preview(db.connection(), "link-secret", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the rolled-back login leaves the link live"
+    );
 }
 
 #[tokio::test]
@@ -394,7 +443,7 @@ async fn concurrent_admin_changes_serialize_with_sign_in() {
         let (signed, admin) = tokio::join!(sign_in, admin);
         let signed = signed.expect("no database error from sign-in");
         assert!(
-            admin.is_ok() || matches!(admin, Err(db_auth::AuthError::NotFound(_))),
+            admin.is_ok() || matches!(admin, Err(AuthError::NotFound(_))),
             "{action}: {admin:?}"
         );
         let _ = (signed, admin);
@@ -808,11 +857,11 @@ async fn the_last_local_admin_cannot_be_disabled_deleted_or_demoted_with_a_feder
     let cli = Caller::cli();
     assert!(matches!(
         db_auth::disable_user(db.connection(), admin, &cli, None, now).await,
-        Err(db_auth::AuthError::Conflict(_))
+        Err(AuthError::Conflict(_))
     ));
     assert!(matches!(
         db_auth::delete_user(db.connection(), admin, &cli, None, now).await,
-        Err(db_auth::AuthError::Conflict(_))
+        Err(AuthError::Conflict(_))
     ));
     assert!(matches!(
         db_auth::update_user(
@@ -828,7 +877,7 @@ async fn the_last_local_admin_cannot_be_disabled_deleted_or_demoted_with_a_feder
             now,
         )
         .await,
-        Err(db_auth::AuthError::Conflict(_))
+        Err(AuthError::Conflict(_))
     ));
     assert!(
         db_auth::has_active_local_admin(db.connection())
@@ -977,7 +1026,7 @@ async fn federated_creation_checks_duplicates_scope_and_corrupt_groups() {
         now,
     )
     .await;
-    assert!(matches!(duplicate, Err(db_auth::AuthError::Conflict(_))));
+    assert!(matches!(duplicate, Err(AuthError::Conflict(_))));
 
     db.connection()
         .execute_unprepared(&format!(

@@ -145,24 +145,11 @@ pub async fn create(
     })
 }
 
-/// Whether a database error is a PostgreSQL unique violation.
+/// Whether a database error is a unique-key violation.
 fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
-    use sea_orm::RuntimeErr;
-    use sea_orm::sqlx::error::Error as SqlxError;
-
-    let (sea_orm::DbErr::Conn(runtime)
-    | sea_orm::DbErr::Exec(runtime)
-    | sea_orm::DbErr::Query(runtime)) = error
-    else {
-        return false;
-    };
-    let RuntimeErr::SqlxError(error) = runtime else {
-        return false;
-    };
     matches!(
-        error.as_ref(),
-        SqlxError::Database(database)
-            if database.code().is_some_and(|code| code.as_ref() == "23505")
+        error.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
     )
 }
 

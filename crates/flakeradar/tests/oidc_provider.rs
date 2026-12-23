@@ -9,6 +9,7 @@
 
 use chrono::{DateTime, FixedOffset};
 use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient, ProviderError};
+use flakeradar::settings::{OidcSettings, PublicUrl, Secret};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_test_support::{
     MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, MockTokenAlgorithm, settings,
@@ -59,6 +60,43 @@ async fn login_at(
             now,
         )
         .await
+}
+
+fn direct_settings(issuer: &str) -> OidcSettings {
+    OidcSettings {
+        issuer: issuer.to_owned(),
+        client_id: MOCK_CLIENT_ID.to_owned(),
+        client_secret: Secret::new(MOCK_CLIENT_SECRET),
+        button_label: "Sign in".to_owned(),
+        scopes: Vec::new(),
+        username_claim: "preferred_username".to_owned(),
+        groups_claim: "groups".to_owned(),
+        login_max_age_hours: 24,
+    }
+}
+
+#[tokio::test]
+async fn a_client_needs_a_secure_issuer_and_an_origin_that_can_be_one() {
+    let public_url = PublicUrl::parse("http://localhost:8000");
+    for issuer in [
+        "http://id.example.com",
+        "not a url",
+        "https://user:pass@id.example.com",
+        "file:///etc/passwd",
+    ] {
+        assert!(
+            matches!(
+                OidcClient::new(direct_settings(issuer), &public_url),
+                Err(ProviderError::Config)
+            ),
+            "{issuer}"
+        );
+    }
+    let path_url = PublicUrl::parse("https://flake.example.com/path");
+    assert!(matches!(
+        OidcClient::new(direct_settings("https://id.example.com"), &path_url),
+        Err(ProviderError::Config)
+    ));
 }
 
 #[tokio::test]
@@ -612,6 +650,13 @@ async fn a_token_endpoint_that_only_accepts_post_and_one_that_is_down_are_handle
     login_at(&client_for(&provider), &provider, instant(), None)
         .await
         .expect("post-only client authentication succeeds");
+
+    provider.update(|config| {
+        config.token_auth_methods = Some(vec!["client_secret_basic".to_owned()]);
+    });
+    login_at(&client_for(&provider), &provider, instant(), None)
+        .await
+        .expect("basic-only client authentication succeeds");
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
     let port = listener.local_addr().expect("the address").port();

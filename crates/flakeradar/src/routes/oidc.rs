@@ -98,10 +98,7 @@ fn login_error(state: &AppState, code: &str) -> Response {
 fn refused_login(state: &AppState, return_to: &str, session_cookie: &str) -> Response {
     let origin = state.settings().public_url.origin().unwrap_or_default();
     let target = safe_return_target(return_to, &origin);
-    let mut response = (StatusCode::SEE_OTHER, [(LOCATION, "/")]).into_response();
-    if let Ok(location) = HeaderValue::from_str(&target) {
-        let _ = response.headers_mut().insert(LOCATION, location);
-    }
+    let mut response = (StatusCode::SEE_OTHER, [(LOCATION, target)]).into_response();
     append_cookie(&mut response, session_cookie);
     append_cookie(&mut response, &binding_cookie(state, "", 0));
     let _ = response
@@ -412,9 +409,26 @@ pub(crate) fn safe_return_target(raw: &str, origin: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_return_target;
+    use axum::body::Body;
+    use axum::http::header::SET_COOKIE;
+    use axum::response::Response;
+
+    use super::{append_cookie, safe_return_target};
 
     const ORIGIN: &str = "http://localhost:8000";
+
+    #[test]
+    fn a_cookie_value_with_a_control_character_is_not_attached() {
+        let mut response = Response::new(Body::empty());
+        append_cookie(&mut response, "flakeradar_oidc=ok");
+        append_cookie(&mut response, "flakeradar_oidc=bad\nvalue");
+        let cookies: Vec<_> = response.headers().get_all(SET_COOKIE).iter().collect();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(
+            cookies.first().and_then(|value| value.to_str().ok()),
+            Some("flakeradar_oidc=ok")
+        );
+    }
 
     #[test]
     fn keeps_same_origin_paths_with_their_query() {
