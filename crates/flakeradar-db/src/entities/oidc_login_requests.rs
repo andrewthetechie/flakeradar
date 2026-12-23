@@ -11,7 +11,9 @@ pub struct Model {
     pub state_hash: String,
     pub browser_hash: String,
     pub nonce: String,
+    #[sea_orm(column_type = "Text")]
     pub pkce_verifier: String,
+    #[sea_orm(column_type = "Text")]
     pub return_to: String,
     pub link_id: Option<i64>,
     pub created_at: DateTimeWithTimeZone,

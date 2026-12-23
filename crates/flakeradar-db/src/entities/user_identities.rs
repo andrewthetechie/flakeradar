@@ -7,7 +7,9 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub user_id: i64,
+    #[sea_orm(column_type = "Text", unique_key = "uq_user_identities_issuer_subject")]
     pub issuer: String,
+    #[sea_orm(column_type = "Text", unique_key = "uq_user_identities_issuer_subject")]
     pub subject: String,
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub groups: Option<Json>,

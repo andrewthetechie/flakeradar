@@ -26,10 +26,6 @@ pub struct Model {
 pub enum Relation {
     #[sea_orm(has_many = "super::login_tickets::Entity")]
     LoginTickets,
-    #[sea_orm(has_one = "super::user_identities::Entity")]
-    UserIdentities,
-    #[sea_orm(has_many = "super::user_login_links::Entity")]
-    UserLoginLinks,
     #[sea_orm(has_many = "super::oauth_grants::Entity")]
     OauthGrants,
     #[sea_orm(has_many = "super::recovery_codes::Entity")]
@@ -38,6 +34,10 @@ pub enum Relation {
     Sessions,
     #[sea_orm(has_many = "super::totp_failures::Entity")]
     TotpFailures,
+    #[sea_orm(has_one = "super::user_identities::Entity")]
+    UserIdentities,
+    #[sea_orm(has_many = "super::user_login_links::Entity")]
+    UserLoginLinks,
     #[sea_orm(has_many = "super::user_repos::Entity")]
     UserRepos,
     #[sea_orm(has_one = "super::user_totp::Entity")]
@@ -47,18 +47,6 @@ pub enum Relation {
 impl Related<super::login_tickets::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::LoginTickets.def()
-    }
-}
-
-impl Related<super::user_identities::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::UserIdentities.def()
-    }
-}
-
-impl Related<super::user_login_links::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::UserLoginLinks.def()
     }
 }
 
@@ -83,6 +71,18 @@ impl Related<super::sessions::Entity> for Entity {
 impl Related<super::totp_failures::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::TotpFailures.def()
+    }
+}
+
+impl Related<super::user_identities::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserIdentities.def()
+    }
+}
+
+impl Related<super::user_login_links::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserLoginLinks.def()
     }
 }
 
