@@ -11,8 +11,10 @@ use chrono::{DateTime, FixedOffset};
 use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient, ProviderError};
 use flakeradar::settings::{OidcSettings, PublicUrl, Secret};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
+use flakeradar_db::clock::SharedClock;
 use flakeradar_test_support::{
-    MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, MockTokenAlgorithm, settings,
+    CapturedLog, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, MockTokenAlgorithm,
+    SteppedClock, settings,
 };
 
 fn instant() -> DateTime<FixedOffset> {
@@ -35,6 +37,22 @@ fn client_with(provider: &MockProvider, extra: &[(&str, &str)]) -> OidcClient {
     OidcClient::new(
         settings.oidc.clone().expect("the provider is configured"),
         &settings.public_url,
+    )
+    .expect("the provider client builds")
+}
+
+fn client_with_clock(provider: &MockProvider, clock: SharedClock) -> OidcClient {
+    let pairs = vec![
+        ("FLAKERADAR_PUBLIC_URL", "http://localhost:8000"),
+        ("FLAKERADAR_OIDC_ISSUER", provider.issuer()),
+        ("FLAKERADAR_OIDC_CLIENT_ID", MOCK_CLIENT_ID),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", MOCK_CLIENT_SECRET),
+    ];
+    let settings = settings(&pairs);
+    OidcClient::with_clock(
+        settings.oidc.expect("the provider is configured"),
+        &settings.public_url,
+        clock,
     )
     .expect("the provider client builds")
 }
@@ -553,6 +571,51 @@ async fn a_matching_azp_claim_is_accepted() {
     login_at(&client, &provider, instant(), None)
         .await
         .expect("a matching azp succeeds");
+}
+
+#[tokio::test]
+async fn provider_metadata_and_keys_refresh_after_an_hour_and_fall_back_for_a_day() {
+    let provider = MockProvider::start().await;
+    let clock = SteppedClock::new(instant());
+    let client = client_with_clock(&provider, std::sync::Arc::new(clock.clone()));
+    client.start().await.expect("the first login starts");
+    assert_eq!(provider.discovery_requests(), 1);
+    assert_eq!(provider.jwks_requests(), 1);
+
+    clock.advance(chrono::Duration::minutes(59));
+    client.start().await.expect("a fresh cache is reused");
+    assert_eq!(provider.discovery_requests(), 1);
+    assert_eq!(provider.jwks_requests(), 1);
+
+    clock.advance(chrono::Duration::minutes(2));
+    client
+        .start()
+        .await
+        .expect("the metadata refresh starts the login");
+    assert_eq!(provider.discovery_requests(), 2);
+    assert_eq!(provider.jwks_requests(), 2);
+
+    provider.update(|config| {
+        config.metadata_bad_json = true;
+    });
+    clock.advance(chrono::Duration::minutes(61));
+    let (started, logged) = CapturedLog::during_call(client.start()).await;
+    started.expect("the stale cache serves the login");
+    assert_eq!(provider.discovery_requests(), 3);
+    assert_eq!(provider.jwks_requests(), 2);
+    assert!(
+        logged.contains("could not refresh the identity provider metadata and keys"),
+        "{logged}"
+    );
+
+    clock.advance(chrono::Duration::hours(24));
+    let error = client
+        .start()
+        .await
+        .expect_err("the cache stops answering after a day");
+    assert!(matches!(error, ProviderError::Metadata), "{error:?}");
+    assert_eq!(provider.discovery_requests(), 4);
+    assert_eq!(provider.jwks_requests(), 2);
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use base64::Engine as _;
@@ -15,6 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, FixedOffset, Utc};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_db::auth::random_secret;
+use flakeradar_db::clock::{SharedClock, SystemClock};
 use openidconnect::core::{
     CoreClient, CoreClientAuthMethod, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet,
     CoreJwsSigningAlgorithm, CoreProviderMetadata,
@@ -46,6 +48,10 @@ const TOKEN_MAX_BYTES: usize = 1024 * 1024;
 const USERINFO_MAX_BYTES: usize = 256 * 1024;
 /// The least time between two JWKS fetches.
 const JWKS_REFRESH_SECONDS: i64 = 60;
+/// How long cached provider metadata and keys stay fresh, in seconds.
+const METADATA_MAX_AGE_SECONDS: i64 = 60 * 60;
+/// How long cached provider metadata and keys may serve a fallback, in seconds.
+const METADATA_STALE_MAX_SECONDS: i64 = 24 * 60 * 60;
 
 /// Why a provider login or one of its steps failed.
 #[derive(Debug, thiserror::Error)]
@@ -263,6 +269,14 @@ struct CachedProvider {
     jwks: CoreJsonWebKeySet,
     iss_parameter_supported: bool,
     generation: u64,
+    fetched_at: DateTime<FixedOffset>,
+}
+
+/// One fresh discovery document and its keys, before caching.
+struct FetchedProvider {
+    metadata: CoreProviderMetadata,
+    jwks: CoreJsonWebKeySet,
+    iss_parameter_supported: bool,
 }
 
 struct Cache {
@@ -276,6 +290,7 @@ pub struct OidcClient {
     settings: OidcSettings,
     redirect_uri: String,
     allow_http_loopback: bool,
+    clock: StdMutex<SharedClock>,
     client: reqwest::Client,
     transport: HttpTransport,
     cache: Mutex<Cache>,
@@ -357,6 +372,21 @@ impl OidcClient {
     /// URL cannot be used, and [`ProviderError::Url`] when the HTTP client
     /// cannot be built.
     pub fn new(settings: OidcSettings, public_url: &PublicUrl) -> Result<Self, ProviderError> {
+        Self::with_clock(settings, public_url, Arc::new(SystemClock))
+    }
+
+    /// Builds a client whose cache ages read `clock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::Config`] when the public origin or a provider
+    /// URL cannot be used, and [`ProviderError::Url`] when the HTTP client
+    /// cannot be built.
+    pub fn with_clock(
+        settings: OidcSettings,
+        public_url: &PublicUrl,
+        clock: SharedClock,
+    ) -> Result<Self, ProviderError> {
         if !provider_url_is_secure(&settings.issuer, true) || public_url.issuer().is_none() {
             return Err(ProviderError::Config);
         }
@@ -378,6 +408,7 @@ impl OidcClient {
             settings,
             redirect_uri,
             allow_http_loopback,
+            clock: StdMutex::new(clock),
             client,
             transport,
             cache: Mutex::new(Cache {
@@ -386,6 +417,18 @@ impl OidcClient {
                 next_generation: 0,
             }),
         })
+    }
+
+    /// Replaces the clock that ages the cached provider metadata and keys.
+    pub(crate) fn set_clock(&self, clock: SharedClock) {
+        *self.clock.lock().unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    fn now(&self) -> DateTime<FixedOffset> {
+        self.clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .now()
     }
 
     /// Starts a provider login with fresh state, nonce and PKCE verifier.
@@ -568,10 +611,44 @@ impl OidcClient {
     }
 
     async fn provider(&self) -> Result<CachedProvider, ProviderError> {
+        let now = self.now();
         let mut cache = self.cache.lock().await;
-        if let Some(provider) = &cache.provider {
+        if let Some(provider) = &cache.provider
+            && now - provider.fetched_at <= chrono::Duration::seconds(METADATA_MAX_AGE_SECONDS)
+        {
             return Ok(provider.clone());
         }
+        let fetched = match self.fetch_provider().await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                if let Some(provider) = &cache.provider
+                    && now - provider.fetched_at
+                        <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
+                {
+                    tracing::warn!(
+                        name: "oidc.provider.refresh_failed",
+                        error = %error,
+                        "could not refresh the identity provider metadata and keys; using the cached copy",
+                    );
+                    return Ok(provider.clone());
+                }
+                return Err(error);
+            }
+        };
+        cache.next_generation += 1;
+        let metadata = fetched.metadata.set_jwks(fetched.jwks.clone());
+        let provider = CachedProvider {
+            metadata,
+            jwks: fetched.jwks,
+            iss_parameter_supported: fetched.iss_parameter_supported,
+            generation: cache.next_generation,
+            fetched_at: now,
+        };
+        cache.provider = Some(provider.clone());
+        Ok(provider)
+    }
+
+    async fn fetch_provider(&self) -> Result<FetchedProvider, ProviderError> {
         let discovery_url = format!(
             "{}/.well-known/openid-configuration",
             self.settings.issuer.trim_end_matches('/')
@@ -597,20 +674,15 @@ impl OidcClient {
         }
         metadata_endpoints_are_secure(&metadata, self.allow_http_loopback)?;
         let jwks = self.fetch_jwks(metadata.jwks_uri().as_str()).await?;
-        let metadata = metadata.set_jwks(jwks.clone());
         let iss_parameter_supported = value
             .get("authorization_response_iss_parameter_supported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        cache.next_generation += 1;
-        let provider = CachedProvider {
+        Ok(FetchedProvider {
             metadata,
             jwks,
             iss_parameter_supported,
-            generation: cache.next_generation,
-        };
-        cache.provider = Some(provider.clone());
-        Ok(provider)
+        })
     }
 
     async fn refresh_jwks(
@@ -640,6 +712,7 @@ impl OidcClient {
             jwks,
             iss_parameter_supported: current.iss_parameter_supported,
             generation: cache.next_generation,
+            fetched_at: current.fetched_at,
         };
         cache.provider = Some(refreshed.clone());
         Ok(refreshed)
@@ -999,17 +1072,21 @@ mod tests {
         }))
         .expect("the metadata parses");
         let jwks = CoreJsonWebKeySet::new(Vec::new());
+        let fetched_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00")
+            .expect("a fixed instant");
         let current = CachedProvider {
             metadata: metadata.clone().set_jwks(jwks.clone()),
             jwks: jwks.clone(),
             iss_parameter_supported: false,
             generation: 1,
+            fetched_at,
         };
         let cached = CachedProvider {
             metadata: metadata.set_jwks(jwks.clone()),
             jwks,
             iss_parameter_supported: false,
             generation: 2,
+            fetched_at,
         };
         let settings = OidcSettings {
             issuer: "https://id.example.com".to_owned(),
