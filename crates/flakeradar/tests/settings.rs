@@ -101,3 +101,12 @@ fn a_public_url_without_an_http_origin_stops_the_start() {
         let _ = read(&[("FLAKERADAR_PUBLIC_URL", url)]).expect("usable or unset");
     }
 }
+
+#[test]
+fn a_trusted_proxy_with_a_leading_zero_octet_is_refused() {
+    // A leading zero reads as octal to some tools, so the address is ambiguous.
+    for entry in ["010.0.0.0/8", "10.0.0.01/32", "010.0.0.1"] {
+        let error = read(&[("FLAKERADAR_TRUSTED_PROXIES", entry)]).expect_err(entry);
+        assert!(matches!(error, SettingsError::OutOfRange { .. }), "{entry}");
+    }
+}
