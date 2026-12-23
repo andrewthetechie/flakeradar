@@ -3055,6 +3055,15 @@
         ],
         "type": "object"
       },
+      "TrackerCredentialState": {
+        "description": "Whether a Tracker's stored credential can be read with the server's keys.",
+        "enum": [
+          "none",
+          "ready",
+          "unreadable"
+        ],
+        "type": "string"
+      },
       "TrackerKind": {
         "description": "The type of system a Tracker connects to.",
         "enum": [
@@ -3093,6 +3102,15 @@
           "address": {
             "description": "The configured server address.",
             "type": "string"
+          },
+          "assigned_repos": {
+            "description": "How many Repos name this Tracker.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "credential_state": {
+            "$ref": "#/components/schemas/TrackerCredentialState",
+            "description": "Whether the stored credential is absent, ready or unreadable."
           },
           "declined_label": {
             "description": "The label that means a declined issue on kinds without a close reason.",
@@ -3173,7 +3191,9 @@
           "enabled",
           "is_default",
           "has_credential",
-          "link_count"
+          "link_count",
+          "assigned_repos",
+          "credential_state"
         ],
         "type": "object"
       },

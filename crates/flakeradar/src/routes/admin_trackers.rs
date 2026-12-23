@@ -9,13 +9,13 @@ use axum::routing::{get, post, put};
 use chrono::Utc;
 use flakeradar_core::auth::AuditOutcome;
 use flakeradar_core::dto::{
-    LocSegment, TrackerCreateIn, TrackerCredentialIn, TrackerListOut, TrackerOut, TrackerPatchIn,
-    TrackerTestOut, ValidationIssue,
+    LocSegment, TrackerCreateIn, TrackerCredentialIn, TrackerCredentialState, TrackerListOut,
+    TrackerOut, TrackerPatchIn, TrackerTestOut, ValidationIssue,
 };
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::trackers::{
-    self, NewTracker, TrackerCounts, TrackerError, TrackerPatch, TrackerRow,
+    self, NewTracker, SealedCredential, TrackerCounts, TrackerError, TrackerPatch, TrackerRow,
 };
 use sea_orm::TransactionTrait as _;
 use serde::Deserialize;
@@ -25,6 +25,7 @@ use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, RouteError, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, FromJsonObject, Validate};
+use crate::totp_key::TotpKeys;
 use crate::trackers::credential::{self, TrackerToken};
 use crate::trackers::http::validate_address;
 use crate::trackers::registry::{self, TrackerState};
@@ -198,7 +199,25 @@ fn require_key(state: &AppState) -> RouteResult<&crate::totp_key::TotpKey> {
     })
 }
 
-fn tracker_out(row: TrackerRow, counts: TrackerCounts) -> TrackerOut {
+fn credential_state(
+    keys: &TotpKeys,
+    id: i32,
+    sealed: Option<&SealedCredential>,
+) -> TrackerCredentialState {
+    let Some(sealed) = sealed else {
+        return TrackerCredentialState::None;
+    };
+    match credential::open(keys, id, sealed) {
+        Some(token) if !token.expose().is_empty() => TrackerCredentialState::Ready,
+        _ => TrackerCredentialState::Unreadable,
+    }
+}
+
+fn tracker_out(
+    row: TrackerRow,
+    counts: TrackerCounts,
+    credential_state: TrackerCredentialState,
+) -> TrackerOut {
     TrackerOut {
         id: row.id,
         name: row.name,
@@ -211,6 +230,8 @@ fn tracker_out(row: TrackerRow, counts: TrackerCounts) -> TrackerOut {
         is_default: row.is_default,
         has_credential: counts.has_credential,
         link_count: counts.live_links,
+        assigned_repos: counts.assigned_repos,
+        credential_state,
         last_success_at: row.last_success_at,
         last_error_at: row.last_error_at,
         last_error: row.last_error,
@@ -228,7 +249,9 @@ async fn load_out(state: &AppState, id: i32) -> RouteResult<TrackerOut> {
     let counts = trackers::tracker_counts(state.pool(), id)
         .await?
         .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
-    Ok(tracker_out(row, counts))
+    let sealed = trackers::tracker_credential(state.pool(), id).await?;
+    let state_name = credential_state(&state.settings().totp_keys, id, sealed.as_ref());
+    Ok(tracker_out(row, counts, state_name))
 }
 
 async fn admin(
@@ -253,11 +276,15 @@ pub async fn list_trackers(
     auth: Auth,
 ) -> RouteResult<Json<TrackerListOut>> {
     admin(&state, &auth, "tracker.read", None).await?;
-    let found = trackers::list_trackers_with_counts(state.pool()).await?;
+    let found = trackers::list_trackers_for_admin(state.pool()).await?;
     let total = i64::try_from(found.len()).unwrap_or(i64::MAX);
+    let keys = &state.settings().totp_keys;
     let items = found
         .into_iter()
-        .map(|(row, counts)| tracker_out(row, counts))
+        .map(|(row, counts, sealed)| {
+            let state_name = credential_state(keys, row.id, sealed.as_ref());
+            tracker_out(row, counts, state_name)
+        })
         .collect();
     Ok(Json(TrackerListOut { items, total }))
 }
@@ -458,12 +485,9 @@ pub async fn update_tracker(
         },
     )
     .await?;
-    let updated_counts = trackers::tracker_counts(&tx, id)
-        .await?
-        .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
-    let out = tracker_out(updated.row, updated_counts);
+    let _ = updated.row;
     tx.commit().await?;
-    Ok(Json(out))
+    Ok(Json(load_out(&state, id).await?))
 }
 
 /// Replaces one Tracker's credential in place.
@@ -551,12 +575,9 @@ async fn set_enabled_route(
         },
     )
     .await?;
-    let counts = trackers::tracker_counts(&tx, id)
-        .await?
-        .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
-    let out = tracker_out(row, counts);
+    let _ = row;
     tx.commit().await?;
-    Ok(Json(out))
+    Ok(Json(load_out(state, id).await?))
 }
 
 /// Disables one Tracker.

@@ -21,6 +21,18 @@ const fn default_enabled() -> bool {
     true
 }
 
+/// Whether a Tracker's stored credential can be read with the server's keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackerCredentialState {
+    /// No credential is stored.
+    None,
+    /// A credential is stored and opens with a configured key.
+    Ready,
+    /// A credential is stored and cannot be opened with the configured keys.
+    Unreadable,
+}
+
 /// One Tracker as the admin API serves it, without its credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TrackerOut {
@@ -46,6 +58,10 @@ pub struct TrackerOut {
     pub has_credential: bool,
     /// How many live Issue links the Tracker holds.
     pub link_count: i64,
+    /// How many Repos name this Tracker.
+    pub assigned_repos: i64,
+    /// Whether the stored credential is absent, ready or unreadable.
+    pub credential_state: TrackerCredentialState,
     /// When the Tracker last had an accepted call.
     #[serde(with = "optional_timestamp")]
     pub last_success_at: Option<DateTime<Utc>>,

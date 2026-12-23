@@ -125,7 +125,9 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
     assert_eq!(created["name"], json!("Docs"));
     assert_eq!(created["address"], json!("https://github.com"));
     assert_eq!(created["has_credential"], json!(true));
+    assert_eq!(created["credential_state"], json!("ready"));
     assert_eq!(created["link_count"], json!(0));
+    assert_eq!(created["assigned_repos"], json!(0));
     assert!(!created.to_string().contains("ghs_secret_token"));
 
     let duplicate = send_json(
@@ -202,6 +204,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
         path_changed.text()
     );
     assert_eq!(path_changed.json()["has_credential"], json!(false));
+    assert_eq!(path_changed.json()["credential_state"], json!("none"));
 
     let credential = send_json(
         &app,
@@ -212,6 +215,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
     .await;
     assert_eq!(credential.status, StatusCode::OK, "{}", credential.text());
     assert_eq!(credential.json()["has_credential"], json!(true));
+    assert_eq!(credential.json()["credential_state"], json!("ready"));
     assert!(!credential.text().contains("ghs_secret_token_two"));
     let sealed = trackers::tracker_credential(db.connection(), id)
         .await
@@ -731,6 +735,8 @@ async fn repo_assignment_routes_list_and_store_choices() {
     assert_eq!(body["effective_destination"], json!("acme/custom"));
     let actions = audit_actions(&db).await;
     assert!(actions.iter().any(|action| action == "repo.assign"));
+    let trackers_list = send_json(&app, Method::GET, "/api/admin/trackers", None).await;
+    assert_eq!(trackers_list.json()["items"][0]["assigned_repos"], json!(1));
 
     for (uri, payload, status) in [
         (

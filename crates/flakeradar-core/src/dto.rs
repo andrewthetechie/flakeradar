@@ -42,7 +42,8 @@ pub use request::{
 #[doc(inline)]
 pub use trackers::{
     RepoAssignmentIn, RepoAssignmentListOut, RepoAssignmentOut, TrackerCreateIn,
-    TrackerCredentialIn, TrackerListOut, TrackerOut, TrackerPatchIn, TrackerTestOut,
+    TrackerCredentialIn, TrackerCredentialState, TrackerListOut, TrackerOut, TrackerPatchIn,
+    TrackerTestOut,
 };
 #[doc(inline)]
 pub use wire::{lax_bool, lax_int, optional_timestamp, timestamp};

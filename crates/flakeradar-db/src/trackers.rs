@@ -344,6 +344,56 @@ pub async fn list_trackers_with_counts(
     Ok(found)
 }
 
+/// Every Tracker with its counts and sealed credential, ordered by id.
+///
+/// The admin list reads this once instead of one credential statement per
+/// Tracker.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails, or
+/// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+pub async fn list_trackers_for_admin(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<(TrackerRow, TrackerCounts, Option<SealedCredential>)>, DbError> {
+    let sql = "SELECT id AS tracker_id, name AS tracker_name, kind AS tracker_kind, \
+        address AS tracker_address, issue_label AS tracker_issue_label, \
+        declined_label AS tracker_declined_label, \
+        default_destination AS tracker_default_destination, enabled AS tracker_enabled, \
+        is_default AS tracker_is_default, last_success_at AS tracker_last_success_at, \
+        last_error_at AS tracker_last_error_at, last_error AS tracker_last_error, \
+        (SELECT count(*) FROM issue_links il \
+          WHERE il.tracker_id = trackers.id AND il.state <> 'closed') AS live_links, \
+        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos, \
+        credential_key_id IS NOT NULL AS has_credential, \
+        credential_key_id, credential_nonce, credential_ciphertext \
+        FROM trackers ORDER BY id";
+    let mut found = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        let Some(tracker) = tracker_row_from(&row, "tracker_")? else {
+            continue;
+        };
+        let counts = TrackerCounts {
+            live_links: get(&row, "live_links")?,
+            assigned_repos: get(&row, "assigned_repos")?,
+            has_credential: get(&row, "has_credential")?,
+        };
+        let key_id: Option<String> = get(&row, "credential_key_id")?;
+        let nonce: Option<Vec<u8>> = get(&row, "credential_nonce")?;
+        let ciphertext: Option<Vec<u8>> = get(&row, "credential_ciphertext")?;
+        let credential = match (key_id, nonce, ciphertext) {
+            (Some(key_id), Some(nonce), Some(ciphertext)) => Some(SealedCredential {
+                key_id,
+                nonce,
+                ciphertext,
+            }),
+            _ => None,
+        };
+        found.push((tracker, counts, credential));
+    }
+    Ok(found)
+}
+
 /// Every Tracker with its sealed credential, ordered by id.
 ///
 /// The registry reads this once per batch instead of one credential statement
