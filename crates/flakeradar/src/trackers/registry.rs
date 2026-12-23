@@ -25,6 +25,8 @@ pub enum TrackerState {
     UnreadableCredential,
     /// This version has no adapter for the Tracker's kind.
     UnsupportedKind,
+    /// The Tracker is disabled, so no client is built for it.
+    Disabled,
 }
 
 /// One Tracker row and its client, when ready.
@@ -63,21 +65,32 @@ pub fn build(
     keys: &TotpKeys,
     http: &Http,
 ) -> LoadedTracker {
+    if !row.enabled {
+        return LoadedTracker {
+            tracker: row,
+            client: None,
+            state: TrackerState::Disabled,
+        };
+    }
     let state = match row.kind {
         flakeradar_core::tracker::TrackerKind::GitHub => match credential {
             None => TrackerState::NoCredential,
             Some(sealed) => match open(keys, row.id, &sealed) {
                 Some(token) => {
                     let token_secret = token.to_secret();
-                    match GithubTracker::new(row.clone(), token_secret, http.clone()) {
-                        Ok(client) => {
-                            return LoadedTracker {
-                                tracker: row,
-                                client: Some(Arc::new(client)),
-                                state: TrackerState::Ready,
-                            };
+                    if token_secret.expose().is_empty() {
+                        TrackerState::NoCredential
+                    } else {
+                        match GithubTracker::new(row.clone(), token_secret, http.clone()) {
+                            Ok(client) => {
+                                return LoadedTracker {
+                                    tracker: row,
+                                    client: Some(Arc::new(client)),
+                                    state: TrackerState::Ready,
+                                };
+                            }
+                            Err(_) => TrackerState::UnreadableCredential,
                         }
-                        Err(_) => TrackerState::UnreadableCredential,
                     }
                 }
                 None => TrackerState::UnreadableCredential,

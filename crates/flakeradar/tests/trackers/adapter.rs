@@ -64,6 +64,27 @@ async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() 
         .is_default(false)
         .create(&db)
         .await;
+    let empty_row = make_tracker()
+        .name("Empty")
+        .is_default(false)
+        .credential("")
+        .create(&db)
+        .await;
+    let off_row = make_tracker()
+        .name("Off")
+        .is_default(false)
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    flakeradar_db::trackers::set_tracker_enabled(
+        db.connection(),
+        off_row.id,
+        false,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("disables")
+    .expect("exists");
     let http = Http::new().expect("http");
     let loaded = registry::load(db.connection(), &keys(), &http)
         .await
@@ -76,12 +97,17 @@ async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() 
     };
     assert_eq!(state(ready_row.id), Some(TrackerState::Ready));
     assert_eq!(state(none_row.id), Some(TrackerState::NoCredential));
-    assert!(
-        loaded
-            .iter()
-            .find(|item| item.tracker.id == none_row.id)
-            .is_some_and(|item| item.ready().is_none())
-    );
+    assert_eq!(state(empty_row.id), Some(TrackerState::NoCredential));
+    assert_eq!(state(off_row.id), Some(TrackerState::Disabled));
+    for id in [none_row.id, empty_row.id, off_row.id] {
+        assert!(
+            loaded
+                .iter()
+                .find(|item| item.tracker.id == id)
+                .is_some_and(|item| item.ready().is_none()),
+            "a non-ready Tracker builds no client"
+        );
+    }
     let unreadable = registry::load_one(db.connection(), &other_keys(), &http, ready_row.id)
         .await
         .expect("the registry answers")
