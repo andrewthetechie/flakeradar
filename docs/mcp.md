@@ -24,7 +24,8 @@ server.
 
 An MCP client signs in as a FlakeRadar user. You copy no token. Give the client
 the `/mcp/` URL. When your browser opens, log in to FlakeRadar and approve the
-client. The client then holds short-lived tokens.
+client. A federated User signs in through the identity provider on the same
+login page. The client then holds short-lived tokens.
 
 `Approve` and `Deny` stay disabled until the page has had focus for one second.
 The page must also see a pointer move or a key press. When the client can ask
@@ -58,6 +59,11 @@ These actions end a sign-in:
 - An admin disables or deletes the user.
 - An admin, or `flakeradar admin reset-password --clear-2fa`, resets the user's
   2FA.
+- A federated user reaches the provider-login age
+  (`FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS`, default 24 hours, from 1 to 168). MCP
+  requests stop until the user signs in through the provider again. A refresh
+  answers `400` with `invalid_grant` and `Sign in through the identity provider
+  again`. The connected client works again after that sign-in.
 
 A client must also sign in again after 30 days without use, or after
 `FLAKERADAR_PUBLIC_URL` changes.

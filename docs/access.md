@@ -139,13 +139,15 @@ docker run --rm -it \
 
 Each command prompts for the new password twice, or reads one line from standard input. The password must follow the password policy.
 
-`admin reset-password` sets the new password and ends all sessions of that User. It does not force another password change. With `--clear-2fa`, it also deletes the authenticator secret and recovery codes, and clears the block from wrong authenticator codes. The User can enroll 2FA again at `/account`.
+`admin reset-password` sets the new password and ends all sessions of that User. It does not force another password change. With `--clear-2fa`, it also deletes the authenticator secret and recovery codes, and clears the block from wrong authenticator codes. The User can enroll 2FA again at `/account`. For a federated User, `admin reset-password` converts the User to a local User and deletes the provider identity. It also ends MCP connections. The User keeps the same User id, Access level, and Scope.
 
 The CLI has no sign-in. Any person with the binary or image, the database URL, and network access to the database can create admins and reset passwords and 2FA. Restrict access to the server, the database, and the database credentials. An admin can also reset a password or 2FA on `/admin/users` while signed in.
 
 ## Identity provider login
 
 An operator can connect one OIDC identity provider with the `FLAKERADAR_OIDC_*` settings. The login page then shows the provider button above the password form. Password login stays available below it, and no setting turns it off.
+
+![The login page with the identity provider button](images/login.png)
 
 A User is either a local User or a federated User. A local User signs in with a FlakeRadar password. A federated User signs in only through the identity provider and has no FlakeRadar password, 2FA or recovery codes. FlakeRadar trusts the provider for the second factor.
 
@@ -159,7 +161,7 @@ To create a federated User, create the User without a password on `/admin/users`
 
 The page reads the secret from the fragment and clears it from the address bar. A browser does not send the fragment to the server. So the secret does not appear in server or proxy access logs, the `Referer` header or the provider URL. The browser history of the first visit can still hold it.
 
-Whoever uses the link can become that User. Cancel the link when you are not sure who has it.
+Whoever uses the link can become that User. Cancel the link when you are not sure who has it. If a link leaks, follow [A sign-in link leaked](runbooks/leaked-link.md).
 
 An unused link also ends at these changes:
 
@@ -169,7 +171,7 @@ An unused link also ends at these changes:
 - An admin resets 2FA, or the User turns 2FA on or off.
 - An admin changes the User's Access level or Scope.
 
-After one of these changes, the admin page says that FlakeRadar cancelled the link.
+The server records `link.cancel` in the Audit log with the cause. The Users page shows a notice when an admin change ends an existing link. A disable, a password set, a 2FA reset, or an Access level or Scope change shows the notice.
 
 A local User keeps the password until the link is used. The conversion then deletes the password, 2FA and recovery codes, and ends earlier sessions and MCP connections. The User keeps the same User id, Access level and Scope.
 
@@ -179,17 +181,28 @@ Logout ends only the FlakeRadar session. The provider session may stay open, so 
 
 Only an admin User session can open `/admin/users`. The page has tabs `Users`, `API tokens`, `Repos`, and `Audit log`.
 
+![The Users page with a local User and a federated User](images/admin-users.png)
+
 ### Create a User
 
 1. Open `/admin/users` and click `Create user`.
-2. Enter `Username` and `Initial password`. Leave `Initial password` empty to create a federated User who waits for a link. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
+2. Enter `Username` and choose `Login method`: `Local User` or `Federated User`. A local User needs `Initial password`. A federated User signs in only through the identity provider and needs no password. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
 3. Choose `Access level`: `read`, `write`, or `admin`.
 4. Select `All repos`, or add each Repo as `owner/name`. A new User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
 5. Click `Save`.
 
 A Repo in a Scope may have no data yet. The Scope covers it when its first Report arrives.
 
-A User created in the web UI must set a new password after the first sign-in. The page `Choose your own password` replaces every other page until the User changes the password. API routes outside `/api/auth/`, `/api/account/password`, and the health checks answer `403` with `code: "password_change_required"`.
+A local User created in the web UI must set a new password after the first sign-in. The page `Choose your own password` replaces every other page until the User changes the password. API routes outside `/api/auth/`, `/api/account/password`, and the health checks answer `403` with `code: "password_change_required"`.
+
+### Send a link
+
+The Users table shows the `Login method`, the last provider login, the provider groups, and the expiry of a live link for each User.
+
+1. Find the User on `/admin/users` and click `Send link`. When an unused link exists, click `Replace link` instead. FlakeRadar shows the link button when the operator configured an identity provider.
+2. Click `Create link` in the dialog. For a local User, the dialog warns that using the link converts the User to a federated User. The conversion ends the password, 2FA, sessions, and MCP connections. If the User is the last active local admin, the dialog says the server refuses the link at use.
+3. Copy the URL from the dialog. FlakeRadar shows the URL once. The link expires after 7 days. Send it only to that User. Whoever completes the provider login with the link signs in as that User.
+4. To end an unused link, click `Cancel link` on the User row. The old URL stops working at once. A new link also replaces the old link.
 
 ### Access levels and Scope
 
@@ -213,7 +226,7 @@ Click `Enable` on a disabled User, then click `Enable` in the dialog. The User c
 
 Click `Set password`, enter a new password that follows the policy, and click `Set password`. The User must choose another password at the next sign-in. All sessions of that User end.
 
-On a federated User, setting a password converts the User to a local User. The server removes the provider identity and ends all sessions and MCP connections. The User keeps the Access level and Scope.
+On a federated User, setting a password converts the User to a local User. The server deletes the provider identity and ends all sessions and MCP connections. The User keeps the Access level and Scope.
 
 ### Reset 2FA
 
@@ -227,13 +240,15 @@ Click `Delete`, type the username, and click `Delete user`. Delete clears the si
 
 ## What a User manages alone
 
-Open `/account` from the User menu at the top right. The page has these sections:
+Open `/account` from the User menu at the top right. A local User sees these sections:
 
 - `Password`: enter the current password, the new password, and the new password again, then click `Change password`. The password follows the same policy and must differ from the current one. The change ends every other session and keeps the current session.
 - `Two-factor authentication`: see [Turn on 2FA](#turn-on-2fa). With 2FA on, the section shows `On — codes required at sign-in.` and a `Turn off 2FA` button that asks for the current password.
 - `Sessions`: each live session shows when it signed in, when it was last seen, its IP address, and its user agent. The current session has `this session`. Click `End`, then click `End session` in the dialog. Ending the current session signs you out. A session ends after 7 days without use or 30 days in total.
 - `MCP clients`: each connected client shows its name, access (`read-only` or `read + write`), when the User approved it, and when it was last used. Click `Disconnect`, then click `Disconnect` in the dialog to end its access at once. This section needs a valid `FLAKERADAR_PUBLIC_URL`. Without one it shows that MCP sign-in is unavailable. See [MCP server for agents](mcp.md) for the client setup and the approval page.
 - `Your activity`: your sign-ins, correct passwords that waited for a second factor, failed sign-ins, sign-outs, and MCP approvals and disconnects, newest first.
+
+A federated User sees `Sessions`, `MCP clients`, and `Your activity`. FlakeRadar omits `Password` and `Two-factor authentication` for a federated User.
 
 Signing out with `Log out` in the User menu ends the current session. A password change, an admin password reset, a 2FA reset, a disable, or a User delete ends other sessions as described in the [reference](access-reference.md#sessions).
 
