@@ -759,7 +759,7 @@ jobs:
           prefix-key: "cargo"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -826,6 +826,13 @@ jobs:
               - 'crates/flakeradar/tests/cli_help.rs'
               - 'crates/flakeradar/src/docs.rs'
               - 'crates/flakeradar/assets/redoc.standalone.js'
+              # The uv pin and the actions the site jobs run on. Renovate
+              # automerges a green PR, and a skipped job counts as green, so
+              # a bump of either must build the site before it merges.
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/pages.yml'
+              # The documents link to these files.
+              - 'samples/**'
 
   # Built once and handed to every matrix leg: the binary embeds `frontend/dist`,
   # and building a Vite project five times would dominate the matrix.
