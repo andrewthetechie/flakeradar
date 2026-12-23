@@ -76,7 +76,6 @@
 
 // Rust guideline compliant 2026-07-21
 
-mod bodies;
 mod client;
 mod filing;
 mod notes;
@@ -90,10 +89,16 @@ use flakeradar_db::{clock::SharedClock, processing::ProcessOutcome};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use crate::trackers::bodies;
+
 #[doc(inline)]
-pub use bodies::{
+pub use crate::trackers::bodies::{
     BODY_EXECUTIONS, BODY_RUNNERS, SAMPLE_FAILURE_MAX, fixed_comment, job_issue_body, run_hint,
     test_issue_body,
+};
+#[doc(inline)]
+pub use crate::trackers::policy::{
+    Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action,
 };
 #[doc(inline)]
 pub use client::{
@@ -103,8 +108,6 @@ pub use client::{
 pub use filing::{REOPEN_COMMENT, file_for, filing_gate};
 #[doc(inline)]
 pub use notes::note_fixed_for;
-#[doc(inline)]
-pub use policy::{Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action};
 #[doc(inline)]
 pub use sync::{CLOSE_COMMENT, close_issues_after_removal, sync_closed_issues};
 

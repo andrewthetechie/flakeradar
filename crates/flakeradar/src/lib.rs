@@ -55,6 +55,7 @@ pub mod signin;
 mod telemetry;
 pub mod totp;
 pub mod totp_key;
+pub mod trackers;
 pub mod webhook_sender;
 pub mod webhooks;
 pub mod worker;

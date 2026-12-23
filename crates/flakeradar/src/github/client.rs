@@ -244,10 +244,7 @@ impl fmt::Debug for Api {
 /// The timeout is what keeps a slow or unreachable GitHub API from holding a
 /// batch, and the user agent is what every endpoint expects to be told.
 fn github_client() -> anyhow::Result<Client> {
-    Ok(Client::builder()
-        .timeout(std::time::Duration::from_secs(TIMEOUT_SECONDS))
-        .user_agent(format!("flakeradar/{}", env!("CARGO_PKG_VERSION")))
-        .build()?)
+    crate::trackers::http::build_client()
 }
 
 impl Api {

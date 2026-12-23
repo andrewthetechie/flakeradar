@@ -408,6 +408,9 @@ async fn a_file_without_a_line_still_gets_a_permalink() {
 #[tokio::test]
 async fn a_test_with_only_passed_executions_gets_no_failure_evidence() {
     let db = TestDb::new().await.expect("a test database");
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let project = make_project()
         .repo("acme/app")
         .project("backend")

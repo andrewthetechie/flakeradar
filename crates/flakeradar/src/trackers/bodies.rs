@@ -14,6 +14,7 @@ use flakeradar_core::{
 use flakeradar_db::filing::{JobRow, RecentExecution, TestRow};
 
 use crate::settings::Settings;
+use crate::trackers::text::{code_block, fit_body, safe_code, safe_inline};
 
 /// How many recent Executions an issue body lists.
 ///
@@ -47,14 +48,29 @@ pub const BODY_RUNNERS: usize = 3;
 /// that name the cause.
 pub const SAMPLE_FAILURE_MAX: usize = 1500;
 
+/// The largest body GitHub accepts, in code points.
+///
+/// The renderer cuts an over-long body on a character boundary with any code
+/// fence closed. Raising it asks GitHub for more than it accepts; lowering it
+/// truncates real evidence early.
+pub const GITHUB_BODY_MAX_CHARS: usize = 65_536;
+
 /// The issue title a filed Test gets.
-pub(super) fn test_title(classname: &str, name: &str) -> String {
-    format!("[FlakeRadar] Flaky test: {classname}::{name}")
+pub(crate) fn test_title(classname: &str, name: &str) -> String {
+    format!(
+        "[FlakeRadar] Flaky test: {}::{}",
+        safe_inline(classname),
+        safe_inline(name)
+    )
 }
 
 /// The issue title a filed Job gets.
-pub(super) fn job_title(pipeline: &str, name: &str) -> String {
-    format!("[FlakeRadar] Flaky CI job: {pipeline} / {name}")
+pub(crate) fn job_title(pipeline: &str, name: &str) -> String {
+    format!(
+        "[FlakeRadar] Flaky CI job: {} / {}",
+        safe_inline(pipeline),
+        safe_inline(name)
+    )
 }
 
 /// The best re-run command for a Test, inferred from its file's extension.
@@ -102,7 +118,7 @@ pub fn fixed_comment(
 ) -> String {
     let where_clause = default_branch
         .filter(|branch| !branch.is_empty())
-        .map_or_default(|branch| format!(" on `{branch}`"));
+        .map_or_default(|branch| format!(" on `{}`", safe_code(branch)));
     let body = format!(
         "FlakeRadar: {clean_streak} passing runs{where_clause} since the last failure \
          (score now {score:.2}). The fix appears to hold."
@@ -238,9 +254,7 @@ impl Body {
 
     /// A fenced code block holding `text`.
     fn code(&mut self, text: &str) {
-        self.line("```");
-        self.line(text);
-        self.line("```");
+        self.lines.push(code_block(text));
     }
 
     /// The executions section: its heading, its columns and its rows.
@@ -251,9 +265,9 @@ impl Body {
         self.lines.extend(rows);
     }
 
-    /// The body as GitHub receives it.
+    /// The body as GitHub receives it, shortened to its limit with fences closed.
     fn render(self) -> String {
-        self.lines.join("\n")
+        fit_body(&self.lines.join("\n"), GITHUB_BODY_MAX_CHARS)
     }
 }
 
@@ -269,10 +283,15 @@ pub fn test_issue_body(
 ) -> String {
     let mut body = Body::new(format!(
         "FlakeRadar detected a flaky test: `{}::{}`",
-        test.classname, test.name
+        safe_code(&test.classname),
+        safe_code(&test.name)
     ));
     body.blank();
-    body.bullet(format!("**Repo / project:** `{repo}` / `{project}`"));
+    body.bullet(format!(
+        "**Repo / project:** `{}` / `{}`",
+        safe_code(repo),
+        safe_code(project)
+    ));
     let path = test.file.as_ref().map(|file| repo_path(root, file));
     body.bullet(format!(
         "**Location:** {}",
@@ -280,7 +299,10 @@ pub fn test_issue_body(
     ));
     let failing = newest_failure(recent);
     if let Some(permalink) = permalink(test, repo, root, failing.as_ref()) {
-        body.bullet(format!("**Permalink (last failing commit):** {permalink}"));
+        body.bullet(format!(
+            "**Permalink (last failing commit):** {}",
+            safe_inline(&permalink)
+        ));
     }
     body.filing_gate(
         test.flakiness_score,
@@ -293,8 +315,9 @@ pub fn test_issue_body(
         test.suite.as_str()
     };
     body.bullet(format!(
-        "**Suite / classname:** `{suite}` / `{}`",
-        test.classname
+        "**Suite / classname:** `{}` / `{}`",
+        safe_code(suite),
+        safe_code(&test.classname)
     ));
     if let Some(failure) = &failing {
         body.bullet(last_failing_commit(failure));
@@ -325,15 +348,18 @@ pub fn test_issue_body(
         body.code(&sample.chars().take(SAMPLE_FAILURE_MAX).collect::<String>());
     }
     body.blank();
-    body.line(format!("_Fingerprint: `{}`_", test.fingerprint));
+    body.line(format!(
+        "_Fingerprint: `{}`_",
+        safe_code(&format!("{}", test.fingerprint))
+    ));
     body.render()
 }
 
 /// How a body names a Test's Location, or says the runner reported none.
 fn location(path: Option<&str>, line: Option<i32>) -> String {
     match (path, line) {
-        (Some(path), Some(line)) => format!("`{path}` line {line}"),
-        (Some(path), None) => format!("`{path}`"),
+        (Some(path), Some(line)) => format!("`{}` line {line}", safe_code(path)),
+        (Some(path), None) => format!("`{}`", safe_code(path)),
         (None, _) => "(not reported by the test runner)".to_owned(),
     }
 }
@@ -341,12 +367,13 @@ fn location(path: Option<&str>, line: Option<i32>) -> String {
 /// The bullet naming the newest failing commit, and its branch when one was
 /// reported.
 fn last_failing_commit(failure: &NewestFailure) -> String {
+    let commit = safe_code(&failure.commit_sha);
     if failure.branch.is_empty() {
-        format!("**Last failing commit:** `{}`", failure.commit_sha)
+        format!("**Last failing commit:** `{commit}`")
     } else {
         format!(
-            "**Last failing commit:** `{}` on branch `{}`",
-            failure.commit_sha, failure.branch
+            "**Last failing commit:** `{commit}` on branch `{}`",
+            safe_code(&failure.branch)
         )
     }
 }
@@ -378,9 +405,9 @@ fn execution_table(recent: &[RecentExecution]) -> Vec<String> {
         .map(|execution| {
             format!(
                 "| {} | `{}` | {} | {} |",
-                execution.status,
-                short_sha(&execution.commit_sha),
-                execution.branch,
+                safe_inline(execution.status.as_str()),
+                safe_code(&short_sha(&execution.commit_sha)),
+                safe_inline(&execution.branch),
                 execution.created_at.format("%Y-%m-%d %H:%M")
             )
         })
@@ -397,13 +424,14 @@ pub fn job_issue_body(
     settings: &Settings,
 ) -> String {
     let mut body = Body::new(format!(
-        "FlakeRadar detected a flaky CI job: `{pipeline}` / `{}`",
-        job.name
+        "FlakeRadar detected a flaky CI job: `{}` / `{}`",
+        safe_code(pipeline),
+        safe_code(&job.name)
     ));
     body.blank();
-    body.bullet(format!("**Repo:** `{repo}`"));
-    body.bullet(format!("**Pipeline:** `{pipeline}`"));
-    body.bullet(format!("**Job:** `{}`", job.name));
+    body.bullet(format!("**Repo:** `{}`", safe_code(repo)));
+    body.bullet(format!("**Pipeline:** `{}`", safe_code(pipeline)));
+    body.bullet(format!("**Job:** `{}`", safe_code(&job.name)));
     body.filing_gate(
         job.flakiness_score,
         job.confirmed_flake_count,
@@ -463,29 +491,35 @@ fn failure_counts(body: &mut Body, history: &JobHistoryOut) {
                 }
             });
         body.nested_bullet(format!(
-            "`{label}`: {} unexplained of {} executions",
-            runner.unexplained_failures, runner.executions
+            "`{}`: {} unexplained of {} executions",
+            safe_code(&label),
+            runner.unexplained_failures,
+            runner.executions
         ));
     }
 }
 
 /// One row of the Job body's execution table.
 fn execution_line(execution: &JobExecutionOut) -> String {
-    let link = if execution.url.is_empty() {
+    let url = flakeradar_core::helpers::job_url(&execution.url);
+    let unsafe_url = url
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '<' | '>' | '(' | ')'));
+    let link = if url.is_empty() || unsafe_url {
         "—".to_owned()
     } else {
-        format!("[job]({})", execution.url)
+        format!("[job]({url})")
     };
     let runner = if execution.runner_name.is_empty() {
         "—".to_owned()
     } else {
-        execution.runner_name.clone()
+        safe_inline(&execution.runner_name)
     };
     format!(
         "| {} | `{}` | {} | {} | {} | {} |",
         outcome_word(execution),
-        short_sha(&execution.commit_sha),
-        execution.branch,
+        safe_code(&short_sha(&execution.commit_sha)),
+        safe_inline(&execution.branch),
         execution.ci_run_attempt,
         runner,
         link
