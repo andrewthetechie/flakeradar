@@ -9,6 +9,7 @@ pub mod github;
 pub mod hook;
 pub mod http;
 pub mod notes;
+pub mod plugin;
 pub mod policy;
 pub mod registry;
 pub mod sync;

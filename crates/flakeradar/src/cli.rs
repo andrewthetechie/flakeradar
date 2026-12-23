@@ -18,7 +18,11 @@ use flakeradar_db::clock::{Clock as _, SystemClock};
 use reqwest::StatusCode;
 
 use crate::password::Passwords;
-use crate::settings::{DEFAULT_HOST, Settings};
+use crate::settings::{DEFAULT_HOST, Secret, Settings};
+use crate::trackers::http::Http;
+use crate::trackers::plugin::{
+    CheckReport, PluginApi, check_plugin, valid_destination, validate_plugin_url,
+};
 
 /// How long a `healthcheck` waits for its answer.
 ///
@@ -44,6 +48,25 @@ pub enum Command {
         /// The admin action to run.
         #[command(subcommand)]
         command: AdminCommand,
+    },
+    /// Check Tracker plugins and their contract.
+    Tracker {
+        /// The tracker action to run.
+        #[command(subcommand)]
+        command: TrackerCommand,
+    },
+}
+
+/// The `flakeradar tracker` actions.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum TrackerCommand {
+    /// Run the plugin contract check against an address.
+    Check {
+        /// The plugin base URL.
+        url: String,
+        /// The Destination the check creates its real issues in.
+        #[arg(long)]
+        destination: String,
     },
 }
 
@@ -163,6 +186,73 @@ pub fn read_password() -> anyhow::Result<String> {
         .context("reading the password from standard input")?;
     let first = line.lines().next().unwrap_or_default();
     Ok(first.to_owned())
+}
+
+/// Reads a plugin token from a hidden prompt or one line of standard input.
+///
+/// The token is never accepted as an argument. Standard input is the CI path;
+/// a terminal gets a no-echo prompt.
+///
+/// # Errors
+///
+/// Returns an error when standard input cannot be read, the terminal prompt
+/// cannot be shown or the token is empty, too long or contains a control
+/// character.
+pub fn read_plugin_token() -> anyhow::Result<String> {
+    let token = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Plugin token: ")
+            .context("reading the plugin token without echo")?
+    } else {
+        let mut line = String::new();
+        let mut stdin = std::io::stdin().take(4098);
+        stdin
+            .read_to_string(&mut line)
+            .context("reading the plugin token from standard input")?;
+        line.lines().next().unwrap_or_default().to_owned()
+    };
+    if token.is_empty() {
+        anyhow::bail!("the plugin token is empty");
+    }
+    if token.chars().count() > 4096 {
+        anyhow::bail!("the plugin token is too long");
+    }
+    if token.chars().any(char::is_control) {
+        anyhow::bail!("the plugin token contains a control character");
+    }
+    Ok(token)
+}
+
+/// Validates the URL and Destination for `flakeradar tracker check`.
+///
+/// # Errors
+///
+/// Returns the refusal text for a bad address or Destination.
+pub fn validate_tracker_check_inputs(url: &str, destination: &str) -> Result<String, String> {
+    let url = validate_plugin_url(url)?;
+    if !valid_destination(destination) {
+        return Err("destination must be 1..255 printable characters".to_owned());
+    }
+    Ok(url)
+}
+
+/// Runs the plugin contract check against `url` and `destination`.
+///
+/// # Errors
+///
+/// Returns a refusal when the URL, Destination or token breaks its input rule
+/// or the HTTP client cannot build. A contract failure is in the report.
+pub async fn tracker_check(
+    url: &str,
+    destination: &str,
+    token: &str,
+) -> Result<CheckReport, String> {
+    let url = validate_tracker_check_inputs(url, destination)?;
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return Err("the plugin token is empty or contains a control character".to_owned());
+    }
+    let http = Http::new().map_err(|error| format!("building the HTTP client: {error}"))?;
+    let api = PluginApi::new(&url, Secret::new(token), http);
+    Ok(check_plugin(&api, destination).await)
 }
 
 /// Connects to the database and applies the migrations.

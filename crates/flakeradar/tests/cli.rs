@@ -18,7 +18,8 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use clap::Parser as _;
 use flakeradar::{
-    cli::Cli, cli::Command, cli::healthcheck, cli::healthcheck_url, settings::Settings,
+    cli::{Cli, Command, TrackerCommand, healthcheck, healthcheck_url},
+    settings::Settings,
 };
 use tokio::net::TcpListener;
 
@@ -79,12 +80,38 @@ fn help_names_both_subcommands() {
         .expect_err("--help prints the usage instead of building a command");
     assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
     let usage = error.to_string();
-    for expected in ["serve", "healthcheck"] {
+    for expected in ["serve", "healthcheck", "tracker"] {
         assert!(
             usage.contains(expected),
             "the usage names {expected}: {usage}"
         );
     }
+}
+
+#[test]
+fn tracker_check_parses_its_url_and_destination() {
+    let cli = Cli::try_parse_from([
+        "flakeradar",
+        "tracker",
+        "check",
+        "http://127.0.0.1:8081",
+        "--destination",
+        "QA",
+    ])
+    .expect("tracker check parses");
+    assert_eq!(
+        cli.action(),
+        Command::Tracker {
+            command: TrackerCommand::Check {
+                url: "http://127.0.0.1:8081".to_owned(),
+                destination: "QA".to_owned(),
+            }
+        }
+    );
+    assert!(
+        Cli::try_parse_from(["flakeradar", "tracker", "check", "http://127.0.0.1:8081"]).is_err(),
+        "the Destination is required"
+    );
 }
 
 #[test]
