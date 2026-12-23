@@ -324,9 +324,11 @@ mod tests {
     #[test]
     fn refuses_a_url_without_a_scheme() {
         let outcome = with_database("localhost:5432/flakeradar", "postgres");
-        assert!(
-            matches!(&outcome, Err(TestError::Fixture(message)) if message.contains("is not a URL")),
-            "{outcome:?}"
+        assert_eq!(
+            outcome
+                .expect_err("a URL without a scheme is refused")
+                .to_string(),
+            "fixture: localhost:5432/flakeradar is not a URL"
         );
     }
 

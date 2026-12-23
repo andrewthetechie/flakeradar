@@ -872,6 +872,39 @@ async fn store_filed_link_reports_a_missing_tracker_refusal_and_write_failure() 
 }
 
 #[tokio::test]
+async fn a_foreign_key_failure_from_an_unknown_constraint_is_a_database_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    for statement in [
+        "CREATE FUNCTION fail_unknown_fk() RETURNS trigger AS $$ BEGIN \
+         RAISE EXCEPTION 'foreign key constraint from an unknown constraint'; END; $$ \
+         LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_unknown_fk BEFORE INSERT ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION fail_unknown_fk()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the trigger installs");
+    }
+    let failed = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(5),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("an unknown foreign-key failure is not a vanished row");
+    assert!(
+        matches!(failed, flakeradar_db::DbError::Database(_)),
+        "{failed}"
+    );
+}
+
+#[tokio::test]
 async fn record_check_moves_a_link_to_another_destination_and_issue() {
     let db = TestDb::new().await.expect("a test database");
     let test = stored_test(&db).await;

@@ -16,7 +16,7 @@ use flakeradar_test_support::{
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::EntityTrait as _;
-use sea_orm::{DbBackend, Statement, Value};
+use sea_orm::{DatabaseConnection, DbBackend, Statement, Value};
 use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -151,6 +151,21 @@ async fn a_flaky_test_is_filed_in_its_own_repo_with_its_evidence() {
 /// A fixed clock standing at the fixture instant, wrapped the way `file_for` reads it.
 fn fixture_clock() -> SharedClock {
     Arc::new(FixedClock::new(FIXTURE_INSTANT.fixed_offset()))
+}
+
+/// Closes a database pool on its own runtime, for a stub that runs synchronously.
+fn close_pool(connection: DatabaseConnection) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime builds");
+        runtime.block_on(async move {
+            connection.close().await.expect("the pool closes");
+        });
+    })
+    .join()
+    .expect("the closing thread finishes");
 }
 
 /// Stages a flaky row of `kind` whose re-armed link remembers issue 12's close,
@@ -3249,6 +3264,44 @@ async fn a_commit_failure_while_filing_leaves_the_issue_open_and_stops() {
         1,
         "{logged}"
     );
+}
+
+#[tokio::test]
+async fn a_pool_closed_while_filing_leaves_the_issue_open_and_stops() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    let connection = db.connection().clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            close_pool(connection.clone());
+            ResponseTemplate::new(201).set_body_json(json!({"number": 77}))
+        })
+        .mount(&server)
+        .await;
+
+    let (filed, logged) = CapturedLog::during_call(github::file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    ))
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(filed.stopped, Some(github::BatchStop::StoreFailed));
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the issue was created before the pool closed"
+    );
+    let errors = lines_with(&logged, "could not store its link");
+    assert_eq!(errors.len(), 1, "{logged}");
+    assert!(errors[0].contains("acme/app"), "{logged}");
+    assert!(errors[0].contains('7'), "{logged}");
 }
 
 #[tokio::test]

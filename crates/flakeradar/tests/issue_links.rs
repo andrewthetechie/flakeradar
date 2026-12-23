@@ -17,7 +17,7 @@ use axum::http::{Method, StatusCode};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::EntityKind;
 use flakeradar_test_support::{
-    Reply, TestDb, link_of, make_job, make_pipeline, make_project, make_test_case,
+    CapturedLog, Reply, TestDb, link_of, make_job, make_pipeline, make_project, make_test_case,
     request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
 };
 
@@ -494,8 +494,15 @@ async fn unlinking_clears_both_halves_and_every_flag() {
         .await
         .expect("the link's flags write");
 
-    let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    let (reply, logged) =
+        CapturedLog::during_call(delete(&app, &format!("/api/tests/{}/issue", test.id))).await;
     assert_eq!(reply.status, StatusCode::OK);
+    let unlinked = logged
+        .lines()
+        .find(|line| line.contains("unlinked an issue"))
+        .expect("the unlink is logged");
+    assert!(unlinked.contains("acme/app"), "{unlinked}");
+    assert!(unlinked.contains("number=12"), "{unlinked}");
     let body = reply.json();
     assert_eq!(body["issue"], Value::Null);
     let link = link_of(&db, EntityKind::Test, test.id).await;
@@ -1073,7 +1080,7 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
         StatusCode::CONFLICT
     );
 
-    let linked = link_issue(
+    let (linked, logged) = CapturedLog::during_call(link_issue(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
         &flakeradar_core::auth::Caller::cli(),
@@ -1084,9 +1091,15 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
         None,
         false,
         &reads,
-    )
-    .await
-    .expect("a valid number links");
+    ))
+    .await;
+    let linked = linked.expect("a valid number links");
+    let linked_line = logged
+        .lines()
+        .find(|line| line.contains("linked an issue"))
+        .expect("the link is logged");
+    assert!(linked_line.contains("acme/app"), "{linked_line}");
+    assert!(linked_line.contains("number=11"), "{linked_line}");
     let flakeradar_db::issue_links::LinkedOut::Test(out) = linked else {
         panic!("a Test target answers a Test");
     };

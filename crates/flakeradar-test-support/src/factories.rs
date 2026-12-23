@@ -1604,7 +1604,6 @@ mod tests {
     use sea_orm::{EntityTrait, PaginatorTrait};
 
     use crate::db::TestDb;
-    use crate::error::TestError;
     use crate::factories::{
         FIXTURE_INSTANT, make_job, make_job_execution, make_pipeline, make_project, make_test_case,
     };
@@ -1646,9 +1645,9 @@ mod tests {
             .status("bogus")
             .build(db.connection())
             .await;
-        assert!(
-            matches!(&outcome, Err(TestError::Fixture(message)) if message.contains("bad job status")),
-            "{outcome:?}"
+        assert_eq!(
+            outcome.expect_err("a bad status is refused").to_string(),
+            "fixture: bad job status: \"bogus\""
         );
         let stored = job_executions::Entity::find()
             .count(db.connection())

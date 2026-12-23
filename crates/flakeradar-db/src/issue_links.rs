@@ -959,10 +959,9 @@ pub async fn reopenable(
         let entity_id: i32 = get(&row, "entity_id")?;
         let tracker_id: i32 = get(&row, "tracker_id")?;
         let destination: String = get(&row, "destination")?;
-        let Some(target) = current.get(&entity_id) else {
-            continue;
-        };
-        if target.tracker_id != tracker_id || target.destination != destination {
+        if current.get(&entity_id).is_none_or(|target| {
+            target.tracker_id != tracker_id || target.destination != destination
+        }) {
             continue;
         }
         let closed_at: DateTime<Utc> = crate::sql::timestamp(&row, "closed_at")?;

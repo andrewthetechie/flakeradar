@@ -1339,9 +1339,13 @@ mod tests {
         assert!(selected[0].starts_with("t.file ILIKE"), "{}", selected[0]);
         assert!(selected[1].starts_with("(t.name ILIKE"), "{}", selected[1]);
         assert!(
-            selected[2].starts_with("EXISTS (SELECT 1 FROM issue_links il")
-                && selected[2].contains("il.test_case_id = t.id"),
+            selected[2].starts_with("EXISTS (SELECT 1 FROM issue_links il"),
             "the issue filter follows the search: {}",
+            selected[2]
+        );
+        assert!(
+            selected[2].contains("il.test_case_id = t.id"),
+            "the issue filter names the Test's id: {}",
             selected[2]
         );
         assert!(

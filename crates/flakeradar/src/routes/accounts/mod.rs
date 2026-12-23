@@ -242,10 +242,14 @@ pub(super) fn parse_bound(text: &str, end_of_day: bool) -> Result<DateTime<Utc>,
     };
     if end_of_day {
         let next = day.succ_opt().unwrap_or(day);
-        let midnight = next.and_hms_opt(0, 0, 0).unwrap_or_default();
+        let midnight = next
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad date"))?;
         Ok(Utc.from_utc_datetime(&midnight) - chrono::Duration::nanoseconds(1))
     } else {
-        let midnight = day.and_hms_opt(0, 0, 0).unwrap_or_default();
+        let midnight = day
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad date"))?;
         Ok(Utc.from_utc_datetime(&midnight))
     }
 }

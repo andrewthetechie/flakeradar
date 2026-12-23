@@ -157,7 +157,7 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
             } => (answer, action, verdict),
             // No answer at all, so this row goes unstamped. The table's `Sync` row
             // answers an outage by ending the batch.
-            Call::Unreachable => return ControlFlow::Break(call.stop()),
+            Call::Unreachable { .. } => return ControlFlow::Break(call.stop()),
         };
         let checked = match checked {
             Action::Use => sync_decision(&answer, row, target),
@@ -456,7 +456,7 @@ where
         } => (answer, action, verdict),
         // The table costs an outage here one issue, not the batch: this close is
         // best effort, and the next number is still tried.
-        Call::Unreachable => {
+        Call::Unreachable { .. } => {
             report.refused.insert(number, Verdict::Unreachable);
             return Removed::Refused;
         }

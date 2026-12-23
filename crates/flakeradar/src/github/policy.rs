@@ -221,9 +221,12 @@ pub(super) enum Call {
         /// What the operation does with the answer.
         action: Action,
     },
-    /// Nothing answered. A transport failure ends every operation's batch,
-    /// except a post-delete close, which decides that at its own call site.
-    Unreachable,
+    /// Nothing answered. The same table judged that, so an outage costs what the
+    /// operation's `Unreachable` cell says rather than what a call site assumed.
+    Unreachable {
+        /// What the operation does with no answer at all.
+        action: Action,
+    },
 }
 
 impl Call {
@@ -233,7 +236,7 @@ impl Call {
     pub(super) fn verdict(&self) -> Verdict {
         match self {
             Self::Answered { verdict, .. } => *verdict,
-            Self::Unreachable => Verdict::Unreachable,
+            Self::Unreachable { .. } => Verdict::Unreachable,
         }
     }
 
@@ -267,7 +270,9 @@ pub(super) async fn step(
         }
         Err(error) => {
             log(&error);
-            Call::Unreachable
+            Call::Unreachable {
+                action: action(operation, Verdict::Unreachable),
+            }
         }
     }
 }
@@ -285,7 +290,9 @@ mod tests {
         };
         assert_eq!(answered.verdict(), Verdict::RateLimited);
         assert_eq!(answered.stop(), BatchStop::RateLimited);
-        let unreachable = Call::Unreachable;
+        let unreachable = Call::Unreachable {
+            action: Action::Stop,
+        };
         assert_eq!(unreachable.verdict(), Verdict::Unreachable);
         assert_eq!(unreachable.stop(), BatchStop::Unreachable);
     }
