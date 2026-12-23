@@ -27,12 +27,12 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::issue_links::Entity")]
+    IssueLinks,
     #[sea_orm(has_many = "super::job_executions::Entity")]
     JobExecutions,
     #[sea_orm(has_many = "super::job_score_history::Entity")]
     JobScoreHistory,
-    #[sea_orm(has_many = "super::issue_links::Entity")]
-    IssueLinks,
     #[sea_orm(
         belongs_to = "super::pipelines::Entity",
         from = "Column::PipelineId",
@@ -41,6 +41,12 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Pipelines,
+}
+
+impl Related<super::issue_links::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::IssueLinks.def()
+    }
 }
 
 impl Related<super::job_executions::Entity> for Entity {
@@ -52,12 +58,6 @@ impl Related<super::job_executions::Entity> for Entity {
 impl Related<super::job_score_history::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::JobScoreHistory.def()
-    }
-}
-
-impl Related<super::issue_links::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::IssueLinks.def()
     }
 }
 

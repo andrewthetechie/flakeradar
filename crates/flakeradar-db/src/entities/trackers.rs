@@ -7,13 +7,15 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
-    #[sea_orm(unique_key = "uq_trackers_name")]
+    #[sea_orm(unique)]
     pub name: String,
     pub kind: String,
     #[sea_orm(column_type = "Text")]
     pub address: String,
     pub credential_key_id: Option<String>,
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
     pub credential_nonce: Option<Vec<u8>>,
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
     pub credential_ciphertext: Option<Vec<u8>>,
     pub issue_label: String,
     pub declined_label: String,

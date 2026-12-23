@@ -42,6 +42,8 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::issue_links::Entity")]
+    IssueLinks,
     #[sea_orm(
         belongs_to = "super::projects::Entity",
         from = "Column::ProjectId",
@@ -54,8 +56,12 @@ pub enum Relation {
     TestExecutions,
     #[sea_orm(has_many = "super::test_score_history::Entity")]
     TestScoreHistory,
-    #[sea_orm(has_many = "super::issue_links::Entity")]
-    IssueLinks,
+}
+
+impl Related<super::issue_links::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::IssueLinks.def()
+    }
 }
 
 impl Related<super::projects::Entity> for Entity {
@@ -73,12 +79,6 @@ impl Related<super::test_executions::Entity> for Entity {
 impl Related<super::test_score_history::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::TestScoreHistory.def()
-    }
-}
-
-impl Related<super::issue_links::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::IssueLinks.def()
     }
 }
 
