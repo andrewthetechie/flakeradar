@@ -1,6 +1,6 @@
 //! A local OIDC provider for provider-client and login tests.
 //!
-//! The provider serves discovery, JWKS, token and UserInfo endpoints over
+//! The provider serves discovery, JWKS, token and `UserInfo` endpoints over
 //! loopback HTTP. It signs ID tokens with embedded RSA test keys and can be
 //! told to send a wrong claim, rotate its keys, slow down, oversize or redirect.
 
@@ -9,7 +9,6 @@
 #![expect(
     clippy::expect_used,
     clippy::missing_panics_doc,
-    clippy::panic,
     reason = "a test double fails loudly when the fixture or a token request is wrong"
 )]
 
@@ -58,6 +57,10 @@ pub enum MockTokenAlgorithm {
 
 /// What the mock provider serves and signs.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each switch turns one failure mode of the mock provider on or off"
+)]
 pub struct MockProviderConfig {
     /// The issuer the discovery document names; defaults to the base URL.
     pub metadata_issuer: Option<String>,
@@ -83,13 +86,13 @@ pub struct MockProviderConfig {
     pub username_in_id_token: bool,
     /// Whether the ID token carries the groups claim.
     pub groups_in_id_token: bool,
-    /// Whether the discovery document advertises a UserInfo endpoint.
+    /// Whether the discovery document advertises a `UserInfo` endpoint.
     pub userinfo: bool,
-    /// A different `sub` in the UserInfo answer.
+    /// A different `sub` in the `UserInfo` answer.
     pub userinfo_sub_override: Option<String>,
-    /// A different username in the UserInfo answer.
+    /// A different username in the `UserInfo` answer.
     pub userinfo_username: Option<String>,
-    /// Different groups in the UserInfo answer.
+    /// Different groups in the `UserInfo` answer.
     pub userinfo_groups: Option<Vec<String>>,
     /// The signing algorithms the metadata advertises.
     pub algs: Vec<String>,
@@ -119,7 +122,7 @@ pub struct MockProviderConfig {
     pub redirect_discovery: bool,
     /// Whether the token endpoint answers a redirect.
     pub redirect_token: bool,
-    /// Whether UserInfo answers a redirect.
+    /// Whether `UserInfo` answers a redirect.
     pub redirect_userinfo: bool,
 }
 
@@ -184,7 +187,7 @@ async fn discovery(State(state): State<Shared>) -> Response {
     if redirect_discovery {
         return redirect();
     }
-    let issuer = config.metadata_issuer.unwrap_or(base.clone());
+    let issuer = config.metadata_issuer.unwrap_or_else(|| base.clone());
     let mut document = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{base}/authorize"),
@@ -197,13 +200,13 @@ async fn discovery(State(state): State<Shared>) -> Response {
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": config.iss_parameter_supported,
     });
-    if config.userinfo {
-        if let Some(object) = document.as_object_mut() {
-            let _ = object.insert(
-                "userinfo_endpoint".to_owned(),
-                Value::String(format!("{base}/userinfo")),
-            );
-        }
+    if config.userinfo
+        && let Some(object) = document.as_object_mut()
+    {
+        let _ = object.insert(
+            "userinfo_endpoint".to_owned(),
+            Value::String(format!("{base}/userinfo")),
+        );
     }
     Json(document).into_response()
 }
@@ -223,6 +226,10 @@ async fn jwks(State(state): State<Shared>) -> Response {
     Json(serde_json::to_value(runtime).expect("the JWKS serializes")).into_response()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the mock token endpoint validates the code and builds one response in one place"
+)]
 async fn token(State(state): State<Shared>, _headers: HeaderMap, body: Bytes) -> Response {
     let delay = {
         let mut runtime = lock(&state);
@@ -352,12 +359,10 @@ fn sign_token(runtime: &Runtime, config: &MockProviderConfig, claims: &Value) ->
         MockTokenAlgorithm::None => "none",
         MockTokenAlgorithm::Hs256ClientSecret | MockTokenAlgorithm::Hs256PublicKey => "HS256",
     };
-    let kid = if config.alg == MockTokenAlgorithm::Rs256 {
+    let kid = (config.alg == MockTokenAlgorithm::Rs256).then(|| {
         let kid = if config.signing_key == 1 { KID2 } else { KID1 };
-        Some(Value::String(kid.to_owned()))
-    } else {
-        None
-    };
+        Value::String(kid.to_owned())
+    });
     let mut header = json!({"alg": alg, "typ": "JWT"});
     if let Some(kid) = kid
         && let Some(object) = header.as_object_mut()
@@ -369,12 +374,16 @@ fn sign_token(runtime: &Runtime, config: &MockProviderConfig, claims: &Value) ->
     let signing_input = format!("{header_text}.{payload_text}");
     let mut signature = match config.alg {
         MockTokenAlgorithm::Rs256 => {
-            let key = &runtime.keys[config.signing_key.min(1)];
-            key.sign(
-                &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                signing_input.as_bytes(),
-            )
-            .unwrap_or_default()
+            runtime
+                .keys
+                .get(config.signing_key.min(1))
+                .map_or_else(Vec::new, |key| {
+                    key.sign(
+                        &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                        signing_input.as_bytes(),
+                    )
+                    .unwrap_or_default()
+                })
         }
         MockTokenAlgorithm::None => Vec::new(),
         MockTokenAlgorithm::Hs256ClientSecret => CoreHmacKey::new(MOCK_CLIENT_SECRET.as_bytes())
@@ -429,7 +438,7 @@ async fn userinfo(State(state): State<Shared>) -> Response {
             .or_else(|| config.groups.clone())
         {
             let _ = object.insert(
-                config.groups_claim_name.clone(),
+                config.groups_claim_name,
                 Value::Array(groups.into_iter().map(Value::String).collect()),
             );
         }
@@ -539,6 +548,7 @@ impl MockProvider {
     }
 
     /// Records an authorization request and answers its one-time code.
+    #[must_use]
     pub fn authorize(&self, authorize_url: &Url) -> String {
         let mut nonce = String::new();
         let mut challenge = String::new();
@@ -581,7 +591,7 @@ impl MockProvider {
         lock(&self.runtime).token_requests
     }
 
-    /// How many UserInfo requests arrived.
+    /// How many `UserInfo` requests arrived.
     #[must_use]
     pub fn userinfo_requests(&self) -> usize {
         lock(&self.runtime).userinfo_requests

@@ -5,7 +5,7 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::auth::{AccessLevel, UserOut};
@@ -66,6 +66,57 @@ pub struct AuthStateOut {
     /// Problems, sent to admins only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<AuthWarningOut>>,
+}
+
+/// The body of `POST /api/auth/link`.
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPreviewBody {
+    /// The single-use link secret.
+    pub token: String,
+}
+
+impl fmt::Debug for LinkPreviewBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkPreviewBody")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The User a live link names.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LinkPreviewOut {
+    /// The User's username.
+    pub username: String,
+}
+
+/// The body of `POST /api/auth/oidc/start`.
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OidcStartBody {
+    /// The same-install page to return to after login.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// The single-use link secret, when signing in through a link.
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+impl fmt::Debug for OidcStartBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcStartBody")
+            .field("next", &self.next)
+            .field("link", &self.link.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Where the browser goes to start the provider login.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OidcStartOut {
+    /// The provider authorization URL.
+    pub authorize_url: String,
 }
 
 /// What a sign-in step answers.

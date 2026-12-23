@@ -5,6 +5,7 @@
 
 #![expect(
     clippy::expect_used,
+    clippy::panic,
     reason = "a test fails loudly when the transaction answers the wrong outcome"
 )]
 
@@ -228,7 +229,7 @@ async fn a_known_identity_updates_groups_and_creates_a_session() {
             assert_eq!(id, user_id);
             secret
         }
-        refused => panic!("expected SignedIn, got {refused:?}"),
+        SignInOutcome::Refused(refused) => panic!("expected SignedIn, got {refused:?}"),
     };
     assert!(
         flakeradar_db::login::session_id(db.connection(), &secret)
@@ -563,7 +564,7 @@ async fn a_federated_session_ends_at_the_provider_login_age_but_a_local_one_does
     .expect("sign in");
     let federated_secret = match signed {
         SignInOutcome::SignedIn { secret, .. } => secret,
-        refused => panic!("expected SignedIn, got {refused:?}"),
+        SignInOutcome::Refused(refused) => panic!("expected SignedIn, got {refused:?}"),
     };
     let (_id, local_secret) = db_auth::create_session(db.connection(), local, now, None, None)
         .await

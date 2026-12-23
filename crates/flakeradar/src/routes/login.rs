@@ -182,7 +182,7 @@ pub(crate) fn user_caller(user_id: i64, username: &str) -> Caller {
 }
 
 /// The Caller of an attempt that names no User.
-fn anonymous(name: &str) -> Caller {
+pub(crate) fn anonymous(name: &str) -> Caller {
     Caller {
         kind: CallerKind::Anonymous,
         id: None,
@@ -249,7 +249,7 @@ pub(crate) async fn throttle(
 }
 
 /// The `Set-Cookie` value that stores `secret`, or clears it with `max_age` 0.
-fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
+pub(crate) fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
     let name = session_cookie_name(state.settings());
     let flag = if is_https(state.settings()) {
         "; Secure"
@@ -296,7 +296,7 @@ async fn foreign_origin(state: &AppState, client: &Client) {
 }
 
 /// Refuses a browser request made by another site.
-async fn same_site(state: &AppState, client: &Client) -> Result<(), ApiError> {
+pub(crate) async fn same_site(state: &AppState, client: &Client) -> Result<(), ApiError> {
     if client.foreign_origin {
         foreign_origin(state, client).await;
         return Err(ApiError::new(

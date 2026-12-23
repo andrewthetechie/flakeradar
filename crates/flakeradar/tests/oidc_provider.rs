@@ -4,13 +4,11 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a test fails loudly when the provider client answers the wrong way"
 )]
 
 use chrono::{DateTime, FixedOffset};
 use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient, ProviderError};
-use flakeradar::settings::Settings;
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_test_support::{
     MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, MockTokenAlgorithm, settings,
@@ -32,7 +30,7 @@ fn client_with(provider: &MockProvider, extra: &[(&str, &str)]) -> OidcClient {
         ("FLAKERADAR_OIDC_CLIENT_SECRET", MOCK_CLIENT_SECRET),
     ];
     pairs.extend_from_slice(extra);
-    let settings: Settings = settings(&pairs);
+    let settings = settings(&pairs);
     OidcClient::new(
         settings.oidc.clone().expect("the provider is configured"),
         &settings.public_url,

@@ -30,6 +30,7 @@ use crate::middleware::{
     cors_layer, no_store, report_arrival, request_log_layer, require_authenticated,
 };
 use crate::oauth::{OAuthServices, metadata::MetadataClient};
+use crate::oidc::OidcClient;
 use crate::password::Passwords;
 use crate::refusals::RefusalLimit;
 use crate::routes;
@@ -86,6 +87,7 @@ pub struct AppState {
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
+    oidc: Option<Arc<OidcClient>>,
     refusals: Arc<RefusalLimit>,
     forwarded_peer_warned: Arc<Mutex<BTreeSet<IpAddr>>>,
 }
@@ -106,6 +108,14 @@ impl AppState {
     /// [`Api::new`].
     pub fn new(pool: DatabaseConnection, settings: Arc<Settings>) -> anyhow::Result<Self> {
         let github = Api::production(settings.github_token.clone())?;
+        let oidc = match &settings.oidc {
+            Some(configured) => Some(Arc::new(
+                OidcClient::new(configured.clone(), &settings.public_url).map_err(|error| {
+                    anyhow::anyhow!("the identity provider client cannot be built: {error}")
+                })?,
+            )),
+            None => None,
+        };
         Ok(Self {
             pool,
             settings,
@@ -115,6 +125,7 @@ impl AppState {
             request_signal: None,
             signin: Arc::default(),
             oauth: Arc::default(),
+            oidc,
             refusals: Arc::default(),
             forwarded_peer_warned: Arc::new(Mutex::new(BTreeSet::new())),
         })
@@ -175,6 +186,12 @@ impl AppState {
     #[must_use]
     pub fn oauth(&self) -> &OAuthServices {
         &self.oauth
+    }
+
+    /// The configured identity provider client, when provider login is on.
+    #[must_use]
+    pub fn oidc(&self) -> Option<&Arc<OidcClient>> {
+        self.oidc.as_ref()
     }
 
     /// The limit on auditing refused credentials.

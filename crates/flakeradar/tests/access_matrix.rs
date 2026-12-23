@@ -232,8 +232,15 @@ fn expect(rule: Rule, who: Who, method: &str, path: &str) -> Expect {
 fn rule(method: &str, path: &str) -> Rule {
     match (method, path) {
         ("GET", "/api/health" | "/api/health/ready") => Rule::Open,
-        ("GET", "/api/auth/state" | "/api/auth/captcha")
-        | ("POST", "/api/auth/login" | "/api/auth/login/totp" | "/api/auth/logout") => Rule::Open,
+        ("GET", "/api/auth/state" | "/api/auth/captcha" | "/api/auth/oidc/callback")
+        | (
+            "POST",
+            "/api/auth/login"
+            | "/api/auth/login/totp"
+            | "/api/auth/logout"
+            | "/api/auth/link"
+            | "/api/auth/oidc/start",
+        ) => Rule::Open,
         ("GET" | "POST", "/.well-known/oauth-protected-resource")
         | (
             "GET",

@@ -29,6 +29,10 @@ async fn count(db: &TestDb, sql: &str) -> i64 {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the federated access, refresh and login-again rules"
+)]
 async fn a_federated_user_access_and_refresh_stop_at_the_provider_login_age() {
     let db = TestDb::new().await.expect("a test database");
     let now = FIXTURE_INSTANT.fixed_offset();
@@ -36,12 +40,12 @@ async fn a_federated_user_access_and_refresh_stop_at_the_provider_login_age() {
     let access = "access-secret";
     let refresh_token = "refresh-secret";
     db.connection()
-        .execute_unprepared(&format!(
+        .execute_unprepared(
             "INSERT INTO users \
              (username, username_key, password_hash, access_level, all_repos, created_at, \
               created_by_name, last_provider_login_at) \
-             VALUES ('fed', 'fed', NULL, 'read', true, now(), 'test', to_timestamp(1600000000))"
-        ))
+             VALUES ('fed', 'fed', NULL, 'read', true, now(), 'test', to_timestamp(1600000000))",
+        )
         .await
         .expect("federated User");
     db.connection()

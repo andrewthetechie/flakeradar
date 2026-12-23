@@ -272,9 +272,10 @@ pub async fn sign_in(
     let transaction = db.begin().await?;
     let has_link = link.is_some();
     let linked_user = match link {
-        Some(link_id) => match link::peek(&transaction, link_id).await? {
-            Some(row) => Some(row.user_id),
-            None => {
+        Some(link_id) => {
+            if let Some(row) = link::peek(&transaction, link_id).await? {
+                Some(row.user_id)
+            } else {
                 let actor = anonymous_caller(identity.username.as_deref());
                 return commit_refusal(
                     transaction,
@@ -285,7 +286,7 @@ pub async fn sign_in(
                 )
                 .await;
             }
-        },
+        }
         None => None,
     };
     let identity_user = if has_link {

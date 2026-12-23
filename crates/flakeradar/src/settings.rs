@@ -550,6 +550,10 @@ fn valid_claim_name(text: &str) -> Option<String> {
 }
 
 /// Reads the `OIDC_*` variables and validates all-or-nothing configuration.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one parser reads and validates all eight provider variables in order"
+)]
 fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError> {
     let non_empty = |field: &str| raw.text(field).filter(|value| !value.trim().is_empty());
     let issuer_raw = non_empty("OIDC_ISSUER");
@@ -628,9 +632,10 @@ fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError
             detail: "must be a non-empty client id".to_owned(),
         });
     }
-    let button_label = button_raw
-        .map(|value| value.trim().to_owned())
-        .unwrap_or_else(|| "Sign in with your organization".to_owned());
+    let button_label = button_raw.map_or_else(
+        || "Sign in with your organization".to_owned(),
+        |value| value.trim().to_owned(),
+    );
     if button_label.chars().any(char::is_control) {
         return Err(SettingsError::OidcConfig {
             variable: "FLAKERADAR_OIDC_BUTTON_LABEL".to_owned(),
@@ -668,11 +673,11 @@ fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError
     let login_max_age_hours = match max_age_raw {
         Some(value) => {
             let text = value.trim();
-            let parsed = text.parse::<i64>().map_err(|_| SettingsError::OidcConfig {
-                variable: "FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS".to_owned(),
-                detail: "must be a whole number of hours from 1 to 168".to_owned(),
-            })?;
-            parsed
+            text.parse::<i64>()
+                .map_err(|_error| SettingsError::OidcConfig {
+                    variable: "FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS".to_owned(),
+                    detail: "must be a whole number of hours from 1 to 168".to_owned(),
+                })?
         }
         None => 24,
     };

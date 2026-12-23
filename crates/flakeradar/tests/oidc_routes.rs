@@ -1,0 +1,904 @@
+//! Provider login over HTTP: link preview, start, callback, cookies and refusals.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when an OIDC route answers the wrong shape"
+)]
+
+use std::net::TcpListener;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use chrono::{DateTime, Duration, FixedOffset};
+use flakeradar::app::{AppState, build_app};
+use flakeradar_core::auth::{AccessLevel, Caller};
+use flakeradar_db::auth as db_auth;
+use flakeradar_db::clock::Clock as _;
+use flakeradar_db::link;
+use flakeradar_test_support::{
+    MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, Reply, SteppedClock, TestDb, send, settings,
+};
+use sea_orm::ConnectionTrait as _;
+use serde_json::{Value, json};
+use url::Url;
+
+const ORIGIN: &str = "http://localhost:8000";
+const PASSWORD: &str = "correct-horse-1!";
+
+fn instant() -> DateTime<FixedOffset> {
+    DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("a fixed instant")
+}
+
+async fn site(issuer: Option<&str>, public_url: &str) -> (TestDb, SteppedClock, Router) {
+    let db = TestDb::new().await.expect("a test database");
+    let clock = SteppedClock::new(instant());
+    let mut pairs = vec![("FLAKERADAR_PUBLIC_URL", public_url)];
+    if let Some(issuer) = issuer {
+        pairs.push(("FLAKERADAR_OIDC_ISSUER", issuer));
+        pairs.push(("FLAKERADAR_OIDC_CLIENT_ID", MOCK_CLIENT_ID));
+        pairs.push(("FLAKERADAR_OIDC_CLIENT_SECRET", MOCK_CLIENT_SECRET));
+    }
+    let state = AppState::new(db.connection().clone(), Arc::new(settings(&pairs)))
+        .expect("the app state builds")
+        .with_clock(Arc::new(clock.clone()));
+    (db, clock, build_app(state))
+}
+
+fn origin_for(public_url: &str) -> &'static str {
+    if public_url.starts_with("https://") {
+        "https://flake.example.com"
+    } else {
+        ORIGIN
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> Reply {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    send(app, builder.body(body).expect("the request builds")).await
+}
+
+fn post_headers(origin: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![("origin", origin), ("host", "localhost:8000")]
+}
+
+fn set_cookies(reply: &Reply) -> Vec<String> {
+    reply
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn cookie_pair(header: &str) -> String {
+    header.split(';').next().expect("a cookie pair").to_owned()
+}
+
+async fn pending_user(db: &TestDb, name: &str, now: DateTime<FixedOffset>) -> i64 {
+    db_auth::create_federated_user(
+        db.connection(),
+        &db_auth::NewFederatedUser {
+            username: name.to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("a pending User")
+    .id
+}
+
+async fn local_user(db: &TestDb, name: &str, now: DateTime<FixedOffset>) -> i64 {
+    db_auth::create_user(
+        db.connection(),
+        &db_auth::NewUser {
+            username: name.to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            must_change_password: false,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("a local User")
+    .id
+}
+
+async fn add_link(db: &TestDb, user_id: i64, secret: &str, now: DateTime<FixedOffset>) {
+    link::create(db.connection(), user_id, secret, &Caller::cli(), None, now)
+        .await
+        .expect("a link");
+}
+
+struct Started {
+    reply: Reply,
+    url: Url,
+    state: String,
+    code: String,
+    binding: String,
+}
+
+async fn start(
+    app: &Router,
+    provider: &MockProvider,
+    origin: &'static str,
+    body: Value,
+    cookies: Option<&str>,
+) -> Started {
+    let headers = post_headers(origin);
+    let mut headers = headers;
+    if let Some(cookie) = cookies {
+        headers.push(("cookie", cookie));
+    }
+    let reply = call(
+        app,
+        Method::POST,
+        "/api/auth/oidc/start",
+        &headers,
+        Some(body),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    let url = Url::parse(
+        body.get("authorize_url")
+            .and_then(Value::as_str)
+            .expect("a URL"),
+    )
+    .expect("the authorize URL parses");
+    let state = url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "state").then_some(value.into_owned()))
+        .expect("a state query");
+    let code = provider.authorize(&url);
+    let set_cookie = reply.header("set-cookie").expect("the binding cookie");
+    let binding = cookie_pair(&set_cookie);
+    Started {
+        reply,
+        url,
+        state,
+        code,
+        binding,
+    }
+}
+
+async fn callback(
+    app: &Router,
+    provider: Option<&MockProvider>,
+    state: &str,
+    code: Option<&str>,
+    binding: Option<&str>,
+    issuer: Option<&str>,
+) -> Reply {
+    let uri = {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        if let Some(code) = code {
+            query.append_pair("code", code);
+        }
+        query.append_pair("state", state);
+        if let Some(issuer) = issuer.or_else(|| provider.map(MockProvider::issuer)) {
+            query.append_pair("iss", issuer);
+        }
+        format!("/api/auth/oidc/callback?{}", query.finish())
+    };
+    let mut headers = vec![("host", "localhost:8000")];
+    if let Some(binding) = binding {
+        headers.push(("cookie", binding));
+    }
+    call(app, Method::GET, &uri, &headers, None).await
+}
+
+#[tokio::test]
+async fn link_preview_names_the_user_and_answers_one_404_otherwise() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let now = clock.now();
+    let user = pending_user(&db, "ada", now).await;
+    add_link(&db, user, "link-secret", now).await;
+    let headers = post_headers(ORIGIN);
+
+    let reply = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &headers,
+        Some(json!({"token": "link-secret"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json(), json!({"username": "ada"}));
+
+    let missing = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &headers,
+        Some(json!({"token": "unknown"})),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let expired = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &headers,
+        Some(json!({"token": "link-secret"})),
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::OK, "preview never consumes");
+
+    clock.advance(Duration::days(8));
+    let expired = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &headers,
+        Some(json!({"token": "link-secret"})),
+    )
+    .await;
+    assert_eq!(expired.status, StatusCode::NOT_FOUND);
+    assert_eq!(expired.json(), missing.json());
+}
+
+#[tokio::test]
+async fn start_is_off_without_a_provider_and_names_the_link_only_in_the_body() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(None, ORIGIN).await;
+    let headers = post_headers(ORIGIN);
+    let reply = call(
+        &app,
+        Method::POST,
+        "/api/auth/oidc/start",
+        &headers,
+        Some(json!({"next": "/account"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let body = reply.json();
+    assert_eq!(
+        body.get("detail").and_then(Value::as_str),
+        Some("Provider login is not configured")
+    );
+
+    let (db2, clock2, app2) = site(Some(provider.issuer()), ORIGIN).await;
+    let _ = db;
+    let _ = clock;
+    let user = pending_user(&db2, "ada", clock2.now()).await;
+    add_link(&db2, user, "link-secret", clock2.now()).await;
+    let started = start(
+        &app2,
+        &provider,
+        ORIGIN,
+        json!({"next": "/account?tab=1#keys", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let body = started.reply.json();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize URL");
+    assert!(!authorize_url.contains("link-secret"), "{authorize_url}");
+    assert!(
+        started
+            .reply
+            .header("set-cookie")
+            .expect("cookie")
+            .contains("Path=/api/auth/oidc")
+    );
+    let header = started.reply.header("set-cookie").expect("cookie");
+    assert!(header.ends_with("; HttpOnly; SameSite=Lax; Path=/api/auth/oidc; Max-Age=600"));
+    assert_eq!(
+        started
+            .url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "code_challenge_method").then_some(value.into_owned()))
+            .as_deref(),
+        Some("S256")
+    );
+    assert_eq!(
+        started
+            .url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "client_id").then_some(value.into_owned()))
+            .as_deref(),
+        Some(MOCK_CLIENT_ID)
+    );
+
+    let bad_link = call(
+        &app2,
+        Method::POST,
+        "/api/auth/oidc/start",
+        &headers,
+        Some(json!({"link": "missing"})),
+    )
+    .await;
+    assert_eq!(bad_link.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test drives the full link login, the database checks, the audit checks and the second login"
+)]
+async fn a_link_login_sets_the_session_returns_to_the_page_and_spends_the_link() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/account?tab=1#keys", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/account?tab=1#keys")
+    );
+    let cookies = set_cookies(&reply);
+    assert!(
+        cookies
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session=")),
+        "{cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|value| value.starts_with("flakeradar_oidc=;") && value.contains("Max-Age=0")),
+        "{cookies:?}"
+    );
+    let session = cookie_pair(
+        cookies
+            .iter()
+            .find(|value| value.starts_with("flakeradar_session="))
+            .expect("session cookie"),
+    );
+    let state = call(
+        &app,
+        Method::GET,
+        "/api/auth/state",
+        &[("cookie", session.as_str())],
+        None,
+    )
+    .await;
+    let state = state.json();
+    assert_eq!(
+        state.pointer("/user/username").and_then(Value::as_str),
+        Some("ada")
+    );
+
+    let preview = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &post_headers(ORIGIN),
+        Some(json!({"token": "link-secret"})),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::NOT_FOUND, "the link is spent");
+    let identity = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS total FROM user_identities WHERE user_id = {user} \
+                   AND subject = 'subject-1'"
+            ),
+        ))
+        .await
+        .expect("identity read")
+        .expect("one row");
+    assert_eq!(identity.try_get::<i64>("", "total").expect("total"), 1);
+    let audit = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+              WHERE action = 'login' AND outcome = 'ok' \
+                AND detail ->> 'method' = 'provider'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(audit.try_get::<i64>("", "total").expect("total"), 1);
+    let secret_leak = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events WHERE detail::text LIKE '%link-secret%'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(secret_leak.try_get::<i64>("", "total").expect("total"), 0);
+
+    // The known identity signs in again without a link and keeps its return page.
+    let again = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/account#keys"}),
+        Some(&session),
+    )
+    .await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &again.state,
+        Some(&again.code),
+        Some(&again.binding),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.header("location").as_deref(), Some("/account#keys"));
+}
+
+#[tokio::test]
+async fn a_return_page_on_another_site_is_never_followed() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "https://evil.example/steal", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(reply.header("location").as_deref(), Some("/"));
+}
+
+#[tokio::test]
+async fn a_state_is_used_once_expires_and_needs_the_bound_browser() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+
+    let wrong = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some("flakeradar_oidc=another-browser"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        wrong.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+    let good = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(good.status, StatusCode::SEE_OTHER);
+    let reused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reused.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+
+    let user2 = pending_user(&db, "bob", clock.now()).await;
+    add_link(&db, user2, "bob-link", clock.now()).await;
+    let expired = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "bob-link"}),
+        None,
+    )
+    .await;
+    clock.advance(Duration::minutes(11));
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &expired.state,
+        Some(&expired.code),
+        Some(&expired.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+    let missing = call(
+        &app,
+        Method::GET,
+        "/api/auth/oidc/callback",
+        &[("host", "localhost:8000")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        missing.header("location").as_deref(),
+        Some("/login?provider_error=invalid_request")
+    );
+    assert!(
+        set_cookies(&missing)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_oidc=;") && value.contains("Max-Age=0"))
+    );
+}
+
+#[tokio::test]
+async fn a_refused_link_login_redirects_and_keeps_the_link_usable() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    db_auth::disable_user(db.connection(), user, &Caller::cli(), None, clock.now())
+        .await
+        .expect("disabled");
+
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let refused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused.header("location").as_deref(),
+        Some("/login?provider_error=disabled")
+    );
+    assert!(
+        !set_cookies(&refused)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session=")),
+        "a refusal starts no session"
+    );
+    let preview = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &post_headers(ORIGIN),
+        Some(json!({"token": "link-secret"})),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "the link stays live");
+    let audit = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+              WHERE action = 'login' AND outcome = 'denied' \
+                AND detail ->> 'method' = 'provider' \
+                AND detail ->> 'reason' = 'disabled'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(audit.try_get::<i64>("", "total").expect("total"), 1);
+
+    db_auth::enable_user(db.connection(), user, &Caller::cli(), None, clock.now())
+        .await
+        .expect("enabled");
+    let retry = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &retry.state,
+        Some(&retry.code),
+        Some(&retry.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER);
+    assert!(
+        set_cookies(&signed)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session="))
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_identity_and_a_provider_failure_redirect_with_a_code() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let _ = db;
+    let _ = clock;
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=unknown_identity")
+    );
+
+    provider.update(|config| {
+        config.nonce_override = Some("wrong-nonce".to_owned());
+    });
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=provider_failed")
+    );
+}
+
+#[tokio::test]
+async fn a_missing_or_wrong_callback_iss_is_refused_over_http() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.iss_parameter_supported = true;
+    });
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("code", &started.code);
+    query.append_pair("state", &started.state);
+    let uri = format!("/api/auth/oidc/callback?{}", query.finish());
+    let reply = call(
+        &app,
+        Method::GET,
+        &uri,
+        &[
+            ("host", "localhost:8000"),
+            ("cookie", started.binding.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=provider_failed")
+    );
+}
+
+#[tokio::test]
+async fn an_https_instance_sets_secure_cookies() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), "https://flake.example.com").await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        origin_for("https://flake.example.com"),
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let header = started.reply.header("set-cookie").expect("cookie");
+    assert!(header.contains("Secure"), "{header}");
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    let cookies = set_cookies(&reply);
+    assert!(
+        cookies.iter().any(
+            |value| value.starts_with("__Host-flakeradar_session=") && value.contains("Secure")
+        ),
+        "{cookies:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_answers_503_and_password_login_still_works() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener.local_addr().expect("the address").port();
+    drop(listener);
+    let issuer = format!("http://127.0.0.1:{port}");
+    let (db, clock, app) = site(Some(&issuer), ORIGIN).await;
+    local_user(&db, "root", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::POST,
+        "/api/auth/oidc/start",
+        &post_headers(ORIGIN),
+        Some(json!({"next": "/"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    let login = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        &post_headers(ORIGIN),
+        Some(json!({"username": "root", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+}
+
+#[tokio::test]
+async fn the_provider_routes_are_limited_per_address() {
+    let provider = MockProvider::start().await;
+    let (_db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let headers = post_headers(ORIGIN);
+    for _ in 0..30 {
+        let reply = call(
+            &app,
+            Method::POST,
+            "/api/auth/link",
+            &headers,
+            Some(json!({"token": "missing"})),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    let limited = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &headers,
+        Some(json!({"token": "missing"})),
+    )
+    .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.header("retry-after").is_some());
+
+    for _ in 0..30 {
+        let reply = call(
+            &app,
+            Method::POST,
+            "/api/auth/oidc/start",
+            &headers,
+            Some(json!({"next": "/"})),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    let limited = call(
+        &app,
+        Method::POST,
+        "/api/auth/oidc/start",
+        &headers,
+        Some(json!({"next": "/"})),
+    )
+    .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+
+    for _ in 0..30 {
+        let reply = call(
+            &app,
+            Method::GET,
+            "/api/auth/oidc/callback",
+            &[("host", "localhost:8000")],
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    }
+    let limited = call(
+        &app,
+        Method::GET,
+        "/api/auth/oidc/callback",
+        &[("host", "localhost:8000")],
+        None,
+    )
+    .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+}

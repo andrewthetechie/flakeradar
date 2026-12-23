@@ -1140,10 +1140,9 @@ pub async fn set_password_hash(
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     let federated = get::<Option<String>>(&locked, "password_hash")?.is_none();
-    let Some(current) = load_user(&transaction, user_id).await? else {
-        transaction.rollback().await?;
-        return Err(AuthError::NotFound("User not found".to_owned()));
-    };
+    let current = load_user(&transaction, user_id)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     if federated {
         transaction
             .execute_raw(Statement::from_sql_and_values(

@@ -214,6 +214,10 @@ impl std::fmt::Debug for Refresh<'_> {
 
 /// The User and grant behind a live access token, as they are now.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Access carries independent User and grant flags read from one row"
+)]
 pub struct Access {
     /// The User.
     pub user_id: i64,

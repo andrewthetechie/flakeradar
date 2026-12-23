@@ -186,6 +186,10 @@ fn assert_web_settings(settings: &Settings) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test sets every documented setting from its variable"
+)]
 fn every_setting_can_be_set_from_its_variable() {
     let values = map(&[
         ("FLAKERADAR_DATABASE_URL", "postgres://u@h/d"),
