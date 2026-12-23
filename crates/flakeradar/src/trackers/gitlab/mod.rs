@@ -685,7 +685,7 @@ impl Tracker for GitLabTracker {
             };
             if moved_to_id(object).is_some() {
                 return Err(TrackerError {
-                    verdict: Verdict::NotFound,
+                    verdict: Verdict::Gone,
                     retry_after: None,
                     detail: "the issue moved to another GitLab project".to_owned(),
                     remaining: None,
