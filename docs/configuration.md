@@ -57,6 +57,9 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 ## Encryption key
 
+If the server cannot read its secrets, follow
+[The encryption key is lost or changed](runbooks/encryption-key.md).
+
 Today the encryption key protects the authenticator secrets. Without `FLAKERADAR_ENCRYPTION_KEY`, users cannot turn on 2FA. A user who has 2FA on
 is always asked for the second step, also when the key is missing or wrong.
 

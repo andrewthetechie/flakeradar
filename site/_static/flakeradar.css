@@ -1,0 +1,696 @@
+/* Furo, dressed as the FlakeRadar dashboard: a navy page, content in panels
+   one step lighter with a 1px border, compact IBM Plex, amber for signals and
+   focus only, no shadows. */
+
+/* Furo declares its variables on <body>, per theme. These point every one of
+   them at a dashboard token; the tokens switch with <html data-theme>. The
+   selector outranks Furo's inline dark-scheme rules. */
+html:root body {
+  --font-stack: var(--fr-sans);
+  --font-stack--monospace: var(--fr-mono);
+  --font-stack--headings: var(--fr-sans);
+  --color-foreground-primary: var(--text);
+  --color-foreground-secondary: var(--text-2);
+  --color-foreground-muted: var(--muted);
+  --color-foreground-border: var(--baseline);
+  --color-background-primary: var(--page);
+  --color-background-secondary: var(--surface);
+  --color-background-hover: var(--surface-2);
+  --color-background-hover--transparent: transparent;
+  --color-background-border: var(--line);
+  --color-background-item: var(--baseline);
+  --color-brand-primary: var(--link);
+  --color-brand-content: var(--link);
+  --color-brand-visited: var(--link);
+  --color-link: var(--link);
+  --color-link--hover: var(--link);
+  --color-link--visited: var(--link);
+  --color-link--visited--hover: var(--link);
+  --color-link-underline: transparent;
+  --color-link-underline--hover: currentColor;
+  --color-link-underline--visited: transparent;
+  --color-link-underline--visited--hover: currentColor;
+  --color-highlighted-background: var(--surface-2);
+  --color-highlighted-text: var(--text);
+  --color-highlight-on-target: var(--surface-2);
+  --color-problematic: var(--status-critical);
+  --color-code-background: var(--page);
+  --color-code-foreground: var(--text);
+  --color-inline-code-background: var(--surface-2);
+  --color-api-background: var(--surface-2);
+  --color-card-background: var(--surface);
+  --color-card-border: var(--line);
+  --color-card-marginals-background: var(--surface-2);
+  --color-table-border: var(--line);
+  --color-admonition-background: transparent;
+}
+
+/* Furo grows the type on wide screens; the dashboard does not. */
+html {
+  font-size: 100%;
+}
+
+html:root body {
+  font-size: 14px;
+}
+
+.mobile-header,
+.content-icon-container,
+.skip-to-content {
+  display: none !important;
+}
+
+/* --- the dashboard's centred column -------------------------------------- */
+
+.page {
+  box-sizing: border-box;
+  max-width: var(--fr-width);
+  min-height: 0;
+  margin: 0 auto;
+  padding: 0 1.5rem;
+}
+
+.main {
+  min-width: 0;
+}
+
+.content {
+  box-sizing: border-box;
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  padding: 0;
+}
+
+.article-container {
+  box-sizing: border-box;
+  padding: 1.5rem 1.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.sidebar-drawer {
+  background: transparent;
+  border: 0;
+}
+
+.sidebar-container {
+  width: 13rem;
+}
+
+/* The contents list is short text, so it gives its width to the article. */
+.toc-drawer {
+  width: 10rem;
+}
+
+.sidebar-sticky,
+.toc-sticky {
+  padding-top: 0;
+}
+
+@media (min-width: 63.01em) {
+  .sidebar-drawer {
+    flex: none;
+    width: 13rem;
+    min-width: 0;
+    margin-right: 1.25rem;
+  }
+}
+
+@media (min-width: 70.01em) {
+  .toc-drawer {
+    position: static;
+    right: auto;
+    height: auto;
+    margin-left: 1rem;
+    padding: 0;
+    border: 0;
+  }
+
+  .toc-drawer.no-toc {
+    display: none;
+  }
+}
+
+@media (max-width: 70em) {
+  .fr-toc {
+    display: inline-grid;
+  }
+
+  .toc-drawer {
+    position: fixed;
+    top: 0;
+    right: -15em;
+    height: 100vh;
+  }
+}
+
+@media (max-width: 63em) {
+  .fr-nav {
+    display: inline-grid;
+  }
+
+  .page {
+    justify-content: flex-start;
+  }
+
+  .main {
+    width: 100%;
+  }
+
+  .sidebar-drawer,
+  .toc-drawer {
+    background: var(--surface);
+    padding: 0.5rem;
+  }
+
+  .sidebar-drawer {
+    border-right: 1px solid var(--line);
+    visibility: hidden;
+    transition: left 0.25s ease-in-out, visibility 0.25s;
+  }
+
+  #__navigation:checked ~ .page .sidebar-drawer {
+    visibility: visible;
+  }
+}
+
+@media (max-width: 70em) {
+  .toc-drawer {
+    border-left: 1px solid var(--line);
+    background: var(--surface);
+    visibility: hidden;
+    transition: right 0.25s ease-in-out, visibility 0.25s;
+  }
+
+  #__toc:checked ~ .page .toc-drawer {
+    right: 0;
+    visibility: visible;
+  }
+}
+
+@media (max-width: 40em) {
+  .page {
+    padding: 0 0.75rem;
+  }
+
+  .article-container {
+    padding: 1rem;
+  }
+}
+
+.sidebar-overlay,
+.toc-overlay {
+  background: var(--scrim);
+}
+
+/* --- sidebar ------------------------------------------------------------- */
+
+.sidebar-tree {
+  margin-top: 0;
+  font-size: 13px;
+}
+
+.sidebar-tree .caption,
+.sidebar-tree :not(.caption) > .caption-text {
+  margin: 1.25rem 0 0.25rem;
+  padding: 0 0.625rem;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-transform: none;
+}
+
+.sidebar-tree > .caption:first-child {
+  margin-top: 0;
+}
+
+.sidebar-tree .reference,
+.sidebar-tree .toctree-l1 > .reference {
+  padding: 0.3125rem 0.625rem;
+  border-radius: 0.375rem;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+.sidebar-tree .reference:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* The current page, marked as the dashboard marks the active tab. */
+.sidebar-tree .current-page > .reference {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sidebar-tree .current > .reference:not(:hover) {
+  color: var(--text);
+}
+
+/* --- on this page -------------------------------------------------------- */
+
+.toc-title {
+  padding-left: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-transform: none;
+}
+
+.toc-title-container {
+  padding: 0 0 0.5rem;
+}
+
+.toc-tree {
+  padding-left: 0;
+  border-left: 0;
+  font-size: 12px;
+}
+
+.toc-tree > ul {
+  padding-left: 0;
+}
+
+.sidebar-tree label .icon {
+  color: var(--muted);
+}
+
+.toc-tree a.reference {
+  color: var(--text-2);
+}
+
+.toc-tree a.reference:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.toc-tree li.scroll-current > .reference {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* --- text ---------------------------------------------------------------- */
+
+article h1,
+article h2,
+article h3,
+article h4 {
+  margin-inline: 0;
+  padding-inline: 0;
+  border-radius: 0;
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+article h1 {
+  margin-block: 0 1rem;
+  font-size: 1.375rem;
+  letter-spacing: -0.015em;
+}
+
+article h2 {
+  margin-block: 2rem 0.75rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+  font-size: 1.0625rem;
+}
+
+article h3 {
+  margin-block: 1.5rem 0.5rem;
+  font-size: 0.9375rem;
+}
+
+article h4 {
+  margin-block: 1.25rem 0.5rem;
+  font-size: 0.875rem;
+}
+
+article a:not(:hover),
+footer a:not(:hover) {
+  text-decoration: none;
+}
+
+article a:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+article code.literal {
+  padding: 0.0625rem 0.3125rem;
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  background: var(--surface-2);
+  font-size: 0.875em;
+}
+
+article h1 code.literal,
+article h2 code.literal,
+article h3 code.literal {
+  font-size: 0.95em;
+}
+
+article img {
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+}
+
+article hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+/* --- code blocks ----------------------------------------------------------- */
+
+.highlight,
+div[class*="highlight-"] {
+  border-radius: 0.5rem;
+}
+
+article div[class*="highlight-"] .highlight {
+  border: 1px solid var(--line);
+  background: var(--page);
+}
+
+article .highlight pre {
+  padding: 0.75rem 0.875rem;
+  font-size: 12.5px;
+}
+
+button.copybtn {
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+button.copybtn:hover {
+  border-color: var(--baseline);
+  background: var(--surface);
+}
+
+/* --- tables: the leaderboard's ------------------------------------------- */
+
+/* Every block ends where the text ends. Furo gives the table wrapper and the
+   code box a 100% width and then adds padding and border outside it. */
+article .table-wrapper.container,
+article div[class*="highlight-"] .highlight {
+  box-sizing: border-box;
+}
+
+/* Furo pads this box through `[role="main"]`, so the selector names it too. */
+article[role="main"] .table-wrapper.container {
+  margin: 1rem 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+article table.docutils {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-collapse: collapse;
+  box-shadow: none;
+  font-size: 13px;
+}
+
+/* Name columns take what their names need; the text column gets the rest
+   (site/_ext/layout.py sets the classes). */
+article table.docutils .fr-name {
+  width: 1%;
+}
+
+article table.docutils .fr-short {
+  white-space: nowrap;
+}
+
+article table.docutils code.literal,
+article table.docutils code.literal .pre {
+  white-space: nowrap;
+}
+
+/* Long code breaks. In a name column it still keeps room for a few words. */
+article table.docutils .fr-name code.literal.fr-long {
+  display: inline-block;
+  min-width: 16ch;
+}
+
+article table.docutils code.literal.fr-long,
+article table.docutils code.literal.fr-long .pre {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+article table.docutils th,
+article table.docutils td {
+  padding: 0.5rem 0.625rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+article table.docutils thead th {
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+}
+
+article table.docutils tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+article table.docutils tbody tr:hover {
+  background: var(--surface-2);
+}
+
+/* --- admonitions: the dashboard's banners -------------------------------- */
+
+article .admonition,
+article .topic {
+  --fr-tone: var(--line);
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--fr-tone);
+  border-radius: 0.5rem;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
+}
+
+article .admonition.note,
+article .admonition.seealso {
+  --fr-tone: var(--baseline);
+}
+
+article .admonition.warning,
+article .admonition.caution,
+article .admonition.attention,
+article .admonition.important {
+  --fr-tone: var(--signal);
+}
+
+article .admonition.danger,
+article .admonition.error {
+  --fr-tone: var(--status-critical);
+}
+
+article .admonition.tip,
+article .admonition.hint {
+  --fr-tone: var(--status-good);
+}
+
+article .admonition > .admonition-title {
+  margin: 0 0 0.25rem;
+  padding: 0;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+article .admonition > .admonition-title::before {
+  display: none;
+}
+
+/* --- definition lists ------------------------------------------------------ */
+
+article dl:not([class]) dt,
+article dl.simple dt,
+article dl.glossary dt {
+  font-weight: 600;
+}
+
+article dl:not([class]) dd,
+article dl.simple dd,
+article dl.glossary dd {
+  margin-left: 0;
+  padding-left: 0.875rem;
+  border-left: 1px solid var(--line);
+  color: var(--text-2);
+}
+
+/* --- landing page: three ways in, then the screenshot in a panel --------- */
+
+#where-to-start dl {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: auto 1fr;
+  column-gap: 0.75rem;
+}
+
+#where-to-start dt,
+#where-to-start dd {
+  margin: 0;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--line);
+  background: var(--page);
+}
+
+#where-to-start dt {
+  padding-bottom: 0.25rem;
+  border-bottom: 0;
+  border-radius: 0.75rem 0.75rem 0 0;
+}
+
+#where-to-start dd {
+  padding-top: 0.25rem;
+  border-top: 0;
+  border-radius: 0 0 0.75rem 0.75rem;
+}
+
+#where-to-start dd p {
+  margin: 0;
+}
+
+@media (max-width: 46em) {
+  #where-to-start dl {
+    display: block;
+  }
+
+  #where-to-start dd {
+    margin-bottom: 0.75rem;
+  }
+}
+
+#flakeradar > p img {
+  padding: 0.5rem;
+  background: var(--page);
+}
+
+/* --- search results ------------------------------------------------------- */
+
+#search-results ul.search {
+  margin: 1rem 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+}
+
+#search-results ul.search li {
+  margin: 0;
+  padding: 0.625rem 1rem;
+  border-bottom: 1px solid var(--line);
+  list-style: none;
+  background-image: none;
+}
+
+#search-results ul.search li:last-child {
+  border-bottom: 0;
+}
+
+#search-results ul.search li:hover {
+  background: var(--surface-2);
+}
+
+#search-results ul.search li > a {
+  font-weight: 600;
+}
+
+#search-results .context {
+  margin: 0.25rem 0 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+#search-results h2 {
+  margin-top: 0;
+  padding: 0;
+  border: 0;
+}
+
+.highlighted {
+  border-radius: 0.125rem;
+  box-shadow: inset 0 -2px 0 var(--signal);
+}
+
+/* --- previous, next, footer ----------------------------------------------- */
+
+.related-pages {
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.related-pages a {
+  box-sizing: border-box;
+  padding: 0.625rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+}
+
+.related-pages a:hover {
+  border-color: var(--baseline);
+}
+
+.related-pages .page-info .context {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.related-pages .page-info .title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bottom-of-page {
+  margin: 2rem 0 3rem;
+  padding: 0;
+  border: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.back-to-top {
+  top: 0.75rem !important;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  box-shadow: none;
+}
+
+@media print {
+  .page {
+    max-width: none;
+    padding: 0;
+  }
+
+  .sidebar-drawer,
+  .toc-drawer,
+  .back-to-top {
+    display: none !important;
+  }
+
+  .article-container {
+    padding: 0;
+    border: 0;
+  }
+
+  #where-to-start dl {
+    display: block;
+  }
+}

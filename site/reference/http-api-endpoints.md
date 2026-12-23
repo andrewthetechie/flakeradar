@@ -1,0 +1,1 @@
+../../target/site-gen/reference/http-api-endpoints.md

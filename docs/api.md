@@ -74,6 +74,9 @@ parameter.
 
 ## Reports
 
+For refused or failed reports, see the
+[runbook](runbooks/failed-reports.md).
+
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /api/reports/{id}` | `read` | The status of one report (`pending`, `processed` or `failed`), its counts, and its error. |
