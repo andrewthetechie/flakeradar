@@ -147,6 +147,48 @@ async fn a_flaky_test_is_filed_in_its_own_repo_with_its_evidence() {
     assert!(user_agent.starts_with("flakeradar/"), "{user_agent}");
 }
 
+#[tokio::test]
+async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .classname("tests.test_parser")
+        .name("test_parse[case-1]<*>")
+        .flakiness_score(0.5)
+        .confirmed_flake_count(2)
+        .create(&db)
+        .await;
+    let server = MockServer::start().await;
+    mount_create(
+        &server,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 7})),
+    )
+    .await;
+    file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test.id],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    let requests = server
+        .received_requests()
+        .await
+        .expect("the stub records requests");
+    let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
+    assert_eq!(
+        body["title"],
+        json!("[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>")
+    );
+}
+
 /// A fixed clock standing at the fixture instant, wrapped the way `file_for` reads it.
 fn fixture_clock() -> SharedClock {
     Arc::new(FixedClock::new(FIXTURE_INSTANT.fixed_offset()))
