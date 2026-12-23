@@ -69,6 +69,7 @@ function info(overrides: Partial<AuthInfo> = {}): AuthInfo {
     me: aMe({ access_level: "admin" }),
     totpAvailable: true,
     captchaAvailable: true,
+    provider: null,
     warnings: [],
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),
@@ -397,6 +398,10 @@ const aUser = (overrides: Partial<AdminUser> = {}): AdminUser => ({
   created_at: "2026-07-01T00:00:00Z",
   created_by_name: "",
   last_login_at: null,
+  login_method: "local",
+  last_provider_login_at: null,
+  provider_groups: null,
+  link_expires_at: null,
   ...overrides,
 });
 

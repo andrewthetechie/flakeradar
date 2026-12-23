@@ -252,6 +252,35 @@ describe("the shell", () => {
     expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
   });
 
+  it("shows both admin banners at the same time", async () => {
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () =>
+          jsonResponse(
+            200,
+            anAuthState({
+              user: aMe({ access_level: "admin" }),
+              warnings: [
+                { code: "totp_key_unreadable", affected: 2 },
+                { code: "no_local_admin", affected: 0 },
+              ],
+            }),
+          ),
+      ],
+      ...stubSignedIn(aMe({ access_level: "admin" })).slice(1),
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts[0]).toHaveTextContent("2FA secrets cannot be decrypted.");
+    expect(alerts[1]).toHaveTextContent("No active local admin exists.");
+    expect(alerts[1]).toHaveTextContent("create an admin User with a password");
+    expect(alerts[0].parentElement).toBe(alerts[1].parentElement);
+    expect(alerts[0]).toHaveClass("rounded-lg");
+    expect(alerts[1]).toHaveClass("rounded-lg");
+  });
+
   it("the admin sees the unreadable-key banner with the affected count and the repair", async () => {
     stubAuthFetch([
       [
@@ -322,5 +351,38 @@ describe("the shell", () => {
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(signedOut).toBe(true);
     await wait(() => expect(window.location.pathname).toBe("/login"));
+    expect(screen.queryByText(/identity provider may still be open/)).toBeNull();
+  });
+
+  it("sign out of a federated User notes that the provider session may still be open", async () => {
+    const user = userEvent.setup();
+    let signedOut = false;
+    const federated = aMe({ login_method: "federated" });
+    stubAuthFetch([
+      [
+        "/api/auth/logout",
+        () => {
+          signedOut = true;
+          return new Response(null, { status: 204 });
+        },
+      ],
+      [
+        "/api/auth/state",
+        () => jsonResponse(200, anAuthState({ user: signedOut ? null : federated })),
+      ],
+      ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/summary", () => jsonResponse(200, emptySummary())],
+      ["/api/tests", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+      ["/api/reports/summary", () => jsonResponse(200, { pending: 0, failed: 0 })],
+      ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
+      ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("button", { name: /ada/ })).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /ada/ }));
+    await user.click(screen.getByRole("menuitem", { name: "Log out" }));
+    await wait(() =>
+      expect(screen.getByText(/identity provider may still be open/)).toBeInTheDocument(),
+    );
   });
 });

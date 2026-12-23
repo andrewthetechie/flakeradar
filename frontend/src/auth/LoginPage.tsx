@@ -1,21 +1,53 @@
-// The login page: password first, then — when the user has 2FA — a code or
-// recovery code under the ticket the first step hands out. The server may ask
-// for an ALTCHA proof of work after repeated failures (401 with
+// The login page: the provider button above the password form when an identity
+// provider is configured, then the password step and — when the user has 2FA —
+// a code or recovery code under the ticket the first step hands out. The server
+// may ask for an ALTCHA proof of work after repeated failures (401 with
 // captcha_required), and may slow the next attempt down (429 with Retry-After,
-// counted down on the button). Focus follows the step change, and every error
-// is announced through a role="alert" line.
-import { useEffect, useRef, useState } from "react";
+// counted down on the button). A single-use link (`?link=`) names its User
+// before the person goes on, and the secret leaves the address bar at once.
+// Focus follows the step change, and every error is announced through a
+// role="alert" line.
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Centered } from "./Root";
-import { login, loginTotp, type LoginOutcome } from "./api";
+import {
+  login,
+  loginTotp,
+  previewLink,
+  startProviderLogin,
+  type LoginOutcome,
+  type ProviderLoginOut,
+} from "./api";
 import { CaptchaField } from "./CaptchaField";
+import { GENERIC_PROVIDER_ERROR, providerErrorMessage } from "./providerErrors";
+import { assign, isWebUrl } from "./redirect";
 
 type Step = { kind: "password" } | { kind: "totp"; ticket: string };
 
+type LinkState =
+  { kind: "none" } | { kind: "loading" } | { kind: "ok"; username: string } | { kind: "failed" };
+
+function tooMany(seconds: number): string {
+  return seconds > 0
+    ? `Too many attempts. Try again in ${seconds} seconds.`
+    : "Too many attempts. Try again shortly.";
+}
+
+const NETWORK_ERROR = "Could not reach the FlakeRadar API. Check your connection and try again.";
+
 export function LoginPage({
   captchaAvailable,
+  provider = null,
+  next = "/",
+  logoutNote = false,
   onSignedIn,
 }: {
   captchaAvailable: boolean;
+  /** The provider login button, or null when provider login is off. */
+  provider?: ProviderLoginOut | null;
+  /** The same-install page to return to after a provider login. */
+  next?: string;
+  /** Say that the provider session may still be open after a federated logout. */
+  logoutNote?: boolean;
   /** Called once a step answers ok: the shell re-reads /api/auth/state and
    *  moves to the return target it computed. */
   onSignedIn: () => Promise<void>;
@@ -30,9 +62,21 @@ export function LoginPage({
   const [captchaRound, setCaptchaRound] = useState(0);
   const [code, setCode] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() =>
+    providerErrorMessage(new URLSearchParams(window.location.search).get("provider_error")),
+  );
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [working, setWorking] = useState(false);
+  const [providerBusy, setProviderBusy] = useState(false);
+  // Read the single-use link once, into memory only. It is never stored in
+  // localStorage, a title or a log, and never sent in a URL query string.
+  const [linkToken] = useState<string | null>(() => {
+    const raw = new URLSearchParams(window.location.search).get("link");
+    return raw === null || raw === "" ? null : raw;
+  });
+  const [linkState, setLinkState] = useState<LinkState>(
+    linkToken === null ? { kind: "none" } : { kind: "loading" },
+  );
   // The username box takes focus on first load, and the code box takes it on
   // the step change, so keyboard users start where they type next.
   const usernameRef = useRef<HTMLInputElement>(null);
@@ -43,6 +87,42 @@ export function LoginPage({
   useEffect(() => {
     if (step.kind === "totp") codeRef.current?.focus();
   }, [step.kind]);
+
+  // Take the link secret out of the address bar and the history entry at once.
+  useLayoutEffect(() => {
+    if (linkToken === null) return;
+    const params = new URLSearchParams(window.location.search);
+    params.delete("link");
+    const query = params.toString();
+    const clean = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+    window.history.replaceState(null, "", clean);
+  }, [linkToken]);
+
+  useEffect(() => {
+    if (linkToken === null) return;
+    let cancelled = false;
+    previewLink(linkToken)
+      .then((outcome) => {
+        if (cancelled) return;
+        if (outcome.kind === "ok") {
+          setLinkState({ kind: "ok", username: outcome.username });
+        } else if (outcome.kind === "rate_limited") {
+          setLinkState({ kind: "failed" });
+          setError(tooMany(outcome.retryAfterSeconds));
+        } else {
+          setLinkState({ kind: "failed" });
+          setError("This link is not valid or has expired. Ask an admin to send you a new link.");
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLinkState({ kind: "failed" });
+        setError(NETWORK_ERROR);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [linkToken]);
 
   // The 429 wait counts down once, on the wall clock, and disables the form
   // while it runs.
@@ -75,11 +155,7 @@ export function LoginPage({
         }
         return;
       case "rate_limited":
-        setError(
-          outcome.retryAfterSeconds > 0
-            ? `Too many attempts. Try again in ${outcome.retryAfterSeconds} seconds.`
-            : "Too many attempts. Try again shortly.",
-        );
+        setError(tooMany(outcome.retryAfterSeconds));
         setWaitSeconds(outcome.retryAfterSeconds);
         return;
     }
@@ -93,7 +169,7 @@ export function LoginPage({
       await apply(outcome);
     } catch {
       // No response at all (network down, the server gone): announce it.
-      setError("Could not reach the FlakeRadar API. Check your connection and try again.");
+      setError(NETWORK_ERROR);
     } finally {
       setWorking(false);
     }
@@ -109,9 +185,52 @@ export function LoginPage({
       );
       await apply(outcome);
     } catch {
-      setError("Could not reach the FlakeRadar API. Check your connection and try again.");
+      setError(NETWORK_ERROR);
     } finally {
       setWorking(false);
+    }
+  };
+
+  const providerReady =
+    provider !== null && !providerBusy && (linkToken === null || linkState.kind === "ok");
+
+  const startProvider = async () => {
+    if (!providerReady) return;
+    setProviderBusy(true);
+    setError(null);
+    try {
+      const outcome = await startProviderLogin(next, linkToken);
+      if (outcome.kind === "ok") {
+        if (!isWebUrl(outcome.authorizeUrl)) {
+          setError(
+            "The identity provider returned an invalid address. Ask an operator to check the provider settings.",
+          );
+          return;
+        }
+        assign(outcome.authorizeUrl);
+        return;
+      }
+      if (outcome.kind === "rate_limited") {
+        setError(tooMany(outcome.retryAfterSeconds));
+        return;
+      }
+      if (outcome.status === 404) {
+        setError(
+          linkToken === null
+            ? "Provider login is not configured. Ask an operator to configure the identity provider."
+            : "This link is not valid or has expired. Ask an admin to send you a new link.",
+        );
+      } else if (outcome.status === 502 || outcome.status === 503) {
+        setError(
+          "FlakeRadar could not reach the identity provider. Ask an operator to check the provider connection, or sign in with your password.",
+        );
+      } else {
+        setError(GENERIC_PROVIDER_ERROR);
+      }
+    } catch {
+      setError(NETWORK_ERROR);
+    } finally {
+      setProviderBusy(false);
     }
   };
 
@@ -132,17 +251,60 @@ export function LoginPage({
         </h1>
         <p className="mt-1 text-xs text-muted">
           {step.kind === "password"
-            ? "Sign in with the username and password an admin set for you."
+            ? provider !== null
+              ? "Sign in through your identity provider, or with the username and password an admin set for you."
+              : "Sign in with the username and password an admin set for you."
             : useRecovery
               ? "Enter one of your recovery codes — each works once."
               : "Enter the 6-digit code from your authenticator app."}
         </p>
+        {logoutNote && step.kind === "password" && (
+          <p
+            role="status"
+            className="mt-3 rounded-md border border-line bg-surface px-3 py-2 text-[13px]"
+          >
+            You signed out of FlakeRadar. Your session at the identity provider may still be open.
+            End it there if this computer is shared.
+          </p>
+        )}
         {error && (
           <p
             role="alert"
             className="mt-3 rounded-md border border-critical/60 bg-critical/10 px-3 py-2 text-[13px]"
           >
             {error}
+          </p>
+        )}
+        {step.kind === "password" && linkToken !== null && (
+          <div className="mt-4 text-[13px] text-text-2">
+            {linkState.kind === "loading" && (
+              <p role="status" className="text-muted">
+                Checking this link…
+              </p>
+            )}
+            {linkState.kind === "ok" && (
+              <p>
+                This single-use link signs in <strong>{linkState.username}</strong>.
+              </p>
+            )}
+          </div>
+        )}
+        {step.kind === "password" && provider !== null && (
+          <div className="mt-4 flex flex-col gap-2">
+            <button
+              type="button"
+              className="btn py-1.5 text-sm"
+              disabled={!providerReady}
+              onClick={() => void startProvider()}
+            >
+              {providerBusy ? "Opening the identity provider…" : provider.button_label}
+            </button>
+            <p className="text-center text-[11px] text-muted">or sign in with a password</p>
+          </div>
+        )}
+        {step.kind === "password" && provider === null && linkToken !== null && (
+          <p className="mt-4 text-[13px] text-text-2">
+            Provider login is not configured. Ask an operator to configure the identity provider.
           </p>
         )}
         <form

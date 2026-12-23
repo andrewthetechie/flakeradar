@@ -39,10 +39,14 @@ export default function Root() {
   // A 401 mid-session ends the signed-in render at once, even before the next
   // state call: the pages' requests would only 401 again.
   const [lostSession, setLostSession] = useState(false);
+  // The provider session note shows on /login after a federated User logs out.
+  const [logoutNote, setLogoutNote] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
-      setState(await fetchAuthState());
+      const nextState = await fetchAuthState();
+      setState(nextState);
+      if (nextState.user !== null) setLogoutNote(false);
       setLostSession(false);
       setLoadError(null);
     } catch (e) {
@@ -68,15 +72,17 @@ export default function Root() {
   }, [refresh]);
 
   const signOut = useCallback(async () => {
+    const federated = state?.user?.login_method === "federated";
     try {
       await logout();
     } catch {
       // A failed logout (the session already died) must not trap the user:
       // the re-read state below is what decides the next page.
     }
+    setLogoutNote(federated);
     await refresh();
     navigate("/login", true);
-  }, [refresh]);
+  }, [refresh, state?.user?.login_method]);
 
   if (state == null) {
     return (
@@ -128,7 +134,13 @@ export default function Root() {
     return (
       <>
         <Rewrite to={url} />
-        <LoginPage captchaAvailable={state.captcha_available} onSignedIn={onSignedIn} />
+        <LoginPage
+          captchaAvailable={state.captcha_available}
+          provider={state.provider ?? null}
+          next={target}
+          logoutNote={logoutNote}
+          onSignedIn={onSignedIn}
+        />
       </>
     );
   }
@@ -212,6 +224,7 @@ function info(
     me,
     totpAvailable: state.totp_available,
     captchaAvailable: state.captcha_available,
+    provider: state.provider ?? null,
     warnings: state.warnings ?? [],
     refresh,
     signOut,
@@ -256,25 +269,35 @@ function PageFrame({ me, auth, children }: { me: Me; auth: AuthInfo; children: R
   );
 }
 
-/** The one banner the contract asks for: stored 2FA secrets cannot be read,
- *  how many Users are affected, and the repair. Shown to admins on every page,
- *  because the moment it matters is a sign-in. */
+/** The admin banners: stored 2FA secrets cannot be read, or no active local
+ *  admin exists while provider login is configured. Each banner is its own
+ *  alert and both can show at the same time. */
 export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) {
   const unreadable = warnings.find((w) => w.code === "totp_key_unreadable");
-  if (!unreadable) return null;
-  const affected = unreadable.affected;
+  const noLocalAdmin = warnings.some((w) => w.code === "no_local_admin");
+  if (!unreadable && !noLocalAdmin) return null;
+  const affected = unreadable?.affected ?? 0;
+  const alert = "rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]";
   return (
-    <div
-      role="alert"
-      className="mb-4 rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
-    >
-      <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
-      {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current encryption
-      key cannot read; their second factor never verifies. Repair: set FLAKERADAR_ENCRYPTION_KEY (or
-      FLAKERADAR_ENCRYPTION_KEY_FILE) to the key those secrets were encrypted with; if the key was
-      replaced, also set the old key as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start
-      re-encrypts every secret under the new key. Each affected user can then turn 2FA off and on
-      again, or an admin resets it.
+    <div className="mb-4 flex flex-col gap-2">
+      {unreadable && (
+        <div role="alert" className={alert}>
+          <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
+          {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current
+          encryption key cannot read; their second factor never verifies. Repair: set
+          FLAKERADAR_ENCRYPTION_KEY (or FLAKERADAR_ENCRYPTION_KEY_FILE) to the key those secrets
+          were encrypted with; if the key was replaced, also set the old key as
+          FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start re-encrypts every secret under the
+          new key. Each affected user can then turn 2FA off and on again, or an admin resets it.
+        </div>
+      )}
+      {noLocalAdmin && (
+        <div role="alert" className={alert}>
+          <strong>No active local admin exists.</strong> Provider login is configured, so a provider
+          failure can lock out every admin. Set a password for an admin User to make them a Local
+          User, or create an admin User with a password.
+        </div>
+      )}
     </div>
   );
 }

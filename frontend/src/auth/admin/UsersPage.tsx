@@ -2,10 +2,11 @@
 // access and Scope, disable/enable, the password reset, the 2FA reset, and
 // delete with a typed confirmation. A refused change — the last active admin,
 // mostly — announces the server's detail in place.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { breakable } from "../../breakable";
 import { Overlay } from "../../components/Overlay";
 import { Pagination } from "../../components/Pagination";
-import { formatWhen } from "../../format";
+import { formatExpiry, formatWhen } from "../../format";
 import { useQueryState } from "../../urlState";
 import { AdminNav } from "./AdminNav";
 import { AccessPill, AdminError, AdminSection } from "./pieces";
@@ -13,7 +14,9 @@ import { scopeSentence } from "./scopeSentence";
 import {
   adminResetTotp,
   adminSetPassword,
+  cancelUserLink,
   createUser,
+  createUserLink,
   disableUser,
   enableUser,
   deleteUser,
@@ -27,6 +30,7 @@ import type { AccessLevel } from "../api";
 import { ApiRequestError } from "../api";
 import { useAuth } from "../AuthContext";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { CopyButton } from "../CopyButton";
 import { useConfirmAction } from "../useConfirmAction";
 import { ScopeEditor } from "../ScopeEditor";
 
@@ -49,7 +53,7 @@ function serializeListUrl(s: ListUrl): string {
 }
 
 export function UsersPage() {
-  const { me } = useAuth();
+  const { me, provider } = useAuth();
   const [{ page: pageNumber }, setPageNumber] = useQueryState(parseListUrl, serializeListUrl);
   const [page, setPage] = useState<UserPage | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -60,6 +64,15 @@ export function UsersPage() {
     user: AdminUser;
   } | null>(null);
   const [resetting, setResetting] = useState<AdminUser | null>(null);
+  const [linkDialog, setLinkDialog] = useState<{
+    user: AdminUser;
+    url: string;
+    expires_at: string;
+    replaced: boolean;
+  } | null>(null);
+  const [linkingId, setLinkingId] = useState<number | null>(null);
+  const [cancellingId, setCancellingId] = useState<number | null>(null);
+  const linkTrigger = useRef<HTMLElement | null>(null);
 
   const reload = useCallback(async () => {
     try {
@@ -75,6 +88,48 @@ export function UsersPage() {
   }, [reload]);
 
   const confirm = useConfirmAction(() => setConfirming(null));
+
+  // The link button goes down while the request runs and loses focus; return
+  // focus to the row button when the dialog closes.
+  useEffect(() => {
+    if (linkDialog !== null || linkTrigger.current === null) return;
+    const trigger = linkTrigger.current;
+    linkTrigger.current = null;
+    if (trigger.isConnected) trigger.focus();
+  }, [linkDialog]);
+
+  const sendLink = async (user: AdminUser, trigger: HTMLElement | null) => {
+    linkTrigger.current = trigger;
+    setLinkingId(user.id);
+    setError(null);
+    try {
+      const created = await createUserLink(user.id);
+      setLinkDialog({
+        user,
+        url: created.url,
+        expires_at: created.expires_at,
+        replaced: user.link_expires_at != null,
+      });
+      await reload();
+    } catch (e) {
+      setError(e instanceof ApiRequestError ? e.detail : String(e));
+    } finally {
+      setLinkingId(null);
+    }
+  };
+
+  const cancelLink = async (user: AdminUser) => {
+    setCancellingId(user.id);
+    setError(null);
+    try {
+      await cancelUserLink(user.id);
+      await reload();
+    } catch (e) {
+      setError(e instanceof ApiRequestError ? e.detail : String(e));
+    } finally {
+      setCancellingId(null);
+    }
+  };
 
   return (
     <div>
@@ -102,6 +157,15 @@ export function UsersPage() {
                     Username
                   </th>
                   <th scope="col" className="px-4 py-1.5 font-medium">
+                    Login method
+                  </th>
+                  <th scope="col" className="px-4 py-1.5 font-medium">
+                    Last provider login
+                  </th>
+                  <th scope="col" className="px-4 py-1.5 font-medium">
+                    Groups
+                  </th>
+                  <th scope="col" className="px-4 py-1.5 font-medium">
                     Access
                   </th>
                   <th scope="col" className="px-4 py-1.5 font-medium">
@@ -122,85 +186,134 @@ export function UsersPage() {
                 </tr>
               </thead>
               <tbody>
-                {page.items.map((user) => (
-                  <tr key={user.id} className="border-b border-line/60 align-top">
-                    <td className="px-4 py-1.5 font-medium">
-                      {user.username}
-                      <div className="text-[11px] font-normal text-muted">
-                        by {createdBy(user) || "—"}, {formatWhen(user.created_at)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-1.5">
-                      <AccessPill level={user.access_level} />
-                    </td>
-                    <td className="max-w-72 px-4 py-1.5">
-                      {scopeSentence(user.all_repos, user.repos)}
-                    </td>
-                    <td className="px-4 py-1.5">
-                      {user.disabled_at ? (
-                        <span className="text-critical">disabled</span>
-                      ) : (
-                        <span className="text-muted">active</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-1.5">
-                      {user.totp_enabled ? "on" : "—"}
-                      {user.second_factor_blocked && (
-                        <div className="text-[11px] text-critical">
-                          codes blocked: too many wrong ones. Reset 2FA to lift it.
+                {page.items.map((user) => {
+                  const federated = isFederated(user);
+                  return (
+                    <tr key={user.id} className="border-b border-line/60 align-top">
+                      <td className="px-4 py-1.5 font-medium">
+                        {user.username}
+                        <div className="text-[11px] font-normal text-muted">
+                          by {createdBy(user) || "—"}, {formatWhen(user.created_at)}
                         </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-1.5 whitespace-nowrap">
-                      {user.last_login_at ? formatWhen(user.last_login_at) : "never"}
-                    </td>
-                    <td className="px-4 py-1.5">
-                      <div className="flex flex-wrap justify-end gap-1">
-                        <button type="button" className="btn" onClick={() => setEditing(user)}>
-                          Edit
-                        </button>
+                      </td>
+                      <td className="px-4 py-1.5">
+                        {federated ? "federated" : "local"}
+                        {user.link_expires_at && (
+                          <div className="text-[11px] text-signal">
+                            link expires {formatExpiry(user.link_expires_at)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-1.5 whitespace-nowrap">
+                        {user.last_provider_login_at
+                          ? formatWhen(user.last_provider_login_at)
+                          : "never"}
+                      </td>
+                      <td className="max-w-56 px-4 py-1.5 text-xs">
+                        {groupsText(user.provider_groups)}
+                      </td>
+                      <td className="px-4 py-1.5">
+                        <AccessPill level={user.access_level} />
+                      </td>
+                      <td className="max-w-72 px-4 py-1.5">
+                        {scopeSentence(user.all_repos, user.repos)}
+                      </td>
+                      <td className="px-4 py-1.5">
                         {user.disabled_at ? (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => setConfirming({ kind: "enable", user })}
-                          >
-                            Enable
-                          </button>
+                          <span className="text-critical">disabled</span>
                         ) : (
-                          user.id !== me.id && (
+                          <span className="text-muted">active</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-1.5">
+                        {federated ? (
+                          "—"
+                        ) : (
+                          <>
+                            {user.totp_enabled ? "on" : "—"}
+                            {user.second_factor_blocked && (
+                              <div className="text-[11px] text-critical">
+                                codes blocked: too many wrong ones. Reset 2FA to lift it.
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td className="px-4 py-1.5 whitespace-nowrap">
+                        {user.last_login_at ? formatWhen(user.last_login_at) : "never"}
+                      </td>
+                      <td className="px-4 py-1.5">
+                        <div className="flex flex-wrap justify-end gap-1">
+                          <button type="button" className="btn" onClick={() => setEditing(user)}>
+                            Edit
+                          </button>
+                          {user.disabled_at ? (
                             <button
                               type="button"
                               className="btn"
-                              onClick={() => setConfirming({ kind: "disable", user })}
+                              onClick={() => setConfirming({ kind: "enable", user })}
                             >
-                              Disable
+                              Enable
                             </button>
-                          )
-                        )}
-                        <button type="button" className="btn" onClick={() => setResetting(user)}>
-                          Set password
-                        </button>
-                        {(user.totp_enabled || user.second_factor_blocked) && (
+                          ) : (
+                            user.id !== me.id && (
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => setConfirming({ kind: "disable", user })}
+                              >
+                                Disable
+                              </button>
+                            )
+                          )}
+                          {provider !== null && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={linkingId === user.id}
+                              onClick={(e) => void sendLink(user, e.currentTarget)}
+                            >
+                              {linkingId === user.id
+                                ? "Sending…"
+                                : user.link_expires_at
+                                  ? "Replace link"
+                                  : "Send link"}
+                            </button>
+                          )}
+                          {user.link_expires_at && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={cancellingId === user.id}
+                              onClick={() => void cancelLink(user)}
+                            >
+                              {cancellingId === user.id ? "Cancelling…" : "Cancel link"}
+                            </button>
+                          )}
+                          <button type="button" className="btn" onClick={() => setResetting(user)}>
+                            Set password
+                          </button>
+                          {!federated && (user.totp_enabled || user.second_factor_blocked) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => setConfirming({ kind: "reset-totp", user })}
+                            >
+                              Reset 2FA
+                            </button>
+                          )}
                           <button
                             type="button"
-                            className="btn"
-                            onClick={() => setConfirming({ kind: "reset-totp", user })}
+                            className="btn border-critical/60 text-critical"
+                            onClick={() => setConfirming({ kind: "delete", user })}
                           >
-                            Reset 2FA
+                            Delete
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn border-critical/60 text-critical"
-                          onClick={() => setConfirming({ kind: "delete", user })}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -238,6 +351,15 @@ export function UsersPage() {
       )}
       {resetting && (
         <ResetPasswordDialog user={resetting} onClose={() => setResetting(null)} onSaved={reload} />
+      )}
+      {linkDialog && (
+        <LinkDialog
+          user={linkDialog.user}
+          url={linkDialog.url}
+          expiresAt={linkDialog.expires_at}
+          replaced={linkDialog.replaced}
+          onClose={() => setLinkDialog(null)}
+        />
       )}
       {confirming && (
         <ConfirmDialog
@@ -278,6 +400,16 @@ export function UsersPage() {
       )}
     </div>
   );
+}
+
+function isFederated(user: AdminUser): boolean {
+  return user.login_method === "federated";
+}
+
+function groupsText(groups: string[] | null | undefined): string {
+  if (groups == null) return "unknown";
+  if (groups.length === 0) return "none";
+  return groups.join(", ");
 }
 
 function confirmBody({ kind, user }: { kind: string; user: AdminUser }) {
@@ -325,15 +457,18 @@ function UserFormDialog({
 }) {
   const [username, setUsername] = useState(user?.username ?? "");
   const [password, setPassword] = useState("");
+  const [loginMethod, setLoginMethod] = useState<"local" | "federated">("local");
   const [accessLevel, setAccessLevel] = useState<AccessLevel>(user?.access_level ?? "read");
   const [allRepos, setAllRepos] = useState(user?.all_repos ?? false);
   const [repos, setRepos] = useState<string[]>(user?.repos ?? []);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const admin = accessLevel === "admin";
+  const federated = loginMethod === "federated";
   const effectiveAll = admin ? true : allRepos;
   const scopeReady = effectiveAll || repos.length > 0;
-  const ready = username.trim() !== "" && (user != null || password.length > 0) && scopeReady;
+  const ready =
+    username.trim() !== "" && (user != null || federated || password.length > 0) && scopeReady;
 
   const save = async () => {
     setWorking(true);
@@ -342,7 +477,7 @@ function UserFormDialog({
       if (user == null) {
         await createUser({
           username: username.trim(),
-          password,
+          ...(federated ? {} : { password }),
           access_level: accessLevel,
           all_repos: effectiveAll,
           repos: effectiveAll ? [] : repos,
@@ -379,20 +514,52 @@ function UserFormDialog({
                 onChange={(e) => setUsername(e.target.value)}
               />
             </label>
-            <label className="block text-xs text-text-2">
-              Initial password
-              <input
-                className="control mt-1 w-full"
-                type="password"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-              />
-              <span className="mt-1 block text-[11px] text-muted">
-                The user must replace it at first sign-in. 12+ characters, a letter, a digit and a
-                special character.
-              </span>
-            </label>
+            <fieldset>
+              <legend className="mb-1 text-xs text-text-2">Login method</legend>
+              <div className="flex gap-3 text-xs text-text-2">
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="radio"
+                    name="login-method"
+                    className="size-3.5 accent-(--signal)"
+                    checked={loginMethod === "local"}
+                    onChange={() => setLoginMethod("local")}
+                  />
+                  Local User
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="radio"
+                    name="login-method"
+                    className="size-3.5 accent-(--signal)"
+                    checked={loginMethod === "federated"}
+                    onChange={() => setLoginMethod("federated")}
+                  />
+                  Federated User
+                </label>
+              </div>
+              <p className="mt-1 text-[11px] text-muted">
+                {federated
+                  ? "A Federated User signs in only through the identity provider. Send a single-use link after you create the User."
+                  : "A Local User signs in with a FlakeRadar password."}
+              </p>
+            </fieldset>
+            {!federated && (
+              <label className="block text-xs text-text-2">
+                Initial password
+                <input
+                  className="control mt-1 w-full"
+                  type="password"
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+                <span className="mt-1 block text-[11px] text-muted">
+                  The user must replace it at first sign-in. 12+ characters, a letter, a digit and a
+                  special character.
+                </span>
+              </label>
+            )}
           </>
         ) : (
           <p className="text-sm text-text-2">
@@ -473,6 +640,13 @@ function ResetPasswordDialog({
   return (
     <Overlay variant="modal" label={`Set a new password for ${user.username}`} onClose={onClose}>
       <h2 className="mb-3 text-base font-semibold">Set a new password for {user.username}</h2>
+      {isFederated(user) && (
+        <p className="mb-3 rounded-md border border-signal/60 bg-signal/10 px-3 py-2 text-[13px]">
+          Setting a password turns <strong>{user.username}</strong> into a Local User. The User
+          signs in with a password from now on, and their provider identity, sessions and MCP
+          connections end.
+        </p>
+      )}
       {error && <AdminError message={error} />}
       <div className="flex flex-col gap-3">
         <label className="block text-xs text-text-2">
@@ -514,6 +688,41 @@ function ResetPasswordDialog({
             {working ? "Saving…" : "Set password"}
           </button>
         </div>
+      </div>
+    </Overlay>
+  );
+}
+
+function LinkDialog({
+  user,
+  url,
+  expiresAt,
+  replaced,
+  onClose,
+}: {
+  user: AdminUser;
+  url: string;
+  expiresAt: string;
+  replaced: boolean;
+  onClose: () => void;
+}) {
+  const label = `Single-use link for ${user.username}`;
+  return (
+    <Overlay variant="modal" label={label} onClose={onClose}>
+      <h2 className="mb-2 text-base font-semibold">{label}</h2>
+      <p className="mb-2 text-sm text-text-2">
+        Send this link to {user.username}. It works once and expires {formatExpiry(expiresAt)}.
+        {replaced && " This link replaces the previous link."}
+      </p>
+      <p className="mb-2 text-xs text-muted">This URL is shown once. Copy it now.</p>
+      <pre className="mb-3 overflow-x-auto rounded-md border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed">
+        {breakable(url)}
+      </pre>
+      <div className="flex justify-end gap-2">
+        <CopyButton text={url} label="Copy link" />
+        <button type="button" className="btn" onClick={onClose}>
+          Done
+        </button>
       </div>
     </Overlay>
   );

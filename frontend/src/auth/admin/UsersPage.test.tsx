@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { UsersPage } from "./UsersPage";
 import { AuthContext, type AuthInfo } from "../AuthContext";
 import { jsonResponse, stubAuthFetch, aMe } from "../../test/authStub";
-import { formatWhen } from "../../format";
+import { formatExpiry, formatWhen } from "../../format";
 import type { AdminUser } from "../adminApi";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -25,15 +25,20 @@ function aUser(overrides: Partial<AdminUser> = {}): AdminUser {
     created_at: "2026-07-01T00:00:00Z",
     created_by_name: "ada",
     last_login_at: "2026-07-20T08:00:00Z",
+    login_method: "local",
+    last_provider_login_at: null,
+    provider_groups: null,
+    link_expires_at: null,
     ...overrides,
   };
 }
 
-function renderPage(me = aMe({ access_level: "admin" })) {
+function renderPage(me = aMe({ access_level: "admin" }), provider: AuthInfo["provider"] = null) {
   const info: AuthInfo = {
     me,
     totpAvailable: true,
     captchaAvailable: true,
+    provider,
     warnings: [],
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),
@@ -80,8 +85,210 @@ describe("UsersPage", () => {
     expect(within(bobRow!).getByText(formatWhen("2026-07-20T08:00:00Z"))).toBeInTheDocument();
     const carolRow = rowOf("carol")[0];
     expect(within(carolRow!).getByText("disabled")).toBeInTheDocument();
-    expect(within(carolRow!).getByText("never")).toBeInTheDocument();
+    expect(within(carolRow!).getAllByText("never")).toHaveLength(2);
     expect(within(carolRow!).getByText("All repos")).toBeInTheDocument();
+  });
+
+  it("shows login method, last provider login and groups, and hides 2FA reset for federated Users", async () => {
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 4,
+                username: "carol",
+                login_method: "federated",
+                last_login_at: null,
+                last_provider_login_at: "2026-07-20T08:00:00Z",
+                provider_groups: ["team-a", "team-b"],
+                totp_enabled: true,
+              }),
+              aUser({ id: 5, username: "dave", login_method: "federated", provider_groups: null }),
+              aUser({ id: 6, username: "erin", login_method: "federated", provider_groups: [] }),
+            ],
+            total: 3,
+          }),
+      ],
+    ]);
+    renderPage();
+    expect(await screen.findByText("carol")).toBeInTheDocument();
+    for (const header of ["Login method", "Last provider login", "Groups"]) {
+      expect(screen.getByRole("columnheader", { name: header })).toBeInTheDocument();
+    }
+    const carol = rowOf("carol")[0]!;
+    expect(within(carol).getByText("federated")).toBeInTheDocument();
+    expect(within(carol).getByText(formatWhen("2026-07-20T08:00:00Z"))).toBeInTheDocument();
+    expect(within(carol).getByText("team-a, team-b")).toBeInTheDocument();
+    expect(within(carol).queryByRole("button", { name: "Reset 2FA" })).toBeNull();
+    const dave = rowOf("dave")[0]!;
+    expect(within(dave).getByText("unknown")).toBeInTheDocument();
+    const erin = rowOf("erin")[0]!;
+    expect(within(erin).getByText("none")).toBeInTheDocument();
+  });
+
+  it("creates a federated User without a password", async () => {
+    const user = userEvent.setup();
+    const posts: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users" && init?.method === "POST") {
+          posts.push(JSON.parse(String(init.body)));
+          return Promise.resolve(jsonResponse(200, aUser()));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [], total: 0 }));
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await user.click(await screen.findByRole("button", { name: "Create user" }));
+    const dialog = screen.getByRole("dialog", { name: "Create user" });
+    await user.click(within(dialog).getByRole("radio", { name: "Federated User" }));
+    expect(within(dialog).queryByLabelText("Initial password")).toBeNull();
+    await user.type(within(dialog).getByLabelText("Username"), "dave");
+    await user.click(within(dialog).getByLabelText(/All repos/));
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(posts[0]).toBeDefined());
+    expect(posts[0]).toEqual({
+      username: "dave",
+      access_level: "read",
+      all_repos: true,
+      repos: [],
+    });
+    expect("password" in (posts[0] as object)).toBe(false);
+  });
+
+  it("sends, replaces and cancels a link with the URL shown once and focus back on the row", async () => {
+    const user = userEvent.setup();
+    let linked = false;
+    let links = 0;
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        calls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url === "/api/admin/users/2/link" && init?.method === "POST") {
+          links++;
+          linked = true;
+          return Promise.resolve(
+            jsonResponse(200, {
+              url: `http://localhost:8000/login?link=secret-${links}`,
+              expires_at: "2026-07-29T12:00:00Z",
+            }),
+          );
+        }
+        if (url === "/api/admin/users/2/link" && init?.method === "DELETE") {
+          linked = false;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 2,
+                username: "carol",
+                login_method: "federated",
+                link_expires_at: linked ? "2026-07-29T12:00:00Z" : null,
+              }),
+            ],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("carol");
+    await user.click(screen.getByRole("button", { name: "Send link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
+    expect(dialog).toHaveTextContent("http://localhost:8000/login?link=secret-1");
+    expect(dialog).toHaveTextContent(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
+    expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("http://localhost:8000/login?link=secret-1")).toBeNull();
+    const replace = screen.getByRole("button", { name: "Replace link" });
+    expect(replace).toHaveFocus();
+
+    await user.click(replace);
+    const second = await screen.findByRole("dialog", { name: "Single-use link for carol" });
+    expect(second).toHaveTextContent("http://localhost:8000/login?link=secret-2");
+    expect(second).toHaveTextContent("This link replaces the previous link.");
+    await user.click(within(second).getByRole("button", { name: "Done" }));
+
+    await user.click(screen.getByRole("button", { name: "Cancel link" }));
+    await vi.waitFor(() => expect(calls).toContain("DELETE /api/admin/users/2/link"));
+    expect(await screen.findByRole("button", { name: "Send link" })).toBeInTheDocument();
+  });
+
+  it("announces a refused link and a refused cancel", async () => {
+    const user = userEvent.setup();
+    let linkAttempt = 0;
+    let cancelAttempt = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/link" && init?.method === "POST") {
+          linkAttempt++;
+          return Promise.resolve(jsonResponse(409, { detail: "Provider login is not configured" }));
+        }
+        if (url === "/api/admin/users/2/link" && init?.method === "DELETE") {
+          cancelAttempt++;
+          return Promise.resolve(jsonResponse(404, { detail: "This User has no active link" }));
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [
+              aUser({
+                username: "carol",
+                login_method: "federated",
+                link_expires_at: "2026-07-29T12:00:00Z",
+              }),
+            ],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("carol");
+    await user.click(screen.getByRole("button", { name: "Replace link" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Provider login is not configured"),
+    );
+    await user.click(screen.getByRole("button", { name: "Cancel link" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("This User has no active link"),
+    );
+    expect(linkAttempt).toBe(1);
+    expect(cancelAttempt).toBe(1);
+  });
+
+  it("warns that a password makes a federated User local", async () => {
+    const user = userEvent.setup();
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 2,
+                username: "carol",
+                login_method: "federated",
+                totp_enabled: true,
+              }),
+            ],
+            total: 1,
+          }),
+      ],
+    ]);
+    renderPage();
+    await screen.findByText("carol");
+    expect(screen.queryByRole("button", { name: "Reset 2FA" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Set password" }));
+    const dialog = screen.getByRole("dialog", { name: "Set a new password for carol" });
+    expect(dialog).toHaveTextContent("turns carol into a Local User");
   });
 
   it("starts a new user as read with no Repo and keeps Save disabled until a Scope is chosen", async () => {

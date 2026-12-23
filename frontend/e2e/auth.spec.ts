@@ -13,6 +13,7 @@ import { expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { defaultMe, mockApi, type Mock } from "./mockApi";
 import { readFixture } from "./fixtures";
+import { formatExpiry, formatWhen } from "../src/format";
 import { test } from "./sharedFixture";
 
 const SHOTS = process.env.AUTH_UI_SHOTS;
@@ -1432,3 +1433,251 @@ test.describe("auth: MCP sign-in (PR 3)", () => {
 });
 
 const authorizeQuery = "response_type=code&client_id=cursor-1&scope=mcp%3Awrite";
+
+test.describe("auth: provider login and single-use links (issue 432)", () => {
+  const provider = { button_label: "Sign in with Keycloak" };
+  const signedOut = {
+    setup_required: false,
+    user: null,
+    totp_available: true,
+    captcha_available: true,
+    provider,
+  };
+
+  test("the provider button sits above the password form and starts a provider login", async ({
+    page,
+    apiFailures,
+  }) => {
+    const startBodies: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/auth\/state$/, body: signedOut },
+      {
+        match: /^\/api\/auth\/oidc\/start$/,
+        method: "POST",
+        onCall: (req) => startBodies.push(req.postDataJSON()),
+        body: { authorize_url: "https://idp.example/authorize?state=s1" },
+      },
+    ]);
+    await page.route("https://idp.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: "<html><body><h1>Identity provider</h1></body></html>",
+      }),
+    );
+    await page.goto("/login?next=%2Faccount");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    const button = page.getByRole("button", { name: "Sign in with Keycloak" });
+    await expect(button).toBeVisible();
+    const username = page.getByLabel("Username");
+    await expect(username).toBeVisible();
+    await expect(page.getByLabel("Password")).toBeVisible();
+    const buttonBox = await button.boundingBox();
+    const usernameBox = await username.boundingBox();
+    expect(buttonBox!.y).toBeLessThan(usernameBox!.y);
+    await shot(page, "15-provider-login");
+    await button.click();
+    await page.waitForURL("https://idp.example/**");
+    expect(startBodies).toEqual([{ next: "/account" }]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("a link page removes the secret at once, names the User, and posts it only in bodies", async ({
+    page,
+    apiFailures,
+  }) => {
+    const linkBodies: unknown[] = [];
+    const startBodies: unknown[] = [];
+    const urls: string[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/auth\/state$/, body: signedOut },
+      {
+        match: /^\/api\/auth\/link$/,
+        method: "POST",
+        onCall: (req) => {
+          urls.push(req.url());
+          linkBodies.push(req.postDataJSON());
+        },
+        body: { username: "carol" },
+      },
+      {
+        match: /^\/api\/auth\/oidc\/start$/,
+        method: "POST",
+        onCall: (req) => {
+          urls.push(req.url());
+          startBodies.push(req.postDataJSON());
+        },
+        body: { authorize_url: "https://idp.example/authorize?state=s2" },
+      },
+    ]);
+    await page.route("https://idp.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: "<html><body><h1>Identity provider</h1></body></html>",
+      }),
+    );
+    await page.goto("/login?link=super-secret-link-token");
+    await expect(page).toHaveURL(/\/login$/);
+    const pageState = await page.evaluate(() => ({
+      href: window.location.href,
+      title: document.title,
+      storage: window.localStorage.length,
+      text: document.body.textContent ?? "",
+    }));
+    expect(pageState.href).not.toContain("super-secret-link-token");
+    expect(pageState.title).not.toContain("super-secret-link-token");
+    expect(pageState.storage).toBe(0);
+    expect(pageState.text).not.toContain("super-secret-link-token");
+    await expect(page.getByText(/This single-use link signs in/)).toContainText("carol");
+    await shot(page, "16-link-page");
+    await page.getByRole("button", { name: "Sign in with Keycloak" }).click();
+    await page.waitForURL("https://idp.example/**");
+    expect(linkBodies).toEqual([{ token: "super-secret-link-token" }]);
+    expect(startBodies).toEqual([{ next: "/", link: "super-secret-link-token" }]);
+    expect(urls.join(" ")).not.toContain("super-secret-link-token");
+    mocks.assertNoUnmocked();
+  });
+
+  test("a refused provider login names the reason and who can fix it; an unknown code stays general", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [{ match: /^\/api\/auth\/state$/, body: signedOut }]);
+    await page.goto("/login?provider_error=disabled");
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText("This User is disabled. Ask an admin to enable the User.");
+    await shot(page, "17-provider-refusal");
+    await page.goto("/login?provider_error=not-a-real-code");
+    await expect(alert).toContainText("Provider login did not complete.");
+    await expect(page.locator("body")).not.toContainText("not-a-real-code");
+    mocks.assertNoUnmocked();
+  });
+
+  test("admin links a federated User: the URL shows once with its expiry, then replace and cancel work", async ({
+    page,
+    apiFailures,
+  }) => {
+    let linked = false;
+    let links = 0;
+    let cancels = 0;
+    const carol = {
+      id: 2,
+      username: "carol",
+      access_level: "read",
+      all_repos: false,
+      repos: ["acme/web"],
+      must_change_password: false,
+      totp_enabled: false,
+      second_factor_blocked: false,
+      disabled_at: null,
+      created_at: "2026-07-01T00:00:00Z",
+      created_by_name: "ada",
+      last_login_at: "2026-07-20T08:00:00Z",
+      login_method: "federated",
+      last_provider_login_at: "2026-07-20T08:00:00Z",
+      provider_groups: ["team-a", "team-b"],
+      link_expires_at: null,
+    };
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          provider,
+          warnings: [],
+        },
+      },
+      {
+        match: /^\/api\/admin\/users$/,
+        method: "GET",
+        bodyFn: () => ({
+          items: [defaultMe, { ...carol, link_expires_at: linked ? "2026-07-29T12:00:00Z" : null }],
+          total: 2,
+        }),
+      },
+      {
+        match: /^\/api\/admin\/users\/2\/link$/,
+        method: "POST",
+        bodyFn: () => {
+          links++;
+          linked = true;
+          return {
+            url: `http://127.0.0.1:4173/login?link=secret-${links}`,
+            expires_at: "2026-07-29T12:00:00Z",
+          };
+        },
+      },
+      {
+        match: /^\/api\/admin\/users\/2\/link$/,
+        method: "DELETE",
+        status: 204,
+        onCall: () => {
+          cancels++;
+          linked = false;
+        },
+      },
+    ]);
+    await page.goto("/admin/users");
+    const row = page.getByRole("row").filter({ hasText: "carol" });
+    await expect(row).toContainText("federated");
+    await expect(row).toContainText("team-a, team-b");
+    await expect(row).toContainText(formatWhen("2026-07-20T08:00:00Z"));
+    await row.getByRole("button", { name: "Send link" }).click();
+    const dialog = page.getByRole("dialog", { name: "Single-use link for carol" });
+    const firstUrl = "http://127.0.0.1:4173/login?link=secret-1";
+    await expect(dialog).toContainText(firstUrl);
+    await expect(dialog).toContainText(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
+    await expect(dialog.getByRole("button", { name: "Copy link" })).toBeVisible();
+    await shot(page, "18-admin-link-dialog");
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText(firstUrl)).toHaveCount(0);
+    await expect(row.getByRole("button", { name: "Replace link" })).toBeFocused();
+    await row.getByRole("button", { name: "Replace link" }).click();
+    const replaceDialog = page.getByRole("dialog", { name: "Single-use link for carol" });
+    await expect(replaceDialog).toContainText("replaces the previous link");
+    await replaceDialog.getByRole("button", { name: "Done" }).click();
+    await expect(replaceDialog).toHaveCount(0);
+    await row.getByRole("button", { name: "Cancel link" }).click();
+    await expect(row.getByRole("button", { name: "Send link" })).toBeVisible();
+    expect(links).toBe(2);
+    expect(cancels).toBe(1);
+    mocks.assertNoUnmocked();
+  });
+
+  test("two admin banners show together without overlap", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          provider: null,
+          warnings: [
+            { code: "totp_key_unreadable", affected: 2 },
+            { code: "no_local_admin", affected: 0 },
+          ],
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/");
+    const alerts = page.getByRole("alert");
+    await expect(alerts).toHaveCount(2);
+    await expect(alerts.nth(0)).toContainText("2FA secrets cannot be decrypted.");
+    await expect(alerts.nth(1)).toContainText("No active local admin exists.");
+    const first = await alerts.nth(0).boundingBox();
+    const second = await alerts.nth(1).boundingBox();
+    expect(second!.y).toBeGreaterThanOrEqual(first!.y + first!.height);
+    expect(second!.x).toBeCloseTo(first!.x, 0);
+    expect(second!.width).toBeCloseTo(first!.width, 0);
+    await shot(page, "19-two-banners");
+    mocks.assertNoUnmocked();
+  });
+});
