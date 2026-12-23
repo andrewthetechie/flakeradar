@@ -1,0 +1,707 @@
+//! The OIDC provider client: discovery, JWKS caching, authorization requests,
+//! token exchange, ID token verification and UserInfo fallback.
+//!
+//! All protocol details stay inside this module. It uses the `openidconnect`
+//! crate for metadata, token and ID token types and the workspace `reqwest`
+//! through a bounded asynchronous HTTP client with no redirects.
+
+// Rust guideline compliant 2026-07-21
+
+use std::pin::Pin;
+use std::time::Duration as StdDuration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, FixedOffset, Utc};
+use flakeradar_core::federated::{Groups, VerifiedIdentity};
+use flakeradar_db::auth::random_secret;
+use openidconnect::core::{
+    CoreClient, CoreClientAuthMethod, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet,
+    CoreJwsSigningAlgorithm, CoreProviderMetadata,
+};
+use openidconnect::{
+    AsyncHttpClient, AuthType, AuthorizationCode, ClientId, ClientSecret, HttpRequest,
+    HttpRequest as OidcHttpRequest, HttpResponse as OidcHttpResponse, IssuerUrl, Nonce,
+    OAuth2TokenResponse, PkceCodeVerifier, RedirectUrl, TokenResponse,
+};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::settings::{OidcSettings, PublicUrl};
+
+/// How long one provider HTTP request may take.
+const PROVIDER_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+/// How long opening a provider connection may take.
+const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// The largest discovery document accepted.
+const METADATA_MAX_BYTES: usize = 1024 * 1024;
+/// The largest JWKS accepted.
+const JWKS_MAX_BYTES: usize = 1024 * 1024;
+/// The largest token response accepted.
+const TOKEN_MAX_BYTES: usize = 1024 * 1024;
+/// The largest UserInfo response accepted.
+const USERINFO_MAX_BYTES: usize = 256 * 1024;
+/// The least time between two JWKS fetches.
+const JWKS_REFRESH_SECONDS: i64 = 60;
+
+/// Why a provider login or one of its steps failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    /// The provider settings are incomplete or invalid for use.
+    #[error("the identity provider settings are invalid")]
+    Config,
+    /// The provider could not be reached.
+    #[error("the identity provider could not be reached")]
+    Unreachable,
+    /// The provider did not answer in time.
+    #[error("the identity provider did not answer in time")]
+    Timeout,
+    /// The provider answered with an unexpected HTTP status.
+    #[error("the identity provider answered with an unexpected status")]
+    Status,
+    /// The provider response was larger than the allowed limit.
+    #[error("the identity provider response was too large")]
+    ResponseTooLarge,
+    /// The discovery metadata could not be parsed or failed validation.
+    #[error("the identity provider metadata is unusable")]
+    Metadata,
+    /// The JWKS could not be parsed or failed validation.
+    #[error("the identity provider keys are unusable")]
+    Jwks,
+    /// Token exchange failed.
+    #[error("the identity provider refused the token exchange")]
+    TokenExchange,
+    /// The provider sent no ID token.
+    #[error("the identity provider sent no ID token")]
+    MissingIdToken,
+    /// The callback `iss` is required by the provider's metadata and was absent.
+    #[error("the provider callback must name the issuer")]
+    IssuerParameterMissing,
+    /// The callback `iss` does not match the configured issuer.
+    #[error("the provider callback issuer does not match")]
+    IssuerParameterMismatch,
+    /// The ID token claims failed verification.
+    #[error("the ID token is not valid")]
+    IdToken,
+    /// The ID token's signing algorithm is not accepted.
+    #[error("the ID token signed with an unsupported algorithm")]
+    UnsupportedAlgorithm,
+    /// The ID token names another authorized party.
+    #[error("the ID token names another authorized party")]
+    AuthorizedPartyMismatch,
+    /// The ID token signature could not be matched to a current key.
+    #[error("the ID token signing key is unknown")]
+    UnknownKey,
+    /// UserInfo failed or its subject does not match the ID token.
+    #[error("the provider UserInfo is not valid")]
+    UserInfo,
+    /// A generated URL or URL parameter is unusable.
+    #[error("the provider URL is unusable")]
+    Url,
+    /// The random generator could not produce a secret.
+    #[error("a login secret could not be made")]
+    Random,
+}
+
+/// The browser facts of one login start.
+#[derive(Debug, Clone)]
+pub struct AuthorizationStart {
+    /// The provider authorization URL the browser is sent to.
+    pub authorize_url: Url,
+    /// The one-time state value, whose hash is stored by the server.
+    pub state: String,
+    /// The nonce the ID token must carry.
+    pub nonce: String,
+    /// The PKCE verifier for the token exchange.
+    pub pkce_verifier: String,
+}
+
+/// The callback values from the provider.
+#[derive(Debug, Clone, Copy)]
+pub struct CallbackInput<'a> {
+    /// The authorization code.
+    pub code: &'a str,
+    /// The `iss` query parameter, when the provider sent one.
+    pub issuer: Option<&'a str>,
+}
+
+/// The values the stored login transaction expects back.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedLogin<'a> {
+    /// The nonce stored at login start.
+    pub nonce: &'a str,
+    /// The PKCE verifier stored at login start.
+    pub pkce_verifier: &'a str,
+}
+
+/// One HTTP response read with a size bound.
+#[derive(Debug)]
+struct BoundedResponse {
+    status: reqwest::StatusCode,
+    body: Vec<u8>,
+}
+
+/// An error from the bounded HTTP transport used by `openidconnect`.
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    /// The HTTP request could not be built.
+    #[error("the HTTP request is invalid")]
+    Request,
+    /// The request failed.
+    #[error("the provider request failed")]
+    Failed,
+    /// The response exceeded its limit.
+    #[error("the provider response was too large")]
+    TooLarge,
+    /// The response body could not be built.
+    #[error("the HTTP response is invalid")]
+    Response,
+}
+
+impl HttpError {
+    fn from_reqwest(_error: reqwest::Error) -> Self {
+        Self::Failed
+    }
+}
+
+/// Bounded outbound HTTP client used by the provider client.
+#[derive(Clone)]
+struct HttpTransport {
+    client: reqwest::Client,
+    limit: usize,
+}
+
+impl std::fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransport")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'c> AsyncHttpClient<'c> for HttpTransport {
+    type Error = HttpError;
+    type Future = Pin<Box<dyn Future<Output = Result<OidcHttpResponse, HttpError>> + Send + 'c>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move { self.call_inner(request).await })
+    }
+}
+
+impl HttpTransport {
+    async fn call_inner(&self, request: OidcHttpRequest) -> Result<OidcHttpResponse, HttpError> {
+        let reqwest_request =
+            reqwest::Request::try_from(request).map_err(|_| HttpError::Request)?;
+        let response = self
+            .client
+            .execute(reqwest_request)
+            .await
+            .map_err(HttpError::from_reqwest)?;
+        let status = response.status();
+        let version = response.version();
+        let headers = response.headers().clone();
+        if response
+            .content_length()
+            .is_some_and(|length| length > self.limit as u64)
+        {
+            return Err(HttpError::TooLarge);
+        }
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await.map_err(HttpError::from_reqwest)? {
+            if body.len().saturating_add(chunk.len()) > self.limit {
+                return Err(HttpError::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let mut builder = openidconnect::http::Response::builder()
+            .status(status)
+            .version(version);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(body).map_err(|_| HttpError::Response)
+    }
+}
+
+/// The cached provider metadata and keys.
+#[derive(Clone)]
+struct CachedProvider {
+    metadata: CoreProviderMetadata,
+    jwks: CoreJsonWebKeySet,
+    iss_parameter_supported: bool,
+}
+
+struct Cache {
+    provider: Option<CachedProvider>,
+    last_jwks_attempt: Option<DateTime<FixedOffset>>,
+}
+
+/// The OIDC provider client for one configured provider.
+pub struct OidcClient {
+    settings: OidcSettings,
+    redirect_uri: String,
+    client: reqwest::Client,
+    transport: HttpTransport,
+    cache: Mutex<Cache>,
+}
+
+impl std::fmt::Debug for OidcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcClient")
+            .field("issuer", &self.settings.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+fn provider_url_is_secure(text: &str) -> bool {
+    let Ok(url) = Url::parse(text) else {
+        return false;
+    };
+    if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host().is_some_and(|host| match host {
+            url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(address) => address.is_loopback(),
+            url::Host::Ipv6(address) => address.is_loopback(),
+        }),
+        _ => false,
+    }
+}
+
+fn http_error(error: &reqwest::Error) -> ProviderError {
+    if error.is_timeout() {
+        ProviderError::Timeout
+    } else {
+        ProviderError::Unreachable
+    }
+}
+
+impl OidcClient {
+    /// Builds a client for one configured provider and public origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::Config`] when the public origin or a provider
+    /// URL cannot be used, and [`ProviderError::Url`] when the HTTP client
+    /// cannot be built.
+    pub fn new(settings: OidcSettings, public_url: &PublicUrl) -> Result<Self, ProviderError> {
+        if !provider_url_is_secure(&settings.issuer) || public_url.issuer().is_none() {
+            return Err(ProviderError::Config);
+        }
+        let origin = public_url.origin().ok_or(ProviderError::Config)?;
+        let redirect_uri = format!("{origin}/api/auth/oidc/callback");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(PROVIDER_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .map_err(|_| ProviderError::Url)?;
+        let transport = HttpTransport {
+            client: client.clone(),
+            limit: TOKEN_MAX_BYTES,
+        };
+        Ok(Self {
+            settings,
+            redirect_uri,
+            client,
+            transport,
+            cache: Mutex::new(Cache {
+                provider: None,
+                last_jwks_attempt: None,
+            }),
+        })
+    }
+
+    /// Starts a provider login with fresh state, nonce and PKCE verifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] when discovery or a URL fails.
+    pub async fn start(
+        &self,
+        now: DateTime<FixedOffset>,
+    ) -> Result<AuthorizationStart, ProviderError> {
+        let provider = self.provider(now).await?;
+        let state = random_secret();
+        let nonce = random_secret();
+        let pkce_verifier = random_secret();
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce_verifier.as_bytes()));
+        let mut url = Url::parse(provider.metadata.authorization_endpoint().as_str())
+            .map_err(|_| ProviderError::Url)?;
+        let mut scopes = vec!["openid".to_owned()];
+        scopes.extend(self.settings.scopes.iter().cloned());
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &self.settings.client_id)
+            .append_pair("redirect_uri", &self.redirect_uri)
+            .append_pair("scope", &scopes.join(" "))
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+        Ok(AuthorizationStart {
+            authorize_url: url,
+            state,
+            nonce,
+            pkce_verifier,
+        })
+    }
+
+    /// Completes a provider login and returns the verified identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] when the callback, token exchange, ID token
+    /// or UserInfo fails validation.
+    pub async fn finish(
+        &self,
+        callback: CallbackInput<'_>,
+        expected: ExpectedLogin<'_>,
+        now: DateTime<FixedOffset>,
+    ) -> Result<VerifiedIdentity, ProviderError> {
+        let provider = self.provider(now).await?;
+        if provider.iss_parameter_supported && callback.issuer.is_none() {
+            return Err(ProviderError::IssuerParameterMissing);
+        }
+        if let Some(issuer) = callback.issuer
+            && issuer != self.settings.issuer
+        {
+            return Err(ProviderError::IssuerParameterMismatch);
+        }
+        let mut client = CoreClient::from_provider_metadata(
+            provider.metadata.clone(),
+            ClientId::new(self.settings.client_id.clone()),
+            Some(ClientSecret::new(
+                self.settings.client_secret.expose().to_owned(),
+            )),
+        )
+        .set_redirect_uri(
+            RedirectUrl::new(self.redirect_uri.clone()).map_err(|_| ProviderError::Url)?,
+        );
+        if let Some(methods) = provider.metadata.token_endpoint_auth_methods_supported() {
+            let basic = methods
+                .iter()
+                .any(|m| matches!(m, CoreClientAuthMethod::ClientSecretBasic));
+            let post = methods
+                .iter()
+                .any(|m| matches!(m, CoreClientAuthMethod::ClientSecretPost));
+            if post && !basic {
+                client = client.set_auth_type(AuthType::RequestBody);
+            }
+        }
+        let token_response = client
+            .exchange_code(AuthorizationCode::new(callback.code.to_owned()))
+            .map_err(|_| ProviderError::Config)?
+            .set_pkce_verifier(PkceCodeVerifier::new(expected.pkce_verifier.to_owned()))
+            .request_async(&self.transport)
+            .await
+            .map_err(|_| ProviderError::TokenExchange)?;
+        let id_token = token_response
+            .id_token()
+            .ok_or(ProviderError::MissingIdToken)?;
+        let raw_token = id_token.to_string();
+        let raw_claims = decode_jwt_payload(&raw_token)?;
+        if decode_jwt_header_alg(&raw_token) == Some("none".to_owned()) {
+            return Err(ProviderError::UnsupportedAlgorithm);
+        }
+        let verified = match self.verify_id_token(id_token, &provider, expected.nonce, now) {
+            Ok(verified) => verified,
+            Err(ProviderError::UnknownKey) => {
+                let refreshed = self.refresh_jwks(&provider, now).await?;
+                self.verify_id_token(id_token, &refreshed, expected.nonce, now)?
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(azp) = raw_claims.get("azp").and_then(Value::as_str)
+            && azp != self.settings.client_id
+        {
+            return Err(ProviderError::AuthorizedPartyMismatch);
+        }
+        let subject = verified.subject().as_str().to_owned();
+        let mut username = claim_string(&raw_claims, &self.settings.username_claim);
+        let mut groups = claim_groups(&raw_claims, &self.settings.groups_claim);
+        if username.is_none() || matches!(groups, Groups::Unknown) {
+            if let Some(endpoint) = provider.metadata.userinfo_endpoint() {
+                let access_token = token_response.access_token().secret();
+                let userinfo = self.fetch_userinfo(endpoint.as_str(), access_token).await?;
+                if claim_string(&userinfo, "sub").as_deref() != Some(subject.as_str()) {
+                    return Err(ProviderError::UserInfo);
+                }
+                if username.is_none() {
+                    username = claim_string(&userinfo, &self.settings.username_claim);
+                }
+                if matches!(groups, Groups::Unknown) {
+                    groups = claim_groups(&userinfo, &self.settings.groups_claim);
+                }
+            }
+        }
+        Ok(VerifiedIdentity {
+            issuer: self.settings.issuer.clone(),
+            subject,
+            username,
+            groups,
+        })
+    }
+
+    fn verify_id_token<'a>(
+        &self,
+        id_token: &'a CoreIdToken,
+        provider: &CachedProvider,
+        nonce: &str,
+        now: DateTime<FixedOffset>,
+    ) -> Result<
+        &'a openidconnect::IdTokenClaims<
+            openidconnect::EmptyAdditionalClaims,
+            openidconnect::core::CoreGenderClaim,
+        >,
+        ProviderError,
+    > {
+        let issuer =
+            IssuerUrl::new(self.settings.issuer.clone()).map_err(|_| ProviderError::Metadata)?;
+        let mut verifier = CoreIdTokenVerifier::new_confidential_client(
+            ClientId::new(self.settings.client_id.clone()),
+            ClientSecret::new(self.settings.client_secret.expose().to_owned()),
+            issuer,
+            provider.jwks.clone(),
+        )
+        .set_time_fn(move || now.with_timezone(&Utc));
+        let allowed: Vec<CoreJwsSigningAlgorithm> = provider
+            .metadata
+            .id_token_signing_alg_values_supported()
+            .clone();
+        if !allowed.is_empty() {
+            verifier = verifier.set_allowed_algs(allowed);
+        }
+        let nonce = Nonce::new(nonce.to_owned());
+        id_token.claims(&verifier, &nonce).map_err(|error| {
+            use openidconnect::{ClaimsVerificationError, SignatureVerificationError};
+            match error {
+                ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::NoMatchingKey,
+                ) => ProviderError::UnknownKey,
+                ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::NoSignature,
+                ) => ProviderError::UnsupportedAlgorithm,
+                ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::DisallowedAlg(_),
+                ) => ProviderError::UnsupportedAlgorithm,
+                _ => ProviderError::IdToken,
+            }
+        })
+    }
+
+    async fn provider(&self, now: DateTime<FixedOffset>) -> Result<CachedProvider, ProviderError> {
+        let mut cache = self.cache.lock().await;
+        if let Some(provider) = &cache.provider {
+            return Ok(provider.clone());
+        }
+        let discovery_url = format!(
+            "{}/.well-known/openid-configuration",
+            self.settings.issuer.trim_end_matches('/')
+        );
+        let response = self.get(&discovery_url, None, METADATA_MAX_BYTES).await?;
+        if response.status != reqwest::StatusCode::OK {
+            return Err(ProviderError::Status);
+        }
+        let value: Value =
+            serde_json::from_slice(&response.body).map_err(|_| ProviderError::Metadata)?;
+        let metadata: CoreProviderMetadata =
+            serde_json::from_slice(&response.body).map_err(|_| ProviderError::Metadata)?;
+        if metadata.issuer().as_str() != self.settings.issuer {
+            return Err(ProviderError::Metadata);
+        }
+        if !provider_url_is_secure(metadata.authorization_endpoint().as_str()) {
+            return Err(ProviderError::Metadata);
+        }
+        let token_endpoint = metadata.token_endpoint().ok_or(ProviderError::Metadata)?;
+        if !provider_url_is_secure(token_endpoint.as_str()) {
+            return Err(ProviderError::Metadata);
+        }
+        if let Some(userinfo) = metadata.userinfo_endpoint()
+            && !provider_url_is_secure(userinfo.as_str())
+        {
+            return Err(ProviderError::Metadata);
+        }
+        if !provider_url_is_secure(metadata.jwks_uri().as_str()) {
+            return Err(ProviderError::Metadata);
+        }
+        let jwks = self.fetch_jwks(metadata.jwks_uri().as_str()).await?;
+        let metadata = metadata.set_jwks(jwks.clone());
+        let iss_parameter_supported = value
+            .get("authorization_response_iss_parameter_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let provider = CachedProvider {
+            metadata,
+            jwks,
+            iss_parameter_supported,
+        };
+        cache.provider = Some(provider.clone());
+        cache.last_jwks_attempt = Some(now);
+        Ok(provider)
+    }
+
+    async fn refresh_jwks(
+        &self,
+        current: &CachedProvider,
+        now: DateTime<FixedOffset>,
+    ) -> Result<CachedProvider, ProviderError> {
+        let mut cache = self.cache.lock().await;
+        if cache
+            .last_jwks_attempt
+            .is_some_and(|at| now - at < chrono::Duration::seconds(JWKS_REFRESH_SECONDS))
+        {
+            return Err(ProviderError::UnknownKey);
+        }
+        cache.last_jwks_attempt = Some(now);
+        let jwks_url = current.metadata.jwks_uri().as_str().to_owned();
+        let jwks = self.fetch_jwks(&jwks_url).await?;
+        let metadata = current.metadata.clone().set_jwks(jwks.clone());
+        let refreshed = CachedProvider {
+            metadata,
+            jwks,
+            iss_parameter_supported: current.iss_parameter_supported,
+        };
+        cache.provider = Some(refreshed.clone());
+        Ok(refreshed)
+    }
+
+    async fn fetch_jwks(&self, url: &str) -> Result<CoreJsonWebKeySet, ProviderError> {
+        let response = self.get(url, None, JWKS_MAX_BYTES).await?;
+        if response.status != reqwest::StatusCode::OK {
+            return Err(ProviderError::Status);
+        }
+        serde_json::from_slice(&response.body).map_err(|_| ProviderError::Jwks)
+    }
+
+    async fn fetch_userinfo(&self, url: &str, access_token: &str) -> Result<Value, ProviderError> {
+        let response = self
+            .get(url, Some(access_token), USERINFO_MAX_BYTES)
+            .await?;
+        if response.status != reqwest::StatusCode::OK {
+            return Err(ProviderError::UserInfo);
+        }
+        serde_json::from_slice(&response.body).map_err(|_| ProviderError::UserInfo)
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedResponse, ProviderError> {
+        if !provider_url_is_secure(url) {
+            return Err(ProviderError::Metadata);
+        }
+        let mut builder = self.client.get(url);
+        if let Some(token) = bearer {
+            builder = builder.bearer_auth(token);
+        }
+        let response = builder.send().await.map_err(|error| http_error(&error))?;
+        let status = response.status();
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(ProviderError::ResponseTooLarge);
+        }
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await.map_err(|error| http_error(&error))? {
+            if body.len().saturating_add(chunk.len()) > limit {
+                return Err(ProviderError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(BoundedResponse { status, body })
+    }
+}
+
+fn decode_jwt_segment(token: &str, index: usize) -> Result<Vec<u8>, ProviderError> {
+    let segment = token.split('.').nth(index).ok_or(ProviderError::IdToken)?;
+    URL_SAFE_NO_PAD
+        .decode(segment)
+        .map_err(|_| ProviderError::IdToken)
+}
+
+fn decode_jwt_header_alg(token: &str) -> Option<String> {
+    let bytes = decode_jwt_segment(token, 0).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("alg").and_then(Value::as_str).map(str::to_owned)
+}
+
+fn decode_jwt_payload(token: &str) -> Result<Value, ProviderError> {
+    let bytes = decode_jwt_segment(token, 1)?;
+    serde_json::from_slice(&bytes).map_err(|_| ProviderError::IdToken)
+}
+
+fn claim_string(claims: &Value, name: &str) -> Option<String> {
+    claims
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn claim_groups(claims: &Value, name: &str) -> Groups {
+    if claims
+        .get("_claim_names")
+        .and_then(Value::as_object)
+        .is_some_and(|names| names.contains_key(name))
+    {
+        return Groups::Unknown;
+    }
+    match claims.get(name) {
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => Groups::Known(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        ),
+        _ => Groups::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{claim_groups, provider_url_is_secure};
+    use flakeradar_core::federated::Groups;
+    use serde_json::json;
+
+    #[test]
+    fn provider_urls_require_https_except_loopback() {
+        assert!(provider_url_is_secure("https://id.example.com/realms/main"));
+        assert!(provider_url_is_secure("http://localhost:8080/realms/main"));
+        assert!(provider_url_is_secure("http://127.0.0.1:8080"));
+        assert!(provider_url_is_secure("http://[::1]:8080"));
+        assert!(!provider_url_is_secure("http://id.example.com"));
+        assert!(!provider_url_is_secure("https://user:pass@id.example.com"));
+    }
+
+    #[test]
+    fn groups_are_known_for_an_array_and_unknown_for_missing_or_claim_names() {
+        assert_eq!(
+            claim_groups(&json!({"groups": []}), "groups"),
+            Groups::Known(Vec::new())
+        );
+        assert_eq!(
+            claim_groups(&json!({"groups": ["a", "b"]}), "groups"),
+            Groups::Known(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(claim_groups(&json!({}), "groups"), Groups::Unknown);
+        assert_eq!(
+            claim_groups(
+                &json!({"_claim_names": {"groups": "src1"}, "groups": ["partial"]}),
+                "groups"
+            ),
+            Groups::Unknown
+        );
+    }
+}

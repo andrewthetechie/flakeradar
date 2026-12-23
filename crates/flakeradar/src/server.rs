@@ -98,6 +98,7 @@ const NO_USERS_WARNING: &str =
     "no User exists yet; create the first admin with: flakeradar admin create <username>";
 const SHARED_ADDRESS_WARNING: &str = "PUBLIC_URL is https and TRUSTED_PROXIES is empty; every client shares one address for the login limits";
 const NON_LOOPBACK_HTTP_WARNING: &str = "the server listens on more than loopback and PUBLIC_URL is not https; the session cookie is not Secure and the login captcha is off; set PUBLIC_URL to this instance's https:// URL";
+const NO_LOCAL_ADMIN_WARNING: &str = "an identity provider is configured and no active local admin exists; create or reset a local admin with the CLI so provider failure cannot lock everyone out";
 
 /// Whether a bind host listens only on loopback.
 fn is_loopback_host(host: &str) -> bool {
@@ -119,6 +120,13 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
         .context("checking whether any User exists")?
     {
         tracing::warn!(name: "server.no_users", message = NO_USERS_WARNING);
+    }
+    if settings.provider_configured()
+        && !flakeradar_db::auth::has_active_local_admin(pool)
+            .await
+            .context("checking for an active local admin")?
+    {
+        tracing::error!(name: "server.no_local_admin", message = NO_LOCAL_ADMIN_WARNING);
     }
     if has_https_public_url(settings) && settings.trusted_proxy_nets().is_empty() {
         tracing::warn!(

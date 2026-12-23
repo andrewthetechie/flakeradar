@@ -219,7 +219,7 @@ async fn authenticate(
         &token,
         &oauth::resource(&issuer),
         now,
-        chrono::Duration::hours(store::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+        state.settings().provider_login_max_age(),
     )
     .await
     .map_err(|error| Box::new(internal(&error).into_response()))?;

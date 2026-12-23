@@ -325,7 +325,7 @@ pub(crate) async fn auth_state(
                 state.pool(),
                 secret,
                 state.clock().now(),
-                chrono::Duration::hours(flakeradar_db::oauth::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+                state.settings().provider_login_max_age(),
             )
             .await?
         }
@@ -335,14 +335,22 @@ pub(crate) async fn auth_state(
     let warnings = match &session {
         Some(session) if session.access.is_admin() => {
             let affected = totp::unreadable(state.pool(), keys).await?;
-            Some(if affected == 0 {
-                Vec::new()
-            } else {
-                vec![AuthWarningOut {
+            let mut warnings = Vec::new();
+            if affected > 0 {
+                warnings.push(AuthWarningOut {
                     code: "totp_key_unreadable".to_owned(),
                     affected,
-                }]
-            })
+                });
+            }
+            if state.settings().provider_configured()
+                && !auth::has_active_local_admin(state.pool()).await?
+            {
+                warnings.push(AuthWarningOut {
+                    code: "no_local_admin".to_owned(),
+                    affected: 0,
+                });
+            }
+            Some(warnings)
         }
         _ => None,
     };

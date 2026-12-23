@@ -43,6 +43,14 @@ const VARIABLES: &[&str] = &[
     "MAX_REPORT_RETRIES",
     "NEW_TEST_DAYS",
     "OAUTH_CLIENT_METADATA",
+    "OIDC_BUTTON_LABEL",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_ISSUER",
+    "OIDC_LOGIN_MAX_AGE_HOURS",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
     "PORT",
     "PRUNE_BATCH",
     "PRUNE_INTERVAL_SECONDS",
@@ -196,6 +204,17 @@ fn every_setting_can_be_set_from_its_variable() {
         ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
         ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8"),
         ("FLAKERADAR_OAUTH_CLIENT_METADATA", "false"),
+        ("FLAKERADAR_OIDC_BUTTON_LABEL", "Company login"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client-1"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "client-secret"),
+        ("FLAKERADAR_OIDC_GROUPS_CLAIM", "groups"),
+        (
+            "FLAKERADAR_OIDC_ISSUER",
+            "https://id.example.com/realms/main",
+        ),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "12"),
+        ("FLAKERADAR_OIDC_SCOPES", "profile email"),
+        ("FLAKERADAR_OIDC_USERNAME_CLAIM", "preferred_username"),
         ("FLAKERADAR_AUDIT_RETENTION_DAYS", "30"),
         ("FLAKERADAR_FLAKE_THRESHOLD", "0.5"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "0.1"),
@@ -245,6 +264,15 @@ fn every_setting_can_be_set_from_its_variable() {
     assert!(settings.github_close_fixed);
     assert_eq!(settings.github_reopen_days, 7);
     assert_web_settings(&settings);
+    let oidc = settings.oidc.as_ref().expect("OIDC settings");
+    assert_eq!(oidc.issuer, "https://id.example.com/realms/main");
+    assert_eq!(oidc.client_id, "client-1");
+    assert_eq!(oidc.client_secret.expose(), "client-secret");
+    assert_eq!(oidc.button_label, "Company login");
+    assert_eq!(oidc.scopes, ["profile", "email"]);
+    assert_eq!(oidc.username_claim, "preferred_username");
+    assert_eq!(oidc.groups_claim, "groups");
+    assert_eq!(oidc.login_max_age_hours, 12);
     assert_eq!(settings.flake_threshold, 0.5);
     assert_eq!(settings.recover_threshold, 0.1);
     assert_eq!(settings.infra_fail_share, 0.9);
@@ -1056,4 +1084,54 @@ fn the_github_projection_agrees_with_the_flat_fields() {
     assert_eq!(github.fixed_streak, settings.github_fixed_streak);
     assert_eq!(github.close_fixed, settings.github_close_fixed);
     assert_eq!(github.reopen_days, settings.github_reopen_days);
+}
+
+#[test]
+fn incomplete_or_invalid_oidc_settings_name_the_variable_without_the_secret() {
+    let error = Settings::from_map(&map(&[(
+        "FLAKERADAR_OIDC_ISSUER",
+        "https://id.example.com",
+    )]))
+    .expect_err("missing required provider fields");
+    assert!(
+        error.to_string().contains("FLAKERADAR_OIDC_CLIENT_ID"),
+        "{error}"
+    );
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "http://localhost:8000"),
+        ("FLAKERADAR_OIDC_ISSUER", "http://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+    ]))
+    .expect_err("provider must use HTTPS off localhost");
+    assert!(
+        error.to_string().contains("FLAKERADAR_OIDC_ISSUER"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("top-secret"), "{error}");
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "169"),
+    ]))
+    .expect_err("provider login age must be at most 7 days");
+    assert!(
+        error
+            .to_string()
+            .contains("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS"),
+        "{error}"
+    );
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+    ]))
+    .expect_err("provider needs a public URL");
+    assert!(
+        error.to_string().contains("FLAKERADAR_PUBLIC_URL"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("top-secret"), "{error}");
 }

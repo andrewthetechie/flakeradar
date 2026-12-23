@@ -58,6 +58,7 @@ log = { version = "0.4", default-features = false }
 # whose `memmem` search is linear in the haystack whatever the needle looks like.
 memchr = { version = "2", default-features = false }
 mime_guess = { version = "2", default-features = false }
+openidconnect = { version = "4.1", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 qrcodegen = { version = "1", default-features = false }
 regex = { version = "1", default-features = false }

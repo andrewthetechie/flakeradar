@@ -435,7 +435,7 @@ async fn issue_tokens(
                 state.pool(),
                 refresh,
                 now,
-                chrono::Duration::hours(store::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+                state.settings().provider_login_max_age(),
             )
             .await?
         }
