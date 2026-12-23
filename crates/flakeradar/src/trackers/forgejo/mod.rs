@@ -571,9 +571,19 @@ impl Tracker for ForgejoTracker {
                     Some(answer.status()),
                 ));
             };
-            if !answer.has_label(Some(label_id), req.label) {
-                self.add_label(&destination, number, label_id, req.label)
-                    .await?;
+            if !answer.has_label(Some(label_id), req.label)
+                && let Err(error) = self
+                    .add_label(&destination, number, label_id, req.label)
+                    .await
+            {
+                tracing::warn!(
+                    name: "tracker.forgejo.label_missing",
+                    repo = %req.destination,
+                    number,
+                    label = %req.label,
+                    body = %error.detail,
+                    "Forgejo created the issue without its label"
+                );
             }
             let url = answer
                 .json_object()

@@ -1094,7 +1094,7 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         .expect("the dropped label is added");
     assert_eq!(created.url, format!("{}/acme/app/issues/9", dropped.uri()));
 
-    // A label that stays missing is refused.
+    // A label that stays missing still creates the issue.
     let still_dropped = MockServer::start().await;
     mount(
         &still_dropped,
@@ -1120,7 +1120,7 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         ResponseTemplate::new(200).set_body_json(json!([])),
     )
     .await;
-    let error = tracker_at(&still_dropped.uri(), TOKEN)
+    let created = tracker_at(&still_dropped.uri(), TOKEN)
         .create_issue(CreateIssue {
             destination: "acme/app",
             title: "title",
@@ -1128,12 +1128,9 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
             label: "flakeradar",
         })
         .await
-        .expect_err("a label the server drops is refused");
-    assert!(
-        error.detail.contains("did not apply label"),
-        "{}",
-        error.detail
-    );
+        .expect("the created issue is returned even when its label stays missing");
+    assert_eq!(created.issue_id, "9");
+    assert_eq!(created.key, "#9");
 
     // A create answer with no number is refused, as is a malformed label answer.
     let no_number = MockServer::start().await;
