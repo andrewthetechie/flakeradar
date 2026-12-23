@@ -85,8 +85,8 @@ fn template(test_id: i64, repo: Option<&str>) -> String {
          4. Treat failure_category as a hint, not a diagnosis; read the failure \
          details before you conclude.\n\
          5. When you file an issue for it, call link_issue with that issue \
-         number and test_id={test_id}, so FlakeRadar shows the link and files no \
-         duplicate.\n\
+         key or url and test_id={test_id}, so FlakeRadar shows the link and files \
+         no duplicate.\n\
          \n\
          Quarantine stays a human decision: recommend it in your report, and write \
          nothing."

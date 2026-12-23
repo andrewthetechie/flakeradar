@@ -45,9 +45,11 @@ docs/configuration
 docs/access
 docs/access-reference
 docs/github-issues
+docs/gitlab-issues
 docs/notifications
 docs/monitoring
 docs/upgrading-to-0.5
+docs/upgrading-to-0.6
 ```
 
 ```{toctree}

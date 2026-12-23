@@ -148,11 +148,14 @@ latest attempt (or ci_run_attempt=N) with each test's current tier and score,
 and its failed jobs marked explained or unexplained. While reports.pending is
 above 0 the results are not complete yet.
 Two tools write. When you (or another tool) filed an issue for a flaky
-test or job, call link_issue(number, test_id=... or job_id=...): FlakeRadar
-then shows the issue, files no duplicate, and clears the link when the issue
-closes. The issue must be in the Repo (its Destination, once an admin can set
-one). Check the test's or job's issue first: link_issue refuses to replace a
-different issue unless replace=true. unlink_issue removes a wrong link. Nothing
+test or job, call link_issue with its key (#12) or url and test_id=... or
+job_id=...: FlakeRadar then shows the issue, files no duplicate, and clears the
+link when the issue closes. The issue must be on the Repo's Tracker, in the
+Repo itself or in its Destination. When the Tracker has a credential,
+FlakeRadar reads the issue before storing the link; when the Tracker cannot
+answer, the call fails and stores nothing. Check the test's or job's issue
+first: link_issue refuses to replace a different issue unless replace=true.
+unlink_issue removes a wrong link. Nothing
 else writes, and quarantine stays a human decision.
 Read get_settings before you explain a tier, a broken flag, a new flag or why
 no issue was filed: it answers the thresholds and windows this instance scores

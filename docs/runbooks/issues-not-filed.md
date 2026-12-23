@@ -1,53 +1,55 @@
-# GitHub issues are not filed
+# Issues are not filed
 
 ## Symptom
 
-A test or job is flaky in the dashboard, but its repository has no issue.
+A test or job is flaky in the dashboard, but its Tracker has no issue.
 
 ## Confirm
 
+Open the Trackers page in the web UI. Each Tracker shows its last success, last
+error and a **Test connection** button. A refused connection or a visible error
+names the cause without showing the credential.
+
+For the server log, run:
+
 ```bash
-docker compose logs --since 24h flakeradar | grep 'GitHub'
+docker compose logs --since 24h flakeradar | grep -E 'Tracker|tracker\.'
 ```
 
-For a release binary, search its log for `GitHub`.
-
-| Log text | Cause | Fix |
+| Log text or page state | Cause | Fix |
 |---|---|---|
-| No line at all | The server has no token. | Set `FLAKERADAR_GITHUB_TOKEN`. |
-| Only `GitHub batch finished` with `linked=0 skipped_repos=0 stopped=None` | No test or job passed the [filing gate](../github-issues.md#filing-gate). | Do the checks below. |
-| `GitHub issue creation skipped for this Repo`, `status=401` | The token is wrong or expired. | Make a new token. |
-| The same text, `status=403`, `404` or `410` | The token has no `Issues: write` permission for the Repo, the Repo name is wrong, or issues are off. | Correct the token or the repository. |
-| `GitHub unreachable, skipping issue filing` | The server cannot connect to `api.github.com`. | Allow outbound HTTPS from the server. |
-| `GitHub rate limit; stopping the filing batch` | GitHub limits the token. | Wait. A later report starts filing again. |
-| `GitHub issue creation failed` | GitHub refused the issue. The line has the status and the answer. | Read the answer. |
+| The Trackers page lists no Tracker, or the Repo uses a Tracker with no credential | No Tracker files for that Repo. | Add a Tracker, or set its credential on the Trackers page. |
+| `Tracker batch finished` with `linked=0 skipped_repos=0 stopped=None` | No test or job passed the [filing gate](../github-issues.md#filing-gate). | Check the minimums below. |
+| `Tracker issue creation skipped for this Repo`, `status=401` | The credential is wrong or expired. GitLab access tokens expire by default. | Enter a new credential on the Trackers page. |
+| The same text, `status=403`, `404` or `410` | The credential lacks issue permission for the Destination, the Destination path is wrong, or issues are off there. | Correct the credential or the Destination. |
+| `Tracker unreachable, skipping issue filing` | The server cannot connect to the Tracker address. | Check the address and outbound HTTPS. |
+| `Tracker rate limit; stopping the filing batch` | The Tracker limits the credential. GitLab sends `Retry-After`. | Wait. A later report starts filing again. |
+| `Tracker issue creation failed` | The Tracker refused the issue. The line has the status and the answer. | Read the answer. |
+| `status=404` on a sync check and a Tracker problem | The token cannot read the Destination. | Restore access; links are kept. |
 
-If no line explains it, check in this order:
+If the log has no line that explains it, check in this order:
 
-1. `FLAKERADAR_GITHUB_TOKEN` is set, and the server started after you set it.
-2. The score is at least `FLAKERADAR_GITHUB_ISSUE_MIN_SCORE`, and the other
-   minimums are met. With the default minimums a `suspect` test gets no
-   issue; the gate reads the score, not the tier.
+1. The Repo resolves to an enabled Tracker, and that Tracker has a credential.
+2. The score is at least `FLAKERADAR_ISSUE_MIN_SCORE`, and the other minimums
+   are met. With the default minimums a `suspect` test gets no issue; the gate
+   reads the score, not the tier.
 3. Nobody acknowledged the test or job.
-4. The test or job has no issue link already.
+4. The test or job has no issue link already. A link in the `declined` state
+   blocks filing until someone reopens the issue or removes the link.
 5. A new report arrived for it. FlakeRadar files issues only after it processes
    a report.
 
 ## Steps
 
-1. Correct the value in `.env`. See
-   [Turn on issue filing](../github-issues.md#turn-on-issue-filing).
-2. Create the container again. `docker compose restart` does not read `.env`.
-
-   ```bash
-   docker compose up -d flakeradar
-   ```
-
+1. Correct the Tracker's address, credential, Destination or label on the
+   Trackers page. Changes apply without a restart.
+2. For a repository that uses the wrong Tracker, assign it on the Repos page.
+   Old links stay on the Tracker and Destination they were made on.
 3. Run the CI job of the flaky test again, so that a new report arrives.
 
-For a release binary, set the variable and restart the process.
+For a release binary, do the same in its web UI.
 
 ## Check that it worked
 
-The log has `filed a GitHub issue`, and the dashboard shows the issue link on
+The log has `filed a Tracker issue`, and the dashboard shows the issue link on
 the test or job.
