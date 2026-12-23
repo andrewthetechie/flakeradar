@@ -951,6 +951,107 @@ async fn mixed_missing_and_existing_ids_end_in_an_entry() {
     );
 }
 
+/// A Caller that spends a window's lookups on missing ids keeps its existing-id
+/// probes from being looked up, so one entry without a Repo or a target names
+/// the Caller and the number of refusals it counted.
+#[tokio::test]
+async fn a_window_that_spends_its_lookups_on_missing_ids_names_the_caller() {
+    let site = outside().await;
+    let db = &site.db;
+    let app = &site.app;
+    let reader = sign_in(db, AccessLevel::Read, Some(&["acme/one"]));
+    let lock = db.connection().begin().await.expect("a transaction");
+    let _ = lock
+        .execute_unprepared("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let headers = [("x-api-key", reader.token.as_str())];
+
+    let blocker = "192.0.2.42:4000";
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        blocker,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    wait_for_locked_query(db, "the worker waits on the Audit log").await;
+
+    // Thirty-three distinct missing ids spend the window's lookups, and the
+    // five existing ids behind them are only counted.
+    let peer = "192.0.2.43:4000";
+    let address = "192.0.2.43";
+    for n in 0..33 {
+        let reply = get_from(
+            app,
+            &format!("/api/tests/{}/history", 900_000 + n),
+            &headers,
+            peer,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    for _ in 0..5 {
+        let reply = get_from(
+            app,
+            &format!("/api/tests/{}/history", site.test_id),
+            &headers,
+            peer,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+    lock.rollback().await.expect("unlocked");
+
+    let reply = get_from(
+        app,
+        &format!("/api/tests/{}/history", site.test_id),
+        &headers,
+        "192.0.2.44:4000",
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let drain_entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND repo = 'acme/two' AND target = 'test:{}' AND ip = '192.0.2.44'",
+        site.test_id
+    );
+    let db_ref = db;
+    wait_until("the drain probe is audited", || {
+        let drain_entry = drain_entry.clone();
+        async move { count(db_ref, &drain_entry).await == 1 }
+    })
+    .await;
+
+    let entry = format!(
+        "audit_events WHERE action = 'read.tests' AND outcome = 'denied' \
+         AND detail->>'reason' = 'outside_scope' AND repo IS NULL AND target IS NULL \
+         AND caller_kind = 'api_token' AND ip = '{address}'"
+    );
+    assert_eq!(
+        count(db, &entry).await,
+        1,
+        "the spent window leaves one entry that names its Caller"
+    );
+    assert_eq!(
+        count(
+            db,
+            "audit_events WHERE outcome = 'denied' AND target LIKE 'test:9000%'"
+        )
+        .await,
+        0,
+        "a missing id still leaves no entry of its own"
+    );
+    flush_live_audit(app, db).await;
+    let db_ref = db;
+    wait_until("the entry carries every counted refusal", || {
+        let counted = format!("{entry} AND detail->>'suppressed' = '37'");
+        async move { count(db_ref, &counted).await == 1 }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_failed_background_write_admits_the_next_refusal_and_keeps_its_count() {
     let site = outside().await;

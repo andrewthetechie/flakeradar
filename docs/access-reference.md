@@ -44,7 +44,7 @@ A User and an API token both use a Scope. A `repos` list without `all_repos` set
 - A request with no valid credential on a protected route answers `401`.
 - A valid credential below the required Access level answers `403`.
 - A read for a Repo outside the Scope answers `404`, as a missing Repo does. Lists, counts, and searches cover only the Repos in the Scope.
-- A read or write by id of an existing row outside the Scope answers `404`, as a missing id does. The server then hands the denial to a bounded background path. That path runs the in-memory refusal limit, looks up the Repo, and writes one `denied` entry with the Caller, address, action, Repo, and target (`test:<id>` or `job:<id>` for those rows). An id that does not exist leaves no entry. Work the path drops counts as suppressed.
+- A read or write by id of an existing row outside the Scope answers `404`, as a missing id does. The server then hands the denial to a bounded background path. That path runs the in-memory refusal limit, looks up the Repo, and writes one `denied` entry with the Caller, address, action, Repo, and target (`test:<id>` or `job:<id>` for those rows). An id that does not exist leaves no entry of its own; a window whose lookups all missed while it counted refusals stands in one entry without a Repo or a target, which names the Caller and, on the next flush, the count. Work the path drops counts as suppressed.
 - An upload for a Repo outside the Scope answers `403` with `This credential does not cover that Repo.`, whether or not the Repo exists.
 - `GET /metrics` needs a Scope of all Repos. A narrower Scope answers `403` with `This endpoint requires a Scope of all Repos`.
 - A path with a final `/` normally redirects to the path without it. When that redirect could leave the origin, the server answers `404`.
@@ -178,6 +178,7 @@ A refused credential writes an entry with outcome `denied`. On the REST API, the
 A refused action on a resolved Caller uses the action's own name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo. After 8 Repos for one Caller, action and reason in a window, the Repo leaves the key and the rest share one entry.
 
 A by-id read or write outside the Scope uses the same limit and writes `denied` with the action (`read.tests`, `read.jobs`, `read.reports`, `read.mcp`, or the write action), the Repo, the target (`test:<id>` or `job:<id>` for those rows, or the Report id), and `detail.reason` `outside_scope`. The handler answers before the Repo lookup and the entry, so an existing id outside the Scope and a missing id answer alike. A refused MCP write skips the Repo lookup, so its entry has no Repo.
+
 
 On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not record a request without a credential or with an expired MCP access token. An entry for a revoked or expired API token names the token.
 

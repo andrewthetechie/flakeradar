@@ -16,11 +16,45 @@ use serde_json::Value as JsonValue;
 use crate::error::DbError;
 use crate::sql::{Binds, bigint_array, get, required_one, rows, timestamp};
 
+/// The Caller facts an Audit entry names.
+///
+/// An entry reads these alone, so a path that holds a Caller for a later entry
+/// keeps this and never the Caller's Access or Scope: an entry cannot use them,
+/// and a decision that found such a copy must not find an Access it never had.
+#[derive(Debug, Clone)]
+pub struct AuditCaller {
+    /// What kind of Caller acted.
+    pub kind: CallerKind,
+    /// The User's or token's id, when the Caller is one.
+    pub id: Option<i64>,
+    /// The User's or token's name, or empty for a request that proved nothing.
+    pub name: String,
+    /// The MCP client's name, when the Caller is one.
+    pub client_name: Option<String>,
+    /// The API token secret's id, when the Caller is a token.
+    pub secret_id: Option<i64>,
+}
+
+impl<'a> From<&'a Caller> for AuditCaller {
+    fn from(caller: &'a Caller) -> Self {
+        Self {
+            kind: caller.kind,
+            id: caller.id,
+            name: caller.name.clone(),
+            client_name: caller.client_name.clone(),
+            secret_id: caller.secret_id,
+        }
+    }
+}
+
 /// One audited write's facts, all safe to store in the Audit log.
+///
+/// `C` is the Caller the entry names: the `&Caller` that acted, or an
+/// [`AuditCaller`] a path kept for a later entry.
 #[derive(Debug)]
-pub struct AuditRecord<'a> {
+pub struct AuditRecord<'a, C = &'a Caller> {
     /// The Caller that acted.
-    pub caller: &'a Caller,
+    pub caller: C,
     /// The client's IP address, when known.
     pub ip: Option<&'a str>,
     /// The action name, such as `token.create`.
@@ -42,7 +76,10 @@ pub struct AuditRecord<'a> {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the insert fails.
-pub async fn record(db: &impl ConnectionTrait, entry: AuditRecord<'_>) -> Result<(), DbError> {
+pub async fn record<C>(db: &impl ConnectionTrait, entry: AuditRecord<'_, C>) -> Result<(), DbError>
+where
+    C: Into<AuditCaller>,
+{
     let _ = record_returning_id(db, entry).await?;
     Ok(())
 }
@@ -52,41 +89,42 @@ pub async fn record(db: &impl ConnectionTrait, entry: AuditRecord<'_>) -> Result
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the insert fails.
-pub async fn record_returning_id(
+pub async fn record_returning_id<C>(
     db: &impl ConnectionTrait,
-    entry: AuditRecord<'_>,
-) -> Result<i64, DbError> {
+    entry: AuditRecord<'_, C>,
+) -> Result<i64, DbError>
+where
+    C: Into<AuditCaller>,
+{
+    let AuditRecord {
+        caller,
+        ip,
+        action,
+        repo,
+        target,
+        outcome,
+        detail,
+        at,
+    } = entry;
+    let caller = caller.into();
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "INSERT INTO audit_events \
          (at, caller_kind, caller_id, caller_name, client_name, secret_id, action, repo, target, outcome, ip, detail) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
         vec![
-            Value::from(entry.at),
-            Value::from(entry.caller.kind.as_str().to_owned()),
-            entry.caller.id.map_or(Value::BigInt(None), Value::from),
-            Value::from(entry.caller.name.clone()),
-            entry
-                .caller
-                .client_name
-                .clone()
-                .map_or(Value::String(None), Value::from),
-            entry
-                .caller
-                .secret_id
-                .map_or(Value::BigInt(None), Value::from),
-            Value::from(entry.action.to_owned()),
-            entry
-                .repo
-                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
-            entry
-                .target
-                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
-            Value::from(entry.outcome.as_str().to_owned()),
-            entry
-                .ip
-                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
-            Value::Json(entry.detail.map(Box::new)),
+            Value::from(at),
+            Value::from(caller.kind.as_str().to_owned()),
+            caller.id.map_or(Value::BigInt(None), Value::from),
+            Value::from(caller.name),
+            caller.client_name.map_or(Value::String(None), Value::from),
+            caller.secret_id.map_or(Value::BigInt(None), Value::from),
+            Value::from(action.to_owned()),
+            repo.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            target.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::from(outcome.as_str().to_owned()),
+            ip.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::Json(detail.map(Box::new)),
         ],
     );
     let row = db.query_one_raw(statement).await?.ok_or_else(|| {
