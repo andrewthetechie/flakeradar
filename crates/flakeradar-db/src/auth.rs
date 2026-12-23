@@ -7,9 +7,8 @@
 // Rust guideline compliant 2026-07-21
 
 use argon2::Argon2;
-use argon2::password_hash::{
-    PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString, rand_core::OsRng,
-};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
@@ -17,7 +16,9 @@ use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
     PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
-use rand::RngCore as _;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
@@ -187,13 +188,15 @@ pub struct ResolvedToken {
 
 /// Hashes `password` with Argon2id, returning the PHC string to store.
 ///
+/// The salt is 16 bytes from the operating system's generator.
+///
 /// # Errors
 ///
-/// Returns [`AuthError::Password`] when the password machine rejects the value.
+/// Returns [`AuthError::Invalid`] when Argon2 refuses the value or the system
+/// generator supplies no salt. Nothing is hashed with a weaker salt.
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|error| AuthError::Invalid(format!("password hashing failed: {error}")))?;
     Ok(hash.to_string())
 }
@@ -241,14 +244,24 @@ pub fn hash_secret(secret: &str) -> String {
 }
 
 /// A fresh random secret of 32 bytes as unpadded base64url.
+///
+/// The bytes come from the operating system's generator ([`SysRng`]).
+///
+/// # Panics
+///
+/// Panics when the system generator fails, so no predictable secret is issued.
 #[must_use]
 pub fn random_secret() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// A fresh API token secret: `flkr_` plus 32 random bytes in base64url.
+///
+/// # Panics
+///
+/// Panics when the system generator fails, as [`random_secret`] does.
 #[must_use]
 pub fn generate_token_secret() -> String {
     format!("{TOKEN_PREFIX}{}", random_secret())
