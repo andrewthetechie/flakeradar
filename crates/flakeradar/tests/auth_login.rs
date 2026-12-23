@@ -1414,7 +1414,7 @@ fn types_holding_secrets_redact_them_in_debug() {
     let credentials = flakeradar_db::login::Credentials {
         user_id: 1,
         username: "ada".to_owned(),
-        password_hash: marker.to_owned(),
+        password_hash: Some(marker.to_owned()),
         disabled: false,
         must_change_password: false,
         totp_enabled: false,

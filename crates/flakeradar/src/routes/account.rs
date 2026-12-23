@@ -98,7 +98,7 @@ async fn confirm_password(
             return Ok(Err(response));
         }
     }
-    let stored = Some(user.password_hash.clone());
+    let stored = user.password_hash.clone();
     let matches = state.signin().passwords.verify(password, stored).await?;
     if matches {
         return Ok(Ok(user));
@@ -168,10 +168,13 @@ pub(crate) async fn change_password(
             Err(response) => return Ok(response),
         };
     let hash = state.signin().passwords.hash(body.new_password).await?;
+    let Some(old_hash) = user.password_hash.as_deref() else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "This User has no password").into());
+    };
     let changed = login::change_password(
         state.pool(),
         user.user_id,
-        &user.password_hash,
+        old_hash,
         &hash,
         client.cookie.as_deref().unwrap_or_default(),
         &signed.caller,

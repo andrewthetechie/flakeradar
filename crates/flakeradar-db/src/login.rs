@@ -33,8 +33,8 @@ pub struct Credentials {
     pub user_id: i64,
     /// The username as stored.
     pub username: String,
-    /// The Argon2id PHC string.
-    pub password_hash: String,
+    /// The Argon2id PHC string; `None` for a federated User.
+    pub password_hash: Option<String>,
     /// Whether the User is disabled.
     pub disabled: bool,
     /// Whether the User must choose a new password.
@@ -290,7 +290,7 @@ pub async fn sign_in_on(
     if optional_timestamp(&row, "disabled_at")?.is_some() {
         return Ok(Verified::Refused);
     }
-    if get::<String>(&row, "password_hash")? != facts.password_hash {
+    if get::<Option<String>>(&row, "password_hash")?.as_deref() != Some(facts.password_hash) {
         return Ok(Verified::Refused);
     }
     if get::<bool>(&row, "totp_enabled")? && !second_factor {

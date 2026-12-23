@@ -439,7 +439,7 @@ pub(crate) async fn sign_in(
         .await?;
         return Ok(refused("Solve the captcha and try again", true));
     }
-    let stored = found.as_ref().map(|user| user.password_hash.clone());
+    let stored = found.as_ref().and_then(|user| user.password_hash.clone());
     let matches = state
         .signin()
         .passwords
@@ -535,7 +535,7 @@ fn count_failure(state: &AppState, keys: [Key<'_>; 2]) {
 fn facts<'a>(user: &'a Credentials, client: &'a Client) -> SignIn<'a> {
     SignIn {
         user_id: user.user_id,
-        password_hash: &user.password_hash,
+        password_hash: user.password_hash.as_deref().unwrap_or_default(),
         ip: client.ip.as_deref(),
         user_agent: client.user_agent.as_deref(),
         previous_secret: client.cookie.as_deref(),
@@ -573,7 +573,11 @@ async fn ticket_holder(state: &AppState, ticket: &Ticket) -> RouteResult<Option<
     Ok(login::by_id(state.pool(), ticket.user_id)
         .await?
         .filter(|user| {
-            !user.disabled && auth::hash_secret(&user.password_hash) == ticket.password_digest
+            !user.disabled
+                && user
+                    .password_hash
+                    .as_deref()
+                    .is_some_and(|hash| auth::hash_secret(hash) == ticket.password_digest)
         }))
 }
 

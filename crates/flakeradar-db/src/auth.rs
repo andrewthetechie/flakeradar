@@ -1076,11 +1076,14 @@ pub async fn verify_login(
         return Ok(None);
     };
     let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
-    let hash: String = get(&row, "password_hash")?;
-    let matches = match verify_password_off_thread(password.to_owned(), hash).await {
-        // An unusable stored hash opens nothing.
-        Err(AuthError::Invalid(_)) => false,
-        checked => checked?,
+    let hash: Option<String> = get(&row, "password_hash")?;
+    let matches = match hash {
+        Some(hash) => match verify_password_off_thread(password.to_owned(), hash).await {
+            // An unusable stored hash opens nothing.
+            Err(AuthError::Invalid(_)) => false,
+            checked => checked?,
+        },
+        None => false,
     };
     if !matches || disabled {
         return Ok(None);
