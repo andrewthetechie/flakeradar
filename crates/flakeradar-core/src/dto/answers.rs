@@ -298,7 +298,7 @@ pub struct LocationOut {
     pub path: String,
     /// The line the Test is defined on, when reported.
     pub line: Option<i64>,
-    /// A GitHub permalink at the last failing commit, when one exists.
+    /// A source permalink on the Repo's Forge, when one is known.
     pub url: Option<String>,
 }
 

@@ -159,6 +159,12 @@ describe("TestDrawer", () => {
     expect(screen.getByText(/Traceback/)).toHaveTextContent("Traceback at src/app.test.ts:14");
   });
 
+  it("shows the location as plain text when no source Forge is known", () => {
+    renderDrawer({ location: { ...history.location!, url: null } });
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByText("frontend/src/app.test.ts:12")).toBeInTheDocument();
+  });
+
   it("says when the runner reported no location", () => {
     renderDrawer({ location: null });
     expect(screen.getByText("Location not reported by the test runner")).toBeInTheDocument();

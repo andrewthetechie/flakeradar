@@ -1135,6 +1135,7 @@ async fn seed_detail(db: &TestDb, file: Option<&str>, line: Option<i32>, root: &
         .repo("andrewthetechie/writers-app")
         .project("frontend")
         .root(root)
+        .forge("github", "https://github.com")
         .create(db)
         .await;
     let mut builder = make_test_case(&project)
@@ -1244,6 +1245,125 @@ async fn a_location_anchors_only_a_positive_line() {
         body["location"]["url"],
         "https://github.com/andrewthetechie/writers-app/blob/aaa111/src/app.test.ts"
     );
+}
+
+async fn location_url(app: &Router, test_id: i32) -> Value {
+    get(app, &format!("/api/tests/{test_id}/history"))
+        .await
+        .json()["location"]["url"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_location_url_follows_the_source_forge_and_is_null_when_none_is_known() {
+    let db = TestDb::new().await.expect("a test database");
+    let nested = make_project()
+        .repo("group/sub/app")
+        .project("frontend")
+        .root("frontend")
+        .create(&db)
+        .await;
+    let nested_test = make_test_case(&nested)
+        .name("nested")
+        .classname("src/app.test.ts")
+        .file("src/app.test.ts")
+        .line(12)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let nested_run = make_run(&nested).commit_sha("aaa111").create(&db).await;
+    make_execution(&nested_test, &nested_run)
+        .status("failed")
+        .create(&db)
+        .await;
+    let flat = make_project()
+        .repo("acme/app")
+        .project("frontend")
+        .root("frontend")
+        .create(&db)
+        .await;
+    let flat_test = make_test_case(&flat)
+        .name("flat")
+        .classname("src/app.test.ts")
+        .file("src/app.test.ts")
+        .line(12)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let flat_run = make_run(&flat).commit_sha("aaa111").create(&db).await;
+    make_execution(&flat_test, &flat_run)
+        .status("failed")
+        .create(&db)
+        .await;
+    let app = app(&db, &[]);
+    let set_forge = |repo: &str, kind: Option<&str>, address: Option<&str>| {
+        let sql = match (kind, address) {
+            (Some(kind), Some(address)) => format!(
+                "UPDATE repos SET forge_kind = '{kind}', forge_address = '{address}' \
+                 WHERE name = '{repo}'"
+            ),
+            _ => format!(
+                "UPDATE repos SET forge_kind = NULL, forge_address = NULL \
+                 WHERE name = '{repo}'"
+            ),
+        };
+        let connection = db.connection().clone();
+        async move {
+            connection
+                .execute_unprepared(&sql)
+                .await
+                .expect("the Forge writes");
+        }
+    };
+
+    set_forge("group/sub/app", Some("gitlab"), Some("https://gitlab.com")).await;
+    assert_eq!(
+        location_url(&app, nested_test.id).await,
+        json!("https://gitlab.com/group/sub/app/-/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+    set_forge("group/sub/app", Some("github"), Some("https://github.com")).await;
+    assert_eq!(
+        location_url(&app, nested_test.id).await,
+        Value::Null,
+        "GitHub has no nested Repos"
+    );
+    set_forge(
+        "group/sub/app",
+        Some("forgejo"),
+        Some("https://codeberg.org"),
+    )
+    .await;
+    assert_eq!(
+        location_url(&app, nested_test.id).await,
+        Value::Null,
+        "Forgejo has no nested Repos"
+    );
+
+    set_forge("acme/app", Some("github"), Some("https://github.com")).await;
+    assert_eq!(
+        location_url(&app, flat_test.id).await,
+        json!("https://github.com/acme/app/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+    set_forge("acme/app", Some("forgejo"), Some("https://codeberg.org")).await;
+    assert_eq!(
+        location_url(&app, flat_test.id).await,
+        json!("https://codeberg.org/acme/app/src/commit/aaa111/frontend/src/app.test.ts#L12")
+    );
+    set_forge(
+        "acme/app",
+        Some("gitlab"),
+        Some("https://gitlab.example/gitlab"),
+    )
+    .await;
+    assert_eq!(
+        location_url(&app, flat_test.id).await,
+        json!("https://gitlab.example/gitlab/acme/app/-/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+
+    set_forge("acme/app", None, None).await;
+    assert_eq!(location_url(&app, flat_test.id).await, Value::Null);
 }
 
 #[tokio::test]

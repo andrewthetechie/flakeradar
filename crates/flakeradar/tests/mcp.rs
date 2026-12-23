@@ -251,6 +251,7 @@ async fn seed(db: &TestDb) -> i64 {
         .repo("andrewthetechie/writers-app")
         .project("frontend")
         .root("frontend")
+        .forge("github", "https://github.com")
         .create(db)
         .await;
     let backend = make_project()

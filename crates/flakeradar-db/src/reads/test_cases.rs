@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use flakeradar_core::{
     dto::ExecutionOut, dto::HistoryOut, dto::LocationOut, dto::TestJobLinkOut, dto::TestOut,
-    helpers::LocationRef, helpers::permalink, helpers::repo_path, helpers::trend_for,
+    helpers::LocationRef, helpers::repo_path, helpers::source_link, helpers::trend_for,
     model::EntityKind,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
@@ -18,6 +18,7 @@ use crate::entity::{entity, impact_since, row_prefix, test_out};
 use crate::error::DbError;
 use crate::score_history;
 use crate::sql::{Binds, get, id, one, rows, score};
+use crate::trackers::{self, RepoSourceForge};
 
 use super::board::{read_items, score_order};
 use super::{
@@ -62,9 +63,15 @@ pub async fn get_test(
     let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
     let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
+    let source_forge = trackers::source_forge_for_repo(db, &test.repo).await?;
 
     let root: String = get(&row, "project_root")?;
-    let location = location_out(&test, &root, last_failing_sha.as_deref());
+    let location = location_out(
+        &test,
+        &root,
+        last_failing_sha.as_deref(),
+        source_forge.as_ref(),
+    );
 
     let history = score_history::window_rows(db, EntityKind::Test, stored_id, today).await?;
     Ok(Some(HistoryOut {
@@ -142,21 +149,32 @@ async fn last_failing(
     })
 }
 
-/// The Test's file in the Repo, with the permalink to the last failing commit.
-fn location_out(test: &TestOut, root: &str, last_failing_sha: Option<&str>) -> Option<LocationOut> {
+/// The Test's file in the Repo, with the source link to the last failing commit.
+fn location_out(
+    test: &TestOut,
+    root: &str,
+    last_failing_sha: Option<&str>,
+    source_forge: Option<&RepoSourceForge>,
+) -> Option<LocationOut> {
     let file = test.file.as_deref().filter(|file| !file.is_empty())?;
-    Some(LocationOut {
-        path: repo_path(root, file),
-        line: test.line,
-        url: last_failing_sha.map(|sha| {
-            permalink(&LocationRef {
+    let url = last_failing_sha.and_then(|sha| {
+        let forge = source_forge?;
+        source_link(
+            forge.kind,
+            &forge.base,
+            &LocationRef {
                 repo: &test.repo,
                 commit_sha: sha,
                 project_root: root,
                 file,
                 line: test.line,
-            })
-        }),
+            },
+        )
+    });
+    Some(LocationOut {
+        path: repo_path(root, file),
+        line: test.line,
+        url,
     })
 }
 

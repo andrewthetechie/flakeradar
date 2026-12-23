@@ -336,7 +336,10 @@ async fn seed_flaky_test(db: &TestDb, identity: FlakyTest<'_>) -> i32 {
     let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
-    let mut project = make_project().repo(identity.repo).project(identity.project);
+    let mut project = make_project()
+        .repo(identity.repo)
+        .project(identity.project)
+        .forge("github", "https://github.com");
     if let Some(root) = identity.root {
         project = project.root(root);
     }
