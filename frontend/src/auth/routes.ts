@@ -118,10 +118,12 @@ export function returnTargetFrom(search: string): string {
 }
 
 /** The /login URL that returns to `target` after signing in. `"/"` needs no
- *  next — it is where login lands anyway. */
-export function loginUrlFor(target: string): string {
+ *  next — it is where login lands anyway. A provider refusal code stays in the
+ *  address so a reload explains the refusal again. */
+export function loginUrlFor(target: string, providerError?: string | null): string {
   const params = new URLSearchParams();
   if (target !== "/") params.set("next", target);
+  if (providerError) params.set("provider_error", providerError);
   const q = params.toString();
   return q ? `/login?${q}` : "/login";
 }

@@ -1563,6 +1563,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     const alert = page.getByRole("alert");
     await expect(alert).toContainText("This User is disabled. Ask an admin to enable the User.");
     await expect(alert).toBeFocused();
+    await expect(page).toHaveURL(/\/login\?provider_error=disabled$/);
     await expect(page.getByLabel("Username")).not.toBeFocused();
     await shot(page, "17-provider-refusal");
     await page.goto("/login?provider_error=no_group_match");
@@ -1570,9 +1571,11 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
       "None of your groups grants access to FlakeRadar. Ask an admin to add your group to the Group mapping.",
     );
     await expect(alert).toBeFocused();
+    await expect(page).toHaveURL(/\/login\?provider_error=no_group_match$/);
     await page.goto("/login?provider_error=not-a-real-code");
     await expect(alert).toContainText("Provider login did not complete.");
     await expect(alert).toBeFocused();
+    await expect(page).toHaveURL(/\/login\?provider_error=not-a-real-code$/);
     await expect(page.locator("body")).not.toContainText("not-a-real-code");
     mocks.assertNoUnmocked();
   });

@@ -5,6 +5,9 @@
 // `samples/simulate_ci.py`. Every number below is that seed's answer: the seeder
 // draws from `random.Random(42)`, so the same 14 CI runs of demo/shop are
 // replayed on every machine and the scores, streaks and counts are fixed.
+//
+// Do not click the provider button here; see `keycloak-e2e.spec.ts`. The
+// stopped-provider test needs an empty discovery cache and must run first.
 import { expect, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { answerFields, fixtureFields } from "./fixtures";
 import { ADMIN, ORIGIN, signInAsAdmin } from "./install";

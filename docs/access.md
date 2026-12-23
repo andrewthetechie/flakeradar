@@ -145,6 +145,7 @@ The CLI has no sign-in. Any person with the binary or image, the database URL, a
 
 ## Identity provider login
 
+To connect a provider, follow [Set up an identity provider](oidc/index.md).
 An operator can connect one OIDC identity provider with the `FLAKERADAR_OIDC_*` settings. The login page then shows the provider button above the password form. Password login stays available below it, and no setting turns it off.
 
 ![The login page with the identity provider button](images/login.png)

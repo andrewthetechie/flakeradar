@@ -139,7 +139,8 @@ export default function Root() {
       await refresh();
       navigate(target);
     };
-    const url = loginUrlFor(target);
+    const providerError = new URLSearchParams(location.search).get("provider_error");
+    const url = loginUrlFor(target, providerError);
     return (
       <>
         <Rewrite to={url} />

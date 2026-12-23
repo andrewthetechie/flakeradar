@@ -61,6 +61,14 @@ describe("loginUrlFor", () => {
     expect(loginUrlFor("/account")).toBe("/login?next=%2Faccount");
     expect(loginUrlFor("/?repo=x")).toBe("/login?next=%2F%3Frepo%3Dx");
   });
+
+  it("keeps a provider refusal in the address, with or without next", () => {
+    expect(loginUrlFor("/", "no_group_match")).toBe("/login?provider_error=no_group_match");
+    expect(loginUrlFor("/account", "unknown_groups")).toBe(
+      "/login?next=%2Faccount&provider_error=unknown_groups",
+    );
+    expect(loginUrlFor("/", "")).toBe("/login");
+  });
 });
 
 describe("path predicates", () => {

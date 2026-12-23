@@ -941,6 +941,91 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The real provider login against a pinned Keycloak container: realm import,
+  # Playwright project `e2e`, the same start script used locally. The job has a
+  # hard time limit because Keycloak startup waits on the realm import.
+  frontend-keycloak:
+    name: Provider login (Playwright, Keycloak)
+    needs: [changes, frontend-dist]
+    if: >-
+      always() && (github.event_name != 'pull_request' ||
+      needs.changes.outputs.relevant == 'true') &&
+      needs.frontend-dist.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
+        with:
+          env-name: E2E_DATABASE_URL
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          # The mock install seeds the dashboard with samples/simulate_ci.py.
+          python-version: "3.15"
+
+      - name: Install the seeder's dependency
+        run: pip install httpx
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the built dashboard
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "cargo"
+
+      - name: Build the binary with that dashboard embedded
+        working-directory: .
+        run: cargo build -p flakeradar --locked
+
+      - name: Read the pinned Playwright version
+        id: playwright
+        run: echo "version=$(node -p 'require("./package.json").devDependencies["@playwright/test"]')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the Chromium download
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Test provider login against Keycloak
+        run: npx playwright test --project=e2e e2e/keycloak-e2e.spec.ts
+
+      - name: Upload the trace and the report (failures only)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-keycloak
+          path: |
+            frontend/playwright-report
+            frontend/test-results/playwright
+          retention-days: 7
+          if-no-files-found: ignore
+
   # The shipped binary, with this commit's dashboard embedded, against a real
   # database seeded by `samples/simulate_ci.py`.
   dashboard-e2e:
@@ -1016,7 +1101,7 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Test the shipped dashboard end to end
-        run: npx playwright test --project=e2e
+        run: npx playwright test --project=e2e e2e/auth-e2e.spec.ts e2e/e2e.spec.ts e2e/mcp-e2e.spec.ts
 
       - name: Upload the trace and the report (failures only)
         if: failure()
