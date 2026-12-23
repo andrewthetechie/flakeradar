@@ -41,6 +41,8 @@ extensions = [
     "repo_links",
     # Our own: syntax colours for both themes, chosen by the header's theme.
     "highlight",
+    # Our own: table column widths, and no one-entry "On this page".
+    "layout",
 ]
 
 # No ```mermaid fence exists in the docs today, so no Mermaid extension is

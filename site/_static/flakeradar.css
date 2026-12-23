@@ -95,9 +95,13 @@ html:root body {
   border: 0;
 }
 
-.sidebar-container,
-.toc-drawer {
+.sidebar-container {
   width: 13rem;
+}
+
+/* The contents list is short text, so it gives its width to the article. */
+.toc-drawer {
+  width: 10rem;
 }
 
 .sidebar-sticky,
@@ -119,7 +123,7 @@ html:root body {
     position: static;
     right: auto;
     height: auto;
-    margin-left: 1.25rem;
+    margin-left: 1rem;
     padding: 0;
     border: 0;
   }
@@ -196,7 +200,7 @@ html:root body {
   }
 
   /* Scroll a wide table sideways; do not squeeze its prose into a sliver. */
-  article table.docutils td:nth-child(n + 3):last-child {
+  article table.docutils .fr-text {
     min-width: 16rem;
   }
 }
@@ -254,6 +258,7 @@ html:root body {
 /* --- on this page -------------------------------------------------------- */
 
 .toc-title {
+  padding-left: 0;
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
@@ -268,6 +273,14 @@ html:root body {
   padding-left: 0;
   border-left: 0;
   font-size: 12px;
+}
+
+.toc-tree > ul {
+  padding-left: 0;
+}
+
+.sidebar-tree label .icon {
+  color: var(--muted);
 }
 
 .toc-tree a.reference {
@@ -387,8 +400,16 @@ button.copybtn:hover {
 
 /* --- tables: the leaderboard's ------------------------------------------- */
 
-article .table-wrapper {
+/* Every block ends where the text ends. Furo gives the table wrapper and the
+   code box a 100% width and then adds padding and border outside it. */
+article .table-wrapper.container,
+article div[class*="highlight-"] .highlight {
+  box-sizing: border-box;
+}
+
+article .table-wrapper.container {
   margin: 1rem 0;
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: 0.5rem;
 }
@@ -402,9 +423,36 @@ article table.docutils {
   font-size: 13px;
 }
 
+/* Name columns take what their names need; the text column gets the rest
+   (site/_ext/layout.py sets the classes). */
+article table.docutils .fr-name {
+  width: 1%;
+}
+
+article table.docutils .fr-short {
+  white-space: nowrap;
+}
+
+article table.docutils code.literal,
+article table.docutils code.literal .pre {
+  white-space: nowrap;
+}
+
+/* Long code breaks. In a name column it still keeps room for a few words. */
+article table.docutils .fr-name code.literal.fr-long {
+  display: inline-block;
+  min-width: 16ch;
+}
+
+article table.docutils code.literal.fr-long,
+article table.docutils code.literal.fr-long .pre {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 article table.docutils th,
 article table.docutils td {
-  padding: 0.5rem 0.75rem;
+  padding: 0.5rem 0.625rem;
   border: 0;
   border-bottom: 1px solid var(--line);
   vertical-align: top;
@@ -416,13 +464,6 @@ article table.docutils thead th {
   font-size: 12px;
   font-weight: 500;
   text-align: left;
-}
-
-/* A long default or URL must not push the last column out of the panel. */
-article table.docutils td:not(:first-child) code.literal,
-article table.docutils td:not(:first-child) code.literal .pre {
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 article table.docutils tbody tr:last-child > * {

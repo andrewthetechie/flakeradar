@@ -11,7 +11,10 @@ import re
 import sys
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
+
+from docutils import nodes
 
 REPO = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO / "site/_ext"))
@@ -30,6 +33,7 @@ def load(name, directory="_ext"):
 generate = load("generate")
 check = load("check", ".")
 repo_links = load("repo_links")
+layout = load("layout")
 
 
 class GenerateTests(unittest.TestCase):
@@ -167,6 +171,106 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(len(named), 4)
         for name in named:
             self.assertTrue((static / name).is_file(), name)
+
+
+class LayoutTests(unittest.TestCase):
+    """Table columns and the one-entry contents list."""
+
+    def table(self, *rows):
+        def row(cells):
+            node = nodes.row()
+            for text, code in cells:
+                paragraph = nodes.paragraph()
+                paragraph += nodes.literal(text=text) if code else nodes.Text(text)
+                node += nodes.entry("", paragraph)
+            return node
+
+        head, *body = rows
+        table = nodes.table()
+        table += nodes.thead("", row(head))
+        table += nodes.tbody("", *[row(cells) for cells in body])
+        layout.classify_table(table)
+        return [entry["classes"] for entry in table.findall(nodes.entry)]
+
+    def test_the_prose_column_gets_the_width(self):
+        classes = self.table(
+            [("Variable", False), ("Meaning", False)],
+            [("PUBLIC_URL", True), ("The public origin of this instance. " * 3, False)],
+        )
+        self.assertEqual(classes[2], ["fr-name", "fr-short"])
+        self.assertEqual(classes[3], ["fr-text"])
+
+    def test_long_code_does_not_make_a_text_column(self):
+        classes = self.table(
+            [("Endpoint", False), ("Purpose", False)],
+            [("GET /api/tests?" + "x=&" * 30, True), ("The leaderboard. " * 4, False)],
+        )
+        self.assertEqual(classes[2], ["fr-name"])
+
+    def test_a_path_stays_whole_and_a_url_may_break(self):
+        table = nodes.table()
+        path = nodes.literal(text="/api/account/mcp-clients")
+        url = nodes.literal(text="http://localhost:5173")
+        row = nodes.row()
+        for literal in (path, url):
+            row += nodes.entry("", nodes.paragraph("", "", literal))
+        table += nodes.tbody("", row)
+        layout.classify_table(table)
+        self.assertNotIn("fr-long", path["classes"])
+        self.assertIn("fr-long", url["classes"])
+
+    def test_a_table_of_short_cells_is_left_alone(self):
+        classes = self.table([("A", False), ("B", False)], [("a", False), ("b", False)])
+        self.assertEqual(classes, [[], [], [], []])
+
+    def test_one_heading_is_not_a_contents_list(self):
+        self.assertTrue(layout.has_one_entry('<a href="#">T</a><a href="#a">A</a>'))
+        self.assertFalse(
+            layout.has_one_entry('<a href="#">T</a><a href="#a">A</a><a href="#b">B</a>')
+        )
+
+
+class HeaderTests(unittest.TestCase):
+    """The hand-written pages carry a copy of the Sphinx header."""
+
+    class Elements(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.found = []
+
+        def handle_starttag(self, tag, attrs):
+            self.found.append((tag, dict(attrs)))
+
+        def handle_data(self, data):
+            if data.strip():
+                self.found.append(("text", data.strip()))
+
+    def elements(self, markup):
+        parser = self.Elements()
+        parser.feed(re.sub(r"\{#.*?#\}|\{%.*?%\}", "", markup, flags=re.DOTALL))
+        return parser.found
+
+    def test_the_copy_says_what_the_template_says(self):
+        template = self.elements(
+            (REPO / "site/_templates/page.html").read_text(encoding="utf-8")
+        )
+        copy = self.elements(generate._PAGE_HEADER)
+        # The template has more (search, menu buttons, skip link); everything
+        # in the copy must appear in it, in the same order. Only relative
+        # links differ.
+        position = 0
+        for tag, value in copy:
+            if tag != "text" and value.get("href", "").startswith(".."):
+                value = {k: v for k, v in value.items() if k != "href"}
+                matches = lambda t, v: t == tag and {
+                    k: x for k, x in v.items() if k != "href"
+                } == value
+            else:
+                matches = lambda t, v: t == tag and v == value
+            while position < len(template) and not matches(*template[position]):
+                position += 1
+            self.assertLess(position, len(template), f"template lacks {tag} {value}")
+            position += 1
 
 
 class CheckTests(unittest.TestCase):
