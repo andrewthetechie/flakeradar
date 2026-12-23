@@ -147,6 +147,8 @@ fn nullable_string<'de, D: Deserializer<'de>>(
 }
 
 /// The PATCH Tracker request body.
+///
+/// Changing the address or the kind removes the credential. Enter it again.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrackerPatchIn {
@@ -156,7 +158,7 @@ pub struct TrackerPatchIn {
     /// A new kind.
     #[serde(default)]
     pub kind: Option<TrackerKind>,
-    /// A new address.
+    /// A new address. Changing the address or the kind removes the credential. Enter it again.
     #[serde(default)]
     pub address: Option<String>,
     /// A new issue label.

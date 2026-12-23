@@ -3199,10 +3199,10 @@
       },
       "TrackerPatchIn": {
         "additionalProperties": false,
-        "description": "The PATCH Tracker request body.",
+        "description": "The PATCH Tracker request body.\n\nChanging the address or the kind removes the credential. Enter it again.",
         "properties": {
           "address": {
-            "description": "A new address.",
+            "description": "A new address. Changing the address or the kind removes the credential. Enter it again.",
             "type": [
               "string",
               "null"
