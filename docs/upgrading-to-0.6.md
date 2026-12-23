@@ -15,10 +15,12 @@ Version 0.6 moves Issue links and remembered closes to Trackers and replaces the
    test -s flakeradar-before-0.6.sql
    ```
 
-3. Set `FLAKERADAR_ENCRYPTION_KEY` and back up the key. Credentials are stored
+3. Set `FLAKERADAR_ENCRYPTION_KEY` and back up the key. Keep the key that the
+   0.5 install already uses for 2FA when one is set. Credentials are stored
    encrypted with it, so set it before the first 0.6 start:
 
    ```bash
+   # only when the 0.5 install has no key yet
    export FLAKERADAR_ENCRYPTION_KEY="$(openssl rand -base64 32)"
    ```
 
