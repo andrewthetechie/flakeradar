@@ -995,6 +995,42 @@ test.describe("auth: what the signed-in user sees", () => {
     mocks.assertNoUnmocked();
   });
 
+  test("the admin sees a failing-Tracker banner naming at most five", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          warnings: [
+            {
+              code: "tracker_failing",
+              trackers: ["GitHub", "GitLab", "Forgejo", "Jira", "Linear", "Extra"],
+            },
+          ],
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/");
+    const banner = page.getByRole("alert");
+    await expect(banner).toContainText(
+      'Trackers "GitHub", "GitLab", "Forgejo", "Jira", "Linear" and 1 more are failing.',
+    );
+    await expect(banner).not.toContainText("Extra");
+    await expect(banner.getByRole("link", { name: "Trackers page" })).toHaveAttribute(
+      "href",
+      "/admin/trackers",
+    );
+    await shot(page, "10-tracker-banner");
+    mocks.assertNoUnmocked();
+  });
+
   test("a read-only User sees no write controls and no admin links", async ({
     page,
     apiFailures,

@@ -28,7 +28,8 @@ It opens issues after it processes a report, never while it accepts an upload.
 When GitHub returns a rate-limit error, FlakeRadar stops that batch.
 
 To turn off this feature, disable the Tracker or remove its credential on the
-Trackers page.
+Trackers page. A failing enabled Tracker shows admins a banner and sets the
+`flakeradar_tracker_failing` gauge; no Notification is sent.
 
 ## Filing gate
 

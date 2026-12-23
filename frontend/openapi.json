@@ -449,19 +449,28 @@
         "description": "A problem an admin should see.",
         "properties": {
           "affected": {
-            "description": "How many Users it affects.",
+            "description": "How many Users it affects, for a 2FA key warning.",
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "code": {
-            "description": "The problem, such as `totp_key_unreadable`.",
+            "description": "The problem, such as `totp_key_unreadable` or `tracker_failing`.",
             "type": "string"
+          },
+          "trackers": {
+            "description": "Failing Trackers named by a `tracker_failing` warning.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "code",
-          "affected"
+          "code"
         ],
         "type": "object"
       },

@@ -20,7 +20,7 @@ token file. No secret then sits in the scrape configuration. See
 
 `GET /metrics` serves the Prometheus text format and needs an API token with
 read access and a Scope of all Repos, sent as `Authorization: Bearer <token>`.
-It has six gauge families.
+It has eight gauge families.
 FlakeRadar reads each value from the database, so each replica returns the same
 values.
 
@@ -31,6 +31,8 @@ values.
 | `flakeradar_processor_leader` | 1 when a process holds the advisory lock of the report processor. |
 | `flakeradar_tests{tier}` | The number of tests in each tier: `flaky`, `suspect` or `stable`. |
 | `flakeradar_jobs{tier}` | The number of jobs in each tier. |
+| `flakeradar_tracker_failing` | 1 for each enabled failing Tracker, 0 for each enabled healthy Tracker, labeled by Tracker name. Disabled Trackers are omitted. |
+| `flakeradar_totp_unreadable_secrets` | How many Users with 2FA enabled have a secret no configured key opens. |
 | `flakeradar_last_report_processed_timestamp_seconds` | The Unix time of the last processed report that FlakeRadar still keeps. |
 
 The last gauge is absent until FlakeRadar processes the first report. It can

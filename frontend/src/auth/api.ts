@@ -25,11 +25,9 @@ export interface Me {
   totp_enabled: boolean;
 }
 
-export interface AuthWarning {
-  code: "totp_key_unreadable";
-  /** How many Users have secrets the current key cannot decrypt. */
-  affected: number;
-}
+export type AuthWarning =
+  | { code: "totp_key_unreadable"; affected: number }
+  | { code: "tracker_failing"; trackers: string[] };
 
 /** GET /api/auth/state — the page's first call, open and unauthenticated. */
 export interface AuthState {

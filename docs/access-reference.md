@@ -115,7 +115,7 @@ The server encrypts the authenticator secret with AES-256-GCM under a key from `
 
 Without a key, the server does not offer 2FA. A User who has 2FA enabled still gets the second step when the key is missing or wrong. 2FA is never skipped because of a configuration error. A wrong or missing key refuses authenticator codes with `Authenticator codes cannot be checked on this server. Use a recovery code.` Recovery codes still work.
 
-`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `stored 2FA secrets cannot be read` with `affected=<n>` and the restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps. A Tracker whose credential cannot be read stays on the list as unreadable, files and checks nothing, and reports the problem on the Trackers page.
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `stored 2FA secrets cannot be read` with `affected=<n>` and the restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps. A Tracker whose credential cannot be read stays on the list as unreadable, files and checks nothing, and reports the problem on the Trackers page. A failing enabled Tracker shows admins a banner naming it and sets the `flakeradar_tracker_failing{tracker}` gauge; disabling it removes it from both, and no Notification is sent.
 
 To restore unreadable secrets, set `FLAKERADAR_ENCRYPTION_KEY` back to their key, or set the old key as `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
 
@@ -155,6 +155,7 @@ Common actions:
 
 - Sign-in and account: `login`, `login.second_factor_required`, `login.challenge_failed`, `auth.refused`, `logout`, `password.change`, `password.reset`, `session.end`, `totp.enable`, `totp.disable`, `totp.recovery_used`, `totp.blocked`.
 - Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
+- Trackers and assignments: `tracker.create`, `tracker.update`, `tracker.credential`, `tracker.disable`, `tracker.enable`, `tracker.delete`, `repo.assign`.
 - Repo data: `report.upload`, `report.retry`, `report.delete`, `test.quarantine`, `test.unquarantine`, `test.acknowledge`, `test.unacknowledge`, `job.acknowledge`, `job.unacknowledge`, `issue.link`, `issue.unlink`, `repo.delete`, `project.delete`.
 - MCP: `mcp.approve`, `mcp.disconnect`, plus `issue.link` and `issue.unlink` with `client_name`.
 - Audit: `audit.export`.

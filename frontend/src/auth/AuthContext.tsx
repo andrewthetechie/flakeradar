@@ -14,7 +14,7 @@ export interface AuthInfo {
   totpAvailable: boolean;
   /** Whether the server serves ALTCHA challenges. */
   captchaAvailable: boolean;
-  /** Admin-only warnings from the state call (totp_key_unreadable). */
+  /** Admin-only warnings from the state call (totp_key_unreadable or tracker_failing). */
   warnings: NonNullable<AuthState["warnings"]>;
   /** Re-reads /api/auth/state: after a login step, a password change, a 2FA
    *  change — anything that moves a field of `me`. */

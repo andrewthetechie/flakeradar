@@ -3,7 +3,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Root from "./Root";
+import Root, { WarningBanner } from "./Root";
 import { returnTargetFrom } from "./routes";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
 import { aTest } from "../test/fixtures";
@@ -282,6 +282,43 @@ describe("the shell", () => {
       "FLAKERADAR_ENCRYPTION_KEY (or FLAKERADAR_ENCRYPTION_KEY_FILE)",
     );
     expect(banner).toHaveTextContent("FLAKERADAR_ENCRYPTION_KEY_PREVIOUS");
+  });
+
+  it("renders a failing-Tracker banner naming up to five and counting the rest", () => {
+    render(
+      <WarningBanner
+        warnings={[
+          {
+            code: "tracker_failing",
+            trackers: ["GitHub", "GitLab", "Forgejo", "Jira", "Linear", "Extra", "More"],
+          },
+        ]}
+      />,
+    );
+    const banner = screen.getByRole("alert");
+    expect(banner).toHaveTextContent(
+      'Trackers "GitHub", "GitLab", "Forgejo", "Jira", "Linear" and 2 more are failing.',
+    );
+    expect(banner).not.toHaveTextContent("Extra");
+    expect(banner).not.toHaveTextContent("More");
+    expect(banner.querySelector("a")).toHaveAttribute("href", "/admin/trackers");
+    expect(banner).toHaveTextContent("to see the errors and test the connections.");
+  });
+
+  it("renders one failing Tracker as singular and both warnings together", () => {
+    render(
+      <WarningBanner
+        warnings={[
+          { code: "totp_key_unreadable", affected: 1 },
+          { code: "tracker_failing", trackers: ["GitHub"] },
+        ]}
+      />,
+    );
+    const banners = screen.getAllByRole("alert");
+    expect(banners).toHaveLength(2);
+    expect(banners[0]).toHaveTextContent("1 user has 2FA enabled");
+    expect(banners[1]).toHaveTextContent('Tracker "GitHub" is failing.');
+    expect(banners[1]).toHaveTextContent("to see the error and test the connection.");
   });
 
   it("a 401 from a signed-in call rewrites to /login with the current page as next", async () => {

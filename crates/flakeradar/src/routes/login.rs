@@ -24,7 +24,7 @@ use flakeradar_core::auth::{
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::auth::{self, SESSION_TOTAL_DAYS, username_key, validate_username};
 use flakeradar_db::login::{self, Credentials, SignIn, Ticket};
-use flakeradar_db::{DbError, totp as totp_store};
+use flakeradar_db::{DbError, totp as totp_store, trackers};
 use sea_orm::TransactionTrait as _;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -327,14 +327,28 @@ pub(crate) async fn auth_state(
     let warnings = match &session {
         Some(session) if session.access.is_admin() => {
             let affected = totp::unreadable(state.pool(), keys).await?;
-            Some(if affected == 0 {
-                Vec::new()
-            } else {
-                vec![AuthWarningOut {
+            let failing: Vec<String> = trackers::tracker_health(state.pool())
+                .await?
+                .into_iter()
+                .filter(|health| health.failing)
+                .map(|health| health.name)
+                .collect();
+            let mut warnings = Vec::new();
+            if affected != 0 {
+                warnings.push(AuthWarningOut {
                     code: "totp_key_unreadable".to_owned(),
-                    affected,
-                }]
-            })
+                    affected: Some(affected),
+                    trackers: Vec::new(),
+                });
+            }
+            if !failing.is_empty() {
+                warnings.push(AuthWarningOut {
+                    code: "tracker_failing".to_owned(),
+                    affected: None,
+                    trackers: failing,
+                });
+            }
+            Some(warnings)
         }
         _ => None,
     };

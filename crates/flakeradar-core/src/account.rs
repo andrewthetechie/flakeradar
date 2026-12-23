@@ -46,10 +46,14 @@ impl From<UserOut> for MeOut {
 /// A problem an admin should see.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AuthWarningOut {
-    /// The problem, such as `totp_key_unreadable`.
+    /// The problem, such as `totp_key_unreadable` or `tracker_failing`.
     pub code: String,
-    /// How many Users it affects.
-    pub affected: u64,
+    /// How many Users it affects, for a 2FA key warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected: Option<u64>,
+    /// Failing Trackers named by a `tracker_failing` warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<String>,
 }
 
 /// What the web UI asks first.

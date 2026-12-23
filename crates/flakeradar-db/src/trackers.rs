@@ -267,6 +267,40 @@ fn tracker_row_fields(
     })
 }
 
+/// One Tracker's health as the banner and metric read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerHealth {
+    /// The Tracker's name.
+    pub name: String,
+    /// Whether the Tracker is enabled.
+    pub enabled: bool,
+    /// Whether an enabled Tracker has a recorded error.
+    pub failing: bool,
+}
+
+/// Reads every Tracker's name, enabled flag and failing state.
+///
+/// The single SQL predicate for failing is `enabled AND last_error IS NOT NULL`,
+/// shared by the admin banner and the Prometheus gauge, so disabling a Tracker
+/// clears it from both at once.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+pub async fn tracker_health(db: &impl ConnectionTrait) -> Result<Vec<TrackerHealth>, DbError> {
+    let sql = "SELECT name, enabled, (enabled AND last_error IS NOT NULL) AS failing \
+        FROM trackers ORDER BY name, id";
+    let mut health = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        health.push(TrackerHealth {
+            name: get(&row, "name")?,
+            enabled: get(&row, "enabled")?,
+            failing: get(&row, "failing")?,
+        });
+    }
+    Ok(health)
+}
+
 /// One Tracker read from a row whose columns use the `tracker_` prefix.
 fn tracker_row_from(
     row: &sea_orm::QueryResult,

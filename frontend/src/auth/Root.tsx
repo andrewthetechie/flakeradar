@@ -11,7 +11,14 @@
 import { useCallback, useEffect, useState } from "react";
 import App from "../App";
 import { ThemeToggle } from "../components/ThemeToggle";
-import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me } from "./api";
+import {
+  fetchAuthState,
+  logout,
+  setUnauthorizedHandler,
+  type AuthState,
+  type AuthWarning,
+  type Me,
+} from "./api";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
@@ -260,12 +267,40 @@ function PageFrame({ me, auth, children }: { me: Me; auth: AuthInfo; children: R
 }
 
 /** The one banner the contract asks for: stored 2FA secrets cannot be read,
- *  how many Users are affected, and the repair. Shown to admins on every page,
- *  because the moment it matters is a sign-in. */
+ *  how many Users are affected, and the repair; and enabled Trackers that are
+ *  failing. Shown to admins on every page. */
 export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) {
-  const unreadable = warnings.find((w) => w.code === "totp_key_unreadable");
-  if (!unreadable) return null;
-  const affected = unreadable.affected;
+  const unreadable = warnings.find(
+    (warning): warning is Extract<AuthWarning, { code: "totp_key_unreadable" }> =>
+      warning.code === "totp_key_unreadable",
+  );
+  const failing = warnings.find(
+    (warning): warning is Extract<AuthWarning, { code: "tracker_failing" }> =>
+      warning.code === "tracker_failing",
+  );
+  if (!unreadable && !failing) return null;
+  return (
+    <>
+      {unreadable && <TotpWarning affected={unreadable.affected} />}
+      {failing && <TrackerWarning names={failing.trackers} />}
+    </>
+  );
+}
+
+/** The most Tracker names the banner lists before it counts the rest. */
+const MAX_NAMED_TRACKERS = 5;
+
+/** "A", "B" and 2 more, naming at most five Trackers. */
+function trackerNames(names: string[]): string {
+  const shown = names
+    .slice(0, MAX_NAMED_TRACKERS)
+    .map((name) => `"${name}"`)
+    .join(", ");
+  const more = names.length - Math.min(names.length, MAX_NAMED_TRACKERS);
+  return more > 0 ? `${shown} and ${more} more` : shown;
+}
+
+function TotpWarning({ affected }: { affected: number }) {
   return (
     <div
       role="alert"
@@ -278,6 +313,25 @@ export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) 
       replaced, also set the old key as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start
       re-encrypts every secret under the new key. Each affected user can then turn 2FA off and on
       again, or an admin resets it.
+    </div>
+  );
+}
+
+function TrackerWarning({ names }: { names: string[] }) {
+  const single = names.length === 1;
+  return (
+    <div
+      role="alert"
+      className="mb-4 rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>
+        {single ? "Tracker" : "Trackers"} {trackerNames(names)} {single ? "is" : "are"} failing.
+      </strong>{" "}
+      Open the{" "}
+      <a href="/admin/trackers" className="text-link underline-offset-2 hover:underline">
+        Trackers page
+      </a>{" "}
+      to see the {single ? "error" : "errors"} and test the {single ? "connection" : "connections"}.
     </div>
   );
 }
