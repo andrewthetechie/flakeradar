@@ -733,6 +733,43 @@ jobs:
       - name: Run the contract stub test
         run: scripts/bootstrap-auth.test.sh
 
+  # The documentation site, built the way scripts/docs-site.sh builds it:
+  # generators, cargo doc, a warnings-as-errors Sphinx build, then check.py
+  # over the raw HTML. It is a required check, so like the frontend jobs it
+  # runs even when the paths filter skips the work (the `if` below), keeping
+  # the check green instead of pending.
+  docs-site:
+    name: Documentation site
+    needs: changes
+    if: >-
+      always() && (github.event_name != 'pull_request' ||
+      needs.changes.outputs.site == 'true')
+    runs-on: ubuntu-26.04
+    env:
+      # Pinned so the cached uv is replaced when this is bumped; Renovate's
+      # regex manager rewrites this line.
+      UV_VERSION: 0.14.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "cargo"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Build and check the site
+        run: scripts/docs-site.sh
+
+      - name: Unit-test the site toolchain
+        run: scripts/docs-site.sh test
+
   # Paths the five-target matrix depends on. The matrix is the slowest thing CI The matrix is the slowest thing CI
   # runs, so a PR that touches none of these does not pay for it; every push to
   # main builds it regardless (see the `if` on the matrix).
@@ -745,6 +782,7 @@ jobs:
       pull-requests: read
     outputs:
       relevant: ${{ steps.filter.outputs.relevant }}
+      site: ${{ steps.filter.outputs.site }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -770,6 +808,24 @@ jobs:
               - '.github/workflows/release.yml'
               - '.github/postgres-version'
               - 'Dockerfile'
+            # The documentation site: its sources, the documents it builds
+            # from, and the recorded contracts its reference pages render.
+            site:
+              - 'site/**'
+              - 'scripts/docs-site.sh'
+              - 'docs/**'
+              - 'README.md'
+              - 'CONTRIBUTING.md'
+              - 'SECURITY.md'
+              - 'CONTEXT.md'
+              - '.gitignore'
+              - 'Cargo.toml'
+              - 'frontend/openapi.json'
+              - 'crates/flakeradar/tests/fixtures/mcp-tools-list.json'
+              - 'crates/flakeradar/tests/fixtures/cli-help.txt'
+              - 'crates/flakeradar/tests/cli_help.rs'
+              - 'crates/flakeradar/src/docs.rs'
+              - 'crates/flakeradar/assets/redoc.standalone.js'
 
   # Built once and handed to every matrix leg: the binary embeds `frontend/dist`,
   # and building a Vite project five times would dominate the matrix.

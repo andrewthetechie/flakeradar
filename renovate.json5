@@ -125,6 +125,15 @@
       "matchStrings": ["rust-(?<currentValue>\\d+\\.\\d+)-orange"],
       "depNameTemplate": "rust",
       "datasourceTemplate": "rust-version"
+    },
+    {
+      "customType": "regex",
+      "description": "uv, pinned as a workflow env var in ci.yml and pages.yml so the cached installer is replaced when it changes.",
+      "managerFilePatterns": ["/^\\.github\\/workflows\\/.*\\.yml$/"],
+      "matchStrings": ["UV_VERSION:\\s*(?<currentValue>[^\\s]+)"],
+      "depNameTemplate": "uv",
+      "datasourceTemplate": "github-releases",
+      "packageNameTemplate": "astral-sh/uv"
     }
   ],
 
@@ -166,6 +175,19 @@
       "matchPackageNames": ["cargo-audit", "sea-orm-cli"],
       "groupName": "rust dependencies",
       "groupSlug": "rust"
+    },
+    {
+      "description": "Every Python package the documentation site builds with, uv included, in one PR. The Documentation site CI job is the gate a Sphinx or theme bump must pass.",
+      "matchManagers": ["pep621"],
+      "groupName": "python docs site",
+      "groupSlug": "python-docs-site"
+    },
+    {
+      "description": "uv is a Python tool but its own release line, so it rides in the docs site group, not with the crates.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["uv"],
+      "groupName": "python docs site",
+      "groupSlug": "python-docs-site"
     },
     {
       "description": "Every npm bump in frontend/, major included, in one PR.",
