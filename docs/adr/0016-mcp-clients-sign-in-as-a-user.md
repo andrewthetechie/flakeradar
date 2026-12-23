@@ -10,10 +10,12 @@ in to FlakeRadar and approves it, and the client gets tokens of its own. It can 
 what its User can within the MCP tools, or only read when the User chose that. The
 **Audit log** names both the User and the client.
 
-FlakeRadar is its own authorization server, because it has no outside identity
-provider and MCP clients expect the OAuth flow. It accepts Client ID Metadata
-Documents, which the MCP specification prefers, and Dynamic Client Registration,
-which that specification deprecates but clients still use.
+FlakeRadar is its own authorization server for MCP clients, because MCP clients
+expect the OAuth flow. An optional organization identity provider signs people in
+to FlakeRadar (ADR 0017). It is not the MCP authorization server. FlakeRadar
+accepts Client ID Metadata Documents, which the MCP specification prefers, and
+Dynamic Client Registration, which that specification deprecates but clients
+still use.
 
 ## Considered Options
 

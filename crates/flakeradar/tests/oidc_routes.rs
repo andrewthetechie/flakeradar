@@ -513,11 +513,7 @@ async fn a_return_page_on_another_site_is_never_followed() {
             None,
         )
         .await;
-        assert_eq!(
-            reply.header("location").as_deref(),
-            Some("/"),
-            "{target}"
-        );
+        assert_eq!(reply.header("location").as_deref(), Some("/"), "{target}");
     }
 }
 
@@ -1258,9 +1254,10 @@ async fn an_admin_sees_the_no_local_admin_banner_until_a_local_admin_exists() {
     )
     .await
     .expect("a federated admin");
-    let (_id, secret) = db_auth::create_session(db.connection(), federated.id, clock.now(), None, None)
-        .await
-        .expect("a session");
+    let (_id, secret) =
+        db_auth::create_session(db.connection(), federated.id, clock.now(), None, None)
+            .await
+            .expect("a session");
     let cookie = format!("flakeradar_session={secret}");
     let state = call(
         &app,

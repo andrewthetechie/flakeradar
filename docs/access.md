@@ -11,7 +11,7 @@ Every request to FlakeRadar needs a credential. A request comes from a **User** 
 | Quarantine or acknowledge a Test or Job | A User at `write` level or higher, inside its Scope. An API token gets `403` |
 | Read `/metrics` | A User or API token with a Scope of all Repos |
 | Manage Users and API tokens, read the Audit log, delete a Repo or Project | An admin User session only |
-| Sign in, first-run page, health checks, API description, OAuth discovery | Open |
+| Sign in, provider login, link preview, first-run page, health checks, API description, OAuth discovery | Open |
 | `/mcp/` | A User signed in through [OAuth](mcp.md). An API token gets `401` |
 
 A by-id read or write of an existing row outside the Caller's Scope answers `404`, as a missing id does. A list, count or search covers only the Repos in the Scope. A query that names a Repo outside the Scope returns no rows or zero counts. The failures endpoint answers `404` for a Repo outside the Scope, as it does for an unknown Repo. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` whether or not the Repo exists. A request with no valid credential answers `401`. A valid credential that lacks the required level answers `403`.
@@ -110,7 +110,7 @@ The container image has no shell and its entrypoint is `/flakeradar`. `docker co
 
 Run `admin create <username>` again with another username. An existing admin can also open `/admin/users` and click `Create user`.
 
-An admin always has a Scope of all Repos. The server refuses to delete, disable, or demote the last active admin, with `409` and `cannot remove, disable or demote the last active admin`.
+An admin always has a Scope of all Repos. The server refuses to delete, disable, or demote the last active local admin, with `409` and `cannot remove, disable or demote the last active admin`.
 
 ### Recover a lost admin password or 2FA
 
@@ -143,6 +143,24 @@ Each command prompts for the new password twice, or reads one line from standard
 
 The CLI has no sign-in. Any person with the binary or image, the database URL, and network access to the database can create admins and reset passwords and 2FA. Restrict access to the server, the database, and the database credentials. An admin can also reset a password or 2FA on `/admin/users` while signed in.
 
+## Identity provider login
+
+An operator can connect one OIDC identity provider with the `FLAKERADAR_OIDC_*` settings. The login page then shows the provider button above the password form. Password login stays available below it, and no setting turns it off.
+
+A User is either a local User or a federated User. A local User signs in with a FlakeRadar password. A federated User signs in only through the identity provider and has no FlakeRadar password, 2FA or recovery codes. FlakeRadar trusts the provider for the second factor.
+
+A federated User must sign in through the provider again after the time in `FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS` (default 24, range 1 to 168). The session ends at that age. FlakeRadar refuses an MCP request or token refresh until the User signs in again. The MCP connection works again after that sign-in.
+
+Only active local admins count for the last admin rule. A federated admin does not count. When an operator configures a provider and no active local admin exists, start-up logs an error and admins see a banner.
+
+Behind a reverse proxy, list the proxy in `FLAKERADAR_TRUSTED_PROXIES`. Without that entry, every client shares the proxy address for the login and provider limits, and one client can spend the limit for everyone.
+
+To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login?link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link. The page reads the secret from the address and clears it from the address bar. The secret travels only in request bodies and never appears in logs, the `Referer` header or the provider URL.
+
+A local User keeps the password until the link is used. The conversion then deletes the password, 2FA and recovery codes, and ends earlier sessions and MCP connections. The User keeps the same User id, Access level and Scope.
+
+Logout ends only the FlakeRadar session. The provider session may stay open, so end it at the provider on a shared computer.
+
 ## Manage Users in the web UI
 
 Only an admin User session can open `/admin/users`. The page has tabs `Users`, `API tokens`, `Repos`, and `Audit log`.
@@ -150,7 +168,7 @@ Only an admin User session can open `/admin/users`. The page has tabs `Users`, `
 ### Create a User
 
 1. Open `/admin/users` and click `Create user`.
-2. Enter `Username` and `Initial password`. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
+2. Enter `Username` and `Initial password`. Leave `Initial password` empty to create a federated User who waits for a link. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
 3. Choose `Access level`: `read`, `write`, or `admin`.
 4. Select `All repos`, or add each Repo as `owner/name`. A new User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
 5. Click `Save`.
@@ -169,11 +187,11 @@ A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowerca
 
 ### Change access or Scope
 
-Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. Switching a User from `admin` to another level clears `All repos`, so choose `All repos` or add at least one Repo before you click `Save`. The change applies to the next request of that User. The server refuses to demote the last active admin. When you demote an admin, choose the new Scope.
+Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. Switching a User from `admin` to another level clears `All repos`, so choose `All repos` or add at least one Repo before you click `Save`. The change applies to the next request of that User. The server refuses to demote the last active local admin. When you demote an admin, choose the new Scope.
 
 ### Disable and enable
 
-Click `Disable`, then click `Disable` in the dialog. The User cannot sign in, and all sessions end at once. The button is hidden on your row. The server also refuses to disable the last active admin.
+Click `Disable`, then click `Disable` in the dialog. The User cannot sign in, and all sessions end at once. The button is hidden on your row. The server also refuses to disable the last active local admin.
 
 Click `Enable` on a disabled User, then click `Enable` in the dialog. The User can sign in again with the same password.
 
@@ -181,13 +199,17 @@ Click `Enable` on a disabled User, then click `Enable` in the dialog. The User c
 
 Click `Set password`, enter a new password that follows the policy, and click `Set password`. The User must choose another password at the next sign-in. All sessions of that User end.
 
+On a federated User, setting a password converts the User to a local User. The server removes the provider identity and ends all sessions and MCP connections. The User keeps the Access level and Scope.
+
 ### Reset 2FA
 
 When the User has 2FA enabled, or the wrong-code block is active, the row has `Reset 2FA`. A blocked User also shows `codes blocked: too many wrong ones. Reset 2FA to lift it.` Click `Reset 2FA`, then click `Reset 2FA` in the dialog. The server deletes the authenticator secret and the recovery codes, ends all sessions of that User, and lifts the wrong-code block. The User can enroll 2FA again at `/account`.
 
+A federated User has no FlakeRadar 2FA. The server refuses a 2FA reset for a federated User with `409`.
+
 ### Delete a User
 
-Click `Delete`, type the username, and click `Delete user`. Delete clears the sign-in, sessions, 2FA enrollment, and connected MCP clients. The Audit log keeps entries for that User with the User id and the username as it was. A deleted id is never reused. The server refuses to delete the last active admin.
+Click `Delete`, type the username, and click `Delete user`. Delete clears the sign-in, sessions, 2FA enrollment, and connected MCP clients. The Audit log keeps entries for that User with the User id and the username as it was. A deleted id is never reused. The server refuses to delete the last active local admin.
 
 ## What a User manages alone
 
@@ -218,6 +240,8 @@ At sign-in, after the password, the page `Two-factor authentication` asks for th
 If the authenticator app is lost and no recovery code remains, an admin can click `Reset 2FA` on `/admin/users`, or the operator can run `flakeradar admin reset-password <username> --clear-2fa`.
 
 ## API tokens
+
+An API token is a local credential. It is not owned by a User and has no provider-login age limit. The token row shows `created_by`. When a person leaves the organization, review the API tokens that person created and revoke the ones that are no longer needed.
 
 Create a separate API token for each CI system or script. Separate tokens limit the effect of a leak, make rotation independent, and show which system did what in the Audit log. Use `read` for a system that only reads, such as a quarantine filter or Prometheus.
 

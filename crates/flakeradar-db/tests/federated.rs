@@ -302,6 +302,22 @@ async fn an_identity_owned_by_another_user_refuses_the_link_without_conversion()
 async fn the_last_local_admin_cannot_be_converted_by_link() {
     let db = TestDb::new().await.expect("a test database");
     let admin = local_user(&db, "root", true).await;
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('fed-root', 'fed-root', NULL, 'admin', true, now(), 'test')",
+        )
+        .await
+        .expect("a federated admin");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO user_identities (user_id, issuer, subject, groups, created_at, updated_at) \
+             SELECT id, 'https://issuer.example', 'fed-root-sub', NULL, now(), now() \
+               FROM users WHERE username_key = 'fed-root'",
+        )
+        .await
+        .expect("identity");
     let now = FIXTURE_INSTANT.fixed_offset();
     let admin_link = make_link(&db, admin, "admin-link", now).await;
     let refused = federated::sign_in(
@@ -766,4 +782,57 @@ async fn concurrent_password_reset_of_federated_user_serializes_with_sign_in() {
     let (signed, reset) = tokio::join!(sign_in, reset);
     let _ = signed.expect("no database error from sign-in");
     reset.expect("no database error from reset");
+}
+
+#[tokio::test]
+async fn the_last_local_admin_cannot_be_disabled_deleted_or_demoted_with_a_federated_admin() {
+    let db = TestDb::new().await.expect("a test database");
+    let admin = local_user(&db, "root", true).await;
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('fed-root', 'fed-root', NULL, 'admin', true, now(), 'test')",
+        )
+        .await
+        .expect("a federated admin");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO user_identities (user_id, issuer, subject, groups, created_at, updated_at) \
+             SELECT id, 'https://issuer.example', 'fed-root-sub', NULL, now(), now() \
+               FROM users WHERE username_key = 'fed-root'",
+        )
+        .await
+        .expect("identity");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    assert!(matches!(
+        db_auth::disable_user(db.connection(), admin, &cli, None, now).await,
+        Err(db_auth::AuthError::Conflict(_))
+    ));
+    assert!(matches!(
+        db_auth::delete_user(db.connection(), admin, &cli, None, now).await,
+        Err(db_auth::AuthError::Conflict(_))
+    ));
+    assert!(matches!(
+        db_auth::update_user(
+            db.connection(),
+            admin,
+            &db_auth::UserPatch {
+                access_level: Some(flakeradar_core::auth::AccessLevel::Read),
+                all_repos: Some(true),
+                repos: None,
+            },
+            &cli,
+            None,
+            now,
+        )
+        .await,
+        Err(db_auth::AuthError::Conflict(_))
+    ));
+    assert!(
+        db_auth::has_active_local_admin(db.connection())
+            .await
+            .expect("admin check")
+    );
 }

@@ -356,13 +356,9 @@ pub(crate) async fn auth_state(
         }
         _ => None,
     };
-    let provider = state
-        .settings()
-        .oidc
-        .as_ref()
-        .map(|oidc| ProviderLoginOut {
-            button_label: oidc.button_label.clone(),
-        });
+    let provider = state.settings().oidc.as_ref().map(|oidc| ProviderLoginOut {
+        button_label: oidc.button_label.clone(),
+    });
     Ok(Json(AuthStateOut {
         setup_required: login::setup_required(state.pool()).await?,
         user: session.map(|session| MeOut::from(session.user)),

@@ -8,7 +8,7 @@ One resolver turns each request into a Caller. A Caller carries an identity, an 
 
 | Caller | Credential | Used by |
 |---|---|---|
-| User | Session cookie from a password sign-in | Browser sessions |
+| User | Session cookie from a password or provider sign-in | Browser sessions |
 | API token | `X-API-Key` header, or `Authorization: Bearer` | CI systems, scripts, Prometheus |
 | User through MCP | OAuth access token as `Authorization: Bearer` | `/mcp/` only |
 | CLI | Direct database connection | `flakeradar admin` commands |
@@ -19,7 +19,7 @@ The server checks an API token when a request carries `X-API-Key` or `Authorizat
 
 The session cookie is `flakeradar_session` over HTTP, and `__Host-flakeradar_session` when `FLAKERADAR_PUBLIC_URL` is an `https` origin. The cookie has `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. A cookie-authenticated request that changes state must carry an `Origin` header. The header must match the origin of `FLAKERADAR_PUBLIC_URL`, or the scheme and `Host` header when `FLAKERADAR_PUBLIC_URL` is empty. A missing or foreign `Origin` answers `403`.
 
-Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/auth/login`, `/api/auth/login/totp`, `/api/auth/logout`, `/api/auth/captcha`, the static UI pages and assets, `/openapi.json`, `/docs`, and the OAuth discovery documents. The `/setup` page and `/login` page are part of the static UI. The OAuth endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. `/mcp/` refuses every request with `401` in that state.
+Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/auth/login`, `/api/auth/login/totp`, `/api/auth/logout`, `/api/auth/captcha`, `/api/auth/link`, `/api/auth/oidc/start`, `/api/auth/oidc/callback`, the static UI pages and assets, `/openapi.json`, `/docs`, and the OAuth discovery documents. The `/setup` page and `/login` page are part of the static UI. The OAuth endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. `/mcp/` refuses every request with `401` in that state.
 
 ## Access levels
 
@@ -62,7 +62,9 @@ When a User changes the password, the new password must differ from the current 
 
 A User id is never reused. A User delete clears the sign-in, sessions, 2FA enrollment, recovery codes, login tickets, and MCP grants. Audit entries remain readable with the User id and the username as it was.
 
-The last active admin rule: the server refuses to delete, disable, or demote an admin when no other active admin exists. It answers `409` with `cannot remove, disable or demote the last active admin`. An active admin is a User at `admin` access level with `disabled_at` empty.
+Each User has one login method. A local User has a password. A federated User has one provider identity and no password, 2FA or recovery codes. The database refuses a User with both a password and an identity. A federated User who waits for a first link has neither and cannot sign in. A password attempt for a federated User answers the same `401` as a wrong password. The account password and 2FA routes, and an admin 2FA reset, refuse a federated User with `409` and `This User signs in through the identity provider`. Setting a password, by an admin or the CLI, converts a federated User to local, deletes the provider identity, and ends sessions and MCP connections.
+
+The last active admin rule: the server refuses to delete, disable, or demote an active local admin when no other active local admin exists. It answers `409` with `cannot remove, disable or demote the last active admin`. An active local admin is a User at `admin` access level with a password and `disabled_at` empty. A federated admin does not count. Converting the last active local admin to federated by a link is also refused.
 
 A request that demotes an admin must name the new Scope with `all_repos` or `repos`. The server answers `400` otherwise. A `repos` list alone sets the Scope to those Repos.
 
@@ -70,7 +72,9 @@ A request that demotes an admin must name the new Scope with `all_repos` or `rep
 
 A sign-in creates a session with a random secret of 32 bytes in unpadded base64url. The server stores only the SHA-256 hash of the secret. The cookie carries the secret.
 
-A session expires after 7 days without use or 30 days in total. The server updates `last_seen_at` at most once a minute. An expired session answers `401`.
+A session expires after 7 days without use or 30 days in total. The server updates `last_seen_at` at most once a minute. An expired session answers `401`. A federated User's session also ends after the provider-login age (`FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS`, default 24, range 1 to 168). A local User's session is not affected by that age.
+
+A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate `flakeradar_oidc` cookie binds the request to the browser. The cookie is `HttpOnly`, `SameSite=Lax`, has `Path=/api/auth/oidc`, and is `Secure` on HTTPS. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
 
 A session ends at once when:
 
@@ -85,7 +89,7 @@ A User who signs in with 2FA first gets a login ticket after the password step. 
 
 ## Login protection and limits
 
-FlakeRadar applies these rules to the sign-in password, authenticator codes, recovery codes, account routes, and the captcha endpoint. Each route has a separate set of limiters.
+FlakeRadar applies these rules to the sign-in password, authenticator codes, recovery codes, account routes, the captcha endpoint, and the provider login routes. Each route has a separate set of limiters. Link preview, provider login start and provider callback each use the one-client-address limit.
 
 | Limit | Window |
 |---|---|
@@ -115,6 +119,8 @@ The server encrypts the authenticator secret with AES-256-GCM under a key from `
 
 Without a key, the server does not offer 2FA. A User who has 2FA enabled still gets the second step when the key is missing or wrong. 2FA is never skipped because of a configuration error. A wrong or missing key refuses authenticator codes with `Authenticator codes cannot be checked on this server. Use a recovery code.` Recovery codes still work.
 
+A federated User has no FlakeRadar 2FA or recovery codes. FlakeRadar trusts the identity provider for the second factor.
+
 `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `stored 2FA secrets cannot be read` with `affected=<n>` and the restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
 
 To restore unreadable secrets, set `FLAKERADAR_ENCRYPTION_KEY` back to their key, or set the old key as `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
@@ -126,6 +132,8 @@ Every response carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: n
 The policy of the web UI allows scripts, styles, fonts, and connections from this instance. It also allows inline styles, plus images and workers from `blob:` and images from `data:`. One inline script, which sets the theme, is allowed by its hash. The API documentation page at `/docs` has a wider policy, because its renderer needs inline scripts and `eval`. That page also loads one logo image from `cdn.redoc.ly`.
 
 A CI job URL is kept and served only when it is an absolute `http` or `https` URL.
+
+A single-use link secret appears only in the admin link answer and in request bodies to `/api/auth/link` and `/api/auth/oidc/start`. It never appears in a query string, the provider URL, the request log, the `Referer` header or the Audit log. The login page removes it from the address bar after it reads it.
 
 ## Audit log entries
 
@@ -154,13 +162,15 @@ An entry for a change commits in the same transaction as the change. A change wh
 Common actions:
 
 - Sign-in and account: `login`, `login.second_factor_required`, `login.challenge_failed`, `auth.refused`, `logout`, `password.change`, `password.reset`, `session.end`, `totp.enable`, `totp.disable`, `totp.recovery_used`, `totp.blocked`.
-- Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
+- Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `user.convert`, `link.create`, `link.replace`, `link.cancel`, `link.use`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
 - Repo data: `report.upload`, `report.retry`, `report.delete`, `test.quarantine`, `test.unquarantine`, `test.acknowledge`, `test.unacknowledge`, `job.acknowledge`, `job.unacknowledge`, `issue.link`, `issue.unlink`, `repo.delete`, `project.delete`.
 - MCP: `mcp.approve`, `mcp.disconnect`, plus `issue.link` and `issue.unlink` with `client_name`.
 - Audit: `audit.export`.
 - Read counts: `read.repos`, `read.tests`, `read.summary`, `read.jobs`, `read.quarantine`, `read.reports`, `read.ci_runs`, `read.metrics`, `read.mcp`.
 
-A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`.
+A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A `user.convert` entry records `from` and `to`.
+
+A `login` entry records `detail.method` as `password` or `provider`. A refused provider login records the reason in `detail.reason`: `disabled`, `link_unknown`, `link_expired`, `link_used`, `identity_in_use`, `unknown_identity`, `last_local_admin`, `login_expired`, `invalid_request`, `provider_refused`, `provider_failed`, `provider_unavailable` or `provider_disabled`.
 
 `login.second_factor_required` has outcome `ok`. It records a correct password that still needs the second factor.
 
@@ -181,7 +191,7 @@ A by-id read or write outside the Scope uses the same limit and writes a `denied
 
 Every entry for a Test or a Job, successful or denied, names it `test:<id>` or `job:<id>`. This applies to by-id reads and writes, issue links, and quarantine and acknowledge decisions. A Report is its bare id.
 
-On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not record a request without a credential or with an expired MCP access token. An entry for a revoked or expired API token names the token.
+On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not record a request without a credential or with an expired MCP access token. An entry for a revoked or expired API token names the token. A federated User's MCP request after the provider-login age records `read.mcp` with `detail.reason` `provider_login_required`. A stale refresh answers `400` with `invalid_grant` and `Sign in through the identity provider again`. It uses no refresh token, deletes no grant, and does not count as token reuse.
 
 The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 8 Repos for one Caller, action and reason, the other Repos share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
 

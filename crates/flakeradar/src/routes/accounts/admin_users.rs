@@ -9,9 +9,7 @@ use axum::http::StatusCode;
 use flakeradar_core::account::UserLinkOut;
 use flakeradar_core::auth::{UserListOut, UserOut, validate_password};
 use flakeradar_core::federated::LoginMethod;
-use flakeradar_db::auth::{
-    self, AuthError, NewFederatedUser, NewUser, UserPatch, random_secret,
-};
+use flakeradar_db::auth::{self, AuthError, NewFederatedUser, NewUser, UserPatch, random_secret};
 use flakeradar_db::{link, totp};
 
 use super::{
@@ -332,11 +330,7 @@ pub async fn create_user_link(
 ) -> RouteResult<Json<UserLinkOut>> {
     admin(&state, &auth, "link.create", Some(&path.id.to_string())).await?;
     if !state.settings().provider_configured() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Provider login is not configured",
-        )
-        .into());
+        return Err(ApiError::new(StatusCode::CONFLICT, "Provider login is not configured").into());
     }
     let secret = random_secret();
     let created = link::create(
@@ -381,6 +375,8 @@ pub async fn cancel_user_link(
     if cancelled {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(RouteError::NotFound("This User has no active link".to_owned()))
+        Err(RouteError::NotFound(
+            "This User has no active link".to_owned(),
+        ))
     }
 }
