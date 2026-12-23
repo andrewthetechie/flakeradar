@@ -85,3 +85,23 @@ The MCP tools that carry `issue`:
 - `top_flaky_tests`, `search_tests`, `get_test`, `link_issue`, `unlink_issue`
 - `top_flaky_jobs`, `search_jobs`, `get_job`, `link_issue`, `unlink_issue`
 - `ci_run_failures`
+
+Other API changes:
+
+- `DELETE /api/repos/{owner}/{name}` is now `DELETE /api/repos?repo=`, and
+  `DELETE /api/repos/{owner}/{name}/projects/{project}` is now
+  `DELETE /api/repos/projects/{project}?repo=`. The old URLs answer 404.
+  Percent-encode a name of more than two parts: `repo=group%2Fsub%2Fapp`.
+- A Repo name has two or more parts, such as `group/subgroup/app`. A part that
+  is `.` or `..` is refused. The 422 for a bad name reads `repo must look like
+  'owner/name' or 'group/subgroup/name', got …`.
+- `location.url` in `GET /api/tests/{id}/history` and MCP `get_test` is `null`
+  when no Forge is known, and its host follows the Repo's Forge. It is no
+  longer always `github.com`. See
+  [Source links](github-issues.md#source-links).
+- `GET /api/admin/repos` and `PUT /api/admin/repos/assignment` carry
+  `forge_kind`, `forge_address`, `effective_forge_kind` and
+  `effective_forge_address`.
+- Repos that existed keep `github.com`. A Repo created after the upgrade whose
+  uploads are JUnit only gets no source link until a forge Tracker is its
+  default or its Source forge is set.

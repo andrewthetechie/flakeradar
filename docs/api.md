@@ -177,8 +177,9 @@ Destination, and manual and effective Source forge. `PUT
 `tracker_id`, `destination`, `forge_kind` and `forge_address`.
 
 Every PUT replaces `use_default_tracker`, `tracker_id` and `destination`; send
-the current choice as well as any change. `destination` may not contain a `.`
-or `..` path part. The Forge pair is `github`, `gitlab` or `forgejo` with an
+the current choice as well as any change. `destination` may not contain a `.`,
+`..` or empty path part. A Tracker's `default_destination` follows the same
+rule. The Forge pair is `github`, `gitlab` or `forgejo` with an
 absolute `http://` or `https://` web address, without a username, password,
 query or fragment. Send both Forge fields to set them, both as `null` to clear
 them, or omit both to keep them. Any other combination answers `422` with

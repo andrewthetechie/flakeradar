@@ -9,7 +9,8 @@ current.
 Add a GitHub Tracker on the Trackers page in the web UI and enter a fine-grained
 PAT with Issues:write on your repos. The credential is stored encrypted with
 `FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Set the Tracker's issue
-label there too; a new Tracker uses `flakeradar`.
+label there too; a new Tracker uses `flakeradar`. A Destination on a Tracker or
+on a Repo assignment may not contain a `.`, `..` or empty path part.
 
 When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
@@ -42,8 +43,8 @@ last failing commit. The link uses the first known Forge:
 1. The Source forge set on the Repo.
 2. The Repo's Tracker, when its kind is GitHub, GitLab or Forgejo. A disabled
    Tracker still counts.
-3. `https://github.com`, when a Pipeline of the Repo uses the `github`
-   provider.
+3. `https://github.com`, when a Pipeline report of the Repo names the `github`
+   provider. A JUnit upload alone names no Forge.
 4. Otherwise there is no link.
 
 Set or clear the Source forge on `/admin/repos`: select `Edit assignment` and
@@ -53,6 +54,10 @@ address. Every Repo that existed before this release starts with GitHub set,
 so choose `Automatic` to let the Tracker decide. Repo names and their paths in
 links are lowercase. A GitHub or Forgejo Repo with more than two path parts
 gets no link. File names are URL-encoded in the link.
+
+A Repo with only JUnit uploads and no forge Tracker has no source link until
+you set its Source forge. `/admin/repos` shows `No known Forge, so no source
+links.` for it.
 
 ## Filing gate
 
