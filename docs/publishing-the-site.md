@@ -15,44 +15,73 @@ down again. The build itself is `scripts/docs-site.sh`, described in
 
 - A release tag `v[0-9]+.[0-9]+.[0-9]+` publishes that tag's sources. The
   links that leave the site (ADRs, samples, source files) point at the tag.
-- `workflow_dispatch` publishes by hand. Use it for the first publication
-  only.
+- `workflow_dispatch` publishes by hand, from the branch or tag you choose
+  in the **Use workflow from** dropdown. Use it for the first publication
+  and to re-publish a release whose run failed.
 - Pushes to `main` never publish. `main` holds unreleased features, so a
   push would show readers things no release ships.
 - Pull requests build and check the site in the `Documentation site` CI job
   but never publish.
+
+The workflow has two jobs. `build` checks Pages is on, builds and checks
+the site, and uploads the artifact. It has read-only permissions. `deploy`
+holds the publishing permissions (`pages: write`, `id-token: write`), runs
+nothing but `actions/deploy-pages`, and needs the `github-pages`
+environment. Code from crates and PyPI never runs with the publishing
+permissions.
 
 ## 1. Switch GitHub Pages on
 
 One-time, in the repository settings:
 
 1. Open **Settings** > **Pages**.
-2. Under **Source**, choose **GitHub Actions**. Do not pick "Deploy from a
-   branch". The workflow is the publisher.
-3. Open **Settings** > **Environments** and select the `github-pages`
-   environment that the first deployment creates.
-4. Under **Deployment branches and tags**, the environment usually allows
-   only the default branch. Add a tag rule. **Add deployment branch or tag
-   rule** > **Tag** > pattern `v*`. Without it a release tag cannot deploy.
+2. Under **Build and deployment**, under **Source**, select
+   **GitHub Actions**. Do not pick "Deploy from a branch". The workflow is
+   the publisher. (The steps GitHub documents for this switch:
+   [Configuring a publishing source][publishing-source].)
 
-The repository is public, so the site serves to everyone with no extra
-access setting.
+Then allow release tags to deploy. The workflow's deploy job references a
+deployment environment named `github-pages`. GitHub
+[creates that environment automatically][environment-created] the first
+time a workflow run references it. GitHub also recommends a protection rule
+that limits what may deploy to it. Two cases:
+
+- **If `github-pages` already appears** under **Settings** > **Environments**
+  (for example because a Pages build ran before), open it and check its
+  rules. Under **Deployment branches and tags** (called **Deployment
+  branches** in the dropdown), choose **Selected branches and tags**. Then
+  **Add deployment branch or tag rule**: in the **Ref type** dropdown choose
+  **Tag**, enter the name pattern `v*`, and **Add rule**. Leave the existing
+  default-branch rule in place: it lets a dispatch run from `main` publish.
+- **If it is not in the list**, that is normal. It appears with the first
+  deployment run. Run step 2 below once, then come back and add the `v*` tag
+  rule as above.
+
+GitHub documents the environment and its branch and tag rules under
+[Managing environments for deployment][environments].
+
+[publishing-source]: https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site
+[environment-created]: https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site#creating-a-custom-github-actions-workflow-to-publish-your-site
+[environments]: https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments
 
 ## 2. Publish the first time, by hand
 
-Do this right after the site merges to `main` and before any unreleased
-feature merges. The release that carries the site (v0.5.0) is already cut,
-so no tag build exists for it. A dispatch run from `main` fills the gap.
-Wait any longer and `main` drifts from the release. The first published
-site would then show unreleased work.
+The site merges to `main` after v0.5.0 was cut. V0.5.0 does not contain
+the site, so no tag build exists for it, and a dispatch run from `main`
+publishes it. Do this right after the merge and before any unreleased
+feature merges. Wait any longer and `main` drifts from the last release.
+The first published site would then show unreleased work.
 
 1. Open **Actions** > **Publish documentation site**.
-2. Select **Run workflow**, branch `main`, **Run workflow**.
+2. Select **Run workflow**. Leave **Use workflow from** on `main`.
+   **Run workflow**.
 3. Wait for the green run, then open
    https://andrewthetechie.github.io/flakeradar/.
+4. Add the `v*` tag rule to the `github-pages` environment (step 1 above),
+  if the environment was not there before.
 
-If the run fails with "GitHub Pages is not enabled", step 1 above is
-missing. The error text names it.
+If the run fails with "GitHub Pages is not enabled", the switch in step 1
+is missing. The error text names it.
 
 ## 3. How releases publish after that
 
@@ -61,6 +90,13 @@ does its job. `pages.yml` triggers on the same tag in parallel, builds the
 site from that tag and deploys it. The two workflows share no jobs and no
 artifacts, so a site publish cannot break the release. The release needs no
 site setting. A failed site publish never blocks the release.
+
+If a tag's publish run fails, fix the cause first. A missing `v*` tag rule
+is the likely one. Then re-publish that release by hand: **Actions** >
+**Publish documentation site** > **Run workflow**, and set **Use workflow
+from** to the release tag, not `main`. The tag holds the released sources.
+A dispatch run from `main` would publish whatever `main` holds now.
+That includes features no release ships.
 
 ## 4. Add the check to the `main` ruleset
 
