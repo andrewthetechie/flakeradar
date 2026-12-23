@@ -22,6 +22,8 @@ const aTracker = (overrides: Partial<TrackerInfo> = {}): TrackerInfo => ({
   is_default: true,
   has_credential: true,
   link_count: 0,
+  assigned_repos: 0,
+  credential_state: "ready",
   last_success_at: null,
   last_error_at: null,
   last_error: null,
@@ -212,9 +214,11 @@ describe("ReposPage", () => {
     await screen.findByText("acme/plugin");
     const appRow = screen.getAllByText("acme/app").map((n) => n.closest("li") ?? n)[0]!;
     expect(appRow).toHaveTextContent("Default Tracker");
+    expect(appRow).toHaveTextContent("Tracker in use");
     expect(appRow).toHaveTextContent("main GitHub (GitHub)");
-    expect(appRow).toHaveTextContent("Effective Destination");
+    expect(appRow).toHaveTextContent("Destination in use");
     expect(appRow).toHaveTextContent("acme/app");
+    expect(screen.queryByText(/No default Tracker/)).toBeNull();
 
     const pluginRow = screen.getAllByText("acme/plugin")[0]!.closest("li")!;
     expect(pluginRow).toHaveTextContent("Jira plugin (plugin)");
@@ -225,6 +229,9 @@ describe("ReposPage", () => {
     const noneRow = screen.getAllByText("acme/none")[0]!.closest("li")!;
     expect(noneRow).toHaveTextContent("No Tracker");
     expect(noneRow).toHaveTextContent("No Tracker resolves for this Repo, so nothing is filed.");
+    expect(noneRow).not.toHaveTextContent("Tracker in use");
+    expect(noneRow).not.toHaveTextContent("Destination override");
+    expect(noneRow).not.toHaveTextContent("Destination in use");
 
     const overrideRow = screen.getAllByText("acme/override")[0]!.closest("li")!;
     expect(overrideRow).toHaveTextContent("Named Tracker: team GitLab");
@@ -307,6 +314,9 @@ describe("ReposPage", () => {
     });
     render(<ReposPage />);
     await screen.findAllByText("acme/app");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No default Tracker. Repos that use the default file no issues.",
+    );
     // A named choice that is not in the list, and a Repo with no Tracker.
     const noneRow = screen.getAllByText("acme/none")[0]!.closest("li")!;
     await user.click(within(noneRow).getByRole("button", { name: /Edit assignment/ }));
@@ -410,6 +420,24 @@ describe("ReposPage", () => {
       "body.destination: destination must be 1 to 255 characters",
     );
     expect(dialog).toBeInTheDocument();
+  });
+
+  it("does not show the no-default hint when no Tracker exists at all", async () => {
+    stubBackend({
+      trackers: [],
+      assignments: [
+        anAssignment({
+          use_default_tracker: false,
+          effective_tracker_id: null,
+          effective_tracker_name: null,
+          effective_tracker_kind: null,
+          effective_destination: null,
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    await screen.findAllByText("acme/app");
+    expect(screen.queryByText(/No default Tracker/)).toBeNull();
   });
 
   it("shows a load failure and closes the assignment dialog without saving", async () => {

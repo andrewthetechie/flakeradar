@@ -1,6 +1,6 @@
 // /admin/trackers: the health list, create/edit, the separate credential save,
 // Test connection, disable/enable and the delete confirmation with its counts.
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TrackersPage } from "./TrackersPage";
@@ -21,24 +21,11 @@ const aTracker = (overrides: Partial<TrackerInfo> = {}): TrackerInfo => ({
   is_default: true,
   has_credential: true,
   link_count: 0,
+  assigned_repos: 0,
+  credential_state: "ready",
   last_success_at: "2026-07-21T09:00:00Z",
   last_error_at: null,
   last_error: null,
-  ...overrides,
-});
-
-const anAssignment = (overrides: Partial<RepoAssignment> = {}): RepoAssignment => ({
-  repo: "acme/app",
-  use_default_tracker: true,
-  tracker_id: null,
-  tracker_name: null,
-  effective_tracker_id: 1,
-  effective_tracker_name: "github.com",
-  effective_tracker_kind: "github",
-  destination: null,
-  effective_destination: "acme/app",
-  forge_kind: null,
-  forge_address: null,
   ...overrides,
 });
 
@@ -92,6 +79,8 @@ function fakeServer(
           is_default: body.is_default as boolean,
           has_credential: false,
           link_count: 0,
+          assigned_repos: 0,
+          credential_state: "none",
           last_success_at: null,
           last_error_at: null,
           last_error: null,
@@ -113,6 +102,7 @@ function fakeServer(
         if (!tracker) return Promise.resolve(jsonResponse(404, { detail: "Tracker not found" }));
         if (action === "credential" && method === "PUT" && body) {
           tracker.has_credential = true;
+          tracker.credential_state = "ready";
           return Promise.resolve(jsonResponse(200, tracker));
         }
         if (action === "test" && method === "POST") {
@@ -137,7 +127,10 @@ function fakeServer(
             tracker.default_destination = body.default_destination as string | null;
           }
           if (body.is_default != null) tracker.is_default = body.is_default as boolean;
-          if (body.address != null || body.kind != null) tracker.has_credential = false;
+          if (body.address != null || body.kind != null) {
+            tracker.has_credential = false;
+            tracker.credential_state = "none";
+          }
           return Promise.resolve(jsonResponse(200, tracker));
         }
       }
@@ -168,6 +161,7 @@ describe("TrackersPage", () => {
         enabled: false,
         is_default: false,
         has_credential: false,
+        credential_state: "none",
         last_success_at: null,
         last_error_at: "2026-07-20T08:00:00Z",
         last_error: "HTTP 401 Unauthorized",
@@ -178,8 +172,9 @@ describe("TrackersPage", () => {
         id: 3,
         name: "broken",
         is_default: false,
+        credential_state: "unreadable",
         last_error_at: "2026-07-19T08:00:00Z",
-        last_error: "the stored credential cannot be decrypted",
+        last_error: "cannot be read with the current key",
       }),
     ]);
     render(<TrackersPage />);
@@ -216,6 +211,52 @@ describe("TrackersPage", () => {
     expect(screen.getByText(/FLAKERADAR_ENCRYPTION_KEY/)).toBeInTheDocument();
     expect(screen.getByText(/https:\/\/github\.com/)).toBeInTheDocument();
     expect(screen.getByText(/set its credential to your GitHub token/)).toBeInTheDocument();
+    expect(screen.getByText(/Your first Tracker becomes the default Tracker/)).toBeInTheDocument();
+  });
+
+  it("shows a no-default notice and chooses an existing Tracker as the default", async () => {
+    const user = userEvent.setup();
+    const server = fakeServer([
+      aTracker({ id: 1, name: "one", is_default: false }),
+      aTracker({ id: 2, name: "two", is_default: false }),
+    ]);
+    render(<TrackersPage />);
+    await screen.findByText("one");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No default Tracker. Repos that use the default file no issues.",
+    );
+    await user.click(screen.getByRole("button", { name: "Choose default Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Choose default Tracker" });
+    await user.selectOptions(within(dialog).getByLabelText("Tracker"), "2");
+    await user.click(within(dialog).getByRole("button", { name: "Make default" }));
+    await vi.waitFor(() =>
+      expect(server.calls.filter((c) => c.init?.method === "PATCH")).toHaveLength(1),
+    );
+    const patch = server.calls.find((c) => c.init?.method === "PATCH")!;
+    expect(patch.url).toBe("/api/admin/trackers/2");
+    expect(JSON.parse(String(patch.init?.body))).toEqual({ is_default: true });
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByText(/No default Tracker/)).toBeNull();
+  });
+
+  it("shows a refusal in the choose-default dialog", async () => {
+    const user = userEvent.setup();
+    fakeServer([aTracker({ is_default: false })], [], (method, _url, path) => {
+      if (method === "PATCH" && path === "/api/admin/trackers/1") {
+        return jsonResponse(409, { detail: "cannot choose this default" });
+      }
+      return undefined;
+    });
+    render(<TrackersPage />);
+    await screen.findByText("github.com");
+    await user.click(screen.getByRole("button", { name: "Choose default Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Choose default Tracker" });
+    await user.click(within(dialog).getByRole("button", { name: "Make default" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "cannot choose this default",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("shows the load failure detail in the banner", async () => {
@@ -234,6 +275,18 @@ describe("TrackersPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
   });
 
+  it("starts a new Tracker off as default when another Tracker is already default", async () => {
+    const user = userEvent.setup();
+    fakeServer([aTracker({ is_default: true })]);
+    render(<TrackersPage />);
+    await screen.findByText("github.com");
+    await user.click(screen.getByRole("button", { name: "Create Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Create Tracker" });
+    expect(within(dialog).getByLabelText("Default Tracker")).not.toBeChecked();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("creates a Tracker with defaults, labels and the default toggle", async () => {
     const user = userEvent.setup();
     const server = fakeServer([]);
@@ -241,18 +294,21 @@ describe("TrackersPage", () => {
     await user.click(await screen.findByRole("button", { name: "Create Tracker" }));
     const dialog = screen.getByRole("dialog", { name: "Create Tracker" });
     expect(document.activeElement).toBe(dialog);
-    expect(within(dialog).getByLabelText("Kind")).toHaveValue("github");
+    const kind = within(dialog).getByLabelText("Kind");
+    expect(kind).toHaveValue("github");
+    expect(within(kind).getAllByRole("option")).toHaveLength(1);
+    expect(within(kind).getByRole("option")).toHaveTextContent("GitHub");
+    fireEvent.change(kind, { target: { value: "github" } });
     expect(within(dialog).getByLabelText("Issue label")).toHaveValue("flakeradar");
     expect(within(dialog).getByLabelText("Declined label")).toHaveValue("wontfix");
     expect(within(dialog).getByLabelText("Default Destination")).toHaveValue("");
-    expect(within(dialog).getByLabelText("Default Tracker")).not.toBeChecked();
+    // No default exists yet, so the first Tracker starts as the default.
+    expect(within(dialog).getByLabelText("Default Tracker")).toBeChecked();
     const createButton = within(dialog).getByRole("button", { name: "Create Tracker" });
     expect(createButton).toBeDisabled();
     await user.type(within(dialog).getByLabelText("Name"), "gitlab.example");
-    await user.selectOptions(within(dialog).getByLabelText("Kind"), "gitlab");
     await user.type(within(dialog).getByLabelText("Address"), "https://gitlab.example/");
     await user.type(within(dialog).getByLabelText("Default Destination"), "group/triage");
-    await user.click(within(dialog).getByLabelText("Default Tracker"));
     expect(createButton).toBeEnabled();
     await user.click(createButton);
     await vi.waitFor(() =>
@@ -262,7 +318,7 @@ describe("TrackersPage", () => {
     expect(post.url).toBe("/api/admin/trackers");
     expect(JSON.parse(String(post.init?.body))).toEqual({
       name: "gitlab.example",
-      kind: "gitlab",
+      kind: "github",
       address: "https://gitlab.example/",
       issue_label: "flakeradar",
       declined_label: "wontfix",
@@ -374,20 +430,6 @@ describe("TrackersPage", () => {
     expect(JSON.parse(String(patch.init?.body))).toEqual({
       address: "https://github.example",
     });
-    cleanup();
-
-    fakeServer([aTracker()]);
-    render(<TrackersPage />);
-    await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
-    const second = screen.getByRole("dialog", { name: "Edit github.com" });
-    await user.selectOptions(within(second).getByLabelText("Kind"), "gitlab");
-    expect(
-      within(second).getByText(
-        "Changing the address or the kind removes the credential. Enter it again.",
-      ),
-    ).toHaveAttribute("role", "alert");
-    await user.click(within(second).getByRole("button", { name: "Save" }));
   });
 
   it("uses the singular live-link wording when one link is kept", async () => {
@@ -407,12 +449,16 @@ describe("TrackersPage", () => {
 
   it("does not warn about a credential when the Tracker has none, and shows a 409 refusal", async () => {
     const user = userEvent.setup();
-    const server = fakeServer([aTracker({ has_credential: false })], [], (method, url, path) => {
-      if (method === "PATCH" && path === "/api/admin/trackers/1") {
-        return jsonResponse(409, { detail: `duplicate name at ${url}` });
-      }
-      return undefined;
-    });
+    const server = fakeServer(
+      [aTracker({ has_credential: false, credential_state: "none" })],
+      [],
+      (method, url, path) => {
+        if (method === "PATCH" && path === "/api/admin/trackers/1") {
+          return jsonResponse(409, { detail: `duplicate name at ${url}` });
+        }
+        return undefined;
+      },
+    );
     render(<TrackersPage />);
     await screen.findByText("github.com");
     await user.click(within(rowOf("github.com")).getByRole("button", { name: "Edit" }));
@@ -451,7 +497,7 @@ describe("TrackersPage", () => {
 
   it("sets and replaces a credential without prefilling or showing it, and clears the field", async () => {
     const user = userEvent.setup();
-    const server = fakeServer([aTracker({ has_credential: false })]);
+    const server = fakeServer([aTracker({ has_credential: false, credential_state: "none" })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
     await user.click(within(rowOf("github.com")).getByRole("button", { name: "Set credential" }));
@@ -488,14 +534,18 @@ describe("TrackersPage", () => {
 
   it("shows the missing encryption key refusal on credential save", async () => {
     const user = userEvent.setup();
-    fakeServer([aTracker({ has_credential: false })], [], (method, _url, path) => {
-      if (method === "PUT" && path === "/api/admin/trackers/1/credential") {
-        return jsonResponse(409, {
-          detail: "FLAKERADAR_ENCRYPTION_KEY is not set; set it before saving a credential",
-        });
-      }
-      return undefined;
-    });
+    fakeServer(
+      [aTracker({ has_credential: false, credential_state: "none" })],
+      [],
+      (method, _url, path) => {
+        if (method === "PUT" && path === "/api/admin/trackers/1/credential") {
+          return jsonResponse(409, {
+            detail: "FLAKERADAR_ENCRYPTION_KEY is not set; set it before saving a credential",
+          });
+        }
+        return undefined;
+      },
+    );
     render(<TrackersPage />);
     await screen.findByText("github.com");
     await user.click(within(rowOf("github.com")).getByRole("button", { name: "Set credential" }));
@@ -565,14 +615,7 @@ describe("TrackersPage", () => {
 
   it("confirms a delete with live-link and assigned-Repo counts, then deletes", async () => {
     const user = userEvent.setup();
-    const server = fakeServer(
-      [aTracker({ link_count: 3 })],
-      [
-        anAssignment({ repo: "acme/app", tracker_id: 1, effective_tracker_id: 1 }),
-        anAssignment({ repo: "demo/shop", tracker_id: 1, effective_tracker_id: 1 }),
-        anAssignment({ repo: "other/repo", tracker_id: 2, effective_tracker_id: 2 }),
-      ],
-    );
+    const server = fakeServer([aTracker({ link_count: 3, assigned_repos: 2 })]);
     render(<TrackersPage />);
     await screen.findByText("github.com");
     await user.click(within(rowOf("github.com")).getByRole("button", { name: "Delete" }));
@@ -590,44 +633,25 @@ describe("TrackersPage", () => {
     expect(await screen.findByText(/No Trackers yet/)).toBeInTheDocument();
   });
 
-  it("uses singular counts, shows a delete refusal, and reports a count read failure", async () => {
+  it("uses singular counts and shows a delete refusal", async () => {
     const user = userEvent.setup();
-    fakeServer(
-      [aTracker({ link_count: 1 })],
-      [anAssignment({ tracker_id: 1 })],
-      (method, _url, path) => {
-        if (method === "DELETE" && path === "/api/admin/trackers/1") {
-          return jsonResponse(409, {
-            detail: "Tracker has 1 live links and 1 assigned Repos; pass confirm=true to delete it",
-          });
-        }
-        return undefined;
-      },
-    );
-    render(<TrackersPage />);
-    await screen.findByText("github.com");
-    await user.click(within(rowOf("github.com")).getByRole("button", { name: "Delete" }));
-    let dialog = await screen.findByRole("dialog", { name: "Delete github.com" });
-    expect(dialog).toHaveTextContent("1 live Issue link");
-    expect(dialog).toHaveTextContent("1 assigned Repo");
-    await user.click(within(dialog).getByRole("button", { name: "Delete Tracker" }));
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("pass confirm=true");
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    cleanup();
-
-    fakeServer([aTracker()], [], (method, _url, path) => {
-      if (method === "GET" && path === "/api/admin/repos") {
-        return jsonResponse(500, { detail: "repo list unavailable" });
+    fakeServer([aTracker({ link_count: 1, assigned_repos: 1 })], [], (method, _url, path) => {
+      if (method === "DELETE" && path === "/api/admin/trackers/1") {
+        return jsonResponse(409, {
+          detail: "Tracker has 1 live links and 1 assigned Repos; pass confirm=true to delete it",
+        });
       }
       return undefined;
     });
     render(<TrackersPage />);
     await screen.findByText("github.com");
     await user.click(within(rowOf("github.com")).getByRole("button", { name: "Delete" }));
-    dialog = await screen.findByRole("dialog", { name: "Delete github.com" });
-    expect(dialog).toHaveTextContent(
-      "The assigned Repo count could not be read (repo list unavailable).",
-    );
+    const dialog = await screen.findByRole("dialog", { name: "Delete github.com" });
+    expect(dialog).toHaveTextContent("1 live Issue link");
+    expect(dialog).toHaveTextContent("1 assigned Repo");
+    await user.click(within(dialog).getByRole("button", { name: "Delete Tracker" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("pass confirm=true");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

@@ -78,6 +78,14 @@ export function ReposPage() {
       <h1 className="mb-3 text-lg font-semibold tracking-tight">Repos</h1>
       <AdminNav current="/admin/repos" />
       <AdminError message={error} />
+      {trackers.length > 0 && !trackers.some((tracker) => tracker.is_default) && (
+        <p
+          role="status"
+          className="mb-4 rounded-lg border border-signal/60 bg-signal/10 px-3.5 py-2.5 text-[13px]"
+        >
+          No default Tracker. Repos that use the default file no issues.
+        </p>
+      )}
       <AdminSection
         title="All repos"
         hint="Every Repo's Tracker and Destination. A Repo is created by its first report; deleting one removes all its data."
@@ -203,22 +211,32 @@ function AssignmentSummary({ assignment }: { assignment: RepoAssignment }) {
       <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs text-text-2">
         <dt>Choice</dt>
         <dd>{choice}</dd>
-        <dt>Effective Tracker</dt>
-        <dd>
-          {noTracker
-            ? trackerKindLabel(assignment.effective_tracker_kind)
-            : `${assignment.effective_tracker_name} (${trackerKindLabel(assignment.effective_tracker_kind)})`}
-        </dd>
-        <dt>Destination override</dt>
-        <dd className="font-mono [overflow-wrap:anywhere]">
-          {assignment.destination == null ? "none" : breakable(assignment.destination)}
-        </dd>
-        <dt>Effective Destination</dt>
-        <dd className="font-mono [overflow-wrap:anywhere]">
-          {assignment.effective_destination == null
-            ? "none"
-            : breakable(assignment.effective_destination)}
-        </dd>
+        {!noTracker && (
+          <>
+            <dt>Tracker in use</dt>
+            <dd>
+              {`${assignment.effective_tracker_name} (${trackerKindLabel(assignment.effective_tracker_kind)})`}
+            </dd>
+          </>
+        )}
+        {assignment.destination != null && (
+          <>
+            <dt>Destination override</dt>
+            <dd className="font-mono [overflow-wrap:anywhere]">
+              {breakable(assignment.destination)}
+            </dd>
+          </>
+        )}
+        {!noTracker && (
+          <>
+            <dt>Destination in use</dt>
+            <dd className="font-mono [overflow-wrap:anywhere]">
+              {assignment.effective_destination == null
+                ? "none"
+                : breakable(assignment.effective_destination)}
+            </dd>
+          </>
+        )}
       </dl>
       {noTracker && (
         <p className="mt-1 text-xs text-muted">

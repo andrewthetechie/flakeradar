@@ -869,6 +869,8 @@ test.describe("auth: the admin pages", () => {
               is_default: true,
               has_credential: true,
               link_count: 0,
+              assigned_repos: 0,
+              credential_state: "ready",
               last_success_at: null,
               last_error_at: null,
               last_error: null,

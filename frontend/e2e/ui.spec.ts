@@ -235,6 +235,8 @@ function trackerFixture(overrides: Record<string, unknown> = {}) {
     is_default: true,
     has_credential: true,
     link_count: 3,
+    assigned_repos: 2,
+    credential_state: "ready",
     last_success_at: "2026-07-21T09:00:00Z",
     last_error_at: null,
     last_error: null,
@@ -275,6 +277,7 @@ test.describe("ui: Tracker pages", () => {
         is_default: false,
         has_credential: false,
         link_count: 0,
+        credential_state: "none",
         last_success_at: null,
         last_error_at: "2026-07-20T08:00:00Z",
         last_error: "HTTP 401 Unauthorized",
@@ -283,6 +286,7 @@ test.describe("ui: Tracker pages", () => {
         id: 3,
         name: "broken",
         is_default: false,
+        credential_state: "unreadable",
         last_success_at: null,
         last_error_at: "2026-07-19T08:00:00Z",
         last_error: "the stored credential cannot be decrypted",
@@ -419,6 +423,7 @@ test.describe("ui: Tracker pages", () => {
     await page.getByRole("button", { name: "Create Tracker" }).click();
     const createDialog = page.getByRole("dialog", { name: "Create Tracker" });
     await shot(page, "tracker-create-dialog");
+    await expect(createDialog.getByLabel("Default Tracker")).not.toBeChecked();
     await createDialog.getByLabel("Name").fill("team GitHub");
     await createDialog.getByLabel("Address").fill("https://github.example");
     await createDialog.getByLabel("Default Destination").fill("acme/triage");
@@ -490,7 +495,104 @@ test.describe("ui: Tracker pages", () => {
     await expect(page.getByText(/No Trackers yet/)).toBeVisible();
     await expect(page.getByText(/FLAKERADAR_ENCRYPTION_KEY/)).toBeVisible();
     await expect(page.getByText(/set its credential to your GitHub token/)).toBeVisible();
+    await expect(page.getByText(/Your first Tracker becomes the default Tracker/)).toBeVisible();
     await shot(page, "trackers-empty");
+    mocks.assertNoUnmocked();
+  });
+
+  test("trackers: no default notice and choosing one", async ({ page, apiFailures }) => {
+    const trackers = [
+      trackerFixture({ id: 1, name: "one", is_default: false, assigned_repos: 0 }),
+      trackerFixture({ id: 2, name: "two", is_default: false, assigned_repos: 0 }),
+    ];
+    let patched: unknown = null;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/admin\/trackers$/,
+        method: "GET",
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/trackers\/2$/,
+        method: "PATCH",
+        onCall: (req) => {
+          patched = req.postDataJSON();
+          trackers[0]!.is_default = false;
+          trackers[1]!.is_default = true;
+        },
+        bodyFn: () => trackers[1],
+      },
+    ]);
+    await page.goto("/admin/trackers");
+    await expect(
+      page.getByText("No default Tracker. Repos that use the default file no issues."),
+    ).toBeVisible();
+    await shot(page, "trackers-no-default");
+    await page.getByRole("button", { name: "Choose default Tracker" }).click();
+    const dialog = page.getByRole("dialog", { name: "Choose default Tracker" });
+    await shot(page, "tracker-default-dialog");
+    await dialog.getByLabel("Tracker").selectOption("2");
+    await dialog.getByRole("button", { name: "Make default" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(patched).toEqual({ is_default: true });
+    await expect(page.getByText(/No default Tracker/)).toHaveCount(0);
+    mocks.assertNoUnmocked();
+  });
+
+  test("create dialog starts as the default when no default exists", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/admin\/trackers$/, method: "GET", body: { items: [], total: 0 } },
+    ]);
+    await page.goto("/admin/trackers");
+    await page.getByRole("button", { name: "Create Tracker" }).click();
+    const dialog = page.getByRole("dialog", { name: "Create Tracker" });
+    await expect(dialog.getByLabel("Default Tracker")).toBeChecked();
+    await expect(dialog.getByLabel("Kind").locator("option")).toHaveText(["GitHub"]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("repos: no default hint when Trackers exist but none is default", async ({
+    page,
+    apiFailures,
+  }) => {
+    const trackers = [
+      trackerFixture({ name: "main GitHub", is_default: false, assigned_repos: 0 }),
+    ];
+    const assignments = [
+      assignmentFixture("acme/app", {
+        use_default_tracker: true,
+        effective_tracker_id: null,
+        effective_tracker_name: null,
+        effective_tracker_kind: null,
+        effective_destination: null,
+      }),
+    ];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/repos$/,
+        body: [{ name: "acme/app", projects: [{ name: "web", root: "web" }] }],
+      },
+      {
+        match: /^\/api\/admin\/trackers$/,
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/repos$/,
+        method: "GET",
+        bodyFn: () => ({ items: assignments, total: assignments.length }),
+      },
+    ]);
+    await page.goto("/admin/repos");
+    await expect(
+      page.getByText("No default Tracker. Repos that use the default file no issues."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No Tracker resolves for this Repo, so nothing is filed."),
+    ).toBeVisible();
+    await shot(page, "repos-no-default");
     mocks.assertNoUnmocked();
   });
 

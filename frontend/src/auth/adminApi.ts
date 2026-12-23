@@ -250,6 +250,8 @@ export const deleteProject = (repo: string, project: string) =>
 // --- Trackers (issue 435) --------------------------------------------------
 
 /** One Tracker as the admin API serves it: no credential ever appears here. */
+export type TrackerCredentialState = "none" | "ready" | "unreadable";
+
 export interface TrackerInfo {
   id: number;
   name: string;
@@ -262,6 +264,8 @@ export interface TrackerInfo {
   is_default: boolean;
   has_credential: boolean;
   link_count: number;
+  assigned_repos: number;
+  credential_state: TrackerCredentialState;
   last_success_at: string | null;
   last_error_at: string | null;
   last_error: string | null;

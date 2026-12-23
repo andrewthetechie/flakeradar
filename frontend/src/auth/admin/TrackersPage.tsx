@@ -14,7 +14,6 @@ import { useConfirmAction } from "../useConfirmAction";
 import {
   createTracker,
   deleteTracker,
-  fetchRepoAssignments,
   fetchTrackers,
   replaceTrackerCredential,
   setTrackerEnabled,
@@ -27,7 +26,8 @@ import {
 import { ApiRequestError } from "../api";
 import type { TrackerKind } from "../../api";
 
-const KINDS: readonly TrackerKind[] = ["github", "gitlab", "forgejo", "plugin"];
+// Only the kind the server accepts in this release is offered here.
+const KINDS: readonly TrackerKind[] = ["github"];
 
 /** Server normalization: an address loses trailing slashes. */
 const normalizeAddress = (value: string) => value.trim().replace(/\/+$/, "");
@@ -35,22 +35,14 @@ const normalizeAddress = (value: string) => value.trim().replace(/\/+$/, "");
 const errorDetail = (error: unknown): string =>
   error instanceof ApiRequestError ? error.detail : String(error);
 
-/** A Tracker whose stored credential cannot be opened carries this health
- *  text; the list makes it a clear notice of its own. */
-const isUnreadableCredential = (tracker: TrackerInfo): boolean =>
-  tracker.last_error != null && /cannot be decrypted/i.test(tracker.last_error);
-
 export function TrackersPage() {
   const [trackers, setTrackers] = useState<TrackerInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<TrackerInfo | null>(null);
   const [settingCredential, setSettingCredential] = useState<TrackerInfo | null>(null);
-  const [deleting, setDeleting] = useState<{
-    tracker: TrackerInfo;
-    assignedRepos: number | null;
-    assignedError: string | null;
-  } | null>(null);
+  const [choosingDefault, setChoosingDefault] = useState(false);
+  const [deleting, setDeleting] = useState<TrackerInfo | null>(null);
   const [testing, setTesting] = useState<number | null>(null);
   const [acting, setActing] = useState<number | null>(null);
   const [testResult, setTestResult] = useState<{
@@ -102,23 +94,27 @@ export function TrackersPage() {
     }
   };
 
-  const openDelete = async (tracker: TrackerInfo) => {
-    let assignedRepos: number | null = null;
-    let assignedError: string | null = null;
-    try {
-      const page = await fetchRepoAssignments();
-      assignedRepos = page.items.filter((item) => item.tracker_id === tracker.id).length;
-    } catch (e) {
-      assignedError = errorDetail(e);
-    }
-    setDeleting({ tracker, assignedRepos, assignedError });
-  };
+  const openDelete = (tracker: TrackerInfo) => setDeleting(tracker);
+
+  const hasDefault = trackers?.some((tracker) => tracker.is_default) ?? false;
+  const showNoDefault = trackers != null && trackers.length > 0 && !hasDefault;
 
   return (
     <div>
       <h1 className="mb-3 text-lg font-semibold tracking-tight">Trackers</h1>
       <AdminNav current="/admin/trackers" />
       <AdminError message={error} />
+      {showNoDefault && (
+        <div
+          role="status"
+          className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-signal/60 bg-signal/10 px-3.5 py-2.5 text-[13px]"
+        >
+          <p>No default Tracker. Repos that use the default file no issues.</p>
+          <button type="button" className="btn" onClick={() => setChoosingDefault(true)}>
+            Choose default Tracker
+          </button>
+        </div>
+      )}
       {testResult && (
         <p
           role={testResult.ok ? "status" : "alert"}
@@ -149,7 +145,7 @@ export function TrackersPage() {
               To begin after an upgrade: set{" "}
               <code className="font-mono">FLAKERADAR_ENCRYPTION_KEY</code>, create a GitHub Tracker
               for <code className="font-mono">https://github.com</code>, then set its credential to
-              your GitHub token.
+              your GitHub token. Your first Tracker becomes the default Tracker.
             </p>
           </div>
         )}
@@ -165,7 +161,7 @@ export function TrackersPage() {
                 onCredential={() => setSettingCredential(tracker)}
                 onTest={() => void runTest(tracker)}
                 onToggleEnabled={() => void toggleEnabled(tracker)}
-                onDelete={() => void openDelete(tracker)}
+                onDelete={() => openDelete(tracker)}
               />
             ))}
           </ul>
@@ -175,6 +171,7 @@ export function TrackersPage() {
       {creating && (
         <TrackerFormDialog
           label="Create Tracker"
+          hasDefault={hasDefault}
           onClose={() => setCreating(false)}
           onSaved={async () => {
             setCreating(false);
@@ -203,27 +200,31 @@ export function TrackersPage() {
           }}
         />
       )}
+      {choosingDefault && (
+        <DefaultTrackerDialog
+          trackers={trackers!}
+          onClose={() => setChoosingDefault(false)}
+          onSaved={async () => {
+            setChoosingDefault(false);
+            await reload();
+          }}
+        />
+      )}
       {deleting && (
         <ConfirmDialog
-          label={`Delete ${deleting.tracker.name}`}
+          label={`Delete ${deleting.name}`}
           body={
             <>
               <p>
-                Deleting <strong>{deleting.tracker.name}</strong> clears its{" "}
-                <strong>{deleting.tracker.link_count}</strong> live Issue link
-                {deleting.tracker.link_count === 1 ? "" : "s"} and its remembered closes. The issues
-                stay in their Tracker; FlakeRadar stops following and reopening them.
+                Deleting <strong>{deleting.name}</strong> clears its{" "}
+                <strong>{deleting.link_count}</strong> live Issue link
+                {deleting.link_count === 1 ? "" : "s"} and its remembered closes. The issues stay in
+                their Tracker; FlakeRadar stops following and reopening them.
               </p>
               <p className="mt-2">
-                {deleting.assignedRepos != null ? (
-                  <>
-                    <strong>{deleting.assignedRepos}</strong> assigned Repo
-                    {deleting.assignedRepos === 1 ? "" : "s"} lose this Tracker and file nothing
-                    until assigned another.
-                  </>
-                ) : (
-                  <>The assigned Repo count could not be read ({deleting.assignedError}).</>
-                )}
+                <strong>{deleting.assigned_repos}</strong> assigned Repo
+                {deleting.assigned_repos === 1 ? "" : "s"} lose this Tracker and file nothing until
+                assigned another.
               </p>
               <p className="mt-2">This cannot be undone.</p>
             </>
@@ -234,7 +235,7 @@ export function TrackersPage() {
           onClose={() => setDeleting(null)}
           onConfirm={() =>
             void confirmDelete.run(async () => {
-              await deleteTracker(deleting.tracker.id, true);
+              await deleteTracker(deleting.id, true);
               await reload();
             })
           }
@@ -263,7 +264,8 @@ function TrackerRow({
   onToggleEnabled: () => void;
   onDelete: () => void;
 }) {
-  const unreadable = isUnreadableCredential(tracker);
+  const unreadable = tracker.credential_state === "unreadable";
+  const noCredential = tracker.credential_state === "none";
   return (
     <li className="px-4 py-3 text-[13px]">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -306,7 +308,7 @@ function TrackerRow({
             <dt>Live links</dt>
             <dd>{tracker.link_count}</dd>
             <dt>Credential</dt>
-            <dd>{tracker.has_credential ? "stored" : "none"}</dd>
+            <dd>{noCredential ? "none" : unreadable ? "unreadable" : "stored"}</dd>
             <dt>Last success</dt>
             <dd>
               {tracker.last_success_at == null ? "never" : formatWhen(tracker.last_success_at)}
@@ -314,7 +316,7 @@ function TrackerRow({
             <dt>Last error</dt>
             <dd>{tracker.last_error_at == null ? "never" : formatWhen(tracker.last_error_at)}</dd>
           </dl>
-          {!tracker.has_credential && (
+          {noCredential && (
             <p className="mt-2 rounded-md border border-signal/60 bg-signal/10 px-2.5 py-1.5 text-xs">
               No credential is stored. Enter one so FlakeRadar can file and check issues.
             </p>
@@ -356,14 +358,79 @@ function TrackerRow({
 /** Create or edit the Tracker's own fields. The credential is never part of
  *  this form: it has its own save, and changing the address or kind removes
  *  it, so the dialog says so before saving. */
+/** Picks one existing Tracker to be the default when none is set. */
+function DefaultTrackerDialog({
+  trackers,
+  onClose,
+  onSaved,
+}: {
+  trackers: TrackerInfo[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [choice, setChoice] = useState(() => String(trackers[0]!.id));
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+
+  const save = async () => {
+    setWorking(true);
+    setError(null);
+    try {
+      await updateTracker(Number(choice), { is_default: true });
+      await onSaved();
+    } catch (e) {
+      setError(errorDetail(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  return (
+    <Overlay variant="modal" label="Choose default Tracker" onClose={onClose}>
+      <h2 className="mb-1 text-base font-semibold">Choose default Tracker</h2>
+      <p className="mb-3 text-xs text-text-2">
+        A Repo that uses the default Tracker files its issues on the default you choose here.
+      </p>
+      <AdminError message={error} />
+      <div className="flex flex-col gap-3">
+        <label className="block text-xs text-text-2">
+          Tracker
+          <select
+            className="control mt-1 w-full text-xs"
+            value={choice}
+            onChange={(e) => setChoice(e.target.value)}
+          >
+            {trackers.map((tracker) => (
+              <option key={tracker.id} value={tracker.id}>
+                {tracker.name} ({trackerKindLabel(tracker.kind)})
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn" onClick={onClose} disabled={working}>
+            Cancel
+          </button>
+          <button type="button" className="btn" disabled={working} onClick={() => void save()}>
+            {working ? "Saving…" : "Make default"}
+          </button>
+        </div>
+      </div>
+    </Overlay>
+  );
+}
+
 function TrackerFormDialog({
   label,
   tracker,
+  hasDefault = true,
   onClose,
   onSaved,
 }: {
   label: string;
   tracker?: TrackerInfo;
+  /** Whether another Tracker is already the default; a new one starts on when none is. */
+  hasDefault?: boolean;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -375,9 +442,9 @@ function TrackerFormDialog({
       issueLabel: tracker?.issue_label ?? "flakeradar",
       declinedLabel: tracker?.declined_label ?? "wontfix",
       destination: tracker?.default_destination ?? "",
-      isDefault: tracker?.is_default ?? false,
+      isDefault: tracker?.is_default ?? !hasDefault,
     }),
-    [tracker],
+    [tracker, hasDefault],
   );
   const [name, setName] = useState(initial.name);
   const [kind, setKind] = useState<TrackerKind>(initial.kind);
@@ -391,13 +458,11 @@ function TrackerFormDialog({
   const [working, setWorking] = useState(false);
 
   const addressChanged = tracker != null && normalizeAddress(address) !== tracker.address;
-  const kindChanged = tracker != null && kind !== tracker.kind;
-  const credentialCleared = tracker?.has_credential === true && (addressChanged || kindChanged);
+  const credentialCleared = tracker?.has_credential === true && addressChanged;
   const liveLinksAddressChange = addressChanged && tracker != null && tracker.link_count > 0;
   const changed =
     tracker != null &&
     (name.trim() !== tracker.name ||
-      kindChanged ||
       addressChanged ||
       issueLabel.trim() !== tracker.issue_label ||
       declinedLabel.trim() !== tracker.declined_label ||
@@ -429,7 +494,6 @@ function TrackerFormDialog({
       } else {
         const patch: TrackerPatch = {};
         if (name.trim() !== tracker.name) patch.name = name.trim();
-        if (kindChanged) patch.kind = kind;
         if (addressChanged) patch.address = address.trim();
         if (issueLabel.trim() !== tracker.issue_label) patch.issue_label = issueLabel.trim();
         if (declinedLabel.trim() !== tracker.declined_label) {
