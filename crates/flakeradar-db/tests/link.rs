@@ -1,0 +1,225 @@
+//! The link store and login-request store: single use, replacement, expiry and
+//! the browser binding.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when a store refuses or accepts the wrong link"
+)]
+
+use chrono::Duration;
+use flakeradar_core::auth::Caller;
+use flakeradar_db::link::{self, LinkClaim};
+use flakeradar_db::oidc_login::{self, NewLoginRequest};
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
+use sea_orm::ConnectionTrait;
+
+async fn pending_user(db: &TestDb) -> i64 {
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('pending', 'pending', NULL, 'read', true, now(), 'test')",
+        )
+        .await
+        .expect("a pending User");
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT id FROM users WHERE username_key = 'pending'".to_owned(),
+        ))
+        .await
+        .expect("the User is read")
+        .expect("one row");
+    row.try_get("", "id").expect("an id")
+}
+
+#[tokio::test]
+async fn a_link_previews_cancels_and_is_replaced_without_leaking_use() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+
+    let first = link::create(db.connection(), user_id, "secret-one", &cli, None, now)
+        .await
+        .expect("the first link");
+    assert!(!first.replaced);
+    assert_eq!(
+        link::preview(db.connection(), "secret-one", now)
+            .await
+            .expect("preview")
+            .map(|preview| preview.username),
+        Some("pending".to_owned())
+    );
+    assert_eq!(
+        link::active_expiry(db.connection(), user_id, now)
+            .await
+            .expect("expiry"),
+        Some(first.expires_at)
+    );
+
+    let second = link::create(db.connection(), user_id, "secret-two", &cli, None, now)
+        .await
+        .expect("the replacement");
+    assert!(second.replaced);
+    assert_eq!(
+        link::preview(db.connection(), "secret-one", now)
+            .await
+            .expect("old preview"),
+        None
+    );
+    assert!(
+        link::preview(db.connection(), "secret-two", now)
+            .await
+            .expect("new preview")
+            .is_some()
+    );
+
+    assert!(
+        link::cancel(db.connection(), user_id, &cli, None, now)
+            .await
+            .expect("cancel")
+    );
+    assert!(
+        !link::cancel(db.connection(), user_id, &cli, None, now)
+            .await
+            .expect("second cancel")
+    );
+    assert_eq!(
+        link::preview(db.connection(), "secret-two", now)
+            .await
+            .expect("cancelled preview"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_claim_locks_without_stamping_and_only_mark_used_spends_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    link::create(db.connection(), user_id, "secret", &cli, None, now)
+        .await
+        .expect("the link");
+
+    let claim = link::claim(db.connection(), "secret", now)
+        .await
+        .expect("claim");
+    let LinkClaim::Claimed(row) = claim else {
+        panic!("expected a claimed link, got {claim:?}");
+    };
+    assert_eq!(row.user_id, user_id);
+    assert!(
+        link::preview(db.connection(), "secret", now)
+            .await
+            .expect("preview after claim")
+            .is_some(),
+        "claiming must not spend the link"
+    );
+    assert!(
+        link::mark_used(db.connection(), row.id, now)
+            .await
+            .expect("mark used")
+    );
+    assert!(
+        !link::mark_used(db.connection(), row.id, now)
+            .await
+            .expect("second use")
+    );
+    assert_eq!(
+        link::preview(db.connection(), "secret", now)
+            .await
+            .expect("preview after use"),
+        None
+    );
+    assert_eq!(
+        link::claim(db.connection(), "secret", now)
+            .await
+            .expect("claim after use"),
+        LinkClaim::Used
+    );
+}
+
+#[tokio::test]
+async fn an_expired_link_is_refused_and_an_unknown_link_is_unknown() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    link::create(db.connection(), user_id, "expired", &cli, None, now)
+        .await
+        .expect("the link");
+    let later = now + Duration::days(8);
+    assert_eq!(
+        link::claim(db.connection(), "expired", later)
+            .await
+            .expect("claim expired"),
+        LinkClaim::Expired
+    );
+    assert_eq!(
+        link::claim(db.connection(), "missing", later)
+            .await
+            .expect("claim unknown"),
+        LinkClaim::Unknown
+    );
+    assert_eq!(
+        link::preview(db.connection(), "expired", later)
+            .await
+            .expect("preview expired"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_login_request_answers_once_for_the_bound_browser_only() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let new = NewLoginRequest {
+        state_hash: "state-hash",
+        browser_hash: "browser-hash",
+        nonce: "nonce",
+        pkce_verifier: "verifier",
+        return_to: "/account?tab=1",
+        link_id: None,
+    };
+    oidc_login::store(db.connection(), &new, now)
+        .await
+        .expect("stored");
+    assert_eq!(
+        oidc_login::claim(db.connection(), "state-hash", "other-browser", now)
+            .await
+            .expect("wrong browser"),
+        None
+    );
+    let claimed = oidc_login::claim(db.connection(), "state-hash", "browser-hash", now)
+        .await
+        .expect("claim")
+        .expect("one claim");
+    assert_eq!(claimed.nonce, "nonce");
+    assert_eq!(claimed.pkce_verifier, "verifier");
+    assert_eq!(claimed.return_to, "/account?tab=1");
+    assert_eq!(
+        oidc_login::claim(db.connection(), "state-hash", "browser-hash", now)
+            .await
+            .expect("second claim"),
+        None
+    );
+    let later = now + Duration::minutes(11);
+    let expired = NewLoginRequest {
+        state_hash: "old-state",
+        ..new
+    };
+    oidc_login::store(db.connection(), &expired, now)
+        .await
+        .expect("stored old");
+    assert_eq!(
+        oidc_login::claim(db.connection(), "old-state", "browser-hash", later)
+            .await
+            .expect("expired claim"),
+        None
+    );
+}

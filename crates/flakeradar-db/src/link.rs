@@ -1,0 +1,309 @@
+//! Single-use links that bind a User to a provider identity at its next login.
+//!
+//! Only the SHA-256 hash of a link secret is stored. Creating a link replaces
+//! the User's previous unused link. A link is spent only when a provider login
+//! succeeds and commits, so a refused login leaves it usable.
+
+// Rust guideline compliant 2026-07-21
+
+use chrono::{DateTime, Duration, Utc};
+use flakeradar_core::auth::{AuditOutcome, Caller};
+use sea_orm::entity::prelude::DateTimeWithTimeZone;
+use sea_orm::{
+    ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
+};
+
+use crate::audit::{self, AuditRecord};
+use crate::auth::{AuthError, hash_secret};
+use crate::error::DbError;
+use crate::sql::{get, one, optional_timestamp, timestamp};
+
+/// How long a link stays usable.
+pub const LINK_DAYS: i64 = 7;
+
+/// The User a live link names, without consuming it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPreview {
+    /// The User the link belongs to.
+    pub user_id: i64,
+    /// That User's username.
+    pub username: String,
+}
+
+/// The answer of [`create`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedLink {
+    /// Whether a previous unused link was replaced.
+    pub replaced: bool,
+    /// When the new link expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// One unused link row read under lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkRow {
+    /// The link's id.
+    pub id: i64,
+    /// The User the link belongs to.
+    pub user_id: i64,
+    /// When the link expires.
+    pub expires_at: DateTimeWithTimeZone,
+}
+
+/// Why a link cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkClaim {
+    /// The link is live and still unused; the row is locked.
+    Claimed(LinkRow),
+    /// The link was already spent.
+    Used,
+    /// The link expired.
+    Expired,
+    /// No link has that hash.
+    Unknown,
+}
+
+/// Creates or replaces a User's unused link and audits the change.
+///
+/// # Errors
+///
+/// Returns [`AuthError::NotFound`] when the User does not exist, and the
+/// database error when a statement fails.
+pub async fn create(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    user_id: i64,
+    secret: &str,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<CreatedLink, AuthError> {
+    let transaction = db.begin().await?;
+    if one(
+        &transaction,
+        "SELECT id FROM users WHERE id = $1".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    .is_none()
+    {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("User not found".to_owned()));
+    }
+    let removed = transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM user_login_links WHERE user_id = $1 AND used_at IS NULL",
+            vec![Value::from(user_id)],
+        ))
+        .await?
+        .rows_affected();
+    let replaced = removed > 0;
+    let expires_at = now + Duration::days(LINK_DAYS);
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO user_login_links (user_id, secret_hash, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4)",
+            vec![
+                Value::from(user_id),
+                Value::from(hash_secret(secret)),
+                Value::from(now),
+                Value::from(expires_at),
+            ],
+        ))
+        .await?;
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller: actor,
+            ip,
+            action: if replaced { "link.replace" } else { "link.create" },
+            repo: None,
+            target: Some(&user_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: Some(serde_json::json!({ "replaced": replaced, "expires_at": expires_at.with_timezone(&Utc) })),
+            at: now,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(CreatedLink {
+        replaced,
+        expires_at: expires_at.with_timezone(&Utc),
+    })
+}
+
+/// Cancels a User's unused link, auditing `link.cancel`.
+///
+/// Answers `false` when the User has no unused link.
+///
+/// # Errors
+///
+/// Returns the database error when a statement fails.
+pub async fn cancel(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    user_id: i64,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, AuthError> {
+    let transaction = db.begin().await?;
+    let removed = transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM user_login_links WHERE user_id = $1 AND used_at IS NULL",
+            vec![Value::from(user_id)],
+        ))
+        .await?
+        .rows_affected();
+    if removed == 0 {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller: actor,
+            ip,
+            action: "link.cancel",
+            repo: None,
+            target: Some(&user_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: None,
+            at: now,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
+/// Reads the User a live, unused link names without changing it.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn preview(
+    db: &impl ConnectionTrait,
+    secret: &str,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<LinkPreview>, DbError> {
+    let row = one(
+        db,
+        "SELECT l.user_id, u.username FROM user_login_links l \
+           JOIN users u ON u.id = l.user_id \
+          WHERE l.secret_hash = $1 AND l.used_at IS NULL AND l.expires_at > $2"
+            .to_owned(),
+        vec![Value::from(hash_secret(secret)), Value::from(now)],
+    )
+    .await?;
+    row.map(|row| {
+        Ok(LinkPreview {
+            user_id: get(&row, "user_id")?,
+            username: get(&row, "username")?,
+        })
+    })
+    .transpose()
+}
+
+/// When the User's live unused link expires, if one exists.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn active_expiry(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<DateTime<Utc>>, DbError> {
+    let row = one(
+        db,
+        "SELECT expires_at FROM user_login_links \
+          WHERE user_id = $1 AND used_at IS NULL AND expires_at > $2 \
+          ORDER BY id DESC LIMIT 1"
+            .to_owned(),
+        vec![Value::from(user_id), Value::from(now)],
+    )
+    .await?;
+    row.map(|row| timestamp(&row, "expires_at")).transpose()
+}
+
+/// Locks a link row by its hash without spending it.
+///
+/// Marks nothing used, so a refused login can roll back and leave the link
+/// usable. [`mark_used`] stamps it on the success branch.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn claim(
+    db: &impl ConnectionTrait,
+    secret: &str,
+    now: DateTimeWithTimeZone,
+) -> Result<LinkClaim, DbError> {
+    let hash = hash_secret(secret);
+    let row = one(
+        db,
+        "SELECT id, user_id, expires_at, used_at FROM user_login_links \
+          WHERE secret_hash = $1 FOR UPDATE"
+            .to_owned(),
+        vec![Value::from(hash.clone())],
+    )
+    .await?;
+    if let Some(row) = row {
+        if optional_timestamp(&row, "used_at")?.is_some() {
+            return Ok(LinkClaim::Used);
+        }
+        let expires_at: DateTimeWithTimeZone = get(&row, "expires_at")?;
+        if expires_at <= now {
+            return Ok(LinkClaim::Expired);
+        }
+        return Ok(LinkClaim::Claimed(LinkRow {
+            id: get(&row, "id")?,
+            user_id: get(&row, "user_id")?,
+            expires_at,
+        }));
+    }
+    // No locked row: a concurrent finish may have spent it, or it expired.
+    let row = one(
+        db,
+        "SELECT expires_at, used_at FROM user_login_links WHERE secret_hash = $1".to_owned(),
+        vec![Value::from(hash)],
+    )
+    .await?;
+    let Some(row) = row else {
+        return Ok(LinkClaim::Unknown);
+    };
+    if optional_timestamp(&row, "used_at")?.is_some() {
+        return Ok(LinkClaim::Used);
+    }
+    let expires_at: DateTimeWithTimeZone = get(&row, "expires_at")?;
+    if expires_at <= now {
+        return Ok(LinkClaim::Expired);
+    }
+    Ok(LinkClaim::Unknown)
+}
+
+/// Spends a claimed link row on the success branch.
+///
+/// Answers `false` when the link was already spent, which only a concurrent
+/// finish can cause after the row lock.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn mark_used(
+    db: &impl ConnectionTrait,
+    link_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<bool, DbError> {
+    let changed = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE user_login_links SET used_at = $2 WHERE id = $1 AND used_at IS NULL",
+            vec![Value::from(link_id), Value::from(now)],
+        ))
+        .await?
+        .rows_affected();
+    Ok(changed == 1)
+}
