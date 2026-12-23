@@ -202,7 +202,7 @@ impl PluginApi {
             .await
             .map_err(|error| transport_error(&error, "describe auth", self.token.expose()))?;
         if response.cross_origin_redirect {
-            return Err(self.redirect_error(response.status));
+            return Err(Self::redirect_error(response.status));
         }
         if response.status != 401 {
             return Err(self.invalid(
@@ -372,7 +372,7 @@ impl PluginApi {
             )
             .await?;
         if response.cross_origin_redirect {
-            return Err(self.redirect_error(response.status));
+            return Err(Self::redirect_error(response.status));
         }
         if response.status != 404 {
             return Err(self.invalid(
@@ -509,7 +509,7 @@ impl PluginApi {
         }
     }
 
-    fn redirect_error(&self, status: u16) -> TrackerError {
+    fn redirect_error(status: u16) -> TrackerError {
         TrackerError {
             verdict: Verdict::Other,
             retry_after: None,
@@ -743,7 +743,7 @@ fn validate_issue(issue: &PluginIssue, operation: &str, token: &str) -> Result<(
     if issue.url.chars().count() > URL_MAX || issue.url.chars().any(char::is_control) {
         return Err(invalid("url breaks the contract"));
     }
-    let parsed = Url::parse(&issue.url).map_err(|_| invalid("url is not absolute"))?;
+    let parsed = Url::parse(&issue.url).map_err(|_error| invalid("url is not absolute"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
         return Err(invalid("url must be http or https"));
     }
@@ -820,11 +820,54 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
         lines: Vec::new(),
         failure: None,
     };
+    let Some(describe) = describe_step(api, &mut report).await else {
+        return report;
+    };
+    if !auth_step(api, &mut report).await {
+        return report;
+    }
+    let Some((issue, create_key)) = create_step(api, destination, &mut report).await else {
+        return report;
+    };
+    if !create_idempotency_step(api, destination, &issue, &create_key, &mut report).await
+        || !find_steps(api, destination, &issue, &mut report).await
+        || !states_step(api, destination, &describe, &issue, &mut report).await
+        || !comment_steps(api, destination, &issue, &mut report).await
+        || !close_completed_steps(api, destination, &issue, &mut report).await
+        || !close_reason_steps(api, destination, &issue, &mut report).await
+    {
+        return report;
+    }
+    let missing_key = format!("missing-{}", IdempotencyKey::generate().expose());
+    let result = match api.find_missing_problem(destination, &missing_key).await {
+        Ok(()) => Ok("404 problem details".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    let _ = finish_step(&mut report, "find missing issue", result);
+    report
+}
+
+/// Records one passed or failed check step, answering whether it passed.
+fn finish_step(report: &mut CheckReport, step: &str, result: Result<String, String>) -> bool {
+    match result {
+        Ok(summary) => {
+            report.lines.push(format!("ok   {step}: {summary}"));
+            true
+        }
+        Err(detail) => {
+            report.failure = Some(format!("FAIL {step}: {detail}"));
+            false
+        }
+    }
+}
+
+/// Checks `describe` and records its name and limits.
+async fn describe_step(api: &PluginApi, report: &mut CheckReport) -> Option<PluginDescription> {
     let describe = match api.describe().await {
         Ok(description) => description,
         Err(error) => {
             report.failure = Some(format!("FAIL describe: {}", error.detail));
-            return report;
+            return None;
         }
     };
     report.plugin_name = Some(describe.name.clone());
@@ -832,28 +875,24 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
         "ok   describe: {} (contract {}, state batch {}, body limit {})",
         describe.name, describe.contract_version, describe.max_state_batch, describe.max_body_chars
     ));
+    Some(describe)
+}
 
-    macro_rules! step {
-        ($name:expr, $result:expr) => {
-            match $result {
-                Ok(summary) => report.lines.push(format!("ok   {}: {}", $name, summary)),
-                Err(detail) => {
-                    report.failure = Some(format!("FAIL {}: {}", $name, detail));
-                    return report;
-                }
-            }
-        };
-    }
+/// Checks that a bad Bearer token is refused with a `401` problem.
+async fn auth_step(api: &PluginApi, report: &mut CheckReport) -> bool {
+    let result = match api.check_unauthorized().await {
+        Ok(()) => Ok("401 problem details".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    finish_step(report, "describe auth", result)
+}
 
-    let auth = api.check_unauthorized().await;
-    step!(
-        "describe auth",
-        match auth {
-            Ok(()) => Ok("401 problem details".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
-
+/// Creates the check issue and answers its key.
+async fn create_step(
+    api: &PluginApi,
+    destination: &str,
+    report: &mut CheckReport,
+) -> Option<(PluginIssue, IdempotencyKey)> {
     let create_key = IdempotencyKey::generate();
     let title = "[FlakeRadar] Tracker check";
     let body = "This issue was created by `flakeradar tracker check`.\n\n\
@@ -865,60 +904,80 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
         Ok(issue) => issue,
         Err(error) => {
             report.failure = Some(format!("FAIL create issue: {}", error.detail));
-            return report;
+            return None;
         }
     };
     if issue.state != PluginState::Open || issue.close_reason != PluginCloseReason::None {
         report.failure =
             Some("FAIL create issue: the new issue is not open with close_reason none".to_owned());
-        return report;
+        return None;
     }
     report
         .lines
         .push(format!("ok   create issue: {} ({})", issue.key, issue.url));
+    Some((issue, create_key))
+}
 
+/// Checks that a repeated create key returns the first issue.
+async fn create_idempotency_step(
+    api: &PluginApi,
+    destination: &str,
+    issue: &PluginIssue,
+    key: &IdempotencyKey,
+    report: &mut CheckReport,
+) -> bool {
     let repeated = api
         .create_issue(
             destination,
             "[FlakeRadar] Tracker check (different title)",
             "A different body for the same key.",
             "flakeradar",
-            &create_key,
+            key,
         )
         .await;
-    step!(
-        "create issue idempotency",
-        match repeated {
-            Ok(other)
-                if other.id == issue.id && other.key == issue.key && other.url == issue.url =>
-            {
-                Ok("the first issue came back".to_owned())
-            }
-            Ok(_) => Err("a repeated key created another issue".to_owned()),
-            Err(error) => Err(error.detail),
+    let result = match repeated {
+        Ok(other) if other.id == issue.id && other.key == issue.key && other.url == issue.url => {
+            Ok("the first issue came back".to_owned())
         }
-    );
+        Ok(_) => Err("a repeated key created another issue".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    finish_step(report, "create issue idempotency", result)
+}
 
+/// Checks `find` by key and by URL.
+async fn find_steps(
+    api: &PluginApi,
+    destination: &str,
+    issue: &PluginIssue,
+    report: &mut CheckReport,
+) -> bool {
     let by_key = api.find_issue(destination, Some(&issue.key), None).await;
-    step!(
-        "find by key",
-        match by_key {
-            Ok(found) if found.id == issue.id => Ok(found.key),
-            Ok(_) => Err("find by key returned another issue".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
-
+    let key_result = match by_key {
+        Ok(found) if found.id == issue.id => Ok(found.key),
+        Ok(_) => Err("find by key returned another issue".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    if !finish_step(report, "find by key", key_result) {
+        return false;
+    }
     let by_url = api.find_issue(destination, None, Some(&issue.url)).await;
-    step!(
-        "find by URL",
-        match by_url {
-            Ok(found) if found.id == issue.id => Ok(found.url),
-            Ok(_) => Err("find by URL returned another issue".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
+    let url_result = match by_url {
+        Ok(found) if found.id == issue.id => Ok(found.url),
+        Ok(_) => Err("find by URL returned another issue".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    finish_step(report, "find by URL", url_result)
+}
 
+/// Checks the create issue is found and an unknown ID is not.
+async fn states_step(
+    api: &PluginApi,
+    destination: &str,
+    describe: &PluginDescription,
+    issue: &PluginIssue,
+    report: &mut CheckReport,
+) -> bool {
     let missing_id = IdempotencyKey::generate();
     let mut queries = vec![StateQuery {
         destination: destination.to_owned(),
@@ -931,31 +990,37 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
         });
     }
     let states = api.read_states(&queries).await;
-    step!(
-        "read states",
-        match states {
-            Ok(results) if results.len() == queries.len() => {
-                let first = results.first().map(|result| &result.outcome);
-                let second = results.get(1).map(|result| &result.outcome);
-                let first_ok =
-                    matches!(first, Some(PluginStateOutcome::Found(found)) if found.id == issue.id);
-                let second_ok =
-                    results.len() == 1 || matches!(second, Some(PluginStateOutcome::NotFound));
-                if first_ok && second_ok {
-                    Ok(format!("{} results in request order", results.len()))
-                } else {
-                    Err("the states do not match the queried issues".to_owned())
-                }
+    let result = match states {
+        Ok(results) if results.len() == queries.len() => {
+            let first = results.first().map(|result| &result.outcome);
+            let second = results.get(1).map(|result| &result.outcome);
+            let first_ok =
+                matches!(first, Some(PluginStateOutcome::Found(found)) if found.id == issue.id);
+            let second_ok =
+                results.len() == 1 || matches!(second, Some(PluginStateOutcome::NotFound));
+            if first_ok && second_ok {
+                Ok(format!("{} results in request order", results.len()))
+            } else {
+                Err("the states do not match the queried issues".to_owned())
             }
-            Ok(results) => Err(format!(
-                "expected {} results, got {}",
-                queries.len(),
-                results.len()
-            )),
-            Err(error) => Err(error.detail),
         }
-    );
+        Ok(results) => Err(format!(
+            "expected {} results, got {}",
+            queries.len(),
+            results.len()
+        )),
+        Err(error) => Err(error.detail),
+    };
+    finish_step(report, "read states", result)
+}
 
+/// Checks that a comment and its repeated key both return `204`.
+async fn comment_steps(
+    api: &PluginApi,
+    destination: &str,
+    issue: &PluginIssue,
+    report: &mut CheckReport,
+) -> bool {
     let comment_key = IdempotencyKey::generate();
     let comment = api
         .comment(
@@ -965,13 +1030,13 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
             &comment_key,
         )
         .await;
-    step!(
-        "comment",
-        match comment {
-            Ok(()) => Ok("accepted".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
+    let result = match comment {
+        Ok(()) => Ok("accepted".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    if !finish_step(report, "comment", result) {
+        return false;
+    }
     let repeat_comment = api
         .comment(
             destination,
@@ -980,73 +1045,86 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
             &comment_key,
         )
         .await;
-    step!(
-        "comment idempotency",
-        match repeat_comment {
-            Ok(()) => Ok("accepted".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
-
-    let state_queries = || {
-        vec![StateQuery {
-            destination: destination.to_owned(),
-            id: issue.id.clone(),
-        }]
+    let result = match repeat_comment {
+        Ok(()) => Ok("accepted".to_owned()),
+        Err(error) => Err(error.detail),
     };
+    finish_step(report, "comment idempotency", result)
+}
+
+/// One state query for the created issue in `destination`.
+fn one_state_query(destination: &str, issue: &PluginIssue) -> Vec<StateQuery> {
+    vec![StateQuery {
+        destination: destination.to_owned(),
+        id: issue.id.clone(),
+    }]
+}
+
+/// Checks completed close, its repeated call, reopen and its repeated call.
+async fn close_completed_steps(
+    api: &PluginApi,
+    destination: &str,
+    issue: &PluginIssue,
+    report: &mut CheckReport,
+) -> bool {
     let close_completed = api
         .close(destination, &issue.id, CloseReason::Completed)
         .await;
     let read_completed = match close_completed {
-        Ok(()) => api.read_states(&state_queries()).await,
+        Ok(()) => api.read_states(&one_state_query(destination, issue)).await,
         Err(error) => Err(error),
     };
-    step!(
-        "close completed",
-        match read_completed {
-            Ok(results)
-                if state_matches(&results, PluginState::Closed, PluginCloseReason::Completed) =>
-            {
-                Ok("closed as completed".to_owned())
-            }
-            Ok(_) => Err("the issue is not closed as completed".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
-    step!(
-        "close completed idempotency",
-        match api
-            .close(destination, &issue.id, CloseReason::Completed)
-            .await
+    let result = match read_completed {
+        Ok(results)
+            if state_matches(&results, PluginState::Closed, PluginCloseReason::Completed) =>
         {
-            Ok(()) => Ok("accepted".to_owned()),
-            Err(error) => Err(error.detail),
+            Ok("closed as completed".to_owned())
         }
-    );
-
+        Ok(_) => Err("the issue is not closed as completed".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    if !finish_step(report, "close completed", result) {
+        return false;
+    }
+    let result = match api
+        .close(destination, &issue.id, CloseReason::Completed)
+        .await
+    {
+        Ok(()) => Ok("accepted".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    if !finish_step(report, "close completed idempotency", result) {
+        return false;
+    }
     let reopen_ok = api.reopen(destination, &issue.id).await;
     let reopen_state = match reopen_ok {
-        Ok(()) => api.read_states(&state_queries()).await,
+        Ok(()) => api.read_states(&one_state_query(destination, issue)).await,
         Err(error) => Err(error),
     };
-    step!(
-        "reopen",
-        match reopen_state {
-            Ok(results) if state_matches(&results, PluginState::Open, PluginCloseReason::None) => {
-                Ok("reopened".to_owned())
-            }
-            Ok(_) => Err("the issue is not open with close_reason none".to_owned()),
-            Err(error) => Err(error.detail),
+    let result = match reopen_state {
+        Ok(results) if state_matches(&results, PluginState::Open, PluginCloseReason::None) => {
+            Ok("reopened".to_owned())
         }
-    );
-    step!(
-        "reopen idempotency",
-        match api.reopen(destination, &issue.id).await {
-            Ok(()) => Ok("accepted".to_owned()),
-            Err(error) => Err(error.detail),
-        }
-    );
+        Ok(_) => Err("the issue is not open with close_reason none".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    if !finish_step(report, "reopen", result) {
+        return false;
+    }
+    let result = match api.reopen(destination, &issue.id).await {
+        Ok(()) => Ok("accepted".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    finish_step(report, "reopen idempotency", result)
+}
 
+/// Checks declined and no-reason closes and their reopens.
+async fn close_reason_steps(
+    api: &PluginApi,
+    destination: &str,
+    issue: &PluginIssue,
+    report: &mut CheckReport,
+) -> bool {
     for (step, reason, expected_state, expected_reason, reopen_step) in [
         (
             "close declined",
@@ -1065,47 +1143,36 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
     ] {
         let closed = api.close(destination, &issue.id, reason).await;
         let state = match closed {
-            Ok(()) => api.read_states(&state_queries()).await,
+            Ok(()) => api.read_states(&one_state_query(destination, issue)).await,
             Err(error) => Err(error),
         };
-        step!(
-            step,
-            match state {
-                Ok(results) if state_matches(&results, expected_state, expected_reason) => {
-                    Ok("state matches".to_owned())
-                }
-                Ok(_) => Err("the issue state does not match the close reason".to_owned()),
-                Err(error) => Err(error.detail),
+        let result = match state {
+            Ok(results) if state_matches(&results, expected_state, expected_reason) => {
+                Ok("state matches".to_owned())
             }
-        );
+            Ok(_) => Err("the issue state does not match the close reason".to_owned()),
+            Err(error) => Err(error.detail),
+        };
+        if !finish_step(report, step, result) {
+            return false;
+        }
         let reopened = api.reopen(destination, &issue.id).await;
         let state = match reopened {
-            Ok(()) => api.read_states(&state_queries()).await,
+            Ok(()) => api.read_states(&one_state_query(destination, issue)).await,
             Err(error) => Err(error),
         };
-        step!(
-            reopen_step,
-            match state {
-                Ok(results)
-                    if state_matches(&results, PluginState::Open, PluginCloseReason::None) =>
-                {
-                    Ok("reopened".to_owned())
-                }
-                Ok(_) => Err("the issue is not open after reopen".to_owned()),
-                Err(error) => Err(error.detail),
+        let result = match state {
+            Ok(results) if state_matches(&results, PluginState::Open, PluginCloseReason::None) => {
+                Ok("reopened".to_owned())
             }
-        );
-    }
-
-    let missing_key = format!("missing-{}", IdempotencyKey::generate().expose());
-    step!(
-        "find missing issue",
-        match api.find_missing_problem(destination, &missing_key).await {
-            Ok(()) => Ok("404 problem details".to_owned()),
+            Ok(_) => Err("the issue is not open after reopen".to_owned()),
             Err(error) => Err(error.detail),
+        };
+        if !finish_step(report, reopen_step, result) {
+            return false;
         }
-    );
-    report
+    }
+    true
 }
 
 fn state_matches(

@@ -1789,8 +1789,8 @@ impl wiremock::Respond for PluginFindResponder {
     fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
         use wiremock::ResponseTemplate;
         let body: Value = serde_json::from_slice(&request.body).expect("JSON find body");
-        let inside = body["key"] == json!("QA-12")
-            || body["url"] == json!("https://jira.example/browse/QA-12");
+        let inside = body.get("key") == Some(&json!("QA-12"))
+            || body.get("url") == Some(&json!("https://jira.example/browse/QA-12"));
         if inside {
             ResponseTemplate::new(200).set_body_json(json!({
                 "id": "100",

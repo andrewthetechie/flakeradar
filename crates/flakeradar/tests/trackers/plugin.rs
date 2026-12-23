@@ -2,12 +2,13 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use flakeradar::settings::Secret;
+use flakeradar::trackers::TrackerError;
 use flakeradar::trackers::http::Http;
-use flakeradar::trackers::plugin::PluginApi;
+use flakeradar::trackers::plugin::{PluginApi, StateQuery};
 use flakeradar::trackers::registry::{self, LoadedTracker};
 use flakeradar::trackers::{CloseReason, CreateIssue, IssueOutcome, IssueRef, Tracker};
 use flakeradar_core::model::EntityKind;
@@ -120,10 +121,8 @@ fn create_req<'a>() -> CreateIssue<'a> {
 }
 
 fn request_header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
+    let value = request.headers.get(name)?;
+    value.to_str().ok()
 }
 
 #[tokio::test]
@@ -341,7 +340,7 @@ async fn comment_close_and_reopen_send_the_contract_requests() {
             body,
             json!({"destination": "QA", "id": "12", "reason": reason})
         );
-        assert!(request.url.path() == "/v1/issues/close");
+        assert_eq!(request.url.path(), "/v1/issues/close");
     }
     let reopen: Json = serde_json::from_slice(&requests[5].body).expect("JSON");
     assert_eq!(reopen, json!({"destination": "QA", "id": "12"}));
@@ -356,15 +355,21 @@ struct StatesResponder {
 impl Respond for StatesResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Json = serde_json::from_slice(&request.body).expect("JSON");
-        let queries = body["issues"].as_array().expect("issues array");
+        let queries = body
+            .get("issues")
+            .and_then(Json::as_array)
+            .expect("issues array");
         self.batches
             .lock()
             .expect("batches lock")
             .push(queries.len());
         let mut results = Vec::new();
         for query in queries {
-            let destination = query["destination"].as_str().expect("destination");
-            let id = query["id"].as_str().expect("id");
+            let destination = query
+                .get("destination")
+                .and_then(Json::as_str)
+                .expect("destination");
+            let id = query.get("id").and_then(Json::as_str).expect("id");
             let result = match id {
                 "1" => {
                     json!({"destination": destination, "id": id, "outcome": "found", "issue": sample_issue("1")})
@@ -378,7 +383,6 @@ impl Respond for StatesResponder {
                 "4" => {
                     json!({"destination": destination, "id": id, "outcome": "found", "issue": issue_json("4", "QA-4", "https://jira.example/browse/QA-4", "closed", "none")})
                 }
-                "5" => json!({"destination": destination, "id": id, "outcome": "not_found"}),
                 "6" => {
                     json!({"destination": destination, "id": id, "outcome": "moved", "moved_to": "ENG", "issue": issue_json("6", "ENG-6", "https://jira.example/browse/ENG-6", "open", "none")})
                 }
@@ -490,7 +494,7 @@ struct FindResponder;
 impl Respond for FindResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Json = serde_json::from_slice(&request.body).expect("JSON");
-        if body["key"] == json!("missing") {
+        if body.get("key") == Some(&json!("missing")) {
             ResponseTemplate::new(404).set_body_json(json!({
                 "type": "about:blank",
                 "title": "Not Found",
@@ -834,7 +838,7 @@ struct RawState {
     next_id: i32,
     creates: HashMap<String, Json>,
     create_count: usize,
-    comments: HashMap<String, ()>,
+    comments: HashSet<String>,
     requests: Vec<SeenRequest>,
     drop_create: bool,
     drop_comment: bool,
@@ -846,7 +850,7 @@ impl RawState {
             next_id: 1,
             creates: HashMap::new(),
             create_count: 0,
-            comments: HashMap::new(),
+            comments: HashSet::new(),
             requests: Vec::new(),
             drop_create: false,
             drop_comment: false,
@@ -934,9 +938,10 @@ async fn read_raw_request(
         if read == 0 {
             return None;
         }
-        buffer.extend_from_slice(&chunk[..read]);
+        buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
         if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+            let head =
+                String::from_utf8_lossy(buffer.get(..head_end).unwrap_or_default()).into_owned();
             let mut lines = head.split("\r\n");
             let mut first = lines.next()?.split_whitespace();
             let method = first.next()?.to_owned();
@@ -957,7 +962,7 @@ async fn read_raw_request(
                 if read == 0 {
                     break;
                 }
-                buffer.extend_from_slice(&chunk[..read]);
+                buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
             }
             let body = buffer
                 .get(body_start..(body_start + length).min(buffer.len()))
@@ -975,8 +980,6 @@ async fn respond_raw(
     content_type: Option<&str>,
     body: &str,
 ) {
-    use tokio::io::AsyncWriteExt as _;
-
     let content_type =
         content_type.map_or_else(String::new, |value| format!("Content-Type: {value}\r\n"));
     let head = format!(
@@ -986,6 +989,94 @@ async fn respond_raw(
     let _ = socket.write_all(head.as_bytes()).await;
     let _ = socket.write_all(body.as_bytes()).await;
     let _ = socket.shutdown().await;
+}
+
+async fn raw_missing_key(socket: &mut tokio::net::TcpStream) {
+    respond_raw(
+        socket,
+        400,
+        "Bad Request",
+        Some("application/problem+json"),
+        &json!({
+            "type": "about:blank",
+            "title": "Bad Request",
+            "status": 400,
+            "detail": "missing key"
+        })
+        .to_string(),
+    )
+    .await;
+}
+
+async fn raw_create(
+    socket: &mut tokio::net::TcpStream,
+    key: Option<String>,
+    state: &Arc<Mutex<RawState>>,
+) {
+    let Some(key) = key else {
+        raw_missing_key(socket).await;
+        return;
+    };
+    let (issue, drop_it) = {
+        let mut guard = state.lock().expect("raw state");
+        let issue = if let Some(issue) = guard.creates.get(&key).cloned() {
+            issue
+        } else {
+            let id = guard.next_id;
+            guard.next_id += 1;
+            guard.create_count += 1;
+            let issue = issue_json(
+                &id.to_string(),
+                &format!("QA-{id}"),
+                &format!("https://jira.example/browse/QA-{id}"),
+                "open",
+                "none",
+            );
+            guard.creates.insert(key, issue.clone());
+            issue
+        };
+        let drop_it = guard.drop_create;
+        guard.drop_create = false;
+        (issue, drop_it)
+    };
+    if drop_it {
+        let _ = socket.shutdown().await;
+        return;
+    }
+    respond_raw(
+        socket,
+        201,
+        "Created",
+        Some("application/json"),
+        &issue.to_string(),
+    )
+    .await;
+}
+
+async fn raw_comment(
+    socket: &mut tokio::net::TcpStream,
+    key: Option<String>,
+    state: &Arc<Mutex<RawState>>,
+) {
+    let Some(key) = key else {
+        raw_missing_key(socket).await;
+        return;
+    };
+    let drop_it = {
+        let mut guard = state.lock().expect("raw state");
+        let first = !guard.comments.contains(&key);
+        if first {
+            guard.comments.insert(key);
+        }
+        let drop_it = first && guard.drop_comment;
+        guard.drop_comment = false;
+        drop_it
+    };
+    if drop_it {
+        let _ = socket.shutdown().await;
+        return;
+    }
+    respond_raw(socket, 204, "No Content", None, "").await;
 }
 
 async fn handle_raw_request(socket: &mut tokio::net::TcpStream, state: &Arc<Mutex<RawState>>) {
@@ -1010,98 +1101,9 @@ async fn handle_raw_request(socket: &mut tokio::net::TcpStream, state: &Arc<Mute
             )
             .await;
         }
-        ("POST", "/v1/issues") => {
-            let Some(key) = key else {
-                respond_raw(
-                    socket,
-                    400,
-                    "Bad Request",
-                    Some("application/problem+json"),
-                    &json!({
-                        "type": "about:blank",
-                        "title": "Bad Request",
-                        "status": 400,
-                        "detail": "missing key"
-                    })
-                    .to_string(),
-                )
-                .await;
-                return;
-            };
-            let (issue, drop_it) = {
-                let mut guard = state.lock().expect("raw state");
-                let issue = match guard.creates.get(&key).cloned() {
-                    Some(issue) => issue,
-                    None => {
-                        let id = guard.next_id;
-                        guard.next_id += 1;
-                        guard.create_count += 1;
-                        let issue = issue_json(
-                            &id.to_string(),
-                            &format!("QA-{id}"),
-                            &format!("https://jira.example/browse/QA-{id}"),
-                            "open",
-                            "none",
-                        );
-                        guard.creates.insert(key, issue.clone());
-                        issue
-                    }
-                };
-                let drop_it = guard.drop_create;
-                guard.drop_create = false;
-                (issue, drop_it)
-            };
-            if drop_it {
-                let _ = socket.shutdown().await;
-                return;
-            }
-            respond_raw(
-                socket,
-                201,
-                "Created",
-                Some("application/json"),
-                &issue.to_string(),
-            )
-            .await;
-        }
-        ("POST", "/v1/issues/comment") => {
-            let Some(key) = key else {
-                respond_raw(
-                    socket,
-                    400,
-                    "Bad Request",
-                    Some("application/problem+json"),
-                    &json!({
-                        "type": "about:blank",
-                        "title": "Bad Request",
-                        "status": 400,
-                        "detail": "missing key"
-                    })
-                    .to_string(),
-                )
-                .await;
-                return;
-            };
-            let drop_it = {
-                let mut guard = state.lock().expect("raw state");
-                let first = !guard.comments.contains_key(&key);
-                if first {
-                    guard.comments.insert(key, ());
-                }
-                let drop_it = first && guard.drop_comment;
-                guard.drop_comment = false;
-                drop_it
-            };
-            if drop_it {
-                let _ = socket.shutdown().await;
-                return;
-            }
-            respond_raw(socket, 204, "No Content", None, "").await;
-        }
-        ("POST", "/v1/issues/close") => {
-            respond_raw(socket, 204, "No Content", None, "").await;
-        }
-        ("POST", "/v1/issues/reopen") => {
+        ("POST", "/v1/issues") => raw_create(socket, key, state).await,
+        ("POST", "/v1/issues/comment") => raw_comment(socket, key, state).await,
+        ("POST", "/v1/issues/close" | "/v1/issues/reopen") => {
             respond_raw(socket, 204, "No Content", None, "").await;
         }
         _ => {
@@ -1244,7 +1246,7 @@ async fn a_lost_create_answer_reuses_its_key_after_a_restart_and_stores_one_link
     assert_eq!(link.key, "QA-1");
     assert_eq!(link.destination, "QA");
     assert_eq!(link.state, IssueState::Open);
-    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(write_key_rows(&db, tracker_id).await, Vec::<String>::new());
     assert_eq!(plugin.create_count(), 1, "the plugin created one issue");
     let sent = plugin.requests_to("/v1/issues");
     assert_eq!(sent.len(), 2);
@@ -1253,32 +1255,126 @@ async fn a_lost_create_answer_reuses_its_key_after_a_restart_and_stores_one_link
     assert_eq!(sent[1].body["destination"], json!("QA"));
 }
 
+struct KeyedQueue {
+    keys: Arc<Mutex<Vec<String>>>,
+    responses: Mutex<VecDeque<ResponseTemplate>>,
+}
+
+impl Respond for KeyedQueue {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let key = request
+            .headers
+            .get("idempotency-key")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        self.keys.lock().expect("keys").push(key);
+        self.responses
+            .lock()
+            .expect("responses")
+            .pop_front()
+            .expect("a queued response")
+    }
+}
+
+async fn refusal_case(index: usize, status: u16, keeps: bool) {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let server = MockServer::start().await;
+    mount_describe(&server, 10, 1000).await;
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let responses = VecDeque::from([
+        ResponseTemplate::new(status).set_body_json(json!({
+            "type": "about:blank",
+            "title": "Refused",
+            "status": status,
+            "detail": "no"
+        })),
+        ResponseTemplate::new(201).set_body_json(issue_json(
+            "7",
+            "QA-7",
+            "https://jira.example/browse/QA-7",
+            "open",
+            "none",
+        )),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(KeyedQueue {
+            keys: Arc::clone(&keys),
+            responses: Mutex::new(responses),
+        })
+        .mount(&server)
+        .await;
+    let tracker_id = plugin_tracker_id(&db, &server.uri(), &format!("Keep{index}")).await;
+    let settings = crate::support::gh_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let first = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert!(first.linked.is_empty(), "{status}");
+    let first_sent = keys
+        .lock()
+        .expect("keys")
+        .last()
+        .cloned()
+        .expect("a key was sent");
+    let rows = write_key_rows(&db, tracker_id).await;
+    if keeps {
+        assert_eq!(rows, vec![first_sent.clone()], "{status}");
+    } else {
+        assert_eq!(rows, Vec::<String>::new(), "{status}");
+    }
+    let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(tracker.last_error.is_some(), "{status}");
+
+    let restarted = loaded_plugins(&db).await;
+    let second = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &restarted,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(
+        second.linked.into_iter().collect::<Vec<_>>(),
+        vec![test],
+        "{status}"
+    );
+    let sent = keys.lock().expect("keys").clone();
+    assert_eq!(sent.len(), 2, "{status}");
+    let second_sent = sent.get(1).expect("a second key is sent");
+    if keeps {
+        assert_eq!(second_sent, &first_sent, "{status}: the same key retries");
+    } else {
+        assert_ne!(second_sent, &first_sent, "{status}: a fresh key is sent");
+    }
+    assert_eq!(
+        write_key_rows(&db, tracker_id).await,
+        Vec::<String>::new(),
+        "{status}"
+    );
+    let link = stored_link(&db, test).await.expect("the link stores");
+    assert_eq!(link.issue_id, "7", "{status}");
+}
+
 #[tokio::test]
 async fn create_refusals_keep_or_clear_their_key_across_retries() {
-    use flakeradar::trackers::Verdict;
-
-    struct KeyedQueue {
-        keys: Arc<Mutex<Vec<String>>>,
-        responses: Mutex<VecDeque<ResponseTemplate>>,
-    }
-
-    impl Respond for KeyedQueue {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            let key = request
-                .headers
-                .get("idempotency-key")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            self.keys.lock().expect("keys").push(key);
-            self.responses
-                .lock()
-                .expect("responses")
-                .pop_front()
-                .expect("a queued response")
-        }
-    }
-
     for (index, (status, keeps)) in [
         (401, true),
         (403, true),
@@ -1292,102 +1388,7 @@ async fn create_refusals_keep_or_clear_their_key_across_retries() {
     .into_iter()
     .enumerate()
     {
-        let db = TestDb::new().await.expect("a test database");
-        let test = crate::support::flaky_test(&db).await;
-        let server = MockServer::start().await;
-        mount_describe(&server, 10, 1000).await;
-        let keys = Arc::new(Mutex::new(Vec::new()));
-        let responses = VecDeque::from([
-            ResponseTemplate::new(status).set_body_json(json!({
-                "type": "about:blank",
-                "title": "Refused",
-                "status": status,
-                "detail": "no"
-            })),
-            ResponseTemplate::new(201).set_body_json(issue_json(
-                "7",
-                "QA-7",
-                "https://jira.example/browse/QA-7",
-                "open",
-                "none",
-            )),
-        ]);
-        Mock::given(method("POST"))
-            .and(path("/v1/issues"))
-            .respond_with(KeyedQueue {
-                keys: Arc::clone(&keys),
-                responses: Mutex::new(responses),
-            })
-            .mount(&server)
-            .await;
-        let tracker_id = plugin_tracker_id(&db, &server.uri(), &format!("Keep{index}")).await;
-        let settings = crate::support::gh_settings(&[]);
-        let clock = fixture_clock();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let loaded = loaded_plugins(&db).await;
-        let first = flakeradar::trackers::filing::file_for_clients(
-            db.connection(),
-            EntityKind::Test,
-            &[test],
-            &settings,
-            &loaded,
-            &clock,
-            &stop,
-        )
-        .await;
-        assert!(first.linked.is_empty(), "{status}");
-        let first_sent = keys
-            .lock()
-            .expect("keys")
-            .last()
-            .cloned()
-            .expect("a key was sent");
-        let rows = write_key_rows(&db, tracker_id).await;
-        if keeps {
-            assert_eq!(rows, vec![first_sent.clone()], "{status}");
-        } else {
-            assert!(rows.is_empty(), "{status}");
-        }
-        let verdict = match status {
-            401 => Verdict::Unauthorized,
-            403 => Verdict::RepoDenied,
-            404 => Verdict::NotFound,
-            410 => Verdict::Gone,
-            429 => Verdict::RateLimited,
-            _ => Verdict::Other,
-        };
-        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
-            .await
-            .expect("reads")
-            .expect("exists");
-        assert!(tracker.last_error.is_some(), "{status}: {verdict:?}");
-
-        let restarted = loaded_plugins(&db).await;
-        let second = flakeradar::trackers::filing::file_for_clients(
-            db.connection(),
-            EntityKind::Test,
-            &[test],
-            &settings,
-            &restarted,
-            &clock,
-            &stop,
-        )
-        .await;
-        assert_eq!(
-            second.linked.into_iter().collect::<Vec<_>>(),
-            vec![test],
-            "{status}"
-        );
-        let sent = keys.lock().expect("keys").clone();
-        assert_eq!(sent.len(), 2, "{status}");
-        if keeps {
-            assert_eq!(sent[1], first_sent, "{status}: the same key retries");
-        } else {
-            assert_ne!(sent[1], first_sent, "{status}: a fresh key is sent");
-        }
-        assert!(write_key_rows(&db, tracker_id).await.is_empty(), "{status}");
-        let link = stored_link(&db, test).await.expect("the link stores");
-        assert_eq!(link.issue_id, "7", "{status}");
+        refusal_case(index, status, keeps).await;
     }
 }
 
@@ -1442,7 +1443,7 @@ async fn a_store_failure_keeps_the_key_and_a_retry_returns_the_same_issue() {
     assert_eq!(sent[0].key, sent[1].key);
     assert_eq!(sent[0].key.as_deref(), Some(keys[0].as_str()));
     assert_eq!(plugin.create_count(), 1);
-    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(write_key_rows(&db, tracker_id).await, Vec::<String>::new());
     assert_eq!(
         stored_link(&db, test).await.expect("the link stores").key,
         "QA-1"
@@ -1517,7 +1518,7 @@ async fn a_lost_fixed_note_answer_reuses_its_key_and_stamps_once() {
     .await;
     assert_eq!(second.stopped, None);
     assert!(crate::support::noted(&db, "test_cases", test).await);
-    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(write_key_rows(&db, tracker_id).await, Vec::<String>::new());
     assert_eq!(plugin.comment_count(), 1, "the comment posted once");
     let comments = plugin.requests_to("/v1/issues/comment");
     assert_eq!(comments.len(), 2);
@@ -1576,7 +1577,7 @@ async fn a_reopen_comment_uses_and_clears_its_key_with_the_stored_link() {
     assert_eq!(link.issue_id, "12");
     assert_eq!(link.state, IssueState::Open);
     assert!(link.filed);
-    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(write_key_rows(&db, tracker_id).await, Vec::<String>::new());
     let reopens = plugin.requests_to("/v1/issues/reopen");
     let comments = plugin.requests_to("/v1/issues/comment");
     assert_eq!(reopens.len(), 1);
@@ -1591,4 +1592,319 @@ async fn a_reopen_comment_uses_and_clears_its_key_with_the_stored_link() {
             .as_str()
             .is_some_and(|body| body.contains("reopened this issue"))
     );
+}
+
+fn problem_body(status: u16, title: &str, detail: &str) -> Json {
+    json!({"type": "about:blank", "title": title, "status": status, "detail": detail})
+}
+
+#[tokio::test]
+async fn plugin_api_transport_and_describe_errors() {
+    let token = Secret::new(TOKEN);
+    let dead = PluginApi::new(
+        "http://127.0.0.1:1",
+        token.clone(),
+        Http::new().expect("http"),
+    );
+    assert!(!format!("{dead:?}").contains(TOKEN));
+    let key = IdempotencyKey::generate();
+    let query = StateQuery {
+        destination: "QA".to_owned(),
+        id: "1".to_owned(),
+    };
+    let results: Vec<Result<(), TrackerError>> = vec![
+        dead.describe().await.map(|_| ()),
+        dead.check_unauthorized().await,
+        dead.create_issue("QA", "t", "b", "l", &key)
+            .await
+            .map(|_| ()),
+        dead.comment("QA", "1", "body", &key).await,
+        dead.close("QA", "1", CloseReason::Completed).await,
+        dead.reopen("QA", "1").await,
+        dead.find_issue("QA", Some("k"), None).await.map(|_| ()),
+        dead.find_missing_problem("QA", "k").await,
+        dead.read_states(std::slice::from_ref(&query))
+            .await
+            .map(|_| ()),
+    ];
+    assert!(results.iter().all(Result::is_err));
+    for error in results.into_iter().filter_map(Result::err) {
+        assert_eq!(error.verdict, flakeradar::trackers::Verdict::Unreachable);
+        assert!(!error.detail.contains(TOKEN), "{}", error.detail);
+    }
+
+    let bad_url = PluginApi::new(
+        "ftp://example.com",
+        token.clone(),
+        Http::new().expect("http"),
+    );
+    let error = bad_url
+        .describe()
+        .await
+        .expect_err("a non-http address is refused");
+    assert!(
+        error.detail.starts_with("invalid plugin URL:"),
+        "{}",
+        error.detail
+    );
+
+    let malformed = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&malformed)
+        .await;
+    let api = PluginApi::new(&malformed.uri(), token, Http::new().expect("http"));
+    let error = api
+        .describe()
+        .await
+        .expect_err("malformed describe JSON is refused");
+    assert!(
+        error.detail.contains("invalid describe body"),
+        "{}",
+        error.detail
+    );
+}
+
+#[tokio::test]
+async fn plugin_api_check_unauthorized_shape_errors() {
+    let token = Secret::new(TOKEN);
+    for (template, needle) in [
+        (
+            ResponseTemplate::new(200).set_body_json(problem_body(200, "OK", "not auth")),
+            "expected 401",
+        ),
+        (
+            ResponseTemplate::new(401).set_body_string("no"),
+            "content type is not application/problem+json",
+        ),
+        (
+            ResponseTemplate::new(401).set_body_raw("[]", "application/problem+json"),
+            "body is not a JSON object",
+        ),
+        (
+            ResponseTemplate::new(401).set_body_raw(
+                json!({"type": "", "title": "x", "status": 401}).to_string(),
+                "application/problem+json",
+            ),
+            "it lacks type, title or the matching status",
+        ),
+        (
+            ResponseTemplate::new(401).set_body_raw(
+                json!({"type": "about:blank", "title": "x", "status": 402}).to_string(),
+                "application/problem+json",
+            ),
+            "it lacks type, title or the matching status",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/describe"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let api = PluginApi::new(&server.uri(), token.clone(), Http::new().expect("http"));
+        let error = api
+            .check_unauthorized()
+            .await
+            .expect_err("a bad auth answer is refused");
+        assert!(error.detail.contains(needle), "{}", error.detail);
+    }
+
+    let other = MockServer::start().await;
+    let redirect = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/final", other.uri()).as_str()),
+        )
+        .mount(&redirect)
+        .await;
+    let api = PluginApi::new(&redirect.uri(), token, Http::new().expect("http"));
+    let error = api
+        .check_unauthorized()
+        .await
+        .expect_err("a cross-origin redirect stops");
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+    assert!(other.received_requests().await.expect("record").is_empty());
+}
+
+#[tokio::test]
+async fn plugin_api_find_and_state_answer_errors() {
+    let token = Secret::new(TOKEN);
+    for (template, needle) in [
+        (
+            ResponseTemplate::new(422).set_body_json(json!({"title": "Only title"})),
+            "Only title",
+        ),
+        (
+            ResponseTemplate::new(422).set_body_string("plain refusal"),
+            "plain refusal",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/issues"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let api = PluginApi::new(&server.uri(), token.clone(), Http::new().expect("http"));
+        let error = api
+            .create_issue("QA", "t", "b", "l", &IdempotencyKey::generate())
+            .await
+            .expect_err("a refusal is an error");
+        assert!(error.detail.contains(needle), "{}", error.detail);
+    }
+
+    let server = MockServer::start().await;
+    let responses = vec![
+        ResponseTemplate::new(500).set_body_json(problem_body(500, "Boom", "failed")),
+        ResponseTemplate::new(200).set_body_string("not json"),
+        ResponseTemplate::new(200).set_body_json(issue_json(
+            "1",
+            "",
+            "https://jira.example/browse/QA-1",
+            "open",
+            "none",
+        )),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/find"))
+        .respond_with(SequenceResponder {
+            responses: Mutex::new(responses.into()),
+        })
+        .mount(&server)
+        .await;
+    let api = PluginApi::new(&server.uri(), token.clone(), Http::new().expect("http"));
+    for needle in [
+        "plugin answered 500 on find issue",
+        "invalid find issue body",
+        "key breaks the contract",
+    ] {
+        let error = api
+            .find_issue("QA", Some("QA-1"), None)
+            .await
+            .expect_err("a bad find answer is refused");
+        assert!(error.detail.contains(needle), "{}", error.detail);
+    }
+    let missing_server = MockServer::start().await;
+    let responses = vec![
+        ResponseTemplate::new(200).set_body_json(issue_json(
+            "1",
+            "QA-1",
+            "https://jira.example/browse/QA-1",
+            "open",
+            "none",
+        )),
+        ResponseTemplate::new(404).set_body_string("<html>missing</html>"),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/find"))
+        .respond_with(SequenceResponder {
+            responses: Mutex::new(responses.into()),
+        })
+        .mount(&missing_server)
+        .await;
+    let missing_api = PluginApi::new(
+        &missing_server.uri(),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    );
+    for needle in [
+        "expected 404",
+        "content type is not application/problem+json",
+    ] {
+        let error = missing_api
+            .find_missing_problem("QA", "missing")
+            .await
+            .expect_err("a bad missing answer is refused");
+        assert!(error.detail.contains(needle), "{}", error.detail);
+    }
+}
+
+#[tokio::test]
+async fn plugin_api_state_answer_errors() {
+    let token = Secret::new(TOKEN);
+    let states_server = MockServer::start().await;
+    let responses = vec![
+        ResponseTemplate::new(500).set_body_json(problem_body(500, "Boom", "failed")),
+        ResponseTemplate::new(200).set_body_string("not json"),
+        ResponseTemplate::new(200).set_body_json(json!({"results": [{
+            "destination": "QA",
+            "id": "1",
+            "outcome": "found",
+            "issue": issue_json("1", "", "https://jira.example/browse/QA-1", "open", "none")
+        }]})),
+    ];
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/states"))
+        .respond_with(SequenceResponder {
+            responses: Mutex::new(responses.into()),
+        })
+        .mount(&states_server)
+        .await;
+    let api = PluginApi::new(&states_server.uri(), token, Http::new().expect("http"));
+    let query = StateQuery {
+        destination: "QA".to_owned(),
+        id: "1".to_owned(),
+    };
+    for needle in [
+        "plugin answered 500 on read states",
+        "invalid read states body",
+        "key breaks the contract",
+    ] {
+        let error = api
+            .read_states(std::slice::from_ref(&query))
+            .await
+            .expect_err("a bad state answer is refused");
+        assert!(error.detail.contains(needle), "{}", error.detail);
+    }
+}
+
+#[tokio::test]
+async fn plugin_api_issue_validation_errors() {
+    let malformed = MockServer::start().await;
+    let responses = [
+        issue_json("1", "", "https://jira.example/browse/QA-1", "open", "none"),
+        issue_json(
+            "1",
+            "QA-1",
+            &format!("https://jira.example/{}", "a".repeat(2050)),
+            "open",
+            "none",
+        ),
+        issue_json("1", "QA-1", "https://jira.example/bad\u{1}", "open", "none"),
+        issue_json("1", "QA-1", "not-a-url", "open", "none"),
+    ]
+    .into_iter()
+    .map(|body| ResponseTemplate::new(201).set_body_json(body))
+    .collect::<Vec<_>>();
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(SequenceResponder {
+            responses: Mutex::new(responses.into()),
+        })
+        .mount(&malformed)
+        .await;
+    let api = PluginApi::new(
+        &malformed.uri(),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    );
+    for needle in [
+        "key breaks the contract",
+        "url breaks the contract",
+        "url breaks the contract",
+        "url is not absolute",
+    ] {
+        let error = api
+            .create_issue("QA", "t", "b", "l", &IdempotencyKey::generate())
+            .await
+            .expect_err("a malformed issue is refused");
+        assert!(error.detail.contains(needle), "{}", error.detail);
+    }
 }

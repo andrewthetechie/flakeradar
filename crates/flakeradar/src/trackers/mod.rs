@@ -194,6 +194,28 @@ impl TrackerError {
     }
 }
 
+/// Clears one pending write key after a permanent refusal.
+pub(crate) async fn clear_refused_key(
+    db: &impl sea_orm::ConnectionTrait,
+    target: flakeradar_db::issue_links::IssueTarget,
+    operation: flakeradar_db::tracker_write_keys::Operation,
+    key: &IdempotencyKey,
+    error: &TrackerError,
+) {
+    if error.keeps_idempotency_key() {
+        return;
+    }
+    if let Err(clear_error) =
+        flakeradar_db::tracker_write_keys::clear_matching(db, target, operation, key).await
+    {
+        tracing::warn!(
+            name: "tracker.write_key.clear_failed",
+            error = %clear_error,
+            "Tracker write key could not be cleared after a permanent refusal"
+        );
+    }
+}
+
 /// One configured Tracker adapter.
 pub trait Tracker: Send + Sync {
     /// The Tracker's display name.

@@ -21,7 +21,7 @@ use crate::trackers::policy::{
     Action, BatchReport, BatchStop, Operation, Verdict, action, batch_stop,
 };
 use crate::trackers::registry::LoadedTracker;
-use crate::trackers::{CloseReason, IssueRef, Tracker, TrackerError};
+use crate::trackers::{CloseReason, IssueRef, Tracker, TrackerError, clear_refused_key};
 
 /// Comments once on the linked issue of each `kind` row whose fix appears to hold.
 ///
@@ -178,45 +178,9 @@ async fn note_row(
         entity: row.target,
         entity_id: row.entity_id,
     };
-    let key = if client.requires_idempotency_key() {
-        match tracker_write_keys::key_for(
-            db,
-            target,
-            tracker_write_keys::Operation::NoteFixed,
-            row.tracker_id,
-            &row.destination,
-            &row.issue_id,
-            clock.now().with_timezone(&Utc),
-        )
-        .await
-        {
-            Ok(key) => Some(key),
-            Err(error) => {
-                let detail = crate::trackers::http::scrub(
-                    &format!("Tracker fixed-note could not store its write key: {error}"),
-                    "",
-                );
-                tracing::warn!(
-                    name: "tracker.notes.key_failed",
-                    entity = row.target.as_str(),
-                    entity_id = row.entity_id,
-                    repo = %row.repo,
-                    error = %error,
-                    "Tracker fixed-note could not store its write key"
-                );
-                health.fail(&TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail,
-                    remaining: None,
-                    status: None,
-                    unstamped: false,
-                });
-                return Noted::Next;
-            }
-        }
-    } else {
-        None
+    let key = match note_write_key(db, row, target, client, clock, health).await {
+        Ok(key) => key,
+        Err(noted) => return noted,
     };
     let call = match &key {
         Some(key) => client.comment_with_key(&issue, &body, key).await,
@@ -249,24 +213,15 @@ async fn note_row(
         }
         Err(error) => {
             health.fail(&error);
-            if let Some(key) = &key
-                && !error.keeps_idempotency_key()
-                && let Err(clear_error) = tracker_write_keys::clear_matching(
+            if let Some(key) = &key {
+                clear_refused_key(
                     db,
                     target,
                     tracker_write_keys::Operation::NoteFixed,
                     key,
+                    &error,
                 )
-                .await
-            {
-                tracing::warn!(
-                    name: "tracker.notes.key_clear_failed",
-                    entity = row.target.as_str(),
-                    entity_id = row.entity_id,
-                    repo = %row.repo,
-                    error = %clear_error,
-                    "Tracker fixed-note could not clear its write key"
-                );
+                .await;
             }
             match action(Operation::Note, error.verdict) {
                 Action::Use => Noted::Next,
@@ -300,6 +255,56 @@ async fn note_row(
                     Noted::Next
                 }
             }
+        }
+    }
+}
+
+/// The pending key for one plugin fixed-note comment, when one is needed.
+async fn note_write_key(
+    db: &DatabaseConnection,
+    row: &NoteCandidate,
+    target: IssueTarget,
+    client: &dyn Tracker,
+    clock: &SharedClock,
+    health: &mut Health,
+) -> Result<Option<IdempotencyKey>, Noted> {
+    if !client.requires_idempotency_key() {
+        return Ok(None);
+    }
+    match tracker_write_keys::key_for(
+        db,
+        target,
+        tracker_write_keys::Operation::NoteFixed,
+        row.tracker_id,
+        &row.destination,
+        &row.issue_id,
+        clock.now().with_timezone(&Utc),
+    )
+    .await
+    {
+        Ok(key) => Ok(Some(key)),
+        Err(error) => {
+            let detail = crate::trackers::http::scrub(
+                &format!("Tracker fixed-note could not store its write key: {error}"),
+                "",
+            );
+            tracing::warn!(
+                name: "tracker.notes.key_failed",
+                entity = row.target.as_str(),
+                entity_id = row.entity_id,
+                repo = %row.repo,
+                error = %error,
+                "Tracker fixed-note could not store its write key"
+            );
+            health.fail(&TrackerError {
+                verdict: Verdict::Other,
+                retry_after: None,
+                detail,
+                remaining: None,
+                status: None,
+                unstamped: false,
+            });
+            Err(Noted::Next)
         }
     }
 }

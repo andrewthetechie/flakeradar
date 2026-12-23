@@ -24,7 +24,7 @@ fn resolve<'a>(document: &'a Value, reference: &str) -> &'a Value {
     {
         current = current
             .get(part.replace("~1", "/").replace("~0", "~"))
-            .unwrap_or_else(|| panic!("reference {reference} resolves"));
+            .expect("the reference resolves");
     }
     current
 }
@@ -33,10 +33,10 @@ fn collect_refs<'a>(value: &'a Value, refs: &mut Vec<&'a str>) {
     match value {
         Value::Object(object) => {
             for (key, child) in object {
-                if key == "$ref" {
-                    if let Some(reference) = child.as_str() {
-                        refs.push(reference);
-                    }
+                if key == "$ref"
+                    && let Some(reference) = child.as_str()
+                {
+                    refs.push(reference);
                 }
                 collect_refs(child, refs);
             }

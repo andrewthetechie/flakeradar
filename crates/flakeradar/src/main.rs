@@ -10,6 +10,7 @@
 // cargo-llvm-cov sets `coverage_nightly` on nightly; see `lib.rs`.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::Context as _;
@@ -102,6 +103,18 @@ fn admin(command: AdminCommand) -> anyhow::Result<()> {
     })
 }
 
+/// Writes one line to standard output.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn print_line(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stdout().lock(), "{message}");
+}
+
+/// Writes one line to standard error.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn print_error(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 /// Runs one `tracker` command and maps its result to an exit code.
 ///
 /// Input errors exit 2, a failed contract check exits 1, and a passing check
@@ -112,18 +125,18 @@ fn tracker(command: TrackerCommand) -> ExitCode {
     let url = match validate_tracker_check_inputs(&url, &destination) {
         Ok(url) => url,
         Err(error) => {
-            eprintln!("error: {error}");
+            print_error(format!("error: {error}"));
             return ExitCode::from(2);
         }
     };
-    println!(
+    print_line(format!(
         "This command creates real issues in Destination \"{destination}\" at {url}. \
          FlakeRadar does not delete them."
-    );
+    ));
     let token = match read_plugin_token() {
         Ok(token) => token,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            print_error(format!("error: {error:#}"));
             return ExitCode::from(2);
         }
     };
@@ -135,20 +148,24 @@ fn tracker(command: TrackerCommand) -> ExitCode {
     let report = match outcome {
         Ok(report) => report,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            print_error(format!("error: {error:#}"));
             return ExitCode::from(2);
         }
     };
     for line in &report.lines {
-        println!("{line}");
+        print_line(line);
     }
     let name = report.plugin_name.as_deref().unwrap_or(&url);
     if let Some(failure) = &report.failure {
-        println!("{failure}");
-        println!("FAILED: {name} did not pass the tracker plugin contract");
+        print_line(failure);
+        print_line(format!(
+            "FAILED: {name} did not pass the tracker plugin contract"
+        ));
         return ExitCode::from(1);
     }
-    println!("PASS: {name} implements FlakeRadar tracker plugin contract v1");
+    print_line(format!(
+        "PASS: {name} implements FlakeRadar tracker plugin contract v1"
+    ));
     ExitCode::SUCCESS
 }
 

@@ -135,7 +135,7 @@ async fn one_key_is_reused_until_the_target_tracker_destination_or_issue_changes
 }
 
 #[tokio::test]
-async fn test_and_job_keys_and_operations_are_independent() {
+async fn and_job_keys_and_operations_are_independent() {
     let db = TestDb::new().await.expect("a test database");
     let fixture = fixture(&db).await;
     let test_key = key_for(
@@ -376,12 +376,10 @@ async fn the_table_refuses_a_bad_target_operation_or_key() {
         "INSERT INTO tracker_write_keys (job_id, tracker_id, destination, operation, issue_id, idempotency_key, created_at) SELECT {}, {}, 'QA', 'create', '', idempotency_key, now() FROM tracker_write_keys",
         fixture.job.entity_id, fixture.tracker
     );
-    assert!(
-        db.connection()
-            .execute_unprepared(&duplicate)
-            .await
-            .is_err()
-    );
+    db.connection()
+        .execute_unprepared(&duplicate)
+        .await
+        .expect_err("the duplicate key is refused");
 }
 
 #[test]
