@@ -359,7 +359,7 @@ pub async fn test_candidates(
     Ok(candidates)
 }
 
-/// The github-provider Jobs that meet `gate` and still have no open issue.
+/// The Jobs that meet `gate` and still have no open issue.
 ///
 /// `now` is the instant the gate compares an acknowledgement against: a Job
 /// acknowledged past it files nothing.
@@ -386,7 +386,7 @@ pub async fn job_candidates(
             "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name \
              FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
              JOIN repos r ON r.id = p.repo_id \
-             WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github'{clauses} \
+             WHERE j.id = ANY({ids}::INTEGER[]){clauses} \
              ORDER BY j.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
@@ -448,9 +448,6 @@ pub struct NoteCandidate {
 /// The fixed-note selection for one entity: both statements name their columns
 /// the same way (`id`, `number`, `clean_streak`, `flakiness_score`, `repo_name`,
 /// `default_branch`), so [`note_candidates`] reads either with one mapper.
-///
-/// A Job is selected only from a github-provider Pipeline, because a Job of
-/// another provider has no issue to note.
 fn note_statement(kind: EntityKind) -> String {
     match kind {
         EntityKind::Test => {
@@ -477,7 +474,7 @@ fn note_statement(kind: EntityKind) -> String {
                  JOIN repos r ON r.id = p.repo_id \
                  JOIN issue_links il ON il.job_id = j.id AND il.state = 'open' \
                  JOIN trackers tr ON tr.id = il.tracker_id AND tr.enabled \
-                 WHERE j.id = ANY($1::INTEGER[]) AND p.provider = 'github' AND {fix} \
+                 WHERE j.id = ANY($1::INTEGER[]) AND {fix} \
                  AND j.clean_streak >= $2 ORDER BY j.id"
             )
         }
@@ -486,9 +483,8 @@ fn note_statement(kind: EntityKind) -> String {
 
 /// The linked rows of `kind` at the note threshold whose fix has not been noted yet.
 ///
-/// The Tests and the Jobs are two statements — they read different tables and the
-/// Job one insists on a github Pipeline — and one mapper, because every column the
-/// note needs is named the same in both.
+/// The Tests and the Jobs are two statements because they read different tables,
+/// and one mapper, because every column the note needs is named the same in both.
 ///
 /// # Errors
 ///

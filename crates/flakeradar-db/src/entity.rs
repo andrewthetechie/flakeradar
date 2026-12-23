@@ -72,8 +72,6 @@ pub(crate) struct Entity {
     /// How the entity's queries are named in the error a statement that
     /// answered nothing gives: nothing for a Test, `job ` for a Job.
     pub(crate) prefix: &'static str,
-    /// Whether only a GitHub Pipeline's entity can hold an Issue link (ADR 0008).
-    pub(crate) provider_only: bool,
     /// The columns the quarantine decision stores, in the order its values bind,
     /// or `None` for an entity no quarantine can name. `None` is what makes a
     /// quarantine on a Job a pairing [`crate::decision::set_decision`] refuses,
@@ -131,7 +129,6 @@ const TEST: Entity = Entity {
     scope_repo: "r.name",
     scope_project: Some("p.name"),
     prefix: "",
-    provider_only: false,
     quarantine: Some(&[
         "quarantined",
         "quarantined_at",
@@ -165,7 +162,6 @@ const JOB: Entity = Entity {
     scope_repo: "r.name",
     scope_project: None,
     prefix: "job ",
-    provider_only: true,
     quarantine: None,
     acknowledge: &["acknowledged_until", "acknowledge_reason"],
 };
@@ -623,15 +619,13 @@ mod tests {
     /// the narrowing column the exact-match lookups bind, and the one per-target
     /// rule the link engine answers from the descriptor.
     #[test]
-    fn each_descriptor_names_its_history_table_owner_and_provider_rule() {
+    fn each_descriptor_names_its_history_table_and_owner() {
         assert_eq!(entity(EntityKind::Test).history_table, "test_score_history");
         assert_eq!(entity(EntityKind::Job).history_table, "job_score_history");
         assert_eq!(entity(EntityKind::Test).owner_column, "test_case_id");
         assert_eq!(entity(EntityKind::Job).owner_column, "job_id");
         assert_eq!(entity(EntityKind::Test).lookup_column, "t.classname");
         assert_eq!(entity(EntityKind::Job).lookup_column, "p.name");
-        assert!(entity(EntityKind::Job).provider_only);
-        assert!(!entity(EntityKind::Test).provider_only);
     }
 
     /// The per-decision column sets: quarantine's four columns belong to Tests

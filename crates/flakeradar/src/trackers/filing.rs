@@ -839,6 +839,7 @@ async fn record_filed(
                 detail: error.to_string(),
                 remaining: None,
                 status: None,
+                unstamped: false,
             });
             tracing::error!(
                 name: "github.filing.store_failed",

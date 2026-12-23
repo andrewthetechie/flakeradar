@@ -4500,7 +4500,7 @@
             }
           },
           {
-            "description": "Whether a GitHub issue is linked",
+            "description": "Whether an issue is linked",
             "in": "query",
             "name": "has_issue",
             "required": false,
@@ -4775,7 +4775,7 @@
         ]
       },
       "put": {
-        "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Job, 409 when another\nissue is linked, 422 when the Pipeline is not a GitHub one or another rule\nfails, and 500 when a query fails.",
+        "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Job, 409 when another\nissue is linked, 422 when a link rule fails, and 500 when a query fails.",
         "operationId": "link_job",
         "parameters": [
           {
@@ -4837,7 +4837,7 @@
             "description": "Job already links another issue"
           },
           "422": {
-            "description": "Only a GitHub Pipeline's Job can link an issue"
+            "description": "The number or url breaks a link rule"
           }
         },
         "security": [
@@ -4851,7 +4851,7 @@
             "bearer": []
           }
         ],
-        "summary": "Links a GitHub issue to a Job.",
+        "summary": "Links an issue to a Job.",
         "tags": [
           "issues"
         ]
@@ -5650,7 +5650,7 @@
             }
           },
           {
-            "description": "Whether a GitHub issue is linked",
+            "description": "Whether an issue is linked",
             "in": "query",
             "name": "has_issue",
             "required": false,
@@ -5967,7 +5967,7 @@
             "bearer": []
           }
         ],
-        "summary": "Links a GitHub issue to a Test.",
+        "summary": "Links an issue to a Test.",
         "tags": [
           "issues"
         ]

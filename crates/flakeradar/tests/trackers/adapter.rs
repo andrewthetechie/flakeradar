@@ -305,3 +305,117 @@ const _: fn() = || {
     let _ = TrackerToken::new("x");
     let _ = TotpKey::from_base64(TEST_KEY);
 };
+
+#[tokio::test]
+async fn a_not_found_issue_probes_the_repo_for_readable_issues() {
+    let cases = [
+        (200, json!({"has_issues": true}), Some(true)),
+        (200, json!({"has_issues": false}), Some(false)),
+        (401, json!({"message": "no"}), Some(false)),
+        (403, json!({"message": "forbidden"}), Some(false)),
+        (404, json!({"message": "missing"}), Some(false)),
+        (410, json!({"message": "gone"}), None),
+        (500, json!({"message": "boom"}), None),
+    ];
+    for (probe_status, probe_body, wanted) in cases {
+        let db = TestDb::new().await.expect("a test database");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/8"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "no"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app"))
+            .respond_with(ResponseTemplate::new(probe_status).set_body_json(probe_body.clone()))
+            .mount(&server)
+            .await;
+        let tracker = make_tracker()
+            .address(&server.uri())
+            .credential(TOKEN)
+            .create(&db)
+            .await;
+        let loaded = registry::load_one(
+            db.connection(),
+            &keys(),
+            &Http::new().expect("http"),
+            tracker.id,
+        )
+        .await
+        .expect("loads")
+        .expect("exists");
+        let client = loaded.ready().expect("ready");
+        let issue = flakeradar::trackers::IssueRef {
+            tracker_id: tracker.id,
+            destination: "acme/app".to_owned(),
+            issue_id: "8".to_owned(),
+            key: "8".to_owned(),
+            url: "https://github.com/acme/app/issues/8".to_owned(),
+        };
+        let result = client.read_states(std::slice::from_ref(&issue)).await;
+        match wanted {
+            Some(readable) => match result.expect("the read answers").first() {
+                Some(flakeradar::trackers::IssueOutcome::NotFound {
+                    destination_readable,
+                }) => assert_eq!(
+                    *destination_readable, readable,
+                    "probe status {probe_status}"
+                ),
+                other => panic!("expected NotFound for {probe_status}, got {other:?}"),
+            },
+            None => assert!(result.is_err(), "probe status {probe_status} is an error"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_that_answers_not_found_is_moved_without_a_new_place() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/8"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/acme/app/issues/9"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/9"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "no"})))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let issue = flakeradar::trackers::IssueRef {
+        tracker_id: tracker.id,
+        destination: "acme/app".to_owned(),
+        issue_id: "8".to_owned(),
+        key: "8".to_owned(),
+        url: "https://github.com/acme/app/issues/8".to_owned(),
+    };
+    let outcomes = loaded
+        .ready()
+        .expect("ready")
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect("the redirected read answers");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(flakeradar::trackers::IssueOutcome::Moved { readable: None, .. })
+        ),
+        "{outcomes:?}"
+    );
+}

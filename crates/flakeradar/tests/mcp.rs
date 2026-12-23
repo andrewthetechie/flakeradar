@@ -39,6 +39,9 @@ impl std::ops::Deref for Client {
 
 /// The app with `settings` and a client a writing User of every Repo approved.
 async fn signed_in_app(db: &TestDb, settings: &[(&str, &str)]) -> Client {
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let mut pairs = vec![("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)];
     pairs.extend_from_slice(settings);
     let app = app(db, &pairs);
@@ -1824,13 +1827,14 @@ async fn link_issue_refuses_what_the_rules_refuse() {
         "number must be between 1 and 2147483647",
     )
     .await;
-    refused(
+    let linked_gitlab = call(
         &app,
         "link_issue",
         json!({"number": 1, "job_id": gitlab.id}),
-        "Only Jobs of GitHub Pipelines can link a GitHub issue",
     )
     .await;
+    assert_eq!(linked_gitlab["id"], gitlab.id);
+    assert_eq!(linked_gitlab["issue"]["key"], "1");
     refused(
         &app,
         "unlink_issue",

@@ -21,7 +21,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::support::{
     CREATED, CapturedLog, Held, Loopback, TRUNCATED, api, close_issues_after_removal,
     fail_link_stores, file_for, flaky_job, flaky_row, flaky_test, flaky_test_in, gh_settings,
-    lines_with, link_of, mount_close, mount_create, mount_issue, mount_state, noted,
+    lines_with, link_of, mount_close, mount_create, mount_issue, mount_repo, mount_state, noted,
     requested_paths, stamp, stamp_link, stamp_note, sync, sync_closed_issues, sync_with, unstopped,
 };
 
@@ -236,6 +236,7 @@ async fn the_sync_rearms_a_link_whose_issue_is_gone() {
     stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
     let server = MockServer::start().await;
     mount_state(&server, ResponseTemplate::new(404)).await;
+    mount_repo(&server, "acme/app", json!({"has_issues": true})).await;
 
     sync(&db, &server).await;
     let link = link_of(&db, EntityKind::Test, test).await;
@@ -810,13 +811,14 @@ async fn gone_issue_rearms_its_link(kind: EntityKind) {
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Gone"})))
         .mount(&server)
         .await;
+    mount_repo(&server, "acme/app", json!({"has_issues": true})).await;
 
     sync(&db, &server).await;
 
     assert_eq!(
         requested_paths(&server).await,
-        vec!["/repos/acme/app/issues/11"],
-        "the linked issue is the only one checked"
+        vec!["/repos/acme/app/issues/11", "/repos/acme/app",],
+        "the linked issue and then its destination are checked"
     );
     let link = link_of(&db, kind, id).await;
     assert_eq!(link.number, None, "a gone issue re-arms");
@@ -1458,6 +1460,7 @@ async fn the_sync_rearm_clears_the_fixed_note_stamp_but_a_declined_link_keeps_it
             .set_body_json(json!({"state": "closed", "state_reason": "not_planned"})),
     )
     .await;
+    mount_repo(&server, "acme/app", json!({"has_issues": true})).await;
 
     sync(&db, &server).await;
     assert_eq!(
@@ -1465,6 +1468,7 @@ async fn the_sync_rearm_clears_the_fixed_note_stamp_but_a_declined_link_keeps_it
         vec![
             "/repos/acme/app/issues/11",
             "/repos/acme/app/issues/22",
+            "/repos/acme/app",
             "/repos/acme/app/issues/33"
         ]
     );
@@ -1554,4 +1558,168 @@ async fn the_sync_keeps_the_links_url_when_the_answer_has_no_usable_url() {
         Some("https://github.com/acme/app/issues/22"),
         "a non-http URL keeps the stored URL"
     );
+}
+
+/// One Test's link Destination and state, read straight from the row.
+async fn link_destination_and_state(db: &TestDb, id: i32) -> (String, String) {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT destination, state FROM issue_links WHERE test_case_id = $1",
+            [Value::from(id)],
+        ))
+        .await
+        .expect("the link reads")
+        .expect("the link exists");
+    (
+        row.try_get("", "destination").expect("a destination"),
+        row.try_get("", "state").expect("a state"),
+    )
+}
+
+#[tokio::test]
+async fn a_gone_issue_in_a_repo_with_issues_off_keeps_its_link_and_reports_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
+    let server = MockServer::start().await;
+    mount_state(&server, ResponseTemplate::new(404)).await;
+    mount_repo(&server, "acme/app", json!({"has_issues": false})).await;
+
+    sync(&db, &server).await;
+
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/12", "/repos/acme/app"]
+    );
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(12), "issues off does not clear the link");
+    assert!(link.checked(), "the row is stamped so it rotates");
+    let trackers = flakeradar_db::trackers::list_trackers(db.connection())
+        .await
+        .expect("the Tracker reads");
+    assert!(
+        trackers
+            .first()
+            .and_then(|tracker| tracker.last_error.as_deref())
+            .is_some_and(|error| error.contains("cannot be read")),
+        "the Tracker reports the problem: {trackers:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_erroring_destination_probe_leaves_the_row_unstamped() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    mount_state(&server, ResponseTemplate::new(404)).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    sync(&db, &server).await;
+
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(12), "the link stays");
+    assert!(
+        !link.checked(),
+        "a probe that could not answer leaves the row to rotate first"
+    );
+}
+
+#[tokio::test]
+async fn a_renamed_repo_moves_the_link_to_its_new_destination() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/acme/new/issues/12"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/new/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "open",
+            "repository_url": format!("{}/repos/acme/new", server.uri()),
+            "html_url": "https://github.com/acme/new/issues/12"
+        })))
+        .mount(&server)
+        .await;
+
+    sync(&db, &server).await;
+
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(12), "the link stays open");
+    assert!(link.checked(), "the moved link is stamped");
+    assert_eq!(
+        link_destination_and_state(&db, test).await,
+        ("acme/new".to_owned(), "open".to_owned())
+    );
+    assert_eq!(
+        link.url.as_deref(),
+        Some("https://github.com/acme/new/issues/12")
+    );
+}
+
+#[tokio::test]
+async fn a_transfer_to_an_unreadable_place_marks_the_link_moved_and_files_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{}/repos/acme/other/issues/12", other.uri()),
+        ))
+        .mount(&server)
+        .await;
+
+    sync(&db, &server).await;
+
+    assert_eq!(
+        link_destination_and_state(&db, test).await,
+        ("acme/app".to_owned(), "moved".to_owned())
+    );
+    assert!(
+        other
+            .received_requests()
+            .await
+            .expect("a record")
+            .is_empty(),
+        "the credential never follows a redirect to another origin"
+    );
+    assert!(link_of(&db, EntityKind::Test, test).await.checked());
+
+    // A moved link is out of the rotation and still blocks a duplicate filing.
+    sync(&db, &server).await;
+    assert_eq!(requested_paths(&server).await.len(), 1);
+    let filing = MockServer::start().await;
+    mount_create(
+        &filing,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
+    )
+    .await;
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&filing),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty(), "a moved link files nothing");
 }

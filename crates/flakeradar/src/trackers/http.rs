@@ -156,6 +156,8 @@ pub struct HttpResponse {
     /// Whether a redirect to another origin was left unfollowed because a
     /// credential was present.
     pub cross_origin_redirect: bool,
+    /// Whether at least one redirect was followed before the final answer.
+    pub redirected: bool,
 }
 
 /// A call that never produced a usable Tracker answer.
@@ -311,6 +313,7 @@ impl Http {
                         final_url: current.as_str().to_owned(),
                         location,
                         cross_origin_redirect: true,
+                        redirected: hop > 0,
                     });
                 }
                 if hop == MAX_REDIRECTS {
@@ -326,6 +329,7 @@ impl Http {
                 final_url: current.as_str().to_owned(),
                 location,
                 cross_origin_redirect: false,
+                redirected: hop > 0,
             });
         }
         Err(HttpError::TooManyRedirects)

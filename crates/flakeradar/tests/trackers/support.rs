@@ -484,6 +484,15 @@ pub(crate) async fn mount_issue(
         .await;
 }
 
+/// Mounts `GET /repos/{repo}` with `body`.
+pub(crate) async fn mount_repo(server: &MockServer, repo: &str, body: Json) {
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/{repo}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
 /// Mounts a comment `POST` and a close `PATCH` for one issue.
 pub(crate) async fn mount_close(server: &MockServer, number: i32, status: u16, is_patch: bool) {
     let matcher = if is_patch {

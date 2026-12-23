@@ -514,7 +514,7 @@ pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Jso
         ("q" = Option<String>, Query, description = "A literal substring of name, classname or file"),
         ("quarantined" = Option<bool>, Query, description = "The quarantine state to list"),
         ("acknowledged" = Option<bool>, Query, description = "The acknowledgement state to list"),
-        ("has_issue" = Option<bool>, Query, description = "Whether a GitHub issue is linked"),
+        ("has_issue" = Option<bool>, Query, description = "Whether an issue is linked"),
         ("new_within_days" = Option<i64>, Query, description = "Only Tests that became flaky in this many days, 1-90"),
         ("new" = Option<bool>, Query, description = "Only Tests first seen within the new-test window"),
         ("broken" = Option<bool>, Query, description = "Only Tests whose Fail streak reached the broken threshold")
@@ -875,7 +875,7 @@ pub async fn quarantine(
         ("page_size" = Option<i64>, Query, description = "How many Jobs a page holds, 1-100"),
         ("q" = Option<String>, Query, description = "A literal substring of the Job or Pipeline name"),
         ("pipeline" = Option<String>, Query, description = "An exact Pipeline name"),
-        ("has_issue" = Option<bool>, Query, description = "Whether a GitHub issue is linked"),
+        ("has_issue" = Option<bool>, Query, description = "Whether an issue is linked"),
         ("acknowledged" = Option<bool>, Query, description = "The acknowledgement state to list"),
         ("new_within_days" = Option<i64>, Query, description = "Only Jobs that became flaky in this many days, 1-90")
     ),

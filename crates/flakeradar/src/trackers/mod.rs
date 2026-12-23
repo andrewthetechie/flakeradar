@@ -173,6 +173,8 @@ pub struct TrackerError {
     pub remaining: Option<String>,
     /// The HTTP status, when an HTTP answer existed.
     pub status: Option<u16>,
+    /// Whether the sync must leave the row unstamped so it rotates first.
+    pub unstamped: bool,
 }
 
 /// One configured Tracker adapter.

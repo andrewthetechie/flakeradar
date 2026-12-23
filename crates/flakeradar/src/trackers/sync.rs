@@ -144,7 +144,20 @@ async fn sync_tracker(
         };
         let checked = match result {
             Ok(outcomes) => {
-                accepted = true;
+                if outcomes.first().is_some_and(|outcome| {
+                    matches!(
+                        outcome,
+                        IssueOutcome::Open(_)
+                            | IssueOutcome::Closed { .. }
+                            | IssueOutcome::Moved {
+                                readable: Some(_),
+                                ..
+                            }
+                            | IssueOutcome::Unchanged(_)
+                    )
+                }) {
+                    accepted = true;
+                }
                 match outcomes.into_iter().next() {
                     Some(IssueOutcome::Open(found)) => issue_links::Check::Open {
                         key: found.key,
@@ -191,12 +204,21 @@ async fn sync_tracker(
                         url: found.url,
                         state: found.state,
                     },
-                    Some(IssueOutcome::Moved { readable: None, .. }) | None => {
-                        issue_links::Check::Kept {
-                            key: row.key.clone(),
-                            url: row.url.clone(),
-                        }
+                    Some(IssueOutcome::Moved { readable: None, .. }) => {
+                        tracing::info!(
+                            name: "github.sync.issue_moved_unreadable",
+                            repo = %row.destination,
+                            number = %row.key,
+                            target = target.as_str(),
+                            entity_id = row.entity_id,
+                            "issue moved where the token cannot read it; keeping the link moved"
+                        );
+                        issue_links::Check::MovedUnreadable
                     }
+                    None => issue_links::Check::Kept {
+                        key: row.key.clone(),
+                        url: row.url.clone(),
+                    },
                     Some(IssueOutcome::NotFound {
                         destination_readable,
                     }) => {
@@ -268,10 +290,15 @@ async fn sync_tracker(
                             url: row.url.clone(),
                         }
                     }
-                    Action::Use | Action::SkipRow => issue_links::Check::Kept {
-                        key: row.key.clone(),
-                        url: row.url.clone(),
-                    },
+                    Action::Use | Action::SkipRow => {
+                        if error.unstamped {
+                            continue;
+                        }
+                        issue_links::Check::Kept {
+                            key: row.key.clone(),
+                            url: row.url.clone(),
+                        }
+                    }
                     Action::Stop => {
                         tracing::warn!(
                             name: "github.sync.rate_limited",

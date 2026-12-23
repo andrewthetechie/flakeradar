@@ -146,7 +146,7 @@ GITHUB_RUN_ID), call ci_run_failures(repo, ci_run_id): the tests that failed in 
 latest attempt (or ci_run_attempt=N) with each test's current tier and score,
 and its failed jobs marked explained or unexplained. While reports.pending is
 above 0 the results are not complete yet.
-Two tools write. When you (or another tool) filed a GitHub issue for a flaky
+Two tools write. When you (or another tool) filed an issue for a flaky
 test or job, call link_issue(number, test_id=... or job_id=...): FlakeRadar
 then shows the issue, files no duplicate, and clears the link when the issue
 closes. The issue must be in the Repo (its Destination, once an admin can set

@@ -34,17 +34,11 @@ use serde::Serialize;
 
 use crate::attribution::int_array;
 use crate::audit::{self, AuditRecord};
-use crate::entity::{EntityOut, entity, entity_out, locked_entity_row};
+use crate::entity::{EntityOut, entity_out, locked_entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
 use crate::sql::{get, one, rows};
 use crate::trackers;
-
-/// Whether only a GitHub Pipeline's Job can hold a link (ADR 0008); PR 1b removes
-/// this per-target rule.
-const fn github_provider_only(kind: EntityKind) -> bool {
-    entity(kind).provider_only
-}
 
 /// What a link or unlink answered: the target's own response shape.
 #[derive(Debug, Clone, Serialize)]
@@ -259,6 +253,8 @@ pub enum Check {
         /// The state the moved issue reports.
         state: IssueState,
     },
+    /// The issue moved somewhere that cannot be read: keep the link, mark it moved.
+    MovedUnreadable,
 }
 
 /// The target column for `kind`.
@@ -524,16 +520,6 @@ pub async fn link_issue(
     if !access.contains(&repo) {
         transaction.rollback().await?;
         return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
-    }
-    if github_provider_only(target) {
-        let provider: String = get(&row, "provider")?;
-        if provider != "github" {
-            transaction.rollback().await?;
-            return Err(IssueLinkError::NotLinkable(
-                "Only Jobs of GitHub Pipelines can link a GitHub issue".to_owned(),
-            )
-            .into());
-        }
     }
     let issue_target = IssueTarget {
         entity: target,
@@ -847,7 +833,8 @@ pub async fn store_filed_link(
 ///
 /// The guard means a relink, unlink or replacement mid-check survives. `Rearmed`
 /// writes state `closed` with `closed_at = at`; `Gone` deletes the row; `Open`,
-/// `Declined`, `Kept` and `Moved` update key/URL and stamp the check. Answers
+/// `Declined`, `Kept` and `Moved` update key/URL and stamp the check;
+/// `MovedUnreadable` marks the link moved and takes it out of rotation. Answers
 /// whether a row changed.
 ///
 /// # Errors
@@ -900,6 +887,10 @@ fn check_sql(check: &Check, column: &str) -> String {
              state = $8, closed_at = NULL, checked_at = $9 \
              WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
         ),
+        Check::MovedUnreadable => format!(
+            "UPDATE issue_links SET state = 'moved', checked_at = $4 \
+             WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
+        ),
     }
 }
 
@@ -933,7 +924,7 @@ fn check_values(
             values.push(Value::from(at));
             values.push(Value::from(state));
         }
-        Check::Rearmed => values.push(Value::from(at)),
+        Check::Rearmed | Check::MovedUnreadable => values.push(Value::from(at)),
         Check::Moved {
             destination,
             issue_id: new_id,

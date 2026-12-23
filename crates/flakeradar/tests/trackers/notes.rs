@@ -486,7 +486,7 @@ async fn a_note_ignores_a_row_with_no_live_note() {
 }
 
 #[tokio::test]
-async fn a_note_skips_a_job_of_another_provider() {
+async fn a_note_comments_on_a_job_of_another_provider() {
     let db = TestDb::new().await.expect("a test database");
     let pipeline = make_pipeline()
         .repo("acme/app")
@@ -501,6 +501,7 @@ async fn a_note_skips_a_job_of_another_provider() {
     stamp_link(&db, EntityKind::Job, job.id, stamp().number(77).checked()).await;
     set_clean_streak(&db, "jobs", job.id, 3).await;
     let server = MockServer::start().await;
+    mount_comment(&server, "acme/app", 77, ResponseTemplate::new(201)).await;
 
     note_fixed_for(
         db.connection(),
@@ -512,14 +513,12 @@ async fn a_note_skips_a_job_of_another_provider() {
         &unstopped(),
     )
     .await;
-    assert!(
-        server
-            .received_requests()
-            .await
-            .expect("a record")
-            .is_empty(),
-        "only a github Pipeline has an issue to note"
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/77/comments"],
+        "a Job of another CI provider has an issue to note"
     );
+    assert!(noted(&db, "jobs", job.id).await);
 }
 
 #[tokio::test]

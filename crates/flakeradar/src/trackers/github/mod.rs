@@ -99,6 +99,7 @@ fn failure(answer: &Answer, success: Success) -> TrackerError {
         detail: format!("GitHub answered {status}: {message}"),
         remaining: (verdict == Verdict::RateLimited).then(|| answer.remaining_text()),
         status: Some(status),
+        unstamped: false,
     }
 }
 
@@ -110,6 +111,7 @@ fn unreachable(error: TransportError) -> TrackerError {
         detail: error.message,
         remaining: None,
         status: None,
+        unstamped: false,
     }
 }
 
@@ -125,11 +127,21 @@ fn unchanged(issue: &IssueRef) -> IssueOutcome {
     })
 }
 
-/// One issue answer mapped into the shared outcome vocabulary.
-fn outcome_of(issue: &IssueRef, answer: &Answer) -> IssueOutcome {
-    let key = answer
-        .issue_number()
-        .map_or_else(|| issue.key.clone(), |number| number.to_string());
+/// The Repo a GitHub API URL names, when its path holds `/repos/<owner>/<name>`.
+fn destination_from_url(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("/repos/")?;
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let mut parts = path.trim_end_matches('/').split('/');
+    let owner = parts.next().filter(|part| !part.is_empty())?;
+    let name = parts.next().filter(|part| !part.is_empty())?;
+    Some(format!("{owner}/{name}"))
+}
+
+/// One issue answer mapped to the found issue, for `destination`.
+fn found_issue(issue: &IssueRef, answer: &Answer, destination: &str) -> FoundIssue {
+    let number = answer.issue_number();
+    let key = number.map_or_else(|| issue.key.clone(), |number| number.to_string());
+    let issue_id = number.map_or_else(|| issue.issue_id.clone(), |number| number.to_string());
     let html_url = answer
         .json_object()
         .and_then(|object| object.get("html_url"))
@@ -137,37 +149,46 @@ fn outcome_of(issue: &IssueRef, answer: &Answer) -> IssueOutcome {
         .map(job_url)
         .filter(|url| !url.is_empty());
     let url = html_url.unwrap_or_else(|| issue.url.clone());
-    let found = FoundIssue {
-        issue_id: issue.issue_id.clone(),
+    let (state, close_reason) = match answer.issue_state().as_deref() {
+        Some("closed") => match answer.state_reason().as_deref() {
+            Some("not_planned") => (IssueState::Declined, CloseReason::Declined),
+            Some(_) | None => (IssueState::Open, CloseReason::Completed),
+        },
+        Some(_) | None => (IssueState::Open, CloseReason::NoReason),
+    };
+    FoundIssue {
+        issue_id,
         key,
         url,
-        destination: issue.destination.clone(),
-        state: IssueState::Open,
-        close_reason: CloseReason::NoReason,
-    };
+        destination: destination.to_owned(),
+        state,
+        close_reason,
+    }
+}
+
+/// One issue answer mapped into the shared outcome vocabulary.
+fn outcome_of(issue: &IssueRef, answer: &Answer) -> IssueOutcome {
+    let found = found_issue(issue, answer, &issue.destination);
     match answer.issue_state().as_deref() {
         Some("open") => IssueOutcome::Open(found),
         Some("closed") => {
-            let reason = match answer.state_reason().as_deref() {
-                Some("not_planned") => CloseReason::Declined,
-                Some(_) | None => CloseReason::Completed,
-            };
-            let state = if reason == CloseReason::Declined {
-                IssueState::Declined
-            } else {
-                IssueState::Open
-            };
+            let reason = found.close_reason;
             IssueOutcome::Closed {
-                issue: FoundIssue {
-                    state,
-                    close_reason: reason,
-                    ..found
-                },
+                issue: found,
                 reason,
             }
         }
         Some(_) | None => IssueOutcome::Unchanged(found),
     }
+}
+
+/// The Destination a redirect points at, or the issue's own when the URL has none.
+fn redirect_destination(answer: &Answer, issue: &IssueRef) -> String {
+    answer
+        .location()
+        .and_then(destination_from_url)
+        .or_else(|| answer.final_url().and_then(destination_from_url))
+        .unwrap_or_else(|| issue.destination.clone())
 }
 
 impl Tracker for GithubTracker {
@@ -202,6 +223,7 @@ impl Tracker for GithubTracker {
                         .to_owned(),
                     remaining: None,
                     status: Some(answer.status()),
+                    unstamped: false,
                 });
             }
             let verdict = answer.classify(Success::Fetched);
@@ -245,6 +267,7 @@ impl Tracker for GithubTracker {
                     detail: "GitHub issue creation returned 201 with no issue number".to_owned(),
                     remaining: None,
                     status: Some(answer.status()),
+                    unstamped: false,
                 });
             };
             let url = answer
@@ -281,6 +304,7 @@ impl Tracker for GithubTracker {
                     detail: "the stored issue id is not a GitHub issue number".to_owned(),
                     remaining: None,
                     status: None,
+                    unstamped: false,
                 });
             };
             let answer = self
@@ -310,6 +334,7 @@ impl Tracker for GithubTracker {
                     detail: "the stored issue id is not a GitHub issue number".to_owned(),
                     remaining: None,
                     status: None,
+                    unstamped: false,
                 });
             };
             let reason = match reason {
@@ -340,6 +365,7 @@ impl Tracker for GithubTracker {
                     detail: "the stored issue id is not a GitHub issue number".to_owned(),
                     remaining: None,
                     status: None,
+                    unstamped: false,
                 });
             };
             let answer = self
@@ -372,16 +398,78 @@ impl Tracker for GithubTracker {
                     .get_issue(&issue.destination, number)
                     .await
                     .map_err(unreachable)?;
+                if answer.cross_origin_redirect() {
+                    outcomes.push(IssueOutcome::Moved {
+                        to: redirect_destination(&answer, issue),
+                        readable: None,
+                    });
+                    continue;
+                }
                 let verdict = answer.classify(Success::Fetched);
+                if answer.redirected()
+                    && matches!(
+                        verdict,
+                        Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound
+                    )
+                {
+                    outcomes.push(IssueOutcome::Moved {
+                        to: redirect_destination(&answer, issue),
+                        readable: None,
+                    });
+                    continue;
+                }
                 match verdict {
-                    Verdict::Accepted => outcomes.push(outcome_of(issue, &answer)),
-                    Verdict::NotFound => outcomes.push(IssueOutcome::NotFound {
-                        destination_readable: true,
-                    }),
+                    Verdict::Accepted => {
+                        let moved = answer
+                            .json_object()
+                            .and_then(|object| object.get("repository_url"))
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(destination_from_url);
+                        match moved {
+                            Some(destination) if destination != issue.destination => {
+                                let found = found_issue(issue, &answer, &destination);
+                                outcomes.push(IssueOutcome::Moved {
+                                    to: destination,
+                                    readable: Some(found),
+                                });
+                            }
+                            _ => outcomes.push(outcome_of(issue, &answer)),
+                        }
+                    }
+                    Verdict::NotFound => {
+                        let destination_readable =
+                            self.destination_readable(&issue.destination).await?;
+                        outcomes.push(IssueOutcome::NotFound {
+                            destination_readable,
+                        });
+                    }
                     _ => return Err(failure(&answer, Success::Fetched)),
                 }
             }
             Ok(outcomes)
         })
+    }
+}
+
+impl GithubTracker {
+    /// Whether the token can read issues in `destination`.
+    ///
+    /// A 2xx Repo answer says so only when it holds `has_issues: true`; 401, 403
+    /// and 404 say it cannot. Every other status is a Tracker error so the row
+    /// stays unstamped.
+    async fn destination_readable(&self, destination: &str) -> Result<bool, TrackerError> {
+        let answer = self.api.get_repo(destination).await.map_err(unreachable)?;
+        match answer.classify(Success::Fetched) {
+            Verdict::Accepted => Ok(answer
+                .json_object()
+                .and_then(|object| object.get("has_issues"))
+                .and_then(serde_json::Value::as_bool)
+                .is_some_and(|has_issues| has_issues)),
+            Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound => Ok(false),
+            _ => Err(TrackerError {
+                unstamped: true,
+                ..failure(&answer, Success::Fetched)
+            }),
+        }
     }
 }

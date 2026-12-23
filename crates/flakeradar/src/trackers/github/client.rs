@@ -61,6 +61,7 @@ pub struct Answer {
     location: Option<String>,
     final_url: Option<String>,
     cross_origin_redirect: bool,
+    redirected: bool,
 }
 
 /// A request that never reached GitHub.
@@ -86,6 +87,7 @@ impl Answer {
             location: None,
             final_url: None,
             cross_origin_redirect: false,
+            redirected: false,
         }
     }
 
@@ -98,11 +100,13 @@ impl Answer {
         location: Option<String>,
         final_url: String,
         cross_origin_redirect: bool,
+        redirected: bool,
     ) -> Self {
         let mut answer = Self::new(status, headers, text);
         answer.location = location;
         answer.final_url = Some(final_url);
         answer.cross_origin_redirect = cross_origin_redirect;
+        answer.redirected = redirected;
         answer
     }
 
@@ -123,6 +127,12 @@ impl Answer {
     #[must_use]
     pub fn cross_origin_redirect(&self) -> bool {
         self.cross_origin_redirect
+    }
+
+    /// Whether the answer arrived after following a redirect.
+    #[must_use]
+    pub fn redirected(&self) -> bool {
+        self.redirected
     }
 
     /// The status code the answer carried.
@@ -384,6 +394,7 @@ impl Api {
             answer.location,
             answer.final_url,
             answer.cross_origin_redirect,
+            answer.redirected,
         ))
     }
 
@@ -410,6 +421,12 @@ impl Api {
         number: i32,
     ) -> Result<Answer, TransportError> {
         self.send(Method::GET, &format!("/repos/{repo}/issues/{number}"), None)
+            .await
+    }
+
+    /// Fetches one Repo, to tell whether the token can read issues there.
+    pub(super) async fn get_repo(&self, repo: &str) -> Result<Answer, TransportError> {
+        self.send(Method::GET, &format!("/repos/{repo}"), None)
             .await
     }
 

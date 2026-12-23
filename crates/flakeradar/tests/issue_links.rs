@@ -552,8 +552,11 @@ async fn an_unknown_test_or_job_is_a_404_naming_its_kind() {
 }
 
 #[tokio::test]
-async fn only_a_github_pipelines_job_can_link_an_issue() {
+async fn a_job_of_another_pipeline_provider_can_link_an_issue() {
     let db = TestDb::new().await.expect("a test database");
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let github = make_pipeline()
         .repo("acme/app")
         .provider("github")
@@ -566,11 +569,7 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
         .name(".gitlab-ci.yml")
         .create(&db)
         .await;
-    let other = make_job(&gitlab)
-        .name("deploy")
-        .github_issue_number(3)
-        .create(&db)
-        .await;
+    let other = make_job(&gitlab).name("deploy").create(&db).await;
     let app = test_app(&db);
 
     let linked = put(
@@ -585,21 +584,17 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
         json!("https://github.com/acme/app/issues/20")
     );
 
-    let refused = put(
+    let linked_other = put(
         &app,
         &format!("/api/jobs/{}/issue", other.id),
         &json!({"number": 22}),
     )
     .await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        refused.json()["detail"],
-        json!("Only Jobs of GitHub Pipelines can link a GitHub issue")
-    );
+    assert_eq!(linked_other.status, StatusCode::OK);
     assert_eq!(
         link_of(&db, EntityKind::Job, other.id).await.number,
-        Some(3),
-        "the refused link leaves the Job alone"
+        Some(22),
+        "a Job from another CI provider links too"
     );
 
     let unlinked = delete(&app, &format!("/api/jobs/{}/issue", other.id)).await;
