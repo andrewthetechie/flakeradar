@@ -1,0 +1,75 @@
+# Reports are refused or fail
+
+A report can be **refused** at upload, so FlakeRadar does not store it. An
+accepted report can **fail** later, when FlakeRadar processes it.
+
+## Symptom
+
+- A CI upload step gets a status other than `202`.
+- The dashboard header shows a count of failed reports.
+
+## Confirm
+
+Set a token with a Scope that covers the Repo. Retry and delete need `write`
+access.
+
+```bash
+export FLAKERADAR_TOKEN="<token secret>"
+curl -sS -H "X-API-Key: $FLAKERADAR_TOKEN" http://127.0.0.1:8000/api/reports/summary
+curl -sS -H "X-API-Key: $FLAKERADAR_TOKEN" "http://127.0.0.1:8000/api/reports?status=failed"
+```
+
+The `error` field of a failed report gives the cause.
+
+## A refused upload
+
+Read the `detail` field of the answer.
+
+| Status and `detail` | Fix |
+|---|---|
+| `401` | The token is missing, wrong, expired or revoked. [Create or rotate a token](../access.md#api-tokens). |
+| `403`, `This credential does not cover that Repo.` | Add the Repo to the token's Scope, or use the token for that Repo. |
+| `403`, another text | The token has `read` access. Use a `write` token. |
+| `400`, `Empty report body` | The CI step sent no file. Check the path of the JUnit XML. |
+| `413`, `Report exceeds 20 MB limit` | Split the test run, or remove captured output from the XML. |
+| `422` | A field of the request is wrong. `detail` names it. See [Ingest](../api.md#ingest). |
+
+After you fix the cause, run the CI job again. The server has no copy of a
+refused report.
+
+## A failed report
+
+| `error` starts with | Cause | Fix |
+|---|---|---|
+| `ParseError` | The file is not JUnit XML. | Correct the file in CI, delete the failed report, and upload again. |
+| `OperationalError` | A temporary database error. FlakeRadar already tried again. | Repair the database, then retry. |
+| `DBAPIError` or `DataError` | The database refused a value. | Read the server log. Retry after an upgrade or a correction, or delete the report. |
+
+Retry one report. Replace `ID`:
+
+```bash
+curl -sS -X POST -H "X-API-Key: $FLAKERADAR_TOKEN" http://127.0.0.1:8000/api/reports/ID/retry
+```
+
+Delete one report that can never succeed:
+
+```bash
+curl -sS -X DELETE -H "X-API-Key: $FLAKERADAR_TOKEN" http://127.0.0.1:8000/api/reports/ID
+```
+
+These commands are the same for Docker Compose and for a release binary.
+
+## Check that it worked
+
+```bash
+curl -sS -H "X-API-Key: $FLAKERADAR_TOKEN" http://127.0.0.1:8000/api/reports/ID
+```
+
+A retried report has the status `processed`. The summary shows fewer failed
+reports.
+
+## Explanation
+
+FlakeRadar keeps failed reports until a person retries or deletes them. See
+`FLAKERADAR_FAILED_REPORT_RETENTION_DAYS` in
+[Settings](../configuration.md#settings).
