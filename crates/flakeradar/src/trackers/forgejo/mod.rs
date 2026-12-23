@@ -88,6 +88,20 @@ fn failure(answer: &Answer, success: Success) -> TrackerError {
     }
 }
 
+/// The error for a read that the server sent to another origin.
+fn redirected_away(answer: &Answer) -> TrackerError {
+    TrackerError {
+        verdict: Verdict::Other,
+        retry_after: None,
+        detail: "Redirected to another origin without the credential. Set the \
+                 address to the final URL."
+            .to_owned(),
+        remaining: None,
+        status: Some(answer.status()),
+        unstamped: false,
+    }
+}
+
 /// Builds a Tracker error from a transport failure.
 fn unreachable(error: TransportError) -> TrackerError {
     TrackerError {
@@ -518,16 +532,7 @@ impl Tracker for ForgejoTracker {
         Box::pin(async move {
             let answer = self.api.search_issues().await.map_err(unreachable)?;
             if answer.cross_origin_redirect() {
-                return Err(TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail: "Redirected to another origin without the credential. Set the \
-                             address to the final URL."
-                        .to_owned(),
-                    remaining: None,
-                    status: Some(answer.status()),
-                    unstamped: false,
-                });
+                return Err(redirected_away(&answer));
             }
             if answer.classify(Success::Ok) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Ok));
@@ -710,11 +715,7 @@ impl Tracker for ForgejoTracker {
                     .await
                     .map_err(unreachable)?;
                 if answer.cross_origin_redirect() {
-                    outcomes.push(IssueOutcome::Moved {
-                        to: redirect_destination(&answer, issue, &self.web_base),
-                        readable: None,
-                    });
-                    continue;
+                    return Err(redirected_away(&answer));
                 }
                 let verdict = answer.classify(Success::Ok);
                 if answer.redirected()
@@ -791,16 +792,7 @@ impl Tracker for ForgejoTracker {
                 .await
                 .map_err(unreachable)?;
             if answer.cross_origin_redirect() {
-                return Err(TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail: "Redirected to another origin without the credential. Set the \
-                             address to the final URL."
-                        .to_owned(),
-                    remaining: None,
-                    status: Some(answer.status()),
-                    unstamped: false,
-                });
+                return Err(redirected_away(&answer));
             }
             if answer.classify(Success::Ok) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Ok));

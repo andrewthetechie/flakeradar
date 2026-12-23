@@ -1338,7 +1338,7 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         "{states:?}"
     );
 
-    // A cross-origin redirect marks the link moved unreadable.
+    // A cross-origin redirect keeps the link and reports an error.
     let cross = MockServer::start().await;
     mount(
         &cross,
@@ -1348,25 +1348,22 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
             .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
     )
     .await;
-    let states = tracker_at(&cross.uri(), TOKEN)
+    let error = tracker_at(&cross.uri(), TOKEN)
         .read_states(std::slice::from_ref(&reference))
         .await
-        .expect("a cross-origin redirect is an outcome");
-    assert!(
-        matches!(
-            states.first(),
-            Some(IssueOutcome::Moved { readable: None, .. })
-        ),
-        "{states:?}"
+        .expect_err("a cross-origin redirect is an error");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
     );
     let error = tracker_at(&cross.uri(), TOKEN)
         .find_issue("acme/app", Some("#12"), None)
         .await
         .expect_err("a cross-origin redirect refuses the link check");
-    assert!(
-        error.detail.contains("Redirected to another origin"),
-        "{}",
-        error.detail
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
     );
 
     // A followed redirect that ends 404 is moved unreadable.
