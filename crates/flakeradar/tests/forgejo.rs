@@ -599,7 +599,7 @@ async fn a_real_forgejo_label_on_a_later_page_is_found_without_duplication() {
         let reply = client
             .post(format!("{}/api/v1/repos/{destination}/labels", real.base))
             .header("Authorization", format!("Bearer {}", real.token))
-            .json(&json!({"name": format!("other-{index}"), "color": "#112233"}))
+            .json(&json!({"name": format!("aaa-{index:02}"), "color": "#112233"}))
             .send()
             .await
             .expect("the label request answers");
@@ -638,22 +638,45 @@ async fn a_real_forgejo_label_on_a_later_page_is_found_without_duplication() {
             .any(|label| label["name"] == json!("flakeradar")),
         "the paged label is attached: {issue}"
     );
-    let page_two = client
-        .get(format!(
-            "{}/api/v1/repos/{destination}/labels?page=2&limit=50",
-            real.base
-        ))
-        .header("Authorization", format!("Bearer {}", real.token))
-        .send()
-        .await
-        .expect("the second label page answers")
-        .json::<Json>()
-        .await
-        .expect("the second page is JSON");
+    let page_one = admin_call(
+        &real,
+        Method::GET,
+        &format!("/api/v1/repos/{destination}/labels?page=1&limit=50"),
+        None,
+    )
+    .await;
+    let page_one = page_one.as_array().expect("the first label page is a list");
+    assert_eq!(page_one.len(), 50, "the first page holds the aaa labels");
+    assert!(
+        page_one.iter().all(|label| label["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("aaa-"))),
+        "the first page holds only the aaa labels: {page_one:?}"
+    );
+    let page_two = admin_call(
+        &real,
+        Method::GET,
+        &format!("/api/v1/repos/{destination}/labels?page=2&limit=50"),
+        None,
+    )
+    .await;
+    let page_two = page_two
+        .as_array()
+        .expect("the second label page is a list");
     assert_eq!(
-        page_two.as_array().map(Vec::len),
-        Some(1),
-        "the adapter did not add a duplicate label: {page_two}"
+        page_two.len(),
+        1,
+        "the adapter did not add a duplicate label: {page_two:?}"
+    );
+    assert_eq!(
+        page_two[0]["name"],
+        json!("flakeradar"),
+        "the target label is on page 2"
+    );
+    assert_eq!(
+        page_one.len() + page_two.len(),
+        51,
+        "the repository has exactly 51 labels"
     );
 }
 
