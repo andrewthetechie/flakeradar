@@ -424,7 +424,7 @@ async fn two_logins_with_one_link_have_one_winner() {
 
 #[tokio::test]
 async fn concurrent_admin_changes_serialize_with_sign_in() {
-    for action in ["delete", "disable"] {
+    for action in ["delete", "disable", "replace"] {
         let db = TestDb::new().await.expect("a test database");
         let user = local_user(&db, "target", false).await;
         let now = FIXTURE_INSTANT.fixed_offset();
@@ -436,7 +436,12 @@ async fn concurrent_admin_changes_serialize_with_sign_in() {
                 "delete" => {
                     db_auth::delete_user(db.connection(), user, &Caller::cli(), None, now).await
                 }
-                _ => db_auth::disable_user(db.connection(), user, &Caller::cli(), None, now)
+                "disable" => {
+                    db_auth::disable_user(db.connection(), user, &Caller::cli(), None, now)
+                        .await
+                        .map(|_| ())
+                }
+                _ => link::create(db.connection(), user, "new-link", &Caller::cli(), None, now)
                     .await
                     .map(|_| ()),
             }
