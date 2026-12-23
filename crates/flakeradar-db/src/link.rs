@@ -155,8 +155,9 @@ fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
 
 /// Deletes a User's unused link inside an existing transaction.
 ///
-/// Records `link.cancel` when a link existed. `reason` names the account change
-/// that cancelled the link; `None` is an admin's direct cancellation.
+/// The caller must hold the User's row lock first: User rows lock before link
+/// rows. Records `link.cancel` when a link existed. `reason` names the account
+/// change that cancelled the link; `None` is an admin's direct cancellation.
 ///
 /// # Errors
 ///
