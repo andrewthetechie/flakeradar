@@ -128,9 +128,10 @@ impl MigrationTrait for SqlMigration {
 ///
 /// The whole run is one transaction behind the advisory lock
 /// [`MIGRATION_LOCK_KEY`], so replicas that start together migrate once: the
-/// first takes the lock, and the rest find nothing to do. A database that holds
-/// application tables this server did not create is refused before anything is
-/// written.
+/// first takes the lock, and the rest find nothing to do. The transaction
+/// disables the pool's statement timeout with `SET LOCAL statement_timeout = 0`,
+/// so a scan over a large table completes. A database that holds application
+/// tables this server did not create is refused before anything is written.
 ///
 /// # Errors
 ///
@@ -138,6 +139,9 @@ impl MigrationTrait for SqlMigration {
 /// [`DbError::Database`] when the server rejects the migration.
 pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbError> {
     let transaction = db.begin().await?;
+    transaction
+        .execute_unprepared("SET LOCAL statement_timeout = 0")
+        .await?;
     let lock = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT pg_advisory_xact_lock($1)",

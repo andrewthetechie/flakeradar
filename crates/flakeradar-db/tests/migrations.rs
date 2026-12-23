@@ -846,6 +846,44 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
     );
 }
 
+#[tokio::test]
+async fn migrations_run_without_the_pool_statement_timeout() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    Migrator::up(db.connection(), Some(10))
+        .await
+        .expect("migrations through 0010 apply");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO repos (id, name, created_at) VALUES (1, 'acme/app', now());\
+             CREATE TABLE observed_timeout (value text NOT NULL);\
+             CREATE FUNCTION note_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               INSERT INTO observed_timeout (value) \
+                 VALUES (current_setting('statement_timeout')); \
+               RETURN NEW; END; $$;\
+             CREATE TRIGGER note_timeout BEFORE UPDATE ON repos \
+               FOR EACH ROW EXECUTE FUNCTION note_timeout();",
+        )
+        .await
+        .expect("the legacy Repo and the timeout trigger are created");
+    run_migrations(db.connection())
+        .await
+        .expect("0012 applies to the legacy database");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT value FROM observed_timeout LIMIT 1".to_owned(),
+        ))
+        .await
+        .expect("the observed timeout reads")
+        .expect("the Repo update fired the trigger");
+    assert_eq!(
+        row.try_get::<String>("", "value").expect("a timeout"),
+        "0",
+        "the migration transaction disables the pool's statement timeout"
+    );
+}
+
 /// A failure half way through 0012 rolls the whole migration back.
 #[tokio::test]
 async fn a_failed_migration_leaves_the_legacy_schema_and_rows_untouched() {
