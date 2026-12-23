@@ -18,9 +18,10 @@ use axum::Router;
 use axum::http::{HeaderValue, header};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, Utc};
 use flakeradar_core::auth::AccessLevel;
+use flakeradar_db::trackers::{self, RepoAssignmentChoice};
 use flakeradar_test_support::{
     FixedClock, Reply, SignedIn, TestDb, get, make_execution, make_project, make_run,
-    make_test_case, make_test_score, request_with_headers, send, settings, sign_in,
+    make_test_case, make_test_score, make_tracker, request_with_headers, send, settings, sign_in,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -1371,6 +1372,79 @@ async fn a_location_url_follows_the_source_forge_and_is_null_when_none_is_known(
 
     set_forge("acme/app", None, None).await;
     assert_eq!(location_url(&app, flat_test.id).await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_location_url_uses_the_repos_tracker_forge_and_its_web_base() {
+    let db = TestDb::new().await.expect("a test database");
+    let _forgejo = make_tracker()
+        .name("Forgejo")
+        .kind("forgejo")
+        .address("https://codeberg.org/api/v1")
+        .create(&db)
+        .await;
+    let gitlab = make_tracker()
+        .name("GitLab")
+        .kind("gitlab")
+        .address("https://gitlab.example/api/v4")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let cases = [
+        (
+            "acme/app",
+            "flat-forgejo",
+            None,
+            json!("https://codeberg.org/acme/app/src/commit/aaa111/frontend/src/app.test.ts#L12"),
+        ),
+        (
+            "group/sub/app",
+            "nested-gitlab",
+            Some(gitlab.id),
+            json!(
+                "https://gitlab.example/group/sub/app/-/blob/aaa111/frontend/src/app.test.ts#L12"
+            ),
+        ),
+        ("group/sub/forge", "nested-forgejo", None, Value::Null),
+    ];
+    let app = app(&db, &[]);
+    for (repo, name, tracker_id, expected) in cases {
+        let project = make_project()
+            .repo(repo)
+            .project("frontend")
+            .root("frontend")
+            .create(&db)
+            .await;
+        if let Some(tracker_id) = tracker_id {
+            trackers::assign_repo(
+                db.connection(),
+                repo,
+                &RepoAssignmentChoice {
+                    use_default_tracker: false,
+                    tracker_id: Some(tracker_id),
+                    destination: None,
+                },
+                flakeradar_test_support::FIXTURE_INSTANT,
+            )
+            .await
+            .expect("the Repo assignment stores");
+        }
+        let test = make_test_case(&project)
+            .name(name)
+            .classname("src/app.test.ts")
+            .file("src/app.test.ts")
+            .line(12)
+            .flakiness_score(0.6)
+            .confirmed_flake_count(1)
+            .create(&db)
+            .await;
+        let run = make_run(&project).commit_sha("aaa111").create(&db).await;
+        make_execution(&test, &run)
+            .status("failed")
+            .create(&db)
+            .await;
+        assert_eq!(location_url(&app, test.id).await, expected, "{repo}");
+    }
 }
 
 #[tokio::test]

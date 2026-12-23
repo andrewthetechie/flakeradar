@@ -240,6 +240,117 @@ async fn a_failing_forgejo_tracker_leaves_a_github_trackers_filing_and_health_al
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test checks GitLab failure isolation and Forgejo filing and health"
+)]
+async fn a_failing_gitlab_tracker_leaves_a_forgejo_trackers_filing_and_health_alone() {
+    let db = TestDb::new().await.expect("a test database");
+    let a_server = MockServer::start().await;
+    let b_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/acme%2Fa/issues"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "exploded"})))
+        .mount(&a_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/acme/b/labels"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([{"id": 1, "name": "flakeradar"}])),
+        )
+        .mount(&b_server)
+        .await;
+    let url = format!("{}/acme/b/issues/7", b_server.uri());
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/acme/b/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 7,
+            "state": "open",
+            "html_url": url,
+            "labels": [{"id": 1, "name": "flakeradar"}],
+        })))
+        .mount(&b_server)
+        .await;
+    let a = make_tracker()
+        .name("GitLab")
+        .kind("gitlab")
+        .address(&a_server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let b = make_tracker()
+        .name("Forgejo")
+        .kind("forgejo")
+        .is_default(false)
+        .address(&b_server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let a_test = flaky_test_in(&db, "acme/a").await;
+    let b_test = flaky_test_in(&db, "acme/b").await;
+    trackers::assign_repo(
+        db.connection(),
+        "acme/b",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(b.id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment stores");
+    let loaded: Vec<LoadedTracker> =
+        registry::load(db.connection(), &keys(), &Http::new().expect("http"))
+            .await
+            .expect("loads");
+    assert_eq!(loaded.len(), 2);
+    let settings = settings();
+    let report = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[a_test, b_test],
+        &settings,
+        &loaded,
+        &system_clock(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.linked, std::collections::BTreeSet::from([b_test]));
+    assert_eq!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, b_test)
+            .await
+            .url,
+        Some(url)
+    );
+    assert_eq!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, a_test)
+            .await
+            .number,
+        None
+    );
+    let a_row = trackers::tracker_row(db.connection(), a.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    let b_row = trackers::tracker_row(db.connection(), b.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(
+        a_row
+            .last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("500")),
+        "{:?}",
+        a_row.last_error
+    );
+    assert!(a_row.last_success_at.is_none());
+    assert!(b_row.last_success_at.is_some());
+    assert!(b_row.last_error.is_none());
+}
+
+#[tokio::test]
 async fn a_disabled_tracker_files_checks_and_notes_nothing_and_keeps_its_links() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;

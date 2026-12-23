@@ -1883,3 +1883,59 @@ async fn a_gitlab_link_by_key_reads_a_nested_destination_and_keeps_its_work_item
         "/api/v4/projects/group%2Fsub%2Fapp/issues/12"
     );
 }
+
+#[tokio::test]
+async fn a_gitlab_nested_repo_link_accepts_urls_and_strips_the_rest_suffix() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("nested")
+        .classname("tests.test_cart")
+        .create(&db)
+        .await;
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = trackers::update_tracker(
+        db.connection(),
+        tracker_id,
+        &trackers::TrackerPatch {
+            kind: Some(TrackerKind::GitLab),
+            address: Some("https://gitlab.example/api/v4".to_owned()),
+            ..trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let app = test_app(&db);
+    let by_url = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"url": "https://gitlab.example/group/sub/app/-/issues/12"}),
+    )
+    .await;
+    assert_eq!(by_url.status, StatusCode::OK, "{}", by_url.text());
+    assert_eq!(by_url.json()["issue"]["key"], json!("#12"));
+    assert_eq!(
+        by_url.json()["issue"]["url"],
+        json!("https://gitlab.example/group/sub/app/-/issues/12")
+    );
+    let work_item = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"url": "https://gitlab.example/group/sub/app/-/work_items/13"}),
+    )
+    .await;
+    assert_eq!(work_item.status, StatusCode::OK, "{}", work_item.text());
+    assert_eq!(work_item.json()["issue"]["key"], json!("#13"));
+    assert_eq!(
+        work_item.json()["issue"]["url"],
+        json!("https://gitlab.example/group/sub/app/-/issues/13")
+    );
+}

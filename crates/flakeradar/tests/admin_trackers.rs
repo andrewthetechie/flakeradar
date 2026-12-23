@@ -168,7 +168,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             "name",
         ),
         (
-            json!({"name": "Bad", "kind": "forgejo", "address": "https://github.com"}),
+            json!({"name": "Bad", "kind": "plugin", "address": "https://github.com"}),
             "kind",
         ),
         (

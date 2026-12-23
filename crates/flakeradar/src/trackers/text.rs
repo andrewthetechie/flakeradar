@@ -43,21 +43,27 @@ pub fn safe_line(line: &str) -> String {
     out
 }
 
-/// Neutralizes one plain-text line: controls become spaces, nothing else changes.
+/// Neutralizes one plain-text line: controls become spaces and mentions break.
 ///
-/// Titles are rendered as plain text and notify nobody, so they keep `@` and a
-/// leading `/` without a zero-width break.
+/// Titles are plain text on GitHub, but GitLab parses `@name` in titles and
+/// notifies, so `@` gets the break. A leading `/` stays without one, because a
+/// title starts with FlakeRadar's own prefix and GitLab reads no quick action
+/// there.
 #[must_use]
 pub fn plain_line(line: &str) -> String {
-    line.chars()
-        .map(|ch| {
-            if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
-                ' '
-            } else {
-                ch
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            value if value.is_control() => out.push(' '),
+            '@' => {
+                out.push('@');
+                out.push(BREAK);
             }
-        })
-        .collect()
+            value => out.push(value),
+        }
+    }
+    out
 }
 
 /// Escapes report text used inside a line of Markdown.
@@ -203,12 +209,13 @@ mod tests {
     }
 
     #[test]
-    fn plain_lines_keep_at_signs_without_a_break() {
+    fn plain_lines_break_mentions() {
         assert_eq!(
             plain_line("test_x[user@example.com]\n/close"),
-            "test_x[user@example.com] /close"
+            "test_x[user@\u{200b}example.com] /close"
         );
-        assert!(!plain_line("@pytest.fixture").contains('\u{200b}'));
+        assert!(plain_line("@pytest.fixture").contains("@\u{200b}pytest.fixture"));
+        assert_eq!(plain_line("a@b"), "a@\u{200b}b");
     }
 
     #[test]
