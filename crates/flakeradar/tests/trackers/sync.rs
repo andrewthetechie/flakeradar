@@ -651,6 +651,53 @@ async fn a_tiny_budget_still_checks_one_row_per_slice() {
 }
 
 #[tokio::test]
+async fn a_rate_limit_in_a_later_slice_ends_the_pass() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test_in(&db, "acme/app", "p1", "t1").await;
+    let second = flaky_test_in(&db, "acme/app", "p2", "t2").await;
+    stamp_link(&db, EntityKind::Test, first, stamp().number(11)).await;
+    stamp_link(&db, EntityKind::Test, second, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    mount_issue(
+        &server,
+        "acme/app",
+        11,
+        ResponseTemplate::new(200).set_body_json(json!({"state": "open"})),
+    )
+    .await;
+    mount_issue(
+        &server,
+        "acme/app",
+        12,
+        ResponseTemplate::new(429).insert_header("retry-after", "60"),
+    )
+    .await;
+    let monotonic: flakeradar_db::clock::SharedMonotonic =
+        Arc::new(ScriptedMonotonic::new([0.0, 20.0]));
+    let report = sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[("FLAKERADAR_SYNC_BUDGET_SECONDS", "20")]),
+        &api(&server),
+        &system_clock(),
+        &monotonic,
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/11", "/repos/acme/app/issues/12"],
+        "the second slice checks the second row"
+    );
+    assert_eq!(
+        report.stopped,
+        Some(github::BatchStop::RateLimited),
+        "a rate limit in the second slice ends the pass"
+    );
+    assert!(link_of(&db, EntityKind::Test, first).await.checked());
+    assert!(!link_of(&db, EntityKind::Test, second).await.checked());
+}
+
+#[tokio::test]
 async fn a_thousand_links_are_all_checked_in_one_hourly_pass() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;

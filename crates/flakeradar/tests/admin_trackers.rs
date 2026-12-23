@@ -76,6 +76,21 @@ async fn create_tracker(app: &AdminApp, body: Json) -> Json {
     reply.json()
 }
 
+async fn audit_detail(db: &TestDb, action: &str) -> Option<Json> {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT detail::text AS detail FROM audit_events WHERE action = $1 ORDER BY id DESC LIMIT 1",
+            [sea_orm::Value::from(action.to_owned())],
+        ))
+        .await
+        .expect("the audit row reads")
+        .expect("an audit row exists");
+    let detail: Option<String> = row.try_get("", "detail").expect("a detail");
+    detail.map(|text| serde_json::from_str(&text).expect("JSON detail"))
+}
+
 async fn audit_actions(db: &TestDb) -> Vec<String> {
     let rows = db
         .connection()
@@ -210,6 +225,11 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
     assert_eq!(path_changed.json()["has_credential"], json!(false));
     assert_eq!(path_changed.json()["credential_state"], json!("none"));
 
+    let detail = audit_detail(&db, "tracker.update")
+        .await
+        .expect("the update is audited");
+    assert_eq!(detail, json!({"credential_cleared": true}));
+
     let credential = send_json(
         &app,
         Method::PUT,
@@ -229,6 +249,51 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
     let opened =
         flakeradar::trackers::credential::open(&keys, id, &sealed).expect("the credential opens");
     assert_eq!(opened.expose(), "ghs_secret_token_two");
+
+    let second = create_tracker(
+        &app,
+        json!({"name": "Second", "kind": "github", "address": "https://github.com", "is_default": true}),
+    )
+    .await;
+    let second_id = second["id"].as_i64().expect("an id") as i32;
+    let first_after = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(first_after.json()["is_default"], json!(false));
+    let first_default = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"is_default": true})),
+    )
+    .await;
+    assert_eq!(
+        first_default.status,
+        StatusCode::OK,
+        "{}",
+        first_default.text()
+    );
+    assert_eq!(first_default.json()["is_default"], json!(true));
+    let second_after = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/trackers/{second_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(second_after.json()["is_default"], json!(false));
+    let deleted_second = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{second_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted_second.status, StatusCode::NO_CONTENT);
 
     let disabled = send_json(
         &app,
@@ -282,8 +347,8 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             .iter()
             .filter(|action| action.as_str() == "tracker.update")
             .count(),
-        2,
-        "one update per PATCH"
+        3,
+        "one update per successful PATCH"
     );
 }
 
@@ -486,6 +551,35 @@ async fn a_test_route_writes_health_and_never_an_audit_entry() {
     assert!(row.last_error.is_some());
     assert!(row.last_error_at.is_some());
 
+    let disabled = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/disable"),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK);
+    let tested_off = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(tested_off.status, StatusCode::CONFLICT);
+    assert!(
+        tested_off.text().contains("disabled"),
+        "{}",
+        tested_off.text()
+    );
+    send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/enable"),
+        None,
+    )
+    .await;
+
     let plain = create_tracker(
         &app,
         json!({"name": "Plain", "kind": "github", "address": failed_server.uri()}),
@@ -683,6 +777,29 @@ async fn only_an_admin_session_reaches_the_tracker_routes_and_denials_are_audite
         actions.iter().any(|action| action == "tracker.read"),
         "a denial is audited: {actions:?}"
     );
+    let writer_cookie = sign_in(&db, AccessLevel::Write, None).cookie;
+    let request = axum::http::Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/admin/trackers/99999")
+        .header("cookie", &writer_cookie)
+        .header("origin", "http://localhost:5173")
+        .header("host", "localhost:5173")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(json!({"name": "Nope"}).to_string()))
+        .expect("request");
+    let reply = send(&router, request).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    let denied = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*) AS value FROM audit_events WHERE action = 'tracker.update' AND outcome = 'denied'".to_owned(),
+        ))
+        .await
+        .expect("reads")
+        .expect("row");
+    let denied_count: i64 = denied.try_get("", "value").expect("count");
+    assert_eq!(denied_count, 1, "the non-admin PATCH denial is audited");
 }
 
 #[tokio::test]
