@@ -63,12 +63,13 @@ GitHub documents the environment and its branch and tag rules under
 [publishing-source]: https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site
 [environment-created]: https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site#creating-a-custom-github-actions-workflow-to-publish-your-site
 [environments]: https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments
+[unpublishing]: https://docs.github.com/en/pages/getting-started-with-github-pages/unpublishing-a-github-pages-site
 
 ## 2. Publish the first time, by hand
 
-The site merges to `main` after v0.5.0 was cut. V0.5.0 does not contain
-the site, so no tag build exists for it, and a dispatch run from `main`
-publishes it. Do this right after the merge and before any unreleased
+The site merges to `main` after v0.5.0 was cut. That release does not
+contain the site, so no tag build exists for it, and a dispatch run from
+`main` publishes it. Do this right after the merge and before any unreleased
 feature merges. Wait any longer and `main` drifts from the last release.
 The first published site would then show unreleased work.
 
@@ -127,10 +128,13 @@ the path is no longer `/flakeradar/`.
 
 ## 6. Take the site down
 
-1. Open **Settings** > **Pages**. Switch **Source** back to **Deploy from a
-   branch**, or remove the source. The site serves 404 from then on.
+1. Open **Settings** > **Pages**. Under **GitHub Pages**, next to the
+   **Your site is live at** message, open the **⋯** (kebab) menu and select
+   **Unpublish site**. The deployment is removed and the site serves 404 from
+   then on. (The steps GitHub documents:
+   [Unpublishing a GitHub Pages site][unpublishing].)
    `pages.yml` runs still build, but the deploy step fails. That is expected
-   while Pages is off. Re-enable **GitHub Actions** as the source and the
-   next tag or dispatch restores the latest build.
+   while the site is unpublished. A successful run publishes again: trigger
+   the workflow from the tag or branch the site should show.
 2. To stop building entirely, delete `.github/workflows/pages.yml` in a PR.
    The CI job in `ci.yml` keeps checking the site, so it stays mergeable.

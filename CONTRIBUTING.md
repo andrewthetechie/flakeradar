@@ -84,11 +84,15 @@ scripts/docs-site.sh preview   # serve it at http://127.0.0.1:8410/flakeradar/
 scripts/docs-site.sh test      # unit tests for the generators and checks
 ```
 
-The build needs `uv` (it creates `site/.venv` from the committed `uv.lock`)
-and writes only under `target/`. Publishing runs from release tags; see
-[docs/publishing-the-site.md](docs/publishing-the-site.md). The `Documentation
-site` CI job builds and checks a PR the same way; Sphinx runs with warnings as
-errors, so a broken link or anchor fails it.
+The build needs `uv` (it creates the untracked `site/.venv` from the
+committed `uv.lock`) and writes under `target/`. The site reaches `docs/`
+through symlinks (`site/docs`, `site/glossary.md`, and the generated-page
+links); on Windows, turn on Developer Mode and `git config core.symlinks
+true`, or build in WSL. Publishing runs from release tags; see
+[docs/publishing-the-site.md](docs/publishing-the-site.md). The
+`Documentation site` CI job builds and checks a PR that touches the site's
+inputs the same way; Sphinx runs with warnings as errors, so a broken link
+or anchor fails it.
 
 ### Rust coverage
 
