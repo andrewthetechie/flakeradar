@@ -8,6 +8,7 @@
     reason = "a stub, fixture or assertion failure is the test failing loudly"
 )]
 
+mod forgejo;
 mod github;
 
 use std::sync::Arc;
@@ -34,16 +35,19 @@ use crate::support::{TOKEN, fixed_settings, gh_settings, unstopped};
 pub(super) enum Kind {
     /// GitHub.
     GitHub,
+    /// Forgejo.
+    Forgejo,
 }
 
 impl Kind {
     /// Every kind with a stub in this build.
-    pub(super) const ALL: &'static [Kind] = &[Kind::GitHub];
+    pub(super) const ALL: &'static [Kind] = &[Kind::GitHub, Kind::Forgejo];
 
     /// The shared Tracker kind.
     pub(super) fn tracker_kind(self) -> TrackerKind {
         match self {
             Self::GitHub => TrackerKind::GitHub,
+            Self::Forgejo => TrackerKind::Forgejo,
         }
     }
 
@@ -51,6 +55,7 @@ impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::GitHub => "GitHub",
+            Self::Forgejo => "Forgejo",
         }
     }
 }
@@ -111,6 +116,9 @@ impl Stub {
     pub(super) async fn mount_create_ok(&self, destination: &str, issue_id: i32, url: &str) {
         match self.kind {
             Kind::GitHub => github::mount_create_ok(&self.server, destination, issue_id, url).await,
+            Kind::Forgejo => {
+                forgejo::mount_create_ok(&self.server, destination, issue_id, url).await;
+            }
         }
     }
 
@@ -125,6 +133,9 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_create_fails(&self.server, destination, status, headers).await;
             }
+            Kind::Forgejo => {
+                forgejo::mount_create_fails(&self.server, destination, status, headers).await;
+            }
         }
     }
 
@@ -134,6 +145,9 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_comment_ok(&self.server, destination, issue_id).await;
             }
+            Kind::Forgejo => {
+                forgejo::mount_comment_ok(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -141,6 +155,9 @@ impl Stub {
     pub(super) async fn mount_close_ok(&self, destination: &str, issue_id: &str) {
         match self.kind {
             Kind::GitHub => github::mount_close_ok(&self.server, destination, issue_id).await,
+            Kind::Forgejo => {
+                forgejo::mount_close_ok(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -148,6 +165,9 @@ impl Stub {
     pub(super) async fn mount_reopen_ok(&self, destination: &str, issue_id: &str) {
         match self.kind {
             Kind::GitHub => github::mount_reopen_ok(&self.server, destination, issue_id).await,
+            Kind::Forgejo => {
+                forgejo::mount_reopen_ok(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -163,6 +183,9 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_issue(&self.server, destination, issue_id, model, url).await;
             }
+            Kind::Forgejo => {
+                forgejo::mount_issue(&self.server, destination, issue_id, model, url).await;
+            }
         }
     }
 
@@ -172,6 +195,9 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_issue_moved_unreadable(&self.server, destination, issue_id).await;
             }
+            Kind::Forgejo => {
+                forgejo::mount_issue_moved_unreadable(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -179,6 +205,9 @@ impl Stub {
     pub(super) async fn mount_issue_missing(&self, destination: &str, issue_id: &str) {
         match self.kind {
             Kind::GitHub => github::mount_issue_missing(&self.server, destination, issue_id).await,
+            Kind::Forgejo => {
+                forgejo::mount_issue_missing(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -195,6 +224,10 @@ impl Stub {
                 github::mount_issue_fails(&self.server, destination, issue_id, status, headers)
                     .await;
             }
+            Kind::Forgejo => {
+                forgejo::mount_issue_fails(&self.server, destination, issue_id, status, headers)
+                    .await;
+            }
         }
     }
 
@@ -204,6 +237,9 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_destination(&self.server, destination, readable).await;
             }
+            Kind::Forgejo => {
+                forgejo::mount_destination(&self.server, destination, readable).await;
+            }
         }
     }
 
@@ -211,6 +247,7 @@ impl Stub {
     pub(super) async fn mount_connection_ok(&self, login: &str) {
         match self.kind {
             Kind::GitHub => github::mount_connection_ok(&self.server, login).await,
+            Kind::Forgejo => forgejo::mount_connection_ok(&self.server, login).await,
         }
     }
 
@@ -218,6 +255,7 @@ impl Stub {
     pub(super) async fn mount_connection_fails(&self, status: u16) {
         match self.kind {
             Kind::GitHub => github::mount_connection_fails(&self.server, status).await,
+            Kind::Forgejo => forgejo::mount_connection_fails(&self.server, status).await,
         }
     }
 
@@ -233,6 +271,7 @@ impl Stub {
     pub(super) fn created_parts(&self, request: &Request) -> (String, String, String) {
         match self.kind {
             Kind::GitHub => github::created_parts(request),
+            Kind::Forgejo => forgejo::created_parts(request),
         }
     }
 
@@ -240,6 +279,7 @@ impl Stub {
     pub(super) fn note_body(&self, request: &Request) -> String {
         match self.kind {
             Kind::GitHub => github::note_body(request),
+            Kind::Forgejo => forgejo::note_body(request),
         }
     }
 
@@ -247,6 +287,7 @@ impl Stub {
     pub(super) fn credential_ok(&self, request: &Request, token: &str) -> bool {
         match self.kind {
             Kind::GitHub => github::credential_ok(request, token),
+            Kind::Forgejo => forgejo::credential_ok(request, token),
         }
     }
 
@@ -254,6 +295,7 @@ impl Stub {
     pub(super) fn request_kind(&self, request: &Request) -> RequestKind {
         match self.kind {
             Kind::GitHub => github::request_kind(request),
+            Kind::Forgejo => forgejo::request_kind(request),
         }
     }
 
@@ -520,9 +562,12 @@ async fn filing_a_flaky_test_stores_the_link_for_every_kind() {
             "{kind:?}"
         );
         let requests = stub.requests().await;
-        assert_eq!(requests.len(), 1, "{kind:?}: one create request");
-        let request = &requests[0];
-        assert_eq!(stub.request_kind(request), RequestKind::Create, "{kind:?}");
+        let creates: Vec<&Request> = requests
+            .iter()
+            .filter(|request| stub.request_kind(request) == RequestKind::Create)
+            .collect();
+        assert_eq!(creates.len(), 1, "{kind:?}: one create request");
+        let request = creates[0];
         assert!(
             stub.credential_ok(request, TOKEN),
             "{kind:?}: the request carries the Tracker credential"
@@ -576,8 +621,12 @@ async fn filing_a_flaky_job_stores_the_link_for_every_kind() {
             "{kind:?}"
         );
         let requests = stub.requests().await;
-        assert_eq!(requests.len(), 1, "{kind:?}");
-        let (title, body, _) = stub.created_parts(&requests[0]);
+        let creates: Vec<&Request> = requests
+            .iter()
+            .filter(|request| stub.request_kind(request) == RequestKind::Create)
+            .collect();
+        assert_eq!(creates.len(), 1, "{kind:?}");
+        let (title, body, _) = stub.created_parts(creates[0]);
         assert!(
             title.contains("Flaky CI job: .github/workflows/ci.yml / unit"),
             "{kind:?}: {title}"
@@ -1063,7 +1112,11 @@ async fn credential_checks_answer_for_every_kind() {
             .check_connection()
             .await
             .expect("the connection check passes");
-        assert!(detail.contains("octocat"), "{kind:?}: {detail}");
+        if kind == Kind::Forgejo {
+            assert_eq!(detail, "Connected", "{kind:?}: {detail}");
+        } else {
+            assert!(detail.contains("octocat"), "{kind:?}: {detail}");
+        }
 
         let bad = Stub::start(kind).await;
         bad.mount_connection_fails(401).await;
@@ -1134,7 +1187,11 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
         file(&db, EntityKind::Test, &[test.id]).await;
 
         let requests = stub.requests().await;
-        let (title, body, _) = stub.created_parts(&requests[0]);
+        let create = requests
+            .iter()
+            .find(|request| stub.request_kind(request) == RequestKind::Create)
+            .expect("a create request");
+        let (title, body, _) = stub.created_parts(create);
         assert_harmless(kind, "title", &title);
         assert_harmless(kind, "body", &body);
         assert!(
