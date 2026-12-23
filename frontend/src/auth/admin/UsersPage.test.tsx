@@ -176,7 +176,7 @@ describe("UsersPage", () => {
           linked = true;
           return Promise.resolve(
             jsonResponse(200, {
-              url: `http://localhost:8000/login?link=secret-${links}`,
+              url: `http://localhost:8000/login#link=secret-${links}`,
               expires_at: "2026-07-29T12:00:00Z",
             }),
           );
@@ -211,13 +211,13 @@ describe("UsersPage", () => {
     expect(calls).not.toContain("POST /api/admin/users/2/link");
     await user.click(within(confirm).getByRole("button", { name: "Create link" }));
     const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
-    expect(dialog).toHaveTextContent("http://localhost:8000/login?link=secret-1");
+    expect(dialog).toHaveTextContent("http://localhost:8000/login#link=secret-1");
     expect(dialog).toHaveTextContent(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
     expect(dialog).toHaveTextContent("replaces the provider identity of carol");
     expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.queryByText("http://localhost:8000/login?link=secret-1")).toBeNull();
+    expect(screen.queryByText("http://localhost:8000/login#link=secret-1")).toBeNull();
     const replace = screen.getByRole("button", { name: "Replace link" });
     expect(replace).toHaveFocus();
 
@@ -225,7 +225,7 @@ describe("UsersPage", () => {
     const replaceConfirm = await screen.findByRole("dialog", { name: "Replace link for carol" });
     await user.click(within(replaceConfirm).getByRole("button", { name: "Create link" }));
     const second = await screen.findByRole("dialog", { name: "Single-use link for carol" });
-    expect(second).toHaveTextContent("http://localhost:8000/login?link=secret-2");
+    expect(second).toHaveTextContent("http://localhost:8000/login#link=secret-2");
     expect(second).toHaveTextContent("This link replaces the previous link.");
     await user.click(within(second).getByRole("button", { name: "Done" }));
 
@@ -325,7 +325,7 @@ describe("UsersPage", () => {
           linkPosts++;
           return Promise.resolve(
             jsonResponse(200, {
-              url: "http://localhost:8000/login?link=local-1",
+              url: "http://localhost:8000/login#link=local-1",
               expires_at: "2026-07-29T12:00:00Z",
             }),
           );
@@ -345,7 +345,7 @@ describe("UsersPage", () => {
     expect(linkPosts).toBe(0);
     await user.click(within(dialog).getByRole("button", { name: "Create link" }));
     const linkDialog = await screen.findByRole("dialog", { name: "Single-use link for bob" });
-    expect(linkDialog).toHaveTextContent("http://localhost:8000/login?link=local-1");
+    expect(linkDialog).toHaveTextContent("http://localhost:8000/login#link=local-1");
     expect(linkPosts).toBe(1);
   });
 
@@ -851,7 +851,7 @@ describe("UsersPage", () => {
           listed = false;
           return Promise.resolve(
             jsonResponse(200, {
-              url: "http://localhost:8000/login?link=gone-1",
+              url: "http://localhost:8000/login#link=gone-1",
               expires_at: "2026-07-29T12:00:00Z",
             }),
           );

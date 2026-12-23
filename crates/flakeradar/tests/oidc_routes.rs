@@ -998,11 +998,12 @@ async fn admin_creates_a_federated_user_and_manages_its_link() {
     let first_url = Url::parse(first["url"].as_str().expect("a URL")).expect("URL parses");
     assert_eq!(first_url.origin().ascii_serialization(), ORIGIN);
     assert_eq!(first_url.path(), "/login");
+    assert!(first_url.query().is_none(), "{}", first_url);
     let first_secret = first_url
-        .query_pairs()
-        .find(|(key, _)| key == "link")
-        .map(|(_, value)| value.into_owned())
-        .expect("a link secret");
+        .fragment()
+        .and_then(|fragment| fragment.strip_prefix("link="))
+        .map(str::to_owned)
+        .expect("a link secret in the fragment");
     assert!(first["expires_at"].is_string());
     let preview = call(
         &app,
@@ -1019,11 +1020,12 @@ async fn admin_creates_a_federated_user_and_manages_its_link() {
     let second = call(&app, Method::POST, &link_uri, &admin_headers, None).await;
     assert_eq!(second.status, StatusCode::OK, "{}", second.text());
     let second_url = Url::parse(second.json()["url"].as_str().expect("a URL")).expect("URL");
+    assert!(second_url.query().is_none(), "{}", second_url);
     let second_secret = second_url
-        .query_pairs()
-        .find(|(key, _)| key == "link")
-        .map(|(_, value)| value.into_owned())
-        .expect("a link secret");
+        .fragment()
+        .and_then(|fragment| fragment.strip_prefix("link="))
+        .map(str::to_owned)
+        .expect("a link secret in the fragment");
     assert_ne!(first_secret, second_secret);
     let stale = call(
         &app,

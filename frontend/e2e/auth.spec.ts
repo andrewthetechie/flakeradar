@@ -1517,7 +1517,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
         body: "<html><body><h1>Identity provider</h1></body></html>",
       }),
     );
-    await page.goto("/login?link=super-secret-link-token");
+    await page.goto("/login#link=super-secret-link-token");
     await expect(page).toHaveURL(/\/login$/);
     const pageState = await page.evaluate(() => ({
       href: window.location.href,
@@ -1633,7 +1633,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
           links++;
           linked = true;
           return {
-            url: `http://127.0.0.1:4173/login?link=secret-${links}`,
+            url: `http://127.0.0.1:4173/login#link=secret-${links}`,
             expires_at: "2026-07-29T12:00:00Z",
           };
         },
@@ -1661,7 +1661,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await expect(confirm).toContainText("replaces the provider identity of carol");
     await confirm.getByRole("button", { name: "Create link" }).click();
     const dialog = page.getByRole("dialog", { name: "Single-use link for carol" });
-    const firstUrl = "http://127.0.0.1:4173/login?link=secret-1";
+    const firstUrl = "http://127.0.0.1:4173/login#link=secret-1";
     await expect(dialog).toContainText(firstUrl);
     await expect(dialog).toContainText("replaces the provider identity of carol");
     await expect(dialog).toContainText(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
@@ -1742,7 +1742,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
           linkPosts++;
         },
         body: {
-          url: "http://127.0.0.1:4173/login?link=local-root-1",
+          url: "http://127.0.0.1:4173/login#link=local-root-1",
           expires_at: "2026-07-29T12:00:00Z",
         },
       },
@@ -1760,7 +1760,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await shot(page, "19-local-link-warning");
     await dialog.getByRole("button", { name: "Create link" }).click();
     const linkDialog = page.getByRole("dialog", { name: "Single-use link for root" });
-    await expect(linkDialog).toContainText("http://127.0.0.1:4173/login?link=local-root-1");
+    await expect(linkDialog).toContainText("http://127.0.0.1:4173/login#link=local-root-1");
     expect(linkPosts).toBe(1);
     mocks.assertNoUnmocked();
   });

@@ -133,7 +133,7 @@ The policy of the web UI allows scripts, styles, fonts, and connections from thi
 
 A CI job URL is kept and served only when it is an absolute `http` or `https` URL.
 
-The link URL carries the secret in its query string, which the login page removes after it reads it. It never reaches a query string to the API or the provider, the request log, the `Referer` header or the Audit log.
+The link URL carries the secret in its fragment (`#link=<secret>`). A browser does not send the fragment to the server. The login page reads it and clears it from the address bar. The secret never reaches a query string to the API or the provider, the request log, the `Referer` header or the Audit log. The browser history of the first visit can still hold it.
 
 ## Audit log entries
 

@@ -8,7 +8,7 @@
 // /login with the current path and query as the return target, and login sends
 // them back to exactly that page. The hook lives in auth/api.ts; only the
 // return-target rule lives here.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import App from "../App";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me } from "./api";
@@ -28,6 +28,7 @@ import {
   isAuthPage,
   loginUrlFor,
   navigate,
+  removeLinkFromFragment,
   returnTargetFrom,
   useLocation,
 } from "./routes";
@@ -70,6 +71,13 @@ export default function Root() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // A signed-in visitor who opens a link still loses the secret from the address.
+  useLayoutEffect(() => {
+    if (state !== null && (state.setup_required || state.user !== null)) {
+      removeLinkFromFragment();
+    }
+  }, [state]);
 
   const signOut = useCallback(async () => {
     const federated = state?.user?.login_method === "federated";
