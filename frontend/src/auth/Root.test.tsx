@@ -185,6 +185,20 @@ describe("the shell", () => {
     await wait(() => expect(window.location.hash).toBe(""));
   });
 
+  it("a link pasted into an open tab reloads for a link fragment only", async () => {
+    at("/login");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
+    const reload = vi.fn();
+    vi.stubGlobal("location", { hash: "#other=1", reload });
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(reload).not.toHaveBeenCalled();
+    vi.stubGlobal("location", { hash: "#link=abc", reload });
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
   it("an explicit /login?next= keeps its own target", async () => {
     at("/login?next=%2F%3Frepo%3Dx");
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);

@@ -321,9 +321,7 @@ pub(crate) async fn callback(
         Limit::Address(client.ip.as_deref()),
         now,
     ) {
-        let mut response = too_many(throttled);
-        append_cookie(&mut response, &binding_cookie(&state, "", 0));
-        return Ok(response);
+        return Ok(too_many(throttled));
     }
     let Some(provider) = state.oidc().cloned() else {
         return Ok(login_error(&state, "provider_disabled"));
@@ -345,11 +343,11 @@ pub(crate) async fn callback(
     }
     let (Some(code), Some(state_value)) = (query.code.as_deref(), query.state.as_deref()) else {
         audit_refusal(&state, &client, "invalid_request").await;
-        return Ok(login_error(&state, "invalid_request"));
+        return Ok(error_redirect(&state, "invalid_request", false));
     };
     let Some(browser_secret) = binding_secret(&state, &headers) else {
         audit_refusal(&state, &client, "login_expired").await;
-        return Ok(login_error(&state, "login_expired"));
+        return Ok(error_redirect(&state, "login_expired", false));
     };
     let Some(claimed) = oidc_login::claim(
         state.pool(),
@@ -360,7 +358,7 @@ pub(crate) async fn callback(
     .await?
     else {
         audit_refusal(&state, &client, "login_expired").await;
-        return Ok(login_error(&state, "login_expired"));
+        return Ok(error_redirect(&state, "login_expired", false));
     };
     let identity = match provider
         .finish(

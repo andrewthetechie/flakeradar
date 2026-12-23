@@ -12,6 +12,7 @@ use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_core::group_mapping::MappingRule;
 use flakeradar_db::auth::{AuthError, UserPatch};
 use flakeradar_db::group_mapping::{list_rules, preview_rules, replace_rules};
+use flakeradar_db::link;
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
 use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 
@@ -434,6 +435,127 @@ async fn a_save_previews_and_applies_access_for_each_change_class() {
             .await,
             1,
             "{label} writes one user.update"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test sets up three Users, installs the audit trigger and checks the save"
+)]
+async fn a_save_cancels_all_lost_links_in_one_delete_statement() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let _admin = insert_user(
+        &db,
+        "admin",
+        true,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    let first = insert_user(
+        &db,
+        "first",
+        false,
+        "write",
+        false,
+        &["acme/x"],
+        false,
+        Identity::Known(&["gone"]),
+    )
+    .await;
+    let second = insert_user(
+        &db,
+        "second",
+        false,
+        "write",
+        false,
+        &["acme/x"],
+        false,
+        Identity::Known(&["gone"]),
+    )
+    .await;
+    let _no_link = insert_user(
+        &db,
+        "no-link",
+        false,
+        "write",
+        false,
+        &["acme/x"],
+        false,
+        Identity::Known(&["gone"]),
+    )
+    .await;
+    for (user_id, secret) in [(first, "first-link"), (second, "second-link")] {
+        link::create(db.connection(), user_id, secret, &Caller::cli(), None, now)
+            .await
+            .expect("a link");
+    }
+    db.connection()
+        .execute_unprepared(
+            "CREATE TABLE link_delete_audit (id SERIAL); \
+             CREATE FUNCTION audit_link_delete() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+               BEGIN INSERT INTO link_delete_audit DEFAULT VALUES; RETURN NULL; END $$; \
+             CREATE TRIGGER audit_link_delete AFTER DELETE ON user_login_links \
+               FOR EACH STATEMENT EXECUTE FUNCTION audit_link_delete();",
+        )
+        .await
+        .expect("the link delete audit installs");
+
+    let rules = [rule("team", AccessLevel::Read, true, &[])];
+    let preview = preview_rules(db.connection(), &rules, None)
+        .await
+        .expect("preview");
+    assert_eq!(preview.lose, 3, "all three Users lose access");
+    let saved = replace_rules(
+        db.connection(),
+        &rules,
+        &preview,
+        &[],
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("save");
+    assert_eq!(saved.lose, 3);
+    assert_eq!(
+        count(&db, "link_delete_audit").await,
+        1,
+        "one DELETE statement clears every lost link"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'link.cancel' \
+               AND detail->>'reason' = 'group_mapping.update'"
+        )
+        .await,
+        2,
+        "one link.cancel entry for each User whose link existed"
+    );
+    for (user_id, secret) in [(first, "first-link"), (second, "second-link")] {
+        assert!(
+            link::preview(db.connection(), secret, now)
+                .await
+                .expect("preview")
+                .is_none()
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "audit_events WHERE action = 'link.cancel' AND target = '{user_id}' \
+                     AND detail->>'reason' = 'group_mapping.update'"
+                )
+            )
+            .await,
+            1
         );
     }
 }

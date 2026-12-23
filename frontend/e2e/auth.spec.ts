@@ -1554,6 +1554,35 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     mocks.assertNoUnmocked();
   });
 
+  test("a link pasted into an open login tab reloads into the link page and clears the address bar", async ({
+    page,
+    apiFailures,
+  }) => {
+    const linkBodies: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/auth\/state$/, body: signedOut },
+      {
+        match: /^\/api\/auth\/link$/,
+        method: "POST",
+        onCall: (req) => linkBodies.push(req.postDataJSON()),
+        body: { username: "carol" },
+      },
+    ]);
+    await page.goto("/login");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await expect(page.getByLabel("Username")).toBeVisible();
+    await page.evaluate(() => {
+      setTimeout(() => {
+        window.location.hash = "#link=pasted-secret";
+      }, 0);
+    });
+    const named = page.getByText(/This link connects the User/);
+    await expect(named).toContainText("carol");
+    await expect(page).toHaveURL(/\/login$/);
+    expect(linkBodies).toEqual([{ token: "pasted-secret" }]);
+    mocks.assertNoUnmocked();
+  });
+
   test("a refused provider login names the reason and who can fix it; an unknown code stays general", async ({
     page,
     apiFailures,

@@ -283,17 +283,15 @@ pub async fn replace_rules(
             )
             .await?;
             let _ = oauth::end_grants_for(&transaction, &lost, now).await?;
-            for user_id in &lost {
-                let _ = link::cancel_unused(
-                    &transaction,
-                    *user_id,
-                    actor,
-                    ip,
-                    now,
-                    Some("group_mapping.update"),
-                )
-                .await?;
-            }
+            let _ = link::cancel_unused_many(
+                &transaction,
+                &lost,
+                actor,
+                ip,
+                now,
+                Some("group_mapping.update"),
+            )
+            .await?;
         }
         record_access_updates(&transaction, &audits, actor, ip, now).await?;
     }

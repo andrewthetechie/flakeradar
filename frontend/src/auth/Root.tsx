@@ -27,6 +27,7 @@ import { UserMenu } from "./UserMenu";
 import {
   currentReturnTarget,
   isAuthPage,
+  linkTokenFromHash,
   loginUrlFor,
   navigate,
   removeLinkFromFragment,
@@ -72,6 +73,15 @@ export default function Root() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // A link pasted into an open tab changes only the fragment, which loads nothing.
+  useEffect(() => {
+    const reloadForLink = () => {
+      if (linkTokenFromHash(window.location.hash) !== null) window.location.reload();
+    };
+    window.addEventListener("hashchange", reloadForLink);
+    return () => window.removeEventListener("hashchange", reloadForLink);
+  }, []);
 
   // A signed-in visitor who opens a link still loses the secret from the address.
   useLayoutEffect(() => {

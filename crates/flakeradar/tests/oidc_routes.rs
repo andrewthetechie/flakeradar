@@ -711,9 +711,65 @@ async fn a_state_is_used_once_expires_and_needs_the_bound_browser() {
         Some("/login?provider_error=invalid_request")
     );
     assert!(
-        set_cookies(&missing)
+        !set_cookies(&missing)
             .iter()
-            .any(|value| value.starts_with("flakeradar_oidc=;") && value.contains("Max-Age=0"))
+            .any(|value| value.starts_with("flakeradar_oidc=")),
+        "an invalid request keeps a running login cookie"
+    );
+}
+
+#[tokio::test]
+async fn unrelated_callbacks_keep_a_running_login_cookie() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let headers = [
+        ("host", "localhost:8000"),
+        ("cookie", started.binding.as_str()),
+    ];
+    for uri in [
+        "/api/auth/oidc/callback",
+        "/api/auth/oidc/callback?code=x&state=wrong",
+    ] {
+        let reply = call(&app, Method::GET, uri, &headers, None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::SEE_OTHER,
+            "{uri}: {}",
+            reply.text()
+        );
+        assert!(
+            !set_cookies(&reply)
+                .iter()
+                .any(|value| value.starts_with("flakeradar_oidc=")),
+            "the running login cookie stays: {uri}"
+        );
+    }
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER, "{}", signed.text());
+    assert_eq!(signed.header("location").as_deref(), Some("/"));
+    assert!(
+        set_cookies(&signed)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session=")),
+        "the login still finishes"
     );
 }
 

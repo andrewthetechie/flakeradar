@@ -16,7 +16,7 @@ use sea_orm::{
 use crate::audit::{self, AuditRecord};
 use crate::auth::{AuthError, hash_secret};
 use crate::error::DbError;
-use crate::sql::{get, one, optional_timestamp, timestamp};
+use crate::sql::{bigint_array, get, one, optional_timestamp, timestamp};
 
 /// How long a link stays usable.
 pub const LINK_DAYS: i64 = 7;
@@ -196,6 +196,56 @@ pub(crate) async fn cancel_unused(
     )
     .await?;
     Ok(true)
+}
+
+/// Cancels unused links of several Users in one delete statement.
+///
+/// The caller must hold each User's row lock first: User rows lock before link
+/// rows. Records one `link.cancel` Audit entry for each User whose unused link
+/// existed. `reason` names the account change that cancelled the links; `None`
+/// is an admin's direct cancellation.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the delete or an Audit insert fails.
+pub(crate) async fn cancel_unused_many(
+    db: &impl ConnectionTrait,
+    user_ids: &[i64],
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+    reason: Option<&str>,
+) -> Result<usize, DbError> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM user_login_links \
+              WHERE user_id = ANY($1::bigint[]) AND used_at IS NULL RETURNING user_id",
+            vec![bigint_array(user_ids)],
+        ))
+        .await?;
+    let mut canceled = Vec::with_capacity(rows.len());
+    for row in &rows {
+        canceled.push(get::<i64>(row, "user_id")?);
+    }
+    canceled.sort_unstable();
+    for user_id in &canceled {
+        audit::record(
+            db,
+            AuditRecord {
+                caller: actor,
+                ip,
+                action: "link.cancel",
+                repo: None,
+                target: Some(&user_id.to_string()),
+                outcome: AuditOutcome::Ok,
+                detail: reason.map(|reason| serde_json::json!({ "reason": reason })),
+                at: now,
+            },
+        )
+        .await?;
+    }
+    Ok(canceled.len())
 }
 
 /// Cancels a User's unused link, auditing `link.cancel`.
