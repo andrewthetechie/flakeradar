@@ -1,3 +1,7 @@
+---
+orphan: true
+---
+
 # Publishing the documentation site
 
 The site at https://andrewthetechie.github.io/flakeradar/ publishes from the
