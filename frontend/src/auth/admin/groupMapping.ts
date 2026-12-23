@@ -28,8 +28,6 @@ export function ruleProblem(rule: GroupMappingRule): string | null {
       : "An admin rule always has all Repos and no Repo list.";
   }
   if (rule.all_repos && rule.repos.length > 0) return "Choose all Repos or a Repo list, not both.";
-  if (!rule.all_repos && rule.repos.length === 0)
-    return "Choose all Repos or add at least one Repo.";
   return null;
 }
 

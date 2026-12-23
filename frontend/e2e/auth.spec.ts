@@ -1963,6 +1963,52 @@ test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
     mocks.assertNoUnmocked();
   });
 
+  test("an admin can make a rule with Sign-in only, no Repos", async ({ page, apiFailures }) => {
+    const previewBodies: unknown[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/auth\/state$/, body: { ...defaultAuthState, provider } },
+      {
+        match: /^\/api\/admin\/group-mappings$/,
+        method: "GET",
+        body: { rules: [] },
+      },
+      {
+        match: /^\/api\/admin\/group-mappings\/preview$/,
+        method: "POST",
+        onCall: (req) => previewBodies.push(req.postDataJSON()),
+        body: {
+          gain: 0,
+          lose: 0,
+          change: 0,
+          unknown_groups: 0,
+          admins_local: 1,
+          admins_after: 1,
+          admins_unknown_groups: 0,
+          actor_loses_access: false,
+        },
+      },
+    ]);
+    await page.goto("/admin/group-mappings");
+    await page.getByRole("button", { name: "Add rule" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add rule" });
+    await dialog.getByLabel("Group").fill("team-only");
+    await expect(dialog.getByRole("button", { name: "Save rule" })).toBeDisabled();
+    await dialog.getByLabel("Sign-in only, no Repos").check();
+    await expect(dialog.getByRole("button", { name: "Save rule" })).toBeEnabled();
+    await dialog.getByRole("button", { name: "Save rule" }).click();
+    const row = page.getByRole("row").filter({ hasText: "team-only" });
+    await expect(row).toContainText("Sign-in only, no Repos");
+    expect(previewBodies.at(-1)).toEqual({
+      rules: [{ group: "team-only", access_level: "read", all_repos: false, repos: [] }],
+    });
+    await row.getByRole("button", { name: "Edit rule for team-only" }).click();
+    const edit = page.getByRole("dialog", { name: "Edit rule for team-only" });
+    await expect(edit.getByLabel("Sign-in only, no Repos")).toBeChecked();
+    await shot(page, "27-group-mapping-signin-only");
+    await edit.getByRole("button", { name: "Cancel" }).click();
+    mocks.assertNoUnmocked();
+  });
+
   test("the page stays inside a phone-width viewport", async ({ page, apiFailures }) => {
     const mocks = mockApi(page, apiFailures, [
       { match: /^\/api\/auth\/state$/, body: { ...defaultAuthState, provider } },

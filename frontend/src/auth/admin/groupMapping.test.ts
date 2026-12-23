@@ -56,6 +56,7 @@ describe("ruleProblem and rulesAreValid", () => {
     expect(ruleProblem(rule())).toBeNull();
     expect(ruleProblem(rule({ access_level: "admin" }))).toBeNull();
     expect(ruleProblem(rule({ all_repos: false, repos: ["acme/web"] }))).toBeNull();
+    expect(ruleProblem(rule({ all_repos: false, repos: [] }))).toBeNull();
     expect(rulesAreValid([rule(), rule({ group: "team-b", access_level: "write" })])).toBe(true);
     expect(rulesAreValid([])).toBe(true);
   });
@@ -70,9 +71,6 @@ describe("ruleProblem and rulesAreValid", () => {
     );
     expect(ruleProblem(rule({ all_repos: true, repos: ["acme/web"] }))).toBe(
       "Choose all Repos or a Repo list, not both.",
-    );
-    expect(ruleProblem(rule({ all_repos: false, repos: [] }))).toBe(
-      "Choose all Repos or add at least one Repo.",
     );
     expect(rulesAreValid([rule({ group: " " })])).toBe(false);
     expect(rulesAreValid([rule(), rule()])).toBe(false);

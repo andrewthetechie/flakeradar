@@ -240,7 +240,13 @@ export function GroupMappingsPage() {
                           <AccessPill level={rule.access_level} />
                         </td>
                         <td className="max-w-72 px-4 py-1.5">
-                          {scopeSentence(rule.all_repos, rule.repos)}
+                          {rule.all_repos ? (
+                            scopeSentence(true, [])
+                          ) : rule.repos.length === 0 ? (
+                            <span className="text-muted">Sign-in only, no Repos</span>
+                          ) : (
+                            scopeSentence(false, rule.repos)
+                          )}
                         </td>
                         <td className="px-4 py-1.5">
                           <div className="flex flex-wrap justify-end gap-1">
@@ -393,19 +399,24 @@ function RuleDialog({
   const [accessLevel, setAccessLevel] = useState<AccessLevel>(rule?.access_level ?? "read");
   const [allRepos, setAllRepos] = useState(rule?.all_repos ?? false);
   const [repos, setRepos] = useState<string[]>(rule?.repos ?? []);
+  const [signInOnly, setSignInOnly] = useState(
+    rule !== null && rule.access_level !== "admin" && !rule.all_repos && rule.repos.length === 0,
+  );
   const problem = groupProblem(group, otherGroups);
   const admin = accessLevel === "admin";
   const effectiveAll = admin ? true : allRepos;
-  const scopeReady = admin || effectiveAll || repos.length > 0;
+  const scopeReady = admin || effectiveAll || repos.length > 0 || signInOnly;
   const ready = problem === null && scopeReady;
 
   const changeLevel = (next: AccessLevel) => {
     if (next === "admin") {
       setAllRepos(true);
       setRepos([]);
+      setSignInOnly(false);
     } else if (accessLevel === "admin") {
       setAllRepos(false);
       setRepos([]);
+      setSignInOnly(false);
     }
     setAccessLevel(next);
   };
@@ -455,13 +466,35 @@ function RuleDialog({
             <legend className="mb-1 text-xs text-text-2">Scope</legend>
             <ScopeEditor
               scope={repos}
-              onChange={setRepos}
+              onChange={(next) => {
+                setRepos(next);
+                if (next.length > 0) setSignInOnly(false);
+              }}
               allRepos={effectiveAll}
-              onAllReposChange={setAllRepos}
+              onAllReposChange={(all) => {
+                setAllRepos(all);
+                if (all) setSignInOnly(false);
+              }}
             />
+            <label className="mt-2 flex items-center gap-2 text-xs text-text-2">
+              <input
+                type="checkbox"
+                className="size-3.5 accent-(--signal)"
+                checked={signInOnly}
+                onChange={(e) => {
+                  const on = e.target.checked;
+                  setSignInOnly(on);
+                  if (on) {
+                    setAllRepos(false);
+                    setRepos([]);
+                  }
+                }}
+              />
+              Sign-in only, no Repos
+            </label>
             {!scopeReady && (
               <p id="rule-scope-error" className="mt-1 text-[11px] text-critical">
-                Choose all Repos or add at least one Repo.
+                Choose all Repos, add at least one Repo, or choose Sign-in only, no Repos.
               </p>
             )}
           </fieldset>
@@ -482,7 +515,7 @@ function RuleDialog({
                 group,
                 access_level: accessLevel,
                 all_repos: effectiveAll,
-                repos: effectiveAll ? [] : repos,
+                repos: effectiveAll || signInOnly ? [] : repos,
               })
             }
           >

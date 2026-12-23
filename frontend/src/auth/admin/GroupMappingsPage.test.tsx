@@ -228,7 +228,9 @@ describe("GroupMappingsPage rules and editor", () => {
     });
     expect(within(adminDialog).getByLabelText(/All repos/)).not.toBeChecked();
     expect(
-      within(adminDialog).getByText(/Choose all Repos or add at least one Repo/),
+      within(adminDialog).getByText(
+        /Choose all Repos, add at least one Repo, or choose Sign-in only, no Repos/,
+      ),
     ).toBeVisible();
     expect(within(adminDialog).getByRole("button", { name: "Save rule" })).toBeDisabled();
     await user.click(within(adminDialog).getByRole("button", { name: "Cancel" }));
@@ -253,7 +255,11 @@ describe("GroupMappingsPage rules and editor", () => {
     expect(within(dialog).getByRole("button", { name: "Save rule" })).toBeDisabled();
 
     await user.type(group, "team-x");
-    expect(within(dialog).getByText(/Choose all Repos or add at least one Repo/)).toBeVisible();
+    expect(
+      within(dialog).getByText(
+        /Choose all Repos, add at least one Repo, or choose Sign-in only, no Repos/,
+      ),
+    ).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Save rule" })).toBeDisabled();
     await user.type(within(dialog).getByLabelText("Repo name to add to the scope"), "acme/web");
     await user.click(within(dialog).getByRole("button", { name: "Add" }));
@@ -368,7 +374,10 @@ describe("GroupMappingsPage preview", () => {
 
   it("disables Save and Preview again when the stored rules are invalid", async () => {
     const server = stubMappingFetch({
-      list: () => jsonResponse(200, { rules: [aRule({ all_repos: false, repos: [] })] }),
+      list: () =>
+        jsonResponse(200, {
+          rules: [aRule({ access_level: "admin", all_repos: false, repos: [] })],
+        }),
     });
     render(<GroupMappingsPage />);
     expect(await screen.findByText("team-a")).toBeInTheDocument();
@@ -658,5 +667,66 @@ describe("GroupMappingsPage saving", () => {
     const cleanAgain = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(cleanAgain);
     expect(cleanAgain.defaultPrevented).toBe(false);
+  });
+
+  it("lets an admin choose Sign-in only, no Repos and shows it in the table and editor", async () => {
+    const user = userEvent.setup();
+    const server = stubMappingFetch({ list: () => jsonResponse(200, { rules: [] }) });
+    render(<GroupMappingsPage />);
+    await screen.findByText(/turns a group from the identity provider/);
+    await user.click(screen.getByRole("button", { name: "Add rule" }));
+    const dialog = screen.getByRole("dialog", { name: "Add rule" });
+    await user.type(within(dialog).getByLabelText("Group"), "team-only");
+    const signInOnly = within(dialog).getByLabelText("Sign-in only, no Repos");
+    expect(within(dialog).getByRole("button", { name: "Save rule" })).toBeDisabled();
+
+    // All repos and the empty Scope both clear the explicit sign-in-only choice.
+    await user.click(within(dialog).getByLabelText(/All repos/));
+    expect(within(dialog).getByRole("button", { name: "Save rule" })).toBeEnabled();
+    await user.click(signInOnly);
+    expect(within(dialog).getByLabelText(/All repos/)).not.toBeChecked();
+    expect(signInOnly).toBeChecked();
+    await user.click(within(dialog).getByLabelText(/All repos/));
+    expect(signInOnly).not.toBeChecked();
+    await user.click(within(dialog).getByLabelText(/All repos/));
+    expect(within(dialog).getByText(/Choose all Repos, add at least one Repo/)).toBeVisible();
+
+    // A Repo from the list clears sign-in-only; removing the last Repo needs a choice again.
+    await user.click(signInOnly);
+    await user.type(within(dialog).getByLabelText("Repo name to add to the scope"), "acme/web");
+    await user.click(within(dialog).getByRole("button", { name: "Add" }));
+    expect(signInOnly).not.toBeChecked();
+    await user.click(within(dialog).getByRole("button", { name: "Remove acme/web" }));
+    expect(within(dialog).getByText(/Choose all Repos, add at least one Repo/)).toBeVisible();
+    await user.click(signInOnly);
+    expect(signInOnly).toBeChecked();
+    await user.click(signInOnly);
+    expect(signInOnly).not.toBeChecked();
+    expect(within(dialog).getByText(/Choose all Repos, add at least one Repo/)).toBeVisible();
+    await user.click(signInOnly);
+    expect(within(dialog).getByRole("button", { name: "Save rule" })).toBeEnabled();
+    await user.click(within(dialog).getByRole("button", { name: "Save rule" }));
+
+    expect(await screen.findByText("team-only")).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "Sign-in only, no Repos" })).toBeInTheDocument();
+    expect(server.previewBodies.at(-1)).toEqual({
+      rules: [aRule({ group: "team-only", all_repos: false, repos: [] })],
+    });
+    await user.click(screen.getByRole("button", { name: "Edit rule for team-only" }));
+    const editDialog = screen.getByRole("dialog", { name: "Edit rule for team-only" });
+    expect(within(editDialog).getByLabelText("Sign-in only, no Repos")).toBeChecked();
+    expect(within(editDialog).getByRole("button", { name: "Save rule" })).toBeEnabled();
+  });
+
+  it("shows the server's 422 for more than 500 rules as any other 422", async () => {
+    stubMappingFetch({
+      preview: () => jsonResponse(422, { detail: "a Group mapping can have at most 500 rules" }),
+    });
+    render(<GroupMappingsPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "a Group mapping can have at most 500 rules",
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Preview again" })).toBeEnabled();
   });
 });
