@@ -408,6 +408,31 @@ async fn a_repo_delete_reports_both_scopes_sorted_and_deduplicated() {
     );
 }
 
+#[tokio::test]
+async fn a_delete_sorts_issue_keys_by_number() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/order")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_test_case(&project)
+        .name("ten")
+        .github_issue_number(10)
+        .create(&db)
+        .await;
+    make_test_case(&project)
+        .name("nine")
+        .github_issue_number(9)
+        .create(&db)
+        .await;
+    let app = app_without_github(&db);
+
+    let reply = delete(&app, "/api/repos/acme/order").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue_keys"], json!(["9", "10"]));
+}
+
 /// Mounts the comment and close endpoints an admin delete calls.
 async fn mount_closer(server: &MockServer) {
     Mock::given(method("POST"))

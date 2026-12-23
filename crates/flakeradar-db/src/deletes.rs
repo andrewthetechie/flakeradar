@@ -417,7 +417,11 @@ async fn issue_links_of(
             }
         }
     }
-    keys.sort();
+    keys.sort_by(|left, right| {
+        let left_number = left.parse::<i64>().unwrap_or(i64::MAX);
+        let right_number = right.parse::<i64>().unwrap_or(i64::MAX);
+        left_number.cmp(&right_number).then_with(|| left.cmp(right))
+    });
     keys.dedup();
     Ok((keys, filed))
 }
