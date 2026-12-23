@@ -570,6 +570,13 @@ fn a_public_url_is_parsed_into_a_normalized_origin() {
 }
 
 #[test]
+fn a_public_url_on_another_scheme_is_no_oauth_issuer() {
+    let public = super::PublicUrl::parse("ftp://flake.example.com");
+    assert!(!public.is_https());
+    assert_eq!(public.issuer(), None);
+}
+
+#[test]
 fn an_empty_digest_is_off() {
     // The variable is present but empty, which is what an operator who means
     // "no digest" types: `Raw::raw` hands back `Some("")`, so this is the one

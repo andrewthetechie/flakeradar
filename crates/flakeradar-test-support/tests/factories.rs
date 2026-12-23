@@ -18,6 +18,7 @@ use flakeradar_core::model::EntityKind;
 use flakeradar_test_support::{
     FIXTURE_INSTANT, TestDb, link_of, make_execution, make_job, make_job_execution, make_job_score,
     make_pipeline, make_project, make_report, make_run, make_test_case, make_test_score,
+    make_tracker, stamp, stamp_link,
 };
 use sea_orm::{DatabaseConnection, EntityTrait};
 use sha1::{Digest as _, Sha1};
@@ -631,6 +632,56 @@ async fn flaky_since_follows_the_backfill_rule_unless_a_setter_overrides_it() {
         .await
         .expect("a Job");
     assert_eq!(stamped_job.flaky_since, Some(other));
+}
+
+#[tokio::test]
+async fn a_tracker_builder_stores_every_value_it_is_given() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let tracker = make_tracker()
+        .name("Triage")
+        .kind("gitlab")
+        .address("https://gitlab.example")
+        .default_destination("group/app")
+        .is_default(false)
+        .build(db.connection())
+        .await
+        .expect("the Tracker builder stores every setter");
+    assert_eq!(tracker.name, "Triage");
+    assert_eq!(tracker.kind, "gitlab");
+    assert_eq!(tracker.address, "https://gitlab.example");
+    assert_eq!(tracker.default_destination.as_deref(), Some("group/app"));
+    assert!(!tracker.is_default);
+}
+
+#[tokio::test]
+async fn a_stamp_with_no_number_or_close_clears_the_link() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = make_project()
+        .build(db.connection())
+        .await
+        .expect("a Project");
+    let test_case = make_test_case(&project)
+        .build(db.connection())
+        .await
+        .expect("a Test");
+    stamp_link(&db, EntityKind::Test, test_case.id, stamp().number(7)).await;
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test_case.id).await.number,
+        Some(7)
+    );
+    stamp_link(&db, EntityKind::Test, test_case.id, stamp()).await;
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test_case.id).await.number,
+        None,
+        "a stamp with neither a number nor a remembered close clears the row"
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "the entity row reads")]
+async fn stamping_a_row_that_does_not_exist_fails_loudly() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    stamp_link(&db, EntityKind::Test, 999_999, stamp().number(7)).await;
 }
 
 #[tokio::test]

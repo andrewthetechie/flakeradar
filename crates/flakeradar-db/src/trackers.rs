@@ -239,22 +239,19 @@ pub enum ResolveAssignmentError {
     Database(#[from] DbError),
 }
 
-/// One Tracker read from a row whose columns use the `tracker_` prefix.
-fn tracker_row_from(
+/// One Tracker row from columns using the `tracker_` prefix and a known id.
+fn tracker_row_fields(
     row: &sea_orm::QueryResult,
     prefix: &str,
-) -> Result<Option<TrackerRow>, DbError> {
-    let id: Option<i32> = get(row, &format!("{prefix}id"))?;
-    let Some(id) = id else {
-        return Ok(None);
-    };
+    id: i32,
+) -> Result<TrackerRow, DbError> {
     let kind_text: String = get(row, &format!("{prefix}kind"))?;
     let kind = TrackerKind::from_wire(&kind_text).ok_or_else(|| DbError::UnusableStoredValue {
         column: "trackers.kind",
         what: "a Tracker kind",
         detail: kind_text.clone(),
     })?;
-    Ok(Some(TrackerRow {
+    Ok(TrackerRow {
         id,
         name: get(row, &format!("{prefix}name"))?,
         kind,
@@ -267,7 +264,19 @@ fn tracker_row_from(
         last_success_at: optional_timestamp(row, &format!("{prefix}last_success_at"))?,
         last_error_at: optional_timestamp(row, &format!("{prefix}last_error_at"))?,
         last_error: get(row, &format!("{prefix}last_error"))?,
-    }))
+    })
+}
+
+/// One Tracker read from a row whose columns use the `tracker_` prefix.
+fn tracker_row_from(
+    row: &sea_orm::QueryResult,
+    prefix: &str,
+) -> Result<Option<TrackerRow>, DbError> {
+    let id: Option<i32> = get(row, &format!("{prefix}id"))?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    tracker_row_fields(row, prefix, id).map(Some)
 }
 
 /// Every Tracker, ordered by id.
@@ -286,9 +295,8 @@ pub async fn list_trackers(db: &impl ConnectionTrait) -> Result<Vec<TrackerRow>,
         FROM trackers ORDER BY id";
     let mut trackers = Vec::new();
     for row in rows(db, sql, Vec::new()).await? {
-        if let Some(tracker) = tracker_row_from(&row, "tracker_")? {
-            trackers.push(tracker);
-        }
+        let id: i32 = get(&row, "tracker_id")?;
+        trackers.push(tracker_row_fields(&row, "tracker_", id)?);
     }
     Ok(trackers)
 }
@@ -311,7 +319,10 @@ pub async fn tracker_row(
         FROM trackers WHERE id = $1";
     let row = one(db, sql, vec![Value::from(id)]).await?;
     match row {
-        Some(row) => tracker_row_from(&row, "tracker_"),
+        Some(row) => {
+            let id: i32 = get(&row, "tracker_id")?;
+            tracker_row_fields(&row, "tracker_", id).map(Some)
+        }
         None => Ok(None),
     }
 }
@@ -334,7 +345,10 @@ pub async fn tracker_row_for_update(
         FROM trackers WHERE id = $1 FOR UPDATE";
     let row = one(db, sql, vec![Value::from(id)]).await?;
     match row {
-        Some(row) => tracker_row_from(&row, "tracker_"),
+        Some(row) => {
+            let id: i32 = get(&row, "tracker_id")?;
+            tracker_row_fields(&row, "tracker_", id).map(Some)
+        }
         None => Ok(None),
     }
 }
@@ -361,9 +375,8 @@ pub async fn list_trackers_with_counts(
         FROM trackers ORDER BY id";
     let mut found = Vec::new();
     for row in rows(db, sql, Vec::new()).await? {
-        let Some(tracker) = tracker_row_from(&row, "tracker_")? else {
-            continue;
-        };
+        let id: i32 = get(&row, "tracker_id")?;
+        let tracker = tracker_row_fields(&row, "tracker_", id)?;
         let counts = TrackerCounts {
             live_links: get(&row, "live_links")?,
             assigned_repos: get(&row, "assigned_repos")?,
@@ -400,9 +413,8 @@ pub async fn list_trackers_for_admin(
         FROM trackers ORDER BY id";
     let mut found = Vec::new();
     for row in rows(db, sql, Vec::new()).await? {
-        let Some(tracker) = tracker_row_from(&row, "tracker_")? else {
-            continue;
-        };
+        let id: i32 = get(&row, "tracker_id")?;
+        let tracker = tracker_row_fields(&row, "tracker_", id)?;
         let counts = TrackerCounts {
             live_links: get(&row, "live_links")?,
             assigned_repos: get(&row, "assigned_repos")?,
@@ -446,9 +458,8 @@ pub async fn list_trackers_with_credentials(
         FROM trackers ORDER BY id";
     let mut found = Vec::new();
     for row in rows(db, sql, Vec::new()).await? {
-        let Some(tracker) = tracker_row_from(&row, "tracker_")? else {
-            continue;
-        };
+        let id: i32 = get(&row, "tracker_id")?;
+        let tracker = tracker_row_fields(&row, "tracker_", id)?;
         let key_id: Option<String> = get(&row, "credential_key_id")?;
         let nonce: Option<Vec<u8>> = get(&row, "credential_nonce")?;
         let ciphertext: Option<Vec<u8>> = get(&row, "credential_ciphertext")?;

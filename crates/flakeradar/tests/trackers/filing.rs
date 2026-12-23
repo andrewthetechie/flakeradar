@@ -15,17 +15,17 @@ use flakeradar_test_support::{
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::EntityTrait as _;
-use sea_orm::{DbBackend, Statement, Value};
+use sea_orm::{DatabaseConnection, DbBackend, Statement, Value};
 use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use crate::support::{
     CapturedLog, TOKEN, api, explain_job_execution, fail_link_stores, file_batch,
     file_batch_logged, file_for, file_for_with_token, fixed_settings, flaky_job, flaky_job_in,
     flaky_row, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, link_table,
-    mount_comment, mount_create, mount_patch, note_batch, requested_calls, requested_paths, stamp,
-    stamp_link, unstopped,
+    mount_comment, mount_create, mount_patch, note_batch, requested_calls, requested_paths,
+    stage_mid_request, stamp, stamp_link, unstopped,
 };
 
 #[tokio::test]
@@ -192,6 +192,21 @@ async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
 /// A fixed clock standing at the fixture instant, wrapped the way `file_for` reads it.
 fn fixture_clock() -> SharedClock {
     Arc::new(FixedClock::new(FIXTURE_INSTANT.fixed_offset()))
+}
+
+/// Closes a database pool on its own runtime, for a stub that runs synchronously.
+fn close_pool(connection: DatabaseConnection) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime builds");
+        runtime.block_on(async move {
+            connection.close().await.expect("the pool closes");
+        });
+    })
+    .join()
+    .expect("the closing thread finishes");
 }
 
 /// Stages a flaky row of `kind` whose re-armed link remembers issue 12's close,
@@ -2947,4 +2962,333 @@ async fn a_linked_test_is_never_filed() {
 #[tokio::test]
 async fn a_linked_job_is_never_filed() {
     linked_row_scenario(EntityKind::Job).await;
+}
+
+#[tokio::test]
+async fn a_remembered_close_whose_issue_id_is_unusable_files_a_fresh_issue() {
+    let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET issue_id = 'not-a-number', key = 'not-a-number' \
+             WHERE test_case_id = {id}"
+        ))
+        .await
+        .expect("the unusable remembered id writes");
+    let server = MockServer::start().await;
+    mount_create(
+        &server,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 40})),
+    )
+    .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[id],
+        &gh_settings(&[]),
+        &api(&server),
+        &fixture_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(filed.linked.into_iter().collect::<Vec<_>>(), vec![id]);
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "an unusable remembered id files fresh without a PATCH"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, id).await.number, Some(40));
+}
+
+#[tokio::test]
+async fn a_live_link_that_appears_while_filing_leaves_the_new_issue_open() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    let url = db.url().to_owned();
+    let sql = format!(
+        "INSERT INTO issue_links (test_case_id, tracker_id, destination, issue_id, key, url, \
+         state, filed) SELECT {test}, id, 'acme/app', '99', '99', \
+         'https://github.com/acme/app/issues/99', 'open', false FROM trackers WHERE is_default"
+    );
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            stage_mid_request(&url, sql.clone());
+            ResponseTemplate::new(201).set_body_json(json!({"number": 77}))
+        })
+        .mount(&server)
+        .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty(), "a raced link is not FlakeRadar's");
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the new issue is left open"
+    );
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(99), "the live link stands");
+    assert_eq!(link.filed, Some(false), "the live link is not ours");
+}
+
+#[tokio::test]
+async fn a_tracker_deleted_while_filing_closes_the_new_issue() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    let url = db.url().to_owned();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            stage_mid_request(&url, "DELETE FROM trackers WHERE is_default".to_owned());
+            ResponseTemplate::new(201).set_body_json(json!({"number": 77}))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues/77/comments"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/app/issues/77"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(
+        requested_paths(&server).await,
+        vec![
+            "/repos/acme/app/issues",
+            "/repos/acme/app/issues/77/comments",
+            "/repos/acme/app/issues/77",
+        ],
+        "the issue the vanished Tracker stranded is commented on and closed"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, test).await.number, None);
+}
+
+#[tokio::test]
+async fn a_live_link_that_appears_while_reopening_leaves_the_reopened_issue_open() {
+    let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
+    let server = MockServer::start().await;
+    let url = db.url().to_owned();
+    let sql = format!(
+        "UPDATE issue_links SET state = 'open', closed_at = NULL, issue_id = '99', key = '99', \
+         url = 'https://github.com/acme/app/issues/99' WHERE test_case_id = {id}"
+    );
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(move |_request: &Request| {
+            stage_mid_request(&url, sql.clone());
+            ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"}))
+        })
+        .mount(&server)
+        .await;
+    mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[id],
+        &gh_settings(&[]),
+        &api(&server),
+        &fixture_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![
+            ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
+            (
+                "POST".to_owned(),
+                "/repos/acme/app/issues/12/comments".to_owned()
+            ),
+        ],
+        "the reopened issue is commented on and left open"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, id).await.number, Some(99));
+}
+
+#[tokio::test]
+async fn a_tracker_deleted_while_reopening_leaves_the_reopened_issue_open() {
+    let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
+    let server = MockServer::start().await;
+    let url = db.url().to_owned();
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(move |_request: &Request| {
+            stage_mid_request(&url, "DELETE FROM trackers WHERE is_default".to_owned());
+            ResponseTemplate::new(200).set_body_json(json!({"number": 12, "state": "open"}))
+        })
+        .mount(&server)
+        .await;
+    mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[id],
+        &gh_settings(&[]),
+        &api(&server),
+        &fixture_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![
+            ("PATCH".to_owned(), "/repos/acme/app/issues/12".to_owned()),
+            (
+                "POST".to_owned(),
+                "/repos/acme/app/issues/12/comments".to_owned()
+            ),
+        ],
+        "the reopened issue is left open with no close"
+    );
+    let link = link_of(&db, EntityKind::Test, id).await;
+    assert_eq!(link.number, None);
+    assert_eq!(link.last_closed_number, None);
+}
+
+#[tokio::test]
+async fn a_commit_failure_while_filing_leaves_the_issue_open_and_stops() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    mount_create(
+        &server,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
+    )
+    .await;
+    for statement in [
+        "CREATE FUNCTION fail_link_commit() RETURNS trigger AS $$ BEGIN \
+         RAISE EXCEPTION 'the link insert cannot commit'; END; $$ LANGUAGE plpgsql",
+        "CREATE CONSTRAINT TRIGGER fail_link_commit AFTER INSERT ON issue_links \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+         EXECUTE FUNCTION fail_link_commit()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the deferred trigger installs");
+    }
+
+    let (filed, logged) = CapturedLog::during_call(file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    ))
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(filed.stopped, Some(github::BatchStop::StoreFailed));
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the issue wired before the commit failure stays open"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, test).await.number, None);
+    assert_eq!(
+        lines_with(&logged, "could not store its link").len(),
+        1,
+        "{logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_pool_closed_while_filing_leaves_the_issue_open_and_stops() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    let connection = db.connection().clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            close_pool(connection.clone());
+            ResponseTemplate::new(201).set_body_json(json!({"number": 77}))
+        })
+        .mount(&server)
+        .await;
+
+    let (filed, logged) = CapturedLog::during_call(file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    ))
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(filed.stopped, Some(github::BatchStop::StoreFailed));
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the issue was created before the pool closed"
+    );
+    let errors = lines_with(&logged, "could not store its link");
+    assert_eq!(errors.len(), 1, "{logged}");
+    assert!(errors[0].contains("acme/app"), "{logged}");
+    assert!(errors[0].contains('7'), "{logged}");
+}
+
+#[tokio::test]
+async fn a_repo_that_uses_no_tracker_is_not_a_filing_candidate() {
+    for kind in [EntityKind::Test, EntityKind::Job] {
+        let db = TestDb::new().await.expect("a test database");
+        let row = flaky_row(&db, kind, "acme/no-tracker", "ats").await;
+        db.connection()
+            .execute_unprepared(
+                "UPDATE repos SET use_default_tracker = false, tracker_id = NULL \
+                 WHERE name = 'acme/no-tracker'",
+            )
+            .await
+            .expect("the Repo uses no Tracker");
+        let server = MockServer::start().await;
+        let filed = file_for(
+            db.connection(),
+            kind,
+            &[row],
+            &gh_settings(&[]),
+            &api(&server),
+            &system_clock(),
+            &unstopped(),
+        )
+        .await;
+        assert!(filed.linked.is_empty(), "{kind:?}");
+        assert_eq!(filed.stopped, None, "{kind:?}");
+        assert!(
+            requested_paths(&server).await.is_empty(),
+            "a Repo with no Tracker files nothing: {kind:?}"
+        );
+    }
 }

@@ -988,3 +988,40 @@ async fn a_deadlock_at_commit_is_the_same_retryable_503() {
         assert_eq!(count(&db, "projects", None).await, 1);
     }
 }
+
+#[tokio::test]
+async fn a_filed_issue_number_that_is_not_numeric_is_not_closed() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("t0")
+        .github_issue_number(123)
+        .create(&db)
+        .await;
+    stamp_link(&db, EntityKind::Test, test.id, stamp().number(123)).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET issue_id = 'not-a-number', key = 'not-a-number' \
+             WHERE test_case_id = {}",
+            test.id
+        ))
+        .await
+        .expect("the unusable issue id writes");
+    let app = app_with_github(&db, &server.uri()).await;
+
+    let reply = delete(&app, "/api/repos/acme/app").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let requests = server
+        .received_requests()
+        .await
+        .expect("the stub records requests");
+    assert!(
+        requests.is_empty(),
+        "a non-numeric filed issue id is never sent to GitHub"
+    );
+}

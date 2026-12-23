@@ -1868,7 +1868,6 @@ async fn the_sync_keeps_the_links_url_when_the_answer_has_no_usable_url() {
         "a non-http URL keeps the stored URL"
     );
 }
-
 /// One Test's link Destination and state, read straight from the row.
 async fn link_destination_and_state(db: &TestDb, id: i32) -> (String, String) {
     let row = db
@@ -2083,4 +2082,31 @@ async fn a_transfer_to_an_unreadable_place_marks_the_link_moved_and_files_nothin
     )
     .await;
     assert!(filed.linked.is_empty(), "a moved link files nothing");
+}
+
+#[tokio::test]
+async fn a_linked_row_with_an_unusable_issue_id_is_stamped_without_a_request() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET issue_id = 'not-a-number' WHERE test_case_id = {test}"
+        ))
+        .await
+        .expect("the unusable id writes");
+    let server = MockServer::start().await;
+
+    sync(&db, &server).await;
+
+    assert!(
+        requested_paths(&server).await.is_empty(),
+        "an unusable issue id is never sent as a GET"
+    );
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(12), "the stored key survives");
+    assert!(
+        link.checked(),
+        "the row was answered for, so it rotates without a request"
+    );
 }

@@ -1766,3 +1766,77 @@ async fn every_link_write_clears_the_fixed_note_stamp() {
         "with no Issue a stamp would note nothing"
     );
 }
+
+#[tokio::test]
+async fn a_linked_row_with_an_unusable_issue_id_is_not_noted() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
+    set_clean_streak(&db, "test_cases", test, 5).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET issue_id = 'not-a-number' WHERE test_case_id = {test}"
+        ))
+        .await
+        .expect("the unusable id writes");
+    let server = MockServer::start().await;
+    let report = note_fixed_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &fixed_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(report.stopped, None);
+    assert!(
+        requested_paths(&server).await.is_empty(),
+        "an unusable issue id posts no comment"
+    );
+    assert!(!noted(&db, "test_cases", test).await);
+}
+
+#[tokio::test]
+async fn a_note_whose_stamp_write_fails_leaves_the_row_unnoted() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
+    set_clean_streak(&db, "test_cases", test, 5).await;
+    let server = MockServer::start().await;
+    mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
+    for statement in [
+        "CREATE FUNCTION fail_note_stamp() RETURNS trigger AS $$ BEGIN \
+         RAISE EXCEPTION 'the note stamp is broken'; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_note_stamp BEFORE UPDATE ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION fail_note_stamp()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the failing trigger installs");
+    }
+
+    let (report, logged) = CapturedLog::during_call(note_fixed_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &fixed_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    ))
+    .await;
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues/12/comments"],
+        "the comment landed and no close follows a refused stamp"
+    );
+    assert!(
+        lines_with(&logged, "could not stamp its row").len() == 1,
+        "{logged}"
+    );
+    assert!(!noted(&db, "test_cases", test).await);
+}

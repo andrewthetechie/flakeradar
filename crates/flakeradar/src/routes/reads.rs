@@ -144,10 +144,9 @@ pub(crate) fn name_refusal_issue(refusal: &args::NameRefusal) -> ValidationIssue
 /// A set of accepted spellings, as the 422 spells them: `'x', 'y' or 'z'`.
 fn expected_options(options: &[&'static str]) -> String {
     let names: Vec<String> = options.iter().map(|option| format!("'{option}'")).collect();
-    match names.split_last() {
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    }
+    names
+        .split_last()
+        .map_or_default(|(last, rest)| format!("{} or {last}", rest.join(", ")))
 }
 
 /// Records a rulebook range refusal, if the rule answered with one.

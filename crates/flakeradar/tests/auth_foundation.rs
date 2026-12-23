@@ -718,6 +718,9 @@ async fn scoped_fixture() -> ScopedFixture {
     )
     .await;
     let all_token = seed_token(&db, "all", AccessLevel::Read, true, &[], None).await;
+    flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let app = app_at(&db, &[], instant());
 
     ScopedFixture {

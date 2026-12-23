@@ -19,8 +19,9 @@ use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::trackers::{self, NewTracker, RepoAssignmentChoice};
 use flakeradar_test_support::{
-    Reply, TestDb, ensure_test_default_tracker, link_of, make_job, make_pipeline, make_project,
-    make_test_case, request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
+    CapturedLog, Reply, TestDb, ensure_test_default_tracker, link_of, make_job, make_pipeline,
+    make_project, make_test_case, request_with_headers, send, settings, sign_in, stamp, stamp_link,
+    system_clock,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -502,8 +503,15 @@ async fn unlinking_clears_both_halves_and_every_flag() {
         .await
         .expect("the link's flags write");
 
-    let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
+    let (reply, logged) =
+        CapturedLog::during_call(delete(&app, &format!("/api/tests/{}/issue", test.id))).await;
     assert_eq!(reply.status, StatusCode::OK);
+    let unlinked = logged
+        .lines()
+        .find(|line| line.contains("unlinked an issue"))
+        .expect("the unlink is logged");
+    assert!(unlinked.contains("acme/app"), "{unlinked}");
+    assert!(unlinked.contains("number=12"), "{unlinked}");
     let body = reply.json();
     assert_eq!(body["issue"], Value::Null);
     let link = link_of(&db, EntityKind::Test, test.id).await;
@@ -1246,7 +1254,7 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
         StatusCode::CONFLICT
     );
 
-    let linked = link_issue(
+    let (linked, logged) = CapturedLog::during_call(link_issue(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
         &flakeradar_core::auth::Caller::cli(),
@@ -1257,9 +1265,15 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
         None,
         false,
         &reads,
-    )
-    .await
-    .expect("a valid number links");
+    ))
+    .await;
+    let linked = linked.expect("a valid number links");
+    let linked_line = logged
+        .lines()
+        .find(|line| line.contains("linked an issue"))
+        .expect("the link is logged");
+    assert!(linked_line.contains("acme/app"), "{linked_line}");
+    assert!(linked_line.contains("number=11"), "{linked_line}");
     let flakeradar_db::issue_links::LinkedOut::Test(out) = linked else {
         panic!("a Test target answers a Test");
     };
@@ -1469,4 +1483,38 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
     .await
     .expect("the empty read answers");
     assert!(empty.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_unlink_query_answers_the_plain_text_500() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    db.connection()
+        .execute_unprepared("DROP TABLE issue_links CASCADE")
+        .await
+        .expect("the table is dropped");
+    let reply = delete(&test_app(&db), &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(reply.status, 500);
+    assert_eq!(reply.text(), "Internal Server Error");
+}
+
+#[tokio::test]
+async fn linking_a_repo_that_uses_no_tracker_is_not_linkable() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET use_default_tracker = false, tracker_id = NULL \
+             WHERE name = 'acme/app'",
+        )
+        .await
+        .expect("the Repo uses no Tracker");
+    let reply = put(
+        &test_app(&db),
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["detail"], json!("the Repo uses no Tracker"));
 }
