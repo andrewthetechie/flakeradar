@@ -157,6 +157,30 @@ class TokenTests(unittest.TestCase):
         self.assertIn(themes["dark"]["page"], page)
         self.assertIn(themes["light"]["page"], page)
 
+    def test_the_tracker_plugin_page_loads_its_contract(self):
+        themes = generate.read_tokens(generate.STYLES.read_text(encoding="utf-8"))
+        page = generate.tracker_plugin_page(themes)
+        self.assertIn("FlakeRadar Tracker plugin API", page)
+        self.assertIn('Redoc.init("../tracker-plugin-v1.openapi.json"', page)
+        self.assertIn('../tracker-plugin-v1.openapi.json', page)
+        self.assertIn(themes["dark"]["page"], page)
+
+    def test_the_plugin_contract_has_every_operation(self):
+        contract = json.loads(generate.PLUGIN_OPENAPI.read_text(encoding="utf-8"))
+        self.assertEqual(contract["openapi"], "3.1.0")
+        self.assertEqual(
+            sorted(contract["paths"]),
+            [
+                "/v1/describe",
+                "/v1/issues",
+                "/v1/issues/close",
+                "/v1/issues/comment",
+                "/v1/issues/find",
+                "/v1/issues/reopen",
+                "/v1/issues/states",
+            ],
+        )
+
     def test_the_site_has_no_colour_of_its_own(self):
         for path in sorted((REPO / "site").glob("_*/*")):
             if path.suffix in {".css", ".js", ".html", ".py"}:

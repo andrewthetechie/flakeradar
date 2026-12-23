@@ -9,14 +9,15 @@ Runs from the repository root and writes only under ``target/``:
   the recorded ``tools/list`` answer.
 - ``target/site-gen/reference/cli.md`` — the CLI help from the recorded
   snapshot, kept true by a Rust test.
-- ``target/site-static/`` — the Redoc bundle with its CDN logo removed and
-  the OpenAPI document with the release version in place of ``<version>``.
-  Sphinx copies this directory into the output root, so the static page
-  ``reference/http-api.html`` and its ``../redoc.standalone.js`` and
-  ``../openapi.json`` loads with relative links that also work under the
-  ``/flakeradar/`` project-page prefix. ``rustdoc-index.html`` (in
-  ``target/site-gen/``) is copied to ``rustdoc/index.html`` by the build
-  script as the rustdoc entry page.
+- ``target/site-static/`` — the Redoc bundle with its CDN logo removed, the
+  OpenAPI document with the release version in place of ``<version>``, and the
+  tracker plugin contract with its Redoc page. Sphinx copies this directory
+  into the output root, so ``reference/http-api.html``, ``../openapi.json``,
+  ``reference/tracker-plugin.html`` and ``../tracker-plugin-v1.openapi.json``
+  load with relative links that also work under the ``/flakeradar/``
+  project-page prefix. ``rustdoc-index.html`` (in ``target/site-gen/``) is
+  copied to ``rustdoc/index.html`` by the build script as the rustdoc entry
+  page.
 
 The pages are MyST; the Sphinx source tree reaches them through the
 ``site/generated`` and ``site/reference/generated`` symlinks.
@@ -65,6 +66,7 @@ NEEDED_TOKENS = (
 )
 
 OPENAPI = REPO / "frontend/openapi.json"
+PLUGIN_OPENAPI = REPO / "docs/tracker-plugin-v1.openapi.json"
 MCP_TOOLS = REPO / "crates/flakeradar/tests/fixtures/mcp-tools-list.json"
 CLI_HELP = REPO / "crates/flakeradar/tests/fixtures/cli/help.txt"
 REDOC_BUNDLE = REPO / "crates/flakeradar/assets/redoc.standalone.js"
@@ -280,27 +282,50 @@ def _page_head(title: str) -> str:
   </head>"""
 
 
-def http_api_page(themes: dict[str, dict[str, str]]) -> str:
-    """The static Redoc page; every resource is a relative, same-site link."""
+def redoc_page(
+    title: str, spec: str, noscript: str, themes: dict[str, dict[str, str]]
+) -> str:
+    """A static Redoc page whose resources are relative and same-site."""
     tokens = json.dumps(themes, sort_keys=True).replace("<", "\\u003c")
+    init = _REDOC_INIT.replace('"../openapi.json"', json.dumps(spec))
     return f"""<!DOCTYPE html>
 <html lang="en" class="no-js">
-  {_page_head("FlakeRadar HTTP API")}
+  {_page_head(title)}
   <body class="fr-api">
     {_PAGE_HEADER}
     <noscript>
       <p class="fr-page">This page needs JavaScript.
-        <a href="http-api-endpoints/">Read the endpoint list instead.</a></p>
+        {noscript}</p>
     </noscript>
     <div id="redoc-container"></div>
     <script src="../redoc.standalone.js"></script>
     <script>
       const TOKENS = {tokens};
-      {_REDOC_INIT}
+      {init}
     </script>
   </body>
 </html>
 """
+
+
+def http_api_page(themes: dict[str, dict[str, str]]) -> str:
+    """The static Redoc page for the server HTTP API."""
+    return redoc_page(
+        "FlakeRadar HTTP API",
+        "../openapi.json",
+        '<a href="http-api-endpoints/">Read the endpoint list instead.</a>',
+        themes,
+    )
+
+
+def tracker_plugin_page(themes: dict[str, dict[str, str]]) -> str:
+    """The static Redoc page for the Tracker plugin contract."""
+    return redoc_page(
+        "FlakeRadar Tracker plugin API",
+        "../tracker-plugin-v1.openapi.json",
+        '<a href="../tracker-plugin-v1.openapi.json">Open the plugin contract JSON instead.</a>',
+        themes,
+    )
 
 
 _REDOC_INIT = """// Redoc computes shades from these colours, so it gets the token
@@ -417,6 +442,12 @@ def generate(check: bool) -> None:
     )
     spec = json.dumps(openapi).replace("<version>", version)
     write(STATIC / "openapi.json", json.dumps(json.loads(spec), indent=2) + "\n", check)
+    plugin_spec = json.loads(PLUGIN_OPENAPI.read_text(encoding="utf-8"))
+    write(
+        STATIC / "tracker-plugin-v1.openapi.json",
+        json.dumps(plugin_spec, indent=2) + "\n",
+        check,
+    )
     write(STATIC / "redoc.standalone.js", patched_redoc(), check)
     themes = read_tokens(STYLES.read_text(encoding="utf-8"))
     write(THEME / "flakeradar-tokens.css", tokens_css(themes), check)
@@ -426,6 +457,11 @@ def generate(check: bool) -> None:
         check,
     )
     write(STATIC / "reference/http-api.html", http_api_page(themes), check)
+    write(
+        STATIC / "reference/tracker-plugin.html",
+        tracker_plugin_page(themes),
+        check,
+    )
     write(GEN / "rustdoc-index.html", rustdoc_index(CRATES), check)
 
     tools = json.loads(MCP_TOOLS.read_text(encoding="utf-8"))["tools"]
