@@ -109,4 +109,34 @@ describe("Overlay", () => {
     );
     expect(document.activeElement).not.toBe(screen.getByRole("dialog"));
   });
+
+  it("does not restore focus to a non-HTML opener or one removed while open", () => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("tabindex", "0");
+    document.body.appendChild(svg);
+    svg.focus();
+    expect(document.activeElement).toBe(svg);
+    const first = render(
+      <Overlay variant="modal" label="Rename" onClose={() => {}}>
+        <p>Body</p>
+      </Overlay>,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+    first.unmount();
+    expect(document.activeElement).not.toBe(svg);
+    svg.remove();
+
+    const opener = document.createElement("button");
+    document.body.appendChild(opener);
+    opener.focus();
+    const second = render(
+      <Overlay variant="modal" label="Rename" onClose={() => {}}>
+        <p>Body</p>
+      </Overlay>,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+    opener.remove();
+    second.unmount();
+    expect(document.activeElement).not.toBe(opener);
+  });
 });

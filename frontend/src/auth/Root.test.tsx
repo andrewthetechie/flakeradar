@@ -252,6 +252,27 @@ describe("the shell", () => {
     expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
   });
 
+  it("shows only the no-local-admin banner when no 2FA key warning is present", async () => {
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () =>
+          jsonResponse(
+            200,
+            anAuthState({
+              user: aMe({ access_level: "admin" }),
+              warnings: [{ code: "no_local_admin", affected: 0 }],
+            }),
+          ),
+      ],
+      ...stubSignedIn(aMe({ access_level: "admin" })).slice(1),
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
+    expect(screen.getByRole("alert")).toHaveTextContent("No active local admin exists.");
+    expect(screen.queryByText(/2FA secrets cannot be decrypted/)).toBeNull();
+  });
+
   it("shows both admin banners at the same time", async () => {
     stubAuthFetch([
       [

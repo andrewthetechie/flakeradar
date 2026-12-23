@@ -227,7 +227,6 @@ export function LoginPage({
     provider !== null && !providerBusy && (linkToken === null || linkState.kind === "ok");
 
   const startProvider = async () => {
-    if (!providerReady) return;
     setProviderBusy(true);
     setError(null);
     try {

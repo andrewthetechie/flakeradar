@@ -146,6 +146,9 @@ describe("UsersPage", () => {
     const dialog = screen.getByRole("dialog", { name: "Create user" });
     await user.click(within(dialog).getByRole("radio", { name: "Federated User" }));
     expect(within(dialog).queryByLabelText("Initial password")).toBeNull();
+    await user.click(within(dialog).getByRole("radio", { name: "Local User" }));
+    expect(within(dialog).getByLabelText(/Initial password/)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("radio", { name: "Federated User" }));
     await user.type(within(dialog).getByLabelText("Username"), "dave");
     await user.click(within(dialog).getByLabelText(/All repos/));
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
@@ -731,5 +734,118 @@ describe("UsersPage", () => {
     stubAuthFetch([["/api/admin/users", () => jsonResponse(500, { detail: "db down" })]]);
     renderPage();
     await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("db down"));
+  });
+
+  it("does not warn about the last local admin when another active local admin exists", async () => {
+    const user = userEvent.setup();
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 3,
+                username: "root",
+                access_level: "admin",
+                all_repos: true,
+                repos: [],
+              }),
+              aUser({
+                id: 4,
+                username: "root2",
+                access_level: "admin",
+                all_repos: true,
+                repos: [],
+              }),
+            ],
+            total: 2,
+          }),
+      ],
+    ]);
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("root2");
+    const rootRow = rowOf("root")[0]!;
+    await user.click(within(rootRow).getByRole("button", { name: "Send link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Send link for root" });
+    expect(dialog).toHaveTextContent("converts root to a Federated User");
+    expect(dialog).not.toHaveTextContent("last active local admin");
+  });
+
+  it("surfaces a network failure while creating or cancelling a link", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/link") return Promise.reject(new Error("offline"));
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 2,
+                username: "carol",
+                login_method: "federated",
+                link_expires_at: init?.method === "DELETE" ? null : "2026-07-29T12:00:00Z",
+              }),
+            ],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("carol");
+    await user.click(screen.getByRole("button", { name: "Replace link" }));
+    const confirm = await screen.findByRole("dialog", { name: "Replace link for carol" });
+    await user.click(within(confirm).getByRole("button", { name: "Create link" }));
+    await vi.waitFor(() =>
+      expect(within(confirm).getByRole("alert")).toHaveTextContent("Error: offline"),
+    );
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Cancel link" }));
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Error: offline"));
+  });
+
+  it("closes a link dialog whose row was removed meanwhile without focusing a detached button", async () => {
+    const user = userEvent.setup();
+    let listed = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/link" && init?.method === "POST") {
+          listed = false;
+          return Promise.resolve(
+            jsonResponse(200, {
+              url: "http://localhost:8000/login?link=gone-1",
+              expires_at: "2026-07-29T12:00:00Z",
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: listed
+              ? [
+                  aUser({
+                    id: 2,
+                    username: "carol",
+                    login_method: "federated",
+                  }),
+                ]
+              : [],
+            total: listed ? 1 : 0,
+          }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("carol");
+    await user.click(screen.getByRole("button", { name: "Send link" }));
+    const confirm = await screen.findByRole("dialog", { name: "Send link for carol" });
+    await user.click(within(confirm).getByRole("button", { name: "Create link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
+    expect(screen.queryByRole("button", { name: "Send link" })).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(document.body);
   });
 });
