@@ -500,6 +500,56 @@ test.describe("ui: Tracker pages", () => {
     mocks.assertNoUnmocked();
   });
 
+  test("trackers: choose GitLab and keep its default address", async ({
+    page,
+    apiFailures,
+  }) => {
+    const trackers: Array<Record<string, unknown>> = [];
+    let createdBody: unknown = null;
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/admin\/trackers$/,
+        method: "GET",
+        bodyFn: () => ({ items: trackers, total: trackers.length }),
+      },
+      {
+        match: /^\/api\/admin\/trackers$/,
+        method: "POST",
+        status: 201,
+        onCall: (req) => {
+          createdBody = req.postDataJSON();
+          const body = createdBody as Record<string, unknown>;
+          trackers.push(
+            trackerFixture({
+              id: 1,
+              name: String(body.name),
+              kind: body.kind,
+              address: String(body.address),
+              is_default: body.is_default,
+              has_credential: false,
+              credential_state: "none",
+            }),
+          );
+        },
+        bodyFn: () => trackers[0],
+      },
+    ]);
+    await page.goto("/admin/trackers");
+    await page.getByRole("button", { name: "Create Tracker" }).click();
+    const dialog = page.getByRole("dialog", { name: "Create Tracker" });
+    await dialog.getByLabel("Kind").selectOption("gitlab");
+    await expect(dialog.getByLabel("Address")).toHaveValue("https://gitlab.com");
+    await dialog.getByLabel("Name").fill("gitlab.com");
+    await dialog.getByRole("button", { name: "Create Tracker" }).click();
+    await expect(page.getByText("gitlab.com", { exact: true })).toBeVisible();
+    expect(createdBody).toMatchObject({
+      name: "gitlab.com",
+      kind: "gitlab",
+      address: "https://gitlab.com",
+    });
+    mocks.assertNoUnmocked();
+  });
+
   test("trackers: the empty list explains how to begin after an upgrade", async ({
     page,
     apiFailures,

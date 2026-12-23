@@ -26,8 +26,14 @@ import {
 import { ApiRequestError } from "../api";
 import type { TrackerKind } from "../../api";
 
-// Only the kind the server accepts in this release is offered here.
-const KINDS: readonly TrackerKind[] = ["github"];
+// The kinds the server accepts in this release are offered here.
+const KINDS: readonly TrackerKind[] = ["github", "gitlab"];
+
+/** The web address a kind starts with when the form changes kind. */
+const DEFAULT_ADDRESS: Partial<Record<TrackerKind, string>> = {
+  github: "https://github.com",
+  gitlab: "https://gitlab.com",
+};
 
 /** Server normalization: an address loses trailing slashes. */
 const normalizeAddress = (value: string) => value.trim().replace(/\/+$/, "");
@@ -570,7 +576,19 @@ function TrackerFormDialog({
           <select
             className="control mt-1 w-full"
             value={kind}
-            onChange={(e) => setKind(e.target.value as TrackerKind)}
+            onChange={(e) => {
+              const next = e.target.value as TrackerKind;
+              if (next === kind) return;
+              const previousDefault = DEFAULT_ADDRESS[kind];
+              const nextDefault = DEFAULT_ADDRESS[next] ?? "";
+              setKind(next);
+              if (
+                nextDefault !== "" &&
+                (address.trim() === "" || normalizeAddress(address) === previousDefault)
+              ) {
+                setAddress(nextDefault);
+              }
+            }}
           >
             {KINDS.map((value) => (
               <option key={value} value={value}>
@@ -585,7 +603,7 @@ function TrackerFormDialog({
             <input
               className="control mt-1 w-full font-mono text-xs"
               value={address}
-              placeholder="https://github.com"
+              placeholder={DEFAULT_ADDRESS[kind] ?? "https://github.com"}
               spellCheck={false}
               autoComplete="off"
               inputMode="url"

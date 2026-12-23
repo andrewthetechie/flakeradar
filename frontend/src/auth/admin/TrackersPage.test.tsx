@@ -331,8 +331,8 @@ describe("TrackersPage", () => {
     expect(document.activeElement).toBe(dialog);
     const kind = within(dialog).getByLabelText("Kind");
     expect(kind).toHaveValue("github");
-    expect(within(kind).getAllByRole("option")).toHaveLength(1);
-    expect(within(kind).getByRole("option")).toHaveTextContent("GitHub");
+    expect(within(kind).getAllByRole("option")).toHaveLength(2);
+    expect(within(kind).getByRole("option", { name: "GitHub" })).toBeInTheDocument();
     fireEvent.change(kind, { target: { value: "github" } });
     expect(within(dialog).getByLabelText("Issue label")).toHaveValue("flakeradar");
     expect(within(dialog).getByLabelText("Declined label")).toHaveValue("wontfix");
@@ -363,6 +363,28 @@ describe("TrackersPage", () => {
     });
     expect(await screen.findByText("gitlab.example")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("chooses GitLab and fills its default web address", async () => {
+    const user = userEvent.setup();
+    const server = fakeServer([]);
+    render(<TrackersPage />);
+    await user.click(await screen.findByRole("button", { name: "Create Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Create Tracker" });
+    const kind = within(dialog).getByLabelText("Kind");
+    await user.selectOptions(kind, "gitlab");
+    expect(within(dialog).getByLabelText("Address")).toHaveValue("https://gitlab.com");
+    await user.type(within(dialog).getByLabelText("Name"), "gitlab.com");
+    await user.click(within(dialog).getByRole("button", { name: "Create Tracker" }));
+    await vi.waitFor(() =>
+      expect(server.calls.filter((c) => c.init?.method === "POST")).toHaveLength(1),
+    );
+    const post = server.calls.find((c) => c.init?.method === "POST")!;
+    expect(JSON.parse(String(post.init?.body))).toMatchObject({
+      name: "gitlab.com",
+      kind: "gitlab",
+      address: "https://gitlab.com",
+    });
   });
 
   it("shows a readable creation refusal and keeps the dialog open", async () => {
