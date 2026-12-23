@@ -1372,6 +1372,10 @@ async fn a_provider_start_failure_answers_502() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers four callback refusal redirects"
+)]
 async fn callback_refusals_for_expired_used_identity_in_use_and_last_local_admin_redirect() {
     let provider = MockProvider::start().await;
 

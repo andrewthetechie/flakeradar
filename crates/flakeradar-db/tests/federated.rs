@@ -902,7 +902,7 @@ async fn expired_used_unknown_and_groupless_link_logins_are_refused() {
     .await
     .expect("verdict");
     assert!(matches!(signed, SignInOutcome::SignedIn { .. }));
-    let used = federated::sign_in(
+    let refused_used = federated::sign_in(
         db.connection(),
         &identity("used-sub"),
         Some(used_link),
@@ -911,7 +911,10 @@ async fn expired_used_unknown_and_groupless_link_logins_are_refused() {
     )
     .await
     .expect("verdict");
-    assert_eq!(used, SignInOutcome::Refused(SignInRefusal::LinkUsed));
+    assert_eq!(
+        refused_used,
+        SignInOutcome::Refused(SignInRefusal::LinkUsed)
+    );
 
     let unknown = federated::sign_in(
         db.connection(),
@@ -1040,6 +1043,10 @@ async fn wait_for_user_row_lock(db: &TestDb) {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers four interleavings between the unlocked read and the row lock"
+)]
 async fn sign_in_refuses_when_rows_change_between_the_unlocked_read_and_the_lock() {
     let now = FIXTURE_INSTANT.fixed_offset();
 
