@@ -31,6 +31,7 @@ const KEY_MAX: usize = 256;
 const URL_MAX: usize = 2048;
 const DESTINATION_MAX: usize = 255;
 const KEY_HEADER: &str = "Idempotency-Key";
+const INVALID_TOKEN: &str = "flakeradar-check-invalid-token";
 
 /// The description a plugin returns from `/v1/describe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +186,34 @@ impl PluginApi {
             max_state_batch: raw.max_state_batch,
             max_body_chars: raw.max_body_chars,
         })
+    }
+
+    /// Requires `/v1/describe` to refuse a bad Bearer token with 401 Problem Details.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrackerError`] when the answer is not a 401 problem details
+    /// answer, including when the plugin accepts the invalid token.
+    pub async fn check_unauthorized(&self) -> Result<(), TrackerError> {
+        let url = format!("{}/v1/describe", self.base);
+        let response = self
+            .http
+            .send(Method::GET, &url, Some(INVALID_TOKEN), &[], None)
+            .await
+            .map_err(|error| transport_error(&error, "describe auth", self.token.expose()))?;
+        if response.cross_origin_redirect {
+            return Err(self.redirect_error(response.status));
+        }
+        if response.status != 401 {
+            return Err(self.invalid(
+                "describe auth",
+                format!(
+                    "expected 401 for a bad Bearer token, got {}",
+                    response.status
+                ),
+            ));
+        }
+        validate_problem_shape(&response, 401, "describe auth", self.token.expose())
     }
 
     /// Creates one issue, sending `key` as `Idempotency-Key`.
@@ -351,38 +380,7 @@ impl PluginApi {
                 format!("expected 404, got {}", response.status),
             ));
         }
-        let content_type = response
-            .headers
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !content_type.starts_with("application/problem+json") {
-            return Err(self.invalid(
-                "find missing issue",
-                "the 404 answer is not application/problem+json",
-            ));
-        }
-        let parsed: Option<Value> = serde_json::from_str(&response.text).ok();
-        let Some(Value::Object(object)) = parsed else {
-            return Err(self.invalid("find missing issue", "the 404 answer is not a JSON object"));
-        };
-        let type_ok = object
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty());
-        let title_ok = object
-            .get("title")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty());
-        let status_ok = object.get("status").and_then(Value::as_u64) == Some(404);
-        if !type_ok || !title_ok || !status_ok {
-            return Err(self.invalid(
-                "find missing issue",
-                "the 404 problem details lack type, title or status 404",
-            ));
-        }
-        Ok(())
+        validate_problem_shape(&response, 404, "find missing issue", self.token.expose())
     }
 
     /// Reads the states of one batch of issues in one call.
@@ -646,6 +644,51 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+fn validate_problem_shape(
+    response: &crate::trackers::http::HttpResponse,
+    status: u16,
+    operation: &str,
+    token: &str,
+) -> Result<(), TrackerError> {
+    let invalid = |message: &str| TrackerError {
+        verdict: Verdict::Other,
+        retry_after: None,
+        detail: scrub(
+            &format!("plugin answered an invalid {operation} problem details: {message}"),
+            token,
+        ),
+        remaining: None,
+        status: Some(response.status),
+        unstamped: false,
+    };
+    let content_type = response
+        .headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !content_type.starts_with("application/problem+json") {
+        return Err(invalid("content type is not application/problem+json"));
+    }
+    let parsed: Option<Value> = serde_json::from_str(&response.text).ok();
+    let Some(Value::Object(object)) = parsed else {
+        return Err(invalid("body is not a JSON object"));
+    };
+    let type_ok = object
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    let title_ok = object
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    let status_ok = object.get("status").and_then(Value::as_u64) == Some(u64::from(status));
+    if !type_ok || !title_ok || !status_ok {
+        return Err(invalid("it lacks type, title or the matching status"));
+    }
+    Ok(())
+}
+
 fn transport_error(error: &HttpError, operation: &str, token: &str) -> TrackerError {
     let message = match error {
         HttpError::Address(message) => format!("invalid plugin URL: {message}"),
@@ -801,6 +844,15 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
             }
         };
     }
+
+    let auth = api.check_unauthorized().await;
+    step!(
+        "describe auth",
+        match auth {
+            Ok(()) => Ok("401 problem details".to_owned()),
+            Err(error) => Err(error.detail),
+        }
+    );
 
     let create_key = IdempotencyKey::generate();
     let title = "[FlakeRadar] Tracker check";

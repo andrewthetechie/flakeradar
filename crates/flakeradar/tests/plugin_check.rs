@@ -279,6 +279,7 @@ async fn the_check_passes_every_step_against_a_contract_plugin() {
     let joined = report.lines.join("\n");
     for expected in [
         "ok   describe:",
+        "ok   describe auth:",
         "ok   create issue:",
         "ok   create issue idempotency:",
         "ok   find by key:",
