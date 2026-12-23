@@ -52,16 +52,29 @@ pub const RESPONSE_TEXT_MAX: usize = 300;
 ///
 /// The body is read as text and as the JSON object it holds, and only
 /// [`Answer::new`] can build one, so the two always describe the same answer.
-#[derive(Debug, Clone)]
+/// The token stays here so text decoded from JSON or read from headers can be
+/// scrubbed again after decoding, when a JSON escape hid it from the raw mask.
+#[derive(Clone)]
 pub struct Answer {
     status: u16,
     headers: HeaderMap,
     text: String,
     body: Option<Value>,
+    token: Secret,
     location: Option<String>,
     final_url: Option<String>,
     cross_origin_redirect: bool,
     redirected: bool,
+}
+
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .field("cross_origin_redirect", &self.cross_origin_redirect)
+            .field("redirected", &self.redirected)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request that never reached GitHub.
@@ -84,6 +97,7 @@ impl Answer {
             headers,
             text,
             body,
+            token: Secret::new(String::new()),
             location: None,
             final_url: None,
             cross_origin_redirect: false,
@@ -97,17 +111,25 @@ impl Answer {
         status: u16,
         headers: HeaderMap,
         text: String,
+        token: Secret,
         location: Option<String>,
         final_url: String,
         cross_origin_redirect: bool,
         redirected: bool,
     ) -> Self {
         let mut answer = Self::new(status, headers, text);
+        answer.token = token;
         answer.location = location;
         answer.final_url = Some(final_url);
         answer.cross_origin_redirect = cross_origin_redirect;
         answer.redirected = redirected;
         answer
+    }
+
+    /// `text` with credentials masked and capped for a log line or detail.
+    #[must_use]
+    pub(crate) fn scrubbed(&self, text: &str) -> String {
+        crate::trackers::http::scrub(text, self.token.expose())
     }
 
     /// The redirect target, when the answer was a redirect.
@@ -241,11 +263,12 @@ impl Answer {
     /// The remaining rate limit, as a log line prints it.
     #[must_use]
     pub fn remaining_text(&self) -> String {
-        self.headers
+        let value = self
+            .headers
             .get("x-ratelimit-remaining")
             .and_then(|value| value.to_str().ok())
-            .unwrap_or("unknown")
-            .to_owned()
+            .unwrap_or("unknown");
+        self.scrubbed(value)
     }
 }
 
@@ -391,6 +414,7 @@ impl Api {
             answer.status,
             answer.headers,
             answer.text,
+            self.token.clone(),
             answer.location,
             answer.final_url,
             answer.cross_origin_redirect,

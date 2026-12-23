@@ -96,7 +96,7 @@ fn failure(answer: &Answer, success: Success) -> TrackerError {
     TrackerError {
         verdict,
         retry_after: None,
-        detail: format!("GitHub answered {status}: {message}"),
+        detail: answer.scrubbed(&format!("GitHub answered {status}: {message}")),
         remaining: (verdict == Verdict::RateLimited).then(|| answer.remaining_text()),
         status: Some(status),
         unstamped: false,
@@ -137,8 +137,19 @@ fn destination_from_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
+/// An absolute http(s) URL on the same origin as `web_base`.
+fn same_origin_url(raw: &str, web_base: &str) -> Option<String> {
+    let url = job_url(raw);
+    if url.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(&url).ok()?;
+    let base = url::Url::parse(web_base).ok()?;
+    (parsed.origin() == base.origin()).then_some(url)
+}
+
 /// One issue answer mapped to the found issue, for `destination`.
-fn found_issue(issue: &IssueRef, answer: &Answer, destination: &str) -> FoundIssue {
+fn found_issue(issue: &IssueRef, answer: &Answer, destination: &str, web_base: &str) -> FoundIssue {
     let number = answer.issue_number();
     let key = number.map_or_else(|| issue.key.clone(), |number| number.to_string());
     let issue_id = number.map_or_else(|| issue.issue_id.clone(), |number| number.to_string());
@@ -146,8 +157,8 @@ fn found_issue(issue: &IssueRef, answer: &Answer, destination: &str) -> FoundIss
         .json_object()
         .and_then(|object| object.get("html_url"))
         .and_then(serde_json::Value::as_str)
-        .map(job_url)
-        .filter(|url| !url.is_empty());
+        .map(|raw| answer.scrubbed(raw))
+        .and_then(|raw| same_origin_url(&raw, web_base));
     let url = html_url.unwrap_or_else(|| issue.url.clone());
     let (state, close_reason) = match answer.issue_state().as_deref() {
         Some("closed") => match answer.state_reason().as_deref() {
@@ -167,8 +178,8 @@ fn found_issue(issue: &IssueRef, answer: &Answer, destination: &str) -> FoundIss
 }
 
 /// One issue answer mapped into the shared outcome vocabulary.
-fn outcome_of(issue: &IssueRef, answer: &Answer) -> IssueOutcome {
-    let found = found_issue(issue, answer, &issue.destination);
+fn outcome_of(issue: &IssueRef, answer: &Answer, web_base: &str) -> IssueOutcome {
+    let found = found_issue(issue, answer, &issue.destination, web_base);
     match answer.issue_state().as_deref() {
         Some("open") => IssueOutcome::Open(found),
         Some("closed") => {
@@ -234,6 +245,7 @@ impl Tracker for GithubTracker {
                 .json_object()
                 .and_then(|object| object.get("login"))
                 .and_then(serde_json::Value::as_str)
+                .map(|login| answer.scrubbed(login))
                 .filter(|login| {
                     !login.is_empty()
                         && login.chars().count() <= 100
@@ -274,8 +286,8 @@ impl Tracker for GithubTracker {
                 .json_object()
                 .and_then(|object| object.get("html_url"))
                 .and_then(serde_json::Value::as_str)
-                .map(job_url)
-                .filter(|url| !url.is_empty())
+                .map(|raw| answer.scrubbed(raw))
+                .and_then(|raw| same_origin_url(&raw, &self.web_base))
                 .unwrap_or_else(|| {
                     format!(
                         "{}/{}/issues/{number}",
@@ -427,13 +439,14 @@ impl Tracker for GithubTracker {
                             .and_then(destination_from_url);
                         match moved {
                             Some(destination) if destination != issue.destination => {
-                                let found = found_issue(issue, &answer, &destination);
+                                let found =
+                                    found_issue(issue, &answer, &destination, &self.web_base);
                                 outcomes.push(IssueOutcome::Moved {
                                     to: destination,
                                     readable: Some(found),
                                 });
                             }
-                            _ => outcomes.push(outcome_of(issue, &answer)),
+                            _ => outcomes.push(outcome_of(issue, &answer, &self.web_base)),
                         }
                     }
                     Verdict::NotFound => {

@@ -9,6 +9,7 @@
 )]
 
 use crate::support::github_fixture;
+use crate::support::unstopped;
 use flakeradar::settings::Secret;
 use flakeradar::totp_key::{TotpKey, TotpKeys};
 use flakeradar::trackers::Api;
@@ -17,6 +18,7 @@ use flakeradar::trackers::http::Http;
 use flakeradar::trackers::registry::{self, TrackerState};
 use flakeradar_test_support::{
     CapturedLog, TEST_KEY, TestDb, make_project, make_test_case, make_tracker, settings,
+    system_clock,
 };
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -203,7 +205,15 @@ async fn create_issue_builds_urls_from_html_url_or_the_web_base_and_scrubs_error
         .and(path("/repos/acme/app/issues"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "number": 7,
-            "html_url": "https://forge.example/acme/app/issues/7"
+            "html_url": format!("{}/acme/app/issues/7", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/other/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 9,
+            "html_url": "https://elsewhere.example/acme/other/issues/9"
         })))
         .mount(&server)
         .await;
@@ -241,7 +251,21 @@ async fn create_issue_builds_urls_from_html_url_or_the_web_base_and_scrubs_error
         .await
         .expect("the issue creates");
     assert_eq!(created.key, "7");
-    assert_eq!(created.url, "https://forge.example/acme/app/issues/7");
+    assert_eq!(created.url, format!("{}/acme/app/issues/7", server.uri()));
+    let fallback = client
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/other",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the create answer parses");
+    assert_eq!(
+        fallback.url,
+        format!("{}/acme/other/issues/9", server.uri()),
+        "an html_url on another origin is refused"
+    );
 
     let issue = flakeradar::trackers::IssueRef {
         tracker_id: tracker.id,
@@ -330,7 +354,8 @@ async fn full_documented_answers_parse_from_the_whole_body() {
     assert_eq!(created.key, "1347");
     assert_eq!(
         created.url,
-        "https://github.com/octocat/Hello-World/issues/1347"
+        format!("{}/octocat/Hello-World/issues/1347", server.uri()),
+        "a github.com html_url is another origin than the stub, so the web base builds it"
     );
     let issue = flakeradar::trackers::IssueRef {
         tracker_id: tracker.id,
@@ -398,7 +423,7 @@ async fn a_no_credential_tracker_files_nothing_and_sends_no_request() {
         &[test.id],
         &settings(&[("FLAKERADAR_ISSUE_MIN_SCORE", "0.3")]),
         &loaded,
-        &flakeradar_test_support::system_clock(),
+        &system_clock(),
         &tokio_util::sync::CancellationToken::new(),
     )
     .await;
@@ -411,6 +436,177 @@ const _: fn() = || {
     let _ = TrackerToken::new("x");
     let _ = TotpKey::from_base64(TEST_KEY);
 };
+
+#[tokio::test]
+async fn a_json_escaped_token_never_reaches_a_detail_log_last_error_or_debug() {
+    const ESCAPED_TOKEN: &str = "ghs_super_secret_token";
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .flakiness_score(0.5)
+        .confirmed_flake_count(2)
+        .create(&db)
+        .await;
+    let server = MockServer::start().await;
+    let escaped = ESCAPED_TOKEN.replace('_', "\\u005F");
+    let body = format!("{{\"message\":\"Bad header {escaped}\"}}");
+    for (verb, route) in [
+        (method("GET"), "/user".to_owned()),
+        (method("POST"), "/repos/acme/app/issues".to_owned()),
+    ] {
+        Mock::given(verb)
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(401).set_body_string(body.clone()))
+            .mount(&server)
+            .await;
+    }
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(ESCAPED_TOKEN)
+        .create(&db)
+        .await;
+    let row = flakeradar_db::trackers::tracker_row(db.connection(), tracker.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let (result, logged) =
+        CapturedLog::during_call(async { client.check_connection().await }).await;
+    let error = result.expect_err("the 401 refuses");
+    assert!(!error.detail.contains(ESCAPED_TOKEN), "{}", error.detail);
+    assert!(error.detail.contains("***"), "{}", error.detail);
+    assert!(!logged.contains(ESCAPED_TOKEN), "{logged}");
+    assert!(!format!("{loaded:?} {row:?}").contains(ESCAPED_TOKEN));
+    let github = flakeradar::trackers::GithubTracker::new(
+        row,
+        Secret::new(ESCAPED_TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("the tracker builds");
+    assert!(!format!("{github:?}").contains(ESCAPED_TOKEN));
+
+    let settings = settings(&[
+        ("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "0.3"),
+    ]);
+    let (_report, logged) =
+        CapturedLog::during_call(flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            flakeradar_core::model::EntityKind::Test,
+            &[test.id],
+            &settings,
+            std::slice::from_ref(&loaded),
+            &system_clock(),
+            &unstopped(),
+        ))
+        .await;
+    assert!(!logged.contains(ESCAPED_TOKEN), "{logged}");
+    let row = flakeradar_db::trackers::tracker_row(db.connection(), tracker.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    let last_error = row.last_error.as_deref().unwrap_or_default();
+    assert!(!last_error.contains(ESCAPED_TOKEN), "{last_error}");
+    assert!(last_error.contains("***"), "{last_error}");
+}
+
+#[tokio::test]
+async fn a_rate_limit_header_and_a_long_message_are_scrubbed_and_capped() {
+    const SECRET: &str = "ghs_ratelimit_secret_token";
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("x-ratelimit-remaining", SECRET)
+                .set_body_json(json!({"message": "slow down"})),
+        )
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(SECRET)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("the 429 refuses");
+    let remaining = error.remaining.as_deref().unwrap_or_default();
+    assert!(!remaining.contains(SECRET), "{remaining}");
+    assert_eq!(remaining, "***");
+
+    let other = MockServer::start().await;
+    let long = "m".repeat(1000);
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": long})))
+        .mount(&other)
+        .await;
+    let long_tracker = make_tracker()
+        .name("Long")
+        .is_default(false)
+        .address(&other.uri())
+        .credential(SECRET)
+        .create(&db)
+        .await;
+    let loaded_long = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        long_tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let error = loaded_long
+        .ready()
+        .expect("ready")
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("the 403 refuses");
+    assert!(
+        error.detail.chars().count() <= 300,
+        "detail is capped: {}",
+        error.detail.chars().count()
+    );
+    assert!(!error.detail.contains(&"m".repeat(301)), "{}", error.detail);
+}
 
 #[tokio::test]
 async fn a_not_found_issue_probes_the_repo_for_readable_issues() {
