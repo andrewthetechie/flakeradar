@@ -16,10 +16,12 @@ use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, Value};
 use crate::{FIXTURE_INSTANT, TestDb, TestError};
 
 /// The `github_issue_*`-shaped view of one Test or Job's Issue link, for tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueLink {
     /// The linked issue number, if the row is a live link.
     pub number: Option<i32>,
+    /// The stored issue URL, when the row has a link.
+    pub url: Option<String>,
     /// Who filed the issue: FlakeRadar or somebody else.
     pub filed: Option<bool>,
     /// When the issue-state sync last checked the issue, if it has.
@@ -69,7 +71,7 @@ fn target_column(kind: EntityKind) -> &'static str {
 pub async fn link_of(db: &TestDb, kind: EntityKind, id: i32) -> IssueLink {
     let column = target_column(kind);
     let sql = format!(
-        "SELECT key, filed, checked_at, state, fixed_noted_at, closed_at FROM issue_links \
+        "SELECT key, url, filed, checked_at, state, fixed_noted_at, closed_at FROM issue_links \
          WHERE {column} = $1"
     );
     let row = db
@@ -84,6 +86,7 @@ pub async fn link_of(db: &TestDb, kind: EntityKind, id: i32) -> IssueLink {
     let Some(row) = row else {
         return IssueLink {
             number: None,
+            url: None,
             filed: None,
             checked_at: None,
             closed: false,
@@ -93,6 +96,7 @@ pub async fn link_of(db: &TestDb, kind: EntityKind, id: i32) -> IssueLink {
         };
     };
     let key: String = row.try_get("", "key").expect("a key");
+    let url: String = row.try_get("", "url").expect("a url");
     let state: String = row.try_get("", "state").expect("a state");
     let checked_at: Option<DateTime<FixedOffset>> = row.try_get("", "checked_at").expect("stamp");
     let noted_at: Option<DateTime<FixedOffset>> = row.try_get("", "fixed_noted_at").expect("stamp");
@@ -100,6 +104,7 @@ pub async fn link_of(db: &TestDb, kind: EntityKind, id: i32) -> IssueLink {
     if state == "closed" {
         return IssueLink {
             number: None,
+            url: Some(url),
             filed: None,
             checked_at: checked_at.map(|at| at.fixed_offset()),
             closed: false,
@@ -110,6 +115,7 @@ pub async fn link_of(db: &TestDb, kind: EntityKind, id: i32) -> IssueLink {
     }
     IssueLink {
         number: key.parse::<i32>().ok(),
+        url: Some(url),
         filed: row.try_get("", "filed").expect("filed"),
         checked_at: checked_at.map(|at| at.fixed_offset()),
         closed: state == "declined",

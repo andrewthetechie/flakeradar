@@ -10,6 +10,7 @@
 use std::ops::ControlFlow;
 
 use chrono::{DateTime, Utc};
+use flakeradar_core::helpers::job_url;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::{clock::SharedClock, issue_links};
 use sea_orm::ConnectionTrait;
@@ -238,7 +239,9 @@ fn refreshed_key_url(answer: &Answer, row: &issue_links::LinkedIssue) -> (String
         .json_object()
         .and_then(|body| body.get("html_url"))
         .and_then(serde_json::Value::as_str)
-        .map_or_else(|| row.url.clone(), str::to_owned);
+        .map(job_url)
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| row.url.clone());
     (key, url)
 }
 

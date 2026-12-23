@@ -1403,3 +1403,77 @@ async fn the_sync_rearm_clears_the_fixed_note_stamp_but_a_declined_link_keeps_it
         "the same Issue keeps the comment it already earned"
     );
 }
+
+#[tokio::test]
+async fn the_sync_refreshes_a_links_key_and_url_from_a_valid_answer() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    mount_issue(
+        &server,
+        "acme/app",
+        12,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "state": "open",
+            "number": 77,
+            "html_url": "https://github.com/acme/app/issues/77",
+        })),
+    )
+    .await;
+
+    sync(&db, &server).await;
+
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(77), "the key follows the answer's number");
+    assert_eq!(
+        link.url.as_deref(),
+        Some("https://github.com/acme/app/issues/77"),
+        "the URL follows a usable http(s) answer"
+    );
+}
+
+#[tokio::test]
+async fn the_sync_keeps_the_links_url_when_the_answer_has_no_usable_url() {
+    let db = TestDb::new().await.expect("a test database");
+    let empty = flaky_test(&db).await;
+    let script = flaky_test_in(&db, "acme/app", "second", "test_total_script").await;
+    stamp_link(&db, EntityKind::Test, empty, stamp().number(12)).await;
+    stamp_link(&db, EntityKind::Test, script, stamp().number(22)).await;
+    let server = MockServer::start().await;
+    mount_issue(
+        &server,
+        "acme/app",
+        12,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "state": "open",
+            "number": 12,
+            "html_url": "",
+        })),
+    )
+    .await;
+    mount_issue(
+        &server,
+        "acme/app",
+        22,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "state": "open",
+            "number": 22,
+            "html_url": "javascript:alert(1)",
+        })),
+    )
+    .await;
+
+    sync(&db, &server).await;
+
+    assert_eq!(
+        link_of(&db, EntityKind::Test, empty).await.url.as_deref(),
+        Some("https://github.com/acme/app/issues/12"),
+        "an empty html_url keeps the stored URL"
+    );
+    assert_eq!(
+        link_of(&db, EntityKind::Test, script).await.url.as_deref(),
+        Some("https://github.com/acme/app/issues/22"),
+        "a non-http URL keeps the stored URL"
+    );
+}
