@@ -144,10 +144,9 @@ pub(crate) fn name_refusal_issue(refusal: &args::NameRefusal) -> ValidationIssue
 /// A set of accepted spellings, as the 422 spells them: `'x', 'y' or 'z'`.
 fn expected_options(options: &[&'static str]) -> String {
     let names: Vec<String> = options.iter().map(|option| format!("'{option}'")).collect();
-    match names.split_last() {
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    }
+    names
+        .split_last()
+        .map_or_default(|(last, rest)| format!("{} or {last}", rest.join(", ")))
 }
 
 /// Records a rulebook range refusal, if the rule answered with one.
@@ -514,7 +513,7 @@ pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Jso
         ("q" = Option<String>, Query, description = "A literal substring of name, classname or file"),
         ("quarantined" = Option<bool>, Query, description = "The quarantine state to list"),
         ("acknowledged" = Option<bool>, Query, description = "The acknowledgement state to list"),
-        ("has_issue" = Option<bool>, Query, description = "Whether a GitHub issue is linked"),
+        ("has_issue" = Option<bool>, Query, description = "Whether an issue is linked"),
         ("new_within_days" = Option<i64>, Query, description = "Only Tests that became flaky in this many days, 1-90"),
         ("new" = Option<bool>, Query, description = "Only Tests first seen within the new-test window"),
         ("broken" = Option<bool>, Query, description = "Only Tests whose Fail streak reached the broken threshold")
@@ -875,7 +874,7 @@ pub async fn quarantine(
         ("page_size" = Option<i64>, Query, description = "How many Jobs a page holds, 1-100"),
         ("q" = Option<String>, Query, description = "A literal substring of the Job or Pipeline name"),
         ("pipeline" = Option<String>, Query, description = "An exact Pipeline name"),
-        ("has_issue" = Option<bool>, Query, description = "Whether a GitHub issue is linked"),
+        ("has_issue" = Option<bool>, Query, description = "Whether an issue is linked"),
         ("acknowledged" = Option<bool>, Query, description = "The acknowledgement state to list"),
         ("new_within_days" = Option<i64>, Query, description = "Only Jobs that became flaky in this many days, 1-90")
     ),

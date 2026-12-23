@@ -21,9 +21,10 @@ use serde_json::json;
 use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
+use crate::extract::SecretJson;
 use crate::extract::{ApiPath, ApiQuery, Validate};
 use crate::login_guard::{Key, Limit, Route};
-use crate::routes::login::{BODY_LIMIT, Client, SecretJson, bounded, internal, record, throttle};
+use crate::routes::login::{BODY_LIMIT, Client, bounded, internal, record, throttle};
 use crate::totp;
 
 /// The page size the activity list defaults to.

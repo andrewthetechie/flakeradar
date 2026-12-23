@@ -21,8 +21,8 @@ or invalid credential answers `401`. A known Caller that may not act answers
   pages, assets, first-run page and login page are also open. Every other route
   needs a Caller.
 - **Admin actions need an admin User session.** API tokens never pass as an
-  admin. User and token management, the Audit log, and Repo or Project deletion
-  require a signed-in admin User. Quarantine and acknowledge changes need a User
+  admin. User and token management, Tracker management, Repo assignment, the
+  Audit log, and Repo or Project deletion require a signed-in admin User. Quarantine and acknowledge changes need a User
   with write access, not an API token.
 - **Writes with a cookie need a matching Origin.** A browser write that uses the
   session cookie must carry a matching Origin. The Origin must match
@@ -53,17 +53,21 @@ or invalid credential answers `401`. A known Caller that may not act answers
   secret and shows the secret once. The token and session rules in
   [docs/access-reference.md](docs/access-reference.md) state how revocation and
   rotation take effect.
-- **Secrets.** `FLAKERADAR_ENCRYPTION_KEY` and its `_FILE` form (today they encrypt the
-  authenticator secrets), `FLAKERADAR_GITHUB_TOKEN`,
-  `FLAKERADAR_WEBHOOK_URLS`, and `FLAKERADAR_DATABASE_URL` are credentials. Keep
+- **Secrets.** `FLAKERADAR_ENCRYPTION_KEY` and its `_FILE` form encrypt the
+  authenticator secrets and the Tracker credentials stored in the database.
+  `FLAKERADAR_WEBHOOK_URLS` and `FLAKERADAR_DATABASE_URL` are credentials. Keep
   them out of the repository, logs and issue reports. The server hashes User
   passwords with Argon2id, and stores session, API token and OAuth secrets as
   SHA-256 hashes. `Debug` output redacts every secret. A log line or error names
   the setting or file, never a secret value.
-- **Retired settings.** The shared-token and insecure-start settings from 0.4
+- **Retired settings.** The old `FLAKERADAR_GITHUB_*` settings stop start-up
+  and name the new `FLAKERADAR_*` setting or the Trackers page. The token is
+  not imported; enter it on the Trackers page after the upgrade. The
+  shared-token and insecure-start settings from 0.4
   no longer configure the server. If either is present at start-up, the server
   logs one warning with its variable name and continues with the new
-  authentication path. `docs/upgrading-to-0.5.md` describes the replacement.
+  authentication path. `docs/upgrading-to-0.5.md` describes the replacement;
+  `docs/upgrading-to-0.6.md` covers the Issue link migration.
 - **Settings validation.** A setting outside what its field means stops start-up
   with exit status 1 instead of scoring wrongly. A NaN or out-of-range
   `FLAKERADAR_SCORE_DECAY` would otherwise mark every Test flaky.

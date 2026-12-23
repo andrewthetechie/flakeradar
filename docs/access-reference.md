@@ -27,7 +27,7 @@ Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/aut
 |---|---|
 | `read` | Read Repo data and the quarantine list inside the Scope. Read `/metrics` when the Scope covers all Repos. |
 | `write` | All `read` actions. Upload Reports, link and unlink issues, retry and delete failed Reports inside the Scope. A User also quarantines and acknowledges Tests and Jobs inside the Scope. |
-| `admin` | All `write` actions. Manage Users and API tokens, read the Audit log, and delete Repos and Projects. An admin always has all Repos. |
+| `admin` | All `write` actions. Manage Users and API tokens, manage Trackers and Repo Tracker assignment, read the Audit log, and delete Repos and Projects. An admin always has all Repos. |
 
 An API token has `read` or `write` access, never `admin`. Quarantine and acknowledge need a User session at `write` level or higher. An API token that tries them gets `403` with `This credential cannot make that decision`.
 
@@ -154,13 +154,13 @@ A `FLAKERADAR_TRUSTED_PROXIES` value controls which client address these limits 
 
 An enrollment starts with a pending secret. It turns on after the User enters one code from the authenticator app and the server accepts it. The server then stores ten recovery codes as SHA-256 hashes. Each recovery code works once. A recovery code ignores case, spaces, and dashes.
 
-The server encrypts the authenticator secret with AES-256-GCM under a key from `FLAKERADAR_ENCRYPTION_KEY` or `FLAKERADAR_ENCRYPTION_KEY_FILE`. Today this encryption key protects only authenticator secrets. The server stores the random nonce and a key id with the ciphertext. The ciphertext is bound to the User id, so a row moved to another User does not open.
+The server encrypts the authenticator secret with AES-256-GCM under a key from `FLAKERADAR_ENCRYPTION_KEY` or `FLAKERADAR_ENCRYPTION_KEY_FILE`. The same key encrypts Tracker credentials. The server stores the random nonce and a key id with the ciphertext. An authenticator ciphertext is bound to the User id, and a Tracker credential is bound to its Tracker id, so a row moved to another owner does not open.
 
 Without a key, the server does not offer 2FA. A User who has 2FA enabled still gets the second step when the key is missing or wrong. 2FA is never skipped because of a configuration error. A wrong or missing key refuses authenticator codes with `Authenticator codes cannot be checked on this server. Use a recovery code.` Recovery codes still work.
 
 A federated User has no FlakeRadar 2FA or recovery codes. FlakeRadar trusts the identity provider for the second factor.
 
-`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `stored 2FA secrets cannot be read` with `affected=<n>` and the restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `stored 2FA secrets cannot be read` with `affected=<n>` and the restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps. A Tracker whose credential cannot be read stays on the list as unreadable, files and checks nothing, and reports the problem on the Trackers page. A failing enabled Tracker shows admins a banner naming it and sets the `flakeradar_tracker_failing{tracker}` gauge; disabling it removes it from both, and no Notification is sent.
 
 To restore unreadable secrets, set `FLAKERADAR_ENCRYPTION_KEY` back to their key, or set the old key as `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
 
@@ -202,10 +202,12 @@ Common actions:
 
 - Sign-in and account: `login`, `login.second_factor_required`, `login.challenge_failed`, `auth.refused`, `logout`, `password.change`, `password.reset`, `session.end`, `totp.enable`, `totp.disable`, `totp.recovery_used`, `totp.blocked`.
 - Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `user.convert`, `link.create`, `link.replace`, `link.cancel`, `link.use`, `group_mapping.update`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
+- Trackers and assignments: `tracker.create`, `tracker.update`, `tracker.credential`, `tracker.disable`, `tracker.enable`, `tracker.delete`, `repo.assign`.
 - Repo data: `report.upload`, `report.retry`, `report.delete`, `test.quarantine`, `test.unquarantine`, `test.acknowledge`, `test.unacknowledge`, `job.acknowledge`, `job.unacknowledge`, `issue.link`, `issue.unlink`, `repo.delete`, `project.delete`.
 - MCP: `mcp.approve`, `mcp.disconnect`, plus `issue.link` and `issue.unlink` with `client_name`.
 - Audit: `audit.export`.
 - Read counts: `read.repos`, `read.tests`, `read.summary`, `read.jobs`, `read.quarantine`, `read.reports`, `read.ci_runs`, `read.metrics`, `read.mcp`.
+- Refused reads and tests: `tracker.read`, `tracker.test`, `repo.read`. The server records each on a refusal only.
 
 A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A Group mapping change to a User also records `source: "group_mapping"`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A first-login User also records `provider_username`. The User's `created_by_name` is `identity provider`. A `user.convert` entry records `from` and `to`. A `link.create` or `link.replace` entry names the User id as target and records `replaced` and `expires_at`. A `link.use` entry records `replaced`. A `link.cancel` entry records `reason` when an account change caused the cancellation.
 

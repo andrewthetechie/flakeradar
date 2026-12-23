@@ -200,25 +200,31 @@ fn a_tier_literal_outside_the_tier_module_is_flagged() {
     assert!(quiet.is_empty(), "an unrelated line is reported: {quiet:?}");
 }
 
-/// The prefix of a flat GitHub setting read: `Settings`' `github_*` fields, named
-/// through any receiver variable. The files it is enforced in are the GitHub
-/// modules and the settings tool, `crates/flakeradar/src/mcp/tools/get_settings.rs`.
-const GITHUB_FLAT_FIELD: &str = "settings.github_";
+/// The flat filing setting fields the projection exists to wrap.
+const FLAT_FILING_FIELDS: [&str; 7] = [
+    "settings.issue_min_score",
+    "settings.issue_min_proven_flakes",
+    "settings.issue_min_failures",
+    "settings.sync_batch",
+    "settings.fixed_streak",
+    "settings.close_fixed",
+    "settings.reopen_days",
+];
 
-/// The directory whose modules must read the `Settings::github` projection instead
+/// The directory whose modules must read the `Settings::filing` projection instead
 /// of the flat fields, and which this scan covers alongside the settings tool
 /// `crates/flakeradar/src/mcp/tools/get_settings.rs`.
-const GITHUB_SCAN_DIR: &str = "crates/flakeradar/src/github/";
+const GITHUB_SCAN_DIR: &str = "crates/flakeradar/src/trackers/";
 
 /// The settings tool the scan covers as well as the directory: it answers the same
-/// GitHub gates, so it reads the projection too.
+/// filing gates, so it reads the projection too.
 const GITHUB_TOOL_FILE: &str = "crates/flakeradar/src/mcp/tools/get_settings.rs";
 
-/// Every line of a file under `crates/flakeradar/src/github/`, or of the settings
-/// tool `crates/flakeradar/src/mcp/tools/get_settings.rs`, that names a flat GitHub
+/// Every line of a file under `crates/flakeradar/src/trackers/`, or of the settings
+/// tool `crates/flakeradar/src/mcp/tools/get_settings.rs`, that names a flat filing
 /// setting field, each naming the file, the line and the line itself.
 ///
-/// No scanned file is exempt: every GitHub module and the settings tool reads the
+/// No scanned file is exempt: every Tracker module and the settings tool reads the
 /// projection. The match is case-sensitive, like `rg`'s default, and files outside
 /// the directory and the tool answer nothing at all.
 fn github_flat_read_offences(name: &str, text: &str) -> Vec<String> {
@@ -227,17 +233,17 @@ fn github_flat_read_offences(name: &str, text: &str) -> Vec<String> {
     }
     let mut offences = Vec::new();
     for (number, line) in text.lines().enumerate() {
-        if line.contains(GITHUB_FLAT_FIELD) {
+        if FLAT_FILING_FIELDS.iter().any(|field| line.contains(field)) {
             offences.push(format!("{name}:{}: {}", number + 1, line.trim()));
         }
     }
     offences
 }
 
-/// The GitHub modules and the settings tool read their configuration through the
-/// `github()` projection: no source file under `crates/flakeradar/src/github/`, and
-/// not `crates/flakeradar/src/mcp/tools/get_settings.rs`, names a flat `github_*`
-/// field of `Settings`.
+/// The Tracker modules and the settings tool read their configuration through the
+/// `filing()` projection: no source file under `crates/flakeradar/src/trackers/`, and
+/// not `crates/flakeradar/src/mcp/tools/get_settings.rs`, names a flat filing field
+/// of `Settings`.
 #[test]
 fn the_github_modules_and_the_settings_tool_read_the_projection_not_the_flat_fields() {
     let offences: Vec<String> = sources()
@@ -246,25 +252,25 @@ fn the_github_modules_and_the_settings_tool_read_the_projection_not_the_flat_fie
         .collect();
     assert!(
         offences.is_empty(),
-        "these lines read a flat GitHub setting field; `Settings::github()` answers \
+        "these lines read a flat filing setting field; `Settings::filing()` answers \
          the projection:\n{}",
         offences.join("\n")
     );
 }
 
-/// A flat read written back into a GitHub module is flagged, and neither the
+/// A flat read written back into a Tracker module is flagged, and neither the
 /// projection call nor an unrelated line is.
 #[test]
 fn a_flat_github_read_inside_the_github_modules_is_flagged() {
     let offences = github_flat_read_offences(
-        "crates/flakeradar/src/github/filing.rs",
-        "    let score = settings.github_issue_min_score;\n",
+        "crates/flakeradar/src/trackers/filing.rs",
+        "    let score = settings.issue_min_score;\n",
     );
     assert_eq!(
         offences,
         vec![
-            "crates/flakeradar/src/github/filing.rs:1: \
-              let score = settings.github_issue_min_score;"
+            "crates/flakeradar/src/trackers/filing.rs:1: \
+              let score = settings.issue_min_score;"
         ],
         "the flat read is reported with its file and line"
     );
@@ -272,32 +278,32 @@ fn a_flat_github_read_inside_the_github_modules_is_flagged() {
     assert_eq!(
         github_flat_read_offences(
             "crates/flakeradar/src/mcp/tools/get_settings.rs",
-            "    let score = settings.github_issue_min_score;\n",
+            "    let score = settings.sync_batch;\n",
         ),
         vec![
             "crates/flakeradar/src/mcp/tools/get_settings.rs:1: \
-              let score = settings.github_issue_min_score;"
+              let score = settings.sync_batch;"
         ],
         "the flat read is reported in the settings tool as well"
     );
     // The projection call spells no flat field, so it never reads as an offence,
-    // and neither does a line that names no GitHub setting at all.
+    // and neither does a line that names no filing setting at all.
     for text in [
-        "    let score = settings.github().issue_min_score;\n",
+        "    let score = settings.filing().issue_min_score;\n",
         "    let url = &settings.public_url;\n",
     ] {
-        let clean = github_flat_read_offences("crates/flakeradar/src/github/notes.rs", text);
+        let clean = github_flat_read_offences("crates/flakeradar/src/trackers/notes.rs", text);
         assert!(clean.is_empty(), "{text:?} is reported: {clean:?}");
     }
     // A file outside the scanned directory answers nothing even when it spells the
     // field — this file is such a file.
     assert!(
         github_flat_read_offences(
-            "crates/flakeradar/tests/github/filing.rs",
-            "    let score = settings.github_issue_min_score;\n",
+            "crates/flakeradar/tests/trackers/filing.rs",
+            "    let score = settings.issue_min_score;\n",
         )
         .is_empty(),
-        "a file outside the GitHub modules is scanned"
+        "a file outside the Tracker modules is scanned"
     );
 }
 

@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use flakeradar_core::{dto::ReadinessOut, model::ReportStatus};
+use flakeradar_db::trackers::{TrackerHealth, tracker_health};
 use flakeradar_db::{
     DbError, QueueFacts, WORKER_LOCK_KEY, job_tier_counts, last_processed_at, queue_facts,
     reachable, report_status_counts, test_tier_counts,
@@ -40,6 +41,10 @@ const LAST_PROCESSED_HELP: &str = "# HELP flakeradar_last_report_processed_times
 
 /// The HELP and TYPE lines of the unreadable 2FA secret gauge.
 const UNREADABLE_HEADER: &str = "# HELP flakeradar_totp_unreadable_secrets Users with 2FA on whose secret no configured key opens.\n# TYPE flakeradar_totp_unreadable_secrets gauge\n";
+
+/// The HELP line of the failing-Tracker gauge.
+const TRACKER_FAILING_HELP: &str =
+    "# HELP flakeradar_tracker_failing 1 when an enabled Tracker is failing, 0 when it is healthy.";
 
 /// The answer `GET /api/health` gives.
 #[derive(Debug, Serialize, ToSchema)]
@@ -173,6 +178,7 @@ struct Snapshot {
     tests: BTreeMap<String, i64>,
     jobs: BTreeMap<String, i64>,
     last_processed: Option<f64>,
+    trackers: Vec<TrackerHealth>,
 }
 
 /// Reads every number one scrape reports.
@@ -183,7 +189,22 @@ async fn collect(pool: &DatabaseConnection) -> Result<Snapshot, DbError> {
         tests: test_tier_counts(pool).await?,
         jobs: job_tier_counts(pool).await?,
         last_processed: last_processed_at(pool).await?,
+        trackers: tracker_health(pool).await?,
     })
+}
+
+/// Escapes a Prometheus label value's backslash, quote and newline characters.
+fn escape_label(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 /// Renders one scrape.
@@ -229,6 +250,15 @@ fn render(snapshot: &Snapshot) -> String {
             let count = counts.get(tier).copied().unwrap_or_default();
             lines.push(format!("{metric}{{tier=\"{tier}\"}} {count}"));
         }
+    }
+    lines.push(TRACKER_FAILING_HELP.to_owned());
+    lines.push("# TYPE flakeradar_tracker_failing gauge".to_owned());
+    for tracker in snapshot.trackers.iter().filter(|tracker| tracker.enabled) {
+        lines.push(format!(
+            "flakeradar_tracker_failing{{tracker=\"{}\"}} {}",
+            escape_label(&tracker.name),
+            u8::from(tracker.failing)
+        ));
     }
     lines.push(LAST_PROCESSED_HELP.to_owned());
     lines.push("# TYPE flakeradar_last_report_processed_timestamp_seconds gauge".to_owned());
@@ -281,6 +311,7 @@ mod tests {
     //! The scrape's rendering needs no database.
 
     use super::{QueueFacts, Snapshot, render, render_seconds};
+    use flakeradar_db::trackers::TrackerHealth;
     use std::collections::BTreeMap;
 
     #[test]
@@ -306,6 +337,7 @@ mod tests {
             tests: BTreeMap::new(),
             jobs: BTreeMap::new(),
             last_processed: None,
+            trackers: Vec::new(),
         };
         let body = render(&snapshot);
         assert!(body.contains("flakeradar_oldest_pending_report_age_seconds 0.0"));
@@ -317,6 +349,8 @@ mod tests {
         assert!(!body.lines().any(|line| line
             .starts_with("flakeradar_last_report_processed_timestamp_seconds ")));
         assert!(body.contains("# TYPE flakeradar_last_report_processed_timestamp_seconds gauge"));
+        assert!(body.contains("# TYPE flakeradar_tracker_failing gauge"));
+        assert!(!body.contains("flakeradar_tracker_failing{"));
         assert!(body.ends_with('\n'));
     }
 
@@ -332,6 +366,11 @@ mod tests {
             tests: BTreeMap::from([("flaky".to_owned(), 3)]),
             jobs: BTreeMap::from([("suspect".to_owned(), 4)]),
             last_processed: Some(1_700_000_000.0),
+            trackers: vec![TrackerHealth {
+                name: "GitHub".to_owned(),
+                enabled: true,
+                failing: false,
+            }],
         };
         let body = render(&snapshot);
         assert!(body.contains("flakeradar_reports{status=\"pending\"} 2"));
@@ -341,6 +380,7 @@ mod tests {
         assert!(body.contains("flakeradar_processor_leader 1"));
         assert!(body.contains("flakeradar_tests{tier=\"flaky\"} 3"));
         assert!(body.contains("flakeradar_jobs{tier=\"suspect\"} 4"));
+        assert!(body.contains("flakeradar_tracker_failing{tracker=\"GitHub\"} 0"));
         assert!(body.contains("flakeradar_last_report_processed_timestamp_seconds 1700000000.0"));
         for metric in [
             "flakeradar_reports",
@@ -348,9 +388,44 @@ mod tests {
             "flakeradar_processor_leader",
             "flakeradar_tests",
             "flakeradar_jobs",
+            "flakeradar_tracker_failing",
             "flakeradar_last_report_processed_timestamp_seconds",
         ] {
             assert_eq!(body.matches(&format!("# TYPE {metric} gauge")).count(), 1);
         }
+    }
+
+    #[test]
+    fn a_tracker_label_escapes_quotes_backslashes_and_newlines_and_skips_disabled_trackers() {
+        let snapshot = Snapshot {
+            facts: QueueFacts {
+                leader: false,
+                pending: 0,
+                oldest: 0.0,
+            },
+            statuses: BTreeMap::new(),
+            tests: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            last_processed: None,
+            trackers: vec![
+                TrackerHealth {
+                    name: "a\"b\\c\nd".to_owned(),
+                    enabled: true,
+                    failing: true,
+                },
+                TrackerHealth {
+                    name: "Disabled".to_owned(),
+                    enabled: false,
+                    failing: true,
+                },
+            ],
+        };
+        let body = render(&snapshot);
+        assert!(
+            body.lines()
+                .any(|line| line == "flakeradar_tracker_failing{tracker=\"a\\\"b\\\\c\\nd\"} 1"),
+            "{body}"
+        );
+        assert!(!body.contains("Disabled"));
     }
 }

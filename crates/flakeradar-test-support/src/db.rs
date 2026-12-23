@@ -16,6 +16,7 @@
 use std::fmt::Write as _;
 use std::process;
 use std::sync::Arc;
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +28,45 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Builder;
 
 use crate::{error::TestError, postgres::with_database};
+
+/// A log sink that formats records into a discard and evaluates their fields.
+struct TestLog;
+
+impl tracing::log::Log for TestLog {
+    fn enabled(&self, metadata: &tracing::log::Metadata<'_>) -> bool {
+        metadata.target().starts_with("flakeradar")
+    }
+
+    fn log(&self, record: &tracing::log::Record<'_>) {
+        let _ =
+            std::io::Write::write_fmt(&mut std::io::sink(), format_args!("{}\n", record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+static TEST_LOG: TestLog = TestLog;
+
+/// Installs quiet process-wide log sinks so tracing fields evaluate in tests.
+///
+/// The tracing subscriber is off, so a thread's own capture, as
+/// [`crate::CapturedLog`] installs, is the only subscriber that formats events.
+/// Tracing's log compatibility path still evaluates and formats every field
+/// into the discard, which covers the field lines and proves they never panic.
+fn install_log_subscriber() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::level_filters::LevelFilter::OFF)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        let _ = tracing::log::set_logger(&TEST_LOG);
+        tracing::log::set_max_level(tracing::log::LevelFilter::Trace);
+        tracing::log::logger().flush();
+    });
+}
 
 /// Advisory-lock key that serializes template-database creation.
 ///
@@ -60,6 +100,7 @@ impl TestDb {
     /// Returns [`TestError`] when no server is available, the template cannot
     /// be created or migrated, or the clone cannot be opened.
     pub async fn new() -> Result<Self, TestError> {
+        install_log_subscriber();
         let server_url = crate::postgres::ensure_postgres()?;
         let maintenance_url = with_database(&server_url, MAINTENANCE_DATABASE)?;
         let maintenance = connect(&maintenance_url, 1).await?;
@@ -92,6 +133,7 @@ impl TestDb {
     /// Returns [`TestError`] when no server is available or the database cannot
     /// be created or opened.
     pub async fn empty() -> Result<Self, TestError> {
+        install_log_subscriber();
         let server_url = crate::postgres::ensure_postgres()?;
         let maintenance_url = with_database(&server_url, MAINTENANCE_DATABASE)?;
         let maintenance = connect(&maintenance_url, 1).await?;

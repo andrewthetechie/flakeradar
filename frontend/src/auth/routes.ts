@@ -59,6 +59,7 @@ export const UI_PATHS = [
   "/admin/users",
   "/admin/group-mappings",
   "/admin/tokens",
+  "/admin/trackers",
   "/admin/repos",
   "/admin/audit",
 ] as const;
@@ -70,6 +71,7 @@ const SIGNED_IN_PATHS: readonly string[] = [
   "/admin/users",
   "/admin/group-mappings",
   "/admin/tokens",
+  "/admin/trackers",
   "/admin/repos",
   "/admin/audit",
 ];

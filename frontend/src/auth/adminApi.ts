@@ -4,6 +4,7 @@
 // shell's unauthorized hook by the time the page sees the throw.
 
 import { request, type AccessLevel, type EventPage, type LoginMethod } from "./api";
+import type { TrackerKind } from "../api";
 
 // --- Users -----------------------------------------------------------------
 
@@ -307,12 +308,16 @@ export const saveGroupMappings = (update: GroupMappingUpdate) =>
 export interface RepoDeleteResult {
   repo: string;
   deleted: { tests: number; executions: number; jobs: number; reports: number };
+  /** Every Issue link key the removed rows stored. */
+  issue_keys: string[];
 }
 
 export interface ProjectDeleteResult {
   repo: string;
   project: string;
   deleted: { tests: number; executions: number; jobs: number; reports: number };
+  /** Every Issue link key the removed Tests stored. */
+  issue_keys: string[];
 }
 
 export const deleteRepo = (repo: string) =>
@@ -323,3 +328,128 @@ export const deleteProject = (repo: string, project: string) =>
     "DELETE",
     `/api/repos/${repo}/projects/${project}`,
   ) as Promise<ProjectDeleteResult>;
+
+// --- Trackers (issue 435) --------------------------------------------------
+
+/** One Tracker as the admin API serves it: no credential ever appears here. */
+export type TrackerCredentialState = "none" | "ready" | "unreadable";
+
+export interface TrackerInfo {
+  id: number;
+  name: string;
+  kind: TrackerKind;
+  address: string;
+  issue_label: string;
+  declined_label: string;
+  default_destination: string | null;
+  enabled: boolean;
+  is_default: boolean;
+  has_credential: boolean;
+  link_count: number;
+  assigned_repos: number;
+  credential_state: TrackerCredentialState;
+  last_success_at: string | null;
+  last_error_at: string | null;
+  last_error: string | null;
+}
+
+export interface TrackerList {
+  items: TrackerInfo[];
+  total: number;
+}
+
+export interface TrackerCreate {
+  name: string;
+  kind: TrackerKind;
+  address: string;
+  issue_label: string;
+  declined_label: string;
+  default_destination: string | null;
+  enabled: boolean;
+  is_default: boolean;
+}
+
+/** Only the fields that moved; a changed address or kind clears the credential
+ *  server-side. `default_destination: null` clears it, absence keeps it. */
+export interface TrackerPatch {
+  name?: string;
+  kind?: TrackerKind;
+  address?: string;
+  issue_label?: string;
+  declined_label?: string;
+  default_destination?: string | null;
+  enabled?: boolean;
+  is_default?: boolean;
+}
+
+export interface TrackerTest {
+  ok: boolean;
+  detail: string;
+}
+
+export const fetchTrackers = () =>
+  request<TrackerList>("GET", "/api/admin/trackers") as Promise<TrackerList>;
+
+export const createTracker = (tracker: TrackerCreate) =>
+  request<TrackerInfo>("POST", "/api/admin/trackers", tracker) as Promise<TrackerInfo>;
+
+export const updateTracker = (id: number, patch: TrackerPatch, confirm = false) =>
+  request<TrackerInfo>(
+    "PATCH",
+    `/api/admin/trackers/${id}${confirm ? "?confirm=true" : ""}`,
+    patch,
+  ) as Promise<TrackerInfo>;
+
+export const replaceTrackerCredential = (id: number, credential: string) =>
+  request<TrackerInfo>("PUT", `/api/admin/trackers/${id}/credential`, {
+    credential,
+  }) as Promise<TrackerInfo>;
+
+export const setTrackerEnabled = (id: number, enabled: boolean) =>
+  request<TrackerInfo>(
+    "POST",
+    `/api/admin/trackers/${id}/${enabled ? "enable" : "disable"}`,
+  ) as Promise<TrackerInfo>;
+
+export const testTracker = (id: number) =>
+  request<TrackerTest>("POST", `/api/admin/trackers/${id}/test`) as Promise<TrackerTest>;
+
+export const deleteTracker = (id: number, confirm = false) =>
+  request<void>("DELETE", `/api/admin/trackers/${id}${confirm ? "?confirm=true" : ""}`);
+
+// --- Repo Tracker and Destination assignments (issue 435) ------------------
+
+export interface RepoAssignment {
+  repo: string;
+  use_default_tracker: boolean;
+  tracker_id: number | null;
+  tracker_name: string | null;
+  effective_tracker_id: number | null;
+  effective_tracker_name: string | null;
+  effective_tracker_kind: TrackerKind | null;
+  destination: string | null;
+  effective_destination: string | null;
+  forge_kind: "github" | "gitlab" | "forgejo" | null;
+  forge_address: string | null;
+}
+
+export interface RepoAssignmentList {
+  items: RepoAssignment[];
+  total: number;
+}
+
+export interface RepoAssignmentChoice {
+  use_default_tracker: boolean;
+  tracker_id: number | null;
+  destination: string | null;
+}
+
+export const fetchRepoAssignments = () =>
+  request<RepoAssignmentList>("GET", "/api/admin/repos") as Promise<RepoAssignmentList>;
+
+export const assignRepo = (repo: string, choice: RepoAssignmentChoice) =>
+  request<RepoAssignment>(
+    "PUT",
+    `/api/admin/repos/assignment?repo=${encodeURIComponent(repo)}`,
+    choice,
+  ) as Promise<RepoAssignment>;

@@ -76,6 +76,7 @@ describe("path predicates", () => {
     expect(isSignedInPath("/account")).toBe(true);
     expect(isSignedInPath("/admin/audit")).toBe(true);
     expect(isSignedInPath("/admin/group-mappings")).toBe(true);
+    expect(isSignedInPath("/admin/trackers")).toBe(true);
     expect(isSignedInPath("/admin/other")).toBe(false);
     expect(isSignedInPath("/")).toBe(false);
     expect(isAuthPage("/login")).toBe(true);

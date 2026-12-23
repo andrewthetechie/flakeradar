@@ -1,6 +1,6 @@
 import type { History, TestCase } from "../api";
 import { breakable } from "../breakable";
-import { daysUntil } from "../format";
+import { daysUntil, formatIssueKey } from "../format";
 import { safeHttpUrl } from "../safeUrl";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
@@ -48,17 +48,15 @@ export function TestDrawer({
           </h2>
           <div className="mb-3 text-xs text-muted [overflow-wrap:anywhere]">
             {breakable(history.test.classname || history.test.suite)}
-            {history.test.github_issue_number != null && (
+            {history.test.issue != null && (
               <>
                 {" "}
                 ·{" "}
                 <IssueLink
-                  number={history.test.github_issue_number}
-                  url={history.test.github_issue_url}
-                  closed={history.test.github_issue_closed}
+                  issue={history.test.issue}
                   className="text-link underline-offset-2 hover:underline"
                 >
-                  issue #{history.test.github_issue_number}
+                  issue {formatIssueKey(history.test.issue)}
                 </IssueLink>
               </>
             )}

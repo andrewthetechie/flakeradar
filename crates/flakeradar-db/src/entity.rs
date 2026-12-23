@@ -23,8 +23,8 @@
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::{
     classify::FailureCategory, dto::JobOut, dto::TestOut, helpers::escape_like, helpers::is_broken,
-    helpers::issue_url, helpers::job_issue_url, helpers::tier_for, model::EntityKind, model::Tier,
-    model::Trend, types::Score,
+    helpers::tier_for, model::EntityKind, model::Tier, model::Trend, tracker::IssueOut,
+    tracker::IssueState, tracker::TrackerKind, types::Score,
 };
 use sea_orm::{ConnectionTrait, QueryResult, Value};
 
@@ -49,18 +49,12 @@ pub(crate) struct Entity {
     pub(crate) from: &'static str,
     /// The same join without the `FROM` keyword, for the headline counts.
     pub(crate) tally_from: &'static str,
-    /// The Issue-link columns the link engines read, with their leading comma:
-    /// [`row_prefix`] places them between the entity's own columns and the
-    /// impact columns, which it supplies.
-    pub(crate) locked_select: &'static str,
     /// The Score history joined to the scored table and its parents.
     pub(crate) history_from: &'static str,
     /// The Score-history table that holds the entity's own history.
     pub(crate) history_table: &'static str,
     /// The column naming the owner: the Test's or the Job's id.
     pub(crate) owner_column: &'static str,
-    /// The entity's GitHub issue column.
-    pub(crate) issue_column: &'static str,
     /// The search condition for a caller's search text, holding the pattern bind.
     pub(crate) search: fn(&str) -> Fragment,
     /// The column an exact-name lookup narrows by: a Test's classname, a Job's
@@ -78,8 +72,6 @@ pub(crate) struct Entity {
     /// How the entity's queries are named in the error a statement that
     /// answered nothing gives: nothing for a Test, `job ` for a Job.
     pub(crate) prefix: &'static str,
-    /// Whether only a GitHub Pipeline's entity can hold an Issue link (ADR 0008).
-    pub(crate) provider_only: bool,
     /// The columns the quarantine decision stores, in the order its values bind,
     /// or `None` for an entity no quarantine can name. `None` is what makes a
     /// quarantine on a Job a pairing [`crate::decision::set_decision`] refuses,
@@ -126,22 +118,17 @@ const TEST: Entity = Entity {
     tally_from: "test_cases t \
         JOIN projects p ON p.id = t.project_id \
         JOIN repos r ON r.id = p.repo_id",
-    locked_select: ", t.github_issue_checked_at AS checked_at, \
-        t.github_issue_closed AS closed, \
-        t.github_issue_fixed_noted_at AS fixed_noted_at",
     history_from: "test_score_history h \
         JOIN test_cases t ON t.id = h.test_case_id \
         JOIN projects p ON p.id = t.project_id \
         JOIN repos r ON r.id = p.repo_id",
     history_table: "test_score_history",
     owner_column: "test_case_id",
-    issue_column: "t.github_issue_number",
     search: test_search,
     lookup_column: "t.classname",
     scope_repo: "r.name",
     scope_project: Some("p.name"),
     prefix: "",
-    provider_only: false,
     quarantine: Some(&[
         "quarantined",
         "quarantined_at",
@@ -164,25 +151,52 @@ const JOB: Entity = Entity {
     tally_from: "jobs j \
         JOIN pipelines p ON p.id = j.pipeline_id \
         JOIN repos r ON r.id = p.repo_id",
-    locked_select: ", j.github_issue_checked_at AS checked_at, \
-        j.github_issue_closed AS closed, \
-        j.github_issue_fixed_noted_at AS fixed_noted_at",
     history_from: "job_score_history h \
         JOIN jobs j ON j.id = h.job_id \
         JOIN pipelines p ON p.id = j.pipeline_id \
         JOIN repos r ON r.id = p.repo_id",
     history_table: "job_score_history",
     owner_column: "job_id",
-    issue_column: "j.github_issue_number",
     search: job_search,
     lookup_column: "p.name",
     scope_repo: "r.name",
     scope_project: None,
     prefix: "job ",
-    provider_only: true,
     quarantine: None,
     acknowledge: &["acknowledged_until", "acknowledge_reason"],
 };
+
+/// The Issue link columns a row statement selects, with their leading comma.
+pub(crate) const ISSUE_COLUMNS: &str = ", tk.name AS issue_tracker_name, tk.kind AS issue_tracker_kind, \
+     il.key AS issue_key, il.url AS issue_url, il.state AS issue_state";
+
+/// The joins that bring a row's active Issue link and its Tracker, when one exists.
+#[must_use]
+pub(crate) const fn issue_join(kind: EntityKind) -> &'static str {
+    match kind {
+        EntityKind::Test => {
+            " LEFT JOIN issue_links il ON il.test_case_id = t.id AND il.state <> 'closed' \
+             LEFT JOIN trackers tk ON tk.id = il.tracker_id"
+        }
+        EntityKind::Job => {
+            " LEFT JOIN issue_links il ON il.job_id = j.id AND il.state <> 'closed' \
+             LEFT JOIN trackers tk ON tk.id = il.tracker_id"
+        }
+    }
+}
+
+/// Whether `alias` has an active Issue link, as a `WHERE` condition.
+#[must_use]
+pub(crate) fn link_exists(alias: &str, kind: EntityKind) -> String {
+    let column = match kind {
+        EntityKind::Test => "test_case_id",
+        EntityKind::Job => "job_id",
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM issue_links il WHERE il.{column} = {alias}.id \
+         AND il.state <> 'closed')"
+    )
+}
 
 /// The descriptor `kind` is scored by.
 #[must_use]
@@ -214,8 +228,14 @@ pub(crate) fn row_prefix(kind: EntityKind, since: DateTime<Utc>, extra_select: &
     let descriptor = entity(kind);
     let (lateral, values) = impact_lateral_sql(kind, since).into_parts();
     let mut prefix = Fragment::new(format!(
-        "{}{}{} {}{} ",
-        descriptor.select, extra_select, IMPACT_COLUMNS, descriptor.from, lateral
+        "{}{}{}{} {}{} {} ",
+        descriptor.select,
+        extra_select,
+        ISSUE_COLUMNS,
+        IMPACT_COLUMNS,
+        descriptor.from,
+        issue_join(kind),
+        lateral
     ));
     for value in values {
         prefix.bind(value);
@@ -302,16 +322,12 @@ pub(crate) struct TestFlags {
     pub(crate) score: Score,
     /// Consecutive failures, newest first.
     pub(crate) fail_streak: i64,
-    /// The GitHub issue the Test is linked to.
-    pub(crate) github_issue_number: Option<i64>,
     /// When the Test was first seen.
     pub(crate) first_seen_at: DateTime<Utc>,
     /// The tier the score falls in.
     pub(crate) tier: Tier,
     /// Whether the Fail streak reached the broken threshold.
     pub(crate) broken: bool,
-    /// The linked issue's url, built from the caller's Repo name.
-    pub(crate) github_issue_url: Option<String>,
     /// Whether the Test was first seen within the new-test window.
     pub(crate) new: bool,
 }
@@ -324,27 +340,57 @@ pub(crate) struct TestFlags {
 /// it passes the name it already holds.
 pub(crate) fn test_flags(
     row: &QueryResult,
-    repo: &str,
+    _repo: &str,
     settings: &ReadSettings,
 ) -> Result<TestFlags, DbError> {
     let score = score(get(row, "flakiness_score")?, "flakiness_score")?;
     // The tier reads the row's stored flaky state, so a score that drifted back
     // under the Flake threshold still lists as flaky until the state clears.
     let flaky = optional_timestamp(row, "flaky_since")?.is_some();
-    let issue_number: Option<i32> = get(row, "github_issue_number")?;
-    let issue_number = issue_number.map(id);
     let fail_streak = i64::from(get::<i32>(row, "fail_streak")?);
     let first_seen_at = timestamp(row, "first_seen_at")?;
     Ok(TestFlags {
         tier: tier_for(score, flaky),
         broken: is_broken(fail_streak, settings.broken_streak),
-        github_issue_url: issue_url(repo, issue_number),
         new: is_new(first_seen_at, settings),
         score,
         fail_streak,
-        github_issue_number: issue_number,
         first_seen_at,
     })
+}
+
+/// Reads the active Issue link columns a row statement selected, when one exists.
+///
+/// # Errors
+///
+/// Returns [`DbError::UnusableStoredValue`] for a stored Tracker kind or state the
+/// enums do not cover.
+pub(crate) fn issue_out(row: &QueryResult) -> Result<Option<IssueOut>, DbError> {
+    let key: Option<String> = get(row, "issue_key")?;
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let tracker: String = get(row, "issue_tracker_name")?;
+    let kind_text: String = get(row, "issue_tracker_kind")?;
+    let tracker_kind =
+        TrackerKind::from_wire(&kind_text).ok_or_else(|| DbError::UnusableStoredValue {
+            column: "trackers.kind",
+            what: "a Tracker kind",
+            detail: kind_text.clone(),
+        })?;
+    let state_text: String = get(row, "issue_state")?;
+    let state = IssueState::from_wire(&state_text).ok_or_else(|| DbError::UnusableStoredValue {
+        column: "issue_links.state",
+        what: "an Issue link state",
+        detail: state_text.clone(),
+    })?;
+    Ok(Some(IssueOut {
+        tracker,
+        tracker_kind,
+        key,
+        url: get(row, "issue_url")?,
+        state,
+    }))
 }
 
 /// Reads one Test row into its response shape.
@@ -383,9 +429,7 @@ pub(crate) fn test_out(
         quarantine_expires_at: optional_timestamp(row, "quarantine_expires_at")?,
         acknowledged_until: optional_timestamp(row, "acknowledged_until")?,
         acknowledge_reason: get(row, "acknowledge_reason")?,
-        github_issue_number: flags.github_issue_number,
-        github_issue_url: flags.github_issue_url,
-        github_issue_closed: get(row, "github_issue_closed")?,
+        issue: issue_out(row)?,
         first_seen_at: flags.first_seen_at,
         new: flags.new,
         impacted_runs: get(row, "impacted_runs")?,
@@ -402,9 +446,6 @@ pub(crate) fn job_out(row: &QueryResult, trend: Option<Trend>) -> Result<JobOut,
     let flaky = optional_timestamp(row, "flaky_since")?.is_some();
     let repo: String = get(row, "repo_name")?;
     let provider: String = get(row, "provider")?;
-    let issue_number: Option<i32> = get(row, "github_issue_number")?;
-    let issue_number = issue_number.map(id);
-    let github_issue_url = job_issue_url(&repo, &provider, issue_number);
     Ok(JobOut {
         id: id(get(row, "id")?),
         repo,
@@ -421,9 +462,7 @@ pub(crate) fn job_out(row: &QueryResult, trend: Option<Trend>) -> Result<JobOut,
         summary: get(row, "summary")?,
         acknowledged_until: optional_timestamp(row, "acknowledged_until")?,
         acknowledge_reason: get(row, "acknowledge_reason")?,
-        github_issue_number: issue_number,
-        github_issue_url,
-        github_issue_closed: get(row, "github_issue_closed")?,
+        issue: issue_out(row)?,
         impacted_runs: get(row, "impacted_runs")?,
         impacted_branches: get(row, "impacted_branches")?,
         time_lost_seconds: get(row, "time_lost_seconds")?,
@@ -490,9 +529,8 @@ pub(crate) async fn locked_entity_row(
     entity_id: i64,
     settings: &ReadSettings,
 ) -> Result<Option<QueryResult>, DbError> {
-    let descriptor = entity(kind);
-    let alias = descriptor.alias;
-    let mut prefix = row_prefix(kind, impact_since(settings), descriptor.locked_select);
+    let alias = entity(kind).alias;
+    let mut prefix = row_prefix(kind, impact_since(settings), "");
     let id_placeholder = prefix.bind(Value::from(entity_id));
     let (sql, values) = prefix.into_parts();
     one(
@@ -581,15 +619,13 @@ mod tests {
     /// the narrowing column the exact-match lookups bind, and the one per-target
     /// rule the link engine answers from the descriptor.
     #[test]
-    fn each_descriptor_names_its_history_table_owner_and_provider_rule() {
+    fn each_descriptor_names_its_history_table_and_owner() {
         assert_eq!(entity(EntityKind::Test).history_table, "test_score_history");
         assert_eq!(entity(EntityKind::Job).history_table, "job_score_history");
         assert_eq!(entity(EntityKind::Test).owner_column, "test_case_id");
         assert_eq!(entity(EntityKind::Job).owner_column, "job_id");
         assert_eq!(entity(EntityKind::Test).lookup_column, "t.classname");
         assert_eq!(entity(EntityKind::Job).lookup_column, "p.name");
-        assert!(entity(EntityKind::Job).provider_only);
-        assert!(!entity(EntityKind::Test).provider_only);
     }
 
     /// The per-decision column sets: quarantine's four columns belong to Tests

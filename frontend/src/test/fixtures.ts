@@ -3,7 +3,19 @@
 // lets the builder answer the rest with neutral values, so adding a field to the
 // interface is one edit here instead of one per test file. The module imports
 // from `../api` only, so any test or source file can import it.
-import type { Job, TestCase } from "../api";
+import type { Issue, Job, TestCase } from "../api";
+
+/** An Issue link with neutral values, plus the caller's overrides (ADR 0018). */
+export function anIssue(overrides: Partial<Issue> = {}): Issue {
+  return {
+    tracker: "GitHub",
+    tracker_kind: "github",
+    key: "12",
+    url: "https://github.com/acme/app/issues/12",
+    state: "open",
+    ...overrides,
+  };
+}
 
 /** A Tests row with every property set to a neutral value, plus the caller's overrides. */
 export function aTest(overrides: Partial<TestCase> = {}): TestCase {
@@ -33,9 +45,7 @@ export function aTest(overrides: Partial<TestCase> = {}): TestCase {
     quarantine_expires_at: null,
     acknowledged_until: null,
     acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
+    issue: null,
     first_seen_at: "",
     new: false,
     impacted_runs: 0,
@@ -63,9 +73,7 @@ export function aJob(overrides: Partial<Job> = {}): Job {
     summary: false,
     acknowledged_until: null,
     acknowledge_reason: null,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
+    issue: null,
     impacted_runs: 0,
     impacted_branches: 0,
     time_lost_seconds: 0,

@@ -26,7 +26,8 @@ services:
   # After the first start, create the first admin (it prompts for a password):
   #   docker compose run --rm flakeradar admin create admin
   # Sign in at http://127.0.0.1:8000 and create API tokens on /admin/tokens.
-  # See docs/access.md for the model and docs/upgrading-to-0.5.md for the upgrade order.
+  # See docs/access.md for the model, docs/upgrading-to-0.5.md for authentication
+  # and docs/upgrading-to-0.6.md for Issue links.
   flakeradar:
     build:
       context: .

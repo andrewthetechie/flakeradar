@@ -386,9 +386,13 @@ async fn a_failure_entry_carries_every_field() {
             "fail_streak": 0,
             "broken": false,
             "quarantined": true,
-            "github_issue_number": 9,
-            "github_issue_url": "https://github.com/acme/app/issues/9",
-            "github_issue_closed": false,
+            "issue": {
+                "tracker": "GitHub",
+                "tracker_kind": "github",
+                "key": "9",
+                "url": "https://github.com/acme/app/issues/9",
+                "state": "open"
+            },
             "new": false
         }])
     );
@@ -875,9 +879,13 @@ async fn a_failed_job_carries_every_field() {
             "flakiness_score": 0.1,
             "confirmed_flake_count": 1,
             "clean_streak": 2,
-            "github_issue_number": 4,
-            "github_issue_url": "https://github.com/acme/app/issues/4",
-            "github_issue_closed": false
+            "issue": {
+                "tracker": "GitHub",
+                "tracker_kind": "github",
+                "key": "4",
+                "url": "https://github.com/acme/app/issues/4",
+                "state": "open"
+            }
         }])
     );
 }
@@ -995,15 +1003,13 @@ async fn a_summary_job_alone_is_unexplained() {
             "flakiness_score": 0.0,
             "confirmed_flake_count": 0,
             "clean_streak": 0,
-            "github_issue_number": null,
-            "github_issue_url": null,
-            "github_issue_closed": false
+            "issue": null
         }])
     );
 }
 
 #[tokio::test]
-async fn a_non_github_job_has_no_issue_url() {
+async fn a_non_github_job_reads_its_stored_issue() {
     let db = TestDb::new().await.expect("a test database");
     let pipeline = make_pipeline()
         .repo("acme/app")
@@ -1025,8 +1031,16 @@ async fn a_non_github_job_has_no_issue_url() {
     let body = get(&app(&db, &[]), &url("100", "acme/app", ""))
         .await
         .json();
-    assert_eq!(body["failed_jobs"][0]["github_issue_number"], 4);
-    assert_eq!(body["failed_jobs"][0]["github_issue_url"], Value::Null);
+    assert_eq!(
+        body["failed_jobs"][0]["issue"],
+        json!({
+            "tracker": "GitHub",
+            "tracker_kind": "github",
+            "key": "4",
+            "url": "https://github.com/acme/app/issues/4",
+            "state": "open",
+        })
+    );
 }
 
 #[tokio::test]

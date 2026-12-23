@@ -52,6 +52,7 @@ pub mod score_history;
 pub mod sql;
 mod tier;
 pub mod totp;
+pub mod trackers;
 
 /// The `SeaORM` entities, generated from the baseline schema by `sea-orm-cli`.
 ///
@@ -79,7 +80,8 @@ pub use batching::{CHUNK, chunks, owned_chunks};
 pub use connect::{DbSettings, connect, connect_session, is_postgres_url};
 #[doc(inline)]
 pub use deletes::{
-    DeleteError, DeletedProject, DeletedRepo, ProjectDelete, delete_project, delete_repo,
+    DeleteError, DeletedProject, DeletedRepo, FiledIssue, ProjectDelete, delete_project,
+    delete_repo,
 };
 #[doc(inline)]
 pub use error::DbError;

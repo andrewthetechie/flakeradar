@@ -68,6 +68,12 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 | `GET /api/admin/audit.csv` | admin User session | Download matching Audit entries as CSV |
 | `GET`, `PUT /api/admin/group-mappings` | admin User session | List the Group mapping rules, or save the rules with the preview and the earlier rules they replace. A save applies the rules to every Federated User. See [Group mapping](access.md#group-mapping) |
 | `POST /api/admin/group-mappings/preview` | admin User session | Count the Users and admins that saving these rules changes. A rule field problem answers `422` |
+| `GET /api/admin/trackers`, `POST /api/admin/trackers` | admin User session | List Trackers with counts or create one |
+| `GET`, `PATCH`, `DELETE /api/admin/trackers/{id}` | admin User session | Read, change, or delete one Tracker |
+| `PUT /api/admin/trackers/{id}/credential` | admin User session | Replace the Tracker credential |
+| `POST /api/admin/trackers/{id}/disable`, `/enable`, `/test` | admin User session | Disable, enable, or test the Tracker connection |
+| `GET /api/admin/repos` | admin User session | List Repo Tracker assignments |
+| `PUT /api/admin/repos/assignment?repo=` | admin User session | Choose a Repo's Tracker and Destination |
 
 ## Ingest
 
@@ -102,7 +108,7 @@ For refused or failed reports, see the
 | `POST /api/tests/{id}/quarantine` | `write`, User session | Set or clear quarantine. The body is `{"quarantined": bool, "reason"?: str (max 500), "expires_in_days"?: int (1 to 365)}`. The response is the test, with `quarantine_reason` and `quarantine_expires_at`. Removing the quarantine clears the reason and the expiry. |
 | `POST /api/tests/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the test, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a test that does not exist. |
 | `GET /api/quarantine?repo=&project=` | `read` | The quarantined tests of one repo and project, for the test runner. Each item has `reason` and `expires_at`. See [Quarantine](concepts.md#quarantine). |
-| `PUT /api/tests/{id}/issue?replace=` | `write` | Link a GitHub issue filed elsewhere. The body is `{"number": int, "url"?: str}`. The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
+| `PUT /api/tests/{id}/issue?replace=` | `write` | Link an issue filed elsewhere. The body is `{"number": int, "url"?: str}`. The issue must be in the Repo's Destination. The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
 | `DELETE /api/tests/{id}/issue` | `write` | Unlink the issue of a test. |
 
 Each test execution has `attempt` and `failure_category`. `attempt` is 0 for
@@ -119,7 +125,7 @@ These parameters of `GET /api/tests` filter and sort the leaderboard:
   classname or file. It includes stable tests.
 - `quarantined=true` lists each quarantined test, including stable tests.
 - `acknowledged=true` lists each acknowledged test, including stable tests.
-- `has_issue` filters by linked GitHub issue.
+- `has_issue` filters by live Issue link.
 - `new_within_days` (1 to 90) lists only new flaky tests, which are tests that
   became flaky in the last N days. It shows only flaky tests.
 - `new=true` lists each test first seen within `NEW_TEST_DAYS` days. Listed tests
@@ -150,11 +156,11 @@ the three, because such a run is not the test's cost. `sort=impact` ranks by
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/jobs?repo=&include_stable=&sort=&page=&page_size=&q=&pipeline=&has_issue=&acknowledged=&new_within_days=` | `read` | The jobs leaderboard for a repo, worst first. `q` (200 characters maximum) filters by a literal substring of the job or pipeline name and includes stable jobs. `pipeline` filters by the exact pipeline name. `has_issue` filters by linked GitHub issue. `acknowledged=true` lists each acknowledged job, including stable jobs. `acknowledged=false` lists jobs with no live acknowledgement. `new_within_days` (1 to 90) lists only new flaky jobs, those that became flaky in the last N days. It shows only flaky jobs. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the jobs that broke the most CI runs first. Every job answer also carries `impacted_runs`, `impacted_branches` and `time_lost_seconds`, defined as [for a test](#impact-fields). The counts cover the last 30 days, from the job's unexplained failed executions only. That is the same rule the job score uses, so a failure that a failing test explains costs the job nothing. Its `time_lost_seconds` sums `completed_at - started_at` over those executions that have both timestamps. |
+| `GET /api/jobs?repo=&include_stable=&sort=&page=&page_size=&q=&pipeline=&has_issue=&acknowledged=&new_within_days=` | `read` | The jobs leaderboard for a repo, worst first. `q` (200 characters maximum) filters by a literal substring of the job or pipeline name and includes stable jobs. `pipeline` filters by the exact pipeline name. `has_issue` filters by live Issue link. `acknowledged=true` lists each acknowledged job, including stable jobs. `acknowledged=false` lists jobs with no live acknowledgement. `new_within_days` (1 to 90) lists only new flaky jobs, those that became flaky in the last N days. It shows only flaky jobs. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the jobs that broke the most CI runs first. Every job answer also carries `impacted_runs`, `impacted_branches` and `time_lost_seconds`, defined as [for a test](#impact-fields). The counts cover the last 30 days, from the job's unexplained failed executions only. That is the same rule the job score uses, so a failure that a failing test explains costs the job nothing. Its `time_lost_seconds` sums `completed_at - started_at` over those executions that have both timestamps. |
 | `GET /api/jobs/summary?repo=` | `read` | Job summary tiles, and `pipelines`: the sorted, distinct pipeline names of the scope. The scope is that repo, or all repos without `repo`. `job_executions_30d` and `job_failures_30d` are the sums of job score history over the last 30 days. |
 | `GET /api/jobs/{id}/history?limit=` | `read` | One job: recent job executions, each marked `passed`, `failed`, `explained` or `skipped`, with the tests that explain them, `score_history` (90 days), `clean_streak` and `trend`. |
 | `POST /api/jobs/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the job, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a job that does not exist. |
-| `PUT /api/jobs/{id}/issue?replace=`, `DELETE /api/jobs/{id}/issue` | `write` | The same as for a test. GitHub pipelines only. |
+| `PUT /api/jobs/{id}/issue?replace=`, `DELETE /api/jobs/{id}/issue` | `write` | The same as for a test, for a Job of any CI provider. |
 
 ## CI runs
 
@@ -183,32 +189,33 @@ A repo delete clears these rows in one transaction:
 - all its projects, tests, runs, executions and score history.
 - its pipelines, jobs and job executions.
 - its reports in any status, `pending` and `failed` included.
+- its Issue links and remembered closes.
 
 FlakeRadar normalizes the names, so `ACME/App` deletes `acme/app`. An unknown
 repo gives `404`. The response is
-`{repo, deleted: {tests, executions, jobs, reports}, github_issue_numbers}`.
+`{repo, deleted: {tests, executions, jobs, reports}, issue_keys}`.
 
 A project delete clears the tests, runs, executions, score history and
 reports of that project, in any status. The repo, its other projects, and its
-pipelines and jobs stay. Thus `jobs` is always `0`, and
-`github_issue_numbers` lists only the issues of the deleted tests, never the
-issue of a job. An unknown project gives `404`. The response is
-`{repo, project, deleted: {tests, executions, jobs, reports}, github_issue_numbers}`.
+pipelines and jobs stay. Thus `jobs` is always `0`, and `issue_keys` lists only
+the issues of the deleted tests, never the issue of a job. An unknown project
+gives `404`. The response is
+`{repo, project, deleted: {tests, executions, jobs, reports}, issue_keys}`.
 
-`github_issue_numbers` lists each issue that the deleted tests and jobs point
-at. It is empty when the GitHub integration was never used. FlakeRadar treats
-the two kinds of link differently:
+`issue_keys` lists each live Issue link key that the deleted tests and jobs
+point at. It is empty when the deleted rows had no link. FlakeRadar treats the
+two kinds of link differently:
 
 - An issue that FlakeRadar filed would otherwise stay open, with permalinks
-  that now give 404. When the operator configures the GitHub integration, FlakeRadar
-  comments on each of these issues and then closes it, after the delete
-  commits. This is best effort. FlakeRadar logs a GitHub failure, does not
-  report it, and does not change the response.
+  that now give 404. Through each affected Tracker, FlakeRadar comments on the
+  issue and then closes it after the delete commits. This is best effort.
+  FlakeRadar logs a Tracker failure, does not report it, and does not change the
+  response.
 - An issue that a person linked is never changed. FlakeRadar does not comment
   on it or close it. It only lists the issue, so that you can close it.
 
-Without a GitHub token, FlakeRadar makes no GitHub calls. You must then close
-all the issues yourself, also the issues that FlakeRadar filed.
+A disabled Tracker or one without a readable credential makes no call. You must
+then close all the issues yourself, also the issues that FlakeRadar filed.
 
 The admin UI at `/admin/repos` has the delete buttons. The MCP server has no
 delete tool. Deleting data is an admin task.

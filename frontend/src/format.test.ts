@@ -10,6 +10,7 @@ import {
   daysUntil,
   formatDay,
   formatExpiry,
+  formatIssueKey,
   formatScore,
   formatWhen,
   isAcknowledged,
@@ -141,5 +142,28 @@ describe("no hand copies remain", () => {
         expect(source, `${name} still contains ${s}`).not.toContain(s);
       }
     }
+  });
+});
+
+describe("formatIssueKey", () => {
+  it("prefixes a GitHub key with a hash and leaves another Tracker kind alone", () => {
+    expect(
+      formatIssueKey({
+        tracker: "GitHub",
+        tracker_kind: "github",
+        key: "12",
+        url: "",
+        state: "open",
+      }),
+    ).toBe("#12");
+    expect(
+      formatIssueKey({
+        tracker: "GitLab",
+        tracker_kind: "gitlab",
+        key: "12",
+        url: "",
+        state: "open",
+      }),
+    ).toBe("12");
   });
 });

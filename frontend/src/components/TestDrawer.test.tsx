@@ -2,7 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { History } from "../api";
-import { aTest } from "../test/fixtures";
+import { aTest, anIssue } from "../test/fixtures";
 import { retryLabel } from "./TestDetail";
 import { TestDrawer } from "./TestDrawer";
 
@@ -180,8 +180,10 @@ describe("TestDrawer", () => {
     renderDrawer({
       test: {
         ...history.test,
-        github_issue_number: 5,
-        github_issue_url: "https://github.com/andrewthetechie/writers-app/issues/5",
+        issue: anIssue({
+          key: "5",
+          url: "https://github.com/andrewthetechie/writers-app/issues/5",
+        }),
       },
     });
     expect(screen.getByRole("link", { name: "issue #5" })).toHaveAttribute(
@@ -190,18 +192,18 @@ describe("TestDrawer", () => {
     );
   });
 
-  it("labels the linked issue closed as not planned", () => {
+  it("labels the linked issue declined", () => {
     renderDrawer({
       test: {
         ...history.test,
-        github_issue_number: 5,
-        github_issue_url: "https://github.com/andrewthetechie/writers-app/issues/5",
-        github_issue_closed: true,
+        issue: anIssue({
+          key: "5",
+          url: "https://github.com/andrewthetechie/writers-app/issues/5",
+          state: "declined",
+        }),
       },
     });
-    expect(
-      screen.getByRole("link", { name: "issue #5 (closed as not planned)" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "issue #5 (declined)" })).toBeInTheDocument();
   });
 
   it("never renders a non-http location URL as a link", () => {

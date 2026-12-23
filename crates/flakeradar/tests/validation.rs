@@ -842,6 +842,9 @@ async fn the_quarantine_body_reads_its_numbers_as_documented() {
 #[tokio::test]
 async fn the_issue_body_reads_its_number_as_documented() {
     let db = TestDb::new().await.expect("a test database is available");
+    flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let id = one_test(&db).await;
     let app = test_app(&db);
     for body in [json!({"number": "5"}), json!({"number": 5.0})] {
@@ -853,7 +856,7 @@ async fn the_issue_body_reads_its_number_as_documented() {
         )
         .await;
         assert_eq!(reply.status, StatusCode::OK, "{body}: {}", reply.text());
-        assert_eq!(reply.json()["github_issue_number"], json!(5), "{body}");
+        assert_eq!(reply.json()["issue"]["key"], json!("5"), "{body}");
     }
     let bad_url = json!({"number": 5, "url": 5});
     let reply = send_json(

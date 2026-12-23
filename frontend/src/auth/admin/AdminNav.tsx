@@ -5,6 +5,7 @@ const TABS = [
   { path: "/admin/users", label: "Users" },
   { path: "/admin/group-mappings", label: "Group mapping" },
   { path: "/admin/tokens", label: "API tokens" },
+  { path: "/admin/trackers", label: "Trackers" },
   { path: "/admin/repos", label: "Repos" },
   { path: "/admin/audit", label: "Audit log" },
 ] as const;

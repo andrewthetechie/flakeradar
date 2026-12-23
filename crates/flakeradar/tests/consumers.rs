@@ -38,10 +38,7 @@ use serde_json::{Value, json};
 
 /// The settings a consumer test runs with.
 fn settings_pairs() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("FLAKERADAR_WEBHOOK_URLS", ""),
-        ("FLAKERADAR_GITHUB_TOKEN", ""),
-    ]
+    vec![("FLAKERADAR_WEBHOOK_URLS", "")]
 }
 
 /// A GET as an all-Repos read caller.
@@ -387,7 +384,7 @@ struct FabroFailure {
     confirmed_flake_count: i64,
     failure_category: Option<String>,
     message: String,
-    github_issue_number: Option<i64>,
+    issue: Option<Value>,
 }
 
 /// One failed Job in a CI run.
@@ -546,7 +543,7 @@ async fn fabro_reads_a_ci_runs_failures_through_the_writers_app_payloads() {
     assert_eq!(failure.confirmed_flake_count, 1);
     assert_eq!(failure.failure_category.as_deref(), Some("assertion"));
     assert!(failure.message.starts_with("AssertionError"));
-    assert_eq!(failure.github_issue_number, None);
+    assert_eq!(failure.issue, None);
     assert!(failure.flakiness_score >= 0.0);
     for job in &failures.failed_jobs {
         assert_ne!(job.ci_job_id, "");

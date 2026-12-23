@@ -20,6 +20,7 @@ interface Row {
  * none of them carries `schema_as`.
  */
 const ANSWERS: ReadonlyArray<Row> = [
+  { interface: "Issue", schema: "IssueOut" },
   { interface: "TestCase", schema: "TestOut" },
   { interface: "Job", schema: "JobOut" },
   { interface: "TestPage", schema: "TestPage" },

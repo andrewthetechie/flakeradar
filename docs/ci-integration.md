@@ -80,7 +80,7 @@ strategy:
     root: backend
 ```
 
-Each variant then has its own score, history, quarantine and GitHub issue. That
+Each variant then has its own score, history, quarantine and issue link. That
 is the cost as well as the gain: the same Test appears once per Project, and a
 quarantine applies to one Project's Test (it is stored under `repo` and
 `project`), as does the issue link, so a Test that is flaky on both variants
@@ -201,7 +201,7 @@ stores that try as a pass. Thus the test is still a proven flake, and
 still fails, and the failed tries explain it.
 
 Each failed retry counts as one failure. This includes the count for
-`FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES`. With 2 retries, one run can add 3
+`FLAKERADAR_ISSUE_MIN_FAILURES`. With 2 retries, one run can add 3
 failures.
 
 ## Send job results
@@ -359,9 +359,10 @@ call only `GET /job`, so it cannot list the jobs of a pipeline. The reporter
 job needs a project access token with the Reporter role and the `read_api`
 scope, as `GITLAB_TOKEN`.
 
-Issue links are for GitHub only
-([ADR 0008](adr/0008-issue-links-from-other-filers.md)). A GitLab job gets a
-flakiness score and job executions, but no issue link and no issue filing.
+Issue links and issue filing work for Jobs of every CI provider through the
+Repo's Tracker ([ADR 0018](adr/0018-trackers-and-the-plugin-contract.md)). A
+GitLab job in a Repo assigned to a GitHub Tracker can link a GitHub issue and
+file one there.
 
 ## Failures of one CI run
 
@@ -391,7 +392,8 @@ The response has these fields:
   above 0 means that some results are missing.
 - `failures` has one entry for each test that failed or errored in a run of
   that attempt. Each entry has the current `tier`, `flakiness_score`,
-  `confirmed_flake_count`, `clean_streak` and `quarantined` of the test, so
+  `confirmed_flake_count`, `clean_streak` and `quarantined` of the test, and
+  `issue`, its Issue link object or `null`, so
   you can apply your own threshold. `new` is `true` while the test was first
   seen fewer than `NEW_TEST_DAYS` days ago, so a recently added test can be
   told apart from an old test that started to flake. `infra_suspect` is `true`
@@ -406,7 +408,8 @@ The response has these fields:
   first 1 KB of the failure message. The list holds at most 500 entries. When
   there are more, `truncated` is `true`, and `total_failures` gives the full
   count.
-- `failed_jobs` lists the failed jobs of that attempt. `outcome` is `explained`
+- `failed_jobs` lists the failed jobs of that attempt. Each entry carries
+  `issue`, the Issue link object of the job or `null`. `outcome` is `explained`
   when a failing test in the same job explains the failure. It is also
   `explained` when the job is a summary job (`summary: true`) and another
   non-summary job in the attempt failed. It is `unexplained` for a failure in
@@ -483,7 +486,7 @@ until `reports.pending` is 0. It then keeps only the failures with the
 - Tier and score.
 - Proven flakes.
 - Quarantined.
-- The GitHub issue link.
+- The Issue link.
 
 Above the table, it writes one line, for example
 `3 of 5 failures are known flaky tests`. A failure is known flaky when one of

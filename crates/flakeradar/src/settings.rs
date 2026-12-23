@@ -43,8 +43,8 @@ pub const DEFAULT_PORT: u16 = 8000;
 
 /// A configuration value that must never reach a log line.
 ///
-/// The API token, the GitHub token, the Webhook URLs (ADR 0009) and the database
-/// URL's password are credentials, so they are wrapped rather than stored as
+/// The API token, the Webhook URLs (ADR 0009) and the database URL's password are
+/// credentials, so they are wrapped rather than stored as
 /// plain strings: a derived `Debug` on any struct holding one prints the
 /// wrapper's redacted form, not the secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -200,6 +200,17 @@ pub enum SettingsError {
     /// check and the pool refuse a URL in the same words.
     #[error("{}", flakeradar_db::DbError::NotPostgres)]
     NotPostgres,
+    /// An old GitHub-named setting is still present.
+    ///
+    /// The message names the variable and its replacement, or the Trackers page;
+    /// it never repeats the value, because the old token setting held a secret.
+    #[error("{variable} is a removed setting: {replacement}")]
+    LegacySetting {
+        /// The old variable name.
+        variable: String,
+        /// What to use instead.
+        replacement: &'static str,
+    },
     /// An identity-provider setting is unusable. It never carries a secret.
     #[error("{variable}: {detail}")]
     OidcConfig {
@@ -711,47 +722,81 @@ fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError
     Ok(())
 }
 
-/// Reads the `GITHUB_*` variables into `settings`, in field order./// Reads the `GITHUB_*` variables into `settings`, in field order.
+/// Old setting names and what each became.
 ///
-/// [`Settings::from_map`] reads one variable per field in the order the struct
-/// lists them; the eight GitHub fields are grouped here so the list it holds
-/// stays one setting per line and a new field has one obvious place to land.
-fn read_github(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError> {
+/// Every name stops start-up so a filing gate or token cannot silently stop
+/// applying after an upgrade. The replacement text names a new variable or the
+/// Trackers page and never holds a value.
+const LEGACY_SETTINGS: [(&str, &str); 9] = [
+    (
+        "FLAKERADAR_GITHUB_TOKEN",
+        "enter the credential on the Trackers page",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_LABEL",
+        "set the label on the Trackers page",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_MIN_SCORE",
+        "use FLAKERADAR_ISSUE_MIN_SCORE",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES",
+        "use FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES",
+    ),
+    (
+        "FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES",
+        "use FLAKERADAR_ISSUE_MIN_FAILURES",
+    ),
+    ("FLAKERADAR_GITHUB_SYNC_BATCH", "use FLAKERADAR_SYNC_BATCH"),
+    (
+        "FLAKERADAR_GITHUB_FIXED_STREAK",
+        "use FLAKERADAR_FIXED_STREAK",
+    ),
+    (
+        "FLAKERADAR_GITHUB_CLOSE_FIXED",
+        "use FLAKERADAR_CLOSE_FIXED",
+    ),
+    (
+        "FLAKERADAR_GITHUB_REOPEN_DAYS",
+        "use FLAKERADAR_REOPEN_DAYS",
+    ),
+];
+
+/// Refuses the first old GitHub-named setting present in `values`.
+///
+/// The check runs before any value is parsed, so an old name stops start-up
+/// whatever its value, including an empty token.
+fn reject_legacy_settings(values: &BTreeMap<String, String>) -> Result<(), SettingsError> {
+    for (variable, replacement) in LEGACY_SETTINGS {
+        if values.contains_key(variable) {
+            return Err(SettingsError::LegacySetting {
+                variable: variable.to_owned(),
+                replacement,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reads the filing settings shared by every Tracker into `settings`, in field order.
+fn read_filing(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError> {
+    set_if_some(&mut settings.issue_min_score, raw.float("ISSUE_MIN_SCORE")?);
     set_if_some(
-        &mut settings.github_token,
-        raw.text("GITHUB_TOKEN").map(Secret::new),
+        &mut settings.issue_min_proven_flakes,
+        raw.whole("ISSUE_MIN_PROVEN_FLAKES")?,
     );
     set_if_some(
-        &mut settings.github_issue_label,
-        raw.text("GITHUB_ISSUE_LABEL"),
+        &mut settings.issue_min_failures,
+        raw.whole("ISSUE_MIN_FAILURES")?,
     );
+    set_if_some(&mut settings.sync_batch, raw.whole("SYNC_BATCH")?);
+    set_if_some(&mut settings.fixed_streak, raw.whole("FIXED_STREAK")?);
+    set_if_some(&mut settings.close_fixed, raw.boolean("CLOSE_FIXED")?);
+    set_if_some(&mut settings.reopen_days, raw.whole("REOPEN_DAYS")?);
     set_if_some(
-        &mut settings.github_issue_min_score,
-        raw.float("GITHUB_ISSUE_MIN_SCORE")?,
-    );
-    set_if_some(
-        &mut settings.github_issue_min_proven_flakes,
-        raw.whole("GITHUB_ISSUE_MIN_PROVEN_FLAKES")?,
-    );
-    set_if_some(
-        &mut settings.github_issue_min_failures,
-        raw.whole("GITHUB_ISSUE_MIN_FAILURES")?,
-    );
-    set_if_some(
-        &mut settings.github_sync_batch,
-        raw.whole("GITHUB_SYNC_BATCH")?,
-    );
-    set_if_some(
-        &mut settings.github_fixed_streak,
-        raw.whole("GITHUB_FIXED_STREAK")?,
-    );
-    set_if_some(
-        &mut settings.github_close_fixed,
-        raw.boolean("GITHUB_CLOSE_FIXED")?,
-    );
-    set_if_some(
-        &mut settings.github_reopen_days,
-        raw.whole("GITHUB_REOPEN_DAYS")?,
+        &mut settings.sync_budget_seconds,
+        raw.wait_seconds("SYNC_BUDGET_SECONDS")?,
     );
     Ok(())
 }
@@ -812,31 +857,29 @@ pub struct Settings {
     pub broken_streak: i64,
     /// How many days a Test stays new; see [`defaults::NEW_TEST_DAYS`] for why a week.
     pub new_test_days: i64,
-    /// The GitHub token; empty disables the GitHub integration.
-    pub github_token: Secret,
-    /// The label applied to every auto-filed GitHub issue.
-    pub github_issue_label: String,
     /// The Flakiness score a Test must reach before FlakeRadar files an issue.
     ///
-    /// Its shipped value is [`defaults::GITHUB_ISSUE_MIN_SCORE`], which says why it
+    /// Its shipped value is [`defaults::ISSUE_MIN_SCORE`], which says why it
     /// starts at the tier's score but is its own knob.
-    pub github_issue_min_score: f64,
+    pub issue_min_score: f64,
     /// The Proven flake count a Test must reach before an issue is filed. `0` skips the gate.
-    pub github_issue_min_proven_flakes: i64,
+    pub issue_min_proven_flakes: i64,
     /// The recent failure count a Test must reach before an issue is filed. `0` skips it.
-    pub github_issue_min_failures: i64,
+    pub issue_min_failures: i64,
     /// How many linked Tests, and separately Jobs, one maintenance sync checks.
     ///
-    /// Its shipped value is [`defaults::GITHUB_SYNC_BATCH`], whose doc says what a
+    /// Its shipped value is [`defaults::SYNC_BATCH`], whose doc says what a
     /// change costs at GitHub.
-    pub github_sync_batch: i64,
+    pub sync_batch: i64,
     /// The Clean streak at which FlakeRadar comments once that a fix appears to hold.
-    pub github_fixed_streak: i64,
+    pub fixed_streak: i64,
     /// Whether to also close the issue whose fix appears to hold.
-    pub github_close_fixed: bool,
+    pub close_fixed: bool,
     /// How many days a closed issue stays eligible to be reopened instead of
-    /// refiled; `0` disables reopening. Defaults to `defaults::GITHUB_REOPEN_DAYS`.
-    pub github_reopen_days: i64,
+    /// refiled; `0` disables reopening. Defaults to `defaults::REOPEN_DAYS`.
+    pub reopen_days: i64,
+    /// How many seconds one sync pass may spend on one Tracker.
+    pub sync_budget_seconds: f64,
     /// The public base URL of this instance, used for deep links. Empty means none.
     pub public_url: PublicUrl,
     /// The configured identity provider, or `None` when provider login is off.
@@ -848,7 +891,7 @@ pub struct Settings {
     pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
     /// Whether MCP sign-in fetches Client ID Metadata Documents.
     pub oauth_client_metadata: bool,
-    /// The encryption keys, which today seal TOTP secrets, from
+    /// The encryption keys, which seal 2FA secrets and Tracker credentials, from
     /// `FLAKERADAR_ENCRYPTION_KEY`, `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` or
     /// their `_FILE` forms.
     pub totp_keys: TotpKeys,
@@ -927,15 +970,14 @@ impl Default for Settings {
             score_decay: defaults::SCORE_DECAY,
             broken_streak: defaults::BROKEN_STREAK,
             new_test_days: defaults::NEW_TEST_DAYS,
-            github_token: Secret::new(""),
-            github_issue_label: "flakeradar".to_owned(),
-            github_issue_min_score: defaults::GITHUB_ISSUE_MIN_SCORE,
-            github_issue_min_proven_flakes: 0,
-            github_issue_min_failures: 0,
-            github_sync_batch: defaults::GITHUB_SYNC_BATCH,
-            github_fixed_streak: 0,
-            github_close_fixed: false,
-            github_reopen_days: defaults::GITHUB_REOPEN_DAYS,
+            issue_min_score: defaults::ISSUE_MIN_SCORE,
+            issue_min_proven_flakes: 0,
+            issue_min_failures: 0,
+            sync_batch: defaults::SYNC_BATCH,
+            fixed_streak: 0,
+            close_fixed: false,
+            reopen_days: defaults::REOPEN_DAYS,
+            sync_budget_seconds: defaults::SYNC_BUDGET_SECONDS,
             public_url: PublicUrl::default(),
             oidc: None,
             trusted_proxies: String::new(),
@@ -1039,6 +1081,7 @@ impl Settings {
     /// field could never take it, and [`SettingsError::NotPostgres`] when the
     /// database URL is not PostgreSQL.
     pub fn from_map(values: &BTreeMap<String, String>) -> Result<Self, SettingsError> {
+        reject_legacy_settings(values)?;
         let raw = Raw { values };
         let mut settings = Self::default();
         set_if_some(
@@ -1049,7 +1092,7 @@ impl Settings {
         set_if_some(&mut settings.score_decay, raw.float("SCORE_DECAY")?);
         set_if_some(&mut settings.broken_streak, raw.whole("BROKEN_STREAK")?);
         set_if_some(&mut settings.new_test_days, raw.whole("NEW_TEST_DAYS")?);
-        read_github(&mut settings, &raw)?;
+        read_filing(&mut settings, &raw)?;
         set_if_some(
             &mut settings.public_url,
             raw.text("PUBLIC_URL").map(|text| PublicUrl::parse(&text)),
@@ -1164,20 +1207,13 @@ impl Settings {
         at_least("BROKEN_STREAK", &self.broken_streak, &0)?;
         // 0 would leave every Test inside the window forever, so nothing is new.
         at_least("NEW_TEST_DAYS", &self.new_test_days, &1)?;
-        fraction("GITHUB_ISSUE_MIN_SCORE", self.github_issue_min_score)?;
-        at_least(
-            "GITHUB_ISSUE_MIN_PROVEN_FLAKES",
-            &self.github_issue_min_proven_flakes,
-            &0,
-        )?;
-        at_least(
-            "GITHUB_ISSUE_MIN_FAILURES",
-            &self.github_issue_min_failures,
-            &0,
-        )?;
-        at_least("GITHUB_SYNC_BATCH", &self.github_sync_batch, &0)?;
-        at_least("GITHUB_FIXED_STREAK", &self.github_fixed_streak, &0)?;
-        at_least("GITHUB_REOPEN_DAYS", &self.github_reopen_days, &0)?;
+        fraction("ISSUE_MIN_SCORE", self.issue_min_score)?;
+        at_least("ISSUE_MIN_PROVEN_FLAKES", &self.issue_min_proven_flakes, &0)?;
+        at_least("ISSUE_MIN_FAILURES", &self.issue_min_failures, &0)?;
+        at_least("SYNC_BATCH", &self.sync_batch, &0)?;
+        at_least("FIXED_STREAK", &self.fixed_streak, &0)?;
+        at_least("REOPEN_DAYS", &self.reopen_days, &0)?;
+        wait_of("SYNC_BUDGET_SECONDS", self.sync_budget_seconds)?;
         fraction("FLAKE_THRESHOLD", self.flake_threshold)?;
         fraction("RECOVER_THRESHOLD", self.recover_threshold)?;
         // The Recover threshold is the floor of a band that starts at the Flake
@@ -1258,22 +1294,22 @@ impl Settings {
         crate::worker::WorkerSettings::from_settings(self)
     }
 
-    /// The GitHub work's view of these settings.
+    /// The filing work's view of these settings.
     ///
-    /// The struct lives with its consumers in [`crate::github`], which reads only
-    /// these values: the token arrives where the [`crate::github::Api`] is built,
-    /// and the public URL stays flat because the webhook render shares it.
+    /// The struct lives with its consumers in [`crate::trackers`], which reads
+    /// only these values: the public URL stays flat because the webhook render
+    /// shares it.
     #[must_use]
-    pub fn github(&self) -> crate::github::GithubSettings {
-        crate::github::GithubSettings {
-            issue_min_score: self.github_issue_min_score,
-            issue_min_proven_flakes: self.github_issue_min_proven_flakes,
-            issue_min_failures: self.github_issue_min_failures,
-            issue_label: self.github_issue_label.clone(),
-            sync_batch: self.github_sync_batch,
-            fixed_streak: self.github_fixed_streak,
-            close_fixed: self.github_close_fixed,
-            reopen_days: self.github_reopen_days,
+    pub fn filing(&self) -> crate::trackers::TrackerSettings {
+        crate::trackers::TrackerSettings {
+            issue_min_score: self.issue_min_score,
+            issue_min_proven_flakes: self.issue_min_proven_flakes,
+            issue_min_failures: self.issue_min_failures,
+            sync_batch: self.sync_batch,
+            fixed_streak: self.fixed_streak,
+            close_fixed: self.close_fixed,
+            reopen_days: self.reopen_days,
+            sync_budget_seconds: self.sync_budget_seconds,
         }
     }
 

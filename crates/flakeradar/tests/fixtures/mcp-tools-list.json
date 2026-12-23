@@ -513,7 +513,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Record that GitHub issue #number tracks a flaky test or job. Pass\nexactly one of test_id or job_id. The issue must be in that test's or\njob's own repo. FlakeRadar then shows the issue and files none of its\nown, and clears the link when the issue closes. Fails when a different\nissue is already linked, unless replace=True. Returns the test or job.",
+      "description": "Record that issue #number tracks a flaky test or job. Pass\nexactly one of test_id or job_id. The issue must be in the Repo (its\nDestination, when an admin set one). FlakeRadar then shows the issue\nand files none of its own, and clears the link when the issue closes.\nFails when a different issue is already linked, unless replace=True.\nReturns the test or job.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -577,7 +577,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Remove the GitHub issue link of a test or job (exactly one of test_id\nor job_id), for example a link to the wrong issue. Returns the test or job.",
+      "description": "Remove the issue link of a test or job (exactly one of test_id\nor job_id), for example a link to the wrong issue. Returns the test or job.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

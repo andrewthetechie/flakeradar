@@ -8,8 +8,6 @@
 
 use std::fmt::Write as _;
 
-use aes_gcm::aead::{Aead as _, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
 use flakeradar_db::DbError;
 use flakeradar_db::auth::hash_secret;
 use flakeradar_db::totp::{self as store, StoredTotp};
@@ -28,9 +26,6 @@ const ISSUER: &str = "FlakeRadar";
 
 /// The secret length RFC 4226 recommends.
 const SECRET_BYTES: usize = 20;
-
-/// The nonce length AES-GCM is defined for.
-const NONCE_BYTES: usize = 12;
 
 /// How many recovery codes one enrollment hands out, as the contract fixes.
 const RECOVERY_CODES: usize = 10;
@@ -76,18 +71,11 @@ fn owner(user_id: i64) -> [u8; 8] {
 /// Panics when the system generator supplies no nonce.
 #[must_use]
 pub fn seal(key: &TotpKey, user_id: i64, secret: &[u8]) -> Option<StoredTotp> {
-    let cipher = Aes256Gcm::new(&(*key.bytes()).into());
-    let mut nonce = [0_u8; NONCE_BYTES];
-    UnwrapErr(SysRng).fill_bytes(&mut nonce);
-    let payload = Payload {
-        msg: secret,
-        aad: &owner(user_id),
-    };
-    let ciphertext = cipher.encrypt(&Nonce::from(nonce), payload).ok()?;
+    let (nonce, ciphertext) = crate::sealed::seal(key, &owner(user_id), secret)?;
     Some(StoredTotp {
         user_id,
         key_id: key.id().to_owned(),
-        nonce: nonce.to_vec(),
+        nonce,
         ciphertext,
         confirmed: false,
     })
@@ -99,13 +87,12 @@ pub fn seal(key: &TotpKey, user_id: i64, secret: &[u8]) -> Option<StoredTotp> {
 #[must_use]
 pub fn open(keys: &TotpKeys, sealed: &StoredTotp) -> Option<Vec<u8>> {
     let key = keys.find(&sealed.key_id)?;
-    let cipher = Aes256Gcm::new(&(*key.bytes()).into());
-    let nonce: [u8; NONCE_BYTES] = sealed.nonce.as_slice().try_into().ok()?;
-    let payload = Payload {
-        msg: &sealed.ciphertext,
-        aad: &owner(sealed.user_id),
-    };
-    cipher.decrypt(&Nonce::from(nonce), payload).ok()
+    crate::sealed::open(
+        key,
+        &owner(sealed.user_id),
+        &sealed.nonce,
+        &sealed.ciphertext,
+    )
 }
 
 /// The code generator for `secret`, labelled for `account`.

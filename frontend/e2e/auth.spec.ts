@@ -830,6 +830,19 @@ test.describe("auth: the admin pages", () => {
     apiFailures,
   }) => {
     const deletes: string[] = [];
+    const assignment = (repo: string) => ({
+      repo,
+      use_default_tracker: true,
+      tracker_id: null,
+      tracker_name: null,
+      effective_tracker_id: 1,
+      effective_tracker_name: "main GitHub",
+      effective_tracker_kind: "github",
+      destination: null,
+      effective_destination: repo,
+      forge_kind: null,
+      forge_address: null,
+    });
     const mocks = mockApi(page, apiFailures, [
       {
         match: /^\/api\/repos$/,
@@ -839,6 +852,36 @@ test.describe("auth: the admin pages", () => {
         ],
       },
       {
+        match: /^\/api\/admin\/repos$/,
+        body: { items: [assignment("acme/app"), assignment("demo/shop")], total: 2 },
+      },
+      {
+        match: /^\/api\/admin\/trackers$/,
+        body: {
+          items: [
+            {
+              id: 1,
+              name: "main GitHub",
+              kind: "github",
+              address: "https://github.com",
+              issue_label: "flakeradar",
+              declined_label: "wontfix",
+              default_destination: null,
+              enabled: true,
+              is_default: true,
+              has_credential: true,
+              link_count: 0,
+              assigned_repos: 0,
+              credential_state: "ready",
+              last_success_at: null,
+              last_error_at: null,
+              last_error: null,
+            },
+          ],
+          total: 1,
+        },
+      },
+      {
         match: /\/api\/repos\/.+/,
         status: 204,
         onCall: (req) => deletes.push(`${req.method()} ${new URL(req.url()).pathname}`),
@@ -846,7 +889,7 @@ test.describe("auth: the admin pages", () => {
     ]);
     await page.goto("/admin/repos");
     await expect(page.getByRole("heading", { name: "Repos", exact: true })).toBeVisible();
-    await expect(page.getByText("acme/app")).toBeVisible();
+    await expect(page.getByText("acme/app", { exact: true }).first()).toBeVisible();
     const webLi = page.getByRole("listitem").filter({ hasText: "web" }).first();
     await webLi.getByRole("button", { name: "Delete project" }).click();
     const dialog = page.getByRole("dialog", { name: "Delete project acme/app / web" });
@@ -954,6 +997,42 @@ test.describe("auth: what the signed-in user sees", () => {
     mocks.assertNoUnmocked();
   });
 
+  test("the admin sees a failing-Tracker banner naming at most five", async ({
+    page,
+    apiFailures,
+  }) => {
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          warnings: [
+            {
+              code: "tracker_failing",
+              trackers: ["GitHub", "GitLab", "Forgejo", "Jira", "Linear", "Extra"],
+            },
+          ],
+        },
+      },
+      ...dashboardMocks(),
+    ]);
+    await page.goto("/");
+    const banner = page.getByRole("alert");
+    await expect(banner).toContainText(
+      'Trackers "GitHub", "GitLab", "Forgejo", "Jira", "Linear" and 1 more are failing.',
+    );
+    await expect(banner).not.toContainText("Extra");
+    await expect(banner.getByRole("link", { name: "Trackers page" })).toHaveAttribute(
+      "href",
+      "/admin/trackers",
+    );
+    await shot(page, "10-tracker-banner");
+    mocks.assertNoUnmocked();
+  });
+
   test("a read-only User sees no write controls and no admin links", async ({
     page,
     apiFailures,
@@ -987,12 +1066,18 @@ test.describe("auth: what the signed-in user sees", () => {
     await shot(page, "10-readonly-dashboard");
 
     // Each admin path renders the dashboard with the user menu and no write controls.
-    for (const path of ["/admin/users", "/admin/tokens", "/admin/audit"]) {
+    for (const path of [
+      "/admin/users",
+      "/admin/tokens",
+      "/admin/trackers",
+      "/admin/repos",
+      "/admin/audit",
+    ]) {
       await page.goto(path);
       await expect(page.getByRole("heading", { name: "Flakiness leaderboard" })).toBeVisible();
-      await expect(page.getByRole("heading", { name: /Users|API tokens|Audit log/ })).toHaveCount(
-        0,
-      );
+      await expect(
+        page.getByRole("heading", { name: /Users|API tokens|Trackers|Repos|Audit log/ }),
+      ).toHaveCount(0);
       await expect(page.getByRole("columnheader", { name: "Quarantine" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: /Quarantine/ })).toHaveCount(0);
       await expect(page.getByRole("button", { name: /viewer/ })).toBeVisible();

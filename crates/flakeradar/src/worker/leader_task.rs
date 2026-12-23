@@ -1,7 +1,7 @@
 //! The leader's own work: the run that starts with leadership and stops before
 //! the lock is released.
 //!
-//! [`LeaderTask`] is the seam the GitHub filer and the Notification sender
+//! [`LeaderTask`] is the seam the Tracker filer and the Notification sender
 //! implement, and [`LeaderRun`] is the one run of such a task, with the token
 //! that stops it. [`until_stopped`] is what lets a call end the moment
 //! leadership does.
@@ -111,12 +111,12 @@ where
 
 /// Work only the leader runs: it starts with leadership and stops before the lock is released.
 ///
-/// The GitHub issue filer and the Notification sender are the two implementations.
+/// The Tracker issue filer and the Notification sender are the two implementations.
 /// [`LeaderTask::enqueue`] never waits for the task's network I/O, so a slow
 /// endpoint cannot delay Report processing, and its error is logged rather than
 /// allowed to stop the loop.
 pub trait LeaderTask: fmt::Debug + Send + Sync {
-    /// The name a log line uses for this task, such as `GitHub`.
+    /// The name a log line uses for this task, such as `Trackers`.
     fn name(&self) -> &'static str;
 
     /// Starts the task's own background work. Calling it twice is the task's problem.

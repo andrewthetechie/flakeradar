@@ -51,10 +51,12 @@ docs/oidc/authentik
 docs/oidc/google
 docs/oidc/entra-id
 docs/oidc/okta
+docs/trackers
 docs/github-issues
 docs/notifications
 docs/monitoring
 docs/upgrading-to-0.5
+docs/upgrading-to-0.6
 ```
 
 ```{toctree}

@@ -146,13 +146,13 @@ GITHUB_RUN_ID), call ci_run_failures(repo, ci_run_id): the tests that failed in 
 latest attempt (or ci_run_attempt=N) with each test's current tier and score,
 and its failed jobs marked explained or unexplained. While reports.pending is
 above 0 the results are not complete yet.
-Two tools write. When you (or another tool) filed a GitHub issue for a flaky
+Two tools write. When you (or another tool) filed an issue for a flaky
 test or job, call link_issue(number, test_id=... or job_id=...): FlakeRadar
 then shows the issue, files no duplicate, and clears the link when the issue
-closes. The issue must be in that test's or job's own repo. Check
-github_issue_number first: link_issue refuses to replace a different issue
-unless replace=true. unlink_issue removes a wrong link. Nothing else writes,
-and quarantine stays a human decision.
+closes. The issue must be in the Repo (its Destination, when an admin set
+one). Check the test's or job's issue first: link_issue refuses to replace a
+different issue unless replace=true. unlink_issue removes a wrong link. Nothing
+else writes, and quarantine stays a human decision.
 Read get_settings before you explain a tier, a broken flag, a new flag or why
 no issue was filed: it answers the thresholds and windows this instance scores
 and files with, which are not always the defaults.
@@ -982,5 +982,36 @@ mod tests {
             one_text(&whole_object),
             "1 validation error for call[top_flaky_tests]\narguments\n  invalid type: sequence"
         );
+    }
+
+    #[test]
+    fn an_answer_that_does_not_serialize_is_a_protocol_error() {
+        use serde::Serialize;
+
+        struct Failing;
+
+        impl Serialize for Failing {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize the answer"))
+            }
+        }
+
+        let value = super::to_value(&Failing).expect_err("a value that fails to serialize");
+        assert!(
+            matches!(value, super::ToolFailure::Protocol(_)),
+            "{value:?}"
+        );
+        let text = super::to_text(&Failing).expect_err("a text that fails to serialize");
+        assert!(matches!(text, super::ToolFailure::Protocol(_)), "{text:?}");
+    }
+
+    #[test]
+    fn unknown_fields_parse_only_a_complete_serde_message() {
+        assert_eq!(
+            super::unknown_field("unknown field `limit`, expected one of `repo`"),
+            Some("limit")
+        );
+        assert_eq!(super::unknown_field("unknown field `limit"), None);
+        assert_eq!(super::unknown_field("something else"), None);
     }
 }

@@ -798,9 +798,10 @@ const ACKNOWLEDGE_REASON_MAX: usize = 500;
 /// longer would be a way to stop looking at a Test, so it is refused with a 422.
 const ACKNOWLEDGE_DAYS_MAX: i64 = 30;
 
-/// The largest GitHub issue number a link can hold.
+/// The largest GitHub issue number a link route accepts.
 ///
-/// `github_issue_number` is a PostgreSQL `INTEGER`.
+/// The retired `github_issue_number` column was a PostgreSQL `INTEGER`, so the
+/// link routes keep the same bound.
 pub const MAX_ISSUE_NUMBER: i64 = 2_147_483_647;
 
 /// A human's Issue link decision.

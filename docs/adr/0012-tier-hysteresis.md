@@ -56,8 +56,8 @@ branch still sends nothing at all (ADR 0009).
 
 ## The filing gate is not a tier
 
-The GitHub filing gate stays on the score. `github_issue_min_score`
-(`FLAKERADAR_GITHUB_ISSUE_MIN_SCORE`) is a minimum over the cached Flakiness score,
+The filing gate shared by every Tracker stays on the score. `issue_min_score`
+(`FLAKERADAR_ISSUE_MIN_SCORE`) is a minimum over the cached Flakiness score,
 not a tier: it asks how strong the evidence is, not which state the row holds, and
 a score inside the band is still evidence worth filing. Moving it onto
 `flaky_since` would stop filing for Tests whose score had dropped to 0.25 while

@@ -11,7 +11,14 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import App from "../App";
 import { ThemeToggle } from "../components/ThemeToggle";
-import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me } from "./api";
+import {
+  fetchAuthState,
+  logout,
+  setUnauthorizedHandler,
+  type AuthState,
+  type AuthWarning,
+  type Me,
+} from "./api";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
@@ -19,6 +26,7 @@ import { AuditPage } from "./admin/AuditPage";
 import { GroupMappingsPage } from "./admin/GroupMappingsPage";
 import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
+import { TrackersPage } from "./admin/TrackersPage";
 import { UsersPage } from "./admin/UsersPage";
 import { ChangePasswordGate } from "./ChangePasswordGate";
 import { LoginPage } from "./LoginPage";
@@ -139,9 +147,6 @@ export default function Root() {
   // query included (`/?repo=x&test=9` comes back after login); /login and
   // /setup keep the `?next=` they already carry.
   if (!me || lostSession) {
-    // Any path of the app is a return target, dashboard and its query included
-    // (`/?repo=x&test=9` comes back after login); /login and /setup keep the
-    // `?next=` they already carry.
     const target = isAuthPage(location.path)
       ? returnTargetFrom(location.search)
       : `${location.path}${location.search}`;
@@ -200,6 +205,8 @@ export default function Root() {
         return <GroupMappingsPage />;
       case "/admin/tokens":
         return <TokensPage />;
+      case "/admin/trackers":
+        return <TrackersPage />;
       case "/admin/repos":
         return <ReposPage />;
       case "/admin/audit":
@@ -291,35 +298,87 @@ function PageFrame({ me, auth, children }: { me: Me; auth: AuthInfo; children: R
   );
 }
 
-/** The admin banners: stored 2FA secrets cannot be read, or no active local
- *  admin exists while provider login is configured. Each banner is its own
- *  alert and both can show at the same time. */
+/** The admin banners: stored 2FA secrets cannot be read, enabled Trackers are
+ *  failing, or no active local admin exists while provider login is configured.
+ *  Each banner is its own alert and several can show at the same time. */
 export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) {
-  const unreadable = warnings.find((w) => w.code === "totp_key_unreadable");
-  const noLocalAdmin = warnings.some((w) => w.code === "no_local_admin");
-  if (!unreadable && !noLocalAdmin) return null;
-  const affected = unreadable?.affected ?? 0;
-  const alert = "rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]";
+  const unreadable = warnings.find(
+    (warning): warning is Extract<AuthWarning, { code: "totp_key_unreadable" }> =>
+      warning.code === "totp_key_unreadable",
+  );
+  const failing = warnings.find(
+    (warning): warning is Extract<AuthWarning, { code: "tracker_failing" }> =>
+      warning.code === "tracker_failing",
+  );
+  const noLocalAdmin = warnings.some((warning) => warning.code === "no_local_admin");
+  if (!unreadable && !failing && !noLocalAdmin) return null;
   return (
     <div className="mb-4 flex flex-col gap-2">
-      {unreadable && (
-        <div role="alert" className={alert}>
-          <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
-          {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current
-          encryption key cannot read; their second factor never verifies. Repair: set
-          FLAKERADAR_ENCRYPTION_KEY (or FLAKERADAR_ENCRYPTION_KEY_FILE) to the key those secrets
-          were encrypted with; if the key was replaced, also set the old key as
-          FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start re-encrypts every secret under the
-          new key. Each affected user can then turn 2FA off and on again, or an admin resets it.
-        </div>
-      )}
-      {noLocalAdmin && (
-        <div role="alert" className={alert}>
-          <strong>No active local admin exists.</strong> Provider login is configured, so a provider
-          failure can lock out every admin. Set a password for an admin User to make them a Local
-          User, or create an admin User with a password.
-        </div>
-      )}
+      {unreadable && <TotpWarning affected={unreadable.affected} />}
+      {failing && <TrackerWarning names={failing.trackers} />}
+      {noLocalAdmin && <NoLocalAdminWarning />}
+    </div>
+  );
+}
+
+/** The most Tracker names the banner lists before it counts the rest. */
+const MAX_NAMED_TRACKERS = 5;
+
+/** "A", "B" and 2 more, naming at most five Trackers. */
+function trackerNames(names: string[]): string {
+  const shown = names
+    .slice(0, MAX_NAMED_TRACKERS)
+    .map((name) => `"${name}"`)
+    .join(", ");
+  const more = names.length - Math.min(names.length, MAX_NAMED_TRACKERS);
+  return more > 0 ? `${shown} and ${more} more` : shown;
+}
+
+function TotpWarning({ affected }: { affected: number }) {
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
+      {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current encryption
+      key cannot read; their second factor never verifies. Repair: set FLAKERADAR_ENCRYPTION_KEY (or
+      FLAKERADAR_ENCRYPTION_KEY_FILE) to the key those secrets were encrypted with; if the key was
+      replaced, also set the old key as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start
+      re-encrypts every secret under the new key. Each affected user can then turn 2FA off and on
+      again, or an admin resets it.
+    </div>
+  );
+}
+
+function TrackerWarning({ names }: { names: string[] }) {
+  const single = names.length === 1;
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>
+        {single ? "Tracker" : "Trackers"} {trackerNames(names)} {single ? "is" : "are"} failing.
+      </strong>{" "}
+      Open the{" "}
+      <a href="/admin/trackers" className="text-link underline-offset-2 hover:underline">
+        Trackers page
+      </a>{" "}
+      to see the {single ? "error" : "errors"} and test the {single ? "connection" : "connections"}.
+    </div>
+  );
+}
+
+function NoLocalAdminWarning() {
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>No active local admin exists.</strong> Provider login is configured, so a provider
+      failure can lock out every admin. Set a password for an admin User to make them a Local User,
+      or create an admin User with a password.
     </div>
   );
 }

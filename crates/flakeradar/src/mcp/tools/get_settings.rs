@@ -47,9 +47,9 @@ pub(super) fn annotations() -> ToolAnnotations {
     read_only()
 }
 
-/// The GitHub filing gates, as this instance has them.
+/// The filing gates shared by every Tracker, as this instance has them.
 #[derive(Debug, Serialize)]
-struct GithubOut {
+struct FilingOut {
     /// The Flakiness score a Test must reach before an issue is filed.
     min_score: f64,
     /// The Proven flake count a Test must reach before an issue is filed.
@@ -87,8 +87,8 @@ struct SettingsOut {
     infra_fail_share: f64,
     /// The fewest distinct Tests a Run must hold to be judged for infrastructure.
     infra_min_tests: i64,
-    /// The filing gates, under their own keys.
-    github: GithubOut,
+    /// The filing gates shared by every Tracker.
+    filing: FilingOut,
     /// The weekly digest schedule as text, or `None` when it is off.
     digest: Option<String>,
 }
@@ -100,7 +100,7 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         let settings = server.settings();
         let reads = server.read_settings();
         let processing = settings.processing(Arc::clone(&reads.clock));
-        let github = settings.github();
+        let filing = settings.filing();
         ToolAnswer::shaped(
             LISTS,
             &SettingsOut {
@@ -112,13 +112,13 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
                 new_test_days: reads.new_test_days,
                 infra_fail_share: processing.infra_fail_share,
                 infra_min_tests: processing.infra_min_tests,
-                github: GithubOut {
-                    min_score: github.issue_min_score,
-                    min_proven_flakes: github.issue_min_proven_flakes,
-                    min_failures: github.issue_min_failures,
-                    fixed_streak: github.fixed_streak,
-                    close_fixed: github.close_fixed,
-                    reopen_days: github.reopen_days,
+                filing: FilingOut {
+                    min_score: filing.issue_min_score,
+                    min_proven_flakes: filing.issue_min_proven_flakes,
+                    min_failures: filing.issue_min_failures,
+                    fixed_streak: filing.fixed_streak,
+                    close_fixed: filing.close_fixed,
+                    reopen_days: filing.reopen_days,
                 },
                 digest: settings.digest.map(|schedule| schedule.to_string()),
             },

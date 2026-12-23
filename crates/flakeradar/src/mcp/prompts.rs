@@ -84,7 +84,7 @@ fn template(test_id: i64, repo: Option<&str>) -> String {
          growing clean_streak alongside a falling score is a fix that held.\n\
          4. Treat failure_category as a hint, not a diagnosis; read the failure \
          details before you conclude.\n\
-         5. When you file a GitHub issue for it, call link_issue with that issue \
+         5. When you file an issue for it, call link_issue with that issue \
          number and test_id={test_id}, so FlakeRadar shows the link and files no \
          duplicate.\n\
          \n\

@@ -1,4 +1,4 @@
-//! The `link_issue` tool: records that a GitHub issue tracks a Test or Job.
+//! The `link_issue` tool: records that an issue tracks a Test or Job.
 //!
 //! The name, title, description, argument schema and annotations are the wire
 //! contract that the `tools/list` snapshot of `tests/contract.rs` pins, so they stay
@@ -22,12 +22,12 @@ pub(super) const NAME: &str = "link_issue";
 /// The title a client shows.
 pub(super) const TITLE: &str = "Link Issue";
 /// The description a client shows.
-pub(super) const DESCRIPTION: &str =
-    "Record that GitHub issue #number tracks a flaky test or job. Pass
-exactly one of test_id or job_id. The issue must be in that test's or
-job's own repo. FlakeRadar then shows the issue and files none of its
-own, and clears the link when the issue closes. Fails when a different
-issue is already linked, unless replace=True. Returns the test or job.";
+pub(super) const DESCRIPTION: &str = "Record that issue #number tracks a flaky test or job. Pass
+exactly one of test_id or job_id. The issue must be in the Repo (its
+Destination, when an admin set one). FlakeRadar then shows the issue
+and files none of its own, and clears the link when the issue closes.
+Fails when a different issue is already linked, unless replace=True.
+Returns the test or job.";
 
 /// Whether this tool answers a list, wrapped in `{"result": …}`.
 ///
@@ -40,7 +40,7 @@ pub(super) const LISTS: bool = false;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkIssueArgs {
-    /// The GitHub issue number.
+    /// The issue number.
     #[serde(deserialize_with = "lax_integer")]
     number: i64,
     /// The Test to link, when the target is a Test.

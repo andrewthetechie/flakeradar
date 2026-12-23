@@ -27,11 +27,10 @@ use url::Url;
 use crate::app::AppState;
 use crate::caller::is_https;
 use crate::error::{ApiError, RouteError, RouteResult};
+use crate::extract::SecretJson;
 use crate::login_guard::{Limit, Route};
 use crate::oidc::{CallbackInput, ExpectedLogin, ProviderError};
-use crate::routes::login::{
-    BODY_LIMIT, Client, SecretJson, anonymous, cookie, record, same_site, too_many,
-};
+use crate::routes::login::{BODY_LIMIT, Client, anonymous, cookie, record, same_site, too_many};
 
 /// The browser-binding cookie name on HTTP.
 pub(crate) const BINDING_COOKIE: &str = "flakeradar_oidc";

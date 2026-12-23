@@ -19,8 +19,9 @@ use flakeradar_core::auth::{AccessLevel, Caller};
 use flakeradar_db::audit::{self, AuditFilter};
 use flakeradar_db::auth::{self as db_auth, NewToken, NewUser};
 use flakeradar_test_support::{
-    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_junit, make_pipeline, make_project,
-    make_report, make_run, make_test_case, mcp_call, mcp_sign_in, post, send, settings,
+    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, ensure_test_default_tracker, make_job, make_junit,
+    make_pipeline, make_project, make_report, make_run, make_test_case, mcp_call, mcp_sign_in,
+    post, send, settings,
 };
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
@@ -122,6 +123,9 @@ async fn send_json(
 )]
 async fn every_write_action_records_an_audit_entry() {
     let db = TestDb::new().await.expect("a test database");
+    ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let one = make_project()
         .repo("acme/one")
         .project("default")
@@ -562,5 +566,38 @@ async fn audit_csv_streams_multiple_keyset_pages_without_a_count() {
         reply.text().lines().count(),
         501,
         "header plus all 500 events"
+    );
+}
+
+#[tokio::test]
+async fn an_audit_csv_stream_failure_ends_the_body_with_an_error() {
+    use tower::ServiceExt as _;
+
+    let db = TestDb::new().await.expect("a test database");
+    let admin = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let admin_cookie = seed_session(&db, admin.id).await;
+    let app = app(&db);
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/admin/audit.csv")
+        .header("cookie", &admin_cookie)
+        .header("origin", "http://localhost:5173")
+        .header("host", "localhost:5173")
+        .body(Body::empty())
+        .expect("the request builds");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the route answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    db.connection()
+        .execute_unprepared("ALTER TABLE audit_events RENAME TO audit_events_hidden")
+        .await
+        .expect("the Audit table is hidden");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert!(
+        body.is_err(),
+        "a stream whose next page fails is a body error, not a silent end"
     );
 }

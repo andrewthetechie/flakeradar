@@ -25,7 +25,6 @@ use sea_orm::DatabaseConnection;
 use crate::assets::{Asset, AssetSource, NoAssets};
 use crate::error::ApiError;
 use crate::gate::Gate;
-use crate::github::Api;
 use crate::middleware::{
     cors_layer, no_store, report_arrival, request_log_layer, require_authenticated,
 };
@@ -36,6 +35,7 @@ use crate::refusals::RefusalLimit;
 use crate::routes;
 use crate::settings::Settings;
 use crate::signin::SignInServices;
+use crate::trackers::http::Http;
 
 /// The largest JSON request body the app accepts unless a route says otherwise.
 ///
@@ -81,7 +81,7 @@ const APP_CSP: &str = "default-src 'self'; script-src 'self' 'sha256-O7DAsV5JABg
 pub struct AppState {
     pool: DatabaseConnection,
     settings: Arc<Settings>,
-    github: Api,
+    http: Http,
     assets: Arc<dyn AssetSource>,
     clock: SharedClock,
     request_signal: Option<Arc<Notify>>,
@@ -95,19 +95,16 @@ pub struct AppState {
 impl AppState {
     /// Builds the state from the connection pool and the settings.
     ///
-    /// The GitHub client talks to the production REST API; a test that needs a
-    /// different base URL calls [`AppState::with_github`]. Nothing is served
-    /// from memory until [`AppState::with_assets`] names a source, which is how
-    /// [`crate::server::Server`] hands the state the frontend it was built with. A test
-    /// that has to know which instant a request wrote calls
-    /// [`AppState::with_clock`].
+    /// Nothing is served from memory until [`AppState::with_assets`] names a
+    /// source, which is how [`crate::server::Server`] hands the state the
+    /// frontend it was built with. A test that has to know which instant a
+    /// request wrote calls [`AppState::with_clock`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the GitHub client cannot be built; see
-    /// [`Api::new`].
+    /// Returns an error when the shared Tracker HTTP client cannot be built.
     pub fn new(pool: DatabaseConnection, settings: Arc<Settings>) -> anyhow::Result<Self> {
-        let github = Api::production(settings.github_token.clone())?;
+        let http = Http::new()?;
         let clock: SharedClock = Arc::new(SystemClock);
         let oidc = match &settings.oidc {
             Some(configured) => Some(Arc::new(
@@ -125,7 +122,7 @@ impl AppState {
         Ok(Self {
             pool,
             settings,
-            github,
+            http,
             assets: Arc::new(NoAssets),
             clock,
             request_signal: None,
@@ -225,17 +222,10 @@ impl AppState {
         self.settings.reads(Arc::clone(&self.clock))
     }
 
-    /// The GitHub client every outward call goes through.
+    /// The shared Tracker HTTP client every outward call goes through.
     #[must_use]
-    pub fn github(&self) -> &Api {
-        &self.github
-    }
-
-    /// Replaces the GitHub client, so a test can point it at a stub server.
-    #[must_use]
-    pub fn with_github(mut self, github: Api) -> Self {
-        self.github = github;
-        self
+    pub fn http(&self) -> &Http {
+        &self.http
     }
 
     /// The connection pool every query borrows from.
@@ -470,13 +460,14 @@ fn static_response(
 
 /// The browser paths the built frontend owns, served `index.html` on a full
 /// page load.
-const UI_PATHS: [&str; 8] = [
+const UI_PATHS: [&str; 9] = [
     "login",
     "setup",
     "account",
     "admin/users",
     "admin/tokens",
     "admin/audit",
+    "admin/trackers",
     "admin/repos",
     "oauth/authorize",
 ];

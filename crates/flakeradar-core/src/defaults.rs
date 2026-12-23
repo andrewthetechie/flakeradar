@@ -87,8 +87,8 @@ pub const INFRA_MIN_TESTS: i64 = 20;
 /// is a separate setting because an operator who wants fewer Issues can raise the
 /// filing gate without moving the tier boundary. Lowering it files Issues for
 /// Suspect rows; raising it leaves Flaky tests untracked. The filing gate reads it,
-/// and `FLAKERADAR_GITHUB_ISSUE_MIN_SCORE` sets it.
-pub const GITHUB_ISSUE_MIN_SCORE: f64 = 0.30;
+/// and `FLAKERADAR_ISSUE_MIN_SCORE` sets it.
+pub const ISSUE_MIN_SCORE: f64 = 0.30;
 
 /// How many linked Tests, and separately linked Jobs, one maintenance sync asks
 /// GitHub about.
@@ -98,8 +98,8 @@ pub const GITHUB_ISSUE_MIN_SCORE: f64 = 0.30;
 /// still reaches every row within a few runs. A smaller batch leaves rows
 /// unanswered for longer, so a closed Issue is kept longer; a larger one is more
 /// requests per run against GitHub's secondary rate limit, which stops the batch.
-/// `github::sync` reads it and `FLAKERADAR_GITHUB_SYNC_BATCH` sets it.
-pub const GITHUB_SYNC_BATCH: i64 = 2000;
+/// `trackers::sync` reads it and `FLAKERADAR_SYNC_BATCH` sets it.
+pub const SYNC_BATCH: i64 = 2000;
 
 /// How many days an Issue FlakeRadar closed as completed stays eligible to be
 /// reopened instead of refiled.
@@ -108,8 +108,17 @@ pub const GITHUB_SYNC_BATCH: i64 = 2000;
 /// same flake is back, so FlakeRadar reopens the issue with a comment and keeps
 /// its history in one place; after the window the flake is treated as new and a
 /// duplicate issue is filed. `0` turns reopening off, so every flake files anew.
-/// `github::filing` reads it and `FLAKERADAR_GITHUB_REOPEN_DAYS` sets it.
-pub const GITHUB_REOPEN_DAYS: i64 = 30;
+/// `trackers::filing` reads it and `FLAKERADAR_REOPEN_DAYS` sets it.
+pub const REOPEN_DAYS: i64 = 30;
+
+/// How many seconds one slice of an issue-state sync pass may spend on one Tracker.
+///
+/// A slow or hanging Tracker must not hold the queue for the others: when this
+/// slice budget is spent, the queue drains and the next slice of the same pass
+/// continues at once until every due row of the pass was reached or the Tracker
+/// said stop. Rows not reached keep `checked_at` and rotate first. The budget
+/// bounds one slice, not the whole pass. `FLAKERADAR_SYNC_BUDGET_SECONDS` sets it.
+pub const SYNC_BUDGET_SECONDS: f64 = 20.0;
 
 /// How long the Report processor waits after a claim that found nothing.
 ///

@@ -33,6 +33,8 @@ pub fn router() -> Router<AppState> {
             "/api/repos/{owner}/{name}/projects/{project}",
             delete(delete_project),
         )
+        .merge(crate::routes::admin_trackers::router())
+        .merge(crate::routes::admin_repos::router())
 }
 
 /// The path parameters of the Repo delete.
@@ -100,12 +102,7 @@ pub async fn delete_repo(
     else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Repo not found").into());
     };
-    let _ = crate::github::close_issues_after_removal(
-        &deleted.out.repo,
-        &deleted.filed,
-        state.github(),
-    )
-    .await;
+    close_filed_issues(&state, &deleted.filed).await;
     Ok(Json(deleted.out))
 }
 
@@ -163,13 +160,19 @@ pub async fn delete_project(
             return Err(ApiError::new(StatusCode::NOT_FOUND, "Project not found").into());
         }
     };
-    let _ = crate::github::close_issues_after_removal(
-        &deleted.out.repo,
-        &deleted.filed,
-        state.github(),
+    close_filed_issues(&state, &deleted.filed).await;
+    Ok(Json(deleted.out))
+}
+
+/// Closes the issues FlakeRadar filed, grouped by Tracker and Destination, best effort.
+async fn close_filed_issues(state: &AppState, filed: &[flakeradar_db::FiledIssue]) {
+    crate::trackers::sync::close_filed_for_trackers(
+        state.pool(),
+        &state.settings().totp_keys,
+        state.http(),
+        filed,
     )
     .await;
-    Ok(Json(deleted.out))
 }
 
 /// Allows an admin User session only. An API token is never an admin.

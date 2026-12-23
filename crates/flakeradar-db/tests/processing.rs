@@ -1136,12 +1136,14 @@ async fn a_zero_clean_streak_clears_the_fixed_note_and_a_positive_one_keeps_it()
     let held = flakeradar_test_support::make_test_case(&project)
         .name("t_keep")
         .clean_streak(3)
+        .github_issue_number(1)
         .github_issue_fixed_noted_at(at().fixed_offset())
         .create(&db)
         .await;
     let broke = flakeradar_test_support::make_test_case(&project)
         .name("t_fail")
         .clean_streak(3)
+        .github_issue_number(1)
         .github_issue_fixed_noted_at(at().fixed_offset())
         .create(&db)
         .await;
@@ -1164,9 +1166,19 @@ async fn a_zero_clean_streak_clears_the_fixed_note_and_a_positive_one_keeps_it()
         .expect("the Test")
         .expect("the Test exists");
     assert_eq!(broke.clean_streak, 0);
-    assert_eq!(broke.github_issue_fixed_noted_at, None);
+    assert_eq!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, broke.id)
+            .await
+            .noted_at,
+        None
+    );
     assert!(held.clean_streak > 0);
-    assert!(held.github_issue_fixed_noted_at.is_some());
+    assert!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, held.id)
+            .await
+            .noted_at
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -1176,6 +1188,7 @@ async fn a_positive_clean_streak_keeps_the_fixed_note() {
     flakeradar_test_support::make_test_case(&project)
         .name("t")
         .clean_streak(3)
+        .github_issue_number(1)
         .github_issue_fixed_noted_at(at().fixed_offset())
         .create(&db)
         .await;
@@ -1186,7 +1199,12 @@ async fn a_positive_clean_streak_keeps_the_fixed_note() {
     drain(&db, &settings()).await;
     let row = test(&db).await;
     assert!(row.clean_streak > 0);
-    assert!(row.github_issue_fixed_noted_at.is_some());
+    assert!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, row.id)
+            .await
+            .noted_at
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -2951,4 +2969,113 @@ async fn a_suspected_infrastructure_run_never_consumes_a_window_slot() {
         "the flip is still in the window"
     );
     assert!(row.flakiness_score >= 0.6);
+}
+
+#[tokio::test]
+async fn a_junit_report_without_a_project_is_a_permanent_data_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db, "acme/app", "backend").await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE reports DROP CONSTRAINT ck_reports_junit_has_project")
+        .await
+        .expect("the constraint drops");
+    let report = queue(&db, &project, &make_junit(&[("t0", "passed")])).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE reports SET project_id = NULL WHERE id = {}",
+            report.id
+        ))
+        .await
+        .expect("the Project link clears");
+    let outcome = process_next(db.connection(), &settings())
+        .await
+        .expect("the processor runs")
+        .expect("a Report");
+    assert_eq!(outcome.status, ReportStatus::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("DataError: a JUnit Report has no Project")
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_stored_job_status_is_a_permanent_data_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db, "acme/app", "backend").await;
+    for statement in [
+        "CREATE FUNCTION unknown_job_status() RETURNS trigger AS $$ BEGIN          NEW.status = 'mystery'; RETURN NEW; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER unknown_job_status BEFORE INSERT ON job_executions          FOR EACH ROW EXECUTE FUNCTION unknown_job_status()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the trigger installs");
+    }
+    let report = payload(vec![job_in("1", "lint", JobStatus::Passed)]);
+    queue_pipeline(&db, &project, &report).await;
+    let outcome = process_next(db.connection(), &settings())
+        .await
+        .expect("the processor runs")
+        .expect("a Report");
+    assert_eq!(outcome.status, ReportStatus::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("DataError: unknown Job status mystery")
+    );
+}
+
+#[tokio::test]
+async fn a_pipeline_that_vanishes_before_the_lookup_is_a_data_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db, "acme/app", "backend").await;
+    for statement in [
+        "CREATE FUNCTION vanish_pipeline() RETURNS trigger AS $$ BEGIN \
+         DELETE FROM pipelines WHERE id = NEW.id; RETURN NEW; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER vanish_pipeline AFTER INSERT ON pipelines \
+         FOR EACH ROW EXECUTE FUNCTION vanish_pipeline()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanishing trigger installs");
+    }
+    let report = payload(vec![job_in("1", "lint", JobStatus::Passed)]);
+    queue_pipeline(&db, &project, &report).await;
+    let outcome = process_next(db.connection(), &settings())
+        .await
+        .expect("the processor runs")
+        .expect("a Report");
+    assert_eq!(outcome.status, ReportStatus::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("DataError: the Pipeline vanished")
+    );
+}
+
+#[tokio::test]
+async fn a_job_that_vanishes_before_its_execution_is_a_data_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db, "acme/app", "backend").await;
+    for statement in [
+        "CREATE FUNCTION vanish_job() RETURNS trigger AS $$ BEGIN \
+         DELETE FROM jobs WHERE id = NEW.id; RETURN NEW; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER vanish_job AFTER INSERT ON jobs \
+         FOR EACH ROW EXECUTE FUNCTION vanish_job()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the vanishing trigger installs");
+    }
+    let report = payload(vec![job_in("1", "lint", JobStatus::Passed)]);
+    queue_pipeline(&db, &project, &report).await;
+    let outcome = process_next(db.connection(), &settings())
+        .await
+        .expect("the processor runs")
+        .expect("a Report");
+    assert_eq!(outcome.status, ReportStatus::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("DataError: Job lint vanished")
+    );
 }

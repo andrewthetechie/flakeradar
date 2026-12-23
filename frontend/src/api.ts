@@ -13,9 +13,28 @@ export type { FailureCategory } from "./urlState";
 
 export type Tier = "flaky" | "suspect" | "stable";
 export type SortKey = "score" | "last_seen" | "proven" | "impact";
-/** Issue link filter: Tests with a linked GitHub issue, or without one. */
+/** Issue link filter: Tests with a linked issue, or without one. */
 export type IssueFilter = "linked" | "none";
 export type Trend = "worsening" | "improving" | "steady";
+
+/** The type of system a linked issue's Tracker connects to (ADR 0018). */
+export type TrackerKind = "github" | "gitlab" | "forgejo" | "plugin";
+/** The state of an active Issue link; a remembered close is not a link. */
+export type IssueState = "open" | "declined" | "moved";
+
+/** The Issue link a Test or Job carries, as its Tracker serves it (ADR 0018). */
+export interface Issue {
+  /** The Tracker's name. */
+  tracker: string;
+  /** The Tracker's kind. */
+  tracker_kind: TrackerKind;
+  /** The issue's display key within its Tracker. */
+  key: string;
+  /** The issue's URL; empty when the Tracker cannot serve one. */
+  url: string;
+  /** The link's state: open, declined or moved. */
+  state: IssueState;
+}
 
 export interface ScorePoint {
   day: string; // "YYYY-MM-DD", UTC
@@ -54,9 +73,8 @@ export interface TestCase {
   acknowledged_until: string | null;
   /** Why a person acknowledged the Test, or null. */
   acknowledge_reason: string | null;
-  github_issue_number: number | null;
-  github_issue_url: string | null;
-  github_issue_closed: boolean;
+  /** The Issue link the Test carries, or null when it is unlinked. */
+  issue: Issue | null;
   /** When the Test was first seen (RFC 3339). */
   first_seen_at: string;
   /** Whether the Test was first seen within the new-test window. */
@@ -302,9 +320,8 @@ export interface Job {
   acknowledged_until: string | null;
   /** Why a person acknowledged the Job, or null. */
   acknowledge_reason: string | null;
-  github_issue_number: number | null;
-  github_issue_url: string | null;
-  github_issue_closed: boolean;
+  /** The Issue link the Job carries, or null when it is unlinked. */
+  issue: Issue | null;
   /** How many CI runs the Job failed in within the impact window. */
   impacted_runs: number;
   /** How many non-default branches the Job's failures broke within the impact window. */
@@ -535,9 +552,8 @@ export interface CiRunTestFailure {
   fail_streak: number;
   broken: boolean;
   quarantined: boolean;
-  github_issue_number: number | null;
-  github_issue_url: string | null;
-  github_issue_closed: boolean;
+  /** The Issue link the Test carries, or null when it is unlinked. */
+  issue: Issue | null;
   /** Whether the Test was first seen within the new-test window. */
   new: boolean;
 }
@@ -555,9 +571,8 @@ export interface CiRunFailedJob {
   flakiness_score: number;
   confirmed_flake_count: number;
   clean_streak: number;
-  github_issue_number: number | null;
-  github_issue_url: string | null; // only when the Pipeline's provider is github
-  github_issue_closed: boolean;
+  /** The Issue link the Job carries, or null when it is unlinked. */
+  issue: Issue | null;
 }
 
 export interface CiRunFailures {

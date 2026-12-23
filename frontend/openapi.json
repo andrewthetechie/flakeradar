@@ -460,19 +460,28 @@
         "description": "A problem an admin should see.",
         "properties": {
           "affected": {
-            "description": "How many Users it affects.",
+            "description": "How many Users it affects, for a 2FA key warning.",
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "code": {
-            "description": "The problem, such as `totp_key_unreadable`.",
+            "description": "The problem, such as `totp_key_unreadable` or `tracker_failing`.",
             "type": "string"
+          },
+          "trackers": {
+            "description": "Failing Trackers named by a `tracker_failing` warning.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "code",
-          "affected"
+          "code"
         ],
         "type": "object"
       },
@@ -571,23 +580,15 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Job is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url, when the Pipeline is on GitHub.",
-            "type": [
-              "string",
-              "null"
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Job carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "job_id": {
@@ -631,8 +632,7 @@
           "tier",
           "flakiness_score",
           "confirmed_flake_count",
-          "clean_streak",
-          "github_issue_closed"
+          "clean_streak"
         ],
         "type": "object"
       },
@@ -755,28 +755,20 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Test is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "infra_suspect": {
             "description": "Whether the Run this failure came from is suspected infrastructure, and so left out of scoring (ADR 0013).",
             "type": "boolean"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Test carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "message": {
             "description": "The last failing Execution's message, first 1024 characters.",
@@ -839,7 +831,6 @@
           "fail_streak",
           "broken",
           "quarantined",
-          "github_issue_closed",
           "new"
         ],
         "type": "object"
@@ -1093,6 +1084,15 @@
       },
       "Fingerprint": {
         "description": "A Test's fingerprint: the lowercase hex SHA-1 of its identity.\n\nThe value is the `test_cases.fingerprint` column, so it is exactly 40\nlowercase hexadecimal characters.",
+        "type": "string"
+      },
+      "ForgeKind": {
+        "description": "The kind of Forge a Repo's source links point at.",
+        "enum": [
+          "github",
+          "gitlab",
+          "forgejo"
+        ],
         "type": "string"
       },
       "GroupMappingListOut": {
@@ -1445,6 +1445,48 @@
         ],
         "type": "object"
       },
+      "IssueOut": {
+        "description": "The issue object every Test and Job answer carries for its Issue link.",
+        "properties": {
+          "key": {
+            "description": "The issue's display key within its Tracker.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/IssueState",
+            "description": "The link's state: open, declined or moved."
+          },
+          "tracker": {
+            "description": "The Tracker's name.",
+            "type": "string"
+          },
+          "tracker_kind": {
+            "$ref": "#/components/schemas/TrackerKind",
+            "description": "The Tracker's kind."
+          },
+          "url": {
+            "description": "The issue's URL.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tracker",
+          "tracker_kind",
+          "key",
+          "url",
+          "state"
+        ],
+        "type": "object"
+      },
+      "IssueState": {
+        "description": "The state an active Issue link reports; a remembered close is not a link.",
+        "enum": [
+          "open",
+          "declined",
+          "moved"
+        ],
+        "type": "string"
+      },
       "JobExecutionOut": {
         "description": "One Job execution in a Job's history.",
         "properties": {
@@ -1632,25 +1674,6 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Job is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url, when the Pipeline is on GitHub.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "id": {
             "description": "The Job's id.",
             "format": "int64",
@@ -1665,6 +1688,17 @@
             "description": "How many CI runs the Job failed in within the impact window.",
             "format": "int64",
             "type": "integer"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Job carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_seen_at": {
             "description": "When the Job last ran.",
@@ -1729,7 +1763,6 @@
           "last_status",
           "last_seen_at",
           "summary",
-          "github_issue_closed",
           "impacted_runs",
           "impacted_branches",
           "time_lost_seconds"
@@ -2263,11 +2296,10 @@
             "$ref": "#/components/schemas/DeletedCountsOut",
             "description": "How much went with it."
           },
-          "github_issue_numbers": {
-            "description": "Every GitHub issue number the removed Tests stored.",
+          "issue_keys": {
+            "description": "Every Issue link key the removed Tests stored.",
             "items": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             },
             "type": "array"
           },
@@ -2284,7 +2316,7 @@
           "repo",
           "project",
           "deleted",
-          "github_issue_numbers"
+          "issue_keys"
         ],
         "type": "object"
       },
@@ -2459,6 +2491,145 @@
         ],
         "type": "object"
       },
+      "RepoAssignmentIn": {
+        "additionalProperties": false,
+        "description": "The Repo assignment request body.",
+        "properties": {
+          "destination": {
+            "description": "The Repo's own Destination override.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tracker_id": {
+            "description": "The named Tracker, when the Repo names one.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "use_default_tracker": {
+            "description": "Whether the Repo uses the default Tracker.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "RepoAssignmentListOut": {
+        "description": "Every Repo assignment, ordered by Repo name.",
+        "properties": {
+          "items": {
+            "description": "Every Repo's assignment.",
+            "items": {
+              "$ref": "#/components/schemas/RepoAssignmentOut"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many Repos exist.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "RepoAssignmentOut": {
+        "description": "One Repo's Tracker and Destination assignment.",
+        "properties": {
+          "destination": {
+            "description": "The Repo's own Destination override.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_destination": {
+            "description": "The Destination the Repo resolves to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_tracker_id": {
+            "description": "The effective Tracker, when one resolves.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_tracker_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TrackerKind",
+                "description": "The effective Tracker's kind, when one resolves."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective_tracker_name": {
+            "description": "The effective Tracker's name, when one resolves.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forge_address": {
+            "description": "The Repo's Forge address, when one is set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forge_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ForgeKind",
+                "description": "The Repo's Forge kind, when one is set."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "repo": {
+            "description": "The Repo's `owner/name`.",
+            "type": "string"
+          },
+          "tracker_id": {
+            "description": "The named Tracker, when the Repo names one.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tracker_name": {
+            "description": "The named Tracker's name, when the Repo names one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "use_default_tracker": {
+            "description": "Whether the Repo uses the default Tracker.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo",
+          "use_default_tracker"
+        ],
+        "type": "object"
+      },
       "RepoDeleteOut": {
         "description": "The result of deleting a Repo.",
         "properties": {
@@ -2466,11 +2637,10 @@
             "$ref": "#/components/schemas/DeletedCountsOut",
             "description": "How much went with it."
           },
-          "github_issue_numbers": {
-            "description": "Every GitHub issue number the removed rows stored.",
+          "issue_keys": {
+            "description": "Every Issue link key the removed rows stored.",
             "items": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             },
             "type": "array"
           },
@@ -2482,7 +2652,7 @@
         "required": [
           "repo",
           "deleted",
-          "github_issue_numbers"
+          "issue_keys"
         ],
         "type": "object"
       },
@@ -2979,25 +3149,6 @@
             "$ref": "#/components/schemas/Score",
             "description": "The Flakiness score."
           },
-          "github_issue_closed": {
-            "description": "Whether the linked issue was closed as not planned.",
-            "type": "boolean"
-          },
-          "github_issue_number": {
-            "description": "The GitHub issue the Test is linked to.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "github_issue_url": {
-            "description": "The linked issue's url.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "id": {
             "description": "The Test's id.",
             "format": "int64",
@@ -3012,6 +3163,17 @@
             "description": "How many CI runs the Test failed in within the impact window.",
             "format": "int64",
             "type": "integer"
+          },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueOut",
+                "description": "The Issue link the Test carries, when it is linked."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_seen_at": {
             "description": "When the Test last ran.",
@@ -3115,7 +3277,6 @@
           "last_status",
           "last_seen_at",
           "quarantined",
-          "github_issue_closed",
           "first_seen_at",
           "new",
           "impacted_runs",
@@ -3197,6 +3358,301 @@
           "secret",
           "otpauth_uri",
           "qr_svg"
+        ],
+        "type": "object"
+      },
+      "TrackerCreateIn": {
+        "additionalProperties": false,
+        "description": "The create Tracker request body.",
+        "properties": {
+          "address": {
+            "description": "The Tracker's address.",
+            "type": "string"
+          },
+          "credential": {
+            "description": "An optional plaintext credential to seal and store.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "declined_label": {
+            "description": "The declined label.",
+            "type": "string"
+          },
+          "default_destination": {
+            "description": "The default Destination.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Whether the Tracker is enabled.",
+            "type": "boolean"
+          },
+          "is_default": {
+            "description": "Whether the Tracker is the default.",
+            "type": "boolean"
+          },
+          "issue_label": {
+            "description": "The issue label.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TrackerKind",
+            "description": "The Tracker's kind."
+          },
+          "name": {
+            "description": "The Tracker's name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "address"
+        ],
+        "type": "object"
+      },
+      "TrackerCredentialIn": {
+        "additionalProperties": false,
+        "description": "The replace-credential request body.",
+        "properties": {
+          "credential": {
+            "description": "The plaintext token to seal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "credential"
+        ],
+        "type": "object"
+      },
+      "TrackerCredentialState": {
+        "description": "Whether a Tracker's stored credential can be read with the server's keys.",
+        "enum": [
+          "none",
+          "ready",
+          "unreadable"
+        ],
+        "type": "string"
+      },
+      "TrackerKind": {
+        "description": "The type of system a Tracker connects to.",
+        "enum": [
+          "github",
+          "gitlab",
+          "forgejo",
+          "plugin"
+        ],
+        "type": "string"
+      },
+      "TrackerListOut": {
+        "description": "Every Tracker the admin API lists.",
+        "properties": {
+          "items": {
+            "description": "The Trackers in id order.",
+            "items": {
+              "$ref": "#/components/schemas/TrackerOut"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many Trackers exist.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "type": "object"
+      },
+      "TrackerOut": {
+        "description": "One Tracker as the admin API serves it, without its credential.",
+        "properties": {
+          "address": {
+            "description": "The configured server address.",
+            "type": "string"
+          },
+          "assigned_repos": {
+            "description": "How many Repos name this Tracker.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "credential_state": {
+            "$ref": "#/components/schemas/TrackerCredentialState",
+            "description": "Whether the stored credential is absent, ready or unreadable."
+          },
+          "declined_label": {
+            "description": "The label that means a declined issue on kinds without a close reason.",
+            "type": "string"
+          },
+          "default_destination": {
+            "description": "The Destination used when a Repo names none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "Whether the Tracker files and checks.",
+            "type": "boolean"
+          },
+          "has_credential": {
+            "description": "Whether a sealed credential is stored.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The Tracker's id.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "is_default": {
+            "description": "Whether this is the default Tracker.",
+            "type": "boolean"
+          },
+          "issue_label": {
+            "description": "The label FlakeRadar applies to filed issues.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TrackerKind",
+            "description": "The Tracker's kind."
+          },
+          "last_error": {
+            "description": "The last failure text, never a credential.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_at": {
+            "description": "When the Tracker last failed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_success_at": {
+            "description": "When the Tracker last had an accepted call.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link_count": {
+            "description": "How many live Issue links the Tracker holds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "description": "The Tracker's display and audit name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "address",
+          "issue_label",
+          "declined_label",
+          "enabled",
+          "is_default",
+          "has_credential",
+          "link_count",
+          "assigned_repos",
+          "credential_state"
+        ],
+        "type": "object"
+      },
+      "TrackerPatchIn": {
+        "additionalProperties": false,
+        "description": "The PATCH Tracker request body.\n\nChanging the address or the kind removes the credential. Enter it again.",
+        "properties": {
+          "address": {
+            "description": "A new address. Changing the address or the kind removes the credential. Enter it again.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "declined_label": {
+            "description": "A new declined label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_destination": {
+            "description": "A new default Destination; `null` clears it, absent keeps it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "A new enabled flag.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "is_default": {
+            "description": "A new default flag.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "issue_label": {
+            "description": "A new issue label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TrackerKind",
+                "description": "A new kind."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "description": "A new name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TrackerTestOut": {
+        "description": "The answer to a Tracker connection test.",
+        "properties": {
+          "detail": {
+            "description": "A short sentence safe to show an admin.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "Whether the Tracker accepted the test.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "detail"
         ],
         "type": "object"
       },
@@ -3930,6 +4386,85 @@
         ]
       }
     },
+    "/api/admin/repos": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session or a database refusal.",
+        "operationId": "list_repo_assignments",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoAssignmentListOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists every Repo's Tracker and Destination assignment.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/repos/assignment": {
+      "put": {
+        "description": "# Errors\n\nAnswers the admin session, 404, 422 or a database refusal.",
+        "operationId": "assign_repo",
+        "parameters": [
+          {
+            "description": "The Repo's owner/name",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoAssignmentIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoAssignmentOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Repo or Tracker not found"
+          },
+          "422": {
+            "description": "A field or combination breaks its rule"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Assigns one Repo's Tracker and Destination.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/admin/tokens": {
       "get": {
         "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
@@ -4134,6 +4669,394 @@
           }
         ],
         "summary": "Rotates an API token and returns the new secret once.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/trackers": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session or a database refusal.",
+        "operationId": "list_trackers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerListOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists every Tracker.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, 409 or 422.",
+        "operationId": "create_tracker",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerOut"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Name exists or credential key is missing"
+          },
+          "415": {
+            "description": "Content-Type must be application/json"
+          },
+          "422": {
+            "description": "A field breaks its rule"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Creates one Tracker.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/trackers/{id}": {
+      "delete": {
+        "description": "# Errors\n\nAnswers the admin session, 404 or 409 when live links need confirm.",
+        "operationId": "delete_tracker",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Confirm deleting a Tracker with live links",
+            "in": "query",
+            "name": "confirm",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "404": {
+            "description": "Tracker not found"
+          },
+          "409": {
+            "description": "Live links need confirm"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Deletes one Tracker, clearing its links and clears and dropping its Repo assignments.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session, 404 or a database refusal.",
+        "operationId": "get_tracker",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tracker not found"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Reads one Tracker.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "patch": {
+        "description": "# Errors\n\nAnswers the admin session, 404, 409 or 422.",
+        "operationId": "update_tracker",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Confirm an address change with live links",
+            "in": "query",
+            "name": "confirm",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tracker not found"
+          },
+          "409": {
+            "description": "Name exists or live links need confirm"
+          },
+          "422": {
+            "description": "A field breaks its rule"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Updates one Tracker.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/trackers/{id}/credential": {
+      "put": {
+        "description": "# Errors\n\nAnswers the admin session, 404, 409 or 422.",
+        "operationId": "replace_credential",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrackerCredentialIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tracker not found"
+          },
+          "409": {
+            "description": "Credential key is missing"
+          },
+          "415": {
+            "description": "Content-Type must be application/json"
+          },
+          "422": {
+            "description": "The credential breaks its rule"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Replaces one Tracker's credential in place.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/trackers/{id}/disable": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, 404 or a database refusal.",
+        "operationId": "disable_tracker",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tracker not found"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Disables one Tracker.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/trackers/{id}/enable": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, 404 or a database refusal.",
+        "operationId": "enable_tracker",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tracker not found"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Enables one Tracker.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/trackers/{id}/test": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, 404, 409 or 422 when no client can be tested.",
+        "operationId": "test_tracker",
+        "parameters": [
+          {
+            "description": "The Tracker's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackerTestOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tracker not found"
+          },
+          "409": {
+            "description": "No usable credential or disabled"
+          },
+          "422": {
+            "description": "Unsupported kind"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Tests one Tracker's connection and writes its health.",
         "tags": [
           "admin"
         ]
@@ -5238,7 +6161,7 @@
             }
           },
           {
-            "description": "Whether a GitHub issue is linked",
+            "description": "Whether an issue is linked",
             "in": "query",
             "name": "has_issue",
             "required": false,
@@ -5513,7 +6436,7 @@
         ]
       },
       "put": {
-        "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Job, 409 when another\nissue is linked, 422 when the Pipeline is not a GitHub one or another rule\nfails, and 500 when a query fails.",
+        "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Job, 409 when another\nissue is linked, 422 when a link rule fails, and 500 when a query fails.",
         "operationId": "link_job",
         "parameters": [
           {
@@ -5575,7 +6498,7 @@
             "description": "Job already links another issue"
           },
           "422": {
-            "description": "Only a GitHub Pipeline's Job can link an issue"
+            "description": "The number or url breaks a link rule"
           }
         },
         "security": [
@@ -5589,7 +6512,7 @@
             "bearer": []
           }
         ],
-        "summary": "Links a GitHub issue to a Job.",
+        "summary": "Links an issue to a Job.",
         "tags": [
           "issues"
         ]
@@ -6388,7 +7311,7 @@
             }
           },
           {
-            "description": "Whether a GitHub issue is linked",
+            "description": "Whether an issue is linked",
             "in": "query",
             "name": "has_issue",
             "required": false,
@@ -6705,7 +7628,7 @@
             "bearer": []
           }
         ],
-        "summary": "Links a GitHub issue to a Test.",
+        "summary": "Links an issue to a Test.",
         "tags": [
           "issues"
         ]
