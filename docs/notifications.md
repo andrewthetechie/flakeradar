@@ -122,6 +122,9 @@ oldest messages, so a long endpoint outage also loses messages.
 The dashboard still shows the current tier, and the next report that changes
 the tier sends a new message.
 
+If messages do not arrive, follow
+[Notifications do not arrive](runbooks/webhooks-not-delivered.md).
+
 ## Weekly digest
 
 Set `FLAKERADAR_DIGEST` to a weekday and a UTC hour, spelled `mon@09`, and

@@ -2,6 +2,8 @@
 # left out, so a local `target/` or `node_modules/` never crosses the socket.
 **/node_modules
 **/__pycache__
+# The site's uv environment is created by the build, not the image.
+site/.venv
 # The frontend stage builds `dist` itself; a local one must not override it.
 frontend/dist
 .git

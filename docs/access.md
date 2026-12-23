@@ -298,6 +298,8 @@ The token keeps both secrets during the overlap. Each token row shows its `token
 
 ### Revoke a token
 
+If a secret leaked, follow [An API token leaked](runbooks/leaked-token.md).
+
 Click `Revoke`, then click `Revoke token` in the dialog. The server refuses reports with that secret at once. Revocation is permanent. Revoked and expired tokens stay in the list, with their secrets, so the Audit log history stays readable.
 
 ## The Audit log
@@ -344,4 +346,4 @@ If the server refused a request by that token, the same filters with `Outcome` s
 - Set `Action` to `login` or `login.challenge_failed` and `Outcome` to `failed` to see failed sign-ins. `detail` holds the reason, such as `wrong_password`, `unknown_user`, `challenge`, or `throttled`.
 - Set `Caller kind` to `user` and leave `Action` empty to see the actions of a User, with the MCP client name in `Client`.
 - Set `Action` to `mcp.approve` or `mcp.disconnect` to see MCP client approvals and disconnects.
-- Set `Action` to `auth.refused` to see refused credentials. See [Refused credentials](access-reference.md#refused-credentials).
+- Set `Action` to `auth.refused` to see refused credentials. See [Refused credentials](access-reference.md#refused-credentials-and-requests).

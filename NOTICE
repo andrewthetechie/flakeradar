@@ -36,3 +36,14 @@ vendored unmodified and embedded in the binary.
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+### IBM Plex Sans and IBM Plex Mono
+
+The `.woff2` files in `site/_static/fonts/` are the latin and latin-ext subsets
+of IBM Plex Sans and IBM Plex Mono, copied unmodified from the Fontsource
+packages. The documentation site serves them.
+
+    Copyright 2017 and 2019 IBM Corp. All rights reserved.
+
+    Licensed under the SIL Open Font License, Version 1.1. The license text is
+    in `site/_static/fonts/OFL.txt`.
