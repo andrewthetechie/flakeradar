@@ -64,6 +64,9 @@ message that names the missing or invalid variable.
 | `FLAKERADAR_OIDC_GROUPS_CLAIM` | The ID-token claim that holds the groups list. Default `groups`. |
 | `FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS` | Hours before a Federated User must sign in through the provider again. Default `24`, range `1` to `168`. |
 
+The defaults live in [Settings](../configuration.md#settings). This table is the
+provider view of the same variables.
+
 Register exactly `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` as the allowed
 redirect URI at the provider. Request the scopes that make the provider send the
 username and groups claims. FlakeRadar reads the ID token first. It falls back
@@ -74,7 +77,9 @@ to JSON `UserInfo` when the username or groups claim is missing.
 Open `/admin/group-mappings` to map provider group names to an Access level and
 Scope. Each rule names one group exactly, with exact case. With several matching
 rules, only the rules at the highest Access level count and their Scopes
-combine. An `admin` rule always covers all Repos.
+combine. An `admin` rule always covers all Repos. Map the exact group value the
+provider sends. For Keycloak, turn **Full group path** on and map paths such as
+`/team-a`.
 
 Without rules, an admin creates each User on `/admin/users` without a password
 and sends a single-use link. With rules, a first login whose known groups match

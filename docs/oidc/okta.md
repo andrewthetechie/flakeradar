@@ -3,7 +3,7 @@
 This guide follows the current Okta developer documentation. Okta was not tested
 against a live instance. For OpenID Connect single sign-on, Okta recommends its
 org authorization server. Custom authorization servers also work if you need
-custom claims or policies.
+custom claims or policies. They require Okta API Access Management.
 
 ## Create the OIDC application
 

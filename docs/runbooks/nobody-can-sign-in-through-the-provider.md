@@ -16,24 +16,25 @@ last rows. A refused provider login writes `detail.method` as `provider` and a
 Confirm the provider from the server, not only from your browser:
 
 ```bash
-curl -fsS "$FLAKERADAR_OIDC_ISSUER/.well-known/openid-configuration" | head -c 200
+curl -fsS "${FLAKERADAR_OIDC_ISSUER%/}/.well-known/openid-configuration" | head -c 200
 ```
 
-The answer must be JSON and its `issuer` must equal `FLAKERADAR_OIDC_ISSUER`
-exactly. FlakeRadar must reach the provider from the server for discovery, token
+FlakeRadar trims a trailing slash before it requests discovery. The answer
+must be JSON and its `issuer` must equal `FLAKERADAR_OIDC_ISSUER` exactly. FlakeRadar must reach the provider from the server for discovery, token
 exchange and `UserInfo`. The person's browser must also reach it.
 
 ## Fix
 
 | Symptom or `detail.reason` | Cause | Fix |
 |---|---|---|
-| No provider button. Start-up log names `FLAKERADAR_OIDC_*` or `FLAKERADAR_PUBLIC_URL` | The provider settings are incomplete or invalid, or `FLAKERADAR_PUBLIC_URL` is not an HTTPS origin or localhost. | Set `ISSUER`, `CLIENT_ID`, and one of `CLIENT_SECRET` or `CLIENT_SECRET_FILE`. Set `PUBLIC_URL` to the public origin. Restart. |
+| No provider button. | No `FLAKERADAR_OIDC_*` variable reached the server. The provider was never configured, `.env` holds a typo in the prefix, or the container was not created again after a change. | Set `FLAKERADAR_OIDC_ISSUER`, `FLAKERADAR_OIDC_CLIENT_ID` and one of `FLAKERADAR_OIDC_CLIENT_SECRET` or `FLAKERADAR_OIDC_CLIENT_SECRET_FILE`. Set `FLAKERADAR_PUBLIC_URL` to the public origin. Create the container again. See [Settings](../configuration.md#settings). |
+| The server does not start and the log names `FLAKERADAR_OIDC_*` or `FLAKERADAR_PUBLIC_URL`. | A provider setting is incomplete or invalid. Causes include a missing variable, both secret forms, or hours outside 1 to 168. Other causes are an issuer that is not HTTPS (or HTTP on localhost), or one with a query or fragment. A `FLAKERADAR_PUBLIC_URL` that is not an HTTPS origin or localhost also fails. The message names the variable and never the secret. | Correct the named variable in `.env` and create the container again. `docker compose restart` does not read `.env`. See [Settings](../configuration.md#settings). |
 | Button answers `FlakeRadar could not reach the identity provider.` (`provider_unavailable`) | Discovery timed out or the provider was unreachable from the FlakeRadar server at login start. | Check DNS, firewall, TLS and the exact issuer URL from the server. Use `curl` above. If the provider is down, password login still works. |
 | `provider_failed` (`FlakeRadar could not accept the identity provider's answer.`) | The provider answered unusably. Causes include a wrong issuer or callback `iss`, an invalid ID token, a wrong client secret, or a wrong `azp`. Also check for a missing `iss` parameter or a signed JWT `UserInfo` response. | Set `OIDC_ISSUER` to the issuer from the discovery document, exactly, including any trailing slash. Set the redirect URI to `<PUBLIC_URL>/api/auth/oidc/callback` and check the client secret. Put username and groups in the ID token or return JSON `UserInfo`. Signed JWT `UserInfo` is refused. Check the server clock. |
 | `provider_refused` | The provider returned an authorization error, such as a cancelled consent or a disabled account. | Use the provider logs or the person's screen. Enable the account at the provider if it is disabled there. |
 | `invalid_request` or `login_expired` | The callback had no code or state, or the login started in another tab or browser, or it took more than 10 minutes. | Start the login again from `/login` in the same browser. |
 | `provider_busy` | Another admin saved the Group mapping, or a login waited 10 seconds for that lock. | Try again in a moment. Check for a long-running Group mapping save. Set the reverse proxy upstream timeout above 10 seconds. |
-| `unknown_groups` | Group mapping rules exist and the provider sent no usable `groups` list. Examples: the claim is missing, Keycloak omits it for a user in no group, or Entra sent `_claim_names` above its group limit. | Configure the groups claim or mapper. For Keycloak, assign a mapped group. For Entra, use groups assigned to the application or a group filter to stay under the limit. Check `OIDC_GROUPS_CLAIM` matches the provider claim name. |
+| `unknown_groups` | Group mapping rules exist and the provider sent no usable `groups` list. Examples are a missing claim and Keycloak omitting it for a user in no group. Other examples are Entra `_claim_names` above its group limit, or an ID token with `hasgroups: true` and no `groups`. | Configure the groups claim or mapper. For Keycloak, assign a mapped group. For Entra, use groups assigned to the application or a group filter to stay under the limit. Check `OIDC_GROUPS_CLAIM` matches the provider claim name. FlakeRadar first asks `UserInfo`, which has no `groups`. If that call itself fails, the refusal is `provider_failed`. |
 | `no_group_match` | The provider sent known groups, but no Group mapping rule matches them. A known identity also loses its sessions and MCP connections. | Add the group to `/admin/group-mappings` or fix the person's provider group. A link target keeps its password and sessions until a rule matches. |
 | `unknown_identity` | No Group mapping rules exist, so FlakeRadar does not create Users at first login. | Create the User on `/admin/users` without a password and send the single-use link. Or add Group mapping rules. |
 | `username_missing` | A first login had no usable username claim, or 50 username candidates were already taken. | Check `OIDC_USERNAME_CLAIM` and the provider claim. Create the User with `/admin/users` and send a link. |

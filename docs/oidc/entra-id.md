@@ -12,8 +12,9 @@ one tenant, not the shared multi-tenant issuer.
    application. Record the **Application (client) ID** and **Directory (tenant)
    ID**.
 3. Under **Authentication**, add a **Web** platform and set the redirect URI to
-   `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback`. Turn on **ID tokens** for
-   the application.
+   `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback`. Leave **ID tokens** under
+   implicit and hybrid flows off. FlakeRadar uses the authorization code flow
+   only.
 4. Under **Certificates & secrets**, create a client secret and copy its value.
 
 Use the tenant-specific v2.0 issuer:
@@ -53,7 +54,9 @@ FlakeRadar cannot follow the Entra group overage lookup. Microsoft sends at most
 limit, the token omits the `groups` claim and includes `_claim_names` with a
 `"groups": "src1"` entry and `_claim_sources`. FlakeRadar counts `_claim_names`
 as unknown groups. It refuses a login under Group mapping rules with
-`unknown_groups`. Use **Groups assigned to the application** or a group filter
+`unknown_groups`. An ID token with `hasgroups: true` and no `groups` is also
+unknown groups. FlakeRadar first asks `UserInfo`, which has no `groups`. If
+that call itself fails, the refusal is `provider_failed`. Use **Groups assigned to the application** or a group filter
 to stay under the limit.
 
 An account in the tenant that is not assigned to the application can reach the

@@ -19,8 +19,9 @@ at Keycloak.
 4. On **Login settings**, set **Valid redirect URIs** to
    `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` and **Web origins** to
    `<FLAKERADAR_PUBLIC_URL>`.
-5. Under **Advanced**, set **Proof Key for Code Exchange Code Challenge Method**
-   to `S256`.
+5. On the same **Capability config** step, set **PKCE Method** to `S256`.
+   Keycloak 26.3 and later show it there. In 26.2 and earlier it is **Proof Key
+   for Code Exchange Code Challenge Method** under the client's **Advanced** tab.
 6. On **Credentials**, copy the client secret.
 
 Set the FlakeRadar settings:
@@ -48,18 +49,25 @@ Add a group mapper to the client:
    `flakeradar-dedicated` > **Add mapper** > **By configuration**.
 2. Select **Group Membership**.
 3. Set **Name** and **Token Claim Name** to `groups`.
-4. Turn **Full group path** off to send group names such as `team-a`. Turn it on
-   to send paths such as `/team-a`. Map the exact value that Keycloak sends.
+4. Turn **Full group path** on to send paths such as `/team-a`. Map the full
+   path (`/team-a`) on `/admin/group-mappings`. With **Full group path** off,
+   Keycloak sends only the short name, so any group or subgroup with that name
+   matches the same rule. The test realm uses **Full group path** on.
 5. Turn on **Add to ID token**, **Add to access token** and **Add to userinfo**.
 6. Save, then map the group names on `/admin/group-mappings` in FlakeRadar.
 
 Keycloak omits the `groups` claim when a user belongs to no group. FlakeRadar
 treats a missing claim as unknown groups and refuses the login under Group
 mapping rules with `unknown_groups`. Assign the person to a mapped group to let
-them sign in.
+them sign in. A person removed from their last mapped group keeps existing
+sessions and MCP connections until the provider-login age ends. That age is 24
+hours by default and at most 7 days. Disable the User in FlakeRadar to end
+access at once.
 
 ## Sources
 
-- Keycloak Server Administration Guide: <https://www.keycloak.org/docs/latest/server_admin/>
-- Keycloak protocol mappers and client configuration are also fixed in the
-  tested realm fixture at `frontend/e2e/fixtures/keycloak-realm.json`.
+- Keycloak Server Administration Guide, 26.4: <https://www.keycloak.org/docs/26.4.7/server_admin/>
+- Test fixture only. Never import `frontend/e2e/fixtures/keycloak-realm.json`
+  into a real install. It holds a fixed client secret, published user
+  passwords, `sslRequired: none`, a localhost redirect URI and no Group mapping
+  rules.

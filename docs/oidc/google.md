@@ -28,7 +28,9 @@ FLAKERADAR_OIDC_USERNAME_CLAIM=email
 
 Google's ID tokens carry the `iss` value `https://accounts.google.com` (or
 `accounts.google.com` in some tokens). Use `https://accounts.google.com` as the
-issuer. The discovery document is at
+issuer. FlakeRadar compares the token's `iss` with the configured issuer
+exactly, so a token whose `iss` is `accounts.google.com` is refused with
+`provider_failed`. The discovery document is at
 `https://accounts.google.com/.well-known/openid-configuration`. Google ID tokens
 do not define a `preferred_username` claim. Setting the username claim to
 `email` with the `email` scope gives a readable value. FlakeRadar stores that
