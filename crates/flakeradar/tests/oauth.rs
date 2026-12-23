@@ -2499,3 +2499,65 @@ async fn a_code_for_another_resource_is_refused_and_a_refused_write_survives_a_d
         .await;
     assert!(answer.contains("\"isError\":true"), "{answer}");
 }
+
+/// Holds the grant rows, waits until `request` queues behind them, removes what
+/// it came to spend, and lets it go on.
+async fn withdrawn_while_waiting(
+    site: &Site,
+    request: impl Future<Output = Reply>,
+    withdraw: &str,
+) -> Reply {
+    let holder = site.db.connection().begin().await.expect("a transaction");
+    let _ = holder
+        .execute_unprepared("SELECT id FROM oauth_grants FOR UPDATE")
+        .await
+        .expect("the grants are held");
+    let change = async {
+        wait_until("the token request waits for its grant", || async {
+            site.count(
+                "pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .await
+                > 0
+        })
+        .await;
+        let _ = holder
+            .execute_unprepared(withdraw)
+            .await
+            .expect("the row is removed");
+        holder.commit().await.expect("the removal commits");
+    };
+    let (reply, ()) = tokio::join!(request, change);
+    reply
+}
+
+#[tokio::test]
+async fn a_code_or_refresh_token_removed_while_its_request_waits_issues_nothing() {
+    let site = site().await;
+    let (_, cookie) = site.user("ada", AccessLevel::Write, &[]).await;
+    let client_id = site.client().await;
+    let code = site.code(&cookie, &client_id).await;
+    let exchange = site.exchange(&client_id, &code, &[]);
+    let refused = withdrawn_while_waiting(&site, exchange, "DELETE FROM oauth_codes").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "invalid_grant");
+    assert_eq!(site.count("oauth_tokens").await, 0);
+
+    let held = site.connected(&cookie).await;
+    let refresh = site.refresh(&held, &[]);
+    let withdraw = "DELETE FROM oauth_tokens WHERE kind = 'refresh'";
+    let refused = withdrawn_while_waiting(&site, refresh, withdraw).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(refused.json()["error"], "invalid_grant");
+    assert_eq!(site.count("oauth_tokens WHERE kind = 'refresh'").await, 0);
+}
