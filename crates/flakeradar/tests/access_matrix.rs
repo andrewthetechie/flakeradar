@@ -537,6 +537,8 @@ impl Fixture {
             .replace("{id}", "999999");
         if path == "/api/quarantine" {
             uri.push_str("?repo=acme/one&project=default");
+        } else if path == "/api/admin/repos/assignment" {
+            uri.push_str("?repo=acme/one");
         } else if path == "/api/ci-runs/{ci_run_id}/failures" {
             uri.push_str("?repo=acme/one");
         } else if path == "/api/ingest" {
@@ -592,6 +594,16 @@ impl Fixture {
             })),
             ("PATCH", "/api/admin/tokens/{id}") => Some(json!({"name": "renamed"})),
             ("POST", "/api/admin/tokens/{id}/rotate") => Some(json!({})),
+            ("POST", "/api/admin/trackers") => Some(json!({
+                "name": "matrix-new-tracker",
+                "kind": "github",
+                "address": "https://github.com"
+            })),
+            ("PATCH", "/api/admin/trackers/{id}") => Some(json!({"name": "renamed"})),
+            ("PUT", "/api/admin/trackers/{id}/credential") => {
+                Some(json!({"credential": "ghs_matrix_token"}))
+            }
+            ("PUT", "/api/admin/repos/assignment") => Some(json!({"use_default_tracker": true})),
             ("POST", "/api/tests/{test_id}/quarantine") => Some(json!({"quarantined": true})),
             ("POST", "/api/tests/{test_id}/acknowledge" | "/api/jobs/{job_id}/acknowledge") => {
                 Some(json!({"acknowledged": true, "days": 3}))

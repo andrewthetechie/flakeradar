@@ -737,7 +737,7 @@ fn assignment_from_row(row: &sea_orm::QueryResult) -> Result<RepoAssignment, DbE
 }
 
 /// The Destination a Tracker and Repo pair resolves to, when one exists.
-pub(crate) fn effective_destination(
+pub fn effective_destination(
     tracker: &TrackerRow,
     repo: &str,
     repo_destination: Option<String>,

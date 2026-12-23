@@ -10,6 +10,7 @@
 pub mod account;
 pub mod accounts;
 pub mod admin;
+pub mod admin_repos;
 pub mod admin_trackers;
 pub mod issues;
 pub mod login;

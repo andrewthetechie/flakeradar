@@ -34,6 +34,7 @@ pub fn router() -> Router<AppState> {
             delete(delete_project),
         )
         .merge(crate::routes::admin_trackers::router())
+        .merge(crate::routes::admin_repos::router())
 }
 
 /// The path parameters of the Repo delete.

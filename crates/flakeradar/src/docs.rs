@@ -48,6 +48,9 @@ use flakeradar_core::{
     dto::QuarantineIn,
     dto::QuarantineItem,
     dto::ReadinessOut,
+    dto::RepoAssignmentIn,
+    dto::RepoAssignmentListOut,
+    dto::RepoAssignmentOut,
     dto::RepoDeleteOut,
     dto::RepoOut,
     dto::ReportCountsOut,
@@ -59,6 +62,12 @@ use flakeradar_core::{
     dto::TestJobLinkOut,
     dto::TestOut,
     dto::TestPage,
+    dto::TrackerCreateIn,
+    dto::TrackerCredentialIn,
+    dto::TrackerListOut,
+    dto::TrackerOut,
+    dto::TrackerPatchIn,
+    dto::TrackerTestOut,
     dto::ValidationIssue,
     model::JobStatus,
     oauth::{
@@ -72,7 +81,9 @@ use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
 use crate::routes::ops::{self, HealthOut};
-use crate::routes::{account, accounts, admin, issues, login, oauth, reads, reports};
+use crate::routes::{
+    account, accounts, admin, admin_repos, admin_trackers, issues, login, oauth, reads, reports,
+};
 
 /// Where the browser bundle is served from, under `/docs`.
 pub const REDOC_SCRIPT_PATH: &str = "/docs/redoc.standalone.js";
@@ -117,6 +128,17 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         issues::unlink_job,
         admin::delete_repo,
         admin::delete_project,
+        admin_trackers::list_trackers,
+        admin_trackers::create_tracker,
+        admin_trackers::get_tracker,
+        admin_trackers::update_tracker,
+        admin_trackers::replace_credential,
+        admin_trackers::disable_tracker,
+        admin_trackers::enable_tracker,
+        admin_trackers::test_tracker,
+        admin_trackers::delete_tracker,
+        admin_repos::list_repo_assignments,
+        admin_repos::assign_repo,
         login::auth_state,
         login::sign_in,
         login::second_step,
@@ -186,6 +208,15 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         JobStatus,
         ProjectOut,
         RepoOut,
+        RepoAssignmentIn,
+        RepoAssignmentListOut,
+        RepoAssignmentOut,
+        TrackerCreateIn,
+        TrackerCredentialIn,
+        TrackerListOut,
+        TrackerOut,
+        TrackerPatchIn,
+        TrackerTestOut,
         DeletedCountsOut,
         RepoDeleteOut,
         ProjectDeleteOut,

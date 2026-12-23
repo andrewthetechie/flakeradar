@@ -676,3 +676,91 @@ async fn only_an_admin_session_reaches_the_tracker_routes_and_denials_are_audite
         "a denial is audited: {actions:?}"
     );
 }
+
+#[tokio::test]
+async fn repo_assignment_routes_list_and_store_choices() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let one = make_project().repo("acme/one").create(&db).await;
+    make_project().repo("acme/two").create(&db).await;
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com",
+            "issue_label": "flakeradar",
+            "default_destination": Some("acme/triage"),
+            "is_default": true
+        }),
+    )
+    .await;
+    let tracker_id = tracker["id"].as_i64().expect("an id") as i32;
+
+    let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let body = listed.json();
+    assert_eq!(body["total"], json!(2));
+    assert_eq!(body["items"][0]["repo"], json!("acme/one"));
+    assert_eq!(body["items"][0]["use_default_tracker"], json!(true));
+    assert_eq!(body["items"][0]["effective_tracker_id"], json!(tracker_id));
+    assert_eq!(
+        body["items"][0]["effective_destination"],
+        json!("acme/triage")
+    );
+    assert_eq!(body["items"][1]["repo"], json!("acme/two"));
+
+    let assigned = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fone",
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": tracker_id,
+            "destination": "acme/custom"
+        })),
+    )
+    .await;
+    assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.text());
+    let body = assigned.json();
+    assert_eq!(body["repo"], json!("acme/one"));
+    assert_eq!(body["use_default_tracker"], json!(false));
+    assert_eq!(body["tracker_id"], json!(tracker_id));
+    assert_eq!(body["tracker_name"], json!("Docs"));
+    assert_eq!(body["destination"], json!("acme/custom"));
+    assert_eq!(body["effective_destination"], json!("acme/custom"));
+    let actions = audit_actions(&db).await;
+    assert!(actions.iter().any(|action| action == "repo.assign"));
+
+    for (uri, payload, status) in [
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            json!({"use_default_tracker": true, "tracker_id": tracker_id}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            json!({"use_default_tracker": false, "tracker_id": tracker_id, "destination": ""}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            json!({"use_default_tracker": false, "tracker_id": 99999}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=acme%2Fmissing",
+            json!({"use_default_tracker": true}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/admin/repos/assignment?repo=bad",
+            json!({"use_default_tracker": true}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let reply = send_json(&app, Method::PUT, uri, Some(payload)).await;
+        assert_eq!(reply.status, status, "{uri}: {}", reply.text());
+    }
+    let _ = one;
+}
