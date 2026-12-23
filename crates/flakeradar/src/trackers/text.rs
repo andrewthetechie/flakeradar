@@ -78,10 +78,26 @@ pub fn safe_inline(text: &str) -> String {
     out
 }
 
+/// Neutralizes one line of code: controls become spaces, nothing else changes.
+///
+/// Markdown renderers parse no mentions or quick actions inside code, and a
+/// copied traceback must stay runnable, so code gets no zero-width break.
+fn code_line(line: &str) -> String {
+    line.chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 /// Escapes report text used as the content of an inline code span.
 #[must_use]
 pub fn safe_code(text: &str) -> String {
-    let line = safe_line(text);
+    let line = code_line(text);
     line.chars()
         .map(|ch| if ch == '`' { '\'' } else { ch })
         .collect()
@@ -92,7 +108,7 @@ pub fn safe_code(text: &str) -> String {
 pub fn code_block(text: &str) -> String {
     let body = text
         .split('\n')
-        .map(safe_line)
+        .map(code_line)
         .collect::<Vec<_>>()
         .join("\n");
     let fence = "`".repeat(longest_backtick_run(&body).saturating_add(1).max(3));
@@ -170,11 +186,18 @@ mod tests {
     }
 
     #[test]
-    fn code_spans_remove_backticks_and_keep_quick_actions_harmless() {
+    fn code_spans_remove_backticks_and_keep_their_text_plain() {
         let safe = safe_code("```/close\n@team");
         assert!(!safe.contains('`'), "{safe}");
-        assert!(!safe.contains("@team"), "{safe}");
-        assert!(safe.contains("/close"), "{safe}");
+        assert_eq!(safe, "'''/close @team");
+        assert!(!safe.contains('\u{200b}'), "{safe}");
+    }
+
+    #[test]
+    fn a_traceback_line_in_code_keeps_no_zero_width_break() {
+        let safe = safe_code("@pytest.fixture\ndef test():\n\tpass");
+        assert_eq!(safe, "@pytest.fixture def test():  pass");
+        assert!(!safe.contains('\u{200b}'), "{safe}");
     }
 
     #[test]
@@ -182,9 +205,8 @@ mod tests {
         let block = code_block("one ````` two\n/close @team");
         assert!(block.starts_with("``````\n"), "{block}");
         assert!(block.ends_with("\n``````"), "{block}");
-        assert!(!block.contains("@team"), "{block}");
-        assert!(!block.contains("\n/close"), "{block}");
-        assert!(block.contains("\u{200b}/close"), "{block}");
+        assert!(block.contains("\n/close @team"), "{block}");
+        assert!(!block.contains('\u{200b}'), "{block}");
     }
 
     #[test]
