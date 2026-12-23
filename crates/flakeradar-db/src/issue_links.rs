@@ -542,6 +542,12 @@ pub async fn link_issue(
             return Err(assignment_refusal(error).into());
         }
     };
+    if !tracker.enabled {
+        transaction.rollback().await?;
+        return Err(
+            IssueLinkError::NotLinkable("the Repo's Tracker is disabled".to_owned()).into(),
+        );
+    }
     let tracker_id = tracker.id;
     if let Err(error) = check_link(
         target,

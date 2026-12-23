@@ -19,8 +19,8 @@ use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::trackers::{self, NewTracker, RepoAssignmentChoice};
 use flakeradar_test_support::{
-    Reply, TestDb, link_of, make_job, make_pipeline, make_project, make_test_case,
-    request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
+    Reply, TestDb, ensure_test_default_tracker, link_of, make_job, make_pipeline, make_project,
+    make_test_case, request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -86,7 +86,7 @@ async fn delete(app: &TestApp, uri: &str) -> Reply {
 
 /// A Test whose Repo names the Project, so the derived issue url is `acme/app`.
 async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
-    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+    let _ = ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
     let project = make_project()
@@ -103,7 +103,7 @@ async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
 
 /// A Job whose Pipeline is GitHub's, so a GitHub issue can be linked to it.
 async fn one_job(db: &TestDb) -> flakeradar_db::entities::jobs::Model {
-    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+    let _ = ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
     let pipeline = make_pipeline()
@@ -554,7 +554,7 @@ async fn an_unknown_test_or_job_is_a_404_naming_its_kind() {
 #[tokio::test]
 async fn a_job_of_another_pipeline_provider_can_link_an_issue() {
     let db = TestDb::new().await.expect("a test database");
-    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+    let _ = ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
     let github = make_pipeline()
@@ -923,6 +923,37 @@ async fn a_mixed_case_destination_accepts_its_own_issue_url() {
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(reply.json()["issue"]["url"], json!(expected));
+}
+
+#[tokio::test]
+async fn a_link_route_refuses_a_disabled_tracker_with_422() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    trackers::set_tracker_enabled(
+        db.connection(),
+        tracker_id,
+        false,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("disables")
+    .expect("exists");
+    let app = test_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.text().contains("the Repo's Tracker is disabled"),
+        "{}",
+        reply.text()
+    );
 }
 
 #[tokio::test]
