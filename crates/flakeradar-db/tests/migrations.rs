@@ -129,7 +129,8 @@ async fn a_second_migration_run_migrates_nothing() {
             "0008_auth",
             "0009_login",
             "0010_oauth",
-            "0011_oidc"
+            "0011_oidc",
+            "0013_group_mappings"
         ]
     );
 }
@@ -395,7 +396,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        11,
+        12,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -454,6 +455,14 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
             .expect("a set with eleven entries")
             .name(),
         "0011_oidc",
+        "the added migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(11)
+            .expect("a set with twelve entries")
+            .name(),
+        "0013_group_mappings",
         "the added migration is recorded under its own name"
     );
 }
