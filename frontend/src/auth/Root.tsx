@@ -16,6 +16,7 @@ import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
 import { AuditPage } from "./admin/AuditPage";
+import { GroupMappingsPage } from "./admin/GroupMappingsPage";
 import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
 import { UsersPage } from "./admin/UsersPage";
@@ -176,6 +177,8 @@ export default function Root() {
         return <AccountPage />;
       case "/admin/users":
         return <UsersPage />;
+      case "/admin/group-mappings":
+        return <GroupMappingsPage />;
       case "/admin/tokens":
         return <TokensPage />;
       case "/admin/repos":

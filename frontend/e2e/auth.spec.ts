@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { defaultMe, mockApi, type Mock } from "./mockApi";
+import { defaultAuthState, defaultMe, mockApi, type Mock } from "./mockApi";
 import { readFixture } from "./fixtures";
 import { formatExpiry, formatWhen } from "../src/format";
 import { test } from "./sharedFixture";
@@ -616,6 +616,7 @@ test.describe("auth: the admin pages", () => {
     const createdBodies: unknown[] = [];
     let deleted = 0;
     const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/admin\/group-mappings$/, method: "GET", body: { rules: [] } },
       {
         match: /^\/api\/admin\/users$/,
         method: "GET",
@@ -1563,6 +1564,11 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await expect(alert).toBeFocused();
     await expect(page.getByLabel("Username")).not.toBeFocused();
     await shot(page, "17-provider-refusal");
+    await page.goto("/login?provider_error=no_group_match");
+    await expect(alert).toContainText(
+      "None of your groups grants access to FlakeRadar. Ask an admin to add your group to the Group mapping.",
+    );
+    await expect(alert).toBeFocused();
     await page.goto("/login?provider_error=not-a-real-code");
     await expect(alert).toContainText("Provider login did not complete.");
     await expect(alert).toBeFocused();
@@ -1618,6 +1624,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
           warnings: [],
         },
       },
+      { match: /^\/api\/admin\/group-mappings$/, method: "GET", body: { rules: [] } },
       {
         match: /^\/api\/admin\/users$/,
         method: "GET",
@@ -1730,6 +1737,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
           warnings: [],
         },
       },
+      { match: /^\/api\/admin\/group-mappings$/, method: "GET", body: { rules: [] } },
       {
         match: /^\/api\/admin\/users$/,
         method: "GET",
@@ -1794,6 +1802,276 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     expect(second!.x).toBeCloseTo(first!.x, 0);
     expect(second!.width).toBeCloseTo(first!.width, 0);
     await shot(page, "20-two-banners");
+    mocks.assertNoUnmocked();
+  });
+});
+test.describe("auth: Group mapping page (issue 432 PR 2)", () => {
+  const provider = { button_label: "Sign in with Keycloak" };
+
+  test("rules, add, edit, remove, preview counts, confirm warnings and the saved result", async ({
+    page,
+    apiFailures,
+  }) => {
+    let rules = [
+      { group: "team-a", access_level: "read", all_repos: true, repos: [] },
+      { group: "team-b", access_level: "write", all_repos: false, repos: ["acme/web"] },
+    ];
+    const previewBodies: unknown[] = [];
+    const saveBodies: unknown[] = [];
+    const preview = {
+      gain: 2,
+      lose: 1,
+      change: 3,
+      unknown_groups: 1,
+      admins_local: 0,
+      admins_after: 1,
+      admins_unknown_groups: 1,
+      actor_loses_access: true,
+    };
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          provider,
+          warnings: [],
+        },
+      },
+      {
+        match: /^\/api\/admin\/group-mappings$/,
+        method: "GET",
+        bodyFn: () => ({ rules }),
+      },
+      {
+        match: /^\/api\/admin\/group-mappings\/preview$/,
+        method: "POST",
+        onCall: (req) => previewBodies.push(req.postDataJSON()),
+        body: preview,
+      },
+      {
+        match: /^\/api\/admin\/group-mappings$/,
+        method: "PUT",
+        onCall: (req) => saveBodies.push(req.postDataJSON()),
+        bodyFn: (url) => {
+          void url;
+          return {
+            rules,
+            gain: 4,
+            lose: 5,
+            change: 6,
+            unknown_groups: 7,
+          };
+        },
+      },
+    ]);
+    await page.goto("/admin/group-mappings");
+    await expect(page.getByRole("heading", { name: "Group mapping" })).toBeVisible();
+    await expect(page.getByText("Group mappings")).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("row").filter({ hasText: "team-a" })).toBeVisible();
+    await expect(page.getByRole("row").filter({ hasText: "team-b" })).toContainText("acme/web");
+    await expect(page.getByRole("link", { name: "Users" })).toBeVisible();
+    await shot(page, "21-group-mapping-rules");
+
+    // Add a rule: the group name, a non-admin Repo list and Save rule.
+    await page.getByRole("button", { name: "Add rule" }).click();
+    const addDialog = page.getByRole("dialog", { name: "Add rule" });
+    await addDialog.getByLabel("Group").fill("team-c");
+    await expect(
+      addDialog.getByText("Only the provider's administrators may change this group."),
+    ).toBeVisible();
+    await addDialog.getByLabel("Access level").selectOption("write");
+    await addDialog.getByLabel("Repo name to add to the scope").fill("acme/api");
+    await addDialog.getByRole("button", { name: "Add" }).click();
+    await addDialog.getByRole("button", { name: "Save rule" }).click();
+    await expect(page.getByRole("row").filter({ hasText: "team-c" })).toBeVisible();
+
+    // Edit team-a to admin: the Repo list disappears and all Repos is forced.
+    await page.getByRole("button", { name: "Edit rule for team-a" }).click();
+    const editDialog = page.getByRole("dialog", { name: "Edit rule for team-a" });
+    await editDialog.getByLabel("Access level").selectOption("admin");
+    await expect(editDialog.getByText("An admin always has all Repos.")).toBeVisible();
+    await editDialog.getByRole("button", { name: "Save rule" }).click();
+    rules = [
+      { group: "team-a", access_level: "admin", all_repos: true, repos: [] },
+      { group: "team-b", access_level: "write", all_repos: false, repos: ["acme/web"] },
+      { group: "team-c", access_level: "write", all_repos: false, repos: ["acme/api"] },
+    ];
+    await page.getByRole("button", { name: "Remove rule for team-b" }).click();
+    await expect(page.getByRole("row").filter({ hasText: "team-b" })).toHaveCount(0);
+    await expect(page.getByRole("row").filter({ hasText: "team-a" })).toContainText("admin");
+    rules = rules.filter((rule) => rule.group !== "team-b");
+    await expect.poll(() => previewBodies.length).toBeGreaterThan(0);
+    expect(previewBodies.at(-1)).toEqual({ rules });
+    await expect(page.getByText("2 Users gain access.")).toBeVisible();
+    await expect(page.getByText("1 Users lose access completely.")).toBeVisible();
+    await expect(page.getByText("3 Users get less or different access.")).toBeVisible();
+    await expect(
+      page.getByText("1 Users have unknown groups and keep their access until their next login."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Users with unknown groups keep their access until their next login."),
+    ).toBeVisible();
+    await shot(page, "22-group-mapping-preview");
+
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Save Group mapping" });
+    await expect(dialog).toContainText(
+      "After this save, 1 admins can sign in: 0 local, 1 through the provider.",
+    );
+    await expect(dialog).toContainText(
+      "No local admin exists. When the provider is down or sends no groups, nobody can sign in as admin.",
+    );
+    await expect(dialog).toContainText(
+      "1 admins have unknown groups and cannot sign in until the provider sends groups.",
+    );
+    await expect(dialog).toContainText("1 Users must sign in again; their MCP connections end.");
+    await expect(dialog).toContainText(
+      "This save ends your own session and MCP connections. You must sign in again through the provider.",
+    );
+    await shot(page, "23-group-mapping-confirm");
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect.poll(() => saveBodies.length).toBe(1);
+    expect(saveBodies[0]).toEqual({
+      rules,
+      expected: preview,
+      expected_before: [
+        { group: "team-a", access_level: "read", all_repos: true, repos: [] },
+        { group: "team-b", access_level: "write", all_repos: false, repos: ["acme/web"] },
+      ],
+    });
+    const saved = page.getByRole("status").filter({ hasText: "Group mapping saved." });
+    await expect(saved).toContainText("Group mapping saved.");
+    await expect(saved).toContainText("4 Users gain access.");
+    await expect(saved).toContainText("5 Users lose access completely.");
+    await expect(saved).toContainText("6 Users get less or different access.");
+    await expect(saved).toContainText(
+      "7 Users have unknown groups and keep their access until their next login.",
+    );
+    await shot(page, "24-group-mapping-saved");
+    mocks.assertNoUnmocked();
+  });
+
+  test("the page stays inside a phone-width viewport", async ({ page, apiFailures }) => {
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/auth\/state$/, body: { ...defaultAuthState, provider } },
+      {
+        match: /^\/api\/admin\/group-mappings$/,
+        method: "GET",
+        body: {
+          rules: [
+            {
+              group: "a-very-long-provider-group-name-that-needs-to-wrap-on-a-phone",
+              access_level: "write",
+              all_repos: false,
+              repos: ["acme/a-long-repository-name-for-the-scope-column"],
+            },
+          ],
+        },
+      },
+      {
+        match: /^\/api\/admin\/group-mappings\/preview$/,
+        method: "POST",
+        body: {
+          gain: 1,
+          lose: 2,
+          change: 3,
+          unknown_groups: 1,
+          admins_local: 1,
+          admins_after: 2,
+          admins_unknown_groups: 1,
+          actor_loses_access: false,
+        },
+      },
+    ]);
+    await page.setViewportSize({ width: 375, height: 720 });
+    await page.goto("/admin/group-mappings");
+    await expect(page.getByRole("heading", { name: "Group mapping" })).toBeVisible();
+    await expect(page.getByText("1 Users gain access.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add rule" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+    await shot(page, "25-group-mapping-phone");
+    mocks.assertNoUnmocked();
+  });
+
+  test("Users under rules: read-only federated access, hidden create fields and the delete warning", async ({
+    page,
+    apiFailures,
+  }) => {
+    const carol = {
+      id: 2,
+      username: "carol",
+      access_level: "read",
+      all_repos: false,
+      repos: ["acme/web"],
+      must_change_password: false,
+      totp_enabled: false,
+      second_factor_blocked: false,
+      disabled_at: null,
+      created_at: "2026-07-01T00:00:00Z",
+      created_by_name: "identity provider",
+      last_login_at: "2026-07-20T08:00:00Z",
+      login_method: "federated",
+      last_provider_login_at: "2026-07-20T08:00:00Z",
+      provider_groups: ["team-a"],
+      link_expires_at: null,
+    };
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: { ...defaultAuthState, provider },
+      },
+      {
+        match: /^\/api\/admin\/group-mappings$/,
+        method: "GET",
+        body: {
+          rules: [{ group: "team-a", access_level: "read", all_repos: true, repos: [] }],
+        },
+      },
+      { match: /^\/api\/admin\/users$/, method: "GET", body: { items: [carol], total: 1 } },
+    ]);
+    await page.goto("/admin/users");
+    const row = page.getByRole("row").filter({ hasText: "carol" });
+    await expect(row).toContainText("by identity provider");
+    await expect(row.getByRole("link", { name: "Set by Group mapping" })).toHaveAttribute(
+      "href",
+      "/admin/group-mappings",
+    );
+    await row.getByRole("button", { name: "Edit" }).click();
+    const edit = page.getByRole("dialog", { name: "Edit carol" });
+    await expect(edit.getByRole("link", { name: "Set by Group mapping" })).toBeVisible();
+    await expect(edit.getByRole("radio", { name: "read" })).toHaveCount(0);
+    await expect(edit.getByRole("button", { name: "Save" })).toHaveCount(0);
+    await edit.getByRole("button", { name: "Cancel" }).click();
+
+    await page.getByRole("button", { name: "Create user" }).click();
+    const create = page.getByRole("dialog", { name: "Create user" });
+    await create.getByRole("radio", { name: "Federated User" }).check();
+    await expect(create.getByText("Access level", { exact: true })).toHaveCount(0);
+    await expect(create.getByText("Scope", { exact: true })).toHaveCount(0);
+    await expect(create.getByText(/Group mapping sets a Federated User/)).toBeVisible();
+    await create.getByRole("button", { name: "Cancel" }).click();
+
+    await row.getByRole("button", { name: "Delete" }).click();
+    const del = page.getByRole("dialog", { name: "Delete carol" });
+    await expect(del).toContainText(
+      "A deleted federated User is created again, with a new User ID, at their next login if the Group mapping allows it. Disable the User instead to keep the User ID.",
+    );
+    await shot(page, "26-users-group-mapping-delete");
+    await del.getByRole("button", { name: "Cancel" }).click();
+
+    await row.getByRole("button", { name: "Send link" }).click();
+    const linkConfirm = page.getByRole("dialog", { name: "Send link for carol" });
+    await expect(linkConfirm).toContainText(
+      "When rules exist, the Group mapping then sets their Access level and Scope.",
+    );
+    await linkConfirm.getByRole("button", { name: "Cancel" }).click();
     mocks.assertNoUnmocked();
   });
 });

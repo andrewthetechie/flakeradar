@@ -20,6 +20,7 @@ import {
   disableUser,
   enableUser,
   deleteUser,
+  fetchGroupMappings,
   fetchUsers,
   updateUser,
   createdBy,
@@ -56,6 +57,7 @@ export function UsersPage() {
   const { me, provider } = useAuth();
   const [{ page: pageNumber }, setPageNumber] = useQueryState(parseListUrl, serializeListUrl);
   const [page, setPage] = useState<UserPage | null>(null);
+  const [hasGroupMapping, setHasGroupMapping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AdminUser | null>(null);
@@ -82,7 +84,12 @@ export function UsersPage() {
 
   const reload = useCallback(async () => {
     try {
-      setPage(await fetchUsers(PAGE_SIZE, (pageNumber - 1) * PAGE_SIZE));
+      const [users, mappings] = await Promise.all([
+        fetchUsers(PAGE_SIZE, (pageNumber - 1) * PAGE_SIZE),
+        fetchGroupMappings(),
+      ]);
+      setPage(users);
+      setHasGroupMapping(mappings.rules.length > 0);
       setError(null);
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.detail : String(e));
@@ -248,6 +255,13 @@ export function UsersPage() {
                       </td>
                       <td className="px-4 py-1.5">
                         <AccessPill level={user.access_level} />
+                        {federated && hasGroupMapping && (
+                          <div className="mt-0.5 text-[11px]">
+                            <a className="underline hover:text-text" href="/admin/group-mappings">
+                              Set by Group mapping
+                            </a>
+                          </div>
+                        )}
                       </td>
                       <td className="max-w-72 px-4 py-1.5">
                         {scopeSentence(user.all_repos, user.repos)}
@@ -365,6 +379,7 @@ export function UsersPage() {
       {creating && (
         <UserFormDialog
           label="Create user"
+          hasRules={hasGroupMapping}
           onClose={() => setCreating(false)}
           onSaved={async () => {
             setCreating(false);
@@ -376,6 +391,7 @@ export function UsersPage() {
         <UserFormDialog
           label={`Edit ${editing.username}`}
           user={editing}
+          hasRules={hasGroupMapping}
           onClose={() => setEditing(null)}
           onSaved={async () => {
             setEditing(null);
@@ -417,7 +433,7 @@ export function UsersPage() {
                   ? `Enable ${confirming.user.username}`
                   : `Reset 2FA for ${confirming.user.username}`
           }
-          body={confirmBody(confirming)}
+          body={confirmBody(confirming, provider !== null, hasGroupMapping)}
           confirmText={
             confirming.kind === "delete"
               ? "Delete user"
@@ -472,6 +488,7 @@ function linkConfirmBody({
           <strong>{user.username}</strong>. Whoever completes the provider login with it signs in as{" "}
           {user.username}.
         </p>
+        <p>When rules exist, the Group mapping then sets their Access level and Scope.</p>
       </div>
     );
   }
@@ -482,6 +499,7 @@ function linkConfirmBody({
         User. Their password, 2FA and recovery codes are removed, and their sessions and MCP
         connections end.
       </p>
+      <p>When rules exist, the Group mapping then sets their Access level and Scope.</p>
       {lastLocalAdmin === "yes" && (
         <p>
           <strong>{user.username}</strong> is the last active local admin. The server refuses this
@@ -498,13 +516,25 @@ function linkConfirmBody({
   );
 }
 
-function confirmBody({ kind, user }: { kind: string; user: AdminUser }) {
+function confirmBody(
+  { kind, user }: { kind: string; user: AdminUser },
+  providerConfigured: boolean,
+  hasRules: boolean,
+) {
   if (kind === "delete")
     return (
-      <>
-        The sign-in of <strong>{user.username}</strong> is removed, with their sessions, 2FA and MCP
-        connections. Their audit history stays readable. This cannot be undone.
-      </>
+      <div className="flex flex-col gap-2">
+        <p>
+          The sign-in of <strong>{user.username}</strong> is removed, with their sessions, 2FA and
+          MCP connections. Their audit history stays readable. This cannot be undone.
+        </p>
+        {isFederated(user) && providerConfigured && hasRules && (
+          <p>
+            A deleted federated User is created again, with a new User ID, at their next login if
+            the Group mapping allows it. Disable the User instead to keep the User ID.
+          </p>
+        )}
+      </div>
     );
   if (kind === "disable")
     return (
@@ -533,11 +563,13 @@ function confirmBody({ kind, user }: { kind: string; user: AdminUser }) {
 function UserFormDialog({
   label,
   user,
+  hasRules,
   onClose,
   onSaved,
 }: {
   label: string;
   user?: AdminUser;
+  hasRules: boolean;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -550,9 +582,12 @@ function UserFormDialog({
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const admin = accessLevel === "admin";
-  const federated = loginMethod === "federated";
+  const federated = user != null ? isFederated(user) : loginMethod === "federated";
+  const lockedByMapping = user != null && federated && hasRules;
+  const createLocked = user == null && federated && hasRules;
+  const mappingHidesAccess = lockedByMapping || createLocked;
   const effectiveAll = admin ? true : allRepos;
-  const scopeReady = effectiveAll || repos.length > 0;
+  const scopeReady = mappingHidesAccess || effectiveAll || repos.length > 0;
   const ready =
     username.trim() !== "" && (user != null || federated || password.length > 0) && scopeReady;
 
@@ -564,9 +599,9 @@ function UserFormDialog({
         await createUser({
           username: username.trim(),
           ...(federated ? {} : { password }),
-          access_level: accessLevel,
-          all_repos: effectiveAll,
-          repos: effectiveAll ? [] : repos,
+          access_level: createLocked ? "read" : accessLevel,
+          all_repos: createLocked ? false : effectiveAll,
+          repos: createLocked || effectiveAll ? [] : repos,
         });
       } else {
         await updateUser(user.id, {
@@ -653,58 +688,88 @@ function UserFormDialog({
             demoted here, unless they are the last active one.
           </p>
         )}
-        <fieldset>
-          <legend className="mb-1 text-xs text-text-2">Access level</legend>
-          <div className="flex gap-3 text-xs text-text-2">
-            {LEVELS.map((level) => (
-              <label key={level} className="flex cursor-pointer items-center gap-1.5">
-                <input
-                  type="radio"
-                  name="access-level"
-                  className="size-3.5 accent-(--signal)"
-                  checked={accessLevel === level}
-                  onChange={() => {
-                    if (accessLevel === "admin" && level !== "admin") {
-                      setAllRepos(false);
-                    }
-                    setAccessLevel(level);
-                  }}
+        {lockedByMapping ? (
+          <>
+            <fieldset>
+              <legend className="mb-1 text-xs text-text-2">Access level</legend>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-text-2">
+                <AccessPill level={user.access_level} />
+                <a className="underline hover:text-text" href="/admin/group-mappings">
+                  Set by Group mapping
+                </a>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend className="mb-1 text-xs text-text-2">Scope</legend>
+              <p className="text-xs text-text-2">{scopeSentence(user.all_repos, user.repos)}</p>
+            </fieldset>
+          </>
+        ) : createLocked ? (
+          <p className="text-[13px] text-text-2">
+            With Group mapping rules, the Group mapping sets a Federated User&apos;s Access level
+            and Scope at first login. The User starts at read with no Repos until then.{" "}
+            <a className="underline hover:text-text" href="/admin/group-mappings">
+              Set by Group mapping
+            </a>
+          </p>
+        ) : (
+          <>
+            <fieldset>
+              <legend className="mb-1 text-xs text-text-2">Access level</legend>
+              <div className="flex gap-3 text-xs text-text-2">
+                {LEVELS.map((level) => (
+                  <label key={level} className="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="access-level"
+                      className="size-3.5 accent-(--signal)"
+                      checked={accessLevel === level}
+                      onChange={() => {
+                        if (accessLevel === "admin" && level !== "admin") {
+                          setAllRepos(false);
+                        }
+                        setAccessLevel(level);
+                      }}
+                    />
+                    {level}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            {!admin && (
+              <fieldset>
+                <legend className="mb-1 text-xs text-text-2">Scope</legend>
+                <ScopeEditor
+                  scope={repos}
+                  onChange={setRepos}
+                  allRepos={effectiveAll}
+                  onAllReposChange={setAllRepos}
                 />
-                {level}
-              </label>
-            ))}
-          </div>
-        </fieldset>
-        {!admin && (
-          <fieldset>
-            <legend className="mb-1 text-xs text-text-2">Scope</legend>
-            <ScopeEditor
-              scope={repos}
-              onChange={setRepos}
-              allRepos={effectiveAll}
-              onAllReposChange={setAllRepos}
-            />
-            {!scopeReady && (
-              <p id="user-scope-reason" className="mt-1 text-[11px] text-critical">
-                Choose all repos or add at least one repo to the scope.
-              </p>
+                {!scopeReady && (
+                  <p id="user-scope-reason" className="mt-1 text-[11px] text-critical">
+                    Choose all repos or add at least one repo to the scope.
+                  </p>
+                )}
+              </fieldset>
             )}
-          </fieldset>
+            {admin && <p className="text-xs text-muted">An admin always has all repos.</p>}
+          </>
         )}
-        {admin && <p className="text-xs text-muted">An admin always has all repos.</p>}
         <div className="mt-1 flex justify-end gap-2">
           <button type="button" className="btn" onClick={onClose} disabled={working}>
             Cancel
           </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={!ready || working}
-            aria-describedby={!scopeReady ? "user-scope-reason" : undefined}
-            onClick={() => void save()}
-          >
-            {working ? "Saving…" : "Save"}
-          </button>
+          {!lockedByMapping && (
+            <button
+              type="button"
+              className="btn"
+              disabled={!ready || working}
+              aria-describedby={!scopeReady ? "user-scope-reason" : undefined}
+              onClick={() => void save()}
+            >
+              {working ? "Saving…" : "Save"}
+            </button>
+          )}
         </div>
       </div>
     </Overlay>
@@ -807,6 +872,9 @@ function LinkDialog({
           {user.username}.
         </p>
       )}
+      <p className="mb-2 text-sm text-text-2">
+        When rules exist, the Group mapping then sets their Access level and Scope.
+      </p>
       <p className="mb-2 text-xs text-muted">This URL is shown once. Copy it now.</p>
       <pre className="mb-3 overflow-x-auto rounded-md border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed">
         {breakable(url)}

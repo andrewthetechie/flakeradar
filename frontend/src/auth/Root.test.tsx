@@ -28,6 +28,7 @@ function stubSignedIn(user: Me) {
     ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
     ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/group-mappings", () => jsonResponse(200, { rules: [] })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/audit", () => jsonResponse(200, { items: [], total: 0 })],
     [
@@ -198,6 +199,12 @@ describe("the shell", () => {
     at("/admin/users");
     window.dispatchEvent(new PopStateEvent("popstate"));
     await wait(() => expect(screen.getByRole("heading", { name: "Users" })).toBeInTheDocument());
+
+    at("/admin/group-mappings");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await wait(() =>
+      expect(screen.getByRole("heading", { name: "Group mapping" })).toBeInTheDocument(),
+    );
   });
 
   it("a non-admin on an admin path sees the dashboard", async () => {

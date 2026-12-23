@@ -242,6 +242,66 @@ export function auditCsvUrl(q: AuditQuery): string {
   return `/api/admin/audit.csv${query ? `?${query}` : ""}`;
 }
 
+// --- Group mapping (issue 432 PR 2) ----------------------------------------
+
+/** One rule: one provider group name, an Access level and a Scope. An admin
+ *  rule always has all Repos and an empty Repo list. */
+export interface GroupMappingRule {
+  group: string;
+  access_level: AccessLevel;
+  all_repos: boolean;
+  repos: string[];
+}
+
+/** GET /api/admin/group-mappings. */
+export interface GroupMappingList {
+  rules: GroupMappingRule[];
+}
+
+/** What saving these rules would do to Users and admins. */
+export interface GroupMappingPreview {
+  gain: number;
+  lose: number;
+  change: number;
+  unknown_groups: number;
+  admins_local: number;
+  admins_after: number;
+  admins_unknown_groups: number;
+  actor_loses_access: boolean;
+}
+
+/** What a save applied, with the saved rules. */
+export interface GroupMappingSave {
+  rules: GroupMappingRule[];
+  gain: number;
+  lose: number;
+  change: number;
+  unknown_groups: number;
+}
+
+/** PUT /api/admin/group-mappings: the rules, the preview the admin confirmed,
+ *  and the rule list the page started from. */
+export interface GroupMappingUpdate {
+  rules: GroupMappingRule[];
+  expected: GroupMappingPreview;
+  expected_before: GroupMappingRule[];
+}
+
+export const fetchGroupMappings = () =>
+  request<GroupMappingList>("GET", "/api/admin/group-mappings") as Promise<GroupMappingList>;
+
+export const previewGroupMappings = (rules: GroupMappingRule[]) =>
+  request<GroupMappingPreview>("POST", "/api/admin/group-mappings/preview", {
+    rules,
+  }) as Promise<GroupMappingPreview>;
+
+export const saveGroupMappings = (update: GroupMappingUpdate) =>
+  request<GroupMappingSave>(
+    "PUT",
+    "/api/admin/group-mappings",
+    update,
+  ) as Promise<GroupMappingSave>;
+
 // --- Repo and Project deletes (docs/api.md) --------------------------------
 
 export interface RepoDeleteResult {

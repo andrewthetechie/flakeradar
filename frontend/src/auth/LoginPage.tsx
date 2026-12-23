@@ -324,7 +324,8 @@ export function LoginPage({
               <p>
                 This link connects the User <strong>{linkState.username}</strong> to your account at
                 the identity provider. It works once. If this User has a password, the password and
-                two-factor codes stop working.
+                two-factor codes stop working. When rules exist, the Group mapping then sets their
+                Access level and Scope.
               </p>
             )}
           </div>

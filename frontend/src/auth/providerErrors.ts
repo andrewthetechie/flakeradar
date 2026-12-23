@@ -18,6 +18,19 @@ const PROVIDER_ERRORS = new Map<string, string>([
     "last_local_admin",
     "This User is the last local admin and cannot become federated. Ask an admin to make another local admin first.",
   ],
+  [
+    "unknown_groups",
+    "The identity provider did not send a groups claim FlakeRadar can use. Ask an operator to check the provider settings, or sign in with your password.",
+  ],
+  [
+    "no_group_match",
+    "None of your groups grants access to FlakeRadar. Ask an admin to add your group to the Group mapping.",
+  ],
+  [
+    "username_missing",
+    "The identity provider sent no usable username. Ask an operator to check the username claim, or sign in with your password.",
+  ],
+  ["provider_busy", "Sign-in is busy. Try again in a moment."],
   ["login_expired", "This login started in another tab or browser. Start again."],
   [
     "invalid_request",
