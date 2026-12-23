@@ -66,11 +66,12 @@ enum Who {
     ReadAllUser,
     WriteAllUser,
     AdminUser,
+    FederatedLimitedUser,
     OAuthOnRest,
 }
 
 impl Who {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Anonymous,
         Self::BadCredential,
         Self::ExpiredToken,
@@ -86,6 +87,7 @@ impl Who {
         Self::ReadAllUser,
         Self::WriteAllUser,
         Self::AdminUser,
+        Self::FederatedLimitedUser,
         Self::OAuthOnRest,
     ];
 
@@ -106,6 +108,7 @@ impl Who {
             Self::ReadAllUser => "read-all session",
             Self::WriteAllUser => "write-all session",
             Self::AdminUser => "admin session",
+            Self::FederatedLimitedUser => "federated write-limited session",
             Self::OAuthOnRest => "OAuth token on REST",
         }
     }
@@ -118,6 +121,7 @@ impl Who {
                 | Self::ReadAllUser
                 | Self::WriteAllUser
                 | Self::AdminUser
+                | Self::FederatedLimitedUser
         )
     }
 
@@ -140,6 +144,7 @@ impl Who {
                 | Self::WriteLimitedUser
                 | Self::WriteAllUser
                 | Self::AdminUser
+                | Self::FederatedLimitedUser
         )
     }
 
@@ -306,6 +311,7 @@ struct Fixture {
     read_all_cookie: String,
     write_all_cookie: String,
     admin_cookie: String,
+    federated_cookie: String,
     disabled_cookie: String,
     forced_cookie: String,
 }
@@ -428,6 +434,23 @@ async fn fixture() -> Fixture {
     let read_all_cookie = make_cookie(&db, read_all).await;
     let write_all_cookie = make_cookie(&db, write_all).await;
     let admin_cookie = make_cookie(&db, admin).await;
+    let federated = db_auth::create_federated_user(
+        db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "federated".to_owned(),
+            access_level: AccessLevel::Write,
+            all_repos: false,
+            repos: vec!["acme/one".to_owned()],
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("federated user")
+    .id;
+    let federated_cookie = make_cookie(&db, federated).await;
     let forced_cookie = make_cookie(&db, forced).await;
 
     let (_, read_token) = make_token(
@@ -496,6 +519,7 @@ async fn fixture() -> Fixture {
         read_all_cookie,
         write_all_cookie,
         admin_cookie,
+        federated_cookie,
         disabled_cookie,
         forced_cookie,
     }
@@ -528,6 +552,7 @@ impl Fixture {
             Who::ReadAllUser => cookie_headers(self.read_all_cookie.as_str()),
             Who::WriteAllUser => cookie_headers(self.write_all_cookie.as_str()),
             Who::AdminUser => cookie_headers(self.admin_cookie.as_str()),
+            Who::FederatedLimitedUser => cookie_headers(self.federated_cookie.as_str()),
             Who::OAuthOnRest => vec![("authorization", &self.oauth_token)],
         }
     }
@@ -598,6 +623,21 @@ impl Fixture {
                 "repos": []
             })),
             ("PATCH", "/api/admin/tokens/{id}") => Some(json!({"name": "renamed"})),
+            ("POST", "/api/admin/group-mappings/preview") => Some(json!({"rules": []})),
+            ("PUT", "/api/admin/group-mappings") => Some(json!({
+                "rules": [],
+                "expected": {
+                    "gain": 0,
+                    "lose": 0,
+                    "change": 0,
+                    "unknown_groups": 0,
+                    "admins_local": 1,
+                    "admins_after": 1,
+                    "admins_unknown_groups": 0,
+                    "actor_loses_access": false
+                },
+                "expected_before": []
+            })),
             ("POST", "/api/admin/tokens/{id}/rotate") => Some(json!({})),
             ("POST", "/api/tests/{test_id}/quarantine") => Some(json!({"quarantined": true})),
             ("POST", "/api/tests/{test_id}/acknowledge" | "/api/jobs/{job_id}/acknowledge") => {

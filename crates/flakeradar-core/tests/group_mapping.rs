@@ -220,6 +220,7 @@ fn group_mapping_dtos_round_trip_and_require_expected_fields() {
         lose: 2,
         change: 3,
         unknown_groups: 4,
+        admins_local: 2,
         admins_after: 5,
         admins_unknown_groups: 6,
         actor_loses_access: true,
@@ -246,7 +247,7 @@ fn group_mapping_dtos_round_trip_and_require_expected_fields() {
     assert_eq!(parsed, body);
 
     let missing: Result<GroupMappingUpdateIn, _> = serde_json::from_str(
-        r#"{"rules":[],"expected_before":[],"expected":{"gain":0,"lose":0,"change":0,"unknown_groups":0,"admins_after":0,"admins_unknown_groups":0}}"#,
+        r#"{"rules":[],"expected_before":[],"expected":{"gain":0,"lose":0,"change":0,"unknown_groups":0,"admins_after":0,"admins_unknown_groups":0,"actor_loses_access":false}}"#,
     );
     assert!(missing.is_err(), "expected must carry every counter");
 }

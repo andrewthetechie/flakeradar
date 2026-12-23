@@ -23,6 +23,7 @@ use crate::extract::{ApiJson, ApiPath, ApiQuery, FromJsonObject, Validate, body_
 pub mod admin_audit;
 pub mod admin_tokens;
 pub mod admin_users;
+pub mod group_mappings;
 
 use admin_audit::{export_audit_csv, list_audit, list_audit_reads};
 use admin_tokens::{
@@ -32,6 +33,7 @@ use admin_users::{
     cancel_user_link, create_user, create_user_link, delete_user, disable_user, enable_user,
     get_user, list_users, reset_password, reset_totp, update_user,
 };
+use group_mappings::{list_group_mappings, preview_group_mappings, save_group_mappings};
 
 /// The largest page an admin list returns.
 const ADMIN_LIMIT_MAX: i64 = 200;
@@ -59,6 +61,14 @@ pub fn router() -> axum::Router<AppState> {
         .route("/api/admin/tokens/{id}", get(get_token).patch(update_token))
         .route("/api/admin/tokens/{id}/rotate", post(rotate_token))
         .route("/api/admin/tokens/{id}/revoke", post(revoke_token))
+        .route(
+            "/api/admin/group-mappings",
+            get(list_group_mappings).put(save_group_mappings),
+        )
+        .route(
+            "/api/admin/group-mappings/preview",
+            post(preview_group_mappings),
+        )
         .route("/api/admin/audit", get(list_audit))
         .route("/api/admin/audit/reads", get(list_audit_reads))
         .route("/api/admin/audit.csv", get(export_audit_csv))
@@ -481,7 +491,7 @@ impl FromJsonObject for RotateTokenBody {
 }
 
 /// Decodes an object into a serde type, naming the field on failure.
-fn decode_object<T: serde::de::DeserializeOwned>(
+pub(super) fn decode_object<T: serde::de::DeserializeOwned>(
     object: &Map<String, Value>,
 ) -> crate::error::ApiResult<T> {
     serde_json::from_value(Value::Object(object.clone()))

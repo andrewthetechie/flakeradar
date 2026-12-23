@@ -1095,6 +1095,236 @@
         "description": "A Test's fingerprint: the lowercase hex SHA-1 of its identity.\n\nThe value is the `test_cases.fingerprint` column, so it is exactly 40\nlowercase hexadecimal characters.",
         "type": "string"
       },
+      "GroupMappingListOut": {
+        "description": "The Group mapping rules.",
+        "properties": {
+          "rules": {
+            "description": "Every rule, ordered by group name.",
+            "items": {
+              "$ref": "#/components/schemas/GroupMappingRuleOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
+      "GroupMappingPreviewIn": {
+        "additionalProperties": false,
+        "description": "The body of a preview request.",
+        "properties": {
+          "rules": {
+            "description": "The rules to evaluate the preview for.",
+            "items": {
+              "$ref": "#/components/schemas/GroupMappingRuleIn"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
+      "GroupMappingPreviewOut": {
+        "description": "What saving the Group mapping would do to Users and admins.",
+        "properties": {
+          "actor_loses_access": {
+            "description": "Whether the acting federated admin loses access by this save.",
+            "type": "boolean"
+          },
+          "admins_after": {
+            "description": "Admins who can sign in after the save.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "admins_local": {
+            "description": "Active local admins, who can always sign in.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "admins_unknown_groups": {
+            "description": "Federated admins whose groups are unknown.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "change": {
+            "description": "Users who get less or different access.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gain": {
+            "description": "Users who gain access or a broader Scope.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lose": {
+            "description": "Users who lose access completely.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown_groups": {
+            "description": "Federated Users whose groups are unknown or not stored yet.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "gain",
+          "lose",
+          "change",
+          "unknown_groups",
+          "admins_local",
+          "admins_after",
+          "admins_unknown_groups",
+          "actor_loses_access"
+        ],
+        "type": "object"
+      },
+      "GroupMappingRuleIn": {
+        "additionalProperties": false,
+        "description": "One Group mapping rule in a request.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "The Access level the rule grants."
+          },
+          "all_repos": {
+            "description": "Whether the rule covers every Repo.",
+            "type": "boolean"
+          },
+          "group": {
+            "description": "The provider group name, matched exactly.",
+            "type": "string"
+          },
+          "repos": {
+            "description": "The Repo names of a limited Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "group",
+          "access_level"
+        ],
+        "type": "object"
+      },
+      "GroupMappingRuleOut": {
+        "description": "One Group mapping rule as returned by the admin API.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "The Access level the rule grants."
+          },
+          "all_repos": {
+            "description": "Whether the rule covers every Repo.",
+            "type": "boolean"
+          },
+          "group": {
+            "description": "The provider group name.",
+            "type": "string"
+          },
+          "repos": {
+            "description": "The Repo names of a limited Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "group",
+          "access_level",
+          "all_repos",
+          "repos"
+        ],
+        "type": "object"
+      },
+      "GroupMappingSaveOut": {
+        "description": "The result of saving the Group mapping.",
+        "properties": {
+          "change": {
+            "description": "Users who got less or different access.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gain": {
+            "description": "Users who gained access.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lose": {
+            "description": "Users who lost access completely.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "description": "The saved rules.",
+            "items": {
+              "$ref": "#/components/schemas/GroupMappingRuleOut"
+            },
+            "type": "array"
+          },
+          "unknown_groups": {
+            "description": "Federated Users whose groups are unknown or not stored yet.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rules",
+          "gain",
+          "lose",
+          "change",
+          "unknown_groups"
+        ],
+        "type": "object"
+      },
+      "GroupMappingUpdateIn": {
+        "additionalProperties": false,
+        "description": "The body of a save request.",
+        "properties": {
+          "expected": {
+            "$ref": "#/components/schemas/GroupMappingPreviewOut",
+            "description": "The preview the admin confirmed."
+          },
+          "expected_before": {
+            "description": "The rule list the page started from.",
+            "items": {
+              "$ref": "#/components/schemas/GroupMappingRuleOut"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "The rules to save.",
+            "items": {
+              "$ref": "#/components/schemas/GroupMappingRuleIn"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules",
+          "expected",
+          "expected_before"
+        ],
+        "type": "object"
+      },
       "HealthOut": {
         "description": "The answer `GET /api/health` gives.",
         "properties": {
@@ -3590,6 +3820,111 @@
           }
         ],
         "summary": "Lists daily read counts.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/group-mappings": {
+      "get": {
+        "description": "# Errors\n\nAnswers the admin session or a database failure.",
+        "operationId": "list_group_mappings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMappingListOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Lists the Group mapping rules.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "put": {
+        "description": "# Errors\n\nAnswers the admin session, validation, conflict or database refusal.",
+        "operationId": "save_group_mappings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupMappingUpdateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMappingSaveOut"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The rules or Users changed since the preview, or no admin can sign in"
+          },
+          "422": {
+            "description": "A rule breaks a field rule"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Saves the Group mapping rules and applies them to federated Users.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/group-mappings/preview": {
+      "post": {
+        "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "operationId": "preview_group_mappings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupMappingPreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMappingPreviewOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A rule breaks a field rule"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Previews what saving these rules would do to Users and admins.",
         "tags": [
           "admin"
         ]

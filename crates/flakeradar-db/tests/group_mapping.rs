@@ -10,10 +10,10 @@
 use flakeradar_core::account::GroupMappingPreviewOut;
 use flakeradar_core::auth::{AccessLevel, Caller, Scope};
 use flakeradar_core::group_mapping::MappingRule;
-use flakeradar_db::auth::AuthError;
+use flakeradar_db::auth::{AuthError, UserPatch};
 use flakeradar_db::group_mapping::{list_rules, preview_rules, replace_rules};
-use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
-use sea_orm::{ConnectionTrait, Statement};
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
+use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
 
 fn rule(group: &str, level: AccessLevel, all: bool, repos: &[&str]) -> MappingRule {
     let scope = if all {
@@ -291,6 +291,7 @@ async fn a_save_previews_and_applies_access_for_each_change_class() {
             lose: 1,
             change: 2,
             unknown_groups: 2,
+            admins_local: 1,
             admins_after: 1,
             admins_unknown_groups: 0,
             actor_loses_access: false,
@@ -706,6 +707,7 @@ async fn empty_rules_keep_users_and_report_unknown_and_admin_numbers() {
             lose: 0,
             change: 0,
             unknown_groups: 2,
+            admins_local: 1,
             admins_after: 2,
             admins_unknown_groups: 1,
             actor_loses_access: false,
@@ -848,4 +850,234 @@ async fn a_disabled_row_is_updated_and_a_broken_groups_value_is_reported() {
         ),
         "{error:?}"
     );
+}
+
+async fn wait_for_lock_wait(db: &TestDb, sql_fragment: &str) {
+    let connection = db.connection().clone();
+    wait_until("a statement waits on the lock", || {
+        let connection = connection.clone();
+        let fragment = sql_fragment.to_owned();
+        async move {
+            let row = connection
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    format!(
+                        "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+                          WHERE datname = current_database() \
+                            AND wait_event_type = 'Lock' \
+                            AND query ILIKE '%{fragment}%'"
+                    ),
+                ))
+                .await
+                .expect("the lock probe runs")
+                .expect("one row");
+            row.try_get::<i64>("", "n").expect("count") > 0
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_patch_that_waits_on_a_save_sees_the_new_rules_and_refuses() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let _admin = insert_user(
+        &db,
+        "admin",
+        true,
+        "admin",
+        true,
+        &[],
+        false,
+        Identity::None,
+    )
+    .await;
+    let fed = insert_user(
+        &db,
+        "fed",
+        false,
+        "read",
+        false,
+        &[],
+        false,
+        Identity::Known(&["team"]),
+    )
+    .await;
+    let tx = db.connection().begin().await.expect("a transaction");
+    tx.execute_unprepared("SELECT pg_advisory_xact_lock(726300004)")
+        .await
+        .expect("the mapping lock is held");
+    let connection = db.connection().clone();
+    let task = tokio::spawn(async move {
+        flakeradar_db::auth::update_user(
+            &connection,
+            fed,
+            &UserPatch {
+                access_level: Some(AccessLevel::Write),
+                all_repos: Some(true),
+                repos: None,
+            },
+            &Caller::cli(),
+            None,
+            now,
+        )
+        .await
+    });
+    wait_for_lock_wait(&db, "pg_advisory_xact_lock_shared").await;
+    tx.execute_unprepared(
+        "INSERT INTO group_mappings \
+         (group_name, access_level, all_repos, created_at, updated_at) \
+         VALUES ('team', 'read', true, now(), now())",
+    )
+    .await
+    .expect("the save adds a rule");
+    tx.commit().await.expect("the save commits");
+    let error = task
+        .await
+        .expect("the task finishes")
+        .expect_err("the patch sees the new rules");
+    assert!(
+        matches!(
+            error,
+            AuthError::Conflict(ref message)
+                if message == "This User's access is set by the Group mapping"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        user_access(&db, fed).await,
+        ("read".to_owned(), false, Vec::new())
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers convert, delete and disable while the save waits on a row"
+)]
+async fn admin_changes_while_a_save_waits_on_a_row_are_not_overwritten() {
+    let now = FIXTURE_INSTANT.fixed_offset();
+    for (name, change) in [
+        ("convert", "convert"),
+        ("delete", "delete"),
+        ("disable", "disable"),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let _admin = insert_user(
+            &db,
+            "admin",
+            true,
+            "admin",
+            true,
+            &[],
+            false,
+            Identity::None,
+        )
+        .await;
+        let _other = insert_user(
+            &db,
+            "other",
+            false,
+            "read",
+            false,
+            &[],
+            false,
+            Identity::Known(&["team"]),
+        )
+        .await;
+        let target = insert_user(
+            &db,
+            "target",
+            false,
+            "read",
+            false,
+            &[],
+            false,
+            Identity::Known(&["team"]),
+        )
+        .await;
+        let rules = [rule("team", AccessLevel::Write, false, &["acme/x"])];
+        let preview = preview_rules(db.connection(), &rules, None)
+            .await
+            .expect("preview");
+        assert_eq!(preview.gain, 2, "{name}");
+        let tx = db.connection().begin().await.expect("a transaction");
+        tx.execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {target} FOR UPDATE"
+        ))
+        .await
+        .expect("the target row is locked");
+        let connection = db.connection().clone();
+        let save_rules = rules.to_vec();
+        let save = tokio::spawn(async move {
+            replace_rules(
+                &connection,
+                &save_rules,
+                &preview,
+                &[],
+                &Caller::cli(),
+                None,
+                now,
+            )
+            .await
+        });
+        wait_for_lock_wait(&db, "FOR UPDATE OF u").await;
+        let change_sql = match change {
+            "convert" => format!(
+                "DELETE FROM user_identities WHERE user_id = {target}; \
+                 UPDATE users SET password_hash = '$argon2id$local' WHERE id = {target}"
+            ),
+            "delete" => format!("DELETE FROM users WHERE id = {target}"),
+            _ => format!("UPDATE users SET disabled_at = now() WHERE id = {target}"),
+        };
+        tx.execute_unprepared(&change_sql)
+            .await
+            .expect("the admin change runs");
+        tx.commit().await.expect("the admin change commits");
+        let result = save.await.expect("the save task finishes");
+        if change == "disable" {
+            result.expect("the save updates the disabled row");
+            assert_eq!(
+                user_access(&db, target).await,
+                ("write".to_owned(), false, vec!["acme/x".to_owned()]),
+                "{name}"
+            );
+        } else {
+            let error = result.expect_err("the preview changed under the save");
+            assert!(
+                matches!(error, AuthError::Conflict(ref message) if message.contains("Users changed")),
+                "{name}: {error:?}"
+            );
+            assert_eq!(
+                preview_rules(db.connection(), &rules, None)
+                    .await
+                    .expect("preview after")
+                    .gain,
+                1,
+                "{name}"
+            );
+            if change == "delete" {
+                assert_eq!(
+                    count(&db, &format!("users WHERE id = {target}")).await,
+                    0,
+                    "{name}"
+                );
+            } else {
+                assert_eq!(
+                    user_access(&db, target).await,
+                    ("read".to_owned(), false, Vec::new()),
+                    "{name}"
+                );
+                assert_eq!(
+                    count(
+                        &db,
+                        &format!("users WHERE id = {target} AND password_hash IS NOT NULL")
+                    )
+                    .await,
+                    1,
+                    "{name}"
+                );
+            }
+        }
+    }
 }

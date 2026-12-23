@@ -29,6 +29,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
+use crate::group_mapping::{self, MAPPING_LOCK_KEY};
 use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
@@ -686,11 +687,23 @@ pub async fn create_federated_user(
 ) -> Result<UserOut, AuthError> {
     let username = validate_username(&new.username)?;
     let key = username_key(&username);
-    let access = new.access_level;
-    let scope = requested_scope(new.all_repos, &new.repos, access.is_admin())?;
+    let requested = requested_scope(new.all_repos, &new.repos, new.access_level.is_admin())?;
+    let transaction = db.begin().await?;
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock_shared($1)",
+            vec![Value::from(MAPPING_LOCK_KEY)],
+        ))
+        .await?;
+    let rules = group_mapping::list_rules(&transaction).await?;
+    let (access, scope) = if rules.is_empty() {
+        (new.access_level, requested)
+    } else {
+        (AccessLevel::Read, requested_scope(false, &[], false)?)
+    };
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
-    let transaction = db.begin().await?;
     let exists = one(
         &transaction,
         "SELECT 1 AS found FROM users WHERE username_key = $1".to_owned(),
@@ -744,7 +757,7 @@ pub async fn create_federated_user(
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
             detail: Some(json!({
-                "access_level": new.access_level.as_str(),
+                "access_level": access.as_str(),
                 "all_repos": all_repos,
                 "repos": &repos,
                 "name": username,
@@ -915,9 +928,23 @@ pub async fn update_user(
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
+    let _ = transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock_shared($1)",
+            vec![Value::from(MAPPING_LOCK_KEY)],
+        ))
+        .await?;
+    let rules = group_mapping::list_rules(&transaction).await?;
+    let local = is_local_user(&transaction, user_id).await?;
+    if !rules.is_empty() && !local {
+        transaction.rollback().await?;
+        return Err(AuthError::Conflict(
+            "This User's access is set by the Group mapping".to_owned(),
+        ));
+    }
     let new_access = patch.access_level.unwrap_or(current.access_level);
     if !new_access.is_admin() {
-        let local = is_local_user(&transaction, user_id).await?;
         guard_last_admin(&active_admins, &current, local)?;
     }
     if current.access_level.is_admin()

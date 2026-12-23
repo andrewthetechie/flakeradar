@@ -420,6 +420,7 @@ fn preview_from_plans(
         lose: 0,
         change: 0,
         unknown_groups: 0,
+        admins_local: local_admins,
         admins_after: local_admins,
         admins_unknown_groups: 0,
         actor_loses_access: false,
@@ -525,7 +526,9 @@ fn groups_from_json(value: Option<JsonValue>) -> Result<Groups, DbError> {
     }
 }
 
-fn rule_out(rule: &MappingRule) -> GroupMappingRuleOut {
+/// Converts one stored rule into its admin API shape.
+#[must_use]
+pub fn rule_out(rule: &MappingRule) -> GroupMappingRuleOut {
     GroupMappingRuleOut {
         group: rule.group.clone(),
         access_level: rule.access_level,

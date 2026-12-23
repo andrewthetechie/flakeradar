@@ -307,6 +307,8 @@ pub struct GroupMappingPreviewOut {
     pub change: u64,
     /// Federated Users whose groups are unknown or not stored yet.
     pub unknown_groups: u64,
+    /// Active local admins, who can always sign in.
+    pub admins_local: u64,
     /// Admins who can sign in after the save.
     pub admins_after: u64,
     /// Federated admins whose groups are unknown.
