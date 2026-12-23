@@ -331,7 +331,7 @@ impl ForgejoTracker {
             }) {
                 return Ok(id);
             }
-            if labels.len() < client::PAGE_LIMIT {
+            if labels.is_empty() {
                 break;
             }
         }

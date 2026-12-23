@@ -1291,6 +1291,59 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
 }
 
 #[tokio::test]
+async fn stub_a_capped_label_page_does_not_end_the_lookup() {
+    const TOKEN: &str = "forgejo_secret_token";
+    let server = MockServer::start().await;
+    for page in 1..=2 {
+        let labels: Vec<Json> = (0..20)
+            .map(|index| {
+                let id = (page - 1) * 20 + index + 1;
+                json!({"id": id, "name": format!("other-{id}")})
+            })
+            .collect();
+        mount_query(
+            &server,
+            "GET",
+            "/api/v1/repos/acme/app/labels",
+            "page",
+            &page.to_string(),
+            ResponseTemplate::new(200).set_body_json(json!(labels)),
+        )
+        .await;
+    }
+    mount_query(
+        &server,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        "page",
+        "3",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 45, "name": "flakeradar"}])),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/api/v1/repos/acme/app/issues",
+        ResponseTemplate::new(201).set_body_json(json!({
+            "number": 10,
+            "state": "open",
+            "labels": [{"id": 45, "name": "flakeradar"}]
+        })),
+    )
+    .await;
+    let created = tracker_at(&server.uri(), TOKEN)
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("a label on the third short page is found");
+    assert_eq!(created.issue_id, "10");
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one stub test covers redirects, moved issues, probes and close label cleanup"
