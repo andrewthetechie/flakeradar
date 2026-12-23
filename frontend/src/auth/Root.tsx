@@ -18,6 +18,7 @@ import { AuthorizePage } from "./AuthorizePage";
 import { AuditPage } from "./admin/AuditPage";
 import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
+import { TrackersPage } from "./admin/TrackersPage";
 import { UsersPage } from "./admin/UsersPage";
 import { ChangePasswordGate } from "./ChangePasswordGate";
 import { LoginPage } from "./LoginPage";
@@ -166,6 +167,8 @@ export default function Root() {
         return <UsersPage />;
       case "/admin/tokens":
         return <TokensPage />;
+      case "/admin/trackers":
+        return <TrackersPage />;
       case "/admin/repos":
         return <ReposPage />;
       case "/admin/audit":

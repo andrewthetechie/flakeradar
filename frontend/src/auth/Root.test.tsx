@@ -29,6 +29,8 @@ function stubSignedIn(user: Me) {
     ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/trackers", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/repos", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/audit", () => jsonResponse(200, { items: [], total: 0 })],
     [
       "/api/oauth/authorize",

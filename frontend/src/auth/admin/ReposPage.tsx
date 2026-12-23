@@ -1,14 +1,27 @@
-// /admin/repos: the Repos and Projects of the instance, with the deletes. A
-// Repo is created by its first report; deleting one removes all its data
-// (docs/api.md), behind a typed confirmation, admins only.
-import { useCallback, useEffect, useState } from "react";
+// /admin/repos: every Repo with its Tracker and Destination choice, its
+// effective Tracker and Destination, the Edit assignment dialog, and the typed
+// Repo/Project deletes. A Repo is created by its first report; deleting one
+// removes all its data (docs/api.md), behind a typed confirmation.
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Overlay } from "../../components/Overlay";
 import { breakable } from "../../breakable";
 import { fetchRepos, type RepoInfo } from "../../api";
 import { AdminNav } from "./AdminNav";
 import { AdminError, AdminSection } from "./pieces";
+import { trackerKindLabel } from "./trackerKind";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { useConfirmAction } from "../useConfirmAction";
-import { deleteProject, deleteRepo } from "../adminApi";
+import {
+  assignRepo,
+  deleteProject,
+  deleteRepo,
+  fetchRepoAssignments,
+  fetchTrackers,
+  type RepoAssignment,
+  type RepoAssignmentChoice,
+  type TrackerInfo,
+} from "../adminApi";
+import { ApiRequestError } from "../api";
 
 /** What the typed confirmation is about. */
 export type ConfirmTarget =
@@ -22,17 +35,30 @@ const targetLabel = (target: ConfirmTarget): string =>
 const typeToConfirm = (target: ConfirmTarget): string =>
   target.kind === "repo" ? target.name : `${target.repo}/${target.project}`;
 
+const errorDetail = (error: unknown): string =>
+  error instanceof ApiRequestError ? error.detail : String(error);
+
 export function ReposPage() {
   const [repos, setRepos] = useState<RepoInfo[] | null>(null);
+  const [assignments, setAssignments] = useState<RepoAssignment[]>([]);
+  const [trackers, setTrackers] = useState<TrackerInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [target, setTarget] = useState<ConfirmTarget | null>(null);
+  const [assigning, setAssigning] = useState<RepoAssignment | null>(null);
 
   const reload = useCallback(async () => {
     try {
-      setRepos(await fetchRepos());
+      const [repoList, assignmentPage, trackerPage] = await Promise.all([
+        fetchRepos(),
+        fetchRepoAssignments(),
+        fetchTrackers(),
+      ]);
+      setRepos(repoList);
+      setAssignments(assignmentPage.items);
+      setTrackers(trackerPage.items);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      setError(errorDetail(e));
     }
   }, []);
 
@@ -40,52 +66,85 @@ export function ReposPage() {
     void reload();
   }, [reload]);
 
+  const byRepo = useMemo(
+    () => new Map(assignments.map((assignment) => [assignment.repo, assignment])),
+    [assignments],
+  );
+
   const confirm = useConfirmAction(() => setTarget(null));
 
   return (
     <div>
       <h1 className="mb-3 text-lg font-semibold tracking-tight">Repos</h1>
       <AdminNav current="/admin/repos" />
+      <AdminError message={error} />
       <AdminSection
         title="All repos"
-        hint="A Repo is created by its first report; deleting one removes all its data."
+        hint="Every Repo's Tracker and Destination. A Repo is created by its first report; deleting one removes all its data."
       >
         <div className="px-4 py-3">
-          <AdminError message={error} />
           {repos && repos.length === 0 && <p className="text-sm text-muted">No repos yet.</p>}
           {repos != null && repos.length > 0 && (
-            <ul className="flex flex-col gap-2">
-              {repos.map((repo) => (
-                <li key={repo.name} className="flex flex-wrap items-center gap-2 text-[13px]">
-                  <span className="font-mono [overflow-wrap:anywhere]">{breakable(repo.name)}</span>
-                  <button
-                    type="button"
-                    className="btn border-critical/60 text-critical"
-                    onClick={() => setTarget({ kind: "repo", name: repo.name })}
-                  >
-                    Delete repo
-                  </button>
-                  <ul className="flex flex-wrap items-center gap-2">
-                    {repo.projects.map((project) => (
-                      <li
-                        key={project.name}
-                        className="flex items-center gap-1.5 text-xs text-muted"
-                      >
-                        <span className="font-mono">{project.name}</span>
+            <ul className="divide-y divide-line">
+              {repos.map((repo) => {
+                const assignment = byRepo.get(repo.name);
+                return (
+                  <li key={repo.name} className="py-3 text-[13px] first:pt-0 last:pb-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-mono [overflow-wrap:anywhere]">
+                          {breakable(repo.name)}
+                        </span>
+                        {assignment && <AssignmentSummary assignment={assignment} />}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {assignment && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => setAssigning(assignment)}
+                            aria-label={`Edit assignment for ${repo.name}`}
+                          >
+                            Edit assignment
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className="btn px-1.5 py-0.5 text-[11px]"
-                          onClick={() =>
-                            setTarget({ kind: "project", repo: repo.name, project: project.name })
-                          }
+                          className="btn border-critical/60 text-critical"
+                          onClick={() => setTarget({ kind: "repo", name: repo.name })}
                         >
-                          Delete project
+                          Delete repo
                         </button>
-                      </li>
-                    ))}
-                  </ul>
-                </li>
-              ))}
+                      </div>
+                    </div>
+                    {repo.projects.length > 0 && (
+                      <ul className="mt-2 flex flex-wrap items-center gap-2">
+                        {repo.projects.map((project) => (
+                          <li
+                            key={project.name}
+                            className="flex items-center gap-1.5 text-xs text-muted"
+                          >
+                            <span className="font-mono">{project.name}</span>
+                            <button
+                              type="button"
+                              className="btn px-1.5 py-0.5 text-[11px]"
+                              onClick={() =>
+                                setTarget({
+                                  kind: "project",
+                                  repo: repo.name,
+                                  project: project.name,
+                                })
+                              }
+                            >
+                              Delete project
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -113,6 +172,206 @@ export function ReposPage() {
           }
         />
       )}
+      {assigning && (
+        <AssignmentDialog
+          assignment={assigning}
+          trackers={trackers}
+          onClose={() => setAssigning(null)}
+          onSaved={async () => {
+            setAssigning(null);
+            await reload();
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+/** The current choice, effective Tracker and effective Destination of one
+ *  Repo, plus the notice when a plugin Tracker resolves to no Destination. */
+function AssignmentSummary({ assignment }: { assignment: RepoAssignment }) {
+  const noTracker = assignment.effective_tracker_name == null;
+  const pluginNeedsDestination =
+    assignment.effective_tracker_kind === "plugin" && assignment.effective_destination == null;
+  const choice = assignment.use_default_tracker
+    ? "Default Tracker"
+    : assignment.tracker_id != null
+      ? `Named Tracker: ${assignment.tracker_name ?? assignment.effective_tracker_name ?? `#${assignment.tracker_id}`}`
+      : "No Tracker";
+  return (
+    <div className="mt-1">
+      <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs text-text-2">
+        <dt>Choice</dt>
+        <dd>{choice}</dd>
+        <dt>Effective Tracker</dt>
+        <dd>
+          {noTracker
+            ? trackerKindLabel(assignment.effective_tracker_kind)
+            : `${assignment.effective_tracker_name} (${trackerKindLabel(assignment.effective_tracker_kind)})`}
+        </dd>
+        <dt>Destination override</dt>
+        <dd className="font-mono [overflow-wrap:anywhere]">
+          {assignment.destination == null ? "none" : breakable(assignment.destination)}
+        </dd>
+        <dt>Effective Destination</dt>
+        <dd className="font-mono [overflow-wrap:anywhere]">
+          {assignment.effective_destination == null
+            ? "none"
+            : breakable(assignment.effective_destination)}
+        </dd>
+      </dl>
+      {noTracker && (
+        <p className="mt-1 text-xs text-muted">
+          No Tracker resolves for this Repo, so nothing is filed.
+        </p>
+      )}
+      {pluginNeedsDestination && (
+        <p className="mt-1 rounded-md border border-critical/60 bg-critical/10 px-2.5 py-1.5 text-xs">
+          This plugin Tracker needs a Destination for this Repo, and resolves to none. Nothing is
+          filed until one is set.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** One Repo's Tracker and Destination choice: the default Tracker, a named
+ *  Tracker or no Tracker, plus its own Destination override. */
+function AssignmentDialog({
+  assignment,
+  trackers,
+  onClose,
+  onSaved,
+}: {
+  assignment: RepoAssignment;
+  trackers: TrackerInfo[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const initialChoice = assignment.use_default_tracker
+    ? "default"
+    : assignment.tracker_id != null
+      ? `tracker:${assignment.tracker_id}`
+      : "none";
+  const [choice, setChoice] = useState(initialChoice);
+  const [destination, setDestination] = useState(assignment.destination ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+
+  const useDefault = choice === "default";
+  const namedId = choice.startsWith("tracker:") ? Number(choice.slice("tracker:".length)) : null;
+  const selectedTracker =
+    namedId != null
+      ? trackers.find((tracker) => tracker.id === namedId)
+      : useDefault
+        ? trackers.find((tracker) => tracker.is_default)
+        : undefined;
+  const trimmedDestination = destination.trim();
+  const pluginNeedsDestination =
+    selectedTracker?.kind === "plugin" &&
+    trimmedDestination === "" &&
+    selectedTracker.default_destination == null;
+
+  const save = async () => {
+    setError(null);
+    if (pluginNeedsDestination) {
+      setError("This plugin Tracker needs a Destination for this Repo. Enter one.");
+      return;
+    }
+    setWorking(true);
+    try {
+      const body: RepoAssignmentChoice = {
+        use_default_tracker: useDefault,
+        tracker_id: namedId,
+        destination: trimmedDestination || null,
+      };
+      await assignRepo(assignment.repo, body);
+      await onSaved();
+    } catch (e) {
+      setError(errorDetail(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const title = `Edit assignment for ${assignment.repo}`;
+  return (
+    <Overlay variant="modal" label={title} onClose={onClose}>
+      <h2 className="mb-3 text-base font-semibold [overflow-wrap:anywhere]">
+        Tracker and Destination for {breakable(assignment.repo)}
+      </h2>
+      <AdminError message={error} />
+      <div className="flex flex-col gap-3">
+        <label className="block text-xs text-text-2">
+          Tracker
+          <select
+            className="control mt-1 w-full text-xs"
+            value={choice}
+            onChange={(e) => {
+              setChoice(e.target.value);
+              setError(null);
+            }}
+          >
+            <option value="default">Use the default Tracker</option>
+            <option value="none">No Tracker — file nothing</option>
+            {trackers.map((tracker) => (
+              <option key={tracker.id} value={`tracker:${tracker.id}`}>
+                {tracker.name} ({trackerKindLabel(tracker.kind)})
+                {tracker.enabled ? "" : " — disabled"}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="text-[11px] text-muted">
+          {useDefault
+            ? selectedTracker == null
+              ? "No default Tracker is set; this Repo files nothing until one is chosen."
+              : `Using the default Tracker: ${selectedTracker.name} (${trackerKindLabel(selectedTracker.kind)}).`
+            : selectedTracker == null
+              ? "No Tracker: nothing is filed for this Repo."
+              : `Using ${selectedTracker.name} (${trackerKindLabel(selectedTracker.kind)}).`}
+        </p>
+        <div>
+          <label className="block text-xs text-text-2">
+            Destination override
+            <input
+              className="control mt-1 w-full font-mono text-xs"
+              value={destination}
+              placeholder="optional"
+              spellCheck={false}
+              autoComplete="off"
+              aria-describedby="assignment-destination-hint"
+              onChange={(e) => {
+                setDestination(e.target.value);
+                setError(null);
+              }}
+            />
+          </label>
+          <span id="assignment-destination-hint" className="mt-1 block text-[11px] text-muted">
+            Leave empty for the Tracker's default Destination, or the Repo's own name on a Forge.
+          </span>
+        </div>
+        {pluginNeedsDestination && (
+          <p id="assignment-destination-reason" className="text-[11px] text-critical">
+            This plugin Tracker needs a Destination for this Repo. Enter one, or set a default
+            Destination on the Tracker.
+          </p>
+        )}
+        <div className="mt-1 flex justify-end gap-2">
+          <button type="button" className="btn" onClick={onClose} disabled={working}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={working}
+            aria-describedby={pluginNeedsDestination ? "assignment-destination-reason" : undefined}
+            onClick={() => void save()}
+          >
+            {working ? "Saving…" : "Save assignment"}
+          </button>
+        </div>
+      </div>
+    </Overlay>
   );
 }

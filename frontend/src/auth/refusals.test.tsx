@@ -313,6 +313,7 @@ describe("the shell", () => {
     const user = userEvent.setup();
     for (const [path, heading] of [
       ["/admin/tokens", "API tokens"],
+      ["/admin/trackers", "Trackers"],
       ["/admin/repos", "All repos"],
       ["/admin/audit", "Audit log"],
     ]) {
@@ -333,6 +334,8 @@ describe("the shell", () => {
         },
       ],
       ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/admin/repos", () => jsonResponse(200, { items: [], total: 0 })],
+      ["/api/admin/trackers", () => jsonResponse(200, { items: [], total: 0 })],
     ]);
     at("/admin/repos");
     render(<Root />);
@@ -577,11 +580,19 @@ describe("admin pages", () => {
 
   it("says when there are no Repos, and drops a delete", async () => {
     const user = userEvent.setup();
-    stubAuthFetch([["/api/repos", () => jsonResponse(200, [])]]);
+    stubAuthFetch([
+      ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/admin/repos", () => jsonResponse(200, { items: [], total: 0 })],
+      ["/api/admin/trackers", () => jsonResponse(200, { items: [], total: 0 })],
+    ]);
     within_(<ReposPage />);
     expect(await screen.findByText("No repos yet.")).toBeInTheDocument();
     cleanup();
-    stubAuthFetch([["/api/repos", () => jsonResponse(200, [{ name: "acme/app", projects: [] }])]]);
+    stubAuthFetch([
+      ["/api/repos", () => jsonResponse(200, [{ name: "acme/app", projects: [] }])],
+      ["/api/admin/repos", () => jsonResponse(200, { items: [], total: 0 })],
+      ["/api/admin/trackers", () => jsonResponse(200, { items: [], total: 0 })],
+    ]);
     within_(<ReposPage />);
     await press(user, "Delete repo");
     await cancel(user);
