@@ -827,14 +827,14 @@ pub fn effective_destination(
         .or_else(|| tracker.kind.is_forge().then(|| repo.to_owned()))
 }
 
-/// Resolves one Repo to its Tracker and Destination, creating the default
-/// GitHub Tracker when the Repo uses the default and none exists yet.
+/// Resolves one Repo to its Tracker and Destination.
 ///
 /// # Errors
 ///
 /// Returns [`ResolveAssignmentError::Refused`] when the Repo does not exist,
-/// uses no Tracker or has no Destination for its plugin Tracker, and
-/// [`ResolveAssignmentError::Database`] when a statement fails.
+/// uses no Tracker, uses the default Tracker and none exists
+/// ([`AssignmentError::NoDefaultTracker`]) or has no Destination for its plugin
+/// Tracker, and [`ResolveAssignmentError::Database`] when a statement fails.
 pub async fn resolve_assignment(
     db: &impl ConnectionTrait,
     repo: &str,

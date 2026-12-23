@@ -126,7 +126,7 @@ pub async fn list_repo_assignments(
     State(state): State<AppState>,
     auth: Auth,
 ) -> RouteResult<Json<RepoAssignmentListOut>> {
-    admin(&state, &auth, "repo.assign", None).await?;
+    admin(&state, &auth, "repo.read", None).await?;
     let items: Vec<RepoAssignmentOut> = trackers::repo_assignments_all(state.pool())
         .await?
         .into_iter()

@@ -197,7 +197,7 @@ async fn note_row(
                     tracing::warn!(
                         name: "tracker.notes.rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
-                        "GitHub rate limit; stopping the fixed-note batch"
+                        "Tracker rate limit; stopping the fixed-note batch"
                     );
                     Noted::Stop(batch_stop(error.verdict))
                 }
@@ -206,7 +206,7 @@ async fn note_row(
                         name: "tracker.notes.repo_skipped",
                         repo = %row.repo,
                         body = %error.detail,
-                        "GitHub fixed-note skipped for this Repo"
+                        "Tracker fixed-note skipped for this Repo"
                     );
                     Noted::SkipRepo { after_close: false }
                 }
@@ -218,7 +218,7 @@ async fn note_row(
                         repo = %row.repo,
                         status = error.status.unwrap_or(0),
                         body = %error.detail,
-                        "GitHub fixed-note comment failed"
+                        "Tracker fixed-note comment failed"
                     );
                     Noted::Next
                 }
@@ -250,7 +250,7 @@ async fn stamp_note(
             tracing::warn!(
                 name: "tracker.notes.stamp_failed",
                 error = %error,
-                "GitHub fixed-note could not stamp its row",
+                "Tracker fixed-note could not stamp its row",
             );
             return false;
         }
@@ -330,7 +330,7 @@ async fn close_note(
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
                         repo = %row.repo,
                         issue_id = %row.issue_id,
-                        "GitHub rate limit; stopping the fixed-close batch"
+                        "Tracker rate limit; stopping the fixed-close batch"
                     );
                     Closed::Stop(batch_stop(error.verdict))
                 }
@@ -339,7 +339,7 @@ async fn close_note(
                         name: "tracker.notes.close_repo_skipped",
                         repo = %row.repo,
                         body = %error.detail,
-                        "GitHub issue close skipped for this Repo"
+                        "Tracker issue close skipped for this Repo"
                     );
                     Closed::SkipRepo
                 }
@@ -350,7 +350,7 @@ async fn close_note(
                         issue_id = %row.issue_id,
                         status = error.status.unwrap_or(0),
                         body = %error.detail,
-                        "GitHub close after noting the fix failed"
+                        "Tracker close after noting the fix failed"
                     );
                     Closed::Done
                 }

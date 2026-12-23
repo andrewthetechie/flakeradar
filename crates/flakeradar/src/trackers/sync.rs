@@ -387,7 +387,7 @@ async fn slice_tracker(
                             name: "tracker.sync.unusable_body",
                             repo = %row.destination,
                             number = %row.key,
-                            "GitHub issue-state sync got an unusable 200 body"
+                            "Tracker issue-state sync got an unusable 200 body"
                         );
                         issue_links::Check::Kept {
                             key: found.key,
@@ -415,7 +415,7 @@ async fn slice_tracker(
                             name: "tracker.sync.repo_skipped",
                             repo = %row.destination,
                             body = %error.detail,
-                            "GitHub issue-state sync skipped for this Destination"
+                            "Tracker issue-state sync skipped for this Destination"
                         );
                         state.report.skipped.insert(row.destination.clone());
                         issue_links::Check::Kept {
@@ -435,7 +435,7 @@ async fn slice_tracker(
                     Action::Stop => {
                         tracing::warn!(
                             name: "tracker.sync.rate_limited",
-                            "GitHub rate limit in sync; stopping the batch",
+                            "Tracker rate limit in sync; stopping the batch",
                         );
                         state.report.stopped = Some(batch_stop(error.verdict));
                         state.done = true;

@@ -479,7 +479,7 @@ async fn a_gone_issue_refiles_after_the_reopen_fails(kind: EntityKind, status: u
             .is_some_and(|line| line.contains("filing a fresh issue")),
         "{logged}"
     );
-    let filed_line = lines_with(&logged, "filed a GitHub issue");
+    let filed_line = lines_with(&logged, "filed a Tracker issue");
     assert_eq!(filed_line.len(), 1, "{logged}");
 }
 
@@ -542,7 +542,7 @@ async fn a_rate_limited_reopen_stops_the_batch(kind: EntityKind) {
         None,
         "no link is stored"
     );
-    let limited = lines_with(&logged, "GitHub rate limit; stopping the filing batch");
+    let limited = lines_with(&logged, "Tracker rate limit; stopping the filing batch");
     assert_eq!(limited.len(), 1, "{logged}");
     assert!(
         limited
@@ -609,7 +609,7 @@ async fn a_denied_reopen_skips_that_repo(kind: EntityKind) {
         None,
         "no link is stored"
     );
-    let skipped = lines_with(&logged, "GitHub issue reopen skipped for this Repo");
+    let skipped = lines_with(&logged, "Tracker issue reopen skipped for this Repo");
     assert_eq!(skipped.len(), 1, "{logged}");
     assert!(
         skipped
@@ -677,7 +677,7 @@ async fn a_reopen_that_fails_for_another_reason_costs_the_row_nothing(kind: Enti
         None,
         "no link is stored"
     );
-    let failed_row = lines_with(&logged, "GitHub issue reopen failed");
+    let failed_row = lines_with(&logged, "Tracker issue reopen failed");
     assert_eq!(failed_row.len(), 1, "{logged}");
     assert!(
         failed_row.first().is_some_and(|line| line.contains("500")),
@@ -739,10 +739,10 @@ async fn a_failed_reopen_comment_leaves_the_reopen_standing(kind: EntityKind) {
         "{logged}"
     );
     assert!(
-        !logged.contains("GitHub issue reopen failed"),
+        !logged.contains("Tracker issue reopen failed"),
         "the reopen itself answered 200: {logged}"
     );
-    let reopened = lines_with(&logged, "reopened a GitHub issue");
+    let reopened = lines_with(&logged, "reopened a Tracker issue");
     assert_eq!(reopened.len(), 1, "{logged}");
 }
 
@@ -969,7 +969,7 @@ async fn a_network_error_at_the_reopen_stops_the_batch_and_stores_nothing() {
         "the batch reports that nothing answered"
     );
     assert_eq!(link_of(&db, EntityKind::Test, id).await.number, None);
-    let unreachable = lines_with(&logged, "GitHub unreachable, skipping issue filing");
+    let unreachable = lines_with(&logged, "Tracker unreachable, skipping issue filing");
     assert_eq!(unreachable.len(), 1, "{logged}");
     assert!(
         unreachable
@@ -2132,7 +2132,7 @@ async fn an_unusable_status_costs_one_issue_and_the_batch_goes_on() {
     );
     // The failure's own sentence is what an operator reads, and nothing else
     // carries it, so this one line stays a log assertion.
-    let failures = lines_with(&logged, "GitHub issue creation failed");
+    let failures = lines_with(&logged, "Tracker issue creation failed");
     assert_eq!(failures.len(), 1, "{logged}");
     assert!(failures[0].contains("acme/a") && failures[0].contains("500"));
     assert!(failures[0].contains("non-JSON answer"));

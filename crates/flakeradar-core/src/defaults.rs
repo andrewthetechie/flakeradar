@@ -111,11 +111,13 @@ pub const SYNC_BATCH: i64 = 2000;
 /// `trackers::filing` reads it and `FLAKERADAR_REOPEN_DAYS` sets it.
 pub const REOPEN_DAYS: i64 = 30;
 
-/// How many seconds one issue-state sync pass may spend on one Tracker.
+/// How many seconds one slice of an issue-state sync pass may spend on one Tracker.
 ///
 /// A slow or hanging Tracker must not hold the queue for the others: when this
-/// budget is spent, that Tracker stops issuing calls and its unchecked rows stay
-/// at the front of the next rotation. `FLAKERADAR_SYNC_BUDGET_SECONDS` sets it.
+/// slice budget is spent, the queue drains and the next slice of the same pass
+/// continues at once until every due row of the pass was reached or the Tracker
+/// said stop. Rows not reached keep `checked_at` and rotate first. The budget
+/// bounds one slice, not the whole pass. `FLAKERADAR_SYNC_BUDGET_SECONDS` sets it.
 pub const SYNC_BUDGET_SECONDS: f64 = 20.0;
 
 /// How long the Report processor waits after a claim that found nothing.

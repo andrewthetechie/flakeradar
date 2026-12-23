@@ -115,7 +115,7 @@ async fn read_candidates(
                 tracing::warn!(
                     name: "tracker.filing.test_candidates_unreadable",
                     error = %error,
-                    "GitHub issue filing could not read its Test candidates",
+                    "Tracker issue filing could not read its Test candidates",
                 );
                 None
             }
@@ -126,7 +126,7 @@ async fn read_candidates(
                 tracing::warn!(
                     name: "tracker.filing.job_candidates_unreadable",
                     error = %error,
-                    "GitHub issue filing could not read its Job candidates",
+                    "Tracker issue filing could not read its Job candidates",
                 );
                 None
             }
@@ -176,7 +176,7 @@ async fn requests(
                         tracing::warn!(
                             name: "tracker.filing.test_executions_unreadable",
                             error = %error,
-                            "GitHub issue filing could not read a Test's Executions",
+                            "Tracker issue filing could not read a Test's Executions",
                         );
                         Vec::new()
                     }
@@ -211,7 +211,7 @@ async fn requests(
                             error = %error,
                             repo = %c.repo,
                             entity_id = c.job.id,
-                            "GitHub issue filing could not read a Job's Executions"
+                            "Tracker issue filing could not read a Job's Executions"
                         );
                         None
                     }
@@ -268,7 +268,7 @@ async fn reopen_map(
                 name: "tracker.filing.last_closed_unreadable",
                 error = %error,
                 entity = kind.as_str(),
-                "GitHub issue filing could not read the closes a re-arm remembered",
+                "Tracker issue filing could not read the closes a re-arm remembered",
             );
             BTreeMap::new()
         }
@@ -499,7 +499,7 @@ async fn file_one(
                     name: "tracker.filing.unreachable",
                     error = %error.detail,
                     entity = request.target.as_str(),
-                    "GitHub unreachable, skipping issue filing"
+                    "Tracker unreachable, skipping issue filing"
                 );
                 return Filed::Stop(BatchStop::Unreachable);
             }
@@ -508,7 +508,7 @@ async fn file_one(
                     name: "tracker.filing.create_without_number",
                     repo = %request.repo,
                     body = %error.detail,
-                    "GitHub issue creation returned 201 with no issue number"
+                    "Tracker issue creation returned 201 with no issue number"
                 );
                 return Filed::Next;
             }
@@ -520,7 +520,7 @@ async fn file_one(
                         entity_id = request.entity_id,
                         repo = %request.repo,
                         body = %error.detail,
-                        "GitHub issue creation failed"
+                        "Tracker issue creation failed"
                     );
                     Filed::Next
                 }
@@ -528,7 +528,7 @@ async fn file_one(
                     tracing::warn!(
                         name: "tracker.filing.rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
-                        "GitHub rate limit; stopping the filing batch"
+                        "Tracker rate limit; stopping the filing batch"
                     );
                     Filed::Stop(batch_stop(error.verdict))
                 }
@@ -537,7 +537,7 @@ async fn file_one(
                         name: "tracker.filing.repo_skipped",
                         repo = %request.repo,
                         body = %error.detail,
-                        "GitHub issue creation skipped for this Repo"
+                        "Tracker issue creation skipped for this Repo"
                     );
                     Filed::SkipRepo
                 }
@@ -549,7 +549,7 @@ async fn file_one(
                         repo = %request.repo,
                         status = error.status.unwrap_or(0),
                         body = %error.detail,
-                        "GitHub issue creation failed"
+                        "Tracker issue creation failed"
                     );
                     Filed::Next
                 }
@@ -595,7 +595,7 @@ async fn reopen_one(
                     name: "tracker.filing.reopen_unreachable",
                     error = %error.detail,
                     entity = request.target.as_str(),
-                    "GitHub unreachable, skipping issue filing"
+                    "Tracker unreachable, skipping issue filing"
                 );
                 return Reopened::Decided(Filed::Stop(BatchStop::Unreachable));
             }
@@ -605,7 +605,7 @@ async fn reopen_one(
                     tracing::warn!(
                         name: "tracker.filing.rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
-                        "GitHub rate limit; stopping the filing batch"
+                        "Tracker rate limit; stopping the filing batch"
                     );
                     Reopened::Decided(Filed::Stop(batch_stop(error.verdict)))
                 }
@@ -614,7 +614,7 @@ async fn reopen_one(
                         name: "tracker.filing.repo_skipped",
                         repo = %request.repo,
                         body = %error.detail,
-                        "GitHub issue reopen skipped for this Repo"
+                        "Tracker issue reopen skipped for this Repo"
                     );
                     Reopened::Decided(Filed::SkipRepo)
                 }
@@ -626,7 +626,7 @@ async fn reopen_one(
                         repo = %request.repo,
                         status = error.status.unwrap_or(0),
                         body = %error.detail,
-                        "GitHub issue reopen failed"
+                        "Tracker issue reopen failed"
                     );
                     Reopened::Decided(Filed::Next)
                 }
@@ -668,7 +668,7 @@ async fn store_reopened_link(
                 number = %close.issue_id,
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
-                "reopened a GitHub issue"
+                "reopened a Tracker issue"
             );
             Reopened::Decided(Filed::Linked(request.entity_id))
         }
@@ -713,7 +713,7 @@ async fn store_reopened_link(
                 entity_id = request.entity_id,
                 repo = %request.repo,
                 number = %close.issue_id,
-                "GitHub filing could not store its link; the reopened issue stays \
+                "Tracker filing could not store its link; the reopened issue stays \
                  open and the batch stops"
             );
             Reopened::Decided(Filed::Stop(BatchStop::StoreFailed))
@@ -803,7 +803,7 @@ async fn record_filed(
                 number = %created.issue_id,
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
-                "filed a GitHub issue"
+                "filed a Tracker issue"
             );
             Filed::Linked(request.entity_id)
         }
@@ -876,7 +876,7 @@ async fn record_filed(
                 entity_id = request.entity_id,
                 repo = %request.repo,
                 number = %created.issue_id,
-                "GitHub filing could not store its link; the issue stays open and the \
+                "Tracker filing could not store its link; the issue stays open and the \
                  batch stops"
             );
             Filed::Stop(BatchStop::StoreFailed)

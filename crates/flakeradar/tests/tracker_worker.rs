@@ -879,7 +879,7 @@ async fn a_failing_filing_is_logged_and_the_next_outcome_still_files() {
         "both outcomes were tried"
     );
     assert!(
-        logged.contains("GitHub issue creation failed"),
+        logged.contains("Tracker issue creation failed"),
         "the failure is logged: {logged}"
     );
 }
