@@ -921,3 +921,68 @@ async fn login_validation_and_close_reasons_and_unusable_issue_ids_answer() {
         .collect();
     assert_eq!(reasons, vec!["completed", "not_planned", "none"]);
 }
+
+#[tokio::test]
+async fn find_issue_reads_by_key_or_url_and_refuses_outside_the_destination() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let body = json!({
+        "number": 1347,
+        "state": "open",
+        "html_url": format!("{}/octocat/Hello-World/issues/1347", server.uri())
+    });
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World/issues/1347"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let by_key = client
+        .find_issue("octocat/Hello-World", Some("#1347"), None)
+        .await
+        .expect("the issue is found by key");
+    assert_eq!(by_key.issue_id, "1347");
+    assert_eq!(by_key.key, "1347");
+    assert_eq!(
+        by_key.url,
+        format!("{}/octocat/Hello-World/issues/1347", server.uri())
+    );
+    let by_url = client
+        .find_issue(
+            "octocat/Hello-World",
+            None,
+            Some(&format!("{}/octocat/Hello-World/issues/1347", server.uri())),
+        )
+        .await
+        .expect("the issue is found by url");
+    assert_eq!(by_url.issue_id, "1347");
+    let before = server.received_requests().await.expect("record").len();
+    let outside = client
+        .find_issue(
+            "octocat/Hello-World",
+            Some("1347"),
+            Some(&format!("{}/other/repo/issues/1347", server.uri())),
+        )
+        .await
+        .expect_err("a url outside the destination is refused");
+    assert_eq!(outside.verdict, flakeradar::trackers::Verdict::NotFound);
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        before,
+        "a refused url sends no request"
+    );
+}

@@ -1011,6 +1011,24 @@ mod tests {
         ) -> crate::BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+
+        fn find_issue<'a>(
+            &'a self,
+            _destination: &'a str,
+            _key: Option<&'a str>,
+            _url: Option<&'a str>,
+        ) -> crate::BoxFuture<'a, Result<crate::trackers::FoundIssue, TrackerError>> {
+            Box::pin(async {
+                Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "not used".to_owned(),
+                    remaining: None,
+                    status: None,
+                    unstamped: false,
+                })
+            })
+        }
     }
 
     #[tokio::test]

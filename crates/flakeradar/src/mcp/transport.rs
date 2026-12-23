@@ -66,6 +66,7 @@ tokio::task_local! {
 pub fn router(state: AppState) -> Router<AppState> {
     let pool = state.pool().clone();
     let settings = Arc::new(state.settings().clone());
+    let http = state.http().clone();
     let clock = Arc::clone(state.clock());
     let refusals = state.shared_refusals();
     let service: Transport = Arc::new(StreamableHttpService::new(
@@ -73,11 +74,15 @@ pub fn router(state: AppState) -> Router<AppState> {
             let (caller, client_ip) = CURRENT_CALLER
                 .try_with(Clone::clone)
                 .expect("the MCP transport runs inside the request's Caller scope");
-            Ok(
-                McpServer::new(pool.clone(), Arc::clone(&settings), caller, client_ip)
-                    .with_clock(Arc::clone(&clock))
-                    .with_refusals(Arc::clone(&refusals)),
+            Ok(McpServer::new(
+                pool.clone(),
+                Arc::clone(&settings),
+                http.clone(),
+                caller,
+                client_ip,
             )
+            .with_clock(Arc::clone(&clock))
+            .with_refusals(Arc::clone(&refusals)))
         },
         Arc::new(NeverSessionManager::default()),
         server_config(),

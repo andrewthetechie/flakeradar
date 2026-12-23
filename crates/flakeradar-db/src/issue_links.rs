@@ -22,7 +22,7 @@ use flakeradar_core::{
     dto::JobOut,
     dto::MAX_ISSUE_NUMBER,
     dto::TestOut,
-    helpers::issue_url,
+    helpers::{issue_display_key, tracker_issue_url},
     model::EntityKind,
     text::strip_wire_whitespace,
     tracker::{IssueState, TrackerKind},
@@ -199,6 +199,32 @@ impl NewFiledLink {
     }
 }
 
+/// The Repo, Tracker and Destination a link write resolves to before any call.
+#[derive(Debug, Clone)]
+pub struct LinkContext {
+    /// The Repo the Test or Job belongs to.
+    pub repo: String,
+    /// The Tracker the Repo resolves to.
+    pub tracker: trackers::TrackerRow,
+    /// The effective Destination the Repo resolves to.
+    pub destination: String,
+    /// The live link the target already has, when it has one.
+    pub current: Option<StoredLink>,
+}
+
+/// An issue a Tracker found, ready to store as an Issue link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkIssue {
+    /// The Destination the issue was found in.
+    pub destination: String,
+    /// The Tracker's stable issue id.
+    pub issue_id: String,
+    /// The Tracker's display key.
+    pub key: String,
+    /// The issue URL the Tracker reported.
+    pub url: String,
+}
+
 /// What storing a filed issue's link came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreFiled {
@@ -328,50 +354,6 @@ pub async fn link_of(
     active_link(db, target).await
 }
 
-/// Checks the link rules for `number` and its optional `url` against its Tracker
-/// and Destination.
-pub(crate) fn check_link(
-    target: EntityKind,
-    current: Option<&StoredLink>,
-    number: i64,
-    tracker: &trackers::TrackerRow,
-    destination: &str,
-    url: Option<&str>,
-    replace: bool,
-) -> Result<(), IssueLinkError> {
-    if !(1..=MAX_ISSUE_NUMBER).contains(&number) {
-        return Err(IssueLinkError::NotLinkable(format!(
-            "number must be between 1 and {MAX_ISSUE_NUMBER}"
-        )));
-    }
-    let expected = issue_url(&tracker.web_base(), destination, Some(number)).unwrap_or_default();
-    if let Some(url) = url {
-        let normalized = strip_wire_whitespace(url)
-            .trim_end_matches('/')
-            .to_lowercase();
-        if normalized != expected.to_lowercase() {
-            return Err(IssueLinkError::NotLinkable(format!(
-                "url must be {expected}: the issue must be in the {}'s Destination",
-                target.name()
-            )));
-        }
-    }
-    let wanted = number.to_string();
-    if let Some(current) = current
-        && (current.tracker_id != tracker.id
-            || current.destination != destination
-            || current.issue_id != wanted)
-        && !replace
-    {
-        return Err(IssueLinkError::Conflict(format!(
-            "{} already links issue #{}; pass replace=true to replace it",
-            target.name(),
-            current.key
-        )));
-    }
-    Ok(())
-}
-
 /// The response shape of one locked row.
 fn out_for(
     target: EntityKind,
@@ -423,24 +405,28 @@ fn assignment_refusal(error: trackers::AssignmentError) -> IssueLinkError {
     }
 }
 
-/// Writes a link row for `link_issue`: keeps a same-issue row's stamps and
-/// replaces a different row or a remembered close.
+/// The columns one link write stores.
+struct LinkRowWrite<'a> {
+    tracker_id: i32,
+    destination: &'a str,
+    issue_id: &'a str,
+    key: &'a str,
+    link_url: &'a str,
+}
+
+/// Writes a link row: keeps a same-issue row's stamps and replaces a different
+/// row or a remembered close.
 async fn store_link_row(
     db: &impl ConnectionTrait,
     issue_target: IssueTarget,
     current: Option<&StoredLink>,
-    tracker_id: i32,
-    destination: &str,
-    number: i64,
-    link_url: &str,
+    write: &LinkRowWrite<'_>,
 ) -> Result<(), DbError> {
     let target = issue_target.entity;
-    let issue_id = number.to_string();
-    let key = issue_id.clone();
     let same = current.is_some_and(|link| {
-        link.tracker_id == tracker_id
-            && link.destination == destination
-            && link.issue_id == issue_id
+        link.tracker_id == write.tracker_id
+            && link.destination == write.destination
+            && link.issue_id == write.issue_id
     });
     if same {
         let column = target_column(target);
@@ -453,11 +439,11 @@ async fn store_link_row(
             sql,
             [
                 target_value(issue_target),
-                Value::from(tracker_id),
-                Value::from(destination.to_owned()),
-                Value::from(key),
-                Value::from(link_url.to_owned()),
-                Value::from(issue_id),
+                Value::from(write.tracker_id),
+                Value::from(write.destination.to_owned()),
+                Value::from(write.key.to_owned()),
+                Value::from(write.link_url.to_owned()),
+                Value::from(write.issue_id.to_owned()),
             ],
         ))
         .await?;
@@ -482,18 +468,172 @@ async fn store_link_row(
         [
             target_value(issue_target),
             other_value,
-            Value::from(tracker_id),
-            Value::from(destination.to_owned()),
-            Value::from(issue_id),
-            Value::from(key),
-            Value::from(link_url.to_owned()),
+            Value::from(write.tracker_id),
+            Value::from(write.destination.to_owned()),
+            Value::from(write.issue_id.to_owned()),
+            Value::from(write.key.to_owned()),
+            Value::from(write.link_url.to_owned()),
         ],
     ))
     .await?;
     Ok(())
 }
 
-/// Links `number` to one Test or Job: the one link engine.
+/// Resolves the Repo, Tracker and Destination a link write targets.
+///
+/// # Errors
+///
+/// Returns [`LinkError::Refused`] for an unknown target or assignment refusal,
+/// and [`LinkError::Database`] when a statement fails.
+pub async fn link_context(
+    db: &impl ConnectionTrait,
+    access: &AccessScope,
+    target: EntityKind,
+    target_id: i64,
+    now: DateTime<Utc>,
+) -> Result<LinkContext, LinkError> {
+    let issue_target = IssueTarget {
+        entity: target,
+        entity_id: i32::try_from(target_id).unwrap_or(i32::MAX),
+    };
+    let Some(repo) = entity_repo(db, issue_target).await? else {
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    };
+    if !access.contains(&repo) {
+        return Err(IssueLinkError::NotFound(format!("{} not found", target.name())).into());
+    }
+    let current = active_link(db, issue_target).await?;
+    let (tracker, destination) = match trackers::resolve_assignment(db, &repo, now).await {
+        Ok(resolved) => resolved,
+        Err(trackers::ResolveAssignmentError::Database(error)) => {
+            return Err(LinkError::Database(error));
+        }
+        Err(trackers::ResolveAssignmentError::Refused(error)) => {
+            return Err(assignment_refusal(error).into());
+        }
+    };
+    Ok(LinkContext {
+        repo,
+        tracker,
+        destination,
+        current,
+    })
+}
+
+/// The issue URL of a manual link for `kind`, giving a mixed-case Destination
+/// its own spelling.
+fn manual_link_url(kind: TrackerKind, web_base: &str, destination: &str, issue_id: &str) -> String {
+    tracker_issue_url(kind, web_base, destination, issue_id)
+}
+
+/// The conflict text a different existing link answers.
+fn conflict_message(target: EntityKind, key: &str) -> String {
+    let shown = if key.starts_with('#') {
+        key.to_owned()
+    } else {
+        format!("#{key}")
+    };
+    format!(
+        "{} already links issue {shown}; pass replace=true to replace it",
+        target.name()
+    )
+}
+
+/// One requested link, before the lock and rules.
+enum RequestedLink {
+    /// A numeric forge issue number with an optional URL.
+    Number { number: i64, url: Option<String> },
+    /// An issue the Tracker found, or a forge link built without a credential.
+    Found(LinkIssue),
+}
+
+/// Resolves the stored identity one requested link names.
+fn resolve_requested_link(
+    target: EntityKind,
+    requested: RequestedLink,
+    tracker: &trackers::TrackerRow,
+    repo: &str,
+    destination: &str,
+) -> Result<(String, String, String, String), IssueLinkError> {
+    match requested {
+        RequestedLink::Number {
+            number,
+            url: input_url,
+        } => {
+            if !(1..=MAX_ISSUE_NUMBER).contains(&number) {
+                return Err(IssueLinkError::NotLinkable(format!(
+                    "number must be between 1 and {MAX_ISSUE_NUMBER}"
+                )));
+            }
+            let issue_id = number.to_string();
+            let expected =
+                manual_link_url(tracker.kind, &tracker.web_base(), destination, &issue_id);
+            if let Some(url) = input_url.as_deref() {
+                let normalized = strip_wire_whitespace(url)
+                    .trim_end_matches('/')
+                    .to_lowercase();
+                let accepted = expected.to_lowercase() == normalized
+                    || (tracker.kind == TrackerKind::GitLab
+                        && format!(
+                            "{}/{}/-/work_items/{issue_id}",
+                            tracker.web_base().trim_end_matches('/'),
+                            destination
+                        )
+                        .to_lowercase()
+                            == normalized);
+                if !accepted {
+                    return Err(IssueLinkError::NotLinkable(format!(
+                        "url must be {expected}: the issue must be in the {}'s Destination",
+                        target.name()
+                    )));
+                }
+            }
+            let key = issue_display_key(tracker.kind, &issue_id);
+            Ok((destination.to_owned(), issue_id, key, expected))
+        }
+        RequestedLink::Found(link) => {
+            let in_effective = link.destination.eq_ignore_ascii_case(destination);
+            let in_repo = link.destination.eq_ignore_ascii_case(repo);
+            if link.destination.trim().is_empty()
+                || (!in_effective && !in_repo)
+                || link.issue_id.trim().is_empty()
+                || link.key.trim().is_empty()
+                || link.url.trim().is_empty()
+            {
+                return Err(IssueLinkError::NotLinkable(format!(
+                    "the issue must be in the Repo itself or in the {}'s Destination",
+                    target.name()
+                )));
+            }
+            Ok((link.destination, link.issue_id, link.key, link.url))
+        }
+    }
+}
+
+/// Refuses a different existing link unless the caller may replace it.
+fn check_conflict(
+    target: EntityKind,
+    current: Option<&StoredLink>,
+    tracker_id: i32,
+    destination: &str,
+    issue_id: &str,
+    replace: bool,
+) -> Result<(), IssueLinkError> {
+    if let Some(current) = current
+        && (current.tracker_id != tracker_id
+            || !current.destination.eq_ignore_ascii_case(destination)
+            || current.issue_id != issue_id)
+        && !replace
+    {
+        return Err(IssueLinkError::Conflict(conflict_message(
+            target,
+            &current.key,
+        )));
+    }
+    Ok(())
+}
+
+/// The link engine behind both a numeric link and a found issue.
 ///
 /// # Errors
 ///
@@ -503,15 +643,14 @@ async fn store_link_row(
     clippy::too_many_arguments,
     reason = "the write names the Access Scope, Caller, IP, target, issue and read settings"
 )]
-pub async fn link_issue(
+async fn link_issue_inner(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
     caller: &Caller,
     ip: Option<&str>,
     target: EntityKind,
     target_id: i64,
-    number: i64,
-    url: Option<&str>,
+    requested: RequestedLink,
     replace: bool,
     settings: &ReadSettings,
 ) -> Result<LinkedOut, LinkError> {
@@ -549,27 +688,36 @@ pub async fn link_issue(
         );
     }
     let tracker_id = tracker.id;
-    if let Err(error) = check_link(
+    let (link_destination, issue_id, key, link_url) =
+        match resolve_requested_link(target, requested, &tracker, &repo, &destination) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                transaction.rollback().await?;
+                return Err(error.into());
+            }
+        };
+    if let Err(error) = check_conflict(
         target,
         current.as_ref(),
-        number,
-        &tracker,
-        &destination,
-        url,
+        tracker_id,
+        &link_destination,
+        &issue_id,
         replace,
     ) {
         transaction.rollback().await?;
         return Err(error.into());
     }
-    let link_url = issue_url(&tracker.web_base(), &destination, Some(number)).unwrap_or_default();
     store_link_row(
         &transaction,
         issue_target,
         current.as_ref(),
-        tracker_id,
-        &destination,
-        number,
-        &link_url,
+        &LinkRowWrite {
+            tracker_id,
+            destination: &link_destination,
+            issue_id: &issue_id,
+            key: &key,
+            link_url: &link_url,
+        },
     )
     .await?;
     let audit_target = format!("{}:{target_id}", target.as_str());
@@ -591,13 +739,87 @@ pub async fn link_issue(
     tracing::info!(
         name: "db.issue_link.linked",
         repo = %repo,
-        number,
+        number = %issue_id,
         target = target.as_str(),
         entity_id = target_id,
         previous = ?current.as_ref().map(|link| link.key.as_str()),
         "linked an issue"
     );
     Ok(out)
+}
+
+/// Links `number` to one Test or Job: the one link engine for a numeric key.
+///
+/// # Errors
+///
+/// Returns [`LinkError::Refused`] for a 404, 409 or 422 the rules produce, and
+/// [`LinkError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the write names the Access Scope, Caller, IP, target, issue and read settings"
+)]
+pub async fn link_issue(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
+    target: EntityKind,
+    target_id: i64,
+    number: i64,
+    url: Option<&str>,
+    replace: bool,
+    settings: &ReadSettings,
+) -> Result<LinkedOut, LinkError> {
+    link_issue_inner(
+        db,
+        access,
+        caller,
+        ip,
+        target,
+        target_id,
+        RequestedLink::Number {
+            number,
+            url: url.map(str::to_owned),
+        },
+        replace,
+        settings,
+    )
+    .await
+}
+
+/// Links an issue a Tracker found, or a forge link built without a credential.
+///
+/// # Errors
+///
+/// Returns [`LinkError::Refused`] for a 404, 409 or 422 the rules produce, and
+/// [`LinkError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the write names the Access Scope, Caller, IP, target, found issue and read settings"
+)]
+pub async fn link_issue_found(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    access: &AccessScope,
+    caller: &Caller,
+    ip: Option<&str>,
+    target: EntityKind,
+    target_id: i64,
+    link: LinkIssue,
+    replace: bool,
+    settings: &ReadSettings,
+) -> Result<LinkedOut, LinkError> {
+    link_issue_inner(
+        db,
+        access,
+        caller,
+        ip,
+        target,
+        target_id,
+        RequestedLink::Found(link),
+        replace,
+        settings,
+    )
+    .await
 }
 
 /// Removes one Test's or Job's link and remembered close: the one unlink engine.
@@ -786,8 +1008,12 @@ pub async fn store_filed_link(
     };
     let tracker_id = tracker.id;
     let issue_url_value = if link.url.is_empty() {
-        let number = link.issue_id.parse::<i64>().ok();
-        issue_url(&tracker.web_base(), &destination, number).unwrap_or_default()
+        tracker_issue_url(
+            tracker.kind,
+            &tracker.web_base(),
+            &destination,
+            &link.issue_id,
+        )
     } else {
         link.url.clone()
     };
