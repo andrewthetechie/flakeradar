@@ -463,3 +463,56 @@ async fn a_userinfo_redirect_is_not_followed() {
     assert!(matches!(error, ProviderError::UserInfo), "{error:?}");
     assert_eq!(provider.other_requests(), 0);
 }
+
+#[tokio::test]
+async fn a_token_endpoint_error_status_is_refused() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.token_status = Some(500);
+    });
+    let client = client_for(&provider);
+    let error = login_at(&client, &provider, instant(), None)
+        .await
+        .expect_err("a 500 token answer is refused");
+    assert!(matches!(error, ProviderError::TokenExchange), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_token_answer_without_an_id_token_is_refused() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.include_id_token = false;
+    });
+    let client = client_for(&provider);
+    let error = login_at(&client, &provider, instant(), None)
+        .await
+        .expect_err("a token answer without an ID token is refused");
+    assert!(matches!(error, ProviderError::MissingIdToken), "{error:?}");
+}
+
+#[tokio::test]
+async fn userinfo_supplies_groups_missing_from_the_id_token() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.groups_in_id_token = false;
+        config.userinfo_groups = Some(vec!["team-b".to_owned()]);
+    });
+    let client = client_for(&provider);
+    let identity = login_at(&client, &provider, instant(), None)
+        .await
+        .expect("the login succeeds");
+    assert_eq!(identity.groups, Groups::Known(vec!["team-b".to_owned()]));
+    assert_eq!(provider.userinfo_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_matching_azp_claim_is_accepted() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.azp = Some(MOCK_CLIENT_ID.to_owned());
+    });
+    let client = client_for(&provider);
+    login_at(&client, &provider, instant(), None)
+        .await
+        .expect("a matching azp succeeds");
+}
