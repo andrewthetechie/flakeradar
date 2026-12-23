@@ -94,6 +94,8 @@ describe("provider button", () => {
       render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
       await user.click(screen.getByRole("button", { name: "Sign in with Keycloak" }));
       await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected));
+      expect(screen.getByRole("alert")).toHaveFocus();
+      expect(screen.getByLabelText("Username")).not.toHaveFocus();
       expect(assign).not.toHaveBeenCalled();
       cleanup();
     }
@@ -140,8 +142,16 @@ describe("single-use link page", () => {
 
     release(jsonResponse(200, { username: "carol" }));
     const named = await screen.findByText("carol");
-    expect(named.closest("p")).toHaveTextContent("This single-use link signs in carol.");
+    expect(named.closest("p")).toHaveTextContent(
+      "This link connects the User carol to your account at the identity provider. It works once.",
+    );
     expect(button).toBeEnabled();
+    expect(button).toHaveFocus();
+    // The password form is not the main way while a valid link is open.
+    expect(screen.queryByLabelText("Username")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Sign in with a password instead" }));
+    expect(screen.getByLabelText("Username")).toHaveFocus();
+    expect(screen.getByLabelText("Password")).toBeInTheDocument();
     await user.click(button);
     await waitFor(() =>
       expect(assign).toHaveBeenCalledWith("https://idp.example/authorize?state=s2"),
@@ -165,6 +175,7 @@ describe("single-use link page", () => {
       stubCalls(({ url }) => (url === "/api/auth/link" ? reply() : unmatched(url)));
       render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
       await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected));
+      expect(screen.getByRole("alert")).toHaveFocus();
       expect(screen.getByRole("button", { name: "Sign in with Keycloak" })).toBeDisabled();
       expect(window.location.search).toBe("");
       cleanup();
@@ -233,17 +244,20 @@ describe("provider refusals and notes", () => {
     expect(providerErrorMessage("")).toBeNull();
   });
 
-  it("shows a known refusal, and a safe general sentence for an unknown code", () => {
+  it("shows a known refusal, and a safe general sentence for an unknown code, with focus on the alert", () => {
     at("/login?provider_error=disabled");
-    render(<LoginPage captchaAvailable onSignedIn={async () => {}} />);
+    render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
     expect(screen.getByRole("alert")).toHaveTextContent(
       "This User is disabled. Ask an admin to enable the User.",
     );
+    expect(screen.getByRole("alert")).toHaveFocus();
+    expect(screen.getByLabelText("Username")).not.toHaveFocus();
     cleanup();
 
     at("/login?provider_error=not-a-real-code");
-    render(<LoginPage captchaAvailable onSignedIn={async () => {}} />);
+    render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
     expect(screen.getByRole("alert")).toHaveTextContent(GENERIC_PROVIDER_ERROR);
+    expect(screen.getByRole("alert")).toHaveFocus();
     expect(document.body.textContent).not.toContain("not-a-real-code");
   });
 

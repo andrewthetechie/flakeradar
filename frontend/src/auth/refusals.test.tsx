@@ -447,6 +447,8 @@ describe("admin pages", () => {
     const user = (fields: object) => createdBy({ ...aUser(), ...fields } as AdminUser);
     expect(user({ created_by_name: undefined, created_by: "cli" })).toBe("cli");
     expect(user({ created_by_name: undefined })).toBe("");
+    expect(user({ created_by_name: null, created_by: null })).toBe("");
+    expect(user({ created_by_name: "", created_by: "cli" })).toBe("cli");
   });
 
   it("say why they could not load", async () => {

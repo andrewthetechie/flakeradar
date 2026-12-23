@@ -21,9 +21,10 @@ export interface AdminUser {
   second_factor_blocked: boolean;
   disabled_at: string | null;
   created_at: string;
-  /** The primary spelling; `created_by` covers a server that omits the suffix. */
-  created_by_name: string;
-  created_by?: string;
+  /** The primary spelling; `created_by` covers a server that omits the suffix.
+   *  Either can be null for a User the CLI created without a named creator. */
+  created_by_name?: string | null;
+  created_by?: string | null;
   last_login_at: string | null;
   login_method: LoginMethod;
   last_provider_login_at: string | null;
@@ -32,7 +33,11 @@ export interface AdminUser {
 }
 
 /** The creator's name, whichever of the two spellings the server sent. */
-export const createdBy = (user: AdminUser): string => user.created_by_name ?? user.created_by ?? "";
+export const createdBy = (user: AdminUser): string => {
+  const primary = user.created_by_name?.trim();
+  if (primary) return primary;
+  return user.created_by?.trim() ?? "";
+};
 
 export interface UserPage {
   items: AdminUser[];

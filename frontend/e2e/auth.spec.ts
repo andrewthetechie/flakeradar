@@ -1529,9 +1529,19 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     expect(pageState.title).not.toContain("super-secret-link-token");
     expect(pageState.storage).toBe(0);
     expect(pageState.text).not.toContain("super-secret-link-token");
-    await expect(page.getByText(/This single-use link signs in/)).toContainText("carol");
+    const named = page.getByText(/This link connects the User/);
+    await expect(named).toContainText("carol");
+    await expect(named).toContainText("It works once.");
+    const providerButton = page.getByRole("button", { name: "Sign in with Keycloak" });
+    await expect(providerButton).toBeFocused();
+    // While the valid link is open, the password form sits behind its toggle.
+    await expect(page.getByLabel("Username")).toHaveCount(0);
     await shot(page, "16-link-page");
-    await page.getByRole("button", { name: "Sign in with Keycloak" }).click();
+    await page.getByRole("button", { name: "Sign in with a password instead" }).click();
+    await expect(page.getByLabel("Username")).toBeVisible();
+    await expect(page.getByLabel("Username")).toBeFocused();
+    await expect(page.getByLabel("Password")).toBeVisible();
+    await providerButton.click();
     await page.waitForURL("https://idp.example/**");
     expect(linkBodies).toEqual([{ token: "super-secret-link-token" }]);
     expect(startBodies).toEqual([{ next: "/", link: "super-secret-link-token" }]);
@@ -1547,9 +1557,12 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await page.goto("/login?provider_error=disabled");
     const alert = page.getByRole("alert");
     await expect(alert).toContainText("This User is disabled. Ask an admin to enable the User.");
+    await expect(alert).toBeFocused();
+    await expect(page.getByLabel("Username")).not.toBeFocused();
     await shot(page, "17-provider-refusal");
     await page.goto("/login?provider_error=not-a-real-code");
     await expect(alert).toContainText("Provider login did not complete.");
+    await expect(alert).toBeFocused();
     await expect(page.locator("body")).not.toContainText("not-a-real-code");
     mocks.assertNoUnmocked();
   });
@@ -1561,6 +1574,17 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     let linked = false;
     let links = 0;
     let cancels = 0;
+    const ada = {
+      ...defaultMe,
+      created_at: "2026-06-01T00:00:00Z",
+      created_by_name: "",
+      last_login_at: null,
+      last_provider_login_at: null,
+      provider_groups: null,
+      link_expires_at: null,
+      second_factor_blocked: false,
+      disabled_at: null,
+    };
     const carol = {
       id: 2,
       username: "carol",
@@ -1595,7 +1619,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
         match: /^\/api\/admin\/users$/,
         method: "GET",
         bodyFn: () => ({
-          items: [defaultMe, { ...carol, link_expires_at: linked ? "2026-07-29T12:00:00Z" : null }],
+          items: [ada, { ...carol, link_expires_at: linked ? "2026-07-29T12:00:00Z" : null }],
           total: 2,
         }),
       },
@@ -1622,6 +1646,9 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
       },
     ]);
     await page.goto("/admin/users");
+    const adaRow = page.getByRole("row").filter({ has: page.getByRole("cell", { name: /^ada/ }) });
+    await expect(adaRow).toContainText("by —");
+    await expect(page.getByText("Invalid Date")).toHaveCount(0);
     const row = page.getByRole("row").filter({ hasText: "carol" });
     await expect(row).toContainText("federated");
     await expect(row).toContainText("team-a, team-b");
@@ -1646,6 +1673,84 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await expect(row.getByRole("button", { name: "Send link" })).toBeVisible();
     expect(links).toBe(2);
     expect(cancels).toBe(1);
+    mocks.assertNoUnmocked();
+  });
+
+  test("admin sees the Local User conversion warning and the last local admin warning before a link exists", async ({
+    page,
+    apiFailures,
+  }) => {
+    let linkPosts = 0;
+    const root = {
+      id: 3,
+      username: "root",
+      access_level: "admin",
+      all_repos: true,
+      repos: [],
+      must_change_password: false,
+      totp_enabled: false,
+      second_factor_blocked: false,
+      disabled_at: null,
+      created_at: "2026-06-01T00:00:00Z",
+      created_by_name: "cli",
+      last_login_at: null,
+      login_method: "local",
+      last_provider_login_at: null,
+      provider_groups: null,
+      link_expires_at: null,
+    };
+    const fedAdmin = {
+      ...root,
+      id: 4,
+      username: "fed-admin",
+      created_by_name: "ada",
+      login_method: "federated",
+      last_provider_login_at: "2026-07-20T08:00:00Z",
+    };
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: {
+          setup_required: false,
+          user: defaultMe,
+          totp_available: true,
+          captcha_available: true,
+          provider,
+          warnings: [],
+        },
+      },
+      {
+        match: /^\/api\/admin\/users$/,
+        method: "GET",
+        body: { items: [root, fedAdmin], total: 2 },
+      },
+      {
+        match: /^\/api\/admin\/users\/3\/link$/,
+        method: "POST",
+        onCall: () => {
+          linkPosts++;
+        },
+        body: {
+          url: "http://127.0.0.1:4173/login?link=local-root-1",
+          expires_at: "2026-07-29T12:00:00Z",
+        },
+      },
+    ]);
+    await page.goto("/admin/users");
+    const rootRow = page.getByRole("row").filter({ hasText: "root" });
+    await rootRow.getByRole("button", { name: "Send link" }).click();
+    const dialog = page.getByRole("dialog", { name: "Send link for root" });
+    await expect(dialog).toContainText("converts root to a Federated User");
+    await expect(dialog).toContainText("password, 2FA and recovery codes are removed");
+    await expect(dialog).toContainText("sessions and MCP connections end");
+    await expect(dialog).toContainText("root is the last active local admin");
+    await expect(dialog).toContainText("The server refuses this link when it is used");
+    expect(linkPosts).toBe(0);
+    await shot(page, "19-local-link-warning");
+    await dialog.getByRole("button", { name: "Create link" }).click();
+    const linkDialog = page.getByRole("dialog", { name: "Single-use link for root" });
+    await expect(linkDialog).toContainText("http://127.0.0.1:4173/login?link=local-root-1");
+    expect(linkPosts).toBe(1);
     mocks.assertNoUnmocked();
   });
 
@@ -1677,7 +1782,7 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     expect(second!.y).toBeGreaterThanOrEqual(first!.y + first!.height);
     expect(second!.x).toBeCloseTo(first!.x, 0);
     expect(second!.width).toBeCloseTo(first!.width, 0);
-    await shot(page, "19-two-banners");
+    await shot(page, "20-two-banners");
     mocks.assertNoUnmocked();
   });
 });

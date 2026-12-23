@@ -62,12 +62,14 @@ export function LoginPage({
   const [captchaRound, setCaptchaRound] = useState(0);
   const [code, setCode] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
-  const [error, setError] = useState<string | null>(() =>
-    providerErrorMessage(new URLSearchParams(window.location.search).get("provider_error")),
+  const [providerErrorCode] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("provider_error"),
   );
+  const [error, setError] = useState<string | null>(() => providerErrorMessage(providerErrorCode));
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [working, setWorking] = useState(false);
   const [providerBusy, setProviderBusy] = useState(false);
+  const [showPasswordForm, setShowPasswordForm] = useState(false);
   // Read the single-use link once, into memory only. It is never stored in
   // localStorage, a title or a log, and never sent in a URL query string.
   const [linkToken] = useState<string | null>(() => {
@@ -77,16 +79,43 @@ export function LoginPage({
   const [linkState, setLinkState] = useState<LinkState>(
     linkToken === null ? { kind: "none" } : { kind: "loading" },
   );
-  // The username box takes focus on first load, and the code box takes it on
+  // The username box takes focus on first load, except after a provider
+  // refusal (focus goes to the alert) or on a link page (focus goes to the
+  // provider button once the link names its User). The code box takes focus on
   // the step change, so keyboard users start where they type next.
   const usernameRef = useRef<HTMLInputElement>(null);
   const codeRef = useRef<HTMLInputElement>(null);
+  const providerButtonRef = useRef<HTMLButtonElement>(null);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  const focusAlertOnError = useRef(false);
+  const cameFromProvider = providerErrorCode !== null && providerErrorCode !== "";
   useEffect(() => {
+    if (cameFromProvider) {
+      alertRef.current?.focus();
+      return;
+    }
+    if (linkToken !== null) return;
     usernameRef.current?.focus();
-  }, []);
+  }, [cameFromProvider, linkToken]);
   useEffect(() => {
     if (step.kind === "totp") codeRef.current?.focus();
   }, [step.kind]);
+  useEffect(() => {
+    if (linkToken !== null && linkState.kind === "ok" && provider !== null) {
+      providerButtonRef.current?.focus();
+    }
+  }, [linkToken, linkState.kind, provider]);
+  useEffect(() => {
+    if (error !== null && focusAlertOnError.current) {
+      focusAlertOnError.current = false;
+      alertRef.current?.focus();
+    }
+  }, [error]);
+  useEffect(() => {
+    if (showPasswordForm && linkToken !== null && linkState.kind === "ok") {
+      usernameRef.current?.focus();
+    }
+  }, [showPasswordForm, linkToken, linkState.kind]);
 
   // Take the link secret out of the address bar and the history entry at once.
   useLayoutEffect(() => {
@@ -108,15 +137,18 @@ export function LoginPage({
           setLinkState({ kind: "ok", username: outcome.username });
         } else if (outcome.kind === "rate_limited") {
           setLinkState({ kind: "failed" });
+          focusAlertOnError.current = true;
           setError(tooMany(outcome.retryAfterSeconds));
         } else {
           setLinkState({ kind: "failed" });
+          focusAlertOnError.current = true;
           setError("This link is not valid or has expired. Ask an admin to send you a new link.");
         }
       })
       .catch(() => {
         if (cancelled) return;
         setLinkState({ kind: "failed" });
+        focusAlertOnError.current = true;
         setError(NETWORK_ERROR);
       });
     return () => {
@@ -202,6 +234,7 @@ export function LoginPage({
       const outcome = await startProviderLogin(next, linkToken);
       if (outcome.kind === "ok") {
         if (!isWebUrl(outcome.authorizeUrl)) {
+          focusAlertOnError.current = true;
           setError(
             "The identity provider returned an invalid address. Ask an operator to check the provider settings.",
           );
@@ -210,6 +243,7 @@ export function LoginPage({
         assign(outcome.authorizeUrl);
         return;
       }
+      focusAlertOnError.current = true;
       if (outcome.kind === "rate_limited") {
         setError(tooMany(outcome.retryAfterSeconds));
         return;
@@ -228,12 +262,15 @@ export function LoginPage({
         setError(GENERIC_PROVIDER_ERROR);
       }
     } catch {
+      focusAlertOnError.current = true;
       setError(NETWORK_ERROR);
     } finally {
       setProviderBusy(false);
     }
   };
 
+  const linkActive = linkToken !== null && linkState.kind === "ok";
+  const hidePasswordForm = step.kind === "password" && linkActive && !showPasswordForm;
   const waiting = waitSeconds > 0;
   // A captcha proof is required only when the server asks for one and can
   // serve one; without the endpoint the message below explains the gap.
@@ -269,7 +306,9 @@ export function LoginPage({
         )}
         {error && (
           <p
+            ref={alertRef}
             role="alert"
+            tabIndex={-1}
             className="mt-3 rounded-md border border-critical/60 bg-critical/10 px-3 py-2 text-[13px]"
           >
             {error}
@@ -284,7 +323,8 @@ export function LoginPage({
             )}
             {linkState.kind === "ok" && (
               <p>
-                This single-use link signs in <strong>{linkState.username}</strong>.
+                This link connects the User <strong>{linkState.username}</strong> to your account at
+                the identity provider. It works once.
               </p>
             )}
           </div>
@@ -292,6 +332,7 @@ export function LoginPage({
         {step.kind === "password" && provider !== null && (
           <div className="mt-4 flex flex-col gap-2">
             <button
+              ref={providerButtonRef}
               type="button"
               className="btn py-1.5 text-sm"
               disabled={!providerReady}
@@ -299,7 +340,9 @@ export function LoginPage({
             >
               {providerBusy ? "Opening the identity provider…" : provider.button_label}
             </button>
-            <p className="text-center text-[11px] text-muted">or sign in with a password</p>
+            {!linkActive && (
+              <p className="text-center text-[11px] text-muted">or sign in with a password</p>
+            )}
           </div>
         )}
         {step.kind === "password" && provider === null && linkToken !== null && (
@@ -307,80 +350,98 @@ export function LoginPage({
             Provider login is not configured. Ask an operator to configure the identity provider.
           </p>
         )}
-        <form
-          className="mt-4 flex flex-col gap-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void (step.kind === "password" ? submitPassword() : submitTotp(step.ticket));
-          }}
-        >
-          {step.kind === "password" ? (
-            <>
-              <label className="block text-xs text-text-2">
-                Username
-                <input
-                  ref={usernameRef}
-                  className="control mt-1 w-full"
-                  value={username}
-                  autoComplete="username"
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  onChange={(e) => setUsername(e.target.value)}
-                />
-              </label>
-              <label className="block text-xs text-text-2">
-                Password
-                <input
-                  className="control mt-1 w-full"
-                  type="password"
-                  value={password}
-                  autoComplete="current-password"
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-              </label>
-              {captchaRequired && captchaAvailable && (
-                <CaptchaField key={captchaRound} onPayload={setCaptchaPayload} />
+        {step.kind === "password" && linkActive && !showPasswordForm && (
+          <div className="mt-4 border-t border-line pt-4">
+            <button
+              type="button"
+              className="text-xs text-muted underline hover:text-text"
+              aria-controls="password-sign-in"
+              aria-expanded={showPasswordForm}
+              onClick={() => setShowPasswordForm(true)}
+            >
+              Sign in with a password instead
+            </button>
+          </div>
+        )}
+        {!hidePasswordForm && (
+          <div className={linkActive ? "mt-4 border-t border-line pt-4" : undefined}>
+            <form
+              id="password-sign-in"
+              className={`${linkActive ? "" : "mt-4 "}flex flex-col gap-3`}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void (step.kind === "password" ? submitPassword() : submitTotp(step.ticket));
+              }}
+            >
+              {step.kind === "password" ? (
+                <>
+                  <label className="block text-xs text-text-2">
+                    Username
+                    <input
+                      ref={usernameRef}
+                      className="control mt-1 w-full"
+                      value={username}
+                      autoComplete="username"
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      onChange={(e) => setUsername(e.target.value)}
+                    />
+                  </label>
+                  <label className="block text-xs text-text-2">
+                    Password
+                    <input
+                      className="control mt-1 w-full"
+                      type="password"
+                      value={password}
+                      autoComplete="current-password"
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                  </label>
+                  {captchaRequired && captchaAvailable && (
+                    <CaptchaField key={captchaRound} onPayload={setCaptchaPayload} />
+                  )}
+                  <button
+                    type="submit"
+                    className="btn mt-1 py-1.5 text-sm"
+                    disabled={!passwordReady || working}
+                  >
+                    {waiting ? `Wait ${waitSeconds}s` : working ? "Signing in…" : "Sign in"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <label className="block text-xs text-text-2">
+                    {useRecovery ? "Recovery code" : "Authenticator code"}
+                    <input
+                      ref={codeRef}
+                      className="control mt-1 w-full font-mono"
+                      value={code}
+                      autoComplete={useRecovery ? "off" : "one-time-code"}
+                      spellCheck={false}
+                      onChange={(e) => setCode(e.target.value)}
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-text-2">
+                    <input
+                      type="checkbox"
+                      className="size-3.5 accent-(--signal)"
+                      checked={useRecovery}
+                      onChange={(e) => setUseRecovery(e.target.checked)}
+                    />
+                    Use a recovery code instead
+                  </label>
+                  <button
+                    type="submit"
+                    className="btn mt-1 py-1.5 text-sm"
+                    disabled={code.trim() === "" || waiting || working}
+                  >
+                    {waiting ? `Wait ${waitSeconds}s` : working ? "Checking…" : "Verify"}
+                  </button>
+                </>
               )}
-              <button
-                type="submit"
-                className="btn mt-1 py-1.5 text-sm"
-                disabled={!passwordReady || working}
-              >
-                {waiting ? `Wait ${waitSeconds}s` : working ? "Signing in…" : "Sign in"}
-              </button>
-            </>
-          ) : (
-            <>
-              <label className="block text-xs text-text-2">
-                {useRecovery ? "Recovery code" : "Authenticator code"}
-                <input
-                  ref={codeRef}
-                  className="control mt-1 w-full font-mono"
-                  value={code}
-                  autoComplete={useRecovery ? "off" : "one-time-code"}
-                  spellCheck={false}
-                  onChange={(e) => setCode(e.target.value)}
-                />
-              </label>
-              <label className="flex items-center gap-2 text-xs text-text-2">
-                <input
-                  type="checkbox"
-                  className="size-3.5 accent-(--signal)"
-                  checked={useRecovery}
-                  onChange={(e) => setUseRecovery(e.target.checked)}
-                />
-                Use a recovery code instead
-              </label>
-              <button
-                type="submit"
-                className="btn mt-1 py-1.5 text-sm"
-                disabled={code.trim() === "" || waiting || working}
-              >
-                {waiting ? `Wait ${waitSeconds}s` : working ? "Checking…" : "Verify"}
-              </button>
-            </>
-          )}
-        </form>
+            </form>
+          </div>
+        )}
         {!captchaAvailable && captchaRequired && (
           <p className="mt-3 text-xs text-muted">
             The server asked for a challenge but serves none right now; the login rate limit still

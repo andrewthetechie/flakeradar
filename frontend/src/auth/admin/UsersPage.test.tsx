@@ -264,6 +264,93 @@ describe("UsersPage", () => {
     expect(cancelAttempt).toBe(1);
   });
 
+  it("warns before creating a link for a Local User that it converts the User and ends sessions", async () => {
+    const user = userEvent.setup();
+    let linkPosts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/link" && init?.method === "POST") {
+          linkPosts++;
+          return Promise.resolve(
+            jsonResponse(200, {
+              url: "http://localhost:8000/login?link=local-1",
+              expires_at: "2026-07-29T12:00:00Z",
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(200, { items: [aUser({ id: 2, username: "bob" })], total: 1 }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Send link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Send link for bob" });
+    expect(dialog).toHaveTextContent("converts bob to a Federated User");
+    expect(dialog).toHaveTextContent("password, 2FA and recovery codes are removed");
+    expect(dialog).toHaveTextContent("sessions and MCP connections end");
+    expect(linkPosts).toBe(0);
+    await user.click(within(dialog).getByRole("button", { name: "Create link" }));
+    const linkDialog = await screen.findByRole("dialog", { name: "Single-use link for bob" });
+    expect(linkDialog).toHaveTextContent("http://localhost:8000/login?link=local-1");
+    expect(linkPosts).toBe(1);
+  });
+
+  it("warns when the list shows the target is the last active local admin", async () => {
+    const user = userEvent.setup();
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 3,
+                username: "root",
+                access_level: "admin",
+                all_repos: true,
+                repos: [],
+              }),
+              aUser({
+                id: 4,
+                username: "fed-admin",
+                access_level: "admin",
+                all_repos: true,
+                repos: [],
+                login_method: "federated",
+              }),
+            ],
+            total: 2,
+          }),
+      ],
+    ]);
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("root");
+    const rootRow = screen
+      .getAllByRole("row")
+      .filter((row) => row.textContent?.includes("root"))[0]!;
+    await user.click(within(rootRow).getByRole("button", { name: "Send link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Send link for root" });
+    expect(dialog).toHaveTextContent("root is the last active local admin");
+    expect(dialog).toHaveTextContent("The server refuses this link when it is used");
+  });
+
+  it("never prints Invalid Date when a CLI-made User has no creator name or date", async () => {
+    const cliAdmin = {
+      ...aUser({ id: 7, username: "first-admin" }),
+      created_by_name: null,
+      created_by: null,
+      created_at: null,
+    } as unknown as AdminUser;
+    stubAuthFetch([["/api/admin/users", () => jsonResponse(200, { items: [cliAdmin], total: 1 })]]);
+    renderPage();
+    const row = (await screen.findByText("first-admin")).closest("tr")!;
+    expect(row).toHaveTextContent("by —, —");
+    expect(row).not.toHaveTextContent("Invalid Date");
+  });
+
   it("warns that a password makes a federated User local", async () => {
     const user = userEvent.setup();
     stubAuthFetch([

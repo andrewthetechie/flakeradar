@@ -70,6 +70,12 @@ export function UsersPage() {
     expires_at: string;
     replaced: boolean;
   } | null>(null);
+  const [linkConfirm, setLinkConfirm] = useState<{
+    user: AdminUser;
+    lastLocalAdmin: boolean;
+  } | null>(null);
+  const [linkConfirmBusy, setLinkConfirmBusy] = useState(false);
+  const [linkConfirmError, setLinkConfirmError] = useState<string | null>(null);
   const [linkingId, setLinkingId] = useState<number | null>(null);
   const [cancellingId, setCancellingId] = useState<number | null>(null);
   const linkTrigger = useRef<HTMLElement | null>(null);
@@ -98,23 +104,62 @@ export function UsersPage() {
     if (trigger.isConnected) trigger.focus();
   }, [linkDialog]);
 
-  const sendLink = async (user: AdminUser, trigger: HTMLElement | null) => {
-    linkTrigger.current = trigger;
+  const createLinkFor = async (user: AdminUser) => {
     setLinkingId(user.id);
-    setError(null);
     try {
       const created = await createUserLink(user.id);
+      await reload();
       setLinkDialog({
         user,
         url: created.url,
         expires_at: created.expires_at,
         replaced: user.link_expires_at != null,
       });
-      await reload();
-    } catch (e) {
-      setError(e instanceof ApiRequestError ? e.detail : String(e));
     } finally {
       setLinkingId(null);
+    }
+  };
+
+  const sendLink = async (user: AdminUser) => {
+    setError(null);
+    try {
+      await createLinkFor(user);
+    } catch (e) {
+      setError(e instanceof ApiRequestError ? e.detail : String(e));
+    }
+  };
+
+  const requestLink = (user: AdminUser, trigger: HTMLElement | null) => {
+    linkTrigger.current = trigger;
+    if (isFederated(user)) {
+      void sendLink(user);
+      return;
+    }
+    const activeLocalAdmins = (page?.items ?? []).filter(
+      (item) => !item.disabled_at && item.access_level === "admin" && !isFederated(item),
+    );
+    setLinkConfirmError(null);
+    setLinkConfirm({
+      user,
+      lastLocalAdmin:
+        !user.disabled_at &&
+        user.access_level === "admin" &&
+        activeLocalAdmins.length === 1 &&
+        activeLocalAdmins[0]?.id === user.id,
+    });
+  };
+
+  const confirmLink = async () => {
+    if (linkConfirm === null) return;
+    setLinkConfirmBusy(true);
+    setLinkConfirmError(null);
+    try {
+      await createLinkFor(linkConfirm.user);
+      setLinkConfirm(null);
+    } catch (e) {
+      setLinkConfirmError(e instanceof ApiRequestError ? e.detail : String(e));
+    } finally {
+      setLinkConfirmBusy(false);
     }
   };
 
@@ -271,7 +316,7 @@ export function UsersPage() {
                               type="button"
                               className="btn"
                               disabled={linkingId === user.id}
-                              onClick={(e) => void sendLink(user, e.currentTarget)}
+                              onClick={(e) => requestLink(user, e.currentTarget)}
                             >
                               {linkingId === user.id
                                 ? "Sending…"
@@ -361,6 +406,17 @@ export function UsersPage() {
           onClose={() => setLinkDialog(null)}
         />
       )}
+      {linkConfirm && (
+        <ConfirmDialog
+          label={`${linkConfirm.user.link_expires_at ? "Replace link" : "Send link"} for ${linkConfirm.user.username}`}
+          body={linkConfirmBody(linkConfirm)}
+          confirmText="Create link"
+          busy={linkConfirmBusy}
+          error={linkConfirmError}
+          onClose={() => setLinkConfirm(null)}
+          onConfirm={() => void confirmLink()}
+        />
+      )}
       {confirming && (
         <ConfirmDialog
           label={
@@ -410,6 +466,24 @@ function groupsText(groups: string[] | null | undefined): string {
   if (groups == null) return "unknown";
   if (groups.length === 0) return "none";
   return groups.join(", ");
+}
+
+function linkConfirmBody({ user, lastLocalAdmin }: { user: AdminUser; lastLocalAdmin: boolean }) {
+  return (
+    <div className="flex flex-col gap-2">
+      <p>
+        When this link is used, FlakeRadar converts <strong>{user.username}</strong> to a Federated
+        User. Their password, 2FA and recovery codes are removed, and their sessions and MCP
+        connections end.
+      </p>
+      {lastLocalAdmin && (
+        <p>
+          <strong>{user.username}</strong> is the last active local admin. The server refuses this
+          link when it is used. Make another local admin first.
+        </p>
+      )}
+    </div>
+  );
 }
 
 function confirmBody({ kind, user }: { kind: string; user: AdminUser }) {
