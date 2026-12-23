@@ -18,7 +18,6 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a real container or assertion failure is the test failing loudly"
 )]
 
@@ -45,7 +44,7 @@ struct Real {
 }
 
 impl Real {
-    async fn from_env() -> Option<Self> {
+    fn from_env() -> Option<Self> {
         let base = std::env::var(URL_ENV)
             .ok()?
             .trim_end_matches('/')
@@ -89,7 +88,7 @@ impl Real {
         answer
     }
 
-    fn tracker(&self, address: &str, token: &str) -> GitLabTracker {
+    fn tracker(address: &str, token: &str) -> GitLabTracker {
         let row = TrackerRow {
             id: 1,
             name: "GitLab".to_owned(),
@@ -147,15 +146,20 @@ async fn make_token(
             })),
         )
         .await;
-    token["token"]
-        .as_str()
+    token
+        .get("token")
+        .and_then(Value::as_str)
         .expect("a new access token is in the answer")
         .to_owned()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered end-to-end proof against a single real GitLab container"
+)]
 async fn a_real_gitlab_proves_every_adapter_contract() {
-    let Some(real) = Real::from_env().await else {
+    let Some(real) = Real::from_env() else {
         return;
     };
     let suffix = std::process::id().to_string();
@@ -365,9 +369,9 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
     )
     .await;
 
-    let dev = real.tracker(&real.base, &dev_token);
-    let guest = real.tracker(&real.base, &guest_token);
-    let reporter = real.tracker(&real.base, &reporter_token);
+    let dev = Real::tracker(&real.base, &dev_token);
+    let guest = Real::tracker(&real.base, &guest_token);
+    let reporter = Real::tracker(&real.base, &reporter_token);
     assert!(
         dev.check_connection()
             .await
@@ -375,7 +379,7 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
             .starts_with("Signed in as project_")
     );
     assert!(
-        real.tracker(&real.base, &group_token)
+        Real::tracker(&real.base, &group_token)
             .check_connection()
             .await
             .expect("a group token signs in")
@@ -383,21 +387,20 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
     );
     let suffix_base = format!("{}/api/v4", real.base);
     assert_eq!(
-        real.tracker(&suffix_base, &dev_token)
+        Real::tracker(&suffix_base, &dev_token)
             .check_connection()
             .await
             .expect("a stored /api/v4 suffix works"),
         dev.check_connection().await.expect("Still signed in")
     );
     assert!(
-        real.tracker(&real.base, &read_api_token)
+        Real::tracker(&real.base, &read_api_token)
             .check_connection()
             .await
             .is_ok(),
         "Test connection passes with read_api"
     );
-    let read_api_error = real
-        .tracker(&real.base, &read_api_token)
+    let read_api_error = Real::tracker(&real.base, &read_api_token)
         .create_issue(CreateIssue {
             destination: &destination,
             title: "scope check",
@@ -413,8 +416,7 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
         "{}",
         read_api_error.detail
     );
-    let read_repo_error = real
-        .tracker(&real.base, &read_repo_token)
+    let read_repo_error = Real::tracker(&real.base, &read_repo_token)
         .check_connection()
         .await
         .expect_err("read_repository is not enough to read /user");
@@ -424,8 +426,7 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
         "{}",
         read_repo_error.detail
     );
-    let expired_error = real
-        .tracker(&real.base, &expired_token)
+    let expired_error = Real::tracker(&real.base, &expired_token)
         .check_connection()
         .await
         .expect_err("an expired token is refused");
@@ -775,7 +776,7 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
         assert_eq!(found.url, one.url);
         assert_eq!(found.state, IssueState::Open);
     }
-    let suffix_tracker = real.tracker(&suffix_base, &dev_token);
+    let suffix_tracker = Real::tracker(&suffix_base, &dev_token);
     assert_eq!(
         suffix_tracker
             .find_issue(&destination, Some(&one.key), None)
@@ -875,7 +876,7 @@ async fn a_real_gitlab_proves_every_adapter_contract() {
         )
         .await;
     assert_eq!(status, 200, "the rate limit turns on");
-    let limited = real.tracker(&real.base, &limited_token);
+    let limited = Real::tracker(&real.base, &limited_token);
     let first = limited.check_connection().await;
     let second = limited.check_connection().await;
     let third = limited.check_connection().await;
