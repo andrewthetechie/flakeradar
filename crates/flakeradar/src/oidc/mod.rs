@@ -262,11 +262,13 @@ struct CachedProvider {
     metadata: CoreProviderMetadata,
     jwks: CoreJsonWebKeySet,
     iss_parameter_supported: bool,
+    generation: u64,
 }
 
 struct Cache {
     provider: Option<CachedProvider>,
     last_jwks_refresh: Option<DateTime<FixedOffset>>,
+    next_generation: u64,
 }
 
 /// The OIDC provider client for one configured provider.
@@ -381,6 +383,7 @@ impl OidcClient {
             cache: Mutex::new(Cache {
                 provider: None,
                 last_jwks_refresh: None,
+                next_generation: 0,
             }),
         })
     }
@@ -599,10 +602,12 @@ impl OidcClient {
             .get("authorization_response_iss_parameter_supported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        cache.next_generation += 1;
         let provider = CachedProvider {
             metadata,
             jwks,
             iss_parameter_supported,
+            generation: cache.next_generation,
         };
         cache.provider = Some(provider.clone());
         Ok(provider)
@@ -614,6 +619,11 @@ impl OidcClient {
         now: DateTime<FixedOffset>,
     ) -> Result<CachedProvider, ProviderError> {
         let mut cache = self.cache.lock().await;
+        if let Some(cached) = &cache.provider
+            && cached.generation > current.generation
+        {
+            return Ok(cached.clone());
+        }
         if cache
             .last_jwks_refresh
             .is_some_and(|at| now - at < chrono::Duration::seconds(JWKS_REFRESH_SECONDS))
@@ -623,11 +633,13 @@ impl OidcClient {
         cache.last_jwks_refresh = Some(now);
         let jwks_url = current.metadata.jwks_uri().as_str().to_owned();
         let jwks = self.fetch_jwks(&jwks_url).await?;
+        cache.next_generation += 1;
         let metadata = current.metadata.clone().set_jwks(jwks.clone());
         let refreshed = CachedProvider {
             metadata,
             jwks,
             iss_parameter_supported: current.iss_parameter_supported,
+            generation: cache.next_generation,
         };
         cache.provider = Some(refreshed.clone());
         Ok(refreshed)
@@ -969,5 +981,55 @@ mod tests {
             .expect_err("a chunked transport body over the limit is refused");
         assert!(matches!(error, HttpError::TooLarge), "{error:?}");
         server.abort();
+    }
+    #[tokio::test]
+    async fn a_login_that_waits_for_a_key_refresh_uses_the_newer_cached_keys() {
+        use super::{CachedProvider, OidcClient};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        use openidconnect::core::{CoreJsonWebKeySet, CoreProviderMetadata};
+        use serde_json::json;
+        let metadata: CoreProviderMetadata = serde_json::from_value(json!({
+            "issuer": "https://id.example.com",
+            "authorization_endpoint": "https://id.example.com/authorize",
+            "token_endpoint": "https://id.example.com/token",
+            "jwks_uri": "https://id.example.com/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("the metadata parses");
+        let jwks = CoreJsonWebKeySet::new(Vec::new());
+        let current = CachedProvider {
+            metadata: metadata.clone().set_jwks(jwks.clone()),
+            jwks: jwks.clone(),
+            iss_parameter_supported: false,
+            generation: 1,
+        };
+        let cached = CachedProvider {
+            metadata: metadata.set_jwks(jwks.clone()),
+            jwks,
+            iss_parameter_supported: false,
+            generation: 2,
+        };
+        let settings = OidcSettings {
+            issuer: "https://id.example.com".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = OidcClient::new(settings, &PublicUrl::parse("https://flake.example.com"))
+            .expect("the client builds");
+        client.cache.lock().await.provider = Some(cached);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00")
+            .expect("a fixed instant");
+        let answer = client
+            .refresh_jwks(&current, now)
+            .await
+            .expect("the waiting login reads the newer cached keys");
+        assert_eq!(answer.generation, 2);
     }
 }
