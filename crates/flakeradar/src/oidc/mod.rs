@@ -273,6 +273,7 @@ struct Cache {
 pub struct OidcClient {
     settings: OidcSettings,
     redirect_uri: String,
+    allow_http_loopback: bool,
     client: reqwest::Client,
     transport: HttpTransport,
     cache: Mutex<Cache>,
@@ -286,7 +287,19 @@ impl std::fmt::Debug for OidcClient {
     }
 }
 
-fn provider_url_is_secure(text: &str) -> bool {
+fn host_is_loopback(url: &Url) -> bool {
+    url.host().is_some_and(|host| match host {
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+    })
+}
+
+fn is_http_loopback(url: &Url) -> bool {
+    url.scheme() == "http" && host_is_loopback(url)
+}
+
+fn provider_url_is_secure(text: &str, allow_http_loopback: bool) -> bool {
     let Ok(url) = Url::parse(text) else {
         return false;
     };
@@ -295,13 +308,34 @@ fn provider_url_is_secure(text: &str) -> bool {
     }
     match url.scheme() {
         "https" => true,
-        "http" => url.host().is_some_and(|host| match host {
-            url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
-            url::Host::Ipv4(address) => address.is_loopback(),
-            url::Host::Ipv6(address) => address.is_loopback(),
-        }),
+        "http" => allow_http_loopback && host_is_loopback(&url),
         _ => false,
     }
+}
+
+fn metadata_endpoints_are_secure(
+    metadata: &CoreProviderMetadata,
+    allow_http_loopback: bool,
+) -> Result<(), ProviderError> {
+    if !provider_url_is_secure(
+        metadata.authorization_endpoint().as_str(),
+        allow_http_loopback,
+    ) {
+        return Err(ProviderError::Metadata);
+    }
+    let token_endpoint = metadata.token_endpoint().ok_or(ProviderError::Metadata)?;
+    if !provider_url_is_secure(token_endpoint.as_str(), allow_http_loopback) {
+        return Err(ProviderError::Metadata);
+    }
+    if let Some(userinfo) = metadata.userinfo_endpoint()
+        && !provider_url_is_secure(userinfo.as_str(), allow_http_loopback)
+    {
+        return Err(ProviderError::Metadata);
+    }
+    if !provider_url_is_secure(metadata.jwks_uri().as_str(), allow_http_loopback) {
+        return Err(ProviderError::Metadata);
+    }
+    Ok(())
 }
 
 fn http_error(error: &reqwest::Error) -> ProviderError {
@@ -321,9 +355,11 @@ impl OidcClient {
     /// URL cannot be used, and [`ProviderError::Url`] when the HTTP client
     /// cannot be built.
     pub fn new(settings: OidcSettings, public_url: &PublicUrl) -> Result<Self, ProviderError> {
-        if !provider_url_is_secure(&settings.issuer) || public_url.issuer().is_none() {
+        if !provider_url_is_secure(&settings.issuer, true) || public_url.issuer().is_none() {
             return Err(ProviderError::Config);
         }
+        let allow_http_loopback =
+            Url::parse(&settings.issuer).is_ok_and(|url| is_http_loopback(&url));
         let origin = public_url.origin().ok_or(ProviderError::Config)?;
         let redirect_uri = format!("{origin}/api/auth/oidc/callback");
         let client = reqwest::Client::builder()
@@ -339,6 +375,7 @@ impl OidcClient {
         Ok(Self {
             settings,
             redirect_uri,
+            allow_http_loopback,
             client,
             transport,
             cache: Mutex::new(Cache {
@@ -555,21 +592,7 @@ impl OidcClient {
         if metadata.issuer().as_str() != self.settings.issuer {
             return Err(ProviderError::Metadata);
         }
-        if !provider_url_is_secure(metadata.authorization_endpoint().as_str()) {
-            return Err(ProviderError::Metadata);
-        }
-        let token_endpoint = metadata.token_endpoint().ok_or(ProviderError::Metadata)?;
-        if !provider_url_is_secure(token_endpoint.as_str()) {
-            return Err(ProviderError::Metadata);
-        }
-        if let Some(userinfo) = metadata.userinfo_endpoint()
-            && !provider_url_is_secure(userinfo.as_str())
-        {
-            return Err(ProviderError::Metadata);
-        }
-        if !provider_url_is_secure(metadata.jwks_uri().as_str()) {
-            return Err(ProviderError::Metadata);
-        }
+        metadata_endpoints_are_secure(&metadata, self.allow_http_loopback)?;
         let jwks = self.fetch_jwks(metadata.jwks_uri().as_str()).await?;
         let metadata = metadata.set_jwks(jwks.clone());
         let iss_parameter_supported = value
@@ -634,7 +657,7 @@ impl OidcClient {
         bearer: Option<&str>,
         limit: usize,
     ) -> Result<BoundedResponse, ProviderError> {
-        if !provider_url_is_secure(url) {
+        if !provider_url_is_secure(url, self.allow_http_loopback) {
             return Err(ProviderError::Metadata);
         }
         let mut builder = self.client.get(url);
@@ -710,24 +733,59 @@ fn claim_groups(claims: &Value, name: &str) -> Groups {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthorizationStart, BoundedResponse, CallbackInput, ExpectedLogin, claim_groups,
-        provider_url_is_secure,
+        AuthorizationStart, BoundedResponse, CallbackInput, ExpectedLogin, ProviderError,
+        claim_groups, metadata_endpoints_are_secure, provider_url_is_secure,
     };
     use flakeradar_core::federated::Groups;
     use serde_json::json;
 
     #[test]
     fn provider_urls_require_https_except_loopback() {
-        assert!(provider_url_is_secure("https://id.example.com/realms/main"));
-        assert!(provider_url_is_secure("http://localhost:8080/realms/main"));
-        assert!(provider_url_is_secure("http://127.0.0.1:8080"));
-        assert!(provider_url_is_secure("http://[::1]:8080"));
-        assert!(!provider_url_is_secure("http://id.example.com"));
-        assert!(!provider_url_is_secure("https://user:pass@id.example.com"));
-        assert!(!provider_url_is_secure("https://:pass@id.example.com"));
-        assert!(!provider_url_is_secure("not a url"));
-        assert!(!provider_url_is_secure("file:///etc/passwd"));
-        assert!(!provider_url_is_secure("ftp://id.example.com"));
+        assert!(provider_url_is_secure(
+            "https://id.example.com/realms/main",
+            false
+        ));
+        assert!(provider_url_is_secure(
+            "http://localhost:8080/realms/main",
+            true
+        ));
+        assert!(provider_url_is_secure("http://127.0.0.1:8080", true));
+        assert!(provider_url_is_secure("http://[::1]:8080", true));
+        assert!(!provider_url_is_secure("http://localhost:8080", false));
+        assert!(!provider_url_is_secure("http://127.0.0.1:8080", false));
+        assert!(!provider_url_is_secure("http://id.example.com", true));
+        assert!(!provider_url_is_secure("http://id.example.com", false));
+        assert!(!provider_url_is_secure(
+            "https://user:pass@id.example.com",
+            true
+        ));
+        assert!(!provider_url_is_secure(
+            "https://:pass@id.example.com",
+            true
+        ));
+        assert!(!provider_url_is_secure("not a url", true));
+        assert!(!provider_url_is_secure("file:///etc/passwd", true));
+        assert!(!provider_url_is_secure("ftp://id.example.com", true));
+    }
+
+    #[test]
+    fn an_https_issuer_refuses_loopback_http_metadata_endpoints() {
+        use openidconnect::core::CoreProviderMetadata;
+        use serde_json::json;
+        let metadata: CoreProviderMetadata = serde_json::from_value(json!({
+            "issuer": "https://id.example.com",
+            "authorization_endpoint": "https://id.example.com/authorize",
+            "token_endpoint": "http://127.0.0.1:8080/token",
+            "jwks_uri": "https://id.example.com/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("the metadata parses");
+        let error = metadata_endpoints_are_secure(&metadata, false)
+            .expect_err("loopback HTTP is refused for an HTTPS issuer");
+        assert!(matches!(error, ProviderError::Metadata), "{error:?}");
+        assert!(metadata_endpoints_are_secure(&metadata, true).is_ok());
     }
 
     #[test]
@@ -840,6 +898,11 @@ mod tests {
             )
             .await
             .expect_err("an insecure URL is refused");
+        assert!(matches!(error, ProviderError::Metadata), "{error:?}");
+        let error = client
+            .get("http://127.0.0.1:1/jwks", None, 1024)
+            .await
+            .expect_err("loopback HTTP is refused for an HTTPS issuer");
         assert!(matches!(error, ProviderError::Metadata), "{error:?}");
     }
 
