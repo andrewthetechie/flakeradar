@@ -13,7 +13,8 @@ use crate::trackers::{
     TrackerError, TrackerLimits,
 };
 use flakeradar_core::dto::MAX_ISSUE_NUMBER;
-use flakeradar_core::helpers::{issue_url, job_url};
+use flakeradar_core::helpers::{issue_display_key, job_url, tracker_issue_url};
+use flakeradar_core::text::strip_wire_whitespace;
 use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::trackers::TrackerRow;
 use url::Url;
@@ -234,7 +235,10 @@ fn found_issue(
     declined_label: &str,
 ) -> FoundIssue {
     let number = answer.issue_number();
-    let key = number.map_or_else(|| issue.key.clone(), |number| number.to_string());
+    let key = number.map_or_else(
+        || issue.key.clone(),
+        |number| issue_display_key(TrackerKind::Forgejo, &number.to_string()),
+    );
     let issue_id = number.map_or_else(|| issue.issue_id.clone(), |number| number.to_string());
     let html_url = answer
         .json_object()
@@ -390,6 +394,110 @@ impl ForgejoTracker {
     }
 }
 
+/// Parses a Forgejo issue key such as `12` or `#12`.
+fn parse_key(key: &str) -> Result<i32, TrackerError> {
+    let text = strip_wire_whitespace(key);
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    let number = digits.parse::<i32>().ok().filter(|number| *number > 0);
+    number.ok_or_else(|| TrackerError {
+        verdict: Verdict::NotFound,
+        retry_after: None,
+        detail: "the issue key is not a Forgejo issue number".to_owned(),
+        remaining: None,
+        status: None,
+        unstamped: false,
+    })
+}
+
+/// Parses a Forgejo issue URL on `web_base` in `destination`.
+fn parse_url(url: &str, destination: &str, web_base: &str) -> Result<i32, TrackerError> {
+    let invalid = || TrackerError {
+        verdict: Verdict::NotFound,
+        retry_after: None,
+        detail: format!(
+            "url must be an issue in {destination}: the issue must be on the Repo's Tracker"
+        ),
+        remaining: None,
+        status: None,
+        unstamped: false,
+    };
+    let raw = job_url(url);
+    if raw.is_empty() {
+        return Err(invalid());
+    }
+    let parsed = Url::parse(&raw).map_err(|_error| invalid())?;
+    let base = Url::parse(web_base).map_err(|_error| invalid())?;
+    if parsed.origin() != base.origin() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(invalid());
+    }
+    let base_path = base.path().trim_end_matches('/');
+    let path = parsed.path();
+    let relative = if base_path.is_empty() {
+        path
+    } else {
+        let rest = path.strip_prefix(base_path).ok_or_else(invalid)?;
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return Err(invalid());
+        }
+        rest
+    };
+    let parts: Vec<&str> = relative
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let number = parts
+        .last()
+        .and_then(|part| part.parse::<i32>().ok())
+        .filter(|number| *number > 0 && i64::from(*number) <= MAX_ISSUE_NUMBER)
+        .ok_or_else(invalid)?;
+    if parts.len() < 4 || parts.get(parts.len() - 2).copied() != Some("issues") {
+        return Err(invalid());
+    }
+    let found_destination = parts
+        .len()
+        .checked_sub(2)
+        .and_then(|len| parts.get(..len))
+        .map(|parts| parts.join("/"))
+        .ok_or_else(invalid)?;
+    if !found_destination.eq_ignore_ascii_case(destination) {
+        return Err(invalid());
+    }
+    Ok(number)
+}
+
+/// The number a key and URL pair names, when they agree.
+fn requested_number(
+    destination: &str,
+    key: Option<&str>,
+    url: Option<&str>,
+    web_base: &str,
+) -> Result<i32, TrackerError> {
+    let from_key = key.map(parse_key).transpose()?;
+    let from_url = url
+        .map(|raw| parse_url(raw, destination, web_base))
+        .transpose()?;
+    match (from_key, from_url) {
+        (Some(key), Some(url)) if key != url => Err(TrackerError {
+            verdict: Verdict::NotFound,
+            retry_after: None,
+            detail: "the key and url name different Forgejo issues".to_owned(),
+            remaining: None,
+            status: None,
+            unstamped: false,
+        }),
+        (Some(number), _) | (_, Some(number)) => Ok(number),
+        (None, None) => Err(TrackerError {
+            verdict: Verdict::NotFound,
+            retry_after: None,
+            detail: "a key or a url is required".to_owned(),
+            remaining: None,
+            status: None,
+            unstamped: false,
+        }),
+    }
+}
+
 impl Tracker for ForgejoTracker {
     fn name(&self) -> &str {
         &self.row.name
@@ -469,12 +577,16 @@ impl Tracker for ForgejoTracker {
                 .map(|raw| answer.scrubbed(raw))
                 .and_then(|raw| web_url_under_base(&raw, &self.web_base))
                 .unwrap_or_else(|| {
-                    issue_url(&self.web_base, req.destination, Some(i64::from(number)))
-                        .unwrap_or_default()
+                    tracker_issue_url(
+                        TrackerKind::Forgejo,
+                        &self.web_base,
+                        req.destination,
+                        &number.to_string(),
+                    )
                 });
             Ok(CreatedIssue {
                 issue_id: number.to_string(),
-                key: number.to_string(),
+                key: issue_display_key(TrackerKind::Forgejo, &number.to_string()),
                 url,
             })
         })
@@ -661,6 +773,68 @@ impl Tracker for ForgejoTracker {
                 }
             }
             Ok(outcomes)
+        })
+    }
+
+    fn find_issue<'a>(
+        &'a self,
+        destination: &'a str,
+        key: Option<&'a str>,
+        url: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<FoundIssue, TrackerError>> {
+        Box::pin(async move {
+            let number = requested_number(destination, key, url, &self.web_base)?;
+            let encoded = destination_path(destination)?;
+            let answer = self
+                .api
+                .get_issue(&encoded, number)
+                .await
+                .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "Redirected to another origin without the credential. Set the \
+                             address to the final URL."
+                        .to_owned(),
+                    remaining: None,
+                    status: Some(answer.status()),
+                    unstamped: false,
+                });
+            }
+            if answer.classify(Success::Ok) != Verdict::Accepted {
+                return Err(failure(&answer, Success::Ok));
+            }
+            if answer.is_pull_request() {
+                return Err(TrackerError {
+                    verdict: Verdict::NotFound,
+                    retry_after: None,
+                    detail: "the issue is a Forgejo pull request, not an issue".to_owned(),
+                    remaining: None,
+                    status: Some(answer.status()),
+                    unstamped: false,
+                });
+            }
+            let issue_id = number.to_string();
+            let issue_ref = IssueRef {
+                tracker_id: self.row.id,
+                destination: destination.to_owned(),
+                issue_id: issue_id.clone(),
+                key: issue_display_key(TrackerKind::Forgejo, &issue_id),
+                url: tracker_issue_url(
+                    TrackerKind::Forgejo,
+                    &self.web_base,
+                    destination,
+                    &issue_id,
+                ),
+            };
+            Ok(found_issue(
+                &issue_ref,
+                &answer,
+                destination,
+                &self.web_base,
+                &self.row.declined_label,
+            ))
         })
     }
 }

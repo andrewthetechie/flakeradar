@@ -228,7 +228,7 @@ async fn a_real_forgejo_issue_lifecycle_moves_through_every_state() {
         .await
         .expect("the issue creates");
     assert_eq!(created.issue_id, "1");
-    assert_eq!(created.key, "1");
+    assert_eq!(created.key, "#1");
     assert_eq!(created.url, format!("{}/{destination}/issues/1", real.base));
 
     let labels = admin_call(
@@ -299,7 +299,7 @@ async fn a_real_forgejo_issue_lifecycle_moves_through_every_state() {
     assert!(
         matches!(
             states.first(),
-            Some(IssueOutcome::Open(found)) if found.key == "1" && found.destination == destination
+            Some(IssueOutcome::Open(found)) if found.key == "#1" && found.destination == destination
         ),
         "{states:?}"
     );
@@ -801,6 +801,12 @@ async fn a_real_forgejo_address_with_a_path_works_for_every_call() {
         matches!(states.first(), Some(IssueOutcome::Open(_))),
         "{states:?}"
     );
+    let url = format!("{proxied_base}/{destination}/issues/1");
+    let found = tracker
+        .find_issue(&destination, None, Some(&url))
+        .await
+        .expect("the issue is found by URL under the subpath");
+    assert_eq!(found.url, url);
 }
 
 #[tokio::test]
@@ -1353,6 +1359,15 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         ),
         "{states:?}"
     );
+    let error = tracker_at(&cross.uri(), TOKEN)
+        .find_issue("acme/app", Some("#12"), None)
+        .await
+        .expect_err("a cross-origin redirect refuses the link check");
+    assert!(
+        error.detail.contains("Redirected to another origin"),
+        "{}",
+        error.detail
+    );
 
     // A followed redirect that ends 404 is moved unreadable.
     let gone_redirect = MockServer::start().await;
@@ -1573,4 +1588,100 @@ async fn stub_an_address_ending_in_api_v1_uses_its_web_base_once() {
     )
     .expect("the api builds");
     assert_eq!(api.base_url(), format!("{}/forge/api/v1", server.uri()));
+}
+
+#[tokio::test]
+async fn a_real_forgejo_finds_an_issue_by_key_or_url_and_refuses_pull_requests() {
+    let Some(real) = real_forgejo().await else {
+        return;
+    };
+    let destination = create_repo(&real, "find").await;
+    let tracker = tracker_at(&real.base, &real.token);
+    let created = tracker
+        .create_issue(CreateIssue {
+            destination: &destination,
+            title: "find me",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the issue creates");
+    let found = tracker
+        .find_issue(&destination, Some("#1"), None)
+        .await
+        .expect("the issue is found by key");
+    assert_eq!(found.issue_id, "1");
+    assert_eq!(found.key, "#1");
+    assert_eq!(found.url, created.url);
+    assert_eq!(found.state, IssueState::Open);
+    assert_eq!(found.close_reason, CloseReason::NoReason);
+    let found_url = format!("{}/{destination}/issues/1", real.base);
+    let found = tracker
+        .find_issue(&destination, None, Some(&found_url))
+        .await
+        .expect("the issue is found by URL");
+    assert_eq!(found.issue_id, "1");
+    let found = tracker
+        .find_issue(&destination, Some("1"), Some(&found_url))
+        .await
+        .expect("a matching key and URL are accepted");
+    assert_eq!(found.key, "#1");
+    for (key, url) in [
+        (Some("#2"), Some(found_url.as_str())),
+        (Some("not-a-key"), None),
+        (None, None),
+        (None, Some("https://elsewhere.example/x/y/issues/1")),
+        (None, Some("http://127.0.0.1:1/other/repo/issues/1")),
+        (None, Some(&format!("{found_url}?x=1"))),
+    ] {
+        let error = tracker
+            .find_issue(&destination, key, url)
+            .await
+            .expect_err("the bad key or URL is refused");
+        assert_eq!(error.verdict, Verdict::NotFound, "{key:?} {url:?}");
+    }
+
+    let missing = tracker
+        .find_issue(&destination, Some("#999"), None)
+        .await
+        .expect_err("a missing issue is refused");
+    assert_eq!(missing.verdict, Verdict::NotFound);
+
+    admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/repos/{destination}/branches"),
+        Some(json!({"new_branch_name": "feature", "old_branch_name": "main"})),
+    )
+    .await;
+    admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/repos/{destination}/contents/feature.txt"),
+        Some(json!({
+            "content": "aGVsbG8=",
+            "message": "add file",
+            "branch": "feature"
+        })),
+    )
+    .await;
+    let pr = admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/repos/{destination}/pulls"),
+        Some(json!({
+            "title": "PR one",
+            "body": "pr body",
+            "head": "feature",
+            "base": "main"
+        })),
+    )
+    .await;
+    let number = pr["number"].as_i64().expect("a pull request number");
+    let error = tracker
+        .find_issue(&destination, Some(&format!("#{number}")), None)
+        .await
+        .expect_err("a pull request is not an issue");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    assert!(error.detail.contains("pull request"), "{}", error.detail);
 }

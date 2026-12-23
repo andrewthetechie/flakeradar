@@ -16,6 +16,7 @@ use flakeradar::settings::Settings;
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::registry::{self, LoadedTracker};
 use flakeradar::trackers::{self, BatchReport};
+use flakeradar_core::helpers::issue_display_key;
 use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::clock::SharedClock;
@@ -311,6 +312,11 @@ impl Stub {
     }
 }
 
+/// The display key one seeded link would have stored for `kind`.
+fn seed_key(kind: Kind, id: &str) -> String {
+    issue_display_key(kind.tracker_kind(), id)
+}
+
 /// The clock every shared scenario runs with.
 fn clock() -> SharedClock {
     Arc::new(FixedClock::new(FIXTURE_INSTANT.fixed_offset()))
@@ -581,7 +587,11 @@ async fn filing_a_flaky_test_stores_the_link_for_every_kind() {
         let link = stored_link(&db, EntityKind::Test, test)
             .await
             .expect("the link stores");
-        assert_eq!(link.key, "7", "{kind:?}");
+        assert_eq!(
+            link.key,
+            issue_display_key(kind.tracker_kind(), "7"),
+            "{kind:?}"
+        );
         assert_eq!(link.url, url, "{kind:?}");
         assert_eq!(link.destination, "acme/app", "{kind:?}");
         assert_eq!(link.state, "open", "{kind:?}");
@@ -630,7 +640,11 @@ async fn filing_a_flaky_job_stores_the_link_for_every_kind() {
         let link = stored_link(&db, EntityKind::Job, job)
             .await
             .expect("the link stores");
-        assert_eq!(link.key, "8", "{kind:?}");
+        assert_eq!(
+            link.key,
+            issue_display_key(kind.tracker_kind(), "8"),
+            "{kind:?}"
+        );
     }
 }
 
@@ -650,7 +664,7 @@ async fn a_fixed_note_comments_and_closes_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &format!("{}/acme/app/issues/12", stub.address()),
             },
         )
@@ -698,7 +712,7 @@ async fn a_recently_closed_issue_is_reopened_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &format!("{}/acme/app/issues/12", stub.address()),
             },
         )
@@ -733,7 +747,11 @@ async fn a_recently_closed_issue_is_reopened_for_every_kind() {
             .await
             .expect("the link stays");
         assert_eq!(link.state, "open", "{kind:?}");
-        assert_eq!(link.key, "12", "{kind:?}");
+        assert_eq!(
+            link.key,
+            issue_display_key(kind.tracker_kind(), "12"),
+            "{kind:?}"
+        );
     }
 }
 
@@ -754,7 +772,7 @@ async fn a_completed_close_rearms_the_link_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -791,7 +809,7 @@ async fn a_declined_issue_is_kept_and_reopening_it_marks_the_link_open_for_every
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -848,7 +866,7 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -884,7 +902,7 @@ async fn a_missing_issue_clears_the_link_when_the_destination_is_readable() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -929,7 +947,7 @@ async fn a_missing_issue_keeps_the_link_when_the_destination_is_unreadable() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -972,7 +990,7 @@ async fn a_lost_credential_keeps_the_link_on_sync_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -1033,7 +1051,7 @@ async fn a_rate_limit_stops_sync_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
@@ -1091,7 +1109,7 @@ async fn an_outage_stops_filing_and_sync_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &seed_key(kind, "12"),
                 url: &url,
             },
         )
