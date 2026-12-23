@@ -44,7 +44,7 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
    docker compose stop flakeradar
    ```
 
-2. Mandatory backup. Run this after the server stops and before 0.5 starts. The command writes the dump to a file on the host:
+2. Mandatory backup. Do not recreate the old `db` container before this step. The Compose file of 0.3.0 and 0.4.0 cannot start PostgreSQL 19 on the old volume. Run this after the server stops and before 0.5 starts. The command writes the dump to a file on the host:
 
    ```bash
    mkdir -p ~/flakeradar-backup

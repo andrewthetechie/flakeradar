@@ -205,8 +205,11 @@ fi
 
 ready() {
   # /api/health/ready is open. Its body says {"database":true,...} when the
-  # pool answers and the processor holds its lock.
-  curl -sS --max-time 2 "$base_url/api/health/ready" 2>/dev/null | grep -q '"database"[[:space:]]*:[[:space:]]*true'
+  # pool answers and the processor holds its lock. The body is read whole before
+  # the match: with pipefail, `grep -q` can end the pipe while curl still writes.
+  local body
+  body="$(curl -sS --max-time 2 "$base_url/api/health/ready" 2>/dev/null)" || return 1
+  grep -q '"database"[[:space:]]*:[[:space:]]*true' <<<"$body"
 }
 
 if [ -n "$binary" ] && ! ready; then

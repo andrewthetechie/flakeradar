@@ -36,7 +36,7 @@ fi
 # GITHUB_WORKFLOW_REF = owner/repo/.github/workflows/ci.yml@refs/heads/main,
 # exactly as the CI snippet does.
 PIPELINE="${GITHUB_WORKFLOW_REF:-}"
-PIPELINE="${PIPELINE#${GITHUB_REPOSITORY:-}/}"
+PIPELINE="${PIPELINE#"${GITHUB_REPOSITORY:-}"/}"
 PIPELINE="${PIPELINE%@*}"
 
 FR_PROJECT="${FR_PROJECT:-default}"

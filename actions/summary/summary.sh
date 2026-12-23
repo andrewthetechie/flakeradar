@@ -177,6 +177,7 @@ done
 # or it has proven flakes (it passed and failed on one commit SHA). Everything
 # else is a new failure the change may have caused. This mirrors the "Proven
 # flakes" column, so the headline count and the table never disagree.
+# shellcheck disable=SC2016 # A jq program: jq reads $job, the shell must not.
 JQ_ROWS='def this_job: ($job == "" or .ci_job_id == $job);
          def rows: [ .failures[] | select(this_job) ];
          def known_flaky: (.status == "passed") or .tier == "flaky" or .broken == true or .confirmed_flake_count > 0;'
