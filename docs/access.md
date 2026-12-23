@@ -159,11 +159,13 @@ To create a federated User, create the User without a password on `/admin/users`
 
 The page reads the secret from the fragment and clears it from the address bar. A browser does not send the fragment to the server. So the secret does not appear in server or proxy access logs, the `Referer` header or the provider URL. The browser history of the first visit can still hold it.
 
+Whoever uses the link can become that User. Cancel the link when you are not sure who has it.
+
 An unused link also ends at these changes:
 
 - An admin or the CLI sets a password.
 - The User changes the password.
-- An admin disables the User.
+- An admin disables or enables the User.
 - An admin resets 2FA, or the User turns 2FA on or off.
 - An admin changes the User's Access level or Scope.
 
