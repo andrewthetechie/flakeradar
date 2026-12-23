@@ -36,6 +36,11 @@ use crate::routes::login::{
 pub(crate) const BINDING_COOKIE: &str = "flakeradar_oidc";
 /// How long the browser-binding cookie and login request live, in seconds.
 const BINDING_MAX_AGE: i64 = 600;
+/// The longest return page the provider login stores.
+///
+/// A stored return page is echoed in a `Location` header, and 2048 bytes covers
+/// every UI route with its query. Longer values answer `/`.
+const RETURN_TARGET_MAX_BYTES: usize = 2048;
 
 /// The open provider-login routes.
 pub fn router() -> Router<AppState> {
@@ -243,6 +248,8 @@ pub(crate) struct CallbackQuery {
     state: Option<String>,
     #[serde(default)]
     iss: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 fn provider_error_code(error: &ProviderError) -> &'static str {
@@ -283,7 +290,7 @@ async fn audit_refusal(state: &AppState, client: &Client, reason: &str) {
 ///
 /// Answers a database failure; provider and account refusals redirect to the
 /// login page with a `provider_error` code.
-#[utoipa::path(get, path = "/api/auth/oidc/callback", tag = "auth", params(("code" = Option<String>, Query, description = "The authorization code"), ("state" = Option<String>, Query, description = "The one-time state"), ("iss" = Option<String>, Query, description = "The issuer parameter when the provider sends it")), responses((status = 303, description = "Redirects to the return page or /login?provider_error=<code>"), (status = 429, description = "Too many attempts")),
+#[utoipa::path(get, path = "/api/auth/oidc/callback", tag = "auth", params(("code" = Option<String>, Query, description = "The authorization code"), ("state" = Option<String>, Query, description = "The one-time state"), ("iss" = Option<String>, Query, description = "The issuer parameter when the provider sends it"), ("error" = Option<String>, Query, description = "The provider's error code when it refuses the login")), responses((status = 303, description = "Redirects to the return page or /login?provider_error=<code>"), (status = 429, description = "Too many attempts")),
     security(())
 )]
 pub(crate) async fn callback(
@@ -305,6 +312,10 @@ pub(crate) async fn callback(
     let Some(provider) = state.oidc().cloned() else {
         return Ok(login_error(&state, "provider_disabled"));
     };
+    if query.error.is_some() {
+        audit_refusal(&state, &client, "provider_refused").await;
+        return Ok(login_error(&state, "provider_refused"));
+    }
     let (Some(code), Some(state_value)) = (query.code.as_deref(), query.state.as_deref()) else {
         audit_refusal(&state, &client, "invalid_request").await;
         return Ok(login_error(&state, "invalid_request"));
@@ -368,7 +379,11 @@ pub(crate) async fn callback(
 /// Never panics; an unparseable origin or target answers `"/"`.
 #[must_use]
 pub(crate) fn safe_return_target(raw: &str, origin: &str) -> String {
-    if raw.is_empty() || raw.contains('\\') || raw.chars().any(char::is_control) {
+    if raw.is_empty()
+        || raw.len() > RETURN_TARGET_MAX_BYTES
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+    {
         return "/".to_owned();
     }
     let Ok(base) = Url::parse(origin) else {
@@ -388,6 +403,9 @@ pub(crate) fn safe_return_target(raw: &str, origin: &str) -> String {
     if let Some(fragment) = url.fragment() {
         out.push('#');
         out.push_str(fragment);
+    }
+    if out.starts_with("//") {
+        return "/".to_owned();
     }
     out
 }
@@ -417,6 +435,16 @@ mod tests {
         assert_eq!(safe_return_target("/\t/evil.example", ORIGIN), "/");
         assert_eq!(safe_return_target("/\n/evil.example", ORIGIN), "/");
         assert_eq!(safe_return_target("/\r/evil.example", ORIGIN), "/");
+        for dotted in [
+            "/..//evil.example",
+            "/.%2e//evil.example",
+            "/%2e%2e//evil.example",
+            "/a/..//evil.example/x",
+        ] {
+            assert_eq!(safe_return_target(dotted, ORIGIN), "/", "{dotted}");
+        }
+        let long = format!("/{}?q={}", "a".repeat(2000), "b".repeat(2000));
+        assert_eq!(safe_return_target(&long, ORIGIN), "/");
     }
 
     #[test]

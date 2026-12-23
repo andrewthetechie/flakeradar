@@ -481,27 +481,76 @@ async fn a_link_login_sets_the_session_returns_to_the_page_and_spends_the_link()
 #[tokio::test]
 async fn a_return_page_on_another_site_is_never_followed() {
     let provider = MockProvider::start().await;
-    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
-    let user = pending_user(&db, "ada", clock.now()).await;
-    add_link(&db, user, "link-secret", clock.now()).await;
-    let started = start(
+    for (index, target) in [
+        "https://evil.example/steal",
+        "/..//evil.example",
+        "/.%2e//evil.example",
+        "/%2e%2e//evil.example",
+        "/a/..//evil.example/x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+        let name = format!("ada{index}");
+        let secret = format!("link-secret-{index}");
+        let user = pending_user(&db, &name, clock.now()).await;
+        add_link(&db, user, &secret, clock.now()).await;
+        let started = start(
+            &app,
+            &provider,
+            ORIGIN,
+            json!({"next": target, "link": secret}),
+            None,
+        )
+        .await;
+        let reply = callback(
+            &app,
+            Some(&provider),
+            &started.state,
+            Some(&started.code),
+            Some(&started.binding),
+            None,
+        )
+        .await;
+        assert_eq!(
+            reply.header("location").as_deref(),
+            Some("/"),
+            "{target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_provider_error_redirects_with_provider_refused_and_is_audited() {
+    let provider = MockProvider::start().await;
+    let (db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let reply = call(
         &app,
-        &provider,
-        ORIGIN,
-        json!({"next": "https://evil.example/steal", "link": "link-secret"}),
+        Method::GET,
+        "/api/auth/oidc/callback?error=access_denied&state=whatever",
+        &[("host", "localhost:8000")],
         None,
     )
     .await;
-    let reply = callback(
-        &app,
-        Some(&provider),
-        &started.state,
-        Some(&started.code),
-        Some(&started.binding),
-        None,
-    )
-    .await;
-    assert_eq!(reply.header("location").as_deref(), Some("/"));
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        reply.header("location").as_deref(),
+        Some("/login?provider_error=provider_refused")
+    );
+    let audit = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+              WHERE action = 'login' AND outcome = 'failed' \
+                AND detail ->> 'reason' = 'provider_refused'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(audit.try_get::<i64>("", "total").expect("total"), 1);
 }
 
 #[tokio::test]
@@ -1086,4 +1135,165 @@ async fn creating_a_link_is_refused_when_provider_login_is_off() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn a_federated_session_ends_at_the_provider_login_age_and_only_provider_login_opens_it() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let root = local_user(&db, "root", clock.now()).await;
+    assert!(root > 0);
+
+    // A federated User has no password, so password login opens no session.
+    let password_attempt = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        &post_headers(ORIGIN),
+        Some(json!({"username": "ada", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(password_attempt.status, StatusCode::UNAUTHORIZED);
+
+    let root_login = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        &post_headers(ORIGIN),
+        Some(json!({"username": "root", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(root_login.status, StatusCode::OK, "{}", root_login.text());
+    let root_cookie = cookie_pair(
+        &set_cookies(&root_login)
+            .into_iter()
+            .find(|value| value.starts_with("flakeradar_session="))
+            .expect("the local session cookie"),
+    );
+
+    // The provider callback is the only way this User gets a session.
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/account", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let reply = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
+    let federated_cookie = cookie_pair(
+        &set_cookies(&reply)
+            .into_iter()
+            .find(|value| value.starts_with("flakeradar_session="))
+            .expect("the federated session cookie"),
+    );
+    let state = call(
+        &app,
+        Method::GET,
+        "/api/auth/state",
+        &[("cookie", federated_cookie.as_str())],
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(state["user"]["username"], json!("ada"));
+    assert_eq!(state["user"]["login_method"], json!("federated"));
+    assert_eq!(
+        state["provider"]["button_label"],
+        json!("Sign in with your organization")
+    );
+
+    // After the provider-login age the federated session ends; the local one stays.
+    clock.advance(Duration::hours(25));
+    let expired = call(
+        &app,
+        Method::GET,
+        "/api/auth/state",
+        &[("cookie", federated_cookie.as_str())],
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(expired["user"], Value::Null);
+    let local = call(
+        &app,
+        Method::GET,
+        "/api/auth/state",
+        &[("cookie", root_cookie.as_str())],
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(local["user"]["username"], json!("root"));
+    assert_eq!(local["user"]["login_method"], json!("local"));
+}
+
+#[tokio::test]
+async fn an_admin_sees_the_no_local_admin_banner_until_a_local_admin_exists() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let federated = db_auth::create_federated_user(
+        db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "fed-admin".to_owned(),
+            access_level: AccessLevel::Admin,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        clock.now(),
+    )
+    .await
+    .expect("a federated admin");
+    let (_id, secret) = db_auth::create_session(db.connection(), federated.id, clock.now(), None, None)
+        .await
+        .expect("a session");
+    let cookie = format!("flakeradar_session={secret}");
+    let state = call(
+        &app,
+        Method::GET,
+        "/api/auth/state",
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await
+    .json();
+    let warnings = state["warnings"].as_array().expect("admin warnings");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("no_local_admin")),
+        "{warnings:?}"
+    );
+
+    let _local = admin_cookie(&db, "local-root", clock.now()).await;
+    let state = call(
+        &app,
+        Method::GET,
+        "/api/auth/state",
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await
+    .json();
+    let warnings = state["warnings"].as_array().expect("admin warnings");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning["code"] != json!("no_local_admin")),
+        "{warnings:?}"
+    );
 }

@@ -4357,6 +4357,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The provider's error code when it refuses the login",
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
