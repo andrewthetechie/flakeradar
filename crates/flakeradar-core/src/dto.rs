@@ -17,6 +17,7 @@
 mod answers;
 mod refusal;
 mod request;
+mod trackers;
 mod wire;
 
 #[doc(inline)]
@@ -37,6 +38,11 @@ pub use request::{
     ATTEMPT_MAX, AcknowledgeIn, COMMIT_SHA_MAX, IssueLinkIn, JOB_NAME_MAX, JobResultIn,
     MAX_ISSUE_NUMBER, NAME_MAX, PATH_MAX, PIPELINE_MAX, PROJECT_MAX, PROVIDER_MAX,
     PipelineReportIn, QuarantineIn, URL_MAX, pipeline_body,
+};
+#[doc(inline)]
+pub use trackers::{
+    RepoAssignmentIn, RepoAssignmentListOut, RepoAssignmentOut, TrackerCreateIn,
+    TrackerCredentialIn, TrackerListOut, TrackerOut, TrackerPatchIn, TrackerTestOut,
 };
 #[doc(inline)]
 pub use wire::{lax_bool, lax_int, optional_timestamp, timestamp};

@@ -1,0 +1,678 @@
+//! Admin Tracker routes: validation, credentials, health, Audit and deletion.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when a fixture or an answer does not behave"
+)]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::{Method, StatusCode};
+use flakeradar::app::{AppState, build_app};
+use flakeradar_core::auth::AccessLevel;
+use flakeradar_core::model::EntityKind;
+use flakeradar_db::trackers;
+use flakeradar_test_support::{
+    FIXTURE_INSTANT, TEST_KEY, TestDb, make_project, make_test_case, request_with_headers, send,
+    settings, sign_in, stamp, stamp_link,
+};
+use sea_orm::ConnectionTrait as _;
+use sea_orm::{DbBackend, EntityTrait as _, Statement};
+use serde_json::{Value as Json, json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+struct AdminApp {
+    app: Router,
+    cookie: String,
+}
+
+fn app_with(db: &TestDb, values: &[(&str, &str)]) -> AdminApp {
+    let router = build_app(
+        AppState::new(db.connection().clone(), Arc::new(settings(values))).expect("app state"),
+    );
+    let caller = sign_in(db, AccessLevel::Admin, None);
+    AdminApp {
+        app: router,
+        cookie: caller.cookie,
+    }
+}
+
+fn app(db: &TestDb) -> AdminApp {
+    app_with(db, &[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)])
+}
+
+async fn send_json(
+    app: &AdminApp,
+    method: Method,
+    uri: &str,
+    body: Option<Json>,
+) -> flakeradar_test_support::Reply {
+    let headers = [
+        ("cookie", app.cookie.as_str()),
+        ("origin", "http://localhost:5173"),
+        ("host", "localhost:5173"),
+    ];
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            axum::body::Body::from(value.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    send(&app.app, builder.body(body).expect("request")).await
+}
+
+async fn create_tracker(app: &AdminApp, body: Json) -> Json {
+    let reply = send_json(app, Method::POST, "/api/admin/trackers", Some(body)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    reply.json()
+}
+
+async fn audit_actions(db: &TestDb) -> Vec<String> {
+    let rows = db
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT action, detail::text AS detail FROM audit_events ORDER BY id".to_owned(),
+        ))
+        .await
+        .expect("the audit rows read");
+    rows.into_iter()
+        .map(|row| {
+            let action: String = row.try_get("", "action").expect("an action");
+            let detail: Option<String> = row.try_get("", "detail").expect("a detail");
+            if let Some(detail) = detail {
+                assert!(!detail.contains("ghs_secret"), "{detail}");
+                assert!(!detail.contains("credential_key_id"), "{detail}");
+                assert!(!detail.contains("credential_nonce"), "{detail}");
+                assert!(!detail.contains("credential_ciphertext"), "{detail}");
+            }
+            action
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+
+    let empty = send_json(&app, Method::GET, "/api/admin/trackers", None).await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.json(), json!({"items": [], "total": 0}));
+
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com/",
+            "issue_label": "flakeradar",
+            "declined_label": "wontfix",
+            "credential": "ghs_secret_token"
+        }),
+    )
+    .await;
+    let id = created["id"].as_i64().expect("an id") as i32;
+    assert_eq!(created["name"], json!("Docs"));
+    assert_eq!(created["address"], json!("https://github.com"));
+    assert_eq!(created["has_credential"], json!(true));
+    assert_eq!(created["link_count"], json!(0));
+    assert!(!created.to_string().contains("ghs_secret_token"));
+
+    let duplicate = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/trackers",
+        Some(json!({"name": "Docs", "kind": "github", "address": "https://github.com"})),
+    )
+    .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+
+    for (body, needle) in [
+        (
+            json!({"name": "", "kind": "github", "address": "https://github.com"}),
+            "name",
+        ),
+        (
+            json!({"name": "Bad", "kind": "gitlab", "address": "https://github.com"}),
+            "kind",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "ftp://example.com"}),
+            "address",
+        ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": ""}),
+            "credential",
+        ),
+    ] {
+        let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(reply.text().contains(needle), "{}", reply.text());
+    }
+
+    let list = send_json(&app, Method::GET, "/api/admin/trackers", None).await;
+    assert_eq!(list.json()["total"], json!(1));
+    assert_eq!(list.json()["items"][0]["has_credential"], json!(true));
+
+    let fetched = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.json()["name"], json!("Docs"));
+    let missing = send_json(&app, Method::GET, "/api/admin/trackers/99999", None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"name": "Renamed", "issue_label": "flaky"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(patched.json()["name"], json!("Renamed"));
+    assert_eq!(patched.json()["issue_label"], json!("flaky"));
+    assert_eq!(patched.json()["has_credential"], json!(true));
+
+    let path_changed = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": "https://example.test/github"})),
+    )
+    .await;
+    assert_eq!(
+        path_changed.status,
+        StatusCode::OK,
+        "{}",
+        path_changed.text()
+    );
+    assert_eq!(path_changed.json()["has_credential"], json!(false));
+
+    let credential = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_secret_token_two"})),
+    )
+    .await;
+    assert_eq!(credential.status, StatusCode::OK, "{}", credential.text());
+    assert_eq!(credential.json()["has_credential"], json!(true));
+    assert!(!credential.text().contains("ghs_secret_token_two"));
+    let sealed = trackers::tracker_credential(db.connection(), id)
+        .await
+        .expect("the credential reads")
+        .expect("a sealed credential");
+    let keys = settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]).totp_keys;
+    let opened =
+        flakeradar::trackers::credential::open(&keys, id, &sealed).expect("the credential opens");
+    assert_eq!(opened.expose(), "ghs_secret_token_two");
+
+    let disabled = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/disable"),
+        None,
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(disabled.json()["enabled"], json!(false));
+    let enabled = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/enable"),
+        None,
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.json()["enabled"], json!(true));
+
+    let deleted = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let gone = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    let actions = audit_actions(&db).await;
+    for action in [
+        "tracker.create",
+        "tracker.update",
+        "tracker.credential",
+        "tracker.disable",
+        "tracker.enable",
+        "tracker.delete",
+    ] {
+        assert!(actions.iter().any(|found| found == action), "{actions:?}");
+    }
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| action.as_str() == "tracker.update")
+            .count(),
+        2,
+        "one update per PATCH"
+    );
+}
+
+#[tokio::test]
+async fn a_credential_needs_the_encryption_key() {
+    let db = TestDb::new().await.expect("a test database");
+    let no_key = app_with(&db, &[]);
+    let created = send_json(
+        &no_key,
+        Method::POST,
+        "/api/admin/trackers",
+        Some(json!({
+            "name": "NoKey",
+            "kind": "github",
+            "address": "https://github.com",
+            "credential": "ghs_secret_token"
+        })),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CONFLICT);
+    assert!(
+        created.text().contains("FLAKERADAR_ENCRYPTION_KEY"),
+        "{}",
+        created.text()
+    );
+
+    let tracker = create_tracker(
+        &no_key,
+        json!({"name": "Plain", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = tracker["id"].as_i64().expect("an id") as i32;
+    assert_eq!(tracker["has_credential"], json!(false));
+    let refused = send_json(
+        &no_key,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_secret_token"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert!(
+        refused.text().contains("FLAKERADAR_ENCRYPTION_KEY"),
+        "{}",
+        refused.text()
+    );
+}
+
+#[tokio::test]
+async fn changing_the_address_with_live_links_needs_confirm_and_keeps_the_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com",
+            "credential": "ghs_secret_token"
+        }),
+    )
+    .await;
+    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let project = make_project().repo("acme/app").create(&db).await;
+    let test = make_test_case(&project).create(&db).await;
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test.id,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(id),
+            destination: Some("acme/app".to_owned()),
+            issue_id: "12".to_owned(),
+            key: "12".to_owned(),
+            url: "https://github.com/acme/app/issues/12".to_owned(),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the link stores");
+
+    let refused = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": "https://forge.example"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+    assert!(
+        refused.text().contains("1 live links"),
+        "{}",
+        refused.text()
+    );
+
+    let confirmed = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}?confirm=true"),
+        Some(json!({"address": "https://forge.example"})),
+    )
+    .await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.text());
+    assert_eq!(confirmed.json()["address"], json!("https://forge.example"));
+    assert_eq!(confirmed.json()["has_credential"], json!(false));
+    assert_eq!(confirmed.json()["link_count"], json!(1));
+    let link = flakeradar_test_support::link_of(&db, EntityKind::Test, test.id).await;
+    assert_eq!(link.number, Some(12));
+}
+
+#[tokio::test]
+async fn a_test_route_writes_health_and_never_an_audit_entry() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(include_str!("fixtures/github/get_authenticated_user.json")),
+        )
+        .mount(&server)
+        .await;
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": server.uri(),
+            "credential": "ghs_secret_token"
+        }),
+    )
+    .await;
+    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let tested = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(tested.status, StatusCode::OK, "{}", tested.text());
+    assert_eq!(
+        tested.json(),
+        json!({"ok": true, "detail": "Signed in as octocat"})
+    );
+    assert!(
+        !audit_actions(&db)
+            .await
+            .iter()
+            .any(|action| action.starts_with("tracker.test")),
+        "the Test route writes no Audit entry"
+    );
+    let row = trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(row.last_success_at.is_some());
+    assert!(row.last_error.is_none());
+
+    let failed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"message": "Bad credentials"})),
+        )
+        .mount(&failed_server)
+        .await;
+    send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": failed_server.uri()})),
+    )
+    .await;
+    let restored = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_secret_token"})),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text());
+    let failed = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::OK);
+    assert_eq!(failed.json()["ok"], json!(false));
+    assert!(failed.text().contains("401"), "{}", failed.text());
+    let row = trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(row.last_error.is_some());
+    assert!(row.last_error_at.is_some());
+
+    let plain = create_tracker(
+        &app,
+        json!({"name": "Plain", "kind": "github", "address": failed_server.uri()}),
+    )
+    .await;
+    let plain_id = plain["id"].as_i64().expect("an id") as i32;
+    let no_credential = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{plain_id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(no_credential.status, StatusCode::CONFLICT);
+
+    let other_app = app_with(
+        &db,
+        &[(
+            "FLAKERADAR_ENCRYPTION_KEY",
+            "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=",
+        )],
+    );
+    let unreadable = send_json(
+        &other_app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        unreadable.status,
+        StatusCode::CONFLICT,
+        "{}",
+        unreadable.text()
+    );
+    assert!(
+        unreadable.text().contains("cannot be decrypted"),
+        "{}",
+        unreadable.text()
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_tracker_with_links_needs_confirm_and_clears_closes_and_assignments() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = tracker["id"].as_i64().expect("an id") as i32;
+    let project = make_project().repo("acme/app").create(&db).await;
+    let live = make_test_case(&project).name("live").create(&db).await;
+    let closed = make_test_case(&project).name("closed").create(&db).await;
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &trackers::RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the assignment stores");
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: live.id,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(id),
+            destination: Some("acme/app".to_owned()),
+            issue_id: "12".to_owned(),
+            key: "12".to_owned(),
+            url: "https://github.com/acme/app/issues/12".to_owned(),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the link stores");
+    stamp_link(
+        &db,
+        EntityKind::Test,
+        closed.id,
+        stamp().last_closed(9, FIXTURE_INSTANT.fixed_offset()),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET tracker_id = {id} WHERE test_case_id = {}",
+            closed.id
+        ))
+        .await
+        .expect("the close moves to the Tracker");
+
+    let refused = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    let text = refused.text();
+    assert!(
+        text.contains("1 live links") && text.contains("1 assigned Repos"),
+        "{text}"
+    );
+
+    let deleted = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{id}?confirm=true"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let rows = db
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT 1 FROM issue_links".to_owned(),
+        ))
+        .await
+        .expect("links read");
+    assert!(rows.is_empty(), "links and remembered closes cascade");
+    let repo = flakeradar_db::entities::repos::Entity::find()
+        .one(db.connection())
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(repo.tracker_id, None);
+    assert!(!repo.use_default_tracker);
+
+    // A Tracker with only a remembered close deletes without confirm.
+    let other = create_tracker(
+        &app,
+        json!({"name": "Other", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let other_id = other["id"].as_i64().expect("an id") as i32;
+    let closed2 = make_test_case(&project).name("closed2").create(&db).await;
+    stamp_link(
+        &db,
+        EntityKind::Test,
+        closed2.id,
+        stamp().last_closed(8, FIXTURE_INSTANT.fixed_offset()),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET tracker_id = {other_id} WHERE test_case_id = {}",
+            closed2.id
+        ))
+        .await
+        .expect("the close moves");
+    let deleted = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{other_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+}
+
+#[tokio::test]
+async fn only_an_admin_session_reaches_the_tracker_routes_and_denials_are_audited() {
+    let db = TestDb::new().await.expect("a test database");
+    let router = build_app(
+        AppState::new(
+            db.connection().clone(),
+            Arc::new(settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)])),
+        )
+        .expect("app state"),
+    );
+    let anonymous = request_with_headers(&router, Method::GET, "/api/admin/trackers", &[]).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let writer = sign_in(&db, AccessLevel::Write, None);
+    let forbidden = request_with_headers(
+        &router,
+        Method::GET,
+        "/api/admin/trackers",
+        &[("x-api-key", &writer.token)],
+    )
+    .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let actions = audit_actions(&db).await;
+    assert!(
+        actions.iter().any(|action| action == "tracker.read"),
+        "a denial is audited: {actions:?}"
+    );
+}

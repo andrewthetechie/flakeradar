@@ -132,6 +132,8 @@ pub struct TrackerCounts {
     pub live_links: i64,
     /// Repos that name this Tracker explicitly.
     pub assigned_repos: i64,
+    /// Whether a sealed credential is stored.
+    pub has_credential: bool,
 }
 
 /// One Tracker without its credential.
@@ -324,7 +326,8 @@ pub async fn list_trackers_with_counts(
         last_error_at AS tracker_last_error_at, last_error AS tracker_last_error, \
         (SELECT count(*) FROM issue_links il \
           WHERE il.tracker_id = trackers.id AND il.state <> 'closed') AS live_links, \
-        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos \
+        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos, \
+        credential_key_id IS NOT NULL AS has_credential \
         FROM trackers ORDER BY id";
     let mut found = Vec::new();
     for row in rows(db, sql, Vec::new()).await? {
@@ -334,6 +337,7 @@ pub async fn list_trackers_with_counts(
         let counts = TrackerCounts {
             live_links: get(&row, "live_links")?,
             assigned_repos: get(&row, "assigned_repos")?,
+            has_credential: get(&row, "has_credential")?,
         };
         found.push((tracker, counts));
     }
@@ -569,12 +573,10 @@ pub async fn update_tracker(
         ],
     ))
     .await?;
-    Ok(tracker_row(db, id)
-        .await?
-        .map(|row| TrackerUpdate {
-            row,
-            credential_cleared: clear,
-        }))
+    Ok(tracker_row(db, id).await?.map(|row| TrackerUpdate {
+        row,
+        credential_cleared: clear,
+    }))
 }
 
 /// Replaces a Tracker's sealed credential in place, keeping its id and links.
@@ -637,7 +639,8 @@ pub async fn tracker_counts(
     let sql = "SELECT \
         (SELECT count(*) FROM issue_links il \
           WHERE il.tracker_id = trackers.id AND il.state <> 'closed') AS live_links, \
-        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos \
+        (SELECT count(*) FROM repos r WHERE r.tracker_id = trackers.id) AS assigned_repos, \
+        credential_key_id IS NOT NULL AS has_credential \
         FROM trackers WHERE id = $1";
     let Some(row) = one(db, sql.to_owned(), vec![Value::from(id)]).await? else {
         return Ok(None);
@@ -645,6 +648,7 @@ pub async fn tracker_counts(
     Ok(Some(TrackerCounts {
         assigned_repos: get(&row, "assigned_repos")?,
         live_links: get(&row, "live_links")?,
+        has_credential: get(&row, "has_credential")?,
     }))
 }
 
