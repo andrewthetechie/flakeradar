@@ -1489,46 +1489,71 @@ async fn empty_rules_allow_an_unknown_groups_admin_to_sign_in() {
 
 #[tokio::test]
 async fn two_first_logins_of_one_identity_answer_identity_in_use() {
+    let db = TestDb::new().await.expect("a test database");
     let now = FIXTURE_INSTANT.fixed_offset();
-    let mut saw_in_use = false;
-    for _ in 0..10 {
-        let db = TestDb::new().await.expect("a test database");
-        seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
-        for _ in 0..5 {
-            let connection = db.connection().clone();
-            let _ =
-                tokio::spawn(async move { connection.execute_unprepared("SELECT 1").await }).await;
-        }
-        let first_identity = identity("sub-a", Some("alice"), known(&["team"]));
-        let second_identity = identity("sub-a", Some("alice"), known(&["team"]));
-        let (first, second) = tokio::join!(
-            federated::sign_in(db.connection(), &first_identity, None, facts(), now),
-            federated::sign_in(db.connection(), &second_identity, None, facts(), now),
-        );
-        let first = first.expect("no database error");
-        let second = second.expect("no database error");
-        for outcome in [&first, &second] {
-            assert!(
+    seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+
+    // Both logins must have read "identity unknown" before either tries to
+    // insert a User. The uncommitted row holds the username_key both want, so
+    // both logins wait on that insert until this transaction rolls back.
+    let blocker = db.connection().begin().await.expect("a transaction");
+    blocker
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, \
+              created_at, created_by_name) \
+             VALUES ('alice', 'alice', NULL, 'read', true, now(), 'test')",
+        )
+        .await
+        .expect("the blocker holds the username_key both logins want");
+
+    let first_identity = identity("sub-a", Some("alice"), known(&["team"]));
+    let second_identity = identity("sub-a", Some("alice"), known(&["team"]));
+    let first_connection = db.connection().clone();
+    let first = tokio::spawn(async move {
+        federated::sign_in(&first_connection, &first_identity, None, facts(), now).await
+    });
+    let second_connection = db.connection().clone();
+    let second = tokio::spawn(async move {
+        federated::sign_in(&second_connection, &second_identity, None, facts(), now).await
+    });
+    wait_for_lock_wait_count(&db, "username_key", 2).await;
+    blocker.rollback().await.expect("the blocker releases");
+
+    let first = first
+        .await
+        .expect("the first login task finishes")
+        .expect("no database error");
+    let second = second
+        .await
+        .expect("the second login task finishes")
+        .expect("no database error");
+    assert_eq!(
+        [&first, &second]
+            .into_iter()
+            .filter(|outcome| matches!(outcome, SignInOutcome::SignedIn { .. }))
+            .count(),
+        1,
+        "one login wins: {first:?} {second:?}"
+    );
+    assert_eq!(
+        [&first, &second]
+            .into_iter()
+            .filter(|outcome| {
                 matches!(
                     outcome,
-                    SignInOutcome::SignedIn { .. }
-                        | SignInOutcome::Refused(SignInRefusal::IdentityInUse)
-                ),
-                "{outcome:?}"
-            );
-            saw_in_use |= *outcome == SignInOutcome::Refused(SignInRefusal::IdentityInUse);
-        }
-        assert!(
-            matches!(first, SignInOutcome::SignedIn { .. })
-                || matches!(second, SignInOutcome::SignedIn { .. })
-        );
-        assert_eq!(
-            count(&db, "users WHERE username_key LIKE 'alice%'").await,
-            1,
-            "the rolled-back savepoint leaves no orphan User"
-        );
-    }
-    assert!(saw_in_use, "one lockstep login met the identity constraint");
+                    SignInOutcome::Refused(SignInRefusal::IdentityInUse)
+                )
+            })
+            .count(),
+        1,
+        "the other login meets the identity constraint: {first:?} {second:?}"
+    );
+    assert_eq!(
+        count(&db, "users WHERE username_key LIKE 'alice%'").await,
+        1,
+        "the rolled-back savepoint leaves no orphan User"
+    );
 }
 
 #[tokio::test]
