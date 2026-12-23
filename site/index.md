@@ -45,6 +45,7 @@ docs/configuration
 docs/access
 docs/access-reference
 docs/github-issues
+docs/forgejo-issues
 docs/notifications
 docs/monitoring
 docs/upgrading-to-0.5
