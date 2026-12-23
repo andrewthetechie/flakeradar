@@ -102,7 +102,7 @@ pub struct MockProviderConfig {
     pub token_endpoint: Option<String>,
     /// Override the discovery document's JWKS URL.
     pub jwks_uri: Option<String>,
-    /// Override the discovery document's UserInfo endpoint.
+    /// Override the discovery document's `UserInfo` endpoint.
     pub userinfo_endpoint: Option<String>,
     /// The token endpoint auth methods the metadata advertises.
     pub token_auth_methods: Option<Vec<String>>,
@@ -116,9 +116,9 @@ pub struct MockProviderConfig {
     pub jwks_status: Option<u16>,
     /// Whether the JWKS endpoint returns invalid JSON.
     pub jwks_bad_json: bool,
-    /// A fixed status for the UserInfo endpoint.
+    /// A fixed status for the `UserInfo` endpoint.
     pub userinfo_status: Option<u16>,
-    /// Whether UserInfo returns invalid JSON.
+    /// Whether `UserInfo` returns invalid JSON.
     pub userinfo_bad_json: bool,
     /// Which test keys the JWKS serves, by index.
     pub jwks_keys: Vec<usize>,
@@ -198,6 +198,12 @@ fn redirect() -> Response {
         .into_response()
 }
 
+fn set_field(document: &mut Value, key: &str, value: Value) {
+    let _ = document.as_object_mut().map(|object| {
+        let _ = object.insert(key.to_owned(), value);
+    });
+}
+
 async fn discovery(State(state): State<Shared>) -> Response {
     let (base, config, redirect_discovery) = {
         let mut runtime = lock(&state);
@@ -245,17 +251,25 @@ async fn discovery(State(state): State<Shared>) -> Response {
         "authorization_response_iss_parameter_supported": config.iss_parameter_supported,
     });
     if let Some(methods) = config.token_auth_methods {
-        document["token_endpoint_auth_methods_supported"] = json!(methods);
+        set_field(
+            &mut document,
+            "token_endpoint_auth_methods_supported",
+            json!(methods),
+        );
     }
     if config.metadata_padding_bytes > 0 {
-        document["padding"] = Value::String("x".repeat(config.metadata_padding_bytes));
+        set_field(
+            &mut document,
+            "padding",
+            Value::String("x".repeat(config.metadata_padding_bytes)),
+        );
     }
     if config.userinfo {
         let endpoint = config
             .userinfo_endpoint
             .clone()
             .unwrap_or_else(|| format!("{base}/userinfo"));
-        document["userinfo_endpoint"] = Value::String(endpoint);
+        set_field(&mut document, "userinfo_endpoint", Value::String(endpoint));
     }
     Json(document).into_response()
 }
@@ -361,19 +375,30 @@ async fn token(State(state): State<Shared>, _headers: HeaderMap, body: Bytes) ->
         "nonce": nonce,
     });
     if let Some(azp) = &config.azp {
-        claims["azp"] = Value::String(azp.clone());
+        set_field(&mut claims, "azp", Value::String(azp.clone()));
     }
     if config.username_in_id_token
         && let Some(username) = &config.username
     {
-        claims[config.username_claim_name.as_str()] = Value::String(username.clone());
+        set_field(
+            &mut claims,
+            &config.username_claim_name,
+            Value::String(username.clone()),
+        );
     }
     if config.groups_in_id_token {
         if config.groups_claim_names {
-            claims["_claim_names"] = json!({ config.groups_claim_name.clone(): "src1" });
+            set_field(
+                &mut claims,
+                "_claim_names",
+                json!({ config.groups_claim_name.clone(): "src1" }),
+            );
         } else if let Some(groups) = &config.groups {
-            claims[config.groups_claim_name.as_str()] =
-                Value::Array(groups.iter().cloned().map(Value::String).collect());
+            set_field(
+                &mut claims,
+                &config.groups_claim_name,
+                Value::Array(groups.iter().cloned().map(Value::String).collect()),
+            );
         }
     }
     let token = {
@@ -386,10 +411,14 @@ async fn token(State(state): State<Shared>, _headers: HeaderMap, body: Bytes) ->
         "expires_in": 3600,
     });
     if config.include_id_token {
-        response["id_token"] = Value::String(token);
+        set_field(&mut response, "id_token", Value::String(token));
     }
     if config.token_padding_bytes > 0 {
-        response["padding"] = Value::String("x".repeat(config.token_padding_bytes));
+        set_field(
+            &mut response,
+            "padding",
+            Value::String("x".repeat(config.token_padding_bytes)),
+        );
     }
     Json(response).into_response()
 }
@@ -406,7 +435,7 @@ fn sign_token(runtime: &Runtime, config: &MockProviderConfig, claims: &Value) ->
     });
     let mut header = json!({"alg": alg, "typ": "JWT"});
     if let Some(kid) = kid {
-        header["kid"] = kid;
+        set_field(&mut header, "kid", kid);
     }
     let header_text = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
     let payload_text = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
@@ -475,15 +504,22 @@ async fn userinfo(State(state): State<Shared>) -> Response {
         .clone()
         .or_else(|| config.username.clone())
     {
-        document[config.username_claim_name.as_str()] = Value::String(username);
+        set_field(
+            &mut document,
+            &config.username_claim_name,
+            Value::String(username),
+        );
     }
     if let Some(groups) = config
         .userinfo_groups
         .clone()
         .or_else(|| config.groups.clone())
     {
-        document[config.groups_claim_name.as_str()] =
-            Value::Array(groups.into_iter().map(Value::String).collect());
+        set_field(
+            &mut document,
+            &config.groups_claim_name,
+            Value::Array(groups.into_iter().map(Value::String).collect()),
+        );
     }
     Json(document).into_response()
 }
