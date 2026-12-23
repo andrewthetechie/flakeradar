@@ -6,6 +6,7 @@ pub mod bodies;
 pub mod credential;
 pub mod filing;
 pub mod github;
+pub mod gitlab;
 pub mod hook;
 pub mod http;
 pub mod links;

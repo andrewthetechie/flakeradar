@@ -12,6 +12,7 @@ use crate::totp_key::TotpKeys;
 use crate::trackers::Tracker;
 use crate::trackers::credential::open;
 use crate::trackers::github::GithubTracker;
+use crate::trackers::gitlab::GitLabTracker;
 use crate::trackers::http::Http;
 
 /// Why a Tracker has no client.
@@ -82,6 +83,29 @@ pub fn build(
                         TrackerState::NoCredential
                     } else {
                         match GithubTracker::new(row.clone(), token_secret, http.clone()) {
+                            Ok(client) => {
+                                return LoadedTracker {
+                                    tracker: row,
+                                    client: Some(Arc::new(client)),
+                                    state: TrackerState::Ready,
+                                };
+                            }
+                            Err(_) => TrackerState::UnreadableCredential,
+                        }
+                    }
+                }
+                None => TrackerState::UnreadableCredential,
+            },
+        },
+        flakeradar_core::tracker::TrackerKind::GitLab => match credential {
+            None => TrackerState::NoCredential,
+            Some(sealed) => match open(keys, row.id, &sealed) {
+                Some(token) => {
+                    let token_secret = token.to_secret();
+                    if token_secret.expose().is_empty() {
+                        TrackerState::NoCredential
+                    } else {
+                        match GitLabTracker::new(row.clone(), token_secret, http.clone()) {
                             Ok(client) => {
                                 return LoadedTracker {
                                     tracker: row,
