@@ -146,6 +146,27 @@ pub(super) async fn mount_issue_moved_unreadable(
         server,
         "GET",
         &issue_path(destination, issue_id),
+        ResponseTemplate::new(301).insert_header("location", issue_path("other/app", issue_id)),
+    )
+    .await;
+    mount(
+        server,
+        "GET",
+        &issue_path("other/app", issue_id),
+        ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
+    )
+    .await;
+}
+
+pub(super) async fn mount_issue_cross_origin_redirect(
+    server: &MockServer,
+    destination: &str,
+    issue_id: &str,
+) {
+    mount(
+        server,
+        "GET",
+        &issue_path(destination, issue_id),
         ResponseTemplate::new(302)
             .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
     )

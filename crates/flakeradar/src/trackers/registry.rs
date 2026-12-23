@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::DbError;
 use flakeradar_db::trackers::{self, SealedCredential, TrackerRow};
 use sea_orm::ConnectionTrait;
@@ -60,6 +61,9 @@ impl LoadedTracker {
     }
 }
 
+/// Builds one Tracker client from its row, token and shared HTTP policy.
+type BuildTracker = fn(TrackerRow, Secret, Http) -> anyhow::Result<Arc<dyn Tracker>>;
+
 /// Builds one loaded Tracker from its row and credential.
 #[must_use]
 pub fn build(
@@ -75,53 +79,27 @@ pub fn build(
             state: TrackerState::Disabled,
         };
     }
-    let state = match row.kind {
-        flakeradar_core::tracker::TrackerKind::GitHub => {
-            match build_client(&row, credential, keys, |row, token| {
-                GithubTracker::new(row, token, http.clone())
-                    .map(|client| Arc::new(client) as Arc<dyn Tracker>)
-            }) {
-                Ok(client) => {
-                    return LoadedTracker {
-                        tracker: row,
-                        client: Some(client),
-                        state: TrackerState::Ready,
-                    };
-                }
-                Err(state) => state,
-            }
+    let make: BuildTracker = match row.kind {
+        TrackerKind::GitHub => github_client,
+        TrackerKind::GitLab => gitlab_client,
+        TrackerKind::Forgejo => forgejo_client,
+        TrackerKind::Plugin => {
+            return LoadedTracker {
+                tracker: row,
+                client: None,
+                state: TrackerState::UnsupportedKind,
+            };
         }
-        flakeradar_core::tracker::TrackerKind::GitLab => {
-            match build_client(&row, credential, keys, |row, token| {
-                GitLabTracker::new(row, token, http.clone())
-                    .map(|client| Arc::new(client) as Arc<dyn Tracker>)
-            }) {
-                Ok(client) => {
-                    return LoadedTracker {
-                        tracker: row,
-                        client: Some(client),
-                        state: TrackerState::Ready,
-                    };
-                }
-                Err(state) => state,
-            }
+    };
+    let state = match build_client(&row, credential, keys, http, make) {
+        Ok(client) => {
+            return LoadedTracker {
+                tracker: row,
+                client: Some(client),
+                state: TrackerState::Ready,
+            };
         }
-        flakeradar_core::tracker::TrackerKind::Forgejo => {
-            match build_client(&row, credential, keys, |row, token| {
-                ForgejoTracker::new(row, token, http.clone())
-                    .map(|client| Arc::new(client) as Arc<dyn Tracker>)
-            }) {
-                Ok(client) => {
-                    return LoadedTracker {
-                        tracker: row,
-                        client: Some(client),
-                        state: TrackerState::Ready,
-                    };
-                }
-                Err(state) => state,
-            }
-        }
-        flakeradar_core::tracker::TrackerKind::Plugin => TrackerState::UnsupportedKind,
+        Err(state) => state,
     };
     LoadedTracker {
         tracker: row,
@@ -130,12 +108,28 @@ pub fn build(
     }
 }
 
+/// Builds one GitHub Tracker client.
+fn github_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Arc<dyn Tracker>> {
+    GithubTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
+}
+
+/// Builds one GitLab Tracker client.
+fn gitlab_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Arc<dyn Tracker>> {
+    GitLabTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
+}
+
+/// Builds one Forgejo Tracker client.
+fn forgejo_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Arc<dyn Tracker>> {
+    ForgejoTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
+}
+
 /// Opens one stored credential and builds its client with `make`.
 fn build_client(
     row: &TrackerRow,
     credential: Option<SealedCredential>,
     keys: &TotpKeys,
-    make: impl FnOnce(TrackerRow, Secret) -> anyhow::Result<Arc<dyn Tracker>>,
+    http: &Http,
+    make: fn(TrackerRow, Secret, Http) -> anyhow::Result<Arc<dyn Tracker>>,
 ) -> Result<Arc<dyn Tracker>, TrackerState> {
     let Some(sealed) = credential else {
         return Err(TrackerState::NoCredential);
@@ -147,7 +141,7 @@ fn build_client(
     if token.expose().is_empty() {
         return Err(TrackerState::NoCredential);
     }
-    make(row.clone(), token).map_err(|_error| TrackerState::UnreadableCredential)
+    make(row.clone(), token, http.clone()).map_err(|_error| TrackerState::UnreadableCredential)
 }
 
 /// Loads every Tracker and builds the ready clients once.

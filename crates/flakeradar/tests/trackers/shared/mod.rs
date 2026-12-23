@@ -220,6 +220,24 @@ impl Stub {
         }
     }
 
+    /// Mounts an issue read that redirects to another origin without the credential.
+    pub(super) async fn mount_issue_cross_origin_redirect(
+        &self,
+        destination: &str,
+        issue_id: &str,
+    ) {
+        match self.kind {
+            Kind::GitHub => {
+                github::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
+                    .await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
+                    .await;
+            }
+        }
+    }
+
     /// Mounts a missing issue answer.
     pub(super) async fn mount_issue_missing(&self, destination: &str, issue_id: &str) {
         match self.kind {
@@ -908,7 +926,54 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         assert_eq!(link.state, "moved", "{kind:?}");
         let filed = file(&db, EntityKind::Test, &[test]).await;
         assert!(filed.linked.is_empty(), "{kind:?}");
-        assert_eq!(stub.requests().await.len(), 1, "{kind:?}: no new request");
+        assert_eq!(stub.requests().await.len(), 2, "{kind:?}: no new request");
+    }
+}
+
+/// A cross-origin redirect on an issue read keeps the link and reports an error.
+#[tokio::test]
+async fn a_cross_origin_issue_redirect_keeps_the_link_and_reports_an_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        let tracker_id = stub.default_tracker(&db).await;
+        let test = flaky_test(&db).await;
+        let url = format!("{}/acme/app/issues/12", stub.address());
+        seed_link(
+            &db,
+            tracker_id,
+            EntityKind::Test,
+            test,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: &seed_key(kind, "12"),
+                url: &url,
+            },
+        )
+        .await;
+        stub.mount_issue_cross_origin_redirect("acme/app", "12")
+            .await;
+
+        sync(&db).await;
+
+        let link = stored_link(&db, EntityKind::Test, test)
+            .await
+            .expect("the link stays");
+        assert_eq!(link.state, "open", "{kind:?}");
+        assert!(link.checked, "{kind:?}: the kept row is stamped");
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert_eq!(
+            tracker.last_error.as_deref(),
+            Some(
+                "Redirected to another origin without the credential. Set the address to the final URL."
+            ),
+            "{kind:?}"
+        );
+        assert_eq!(stub.requests().await.len(), 1, "{kind:?}");
     }
 }
 

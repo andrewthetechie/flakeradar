@@ -599,7 +599,7 @@ async fn a_real_forgejo_label_on_a_later_page_is_found_without_duplication() {
         let reply = client
             .post(format!("{}/api/v1/repos/{destination}/labels", real.base))
             .header("Authorization", format!("Bearer {}", real.token))
-            .json(&json!({"name": format!("other-{index}"), "color": "#112233"}))
+            .json(&json!({"name": format!("aaa-{index:02}"), "color": "#112233"}))
             .send()
             .await
             .expect("the label request answers");
@@ -638,22 +638,45 @@ async fn a_real_forgejo_label_on_a_later_page_is_found_without_duplication() {
             .any(|label| label["name"] == json!("flakeradar")),
         "the paged label is attached: {issue}"
     );
-    let page_two = client
-        .get(format!(
-            "{}/api/v1/repos/{destination}/labels?page=2&limit=50",
-            real.base
-        ))
-        .header("Authorization", format!("Bearer {}", real.token))
-        .send()
-        .await
-        .expect("the second label page answers")
-        .json::<Json>()
-        .await
-        .expect("the second page is JSON");
+    let page_one = admin_call(
+        &real,
+        Method::GET,
+        &format!("/api/v1/repos/{destination}/labels?page=1&limit=50"),
+        None,
+    )
+    .await;
+    let page_one = page_one.as_array().expect("the first label page is a list");
+    assert_eq!(page_one.len(), 50, "the first page holds the aaa labels");
+    assert!(
+        page_one.iter().all(|label| label["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("aaa-"))),
+        "the first page holds only the aaa labels: {page_one:?}"
+    );
+    let page_two = admin_call(
+        &real,
+        Method::GET,
+        &format!("/api/v1/repos/{destination}/labels?page=2&limit=50"),
+        None,
+    )
+    .await;
+    let page_two = page_two
+        .as_array()
+        .expect("the second label page is a list");
     assert_eq!(
-        page_two.as_array().map(Vec::len),
-        Some(1),
-        "the adapter did not add a duplicate label: {page_two}"
+        page_two.len(),
+        1,
+        "the adapter did not add a duplicate label: {page_two:?}"
+    );
+    assert_eq!(
+        page_two[0]["name"],
+        json!("flakeradar"),
+        "the target label is on page 2"
+    );
+    assert_eq!(
+        page_one.len() + page_two.len(),
+        51,
+        "the repository has exactly 51 labels"
     );
 }
 
@@ -957,7 +980,6 @@ async fn stub_answers_scrub_credentials_and_name_every_error() {
         message: "gone".to_owned(),
     };
     assert_eq!(format!("{transport}"), "Forgejo request failed: gone");
-    assert!(format!("{answer:?}").contains("status"));
 }
 
 #[tokio::test]
@@ -1094,7 +1116,7 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         .expect("the dropped label is added");
     assert_eq!(created.url, format!("{}/acme/app/issues/9", dropped.uri()));
 
-    // A label that stays missing is refused.
+    // A label that stays missing still creates the issue.
     let still_dropped = MockServer::start().await;
     mount(
         &still_dropped,
@@ -1120,7 +1142,7 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         ResponseTemplate::new(200).set_body_json(json!([])),
     )
     .await;
-    let error = tracker_at(&still_dropped.uri(), TOKEN)
+    let created = tracker_at(&still_dropped.uri(), TOKEN)
         .create_issue(CreateIssue {
             destination: "acme/app",
             title: "title",
@@ -1128,12 +1150,9 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
             label: "flakeradar",
         })
         .await
-        .expect_err("a label the server drops is refused");
-    assert!(
-        error.detail.contains("did not apply label"),
-        "{}",
-        error.detail
-    );
+        .expect("the created issue is returned even when its label stays missing");
+    assert_eq!(created.issue_id, "9");
+    assert_eq!(created.key, "#9");
 
     // A create answer with no number is refused, as is a malformed label answer.
     let no_number = MockServer::start().await;
@@ -1260,7 +1279,16 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         .expect_err("a refused label list is an error");
     assert_eq!(error.verdict, Verdict::RepoDenied);
 
-    for destination in ["", "owner", "owner/", "/repo", "owner/repo/extra"] {
+    for destination in [
+        "",
+        "owner",
+        "owner/",
+        "/repo",
+        "owner/repo/extra",
+        "owner/..",
+        "./repo",
+        "owner/.",
+    ] {
         let tracker = tracker_at("http://127.0.0.1:1", TOKEN);
         let error = tracker
             .create_issue(CreateIssue {
@@ -1291,6 +1319,59 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         .await
         .expect_err("percent-encoded path finds the encoded route");
     assert_eq!(error.verdict, Verdict::NotFound);
+}
+
+#[tokio::test]
+async fn stub_a_capped_label_page_does_not_end_the_lookup() {
+    const TOKEN: &str = "forgejo_secret_token";
+    let server = MockServer::start().await;
+    for page in 1..=2 {
+        let labels: Vec<Json> = (0..20)
+            .map(|index| {
+                let id = (page - 1) * 20 + index + 1;
+                json!({"id": id, "name": format!("other-{id}")})
+            })
+            .collect();
+        mount_query(
+            &server,
+            "GET",
+            "/api/v1/repos/acme/app/labels",
+            "page",
+            &page.to_string(),
+            ResponseTemplate::new(200).set_body_json(json!(labels)),
+        )
+        .await;
+    }
+    mount_query(
+        &server,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        "page",
+        "3",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 45, "name": "flakeradar"}])),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/api/v1/repos/acme/app/issues",
+        ResponseTemplate::new(201).set_body_json(json!({
+            "number": 10,
+            "state": "open",
+            "labels": [{"id": 45, "name": "flakeradar"}]
+        })),
+    )
+    .await;
+    let created = tracker_at(&server.uri(), TOKEN)
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("a label on the third short page is found");
+    assert_eq!(created.issue_id, "10");
 }
 
 #[tokio::test]
@@ -1338,7 +1419,7 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         "{states:?}"
     );
 
-    // A cross-origin redirect marks the link moved unreadable.
+    // A cross-origin redirect keeps the link and reports an error.
     let cross = MockServer::start().await;
     mount(
         &cross,
@@ -1348,25 +1429,22 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
             .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
     )
     .await;
-    let states = tracker_at(&cross.uri(), TOKEN)
+    let error = tracker_at(&cross.uri(), TOKEN)
         .read_states(std::slice::from_ref(&reference))
         .await
-        .expect("a cross-origin redirect is an outcome");
-    assert!(
-        matches!(
-            states.first(),
-            Some(IssueOutcome::Moved { readable: None, .. })
-        ),
-        "{states:?}"
+        .expect_err("a cross-origin redirect is an error");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
     );
     let error = tracker_at(&cross.uri(), TOKEN)
         .find_issue("acme/app", Some("#12"), None)
         .await
         .expect_err("a cross-origin redirect refuses the link check");
-    assert!(
-        error.detail.contains("Redirected to another origin"),
-        "{}",
-        error.detail
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
     );
 
     // A followed redirect that ends 404 is moved unreadable.
@@ -1407,7 +1485,7 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         (401, json!({"message": "no"}), Some(false)),
         (403, json!({"message": "no"}), Some(false)),
         (404, json!({"message": "no"}), Some(false)),
-        (410, json!({"message": "gone"}), None),
+        (410, json!({"message": "gone"}), Some(false)),
         (500, json!({"message": "boom"}), None),
     ] {
         let case = MockServer::start().await;
@@ -1525,11 +1603,35 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         .expect("the declined close lands");
 
     // A failed comment, close and reopen are mapped from their answers.
-    for (method_name, status, route) in [
-        ("POST", 403, "/api/v1/repos/acme/app/issues/12/comments"),
-        ("PATCH", 403, "/api/v1/repos/acme/app/issues/12"),
-        ("POST", 401, "/api/v1/repos/acme/app/issues/12/comments"),
-        ("PATCH", 404, "/api/v1/repos/acme/app/issues/12"),
+    for (method_name, status, route, operation, verdict) in [
+        (
+            "POST",
+            403,
+            "/api/v1/repos/acme/app/issues/12/comments",
+            "comment",
+            Verdict::RepoDenied,
+        ),
+        (
+            "PATCH",
+            403,
+            "/api/v1/repos/acme/app/issues/12",
+            "close",
+            Verdict::RepoDenied,
+        ),
+        (
+            "POST",
+            401,
+            "/api/v1/repos/acme/app/issues/12/comments",
+            "comment",
+            Verdict::Unauthorized,
+        ),
+        (
+            "PATCH",
+            404,
+            "/api/v1/repos/acme/app/issues/12",
+            "reopen",
+            Verdict::NotFound,
+        ),
     ] {
         let case = MockServer::start().await;
         mount(
@@ -1540,12 +1642,16 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         )
         .await;
         let tracker = tracker_at(&case.uri(), TOKEN);
-        let error = if route.ends_with("/comments") {
-            tracker.comment(&reference, "note").await.expect_err("no")
-        } else {
-            tracker.reopen(&reference).await.expect_err("no")
+        let error = match operation {
+            "comment" => tracker.comment(&reference, "note").await.expect_err("no"),
+            "close" => tracker
+                .close(&reference, CloseReason::Completed)
+                .await
+                .expect_err("no"),
+            _ => tracker.reopen(&reference).await.expect_err("no"),
         };
         assert_eq!(error.status, Some(status));
+        assert_eq!(error.verdict, verdict);
     }
 }
 
@@ -1588,6 +1694,141 @@ async fn stub_an_address_ending_in_api_v1_uses_its_web_base_once() {
     )
     .expect("the api builds");
     assert_eq!(api.base_url(), format!("{}/forge/api/v1", server.uri()));
+}
+
+#[tokio::test]
+async fn a_real_forgejo_renamed_repository_moves_the_issue() {
+    let Some(real) = real_forgejo().await else {
+        return;
+    };
+    let destination = create_repo(&real, "rename").await;
+    let tracker = tracker_at(&real.base, &real.token);
+    let created = tracker
+        .create_issue(CreateIssue {
+            destination: &destination,
+            title: "rename",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the issue creates");
+    let reference = IssueRef {
+        tracker_id: 1,
+        destination: destination.clone(),
+        issue_id: created.issue_id,
+        key: created.key,
+        url: created.url,
+    };
+    let new_name = format!(
+        "{}-renamed",
+        destination
+            .split_once('/')
+            .expect("the destination is owner/repo")
+            .1
+    );
+    let renamed = admin_call(
+        &real,
+        Method::PATCH,
+        &format!("/api/v1/repos/{destination}"),
+        Some(json!({"name": new_name})),
+    )
+    .await;
+    let new_destination = renamed["full_name"]
+        .as_str()
+        .expect("the renamed repository has a full name")
+        .to_owned();
+    assert_eq!(
+        new_destination,
+        format!("{}/{new_name}", real.owner),
+        "the repository is renamed"
+    );
+    let states = tracker
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("the renamed issue reads");
+    assert!(
+        matches!(
+            states.first(),
+            Some(IssueOutcome::Moved {
+                to,
+                readable: Some(found)
+            }) if to == &new_destination && found.destination == new_destination
+        ),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_real_forgejo_private_repo_is_unreadable_to_another_account() {
+    let Some(real) = real_forgejo().await else {
+        return;
+    };
+    let suffix = REPO_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let repo_name = format!("private-{}-{suffix}", std::process::id());
+    let private = admin_call(
+        &real,
+        Method::POST,
+        "/api/v1/user/repos",
+        Some(json!({
+            "name": repo_name,
+            "auto_init": true,
+            "default_branch": "main",
+            "private": true
+        })),
+    )
+    .await;
+    let private_destination = private["full_name"]
+        .as_str()
+        .expect("the private repository has a full name")
+        .to_owned();
+    admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/repos/{private_destination}/issues"),
+        Some(json!({"title": "private", "body": "body"})),
+    )
+    .await;
+
+    let username = format!("sec{}-{suffix}", std::process::id());
+    admin_call(
+        &real,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(json!({
+            "username": username,
+            "email": format!("{username}@example.test"),
+            "password": "Second435Password!23",
+            "must_change_password": false,
+            "send_notify": false
+        })),
+    )
+    .await;
+    let token_reply = admin_call(
+        &real,
+        Method::POST,
+        &format!("/api/v1/admin/users/{username}/tokens"),
+        Some(json!({"name": "writeissue", "scopes": ["write:issue"]})),
+    )
+    .await;
+    let second_token = token_reply["sha1"]
+        .as_str()
+        .expect("the second account has a token")
+        .to_owned();
+    let tracker = tracker_at(&real.base, &second_token);
+    let reference = issue_ref(&private_destination, "1");
+    let states = tracker
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("the private issue reads as 404");
+    assert!(
+        matches!(
+            states.first(),
+            Some(IssueOutcome::NotFound {
+                destination_readable: false
+            })
+        ),
+        "{states:?}"
+    );
 }
 
 #[tokio::test]

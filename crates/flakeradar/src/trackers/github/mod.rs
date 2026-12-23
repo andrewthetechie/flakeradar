@@ -104,6 +104,20 @@ fn failure(answer: &Answer, success: Success) -> TrackerError {
     }
 }
 
+/// The error for a read that the server sent to another origin.
+fn redirected_away(answer: &Answer) -> TrackerError {
+    TrackerError {
+        verdict: Verdict::Other,
+        retry_after: None,
+        detail: "Redirected to another origin without the credential. Set the \
+                 address to the final URL."
+            .to_owned(),
+        remaining: None,
+        status: Some(answer.status()),
+        unstamped: false,
+    }
+}
+
 /// Builds a Tracker error from a transport failure.
 fn unreachable(error: TransportError) -> TrackerError {
     TrackerError {
@@ -317,16 +331,7 @@ impl Tracker for GithubTracker {
                 .await
                 .map_err(unreachable)?;
             if answer.cross_origin_redirect() {
-                return Err(TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail: "Redirected to another origin without the credential. Set the \
-                             address to the final URL."
-                        .to_owned(),
-                    remaining: None,
-                    status: Some(answer.status()),
-                    unstamped: false,
-                });
+                return Err(redirected_away(&answer));
             }
             let verdict = answer.classify(Success::Fetched);
             if verdict != Verdict::Accepted {
@@ -502,11 +507,7 @@ impl Tracker for GithubTracker {
                     .await
                     .map_err(unreachable)?;
                 if answer.cross_origin_redirect() {
-                    outcomes.push(IssueOutcome::Moved {
-                        to: redirect_destination(&answer, issue),
-                        readable: None,
-                    });
-                    continue;
+                    return Err(redirected_away(&answer));
                 }
                 let verdict = answer.classify(Success::Fetched);
                 if answer.redirected()
@@ -570,16 +571,7 @@ impl Tracker for GithubTracker {
                 .await
                 .map_err(unreachable)?;
             if answer.cross_origin_redirect() {
-                return Err(TrackerError {
-                    verdict: Verdict::Other,
-                    retry_after: None,
-                    detail: "Redirected to another origin without the credential. Set the \
-                             address to the final URL."
-                        .to_owned(),
-                    remaining: None,
-                    status: Some(answer.status()),
-                    unstamped: false,
-                });
+                return Err(redirected_away(&answer));
             }
             if answer.classify(Success::Fetched) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Fetched));
