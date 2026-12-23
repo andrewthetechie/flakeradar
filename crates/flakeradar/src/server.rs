@@ -153,8 +153,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
 ///
 /// After the 25 s HTTP drain, 5 s remain in the 30 s Kubernetes grace period;
 /// two steps at this bound leave room to stop the Report worker and close the
-/// pool. Raising it risks the orchestrator's kill during shutdown; lowering it
-/// can drop queued denials and pending counts under a slow database.
+/// pool. The steps run first, because the worker's stop waits on whatever
+/// Report or leader call is in flight and has no bound of its own. Raising it
+/// risks the orchestrator's kill during shutdown; lowering it can drop queued
+/// denials and pending counts under a slow database.
 const REFUSAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
 
 impl Server {
@@ -382,8 +384,8 @@ impl Server {
                 ))
             }
         };
-        self.worker.stop().await;
         refusals::shutdown(&self.pool, &self.refusals, REFUSAL_SHUTDOWN_TIMEOUT).await;
+        self.worker.stop().await;
         if let Err(error) = self.pool.close().await {
             tracing::warn!(
                 name: "server.pool_close_failed",

@@ -802,3 +802,86 @@ async fn a_shutdown_drains_queued_denials_before_closing_the_pool() {
     let total: i64 = sea_orm::TryGetable::try_get(&row, "", "total").expect("a total");
     assert_eq!(total, 3, "the shutdown drained all queued denials");
 }
+
+/// The refusal shutdown runs before the Report worker's stop, so a stop that
+/// waits on the database cannot push the pending counts past the budget.
+#[tokio::test]
+async fn a_shutdown_flushes_refusal_counts_before_the_report_worker_stops() {
+    let db = TestDb::new().await.expect("a test database");
+    let settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_HOST", "127.0.0.1"),
+        ("FLAKERADAR_PORT", "0"),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+        ("FLAKERADAR_PRUNE_INTERVAL_SECONDS", "1"),
+    ]);
+    let server = Server::start(settings).await.expect("the server starts");
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(server.serve(async move {
+        let _ = stopped.await;
+    }));
+
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        let reply = client
+            .get(format!("http://{address}/api/repos"))
+            .header("x-api-key", "flkr_unknown")
+            .header("x-forwarded-for", "192.0.2.93")
+            .send()
+            .await
+            .expect("the socket answers");
+        assert_eq!(reply.status(), 401);
+    }
+
+    // The worker prunes every second now, and its next statement waits on this
+    // lock, so its stop waits too.
+    let lock = db.connection().begin().await.expect("a transaction");
+    lock.execute_unprepared("LOCK TABLE reports IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock");
+    let db_ref = &db;
+    wait_until("the Report worker waits on the lock", || async move {
+        let row = db_ref
+            .connection()
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT count(*) AS total FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the wait query runs")
+            .expect("one row");
+        let waiting: i64 = sea_orm::TryGetable::try_get(&row, "", "total").expect("a total");
+        waiting > 0
+    })
+    .await;
+
+    let _ = stop.send(());
+    let flushed = "SELECT count(*) AS total FROM audit_events \
+                   WHERE action = 'auth.refused' AND outcome = 'denied' \
+                   AND ip = '192.0.2.93' AND detail->>'suppressed' = '1'";
+    wait_until(
+        "the refusal counts are flushed while the worker still stops",
+        || async move {
+            let row = db_ref
+                .connection()
+                .query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    flushed.to_owned(),
+                ))
+                .await
+                .expect("the count runs")
+                .expect("one row");
+            let total: i64 = sea_orm::TryGetable::try_get(&row, "", "total").expect("a total");
+            total == 1
+        },
+    )
+    .await;
+    lock.rollback().await.expect("unlocked");
+    serving
+        .await
+        .expect("the serving task ends")
+        .expect("the server stops cleanly");
+}
