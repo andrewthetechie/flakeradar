@@ -124,28 +124,39 @@ pub fn scrub(text: &str, token: &str) -> String {
 
 /// Replaces each case-insensitive `Bearer <value>` with `Bearer ***`.
 fn scrub_bearer(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
-    while let Some(&ch) = chars.get(index) {
-        let rest: String = chars.iter().skip(index).take(6).collect();
-        if rest.eq_ignore_ascii_case("bearer") {
+    while index < bytes.len() {
+        if bytes
+            .get(index..index + 6)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"bearer"))
+        {
             let after_word = index + 6;
             let mut value = after_word;
-            while chars.get(value).is_some_and(|ch| ch.is_whitespace()) {
-                value += 1;
+            while let Some(ch) = text.get(value..).and_then(|rest| rest.chars().next()) {
+                if !ch.is_whitespace() {
+                    break;
+                }
+                value += ch.len_utf8();
             }
-            if value > after_word && chars.get(value).is_some() {
+            if value > after_word && value < bytes.len() {
                 out.push_str("Bearer ***");
-                while chars.get(value).is_some_and(|ch| !ch.is_whitespace()) {
-                    value += 1;
+                while let Some(ch) = text.get(value..).and_then(|rest| rest.chars().next()) {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    value += ch.len_utf8();
                 }
                 index = value;
                 continue;
             }
         }
+        let Some(ch) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
-        index += 1;
+        index += ch.len_utf8();
     }
     out
 }
@@ -445,6 +456,16 @@ mod tests {
         assert!(text.chars().count() <= ERROR_TEXT_MAX);
         let bearer = super::scrub("Bearer a-token-here and bearer another", TOKEN);
         assert_eq!(bearer, "Bearer *** and Bearer ***");
+    }
+
+    #[test]
+    fn scrub_bearer_handles_unicode_around_the_header() {
+        assert_eq!(
+            super::scrub("é bearer tok-é\n日本語", ""),
+            "é Bearer ***\n日本語"
+        );
+        assert_eq!(super::scrub("Bearer\tval", ""), "Bearer ***");
+        assert_eq!(super::scrub("bearer", ""), "bearer");
     }
 
     #[tokio::test]
