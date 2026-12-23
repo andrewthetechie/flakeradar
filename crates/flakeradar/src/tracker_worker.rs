@@ -62,7 +62,7 @@ impl Shared {
     fn push(&self, outcome: ProcessOutcome) {
         if self.queue.push(outcome).is_some() {
             tracing::warn!(
-                name: "github.queue.dropped",
+                name: "tracker.queue.dropped",
                 dropped = self.queue.dropped(),
                 "Tracker queue full; dropped the oldest outcome"
             );
@@ -75,14 +75,14 @@ impl Shared {
                 Ok(loaded) => return Some(loaded),
                 Err(error) if attempt == 0 => {
                     tracing::warn!(
-                        name: "github.registry_unreadable",
+                        name: "tracker.registry_unreadable",
                         error = %error,
                         "Tracker batch could not load its Trackers; retrying once"
                     );
                 }
                 Err(error) => {
                     tracing::warn!(
-                        name: "github.registry_unreadable",
+                        name: "tracker.registry_unreadable",
                         error = %error,
                         "Tracker batch could not load its Trackers"
                     );
@@ -95,7 +95,7 @@ impl Shared {
     async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) {
         let Some(loaded) = self.load().await else {
             tracing::warn!(
-                name: "github.registry_requeued",
+                name: "tracker.registry_requeued",
                 "Tracker filing requeued the outcome after its registry could not be read"
             );
             self.push(outcome);

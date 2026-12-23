@@ -87,14 +87,15 @@ pub struct BatchReport {
 
 impl BatchReport {
     /// Logs this batch's summary once, at the edge that owns it.
-    pub(crate) fn log(&self, operation: Operation) {
+    pub(crate) fn log(&self, operation: Operation, tracker: Option<&str>) {
         tracing::info!(
-            name: "github.batch.finished",
+            name: "tracker.batch.finished",
             operation = ?operation,
+            tracker = tracker.unwrap_or("all"),
             linked = self.linked.len(),
             skipped_repos = self.skipped.len(),
             stopped = ?self.stopped,
-            "GitHub batch finished"
+            "Tracker batch finished"
         );
     }
 }
@@ -116,14 +117,15 @@ pub struct RemovalReport {
 
 impl RemovalReport {
     /// Logs this batch's summary once, at the edge that owns it.
-    pub(crate) fn log(&self) {
+    pub(crate) fn log(&self, tracker: &str) {
         tracing::info!(
-            name: "github.batch.finished",
+            name: "tracker.batch.finished",
             operation = ?Operation::CloseDeleted,
+            tracker,
             closed = self.closed.len(),
             refused = self.refused.len(),
             stopped = ?self.stopped,
-            "GitHub batch finished"
+            "Tracker batch finished"
         );
     }
 }

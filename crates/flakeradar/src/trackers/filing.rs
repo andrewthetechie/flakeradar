@@ -113,7 +113,7 @@ async fn read_candidates(
             Ok(candidates) => Some(candidates.into_iter().map(Candidate::Test).collect()),
             Err(error) => {
                 tracing::warn!(
-                    name: "github.filing.test_candidates_unreadable",
+                    name: "tracker.filing.test_candidates_unreadable",
                     error = %error,
                     "GitHub issue filing could not read its Test candidates",
                 );
@@ -124,7 +124,7 @@ async fn read_candidates(
             Ok(candidates) => Some(candidates.into_iter().map(Candidate::Job).collect()),
             Err(error) => {
                 tracing::warn!(
-                    name: "github.filing.job_candidates_unreadable",
+                    name: "tracker.filing.job_candidates_unreadable",
                     error = %error,
                     "GitHub issue filing could not read its Job candidates",
                 );
@@ -169,7 +169,7 @@ async fn requests(
                     Ok(recent) => recent,
                     Err(error) => {
                         tracing::warn!(
-                            name: "github.filing.test_executions_unreadable",
+                            name: "tracker.filing.test_executions_unreadable",
                             error = %error,
                             "GitHub issue filing could not read a Test's Executions",
                         );
@@ -194,7 +194,7 @@ async fn requests(
                     Ok(history) => history,
                     Err(error) => {
                         tracing::warn!(
-                            name: "github.filing.job_executions_unreadable",
+                            name: "tracker.filing.job_executions_unreadable",
                             error = %error,
                             repo = %c.repo,
                             entity_id = c.job.id,
@@ -245,7 +245,7 @@ async fn reopen_map(
         Ok(reopen) => reopen,
         Err(error) => {
             tracing::warn!(
-                name: "github.filing.last_closed_unreadable",
+                name: "tracker.filing.last_closed_unreadable",
                 error = %error,
                 entity = kind.as_str(),
                 "GitHub issue filing could not read the closes a re-arm remembered",
@@ -354,7 +354,7 @@ pub async fn file_for_clients(
         }
         mark_health(db, tracker_id, health, clock).await;
     }
-    combined.log(Operation::File);
+    combined.log(Operation::File, None);
     combined
 }
 
@@ -372,7 +372,7 @@ async fn file_batch(
     for request in batch {
         if stop.is_cancelled() {
             tracing::info!(
-                name: "github.filing.stopped",
+                name: "tracker.filing.stopped",
                 entity = request.target.as_str(),
                 "stopping the issue-filing batch: leadership ended"
             );
@@ -468,7 +468,7 @@ async fn file_one(
             health.fail(&error);
             if error.verdict == Verdict::Unreachable {
                 tracing::warn!(
-                    name: "github.filing.unreachable",
+                    name: "tracker.filing.unreachable",
                     error = %error.detail,
                     entity = request.target.as_str(),
                     "GitHub unreachable, skipping issue filing"
@@ -477,7 +477,7 @@ async fn file_one(
             }
             if error.status == Some(201) && error.verdict == Verdict::Other {
                 tracing::warn!(
-                    name: "github.filing.create_without_number",
+                    name: "tracker.filing.create_without_number",
                     repo = %request.repo,
                     body = %error.detail,
                     "GitHub issue creation returned 201 with no issue number"
@@ -487,7 +487,7 @@ async fn file_one(
             match action(Operation::File, error.verdict) {
                 Action::Use => {
                     tracing::warn!(
-                        name: "github.filing.create_failed",
+                        name: "tracker.filing.create_failed",
                         entity = request.target.as_str(),
                         entity_id = request.entity_id,
                         repo = %request.repo,
@@ -498,7 +498,7 @@ async fn file_one(
                 }
                 Action::Stop => {
                     tracing::warn!(
-                        name: "github.filing.rate_limited",
+                        name: "tracker.filing.rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
                         "GitHub rate limit; stopping the filing batch"
                     );
@@ -506,7 +506,7 @@ async fn file_one(
                 }
                 Action::SkipRepo => {
                     tracing::warn!(
-                        name: "github.filing.repo_skipped",
+                        name: "tracker.filing.repo_skipped",
                         repo = %request.repo,
                         body = %error.detail,
                         "GitHub issue creation skipped for this Repo"
@@ -515,7 +515,7 @@ async fn file_one(
                 }
                 Action::SkipRow | Action::Rearm => {
                     tracing::warn!(
-                        name: "github.filing.create_failed",
+                        name: "tracker.filing.create_failed",
                         entity = request.target.as_str(),
                         entity_id = request.entity_id,
                         repo = %request.repo,
@@ -564,7 +564,7 @@ async fn reopen_one(
             health.fail(&error);
             if error.verdict == Verdict::Unreachable {
                 tracing::warn!(
-                    name: "github.filing.reopen_unreachable",
+                    name: "tracker.filing.reopen_unreachable",
                     error = %error.detail,
                     entity = request.target.as_str(),
                     "GitHub unreachable, skipping issue filing"
@@ -575,7 +575,7 @@ async fn reopen_one(
                 Action::Use => Reopened::Decided(Filed::Next),
                 Action::Stop => {
                     tracing::warn!(
-                        name: "github.filing.rate_limited",
+                        name: "tracker.filing.rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
                         "GitHub rate limit; stopping the filing batch"
                     );
@@ -583,7 +583,7 @@ async fn reopen_one(
                 }
                 Action::SkipRepo => {
                     tracing::warn!(
-                        name: "github.filing.repo_skipped",
+                        name: "tracker.filing.repo_skipped",
                         repo = %request.repo,
                         body = %error.detail,
                         "GitHub issue reopen skipped for this Repo"
@@ -592,7 +592,7 @@ async fn reopen_one(
                 }
                 Action::SkipRow => {
                     tracing::warn!(
-                        name: "github.filing.reopen_failed",
+                        name: "tracker.filing.reopen_failed",
                         entity = request.target.as_str(),
                         entity_id = request.entity_id,
                         repo = %request.repo,
@@ -604,7 +604,7 @@ async fn reopen_one(
                 }
                 Action::Rearm => {
                     tracing::info!(
-                        name: "github.filing.reopen_gone",
+                        name: "tracker.filing.reopen_gone",
                         entity = request.target.as_str(),
                         entity_id = request.entity_id,
                         repo = %request.repo,
@@ -635,7 +635,7 @@ async fn store_reopened_link(
     match commit_filed_link(db, request, &link, clock).await {
         FiledLink::Stored => {
             tracing::info!(
-                name: "github.filing.reopened",
+                name: "tracker.filing.reopened",
                 repo = %request.repo,
                 number = %close.issue_id,
                 entity = request.target.as_str(),
@@ -646,7 +646,7 @@ async fn store_reopened_link(
         }
         FiledLink::AlreadyLinked => {
             tracing::warn!(
-                name: "github.filing.reopen_already_linked",
+                name: "tracker.filing.reopen_already_linked",
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
                 destination = %request.destination,
@@ -657,7 +657,7 @@ async fn store_reopened_link(
         }
         FiledLink::TrackerGone => {
             tracing::warn!(
-                name: "github.filing.reopen_tracker_gone",
+                name: "tracker.filing.reopen_tracker_gone",
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
                 destination = %request.destination,
@@ -668,7 +668,7 @@ async fn store_reopened_link(
         }
         FiledLink::RowGone => {
             tracing::warn!(
-                name: "github.filing.reopen_row_gone",
+                name: "tracker.filing.reopen_row_gone",
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
                 repo = %request.repo,
@@ -679,7 +679,7 @@ async fn store_reopened_link(
         }
         FiledLink::StoreFailed(error) => {
             tracing::error!(
-                name: "github.filing.store_failed",
+                name: "tracker.filing.store_failed",
                 error = %error,
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
@@ -705,7 +705,7 @@ async fn comment_on_reopen(
         Err(error) => {
             health.fail(&error);
             tracing::warn!(
-                name: "github.filing.reopen_comment_failed",
+                name: "tracker.filing.reopen_comment_failed",
                 repo = %request.repo,
                 issue_id = %issue.issue_id,
                 body = %error.detail,
@@ -770,7 +770,7 @@ async fn record_filed(
     match commit_filed_link(db, request, &link, clock).await {
         FiledLink::Stored => {
             tracing::info!(
-                name: "github.filing.filed",
+                name: "tracker.filing.filed",
                 repo = %request.repo,
                 number = %created.issue_id,
                 entity = request.target.as_str(),
@@ -791,7 +791,7 @@ async fn record_filed(
                 close_issues_for_client(client, &request.destination, std::slice::from_ref(&issue))
                     .await;
             tracing::warn!(
-                name: "github.filing.row_gone",
+                name: "tracker.filing.row_gone",
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
                 repo = %request.repo,
@@ -802,7 +802,7 @@ async fn record_filed(
         }
         FiledLink::AlreadyLinked => {
             tracing::warn!(
-                name: "github.filing.already_linked",
+                name: "tracker.filing.already_linked",
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
                 destination = %request.destination,
@@ -823,7 +823,7 @@ async fn record_filed(
                 close_issues_for_client(client, &request.destination, std::slice::from_ref(&issue))
                     .await;
             tracing::warn!(
-                name: "github.filing.tracker_gone",
+                name: "tracker.filing.tracker_gone",
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,
                 destination = %request.destination,
@@ -842,7 +842,7 @@ async fn record_filed(
                 unstamped: false,
             });
             tracing::error!(
-                name: "github.filing.store_failed",
+                name: "tracker.filing.store_failed",
                 error = %error,
                 entity = request.target.as_str(),
                 entity_id = request.entity_id,

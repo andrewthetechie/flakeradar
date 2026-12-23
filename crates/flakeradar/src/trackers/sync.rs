@@ -69,7 +69,7 @@ impl SyncPass {
                     Ok(linked) => rows.extend(linked.into_iter().map(|row| (target, row))),
                     Err(error) => {
                         tracing::warn!(
-                            name: "github.sync.rotation_unreadable",
+                            name: "tracker.sync.rotation_unreadable",
                             tracker = loaded.tracker.id,
                             error = %error,
                             "Tracker issue-state sync could not read its rotation list",
@@ -117,7 +117,7 @@ impl SyncPass {
         let pending = self.trackers.iter().any(|state| !state.done);
         if !pending && !self.logged {
             self.logged = true;
-            self.report().log(Operation::Sync);
+            self.report().log(Operation::Sync, None);
         }
         pending
     }
@@ -193,7 +193,7 @@ async fn slice_tracker(
     while state.next < state.rows.len() {
         if stop.is_cancelled() {
             tracing::info!(
-                name: "github.sync.stopped",
+                name: "tracker.sync.stopped",
                 "stopping the Tracker issue-state sync: leadership ended",
             );
             state.report.stopped = Some(BatchStop::Stopped);
@@ -239,7 +239,7 @@ async fn slice_tracker(
             until_stopped(stop, client.read_states(std::slice::from_ref(&issue))).await
         else {
             tracing::info!(
-                name: "github.sync.stopped",
+                name: "tracker.sync.stopped",
                 "stopping the Tracker issue-state sync: leadership ended",
             );
             state.report.stopped = Some(BatchStop::Stopped);
@@ -273,7 +273,7 @@ async fn slice_tracker(
                     }) => match reason {
                         CloseReason::Declined => {
                             tracing::info!(
-                                name: "github.sync.issue_declined",
+                                name: "tracker.sync.issue_declined",
                                 repo = %row.destination,
                                 number = %row.key,
                                 target = target.as_str(),
@@ -287,7 +287,7 @@ async fn slice_tracker(
                         }
                         other => {
                             tracing::info!(
-                                name: "github.sync.issue_closed",
+                                name: "tracker.sync.issue_closed",
                                 repo = %row.destination,
                                 number = %row.key,
                                 target = target.as_str(),
@@ -310,7 +310,7 @@ async fn slice_tracker(
                     },
                     Some(IssueOutcome::Moved { readable: None, .. }) => {
                         tracing::info!(
-                            name: "github.sync.issue_moved_unreadable",
+                            name: "tracker.sync.issue_moved_unreadable",
                             repo = %row.destination,
                             number = %row.key,
                             target = target.as_str(),
@@ -328,7 +328,7 @@ async fn slice_tracker(
                     }) => {
                         if destination_readable {
                             tracing::info!(
-                                name: "github.sync.issue_gone",
+                                name: "tracker.sync.issue_gone",
                                 repo = %row.destination,
                                 number = %row.key,
                                 target = target.as_str(),
@@ -341,7 +341,7 @@ async fn slice_tracker(
                                 "the issue is gone but its Destination cannot be read".to_owned(),
                             );
                             tracing::warn!(
-                                name: "github.sync.destination_unreadable",
+                                name: "tracker.sync.destination_unreadable",
                                 repo = %row.destination,
                                 target = target.as_str(),
                                 entity_id = row.entity_id,
@@ -355,7 +355,7 @@ async fn slice_tracker(
                     }
                     Some(IssueOutcome::Unchanged(found)) => {
                         tracing::warn!(
-                            name: "github.sync.unusable_body",
+                            name: "tracker.sync.unusable_body",
                             repo = %row.destination,
                             number = %row.key,
                             "GitHub issue-state sync got an unusable 200 body"
@@ -372,7 +372,7 @@ async fn slice_tracker(
                 match action(Operation::Sync, error.verdict) {
                     Action::Rearm => {
                         tracing::info!(
-                            name: "github.sync.issue_gone",
+                            name: "tracker.sync.issue_gone",
                             repo = %row.destination,
                             number = row.key,
                             target = target.as_str(),
@@ -383,7 +383,7 @@ async fn slice_tracker(
                     }
                     Action::SkipRepo => {
                         tracing::warn!(
-                            name: "github.sync.repo_skipped",
+                            name: "tracker.sync.repo_skipped",
                             repo = %row.destination,
                             body = %error.detail,
                             "GitHub issue-state sync skipped for this Destination"
@@ -405,7 +405,7 @@ async fn slice_tracker(
                     }
                     Action::Stop => {
                         tracing::warn!(
-                            name: "github.sync.rate_limited",
+                            name: "tracker.sync.rate_limited",
                             "GitHub rate limit in sync; stopping the batch",
                         );
                         state.report.stopped = Some(batch_stop(error.verdict));
@@ -454,7 +454,7 @@ async fn record_check(
     .await
     {
         tracing::warn!(
-            name: "github.sync.check_unwritable",
+            name: "tracker.sync.check_unwritable",
             error = %error,
             "Tracker issue-state sync could not write its check",
         );
@@ -489,7 +489,7 @@ pub async fn close_issues_for_client(
             Ok(()) => {
                 report.closed.insert(number);
                 tracing::info!(
-                    name: "github.sync.closed",
+                    name: "tracker.sync.closed",
                     repo = %destination,
                     number,
                     "closed an issue after an admin delete",
@@ -503,7 +503,7 @@ pub async fn close_issues_for_client(
             }
         }
     }
-    report.log();
+    report.log(client.name());
     report
 }
 
@@ -521,14 +521,14 @@ fn close_error(
     let stop = action(Operation::CloseDeleted, error.verdict) == Action::Stop;
     if matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
         tracing::info!(
-            name: "github.sync.close_already_gone",
+            name: "tracker.sync.close_already_gone",
             repo = %destination,
             number,
             "issue already gone after an admin delete",
         );
     } else {
         tracing::warn!(
-            name: "github.sync.close_failed",
+            name: "tracker.sync.close_failed",
             repo = %destination,
             number,
             body = %error.detail,

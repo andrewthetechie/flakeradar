@@ -42,7 +42,7 @@ pub async fn note_fixed_for_clients(
         Ok(candidates) => candidates,
         Err(error) => {
             tracing::warn!(
-                name: "github.notes.candidates_unreadable",
+                name: "tracker.notes.candidates_unreadable",
                 error = %error,
                 "Tracker fixed-note could not read its candidates",
             );
@@ -84,7 +84,7 @@ pub async fn note_fixed_for_clients(
             combined.stopped = report.stopped;
         }
     }
-    combined.log(Operation::Note);
+    combined.log(Operation::Note, None);
     combined
 }
 
@@ -138,7 +138,7 @@ async fn note_batch(
     }
     if report.stopped == Some(BatchStop::Stopped) {
         tracing::info!(
-            name: "github.notes.stopped",
+            name: "tracker.notes.stopped",
             entity,
             "stopping the fixed-note batch: leadership ended"
         );
@@ -195,7 +195,7 @@ async fn note_row(
                 Action::Use => Noted::Next,
                 Action::Stop => {
                     tracing::warn!(
-                        name: "github.notes.rate_limited",
+                        name: "tracker.notes.rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
                         "GitHub rate limit; stopping the fixed-note batch"
                     );
@@ -203,7 +203,7 @@ async fn note_row(
                 }
                 Action::SkipRepo => {
                     tracing::warn!(
-                        name: "github.notes.repo_skipped",
+                        name: "tracker.notes.repo_skipped",
                         repo = %row.repo,
                         body = %error.detail,
                         "GitHub fixed-note skipped for this Repo"
@@ -212,7 +212,7 @@ async fn note_row(
                 }
                 Action::SkipRow | Action::Rearm => {
                     tracing::warn!(
-                        name: "github.notes.comment_failed",
+                        name: "tracker.notes.comment_failed",
                         entity = row.target.as_str(),
                         entity_id = row.entity_id,
                         repo = %row.repo,
@@ -248,7 +248,7 @@ async fn stamp_note(
         Ok(stamp) => stamp,
         Err(error) => {
             tracing::warn!(
-                name: "github.notes.stamp_failed",
+                name: "tracker.notes.stamp_failed",
                 error = %error,
                 "GitHub fixed-note could not stamp its row",
             );
@@ -260,7 +260,7 @@ async fn stamp_note(
         return false;
     }
     tracing::info!(
-        name: "github.notes.noted",
+        name: "tracker.notes.noted",
         repo = %row.repo,
         issue_id = %row.issue_id,
         entity = row.target.as_str(),
@@ -274,7 +274,7 @@ async fn stamp_note(
 fn log_note_stamp_failure(state: Option<NoteRowState>, row: &NoteCandidate) {
     match state {
         None => tracing::warn!(
-            name: "github.notes.row_gone",
+            name: "tracker.notes.row_gone",
             entity = row.target.as_str(),
             entity_id = row.entity_id,
             repo = %row.repo,
@@ -282,7 +282,7 @@ fn log_note_stamp_failure(state: Option<NoteRowState>, row: &NoteCandidate) {
             "row deleted (admin delete) while noting its issue"
         ),
         Some(state) => tracing::warn!(
-            name: "github.notes.no_longer_noteable",
+            name: "tracker.notes.no_longer_noteable",
             entity = row.target.as_str(),
             entity_id = row.entity_id,
             streak = state.clean_streak,
@@ -313,7 +313,7 @@ async fn close_note(
         Ok(()) => {
             health.ok();
             tracing::info!(
-                name: "github.notes.closed",
+                name: "tracker.notes.closed",
                 repo = %row.repo,
                 issue_id = %row.issue_id,
                 "closed an issue after noting the fix"
@@ -326,7 +326,7 @@ async fn close_note(
                 Action::Use => Closed::Done,
                 Action::Stop => {
                     tracing::warn!(
-                        name: "github.notes.close_rate_limited",
+                        name: "tracker.notes.close_rate_limited",
                         remaining = %error.remaining.as_deref().unwrap_or("unknown"),
                         repo = %row.repo,
                         issue_id = %row.issue_id,
@@ -336,7 +336,7 @@ async fn close_note(
                 }
                 Action::SkipRepo => {
                     tracing::warn!(
-                        name: "github.notes.close_repo_skipped",
+                        name: "tracker.notes.close_repo_skipped",
                         repo = %row.repo,
                         body = %error.detail,
                         "GitHub issue close skipped for this Repo"
@@ -345,7 +345,7 @@ async fn close_note(
                 }
                 Action::SkipRow | Action::Rearm => {
                     tracing::warn!(
-                        name: "github.notes.close_failed",
+                        name: "tracker.notes.close_failed",
                         repo = %row.repo,
                         issue_id = %row.issue_id,
                         status = error.status.unwrap_or(0),
