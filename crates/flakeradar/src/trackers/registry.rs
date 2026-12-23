@@ -131,7 +131,7 @@ fn build_client(
     if token.expose().is_empty() {
         return Err(TrackerState::NoCredential);
     }
-    make(row.clone(), token).map_err(|_| TrackerState::UnreadableCredential)
+    make(row.clone(), token).map_err(|_error| TrackerState::UnreadableCredential)
 }
 
 /// Loads every Tracker and builds the ready clients once.

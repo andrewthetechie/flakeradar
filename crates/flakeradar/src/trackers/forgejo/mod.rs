@@ -170,11 +170,7 @@ fn web_url_under_base(raw: &str, web_base: &str) -> Option<String> {
         return Some(url);
     }
     let path = parsed.path();
-    if path == base_path || path.starts_with(&format!("{base_path}/")) {
-        Some(url)
-    } else {
-        None
-    }
+    (path == base_path || path.starts_with(&format!("{base_path}/"))).then_some(url)
 }
 
 /// The `owner/repo` one Forgejo URL names, when its path has that shape.
@@ -206,6 +202,9 @@ fn destination_from_url(raw: &str, web_base: &str) -> Option<String> {
 
 /// The Destination a redirect points at, or the issue's own when the URL has none.
 fn redirect_destination(answer: &Answer, issue: &IssueRef, web_base: &str) -> String {
+    let direct = answer
+        .location()
+        .and_then(|location| destination_from_url(location, web_base));
     let resolved_location = answer.location().and_then(|location| {
         let base = answer.final_url().unwrap_or(web_base);
         Url::parse(base)
@@ -214,19 +213,15 @@ fn redirect_destination(answer: &Answer, issue: &IssueRef, web_base: &str) -> St
             .ok()
             .map(|url| url.to_string())
     });
-    answer
-        .location()
-        .and_then(|location| destination_from_url(location, web_base))
-        .or_else(|| {
-            resolved_location
-                .as_deref()
-                .and_then(|location| destination_from_url(location, web_base))
-        })
-        .or_else(|| {
-            answer
-                .final_url()
-                .and_then(|url| destination_from_url(url, web_base))
-        })
+    let resolved = resolved_location
+        .as_deref()
+        .and_then(|location| destination_from_url(location, web_base));
+    let final_url = answer
+        .final_url()
+        .and_then(|url| destination_from_url(url, web_base));
+    direct
+        .or(resolved)
+        .or(final_url)
         .unwrap_or_else(|| issue.destination.clone())
 }
 
