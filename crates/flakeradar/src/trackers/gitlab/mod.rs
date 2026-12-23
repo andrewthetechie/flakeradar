@@ -554,9 +554,10 @@ impl Tracker for GitLabTracker {
                     "state_event": "close",
                     "add_labels": self.row.declined_label,
                 }),
-                CloseReason::Completed | CloseReason::NoReason => {
-                    serde_json::json!({"state_event": "close"})
-                }
+                CloseReason::Completed | CloseReason::NoReason => serde_json::json!({
+                    "state_event": "close",
+                    "remove_labels": self.row.declined_label,
+                }),
             };
             let answer = self
                 .api

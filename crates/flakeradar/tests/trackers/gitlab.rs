@@ -155,6 +155,43 @@ async fn a_nested_group_path_is_url_encoded_in_every_request() {
 }
 
 #[tokio::test]
+async fn a_completed_close_removes_a_leftover_declined_label() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let url = format!("{}/acme/app/-/issues/12", server.uri());
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(
+            12,
+            "closed",
+            &[],
+            None,
+            &url,
+        )))
+        .mount(&server)
+        .await;
+    let (_tracker, loaded) = client(&db, &server).await;
+    let client = loaded.ready().expect("ready");
+    let issue = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url,
+    };
+    client
+        .close(&issue, CloseReason::Completed)
+        .await
+        .expect("closes");
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    let payload = create_payload(&requests[0]);
+    assert_eq!(payload["state_event"], json!("close"));
+    assert_eq!(payload["remove_labels"], json!("wontfix"));
+    assert!(payload.get("add_labels").is_none());
+}
+
+#[tokio::test]
 async fn moved_to_id_wins_over_a_closed_declined_label() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
