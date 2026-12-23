@@ -157,9 +157,49 @@ Behind a reverse proxy, list the proxy in `FLAKERADAR_TRUSTED_PROXIES`. Without 
 
 To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login?link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link. The page reads the secret from the address and clears it from the address bar. The secret travels only in request bodies and never appears in logs, the `Referer` header or the provider URL.
 
-A local User keeps the password until the link is used. The conversion then deletes the password, 2FA and recovery codes, and ends earlier sessions and MCP connections. The User keeps the same User id, Access level and Scope.
+A local User keeps the password until the link is used. The conversion then deletes the password, 2FA and recovery codes, and ends earlier sessions and MCP connections. The User keeps the same User id, Access level and Scope. When Group mapping rules exist, the mapping then sets their Access level and Scope.
 
 Logout ends only the FlakeRadar session. The provider session may stay open, so end it at the provider on a shared computer.
+
+## Group mapping
+
+Open `/admin/group-mappings` to map provider groups to an Access level and a Scope. Only an admin User session can open the page. An API token gets `403`.
+
+Each rule holds one provider group name, an Access level (`read`, `write`, or `admin`), and a Scope. The group name is exact and case-sensitive. An admin rule always covers all Repos. Leading and trailing whitespace, empty names, control characters, names longer than 255 characters, and duplicate group names answer `422`. Repo names use the `owner/name` form, and `all_repos: true` with a non-empty Repo list answers `422`.
+
+While at least one rule exists, the Group mapping alone sets the Access level and Scope of Federated Users. The Users page shows those fields as read-only with the hint `Set by Group mapping`. Local Users stay editable. An admin who creates a Federated User under rules gets a placeholder User at `read` with no Repo until the first provider login. With no rules, an admin sets the Access level and Scope by hand.
+
+When several rules match the provider groups, only the rules at the highest Access level count. Their Scopes combine. For example, `write` on X and `read` on all Repos give `write` on X only. `write` on X and `write` on Y give `write` on X and Y. `admin` and `read` on X give `admin` on all Repos.
+
+The page shows a preview before Save:
+
+- Users who gain access or a broader Scope.
+- Users who lose access completely.
+- Users who get less or different access.
+- Users whose groups are unknown or not stored yet. They keep their access until their next login.
+- Admins who can sign in after the save: local admins and Federated admins with known groups that map to admin.
+- Federated admins whose groups are unknown. They keep admin until a login refuses them.
+
+Saving the rules applies them to every Federated User at once. A User who loses access completely gets `read` with no Repo, and their sessions and MCP connections end. A User who keeps some access but gets less or different access keeps their sessions. A User with unknown groups stays unchanged. Removing the last rule deletes the rules only and keeps every User's access and Scope.
+
+The server refuses a save that leaves no admin who can sign in. It answers `409` with `This save leaves no admin who can sign in. Add an admin rule or a local admin first.` When rules exist, an admin PATCH of a Federated User's Access level or Scope answers `409`. The detail is `This User's access is set by the Group mapping`. Two admins who preview the same rules do not overwrite each other silently. A changed rule list or a changed User count answers `409`.
+
+A Federated admin can remove their own access when another admin remains. The dialog warns that the save ends their session and MCP connections. The save answer is sent, and the next request with that session answers `401`.
+
+At a provider login, the Group mapping decides in this order:
+
+1. A disabled User is refused.
+2. With rules and unknown provider groups, the login is refused with `unknown_groups`. Current sessions, MCP connections and the stored groups stay unchanged.
+3. With rules and no matching group, the login is refused with `no_group_match`. If the provider identity belongs to a User, FlakeRadar stores the known groups. It writes `read` with no Repo, ends the User's sessions and MCP connections, and keeps the User and identity.
+4. A valid link stores the identity and applies the mapping if rules exist.
+5. A known identity applies the mapping if rules exist and updates the stored groups.
+6. An unknown identity with matching rules creates a User and signs it in. An unknown identity without rules is refused with `unknown_identity`.
+
+FlakeRadar takes the first-login username from the configured claim and adds a number when the name is taken. The record shows `identity provider` as the creator. The Audit entry keeps the provider username as `provider_username`. FlakeRadar tries the base name and up to 49 numbered variants. After 50 attempts it refuses the login with `username_missing`.
+
+Only the provider's administrators may change a mapped group. If the provider derives the groups claim from an attribute that users can edit, a person can grant themselves any mapped group. FlakeRadar cannot detect that change.
+
+The callback per-IP rate limit is the only bound on how many Users first logins create. An operator who opens self-registration at the provider should set that limit as needed.
 
 ## Manage Users in the web UI
 
@@ -169,8 +209,8 @@ Only an admin User session can open `/admin/users`. The page has tabs `Users`, `
 
 1. Open `/admin/users` and click `Create user`.
 2. Enter `Username` and `Initial password`. Leave `Initial password` empty to create a federated User who waits for a link. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
-3. Choose `Access level`: `read`, `write`, or `admin`.
-4. Select `All repos`, or add each Repo as `owner/name`. A new User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
+3. Choose `Access level`: `read`, `write`, or `admin`. With Group mapping rules, a new federated User starts at `read` with no Repo until the first provider login, and the form hides these fields.
+4. Select `All repos`, or add each Repo as `owner/name`. A new local User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
 5. Click `Save`.
 
 A Repo in a Scope may have no data yet. The Scope covers it when its first Report arrives.
@@ -188,6 +228,8 @@ A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowerca
 ### Change access or Scope
 
 Click `Edit` on the User row. Choose another `Access level` or change the Scope, then click `Save`. Switching a User from `admin` to another level clears `All repos`, so choose `All repos` or add at least one Repo before you click `Save`. The change applies to the next request of that User. The server refuses to demote the last active local admin. When you demote an admin, choose the new Scope.
+
+While Group mapping rules exist, Federated Users show `Set by Group mapping` and their Access level and Scope are read-only. The server also refuses a PATCH for a Federated User with `409` and `This User's access is set by the Group mapping`. Local Users stay editable.
 
 ### Disable and enable
 
@@ -210,6 +252,8 @@ A federated User has no FlakeRadar 2FA. The server refuses a 2FA reset for a fed
 ### Delete a User
 
 Click `Delete`, type the username, and click `Delete user`. Delete clears the sign-in, sessions, 2FA enrollment, and connected MCP clients. The Audit log keeps entries for that User with the User id and the username as it was. A deleted id is never reused. The server refuses to delete the last active local admin.
+
+When the provider is configured and at least one Group mapping rule exists, the delete dialog for a Federated User warns about a new User. The next login creates a new User with a new User ID if a rule matches. It suggests `Disable` instead. A Local User has no such warning.
 
 ## What a User manages alone
 

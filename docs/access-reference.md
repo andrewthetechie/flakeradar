@@ -19,7 +19,7 @@ The server checks an API token when a request carries `X-API-Key` or `Authorizat
 
 The session cookie is `flakeradar_session` over HTTP, and `__Host-flakeradar_session` when `FLAKERADAR_PUBLIC_URL` is an `https` origin. The cookie has `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. A cookie-authenticated request that changes state must carry an `Origin` header. The header must match the origin of `FLAKERADAR_PUBLIC_URL`, or the scheme and `Host` header when `FLAKERADAR_PUBLIC_URL` is empty. A missing or foreign `Origin` answers `403`.
 
-Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/auth/login`, `/api/auth/login/totp`, `/api/auth/logout`, `/api/auth/captcha`, `/api/auth/link`, `/api/auth/oidc/start`, `/api/auth/oidc/callback`, the static UI pages and assets, `/openapi.json`, `/docs`, and the OAuth discovery documents. The `/setup` page and `/login` page are part of the static UI. The OAuth endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. `/mcp/` refuses every request with `401` in that state.
+Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/auth/login`, `/api/auth/login/totp`, `/api/auth/logout`, `/api/auth/captcha`, `/api/auth/link`, `/api/auth/oidc/start`, and `/api/auth/oidc/callback`. The static UI pages and assets, `/openapi.json`, `/docs`, and the OAuth discovery documents are also open. The `/setup` page and `/login` page are part of the static UI. The OAuth endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. In that state, `/mcp/` refuses every request with `401`.
 
 ## Access levels
 
@@ -68,6 +68,40 @@ The last active admin rule: the server refuses to delete, disable, or demote an 
 
 A request that demotes an admin must name the new Scope with `all_repos` or `repos`. The server answers `400` otherwise. A `repos` list alone sets the Scope to those Repos.
 
+## Group mapping
+
+Group mapping rules live in `group_mappings` and `group_mapping_repos`. Each rule holds one provider group name, one Access level, and one Scope. The group name matches exactly and is case-sensitive. A rule with `admin` access always has `all_repos: true` and an empty Repo list. The server stores the group text exactly and does not trim it or change its case.
+
+The admin routes are `/api/admin/group-mappings` (`GET` and `PUT`) and `/api/admin/group-mappings/preview` (`POST`). Only an admin User session may call them. An API token gets `403`.
+
+A rule answers `422` when the group name is empty or holds only whitespace. It also answers `422` when the name has leading or trailing whitespace, a control character, or more than 255 characters. A repeated group name answers `422`. `admin` with `all_repos: false` or a non-empty Repo list answers `422`. `all_repos: true` with a non-empty Repo list answers `422`.
+
+When the provider sends known groups, FlakeRadar keeps only the matching rules at the highest Access level (Read < Write < Admin). FlakeRadar ignores lower levels, even with a broader Scope. An `admin` result covers all Repos. For Read and Write, any matching `all` Scope wins. Otherwise the matching Repo lists combine.
+
+| Matching rules | Result |
+|---|---|
+| Write on X, Read on all Repos | Write on X only |
+| Write on X, Write on Y | Write on X and Y |
+| Admin, Read on X | Admin on all Repos |
+
+An empty rule list answers `NoRules`: the Group mapping has no opinion, and federated Users keep their stored Access level and Scope. An unknown group list with at least one rule answers `UnknownGroups`. Known groups with no matching rule answer `NoMatch`.
+
+The preview answers these counters: `gain`, `lose`, `change`, `unknown_groups`, `admins_local`, `admins_after`, `admins_unknown_groups`, and `actor_loses_access`. `lose` counts Users who lose all access. `change` counts Users who keep some access but get less or different access. `unknown_groups` counts Federated Users with unknown groups or no stored identity. `admins_local` counts active local admins. `admins_after` counts those local admins plus active Federated Users with known groups that map to admin after the save. `admins_unknown_groups` counts active Federated admins whose groups are unknown. `actor_loses_access` is true when the signed-in federated admin loses all access.
+
+A save takes the advisory lock `726_300_004` exclusively. A login takes it shared, so a login and a save cannot interleave. A save checks `expected_before` against the stored rule list and checks `expected` against the preview it recomputes under the lock. A rule list change answers `409` with `The Group mapping changed since the preview. Preview again.` A User change answers `409` with `The Users changed since the preview. Preview again.` A save with `admins_after` of 0 answers `409` with `This save leaves no admin who can sign in. Add an admin rule or a local admin first.`
+
+A save applies the rules to every Federated User in one transaction. A User with unknown groups or no stored identity stays unchanged and is counted in `unknown_groups`. A User with known groups and a matching rule gets the mapped Access level and Scope. A User with no matching rule gets the placeholder Access level `read`, `all_repos: false`, and an empty Repo list. On complete loss, FlakeRadar deletes the User's sessions and MCP grants and writes a `user.update` Audit entry with `source: "group_mapping"`. On less or different access, FlakeRadar updates the row and leaves sessions alone. A local User never changes. An empty rule list deletes the rules only.
+
+Creating a Federated User under rules stores the placeholder `read` with no Repo until the first login. When rules exist, `PATCH /api/admin/users/{id}` for a Federated User answers `409` with `This User's access is set by the Group mapping`. Local Users stay editable.
+
+At a provider login, the decision order is: disabled, rules with unknown groups, rules with no match, valid link, known identity, unknown identity. A disabled User is refused with `disabled`. Rules with unknown groups refuse with `unknown_groups` and leave sessions, MCP grants, link, identity, and stored groups unchanged. Rules with no matching group refuse with `no_group_match`. For a known identity, FlakeRadar stores the known groups, writes the placeholder access, ends sessions and MCP grants, and keeps the User and identity. A link target keeps its password, sessions, and link. A valid link applies the mapping after the last-local-admin conversion check. A known identity applies the mapping and updates its stored groups. An unknown identity with a matching rule creates a Federated User with the mapped access. An unknown identity without rules refuses with `unknown_identity`.
+
+A Federated User created at first login needs a username claim that passes the username rule. A missing or invalid claim refuses with `username_missing`. FlakeRadar tries the claimed username and up to 49 numbered variants that fit in 100 characters. Collisions ignore case. After 50 attempts it refuses with `username_missing`. The User records `identity provider` as `created_by_name`. The `user.create` Audit entry stores the provider username as `provider_username`. FlakeRadar does not apply a character set rule to usernames claimed at login yet.
+
+FlakeRadar does not cap how many Users first logins create. The callback per-IP rate limit is the only bound.
+
+The provider groups claim is the trust boundary. If the provider derives the claim from an attribute that a person can edit, that person can grant themselves any mapped group. FlakeRadar cannot detect that change. Only the provider's administrators may change a mapped group.
+
 ## Sessions
 
 A sign-in creates a session with a random secret of 32 bytes in unpadded base64url. The server stores only the SHA-256 hash of the secret. The cookie carries the secret.
@@ -84,6 +118,7 @@ A session ends at once when:
 - an admin sets the password, or the CLI resets the password. All sessions end.
 - an admin resets the User's 2FA, or the CLI resets the password with `--clear-2fa`. All sessions end.
 - an admin disables or deletes the User. All sessions end.
+- a Group mapping save or a provider login gives the User no matching rule. All sessions and MCP grants end. A change to less or different access keeps them.
 
 A User who signs in with 2FA first gets a login ticket after the password step. The ticket lives for 5 minutes and accepts 5 attempts. The ticket is spent on a successful code, and the code itself works once.
 
@@ -162,15 +197,17 @@ An entry for a change commits in the same transaction as the change. A change wh
 Common actions:
 
 - Sign-in and account: `login`, `login.second_factor_required`, `login.challenge_failed`, `auth.refused`, `logout`, `password.change`, `password.reset`, `session.end`, `totp.enable`, `totp.disable`, `totp.recovery_used`, `totp.blocked`.
-- Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `user.convert`, `link.create`, `link.replace`, `link.cancel`, `link.use`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
+- Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `user.convert`, `link.create`, `link.replace`, `link.cancel`, `link.use`, `group_mapping.update`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
 - Repo data: `report.upload`, `report.retry`, `report.delete`, `test.quarantine`, `test.unquarantine`, `test.acknowledge`, `test.unacknowledge`, `job.acknowledge`, `job.unacknowledge`, `issue.link`, `issue.unlink`, `repo.delete`, `project.delete`.
 - MCP: `mcp.approve`, `mcp.disconnect`, plus `issue.link` and `issue.unlink` with `client_name`.
 - Audit: `audit.export`.
 - Read counts: `read.repos`, `read.tests`, `read.summary`, `read.jobs`, `read.quarantine`, `read.reports`, `read.ci_runs`, `read.metrics`, `read.mcp`.
 
-A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A `user.convert` entry records `from` and `to`.
+A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A Group mapping change to a User also records `source: "group_mapping"`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A first-login User also records `provider_username`. The User's `created_by_name` is `identity provider`. A `user.convert` entry records `from` and `to`.
 
-A `login` entry records `detail.method` as `password` or `provider`. A refused provider login records the reason in `detail.reason`: `disabled`, `link_unknown`, `link_expired`, `link_used`, `identity_in_use`, `unknown_identity`, `last_local_admin`, `login_expired`, `invalid_request`, `provider_refused`, `provider_failed`, `provider_unavailable` or `provider_disabled`.
+A `group_mapping.update` entry records `before`, `after`, `gain`, `lose`, `change`, and `unknown_groups`. A preview or list writes no Audit entry. A save that does not change the rules writes no `group_mapping.update` entry.
+
+A `login` entry records `detail.method` as `password` or `provider`. A refused provider login records the reason in `detail.reason`. The reasons are `disabled`, `link_unknown`, `link_expired`, `link_used`, `identity_in_use`, `unknown_identity`, and `last_local_admin`. Further reasons are `unknown_groups`, `no_group_match`, `username_missing`, `login_expired`, `invalid_request`, `provider_refused`, `provider_failed`, `provider_unavailable` or `provider_disabled`. A `provider_busy` refusal redirects to the login page and writes no Audit entry.
 
 `login.second_factor_required` has outcome `ok`. It records a correct password that still needs the second factor.
 
@@ -185,7 +222,7 @@ A refused credential writes an entry with outcome `denied`. On the REST API, the
 - `foreign_origin`
 - `password_change_required`
 
-A refused action on a resolved Caller uses the action's own name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo. After 8 Repos for one Caller, action and reason in a window, the Repo leaves the key and the rest share one entry.
+A refused action on a resolved Caller uses the action name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo. After 8 Repos for one Caller, action and reason in a window, the Repo leaves the key and the rest share one entry.
 
 A by-id read or write outside the Scope uses the same limit and writes a `denied` entry. The action is `read.tests`, `read.jobs`, `read.reports`, `read.mcp`, or the write action. The entry has the Repo and the target (`test:<id>`, `job:<id>`, or the Report id). Its `detail.reason` is `outside_scope`. The handler answers before the Repo lookup and the entry, so an existing id outside the Scope and a missing id answer alike. A refused MCP write skips the Repo lookup, so its entry has no Repo.
 
@@ -195,7 +232,7 @@ On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not reco
 
 The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 8 Repos for one Caller, action and reason, the other Repos share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
 
-`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next entry of that key, or when an admin lists or exports the Audit log after the entry exists, in one statement. Each process counts alone; an abrupt stop loses counts that are not yet written. Shutdown drains queued denials and writes pending counts before closing the pool. The background path drops work when it is full and keeps the dropped work's count on its key for a later entry.
+`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next entry of that key. It also adds the count when an admin lists or exports the Audit log after the entry exists, in one statement. Each process counts alone. An abrupt stop loses counts that are not yet written. Shutdown drains queued denials and writes pending counts before closing the pool. The background path drops work when it is full and keeps the dropped work's count on its key for a later entry.
 
 `FLAKERADAR_AUDIT_RETENTION_DAYS` sets how many days the server keeps entries and daily read counts. The minimum is 1, and the server does not start with 0. The default is 90 days. The retention prune deletes older rows in batches.
 

@@ -230,7 +230,7 @@ A User who logs in only through the Identity provider.
 _Avoid_: SSO user, provider user
 
 **Group mapping**:
-The rules that turn a Federated User's groups at the Identity provider into an Access level and a Scope.
+The rules that turn a Federated User's groups at the Identity provider into an Access level and a Scope. While at least one rule exists, the Group mapping alone sets those values for Federated Users.
 _Avoid_: Role mapping
 
 **API token**:
