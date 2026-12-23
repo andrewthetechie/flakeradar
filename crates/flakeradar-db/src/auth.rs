@@ -7,9 +7,8 @@
 // Rust guideline compliant 2026-07-21
 
 use argon2::Argon2;
-use argon2::password_hash::{
-    PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString, rand_core::OsRng,
-};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{Error, PasswordHasher as _, PasswordVerifier as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
@@ -17,7 +16,9 @@ use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
     PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
-use rand::RngCore as _;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
@@ -75,6 +76,11 @@ pub enum AuthError {
     /// The change conflicts with the current state, such as the last admin.
     #[error("{0}")]
     Conflict(String),
+    /// The server could not hash or check a password: memory, entropy or a lost task.
+    ///
+    /// It says nothing about the password, so it is never a wrong one.
+    #[error("password work failed: {0}")]
+    Hashing(String),
 }
 
 impl From<sea_orm::DbErr> for AuthError {
@@ -187,14 +193,16 @@ pub struct ResolvedToken {
 
 /// Hashes `password` with Argon2id, returning the PHC string to store.
 ///
+/// The salt is 16 bytes from the operating system's generator.
+///
 /// # Errors
 ///
-/// Returns [`AuthError::Password`] when the password machine rejects the value.
+/// Returns [`AuthError::Hashing`] when Argon2 cannot run or the system
+/// generator supplies no salt. Nothing is hashed with a weaker salt.
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|error| AuthError::Invalid(format!("password hashing failed: {error}")))?;
+        .hash_password(password.as_bytes())
+        .map_err(|error| AuthError::Hashing(error.to_string()))?;
     Ok(hash.to_string())
 }
 
@@ -202,30 +210,44 @@ pub fn hash_password(password: &str) -> Result<String, AuthError> {
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::Invalid`] when the stored hash is not an Argon2 hash.
+/// Returns [`AuthError::Invalid`] when the stored hash is not a usable Argon2
+/// hash, and [`AuthError::Hashing`] when the check itself could not run.
 pub fn verify_password(password: &str, encoded: &str) -> Result<bool, AuthError> {
     let parsed = PasswordHash::new(encoded).map_err(|error| {
         AuthError::Invalid(format!("stored password hash is unreadable: {error}"))
     })?;
-    Ok(Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok())
+    match Argon2::default().verify_password(password.as_bytes(), &parsed) {
+        Ok(()) => Ok(true),
+        Err(Error::PasswordInvalid) => Ok(false),
+        // What the stored hash asks for is wrong, not the server.
+        Err(
+            error @ (Error::Algorithm
+            | Error::EncodingInvalid
+            | Error::OutputSize
+            | Error::ParamInvalid { .. }
+            | Error::ParamsInvalid
+            | Error::SaltInvalid
+            | Error::Version),
+        ) => Err(AuthError::Invalid(format!(
+            "stored password hash is unusable: {error}"
+        ))),
+        // Out of memory and anything unforeseen: no verdict on the password.
+        Err(error) => Err(AuthError::Hashing(error.to_string())),
+    }
 }
 
 /// Hashes a password on a blocking thread so Argon2 never stalls the runtime.
 async fn hash_password_off_thread(password: String) -> Result<String, AuthError> {
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await
-        .map_err(|error| AuthError::Invalid(format!("password hashing did not finish: {error}")))?
+        .map_err(|error| AuthError::Hashing(format!("hashing did not finish: {error}")))?
 }
 
 /// Verifies a password on a blocking thread so Argon2 never stalls the runtime.
 async fn verify_password_off_thread(password: String, encoded: String) -> Result<bool, AuthError> {
     tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
         .await
-        .map_err(|error| {
-            AuthError::Invalid(format!("password verification did not finish: {error}"))
-        })?
+        .map_err(|error| AuthError::Hashing(format!("verification did not finish: {error}")))?
 }
 
 /// The lowercase hexadecimal SHA-256 digest of `secret`.
@@ -241,14 +263,24 @@ pub fn hash_secret(secret: &str) -> String {
 }
 
 /// A fresh random secret of 32 bytes as unpadded base64url.
+///
+/// The bytes come from the operating system's generator ([`SysRng`]).
+///
+/// # Panics
+///
+/// Panics when the system generator fails, so no predictable secret is issued.
 #[must_use]
 pub fn random_secret() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// A fresh API token secret: `flkr_` plus 32 random bytes in base64url.
+///
+/// # Panics
+///
+/// Panics when the system generator fails, as [`random_secret`] does.
 #[must_use]
 pub fn generate_token_secret() -> String {
     format!("{TOKEN_PREFIX}{}", random_secret())
@@ -1023,7 +1055,8 @@ pub async fn mark_password_changed(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::Database`] when a query fails.
+/// Returns [`AuthError::Database`] when a query fails, and
+/// [`AuthError::Hashing`] when the password work could not run.
 pub async fn verify_login(
     db: &impl ConnectionTrait,
     username: &str,
@@ -1039,14 +1072,16 @@ pub async fn verify_login(
             end -= 1;
         }
         let bounded = password.get(..end).unwrap_or_default().to_owned();
-        let _ = hash_password_off_thread(bounded).await;
+        let _ = hash_password_off_thread(bounded).await?;
         return Ok(None);
     };
     let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
     let hash: String = get(&row, "password_hash")?;
-    let matches = verify_password_off_thread(password.to_owned(), hash)
-        .await
-        .unwrap_or(false);
+    let matches = match verify_password_off_thread(password.to_owned(), hash).await {
+        // An unusable stored hash opens nothing.
+        Err(AuthError::Invalid(_)) => false,
+        checked => checked?,
+    };
     if !matches || disabled {
         return Ok(None);
     }

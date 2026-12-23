@@ -14,9 +14,10 @@ use flakeradar_db::DbError;
 use flakeradar_db::auth::hash_secret;
 use flakeradar_db::totp::{self as store, StoredTotp};
 use qrcodegen::{QrCode, QrCodeEcc};
-use rand::RngCore as _;
-use rand::rngs::OsRng;
-use rand::seq::SliceRandom as _;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::seq::IndexedRandom as _;
 use sea_orm::ConnectionTrait;
 use totp_rs::{Builder, Secret, Totp};
 
@@ -48,11 +49,15 @@ pub const REPAIR_STEPS: &str = "set FLAKERADAR_ENCRYPTION_KEY to the key that se
     it as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS beside the new key and restart; if the key is lost, reset 2FA for \
     each User (admin page, or `flakeradar admin reset-password <name> --clear-2fa`)";
 
-/// A fresh random secret.
+/// A fresh random secret from the operating system's generator.
+///
+/// # Panics
+///
+/// Panics when the system generator fails.
 #[must_use]
 pub fn new_secret() -> Vec<u8> {
     let mut bytes = vec![0_u8; SECRET_BYTES];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     bytes
 }
 
@@ -65,11 +70,15 @@ fn owner(user_id: i64) -> [u8; 8] {
 ///
 /// Answers `None` when the cipher refuses, which for a 20-byte secret it does
 /// not.
+///
+/// # Panics
+///
+/// Panics when the system generator supplies no nonce.
 #[must_use]
 pub fn seal(key: &TotpKey, user_id: i64, secret: &[u8]) -> Option<StoredTotp> {
     let cipher = Aes256Gcm::new(&(*key.bytes()).into());
     let mut nonce = [0_u8; NONCE_BYTES];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
     let payload = Payload {
         msg: secret,
         aad: &owner(user_id),
@@ -168,6 +177,10 @@ fn qr_svg(text: &str) -> Option<String> {
 }
 
 /// Ten fresh recovery codes, grouped in fours for reading.
+///
+/// # Panics
+///
+/// Panics when the system generator fails.
 #[must_use]
 pub fn recovery_codes() -> Vec<String> {
     std::iter::repeat_with(|| {
@@ -178,7 +191,7 @@ pub fn recovery_codes() -> Vec<String> {
             }
             code.extend(
                 RECOVERY_ALPHABET
-                    .choose(&mut OsRng)
+                    .choose(&mut UnwrapErr(SysRng))
                     .copied()
                     .map(char::from),
             );
