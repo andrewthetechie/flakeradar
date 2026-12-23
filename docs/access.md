@@ -294,10 +294,10 @@ If the server refused a request by that token, the same filters with `Outcome` s
 1. Get the Test id. Open the Test in the dashboard and read the `test` number in the URL, for example `?test=42`, or read `id` from `GET /api/tests`.
 2. Open `/admin/audit` and set `Action` to `test.quarantine`.
 3. Optionally set `Repo` to `acme/app`, `Caller kind` to `user`, and the `From` and `To` dates.
-4. Find the row with `Target` equal to the Test id. The `Caller` column shows the username and `user` kind. `When` gives the time, `Repo` gives the Repo, and `IP` gives the address.
+4. Find the row with `Target` equal to `test:` and the Test id, for example `test:42`. The `Caller` column shows the username and `user` kind. `When` gives the time, `Repo` gives the Repo, and `IP` gives the address.
 5. Set `Action` to `test.unquarantine` to find who cleared the quarantine. Set `Outcome` to `denied` to find refused attempts, such as an API token that tried to quarantine.
 
-`Target` is the Test id. A `test.quarantine` row with Outcome `ok` is the decision itself.
+`Target` names the Test as `test:<id>`. A `test.quarantine` row with Outcome `ok` is the decision itself.
 
 ### Other common filters
 

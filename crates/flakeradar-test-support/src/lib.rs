@@ -21,7 +21,6 @@
     )
 )]
 
-mod alloc;
 mod app;
 mod caller;
 mod clock;
@@ -37,8 +36,6 @@ mod postgres;
 mod snapshot;
 mod wait;
 
-#[doc(inline)]
-pub use alloc::{Counting, live_bytes};
 #[doc(inline)]
 pub use app::{
     MemoryAssets, Reply, Unanswered, app, app_serving, app_with, get, post, request,

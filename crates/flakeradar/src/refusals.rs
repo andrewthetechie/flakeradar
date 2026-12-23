@@ -12,8 +12,8 @@
 //!
 //! Each key performs at most 33 lookups in a window: the running lookup plus at
 //! most 32 queued targets. A stream of missing ids therefore cannot become one
-//! lookup per request, and a window whose lookups all missed while it counted
-//! refusals stands in one entry without a Repo, which says nothing about any id.
+//! lookup per request, and a window that spends them all without finding a row
+//! stands in one entry without a Repo, which says nothing about any id.
 //! A failed window write releases the key for its next refusal, and a failed
 //! count flush keeps the counts for the next try. What waits for an entry is an
 //! [`AuditCaller`], never a `Caller`: an entry needs no Access or Scope, and a
@@ -867,34 +867,38 @@ pub(crate) fn deny_miss(
 }
 
 impl RefusalLimit {
-    /// Stands a window's counted refusals in one entry without a Repo or a
-    /// target.
+    /// The ticket of the stand-in entry, when `missed` was the last lookup of
+    /// its window and no row was found.
     ///
-    /// Only after the window's last lookup missed with nothing left to look up,
-    /// and only while it still counts refusals. The entry names the Caller and,
-    /// on the next flush, the number; it carries no id, so it cannot say whether
-    /// one exists. A failed write releases the window without counting, since
-    /// the ticket stands for refusals already counted.
+    /// Until then a later id can still be looked up and get its own entry.
+    fn claim_stand_in(&self, missed: &Ticket) -> Option<Ticket> {
+        let mut state = self.state();
+        let window = state.windows.get_mut(&missed.key)?;
+        if window.opened != missed.opened
+            || window.entry.is_some()
+            || window.in_flight
+            || window.lookups < MAX_LOOKUPS
+        {
+            return None;
+        }
+        window.in_flight = true;
+        Some(Ticket {
+            key: missed.key.clone(),
+            opened: missed.opened,
+            now: missed.now,
+            counted: false,
+        })
+    }
+
+    /// Writes the stand-in entry of a window that spent its lookups on ids
+    /// that do not exist.
+    ///
+    /// Later ids in that window are only counted, so the entry names the Caller
+    /// and, on the next flush, their number. It carries no id, so it cannot say
+    /// whether one exists. A failed write releases the window without counting.
     async fn stand_in(&self, job: &DenialJob) {
-        let ticket = {
-            let mut state = self.state();
-            let Some(window) = state.windows.get_mut(&job.ticket.key) else {
-                return;
-            };
-            if window.opened != job.ticket.opened
-                || window.entry.is_some()
-                || window.in_flight
-                || window.suppressed == 0
-            {
-                return;
-            }
-            window.in_flight = true;
-            Ticket {
-                key: job.ticket.key.clone(),
-                opened: job.ticket.opened,
-                now: job.ticket.now,
-                counted: false,
-            }
+        let Some(ticket) = self.claim_stand_in(&job.ticket) else {
+            return;
         };
         let entry = entry_of(&ticket, job.caller.clone(), None, None, job.ip.as_deref());
         match audit::record_returning_id(&job.pool, entry).await {
@@ -1158,5 +1162,39 @@ mod tests {
         let ticket = admit(CAPACITY * 5, now + Duration::minutes(1)).expect("room again");
         assert_ne!(ticket.key.source, OTHER_SOURCES);
         assert_eq!(limit.state().windows.len(), 1);
+    }
+
+    #[test]
+    fn a_window_stands_in_only_once_its_lookups_are_spent() {
+        let limit = RefusalLimit::default();
+        let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+        let miss = |id| PendingDenial {
+            caller: nobody(),
+            ip: None,
+            target: Target::Test,
+            id,
+            at: now,
+        };
+        let admit = |ip, id| limit.admit("a", "r", None, None, Some(ip), now, Some(&miss(id)));
+
+        // Two quick missing ids leave lookups to spend, so a later existing id
+        // must still be looked up rather than counted into an entry without a row.
+        let first = admit("192.0.2.1", 1).expect("looked up");
+        assert!(admit("192.0.2.1", 2).is_none(), "queued behind the first");
+        let _ = limit.next_after_miss(&first).expect("the second is next");
+        assert!(limit.next_after_miss(&first).is_none(), "nothing left");
+        assert!(limit.claim_stand_in(&first).is_none());
+        assert!(admit("192.0.2.1", 3).is_some(), "still looked up");
+
+        // Paced one at a time, nothing is ever counted, yet the window runs out
+        // of lookups and every later id goes unread.
+        let mut stand_ins = 0;
+        for n in 0..MAX_LOOKUPS {
+            let id = 100 + i64::try_from(n).expect("a small number");
+            let ticket = admit("192.0.2.2", id).expect("within the budget");
+            assert!(limit.next_after_miss(&ticket).is_none());
+            stand_ins += usize::from(limit.claim_stand_in(&ticket).is_some());
+        }
+        assert_eq!(stand_ins, 1, "the last miss names the Caller");
     }
 }
