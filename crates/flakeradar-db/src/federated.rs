@@ -258,16 +258,21 @@ async fn create_federated_session(
 /// # Errors
 ///
 /// Returns [`AuthError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the transaction's lock order and commit branches read best in one function"
+)]
 pub async fn sign_in(
     db: &(impl ConnectionTrait + TransactionTrait),
     identity: &VerifiedIdentity,
-    link_secret: Option<&str>,
+    link: Option<i64>,
     facts: SignInFacts<'_>,
     now: DateTimeWithTimeZone,
 ) -> Result<SignInOutcome, AuthError> {
     let transaction = db.begin().await?;
-    let linked_user = match link_secret {
-        Some(secret) => match link::peek(&transaction, secret).await? {
+    let has_link = link.is_some();
+    let linked_user = match link {
+        Some(link_id) => match link::peek(&transaction, link_id).await? {
             Some(row) => Some(row.user_id),
             None => {
                 let actor = anonymous_caller(identity.username.as_deref());
@@ -283,10 +288,10 @@ pub async fn sign_in(
         },
         None => None,
     };
-    let identity_user = if link_secret.is_none() {
-        identity_owner(&transaction, &identity.issuer, &identity.subject, false).await?
-    } else {
+    let identity_user = if has_link {
         None
+    } else {
+        identity_owner(&transaction, &identity.issuer, &identity.subject, false).await?
     };
     let Some(user_id) = linked_user.or(identity_user) else {
         let actor = anonymous_caller(identity.username.as_deref());
@@ -302,14 +307,14 @@ pub async fn sign_in(
 
     // Admin paths lock active admins before the target User row; a link login
     // takes the same order before it may convert a local admin.
-    let active_admins = if link_secret.is_some() {
+    let active_admins = if has_link {
         Some(lock_active_admins(&transaction).await?)
     } else {
         None
     };
     let Some(current) = lock_user(&transaction, user_id).await? else {
         let actor = anonymous_caller(identity.username.as_deref());
-        let refusal = if link_secret.is_some() {
+        let refusal = if has_link {
             SignInRefusal::LinkUnknown
         } else {
             SignInRefusal::UnknownIdentity
@@ -322,7 +327,7 @@ pub async fn sign_in(
         return commit_refusal(transaction, &actor, facts.ip, SignInRefusal::Disabled, now).await;
     }
 
-    let Some(secret) = link_secret else {
+    let Some(link_id) = link else {
         // Known identity: the row must still name this User.
         let owner = identity_owner(&transaction, &identity.issuer, &identity.subject, true).await?;
         if owner != Some(user_id) {
@@ -376,7 +381,7 @@ pub async fn sign_in(
     };
 
     // Link path: claim under lock without stamping, refuse without spending.
-    let claim = link::claim(&transaction, secret, now).await?;
+    let claim = link::claim(&transaction, link_id, now).await?;
     let link_row = match claim {
         LinkClaim::Claimed(row) if row.user_id == user_id => row,
         LinkClaim::Used => {
@@ -444,6 +449,13 @@ pub async fn sign_in(
             ))
             .await?;
     }
+    let had_identity = one(
+        &transaction,
+        "SELECT 1 AS found FROM user_identities WHERE user_id = $1".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    .is_some();
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -506,7 +518,10 @@ pub async fn sign_in(
         .await?;
     let _ = oauth::end_grants(&transaction, user_id, now).await?;
     if !link::mark_used(&transaction, link_row.id, now).await? {
-        return commit_refusal(transaction, &actor, facts.ip, SignInRefusal::LinkUsed, now).await;
+        transaction.rollback().await?;
+        return Err(AuthError::Database(DbError::Database(
+            sea_orm::DbErr::Custom("a claimed link was already spent".to_owned()),
+        )));
     }
     transaction
         .execute_raw(Statement::from_sql_and_values(
@@ -525,7 +540,7 @@ pub async fn sign_in(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some(json!({ "replaced": !converting })),
+            detail: Some(json!({ "replaced": had_identity })),
             at: now,
         },
     )

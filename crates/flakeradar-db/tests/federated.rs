@@ -80,21 +80,28 @@ fn facts() -> SignInFacts<'static> {
     }
 }
 
+async fn make_link(
+    db: &TestDb,
+    user_id: i64,
+    secret: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> i64 {
+    link::create(db.connection(), user_id, secret, &Caller::cli(), None, now)
+        .await
+        .expect("a link");
+    link::preview(db.connection(), secret, now)
+        .await
+        .expect("preview")
+        .expect("a live link")
+        .link_id
+}
+
 #[tokio::test]
 async fn a_refused_link_login_keeps_the_link_and_a_later_login_spends_it() {
     let db = TestDb::new().await.expect("a test database");
     let user_id = local_user(&db, "pending", false).await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(
-        db.connection(),
-        user_id,
-        "link-secret",
-        &Caller::cli(),
-        None,
-        now,
-    )
-    .await
-    .expect("a link");
+    let link_id = make_link(&db, user_id, "link-secret", now).await;
     db.connection()
         .execute_unprepared("UPDATE users SET disabled_at = now()")
         .await
@@ -103,7 +110,7 @@ async fn a_refused_link_login_keeps_the_link_and_a_later_login_spends_it() {
     let refused = federated::sign_in(
         db.connection(),
         &identity("sub-1"),
-        Some("link-secret"),
+        Some(link_id),
         facts(),
         now,
     )
@@ -125,7 +132,7 @@ async fn a_refused_link_login_keeps_the_link_and_a_later_login_spends_it() {
     let signed_in = federated::sign_in(
         db.connection(),
         &identity("sub-1"),
-        Some("link-secret"),
+        Some(link_id),
         facts(),
         now,
     )
@@ -197,13 +204,11 @@ async fn a_known_identity_updates_groups_and_creates_a_session() {
     let db = TestDb::new().await.expect("a test database");
     let user_id = pending_user(&db, "ada").await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(db.connection(), user_id, "link", &Caller::cli(), None, now)
-        .await
-        .expect("link");
+    let link_id = make_link(&db, user_id, "link", now).await;
     federated::sign_in(
         db.connection(),
         &identity("sub-1"),
-        Some("link"),
+        Some(link_id),
         facts(),
         now,
     )
@@ -250,15 +255,12 @@ async fn an_identity_owned_by_another_user_refuses_the_link_without_conversion()
     let first = local_user(&db, "first", false).await;
     let second = local_user(&db, "second", false).await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    for (id, secret) in [(first, "link-first"), (second, "link-second")] {
-        link::create(db.connection(), id, secret, &Caller::cli(), None, now)
-            .await
-            .expect("link");
-    }
+    let first_link = make_link(&db, first, "link-first", now).await;
+    let second_link = make_link(&db, second, "link-second", now).await;
     federated::sign_in(
         db.connection(),
         &identity("shared"),
-        Some("link-first"),
+        Some(first_link),
         facts(),
         now,
     )
@@ -267,7 +269,7 @@ async fn an_identity_owned_by_another_user_refuses_the_link_without_conversion()
     let refused = federated::sign_in(
         db.connection(),
         &identity("shared"),
-        Some("link-second"),
+        Some(second_link),
         facts(),
         now,
     )
@@ -300,20 +302,11 @@ async fn the_last_local_admin_cannot_be_converted_by_link() {
     let db = TestDb::new().await.expect("a test database");
     let admin = local_user(&db, "root", true).await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(
-        db.connection(),
-        admin,
-        "admin-link",
-        &Caller::cli(),
-        None,
-        now,
-    )
-    .await
-    .expect("link");
+    let admin_link = make_link(&db, admin, "admin-link", now).await;
     let refused = federated::sign_in(
         db.connection(),
         &identity("root-sub"),
-        Some("admin-link"),
+        Some(admin_link),
         facts(),
         now,
     )
@@ -334,7 +327,7 @@ async fn the_last_local_admin_cannot_be_converted_by_link() {
     let signed_in = federated::sign_in(
         db.connection(),
         &identity("root-sub"),
-        Some("admin-link"),
+        Some(admin_link),
         facts(),
         now,
     )
@@ -348,12 +341,10 @@ async fn two_logins_with_one_link_have_one_winner() {
     let db = TestDb::new().await.expect("a test database");
     let user = pending_user(&db, "p").await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(db.connection(), user, "once", &Caller::cli(), None, now)
-        .await
-        .expect("link");
+    let link_id = make_link(&db, user, "once", now).await;
     let who = identity("sub");
-    let first = federated::sign_in(db.connection(), &who, Some("once"), facts(), now);
-    let second = federated::sign_in(db.connection(), &who, Some("once"), facts(), now);
+    let first = federated::sign_in(db.connection(), &who, Some(link_id), facts(), now);
+    let second = federated::sign_in(db.connection(), &who, Some(link_id), facts(), now);
     let (left, right) = tokio::join!(first, second);
     let left = left.expect("no database error");
     let right = right.expect("no database error");
@@ -370,11 +361,9 @@ async fn concurrent_admin_changes_serialize_with_sign_in() {
         let db = TestDb::new().await.expect("a test database");
         let user = local_user(&db, "target", false).await;
         let now = FIXTURE_INSTANT.fixed_offset();
-        link::create(db.connection(), user, "link", &Caller::cli(), None, now)
-            .await
-            .expect("link");
+        let link_id = make_link(&db, user, "link", now).await;
         let who = identity("sub");
-        let sign_in = federated::sign_in(db.connection(), &who, Some("link"), facts(), now);
+        let sign_in = federated::sign_in(db.connection(), &who, Some(link_id), facts(), now);
         let admin = async {
             match action {
                 "delete" => {
@@ -416,20 +405,11 @@ async fn a_federated_admin_does_not_count_as_a_local_admin() {
         .await
         .expect("identity");
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(
-        db.connection(),
-        local_admin,
-        "admin-link",
-        &Caller::cli(),
-        None,
-        now,
-    )
-    .await
-    .expect("link");
+    let admin_link = make_link(&db, local_admin, "admin-link", now).await;
     let refused = federated::sign_in(
         db.connection(),
         &identity("admin-sub"),
-        Some("admin-link"),
+        Some(admin_link),
         facts(),
         now,
     )
@@ -446,13 +426,11 @@ async fn set_password_converts_a_federated_user_to_local_and_ends_its_access() {
     let db = TestDb::new().await.expect("a test database");
     let user = pending_user(&db, "p").await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(db.connection(), user, "link", &Caller::cli(), None, now)
-        .await
-        .expect("link");
+    let link_id = make_link(&db, user, "link", now).await;
     federated::sign_in(
         db.connection(),
         &identity("sub"),
-        Some("link"),
+        Some(link_id),
         facts(),
         now,
     )
@@ -549,11 +527,9 @@ async fn concurrent_password_conversion_serializes_with_sign_in() {
     let db = TestDb::new().await.expect("a test database");
     let user = local_user(&db, "target", false).await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(db.connection(), user, "link", &Caller::cli(), None, now)
-        .await
-        .expect("link");
+    let link_id = make_link(&db, user, "link", now).await;
     let who = identity("sub");
-    let sign_in = federated::sign_in(db.connection(), &who, Some("link"), facts(), now);
+    let sign_in = federated::sign_in(db.connection(), &who, Some(link_id), facts(), now);
     let cli = Caller::cli();
     let reset = db_auth::set_password_hash(
         db.connection(),
@@ -575,13 +551,11 @@ async fn a_federated_session_ends_at_the_provider_login_age_but_a_local_one_does
     let local = local_user(&db, "local", false).await;
     let pending = pending_user(&db, "fed").await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(db.connection(), pending, "link", &Caller::cli(), None, now)
-        .await
-        .expect("link");
+    let link_id = make_link(&db, pending, "link", now).await;
     let signed = federated::sign_in(
         db.connection(),
         &identity("sub"),
-        Some("link"),
+        Some(link_id),
         facts(),
         now,
     )
@@ -623,13 +597,11 @@ async fn a_federated_user_cannot_sign_in_with_a_password() {
     let db = TestDb::new().await.expect("a test database");
     let pending = pending_user(&db, "fed").await;
     let now = FIXTURE_INSTANT.fixed_offset();
-    link::create(db.connection(), pending, "link", &Caller::cli(), None, now)
-        .await
-        .expect("link");
+    let link_id = make_link(&db, pending, "link", now).await;
     federated::sign_in(
         db.connection(),
         &identity("sub"),
-        Some("link"),
+        Some(link_id),
         facts(),
         now,
     )
@@ -650,4 +622,147 @@ async fn a_federated_user_cannot_sign_in_with_a_password() {
     .await
     .expect("attempt");
     assert_eq!(started, flakeradar_db::login::Started::Refused);
+}
+
+#[tokio::test]
+async fn a_first_link_login_audits_replaced_false_and_a_relink_true() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "p").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let first = make_link(&db, user, "first", now).await;
+    federated::sign_in(
+        db.connection(),
+        &identity("sub-1"),
+        Some(first),
+        facts(),
+        now,
+    )
+    .await
+    .expect("first login");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT detail ->> 'replaced' AS replaced FROM audit_events \
+              WHERE action = 'link.use' ORDER BY id DESC LIMIT 1"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(
+        row.try_get::<String>("", "replaced").expect("replaced"),
+        "false"
+    );
+
+    let second = make_link(&db, user, "second", now).await;
+    federated::sign_in(
+        db.connection(),
+        &identity("sub-2"),
+        Some(second),
+        facts(),
+        now,
+    )
+    .await
+    .expect("second login");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT detail ->> 'replaced' AS replaced FROM audit_events \
+              WHERE action = 'link.use' ORDER BY id DESC LIMIT 1"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(
+        row.try_get::<String>("", "replaced").expect("replaced"),
+        "true"
+    );
+}
+
+#[tokio::test]
+async fn a_federated_admin_can_be_disabled_demoted_and_deleted() {
+    async fn federated_admin(db: &TestDb, name: &str) -> i64 {
+        db.connection()
+            .execute_unprepared(&format!(
+                "INSERT INTO users \
+                 (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+                 VALUES ('{name}', '{name}', NULL, 'admin', true, now(), 'test')"
+            ))
+            .await
+            .expect("a federated admin");
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                format!("SELECT id FROM users WHERE username_key = '{name}'"),
+            ))
+            .await
+            .expect("user read")
+            .expect("one row");
+        row.try_get("", "id").expect("an id")
+    }
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+
+    let disabled = federated_admin(&db, "disabled").await;
+    db_auth::disable_user(db.connection(), disabled, &cli, None, now)
+        .await
+        .expect("a federated admin can be disabled with no local admin");
+
+    let demoted = federated_admin(&db, "demoted").await;
+    db_auth::update_user(
+        db.connection(),
+        demoted,
+        &db_auth::UserPatch {
+            access_level: Some(flakeradar_core::auth::AccessLevel::Read),
+            all_repos: Some(true),
+            repos: None,
+        },
+        &cli,
+        None,
+        now,
+    )
+    .await
+    .expect("a federated admin can be demoted with no local admin");
+
+    let deleted = federated_admin(&db, "deleted").await;
+    db_auth::delete_user(db.connection(), deleted, &cli, None, now)
+        .await
+        .expect("a federated admin can be deleted with no local admin");
+}
+
+#[tokio::test]
+async fn concurrent_password_reset_of_federated_user_serializes_with_sign_in() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "fed").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let link_id = make_link(&db, user, "link", now).await;
+    federated::sign_in(
+        db.connection(),
+        &identity("sub"),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await
+    .expect("linked");
+    let who = identity("sub");
+    let sign_in = federated::sign_in(db.connection(), &who, None, facts(), now);
+    let cli = Caller::cli();
+    let reset = db_auth::set_password_hash(
+        db.connection(),
+        user,
+        "another-hash".to_owned(),
+        false,
+        &cli,
+        None,
+        now,
+    );
+    let (signed, reset) = tokio::join!(sign_in, reset);
+    let _ = signed.expect("no database error from sign-in");
+    reset.expect("no database error from reset");
 }

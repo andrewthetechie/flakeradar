@@ -81,6 +81,7 @@ BEGIN
                 USING ERRCODE = ''23514'';
         END IF;
     ELSIF TG_TABLE_NAME = ''user_identities'' THEN
+        PERFORM 1 FROM public.users u WHERE u.id = NEW.user_id FOR UPDATE;
         IF EXISTS (SELECT 1 FROM public.users u
                    WHERE u.id = NEW.user_id AND u.password_hash IS NOT NULL) THEN
             RAISE EXCEPTION ''a User cannot have both a password and a provider identity''

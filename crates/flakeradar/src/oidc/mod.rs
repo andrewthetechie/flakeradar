@@ -107,7 +107,7 @@ pub enum ProviderError {
 }
 
 /// The browser facts of one login start.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthorizationStart {
     /// The provider authorization URL the browser is sent to.
     pub authorize_url: Url,
@@ -119,8 +119,14 @@ pub struct AuthorizationStart {
     pub pkce_verifier: String,
 }
 
+impl std::fmt::Debug for AuthorizationStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationStart").finish_non_exhaustive()
+    }
+}
+
 /// The callback values from the provider.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct CallbackInput<'a> {
     /// The authorization code.
     pub code: &'a str,
@@ -128,8 +134,14 @@ pub struct CallbackInput<'a> {
     pub issuer: Option<&'a str>,
 }
 
+impl std::fmt::Debug for CallbackInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackInput").finish_non_exhaustive()
+    }
+}
+
 /// The values the stored login transaction expects back.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ExpectedLogin<'a> {
     /// The nonce stored at login start.
     pub nonce: &'a str,
@@ -137,11 +149,25 @@ pub struct ExpectedLogin<'a> {
     pub pkce_verifier: &'a str,
 }
 
+impl std::fmt::Debug for ExpectedLogin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpectedLogin").finish_non_exhaustive()
+    }
+}
+
 /// One HTTP response read with a size bound.
-#[derive(Debug)]
 struct BoundedResponse {
     status: reqwest::StatusCode,
     body: Vec<u8>,
+}
+
+impl std::fmt::Debug for BoundedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// An error from the bounded HTTP transport used by `openidconnect`.
@@ -689,7 +715,10 @@ fn claim_groups(claims: &Value, name: &str) -> Groups {
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_groups, provider_url_is_secure};
+    use super::{
+        AuthorizationStart, BoundedResponse, CallbackInput, ExpectedLogin, claim_groups,
+        provider_url_is_secure,
+    };
     use flakeradar_core::federated::Groups;
     use serde_json::json;
 
@@ -701,6 +730,40 @@ mod tests {
         assert!(provider_url_is_secure("http://[::1]:8080"));
         assert!(!provider_url_is_secure("http://id.example.com"));
         assert!(!provider_url_is_secure("https://user:pass@id.example.com"));
+    }
+
+    #[test]
+    fn secrets_do_not_appear_in_debug_output() {
+        let start = AuthorizationStart {
+            authorize_url: url::Url::parse("https://id.example.com/authorize?state=secret-state")
+                .expect("a URL"),
+            state: "secret-state".to_owned(),
+            nonce: "secret-nonce".to_owned(),
+            pkce_verifier: "secret-verifier".to_owned(),
+        };
+        let debug = format!("{start:?}");
+        assert!(!debug.contains("secret-state"), "{debug}");
+        assert!(!debug.contains("secret-nonce"), "{debug}");
+        assert!(!debug.contains("secret-verifier"), "{debug}");
+        let callback = CallbackInput {
+            code: "secret-code",
+            issuer: Some("https://id.example.com"),
+        };
+        let debug = format!("{callback:?}");
+        assert!(!debug.contains("secret-code"), "{debug}");
+        let expected = ExpectedLogin {
+            nonce: "secret-nonce",
+            pkce_verifier: "secret-verifier",
+        };
+        let debug = format!("{expected:?}");
+        assert!(!debug.contains("secret-nonce"), "{debug}");
+        assert!(!debug.contains("secret-verifier"), "{debug}");
+        let response = BoundedResponse {
+            status: reqwest::StatusCode::OK,
+            body: b"secret-token-body".to_vec(),
+        };
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("secret-token-body"), "{debug}");
     }
 
     #[test]

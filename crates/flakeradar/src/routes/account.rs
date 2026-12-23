@@ -89,6 +89,13 @@ async fn confirm_password(
     let user = login::by_id(state.pool(), signed.user_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authentication required"))?;
+    if user.password_hash.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "This User signs in through the identity provider",
+        )
+        .into());
+    }
     let ip = signed.client_ip.as_deref();
     let name = flakeradar_db::auth::username_key(&user.username);
     for limit in [Limit::Address(ip), Limit::Pair(&name, ip)] {

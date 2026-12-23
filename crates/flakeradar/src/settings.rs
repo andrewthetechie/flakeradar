@@ -556,8 +556,8 @@ fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError
     let client_id_raw = non_empty("OIDC_CLIENT_ID");
     let secret_raw = raw
         .raw("OIDC_CLIENT_SECRET")
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
     let secret_file = non_empty("OIDC_CLIENT_SECRET_FILE");
     let button_raw = non_empty("OIDC_BUTTON_LABEL");
     let scopes_raw = non_empty("OIDC_SCOPES");
@@ -604,7 +604,7 @@ fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError
                 }
             })?;
             let secret = text.trim_end_matches(['\r', '\n']).to_owned();
-            if secret.is_empty() {
+            if secret.trim().is_empty() {
                 return Err(SettingsError::OidcConfig {
                     variable: "FLAKERADAR_OIDC_CLIENT_SECRET_FILE".to_owned(),
                     detail: "holds no client secret".to_owned(),

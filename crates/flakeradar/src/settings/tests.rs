@@ -1087,6 +1087,37 @@ fn the_github_projection_agrees_with_the_flat_fields() {
 }
 
 #[test]
+fn a_whitespace_only_client_secret_counts_as_missing() {
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "   "),
+    ]))
+    .expect_err("a whitespace-only secret is not set");
+    assert!(
+        error.to_string().contains("FLAKERADAR_OIDC_CLIENT_SECRET"),
+        "{error}"
+    );
+    let settings = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "  trimmed-secret  "),
+    ]))
+    .expect("a padded secret is trimmed");
+    assert_eq!(
+        settings
+            .oidc
+            .as_ref()
+            .expect("OIDC settings")
+            .client_secret
+            .expose(),
+        "trimmed-secret"
+    );
+}
+
+#[test]
 fn incomplete_or_invalid_oidc_settings_name_the_variable_without_the_secret() {
     let error = Settings::from_map(&map(&[(
         "FLAKERADAR_OIDC_ISSUER",

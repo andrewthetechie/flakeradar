@@ -19,7 +19,7 @@ use crate::sql::{get, one};
 pub const REQUEST_MINUTES: i64 = 10;
 
 /// The facts stored when a provider login starts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct NewLoginRequest<'a> {
     /// The SHA-256 hash of the state sent to the provider.
     pub state_hash: &'a str,
@@ -35,8 +35,14 @@ pub struct NewLoginRequest<'a> {
     pub link_id: Option<i64>,
 }
 
+impl std::fmt::Debug for NewLoginRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewLoginRequest").finish_non_exhaustive()
+    }
+}
+
 /// A claimed login request, with the values the callback needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClaimedLogin {
     /// The request's id.
     pub id: i64,
@@ -48,6 +54,12 @@ pub struct ClaimedLogin {
     pub return_to: String,
     /// The link row named at start, when signing in through a link.
     pub link_id: Option<i64>,
+}
+
+impl std::fmt::Debug for ClaimedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimedLogin").finish_non_exhaustive()
+    }
 }
 
 /// Stores one login transaction, dropping expired rows first.

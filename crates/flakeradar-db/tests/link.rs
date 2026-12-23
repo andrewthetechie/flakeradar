@@ -47,13 +47,13 @@ async fn a_link_previews_cancels_and_is_replaced_without_leaking_use() {
         .await
         .expect("the first link");
     assert!(!first.replaced);
-    assert_eq!(
-        link::preview(db.connection(), "secret-one", now)
-            .await
-            .expect("preview")
-            .map(|preview| preview.username),
-        Some("pending".to_owned())
-    );
+    let preview = link::preview(db.connection(), "secret-one", now)
+        .await
+        .expect("preview")
+        .expect("a live link");
+    assert_eq!(preview.username, "pending");
+    let first_link_id = preview.link_id;
+    assert!(first_link_id > 0);
     assert_eq!(
         link::active_expiry(db.connection(), user_id, now)
             .await
@@ -105,8 +105,13 @@ async fn a_claim_locks_without_stamping_and_only_mark_used_spends_it() {
     link::create(db.connection(), user_id, "secret", &cli, None, now)
         .await
         .expect("the link");
+    let link_id = link::preview(db.connection(), "secret", now)
+        .await
+        .expect("preview")
+        .expect("a live link")
+        .link_id;
 
-    let claim = link::claim(db.connection(), "secret", now)
+    let claim = link::claim(db.connection(), link_id, now)
         .await
         .expect("claim");
     let LinkClaim::Claimed(row) = claim else {
@@ -137,7 +142,7 @@ async fn a_claim_locks_without_stamping_and_only_mark_used_spends_it() {
         None
     );
     assert_eq!(
-        link::claim(db.connection(), "secret", now)
+        link::claim(db.connection(), link_id, now)
             .await
             .expect("claim after use"),
         LinkClaim::Used
@@ -153,15 +158,20 @@ async fn an_expired_link_is_refused_and_an_unknown_link_is_unknown() {
     link::create(db.connection(), user_id, "expired", &cli, None, now)
         .await
         .expect("the link");
+    let expired_id = link::preview(db.connection(), "expired", now)
+        .await
+        .expect("preview")
+        .expect("a live link")
+        .link_id;
     let later = now + Duration::days(8);
     assert_eq!(
-        link::claim(db.connection(), "expired", later)
+        link::claim(db.connection(), expired_id, later)
             .await
             .expect("claim expired"),
         LinkClaim::Expired
     );
     assert_eq!(
-        link::claim(db.connection(), "missing", later)
+        link::claim(db.connection(), 999_999, later)
             .await
             .expect("claim unknown"),
         LinkClaim::Unknown
@@ -222,4 +232,29 @@ async fn a_login_request_answers_once_for_the_bound_browser_only() {
             .expect("expired claim"),
         None
     );
+}
+
+#[test]
+fn login_secrets_do_not_appear_in_debug_output() {
+    let new = NewLoginRequest {
+        state_hash: "secret-state-hash",
+        browser_hash: "secret-browser-hash",
+        nonce: "secret-nonce",
+        pkce_verifier: "secret-verifier",
+        return_to: "/account",
+        link_id: Some(7),
+    };
+    let debug = format!("{new:?}");
+    assert!(!debug.contains("secret-nonce"), "{debug}");
+    assert!(!debug.contains("secret-verifier"), "{debug}");
+    let claimed = oidc_login::ClaimedLogin {
+        id: 1,
+        nonce: "secret-nonce".to_owned(),
+        pkce_verifier: "secret-verifier".to_owned(),
+        return_to: "/account".to_owned(),
+        link_id: Some(7),
+    };
+    let debug = format!("{claimed:?}");
+    assert!(!debug.contains("secret-nonce"), "{debug}");
+    assert!(!debug.contains("secret-verifier"), "{debug}");
 }

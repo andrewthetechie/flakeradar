@@ -815,9 +815,22 @@ pub(crate) async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<
     Ok(ids)
 }
 
-/// Refuses a change that would leave no active admin.
-fn guard_last_admin(active_admins: &[i64], target: &UserOut) -> Result<(), AuthError> {
-    if target.access_level.is_admin()
+/// Whether the User signs in with a local password.
+async fn is_local_user(db: &impl ConnectionTrait, user_id: i64) -> Result<bool, AuthError> {
+    let row = one(
+        db,
+        "SELECT password_hash IS NOT NULL AS local FROM users WHERE id = $1".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
+    Ok(get(&row, "local")?)
+}
+
+/// Refuses a change that would leave no active local admin.
+fn guard_last_admin(active_admins: &[i64], target: &UserOut, local: bool) -> Result<(), AuthError> {
+    if local
+        && target.access_level.is_admin()
         && target.disabled_at.is_none()
         && !active_admins.iter().any(|id| *id != target.id)
     {
@@ -851,7 +864,8 @@ pub async fn update_user(
     };
     let new_access = patch.access_level.unwrap_or(current.access_level);
     if !new_access.is_admin() {
-        guard_last_admin(&active_admins, &current)?;
+        let local = is_local_user(&transaction, user_id).await?;
+        guard_last_admin(&active_admins, &current, local)?;
     }
     if current.access_level.is_admin()
         && !new_access.is_admin()
@@ -945,7 +959,8 @@ pub async fn disable_user(
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     if current.disabled_at.is_none() {
-        guard_last_admin(&active_admins, &current)?;
+        let local = is_local_user(&transaction, user_id).await?;
+        guard_last_admin(&active_admins, &current, local)?;
         let ended = oauth::end_grants(&transaction, user_id, now).await?;
         transaction
             .execute_raw(Statement::from_sql_and_values(
@@ -1049,7 +1064,8 @@ pub async fn delete_user(
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
-    guard_last_admin(&active_admins, &current)?;
+    let local = is_local_user(&transaction, user_id).await?;
+    guard_last_admin(&active_admins, &current, local)?;
     let ended = oauth::end_grants(&transaction, user_id, now).await?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
@@ -1113,17 +1129,21 @@ pub async fn set_password_hash(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
+    let Some(locked) = one(
+        &transaction,
+        "SELECT password_hash FROM users WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("User not found".to_owned()));
+    };
+    let federated = get::<Option<String>>(&locked, "password_hash")?.is_none();
     let Some(current) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
-    let federated = one(
-        &transaction,
-        "SELECT password_hash IS NULL AS federated FROM users WHERE id = $1".to_owned(),
-        vec![Value::from(user_id)],
-    )
-    .await?
-    .is_some_and(|row| get::<bool>(&row, "federated").unwrap_or(false));
     if federated {
         transaction
             .execute_raw(Statement::from_sql_and_values(

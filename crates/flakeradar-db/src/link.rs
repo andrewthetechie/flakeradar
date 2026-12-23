@@ -24,6 +24,8 @@ pub const LINK_DAYS: i64 = 7;
 /// The User a live link names, without consuming it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkPreview {
+    /// The link's id.
+    pub link_id: i64,
     /// The User the link belongs to.
     pub user_id: i64,
     /// That User's username.
@@ -59,7 +61,7 @@ pub enum LinkClaim {
     Used,
     /// The link expired.
     Expired,
-    /// No link has that hash.
+    /// No link has that id.
     Unknown,
 }
 
@@ -190,7 +192,7 @@ pub async fn preview(
 ) -> Result<Option<LinkPreview>, DbError> {
     let row = one(
         db,
-        "SELECT l.user_id, u.username FROM user_login_links l \
+        "SELECT l.id AS link_id, l.user_id, u.username FROM user_login_links l \
            JOIN users u ON u.id = l.user_id \
           WHERE l.secret_hash = $1 AND l.used_at IS NULL AND l.expires_at > $2"
             .to_owned(),
@@ -199,6 +201,7 @@ pub async fn preview(
     .await?;
     row.map(|row| {
         Ok(LinkPreview {
+            link_id: get(&row, "link_id")?,
             user_id: get(&row, "user_id")?,
             username: get(&row, "username")?,
         })
@@ -228,16 +231,16 @@ pub async fn active_expiry(
     row.map(|row| timestamp(&row, "expires_at")).transpose()
 }
 
-/// Reads the live link row for a hash without locking or spending it.
+/// Reads a link row by its id without locking or spending it.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the query fails.
-pub async fn peek(db: &impl ConnectionTrait, secret: &str) -> Result<Option<LinkRow>, DbError> {
+pub async fn peek(db: &impl ConnectionTrait, link_id: i64) -> Result<Option<LinkRow>, DbError> {
     let row = one(
         db,
-        "SELECT id, user_id, expires_at FROM user_login_links WHERE secret_hash = $1".to_owned(),
-        vec![Value::from(hash_secret(secret))],
+        "SELECT id, user_id, expires_at FROM user_login_links WHERE id = $1".to_owned(),
+        vec![Value::from(link_id)],
     )
     .await?;
     row.map(|row| {
@@ -250,7 +253,7 @@ pub async fn peek(db: &impl ConnectionTrait, secret: &str) -> Result<Option<Link
     .transpose()
 }
 
-/// Locks a link row by its hash without spending it.
+/// Locks a link row by its id without spending it.
 ///
 /// Marks nothing used, so a refused login can roll back and leave the link
 /// usable. [`mark_used`] stamps it on the success branch.
@@ -260,37 +263,15 @@ pub async fn peek(db: &impl ConnectionTrait, secret: &str) -> Result<Option<Link
 /// Returns [`DbError::Database`] when a statement fails.
 pub async fn claim(
     db: &impl ConnectionTrait,
-    secret: &str,
+    link_id: i64,
     now: DateTimeWithTimeZone,
 ) -> Result<LinkClaim, DbError> {
-    let hash = hash_secret(secret);
     let row = one(
         db,
         "SELECT id, user_id, expires_at, used_at FROM user_login_links \
-          WHERE secret_hash = $1 FOR UPDATE"
+          WHERE id = $1 FOR UPDATE"
             .to_owned(),
-        vec![Value::from(hash.clone())],
-    )
-    .await?;
-    if let Some(row) = row {
-        if optional_timestamp(&row, "used_at")?.is_some() {
-            return Ok(LinkClaim::Used);
-        }
-        let expires_at: DateTimeWithTimeZone = get(&row, "expires_at")?;
-        if expires_at <= now {
-            return Ok(LinkClaim::Expired);
-        }
-        return Ok(LinkClaim::Claimed(LinkRow {
-            id: get(&row, "id")?,
-            user_id: get(&row, "user_id")?,
-            expires_at,
-        }));
-    }
-    // No locked row: a concurrent finish may have spent it, or it expired.
-    let row = one(
-        db,
-        "SELECT expires_at, used_at FROM user_login_links WHERE secret_hash = $1".to_owned(),
-        vec![Value::from(hash)],
+        vec![Value::from(link_id)],
     )
     .await?;
     let Some(row) = row else {
@@ -303,7 +284,11 @@ pub async fn claim(
     if expires_at <= now {
         return Ok(LinkClaim::Expired);
     }
-    Ok(LinkClaim::Unknown)
+    Ok(LinkClaim::Claimed(LinkRow {
+        id: get(&row, "id")?,
+        user_id: get(&row, "user_id")?,
+        expires_at,
+    }))
 }
 
 /// Spends a claimed link row on the success branch.

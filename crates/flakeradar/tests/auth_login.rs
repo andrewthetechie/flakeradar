@@ -2185,3 +2185,89 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
     let direct = db_auth::verify_login(site.db.connection(), "ada", PASSWORD).await;
     assert!(matches!(direct, Ok(None)), "{direct:?}");
 }
+
+#[tokio::test]
+async fn a_federated_password_attempt_audits_federated_user() {
+    let site = site(&[]).await;
+    db_auth::create_federated_user(
+        site.db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "fed".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        site.clock.now(),
+    )
+    .await
+    .expect("a federated User");
+    let reply = site.login("fed", PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.json(),
+        json!({"detail": "Invalid username or password", "captcha_required": false})
+    );
+    assert_eq!(
+        site.count(
+            "audit_events WHERE action = 'login' \
+             AND detail->>'reason' = 'federated_user'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_federated_user_cannot_change_a_password_or_turn_off_2fa() {
+    let site = site(&[("FLAKERADAR_ENCRYPTION_KEY", KEY_A)]).await;
+    let user = db_auth::create_federated_user(
+        site.db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "fed".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        site.clock.now(),
+    )
+    .await
+    .expect("a federated User");
+    let (_id, secret) =
+        db_auth::create_session(site.db.connection(), user.id, site.clock.now(), None, None)
+            .await
+            .expect("a session");
+    let cookie = format!("flakeradar_session={secret}");
+    for (uri, body) in [
+        (
+            "/api/account/password",
+            json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD}),
+        ),
+        (
+            "/api/account/totp/start",
+            json!({"current_password": PASSWORD}),
+        ),
+        (
+            "/api/account/totp/disable",
+            json!({"current_password": PASSWORD}),
+        ),
+    ] {
+        let reply = site.post(uri, Some(&cookie), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::CONFLICT,
+            "{uri}: {}",
+            reply.text()
+        );
+        assert_eq!(
+            reply.json()["detail"],
+            json!("This User signs in through the identity provider"),
+            "{uri}"
+        );
+    }
+}

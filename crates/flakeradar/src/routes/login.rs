@@ -467,6 +467,9 @@ pub(crate) async fn sign_in(
             count_failure(&state, [address, username]);
             let (reason, outcome) = match &other {
                 None => ("unknown_user", AuditOutcome::Failed),
+                Some(user) if user.password_hash.is_none() => {
+                    ("federated_user", AuditOutcome::Failed)
+                }
                 Some(_) if matches => ("disabled", AuditOutcome::Denied),
                 Some(_) => ("wrong_password", AuditOutcome::Failed),
             };
