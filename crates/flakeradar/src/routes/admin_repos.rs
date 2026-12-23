@@ -87,11 +87,11 @@ fn check_destination(destination: &str, issues: &mut Vec<ValidationIssue>) {
             input: None,
             ctx: None,
         });
-    } else if has_dot_part(destination) {
+    } else if has_dot_part(destination) || destination.split('/').any(str::is_empty) {
         issues.push(ValidationIssue {
             r#type: "value_error".to_owned(),
             loc: body_loc("destination"),
-            msg: "destination must not contain a '.' or '..' path part".to_owned(),
+            msg: "destination must not contain a '.', '..' or empty path part".to_owned(),
             input: None,
             ctx: None,
         });

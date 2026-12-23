@@ -1387,7 +1387,14 @@ async fn a_destination_with_dot_parts_is_refused_on_assignments_and_trackers() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
     make_project().repo("acme/one").create(&db).await;
-    for bad in ["..", "../..", "owner/../repo", "owner/./repo"] {
+    for bad in [
+        "..",
+        "../..",
+        "owner/../repo",
+        "owner/./repo",
+        "owner/app/",
+        "owner//app",
+    ] {
         let reply = send_json(
             &app,
             Method::PUT,
@@ -1404,7 +1411,7 @@ async fn a_destination_with_dot_parts_is_refused_on_assignments_and_trackers() {
         assert!(
             reply
                 .text()
-                .contains("destination must not contain a '.' or '..' path part"),
+                .contains("destination must not contain a '.', '..' or empty path part"),
             "{bad}: {}",
             reply.text()
         );
@@ -1429,7 +1436,7 @@ async fn a_destination_with_dot_parts_is_refused_on_assignments_and_trackers() {
         assert!(
             created
                 .text()
-                .contains("must not contain a '.' or '..' path part"),
+                .contains("destination must not contain a '.', '..' or empty path part"),
             "{bad}: {}",
             created.text()
         );
@@ -1455,7 +1462,7 @@ async fn a_destination_with_dot_parts_is_refused_on_assignments_and_trackers() {
     assert!(
         patched
             .text()
-            .contains("must not contain a '.' or '..' path part"),
+            .contains("destination must not contain a '.', '..' or empty path part"),
         "{}",
         patched.text()
     );

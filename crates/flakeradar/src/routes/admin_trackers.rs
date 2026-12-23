@@ -148,10 +148,10 @@ fn check_text(field: &str, value: &str, min: usize, max: usize, issues: &mut Vec
 }
 
 fn check_destination_parts(field: &str, value: &str, issues: &mut Vec<ValidationIssue>) {
-    if has_dot_part(value) {
+    if has_dot_part(value) || value.split('/').any(str::is_empty) {
         issues.push(value_error(
             field,
-            "must not contain a '.' or '..' path part",
+            "destination must not contain a '.', '..' or empty path part",
         ));
     }
 }
