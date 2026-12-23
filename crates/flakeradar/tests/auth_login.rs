@@ -302,7 +302,7 @@ async fn state_names_setup_the_user_and_what_the_instance_offers() {
     assert_eq!(
         reply.json(),
         json!({"setup_required": true, "user": null, "totp_available": false,
-               "captcha_available": false})
+               "captcha_available": false, "provider": null})
     );
     site.user("Root", AccessLevel::Admin, false).await;
     site.user("reader", AccessLevel::Read, false).await;
