@@ -83,7 +83,7 @@ pub async fn create(
     let transaction = db.begin().await?;
     if one(
         &transaction,
-        "SELECT id FROM users WHERE id = $1".to_owned(),
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE".to_owned(),
         vec![Value::from(user_id)],
     )
     .await?
