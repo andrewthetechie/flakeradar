@@ -24,6 +24,7 @@ build() {
 
   echo "== building rustdoc =="
   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+  mkdir -p "$OUT"
   rm -rf "$OUT/rustdoc"
   cp -R target/doc "$OUT/rustdoc"
   cp "$GEN/rustdoc-index.html" "$OUT/rustdoc/index.html"
