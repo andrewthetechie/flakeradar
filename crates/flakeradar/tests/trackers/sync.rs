@@ -21,9 +21,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::support::{
     CREATED, CapturedLog, Held, Loopback, TRUNCATED, api, close_issues_after_removal,
     close_issues_after_removal_with_token, fail_link_stores, file_for, flaky_job, flaky_row,
-    flaky_test, flaky_test_in, gh_settings, lines_with, link_of, mount_close, mount_create,
-    mount_issue, mount_repo, mount_state, noted, requested_paths, stamp, stamp_link, stamp_note,
-    sync, sync_closed_issues, sync_closed_issues_with_token, sync_with, unstopped,
+    flaky_test, flaky_test_in, gh_settings, github_fixture, lines_with, link_of, mount_close,
+    mount_create, mount_issue, mount_repo, mount_state, noted, requested_paths, stamp, stamp_link,
+    stamp_note, sync, sync_closed_issues, sync_closed_issues_with_token, sync_with, unstopped,
 };
 
 #[tokio::test]
@@ -169,6 +169,27 @@ async fn the_sync_rearms_a_link_whose_issue_closed() {
         Some(22),
         "an open issue keeps its link"
     );
+}
+
+#[tokio::test]
+async fn a_sync_rearms_a_link_from_a_full_documented_closed_issue_answer() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test_in(&db, "octocat/Hello-World", "backend", "test_total").await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(1347)).await;
+    let server = MockServer::start().await;
+    let closed = github_fixture("get_issue.json")
+        .replace("\"state\": \"open\"", "\"state\": \"closed\"")
+        .replace("\"state_reason\": null", "\"state_reason\": \"completed\"");
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World/issues/1347"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(closed))
+        .mount(&server)
+        .await;
+
+    sync(&db, &server).await;
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, None, "the completed close re-arms the link");
+    assert_eq!(link.last_closed_number, Some(1347));
 }
 
 #[tokio::test]

@@ -96,6 +96,22 @@ pub fn validate_address(raw: &str) -> Result<String, AddressError> {
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
+/// Replaces credentials in `text` with `***`, without cutting it.
+///
+/// The exact token is removed first, so a token that crosses a later cut cannot
+/// survive in fragments; a `Bearer <value>` header is then masked whatever its
+/// case. Response bodies keep their full length because callers parse them;
+/// [`scrub`] cuts text that is only read as an excerpt.
+#[must_use]
+pub fn mask(text: &str, token: &str) -> String {
+    let cleaned = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "***")
+    };
+    scrub_bearer(&cleaned)
+}
+
 /// Replaces credentials in `text` with `***`, then cuts it to [`ERROR_TEXT_MAX`].
 ///
 /// The exact token is removed first, so a token that crosses the cut cannot
@@ -103,13 +119,7 @@ pub fn validate_address(raw: &str) -> Result<String, AddressError> {
 /// case.
 #[must_use]
 pub fn scrub(text: &str, token: &str) -> String {
-    let mut cleaned = if token.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(token, "***")
-    };
-    cleaned = scrub_bearer(&cleaned);
-    cleaned.chars().take(ERROR_TEXT_MAX).collect()
+    mask(text, token).chars().take(ERROR_TEXT_MAX).collect()
 }
 
 /// Replaces each case-insensitive `Bearer <value>` with `Bearer ***`.
@@ -147,7 +157,7 @@ pub struct HttpResponse {
     pub status: u16,
     /// The final response headers.
     pub headers: HeaderMap,
-    /// The response body as text.
+    /// The response body as text, with credentials masked but not cut.
     pub text: String,
     /// The URL that produced the final answer.
     pub final_url: String,
@@ -309,7 +319,7 @@ impl Http {
                     return Ok(HttpResponse {
                         status,
                         headers,
-                        text: scrub(&text, token.unwrap_or("")),
+                        text: mask(&text, token.unwrap_or("")),
                         final_url: current.as_str().to_owned(),
                         location,
                         cross_origin_redirect: true,
@@ -325,7 +335,7 @@ impl Http {
             return Ok(HttpResponse {
                 status,
                 headers,
-                text: scrub(&text, token.unwrap_or("")),
+                text: mask(&text, token.unwrap_or("")),
                 final_url: current.as_str().to_owned(),
                 location,
                 cross_origin_redirect: false,
@@ -399,6 +409,18 @@ mod tests {
         ] {
             assert!(validate_address(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    fn mask_keeps_the_whole_body_while_hiding_credentials() {
+        let body = format!(
+            "{{\"number\": 7, \"note\": \"{TOKEN}\", \"pad\": \"{}\"}}",
+            "x".repeat(400)
+        );
+        let masked = super::mask(&body, TOKEN);
+        assert!(masked.len() > ERROR_TEXT_MAX, "mask does not cut");
+        assert!(!masked.contains(TOKEN), "{masked}");
+        assert!(masked.contains("\"number\": 7"), "{masked}");
     }
 
     #[test]

@@ -8,6 +8,7 @@
     reason = "a fixture or outcome failure is the test failing loudly"
 )]
 
+use crate::support::github_fixture;
 use flakeradar::settings::Secret;
 use flakeradar::totp_key::{TotpKey, TotpKeys};
 use flakeradar::trackers::Api;
@@ -262,6 +263,111 @@ async fn create_issue_builds_urls_from_html_url_or_the_web_base_and_scrubs_error
     // The raw Api used by legacy tests also exposes the same token redaction.
     let api = Api::new(Secret::new(TOKEN), &server.uri()).expect("api");
     assert!(!format!("{api:?}").contains(TOKEN));
+}
+
+#[tokio::test]
+async fn full_documented_answers_parse_from_the_whole_body() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/octocat/Hello-World/issues"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_string(github_fixture("create_issue.json")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World/issues/1347"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(github_fixture("get_issue.json")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World/issues/99"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(github_fixture("get_repo.json")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(github_fixture("get_authenticated_user.json")),
+        )
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    assert_eq!(
+        client.check_connection().await.expect("the login parses"),
+        "Signed in as octocat"
+    );
+    let created = client
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "octocat/Hello-World",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the create answer parses");
+    assert_eq!(created.key, "1347");
+    assert_eq!(
+        created.url,
+        "https://github.com/octocat/Hello-World/issues/1347"
+    );
+    let issue = flakeradar::trackers::IssueRef {
+        tracker_id: tracker.id,
+        destination: "octocat/Hello-World".to_owned(),
+        issue_id: "1347".to_owned(),
+        key: "1347".to_owned(),
+        url: "https://github.com/octocat/Hello-World/issues/1347".to_owned(),
+    };
+    let outcomes = client
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect("the get-issue answer parses");
+    match outcomes.first() {
+        Some(flakeradar::trackers::IssueOutcome::Open(found)) => {
+            assert_eq!(found.key, "1347");
+            assert_eq!(
+                found.url,
+                "https://github.com/octocat/Hello-World/issues/1347"
+            );
+        }
+        other => panic!("expected an open outcome, got {other:?}"),
+    }
+    let missing = flakeradar::trackers::IssueRef {
+        issue_id: "99".to_owned(),
+        key: "99".to_owned(),
+        ..issue
+    };
+    let outcomes = client
+        .read_states(std::slice::from_ref(&missing))
+        .await
+        .expect("the 404 probes the repo");
+    assert!(matches!(
+        outcomes.first(),
+        Some(flakeradar::trackers::IssueOutcome::NotFound {
+            destination_readable: true
+        })
+    ));
 }
 
 #[tokio::test]

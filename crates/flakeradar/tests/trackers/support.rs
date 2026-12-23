@@ -65,6 +65,19 @@ pub(crate) fn api(server: &MockServer) -> String {
     server.uri()
 }
 
+/// One full, documented GitHub answer body from `tests/fixtures/github`.
+pub(crate) fn github_fixture(name: &str) -> String {
+    match name {
+        "create_issue.json" => include_str!("../fixtures/github/create_issue.json").to_owned(),
+        "get_issue.json" => include_str!("../fixtures/github/get_issue.json").to_owned(),
+        "get_repo.json" => include_str!("../fixtures/github/get_repo.json").to_owned(),
+        "get_authenticated_user.json" => {
+            include_str!("../fixtures/github/get_authenticated_user.json").to_owned()
+        }
+        other => panic!("unknown GitHub fixture {other}"),
+    }
+}
+
 /// Points the default Tracker at `base`, stores `token`, and loads the registry.
 pub(crate) async fn trackers_for_with_token(
     db: &impl ConnectionTrait,
