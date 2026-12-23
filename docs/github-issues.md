@@ -6,12 +6,10 @@ current.
 
 ## Turn on issue filing
 
-Set these values in `.env`:
-
-```
-FLAKERADAR_GITHUB_TOKEN=<fine-grained PAT with Issues:write on your repos>
-FLAKERADAR_GITHUB_ISSUE_LABEL=flakeradar
-```
+Add a GitHub Tracker on the Trackers page in the web UI and enter a fine-grained
+PAT with Issues:write on your repos. The credential is stored encrypted with
+`FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Set the Tracker's issue
+label there too; a new Tracker uses `flakeradar`.
 
 When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
@@ -25,12 +23,12 @@ issue in the repo of that test or job. For a test, the issue contains:
 - the last 10 executions.
 - a sample failure traceback.
 
-FlakeRadar opens one issue for each test or job, with the
-`FLAKERADAR_GITHUB_ISSUE_LABEL` label. It opens issues after it processes a
-report, never while it accepts an upload. When GitHub returns a rate-limit
-error, FlakeRadar stops that batch.
+FlakeRadar opens one issue for each test or job, with the Tracker's issue label.
+It opens issues after it processes a report, never while it accepts an upload.
+When GitHub returns a rate-limit error, FlakeRadar stops that batch.
 
-To turn off this feature, leave the token empty.
+To turn off this feature, disable the Tracker or remove its credential on the
+Trackers page.
 
 ## Filing gate
 
@@ -40,9 +38,9 @@ but it does not control issues. Three independent minimums control issues. Flake
 opens an issue only when a test meets each minimum that is not zero:
 
 ```
-FLAKERADAR_GITHUB_ISSUE_MIN_SCORE=0.30          # minimum flakiness score (0..1)
-FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES=0     # minimum same-commit fail+pass count
-FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES=0          # minimum failures in the recent window (each failed retry counts)
+FLAKERADAR_ISSUE_MIN_SCORE=0.30          # minimum flakiness score (0..1)
+FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES=0     # minimum same-commit fail+pass count
+FLAKERADAR_ISSUE_MIN_FAILURES=0          # minimum failures in the recent window (each failed retry counts)
 ```
 
 Set a minimum to `0` to ignore that signal. You can use score, proven flakes,
@@ -54,7 +52,7 @@ threshold for this. If all three minimums are `0` and a token is set,
 FlakeRadar opens an issue for each test that it processes. Keep `MIN_SCORE`
 above 0.
 
-When `FLAKERADAR_GITHUB_FIXED_STREAK` is set, it adds a fourth signal. A test or
+When `FLAKERADAR_FIXED_STREAK` is set, it adds a fourth signal. A test or
 job that already has that clean streak gets no new issue. Its fix holds, so it
 is not a current flake. See [When the fix holds](#when-the-fix-holds).
 A failure resets the streak and makes filing possible again.
@@ -75,11 +73,11 @@ that link, FlakeRadar opens no new issue for it.
 At each maintenance interval, FlakeRadar asks GitHub for the state of each
 stored issue. When an issue is closed as completed, FlakeRadar clears the link
 and remembers the close. When a later report makes the test or job flaky again
-within `GITHUB_REOPEN_DAYS` days (default `30`), FlakeRadar
+within `REOPEN_DAYS` days (default `30`), FlakeRadar
 reopens that issue with the comment "FlakeRadar reopened this issue: the flaky
 test or CI job it tracks is flaky again." instead of opening a new one. An
 issue that was deleted is never reopened: the next report opens a new issue.
-Setting `FLAKERADAR_GITHUB_REOPEN_DAYS=0` turns reopening off, so every
+Setting `FLAKERADAR_REOPEN_DAYS=0` turns reopening off, so every
 re-flake opens a new issue.
 
 An issue closed as not planned is the exception. The team has said that the
@@ -106,12 +104,12 @@ and the `get_test` and `top_flaky_tests` tools.
 ## When the fix holds
 
 ```
-FLAKERADAR_GITHUB_FIXED_STREAK=0                # the clean streak that posts the note
-FLAKERADAR_GITHUB_CLOSE_FIXED=false             # also close the issue when the note posts
-FLAKERADAR_PUBLIC_URL=                          # dashboard URL used for the link in the note
+FLAKERADAR_FIXED_STREAK=0                # the clean streak that posts the note
+FLAKERADAR_CLOSE_FIXED=false             # also close the issue when the note posts
+FLAKERADAR_PUBLIC_URL=                   # dashboard URL used for the link in the note
 ```
 
-`GITHUB_FIXED_STREAK` is `0` by default, which turns this feature off. When it
+`FIXED_STREAK` is `0` by default, which turns this feature off. When it
 is set, FlakeRadar watches each test or job with a linked issue. The clean
 streak is the number of consecutive passing runs on the default branch. When
 the clean streak reaches the setting, FlakeRadar comments one time on the
@@ -127,7 +125,7 @@ again, the clean streak goes back to `0`, and a later streak makes a new
 comment. When you link the test or job to a different issue, a new comment is
 also possible.
 
-With `GITHUB_CLOSE_FIXED` set to `true`, FlakeRadar also closes the issue as
+With `CLOSE_FIXED` set to `true`, FlakeRadar also closes the issue as
 completed when it posts the comment. The next maintenance sync then clears the
 link as usual, and a later flake can open a new issue. See
 [Duplicate issues](#duplicate-issues).
@@ -161,14 +159,15 @@ curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
   On GitHub the Destination is the Repo until then. `url` is optional. If you
   send it, it must be the URL of that issue in the Destination. Otherwise the
   request fails with `422`.
-- You can link an issue to a job only when its pipeline runs on GitHub Actions.
 - If the test or job already has a link to a different issue, the request fails
   with `409`. Add `?replace=true` to replace the link. The same number again
   succeeds and keeps the existing link.
 - `DELETE` on the same path removes the link.
 - Agents can use the MCP tools `link_issue` and `unlink_issue`.
 
-The sync needs `FLAKERADAR_GITHUB_TOKEN`. Without it, a link stays until you
-delete it. With it, the token must be able to read the issues of each repo
-where you link issues. When GitHub answers `404`, FlakeRadar treats the issue
-as deleted and clears the link.
+The sync uses the credential of the Repo's Tracker. Without a credential, a
+link stays until you delete it. The token must be able to read the issues of
+each repo where you link issues. When GitHub answers `404`, FlakeRadar probes
+the repo's `has_issues`: with issues on, the issue is treated as deleted and its
+link clears; with issues off or the repo unreadable, the link stays and the
+Tracker reports the problem.

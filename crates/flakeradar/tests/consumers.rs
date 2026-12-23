@@ -38,10 +38,7 @@ use serde_json::{Value, json};
 
 /// The settings a consumer test runs with.
 fn settings_pairs() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("FLAKERADAR_WEBHOOK_URLS", ""),
-        ("FLAKERADAR_GITHUB_TOKEN", ""),
-    ]
+    vec![("FLAKERADAR_WEBHOOK_URLS", "")]
 }
 
 /// A GET as an all-Repos read caller.

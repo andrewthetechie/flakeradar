@@ -37,7 +37,7 @@ pub const REOPEN_COMMENT: &str =
 /// The issue-filing gate the configuration states.
 #[must_use]
 pub fn filing_gate(settings: &Settings) -> FilingGate {
-    let github = settings.github();
+    let github = settings.filing();
     let fixed_streak = (github.fixed_streak > 0).then_some(github.fixed_streak);
     FilingGate::new(
         github.issue_min_score,
@@ -228,7 +228,7 @@ async fn requests(
 /// The issue numbers a reopen may revive, keyed by the entity id that remembers them.
 ///
 /// A row whose completed close the issue-state sync stored within
-/// `github_reopen_days` before `clock` now reopens that issue instead of filing
+/// `reopen_days` before `clock` now reopens that issue instead of filing
 /// a fresh one; a close older than the window, or the setting at 0, files fresh.
 /// The window itself is [`issue_links::reopenable`]'s answer; this reads the
 /// clock once and costs one `warn` when the read fails, so a failed read loses
@@ -241,7 +241,7 @@ async fn reopen_map(
     clock: &SharedClock,
 ) -> BTreeMap<i32, issue_links::RememberedClose> {
     let now = clock.now().with_timezone(&Utc);
-    match issue_links::reopenable(db, kind, targets, settings.github().reopen_days, now).await {
+    match issue_links::reopenable(db, kind, targets, settings.filing().reopen_days, now).await {
         Ok(reopen) => reopen,
         Err(error) => {
             tracing::warn!(

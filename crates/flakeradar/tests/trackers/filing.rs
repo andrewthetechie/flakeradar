@@ -22,9 +22,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
     CapturedLog, TOKEN, api, explain_job_execution, fail_link_stores, file_batch,
-    file_batch_logged, file_for, fixed_settings, flaky_job, flaky_job_in, flaky_row, flaky_test,
-    flaky_test_in, gh_settings, lines_with, link_of, link_table, mount_comment, mount_create,
-    mount_patch, note_batch, requested_calls, requested_paths, stamp, stamp_link, unstopped,
+    file_batch_logged, file_for, file_for_with_token, fixed_settings, flaky_job, flaky_job_in,
+    flaky_row, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, link_table,
+    mount_comment, mount_create, mount_patch, note_batch, requested_calls, requested_paths, stamp,
+    stamp_link, unstopped,
 };
 
 #[tokio::test]
@@ -34,12 +35,13 @@ async fn no_token_is_a_silent_no_op() {
     let server = MockServer::start().await;
     let settings = Settings::from_map(&std::collections::BTreeMap::new()).expect("the defaults");
 
-    let filed = file_for(
+    let filed = file_for_with_token(
         db.connection(),
         EntityKind::Test,
         &[test],
         &settings,
         &api(&server),
+        None,
         &system_clock(),
         &unstopped(),
     )
@@ -305,7 +307,7 @@ async fn a_link_closed_31_days_ago_is_refiled_not_reopened_for_a_job() {
 }
 
 /// A close at the fixture instant itself is inside any window the zero guard
-/// would guard: if the `github_reopen_days == 0` early return were removed, the
+/// would guard: if the `reopen_days == 0` early return were removed, the
 /// zero-day window would still admit this close and the filer would PATCH
 /// instead of refile, failing the `requested_calls` assertion below.
 #[tokio::test]
@@ -313,7 +315,7 @@ async fn reopen_days_zero_refiles_instead_of_reopening_for_a_test() {
     a_stale_or_disabled_reopen_refiles(
         EntityKind::Test,
         0,
-        &gh_settings(&[("FLAKERADAR_GITHUB_REOPEN_DAYS", "0")]),
+        &gh_settings(&[("FLAKERADAR_REOPEN_DAYS", "0")]),
     )
     .await;
 }
@@ -323,7 +325,7 @@ async fn reopen_days_zero_refiles_instead_of_reopening_for_a_job() {
     a_stale_or_disabled_reopen_refiles(
         EntityKind::Job,
         0,
-        &gh_settings(&[("FLAKERADAR_GITHUB_REOPEN_DAYS", "0")]),
+        &gh_settings(&[("FLAKERADAR_REOPEN_DAYS", "0")]),
     )
     .await;
 }
@@ -347,7 +349,7 @@ async fn an_oversized_reopen_window_reopens_instead_of_panicking(kind: EntityKin
         db.connection(),
         kind,
         &[id],
-        &gh_settings(&[("FLAKERADAR_GITHUB_REOPEN_DAYS", "9223372036854775807")]),
+        &gh_settings(&[("FLAKERADAR_REOPEN_DAYS", "9223372036854775807")]),
         &api(&server),
         &fixture_clock(),
         &unstopped(),
@@ -945,7 +947,7 @@ async fn a_test_below_the_score_gate_is_not_filed() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 7})),
     )
     .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.9")]);
+    let settings = gh_settings(&[("FLAKERADAR_ISSUE_MIN_SCORE", "0.9")]);
 
     let filed = file_for(
         db.connection(),
@@ -978,7 +980,7 @@ async fn the_proven_flake_gate_and_the_failure_gate_each_withhold_a_filing() {
     )
     .await;
 
-    let flakes = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "3")]);
+    let flakes = gh_settings(&[("FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES", "3")]);
     assert!(
         file_for(
             db.connection(),
@@ -993,7 +995,7 @@ async fn the_proven_flake_gate_and_the_failure_gate_each_withhold_a_filing() {
         .linked
         .is_empty()
     );
-    let failures = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2")]);
+    let failures = gh_settings(&[("FLAKERADAR_ISSUE_MIN_FAILURES", "2")]);
     assert!(
         file_for(
             db.connection(),
@@ -1009,7 +1011,7 @@ async fn the_proven_flake_gate_and_the_failure_gate_each_withhold_a_filing() {
         .is_empty()
     );
     // One failure in the window meets a gate of one.
-    let one = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "1")]);
+    let one = gh_settings(&[("FLAKERADAR_ISSUE_MIN_FAILURES", "1")]);
     assert_eq!(
         file_for(
             db.connection(),
@@ -1515,7 +1517,22 @@ async fn the_configured_label_is_used() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 7})),
     )
     .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_LABEL", "flaky-test")]);
+    let settings = gh_settings(&[]);
+    let tracker_id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = flakeradar_db::trackers::update_tracker(
+        db.connection(),
+        tracker_id,
+        &flakeradar_db::trackers::TrackerPatch {
+            issue_label: Some("flaky-test".to_owned()),
+            ..flakeradar_db::trackers::TrackerPatch::default()
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the label updates")
+    .expect("the Tracker exists");
 
     file_for(
         db.connection(),
@@ -1703,7 +1720,7 @@ async fn a_test_whose_executions_cannot_be_read_is_still_filed_without_them() {
 
 #[tokio::test]
 async fn the_filing_gate_reads_the_configured_minimums() {
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.75")]);
+    let settings = fixed_settings(&[("FLAKERADAR_ISSUE_MIN_SCORE", "0.75")]);
     let gate = flakeradar::trackers::filing::filing_gate(&settings);
     assert!((gate.min_score - 0.75).abs() < f64::EPSILON);
     assert_eq!(gate.fixed_streak, Some(3));
@@ -2165,7 +2182,7 @@ async fn two_proven_flakes_meet_the_proven_flake_gate() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
     )
     .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "2")]);
+    let settings = gh_settings(&[("FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES", "2")]);
 
     assert!(
         file_for(
@@ -2219,7 +2236,7 @@ async fn a_second_failure_meets_the_min_failures_gate() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
     )
     .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2")]);
+    let settings = gh_settings(&[("FLAKERADAR_ISSUE_MIN_FAILURES", "2")]);
 
     assert!(
         file_for(
@@ -2319,7 +2336,7 @@ async fn only_the_newest_window_counts_a_failure() {
         .mount(&server)
         .await;
     let settings = gh_settings(&[
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "1"),
+        ("FLAKERADAR_ISSUE_MIN_FAILURES", "1"),
         ("FLAKERADAR_SCORE_WINDOW", "3"),
     ]);
 
@@ -2401,7 +2418,7 @@ async fn the_failure_gate_counts_the_overall_window_only() {
     )
     .await;
     let settings = gh_settings(&[
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2"),
+        ("FLAKERADAR_ISSUE_MIN_FAILURES", "2"),
         ("FLAKERADAR_SCORE_WINDOW", "5"),
     ]);
 
@@ -2680,12 +2697,13 @@ async fn a_job_filing_without_a_token_is_silent() {
     let settings = Settings::from_map(&std::collections::BTreeMap::new()).expect("the defaults");
 
     assert!(
-        file_for(
+        file_for_with_token(
             db.connection(),
             EntityKind::Job,
             &[job],
             &settings,
             &api(&server),
+            None,
             &system_clock(),
             &unstopped()
         )
@@ -2725,7 +2743,7 @@ async fn only_unexplained_job_failures_meet_the_min_failures_gate() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
     )
     .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2")]);
+    let settings = gh_settings(&[("FLAKERADAR_ISSUE_MIN_FAILURES", "2")]);
 
     assert!(
         file_for(
@@ -2822,7 +2840,7 @@ async fn the_job_failure_gate_counts_the_overall_window_only() {
     )
     .await;
     let settings = gh_settings(&[
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2"),
+        ("FLAKERADAR_ISSUE_MIN_FAILURES", "2"),
         ("FLAKERADAR_SCORE_WINDOW", "5"),
     ]);
 

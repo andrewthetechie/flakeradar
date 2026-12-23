@@ -1,7 +1,8 @@
 //! The encryption keys, read from the environment or a file.
 //!
-//! Today they seal TOTP secrets. `FLAKERADAR_ENCRYPTION_KEY` seals new secrets.
-//! `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is the key a rotation moves away from.
+//! They seal TOTP secrets and Tracker credentials. `FLAKERADAR_ENCRYPTION_KEY`
+//! seals new secrets. `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is the key a rotation
+//! moves away from.
 //! Each also has a `_FILE` form.
 
 // Rust guideline compliant 2026-07-21

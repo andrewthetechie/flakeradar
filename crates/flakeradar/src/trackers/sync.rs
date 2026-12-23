@@ -79,8 +79,8 @@ async fn sync_tracker(
     let Some(client) = loaded.ready() else {
         return report;
     };
-    let batch = settings.github().sync_batch;
-    let budget = Duration::from_secs_f64(settings.github().sync_budget_seconds.max(0.0));
+    let batch = settings.filing().sync_batch;
+    let budget = Duration::from_secs_f64(settings.filing().sync_budget_seconds.max(0.0));
     let started = Instant::now();
     let mut rows = Vec::new();
     for target in EntityKind::ALL {

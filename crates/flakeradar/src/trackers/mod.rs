@@ -42,8 +42,6 @@ pub struct TrackerSettings {
     pub issue_min_proven_flakes: i64,
     /// The recent failure count a Test must reach before an issue is filed. `0` skips it.
     pub issue_min_failures: i64,
-    /// The legacy GitHub issue label setting, replaced by the Tracker row in 1b.
-    pub issue_label: String,
     /// How many linked Tests, and separately Jobs, one maintenance sync checks.
     pub sync_batch: i64,
     /// The Clean streak at which FlakeRadar comments once that a fix appears to hold.

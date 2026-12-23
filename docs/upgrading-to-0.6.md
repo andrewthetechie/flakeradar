@@ -1,7 +1,7 @@
 # Upgrading to 0.6
 
-Version 0.6 moves Issue links and remembered closes to a default GitHub Tracker
-and replaces the `github_issue_*` response fields with an `issue` object.
+Version 0.6 moves Issue links and remembered closes to Trackers and replaces the
+`github_issue_*` response fields with an `issue` object.
 
 ## Before you start
 
@@ -15,18 +15,45 @@ and replaces the `github_issue_*` response fields with an `issue` object.
    test -s flakeradar-before-0.6.sql
    ```
 
-3. Start the 0.6 server. It runs the migration in one transaction. If the
+3. Set `FLAKERADAR_ENCRYPTION_KEY` and back up the key. Credentials are stored
+   encrypted with it, so set it before the first 0.6 start:
+
+   ```bash
+   export FLAKERADAR_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+   ```
+
+4. Rename the filing settings in the environment or `.env`:
+
+   | Old name | New name |
+   |---|---|
+   | `FLAKERADAR_GITHUB_ISSUE_MIN_SCORE` | `FLAKERADAR_ISSUE_MIN_SCORE` |
+   | `FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES` | `FLAKERADAR_ISSUE_MIN_PROVEN_FLAKES` |
+   | `FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES` | `FLAKERADAR_ISSUE_MIN_FAILURES` |
+   | `FLAKERADAR_GITHUB_SYNC_BATCH` | `FLAKERADAR_SYNC_BATCH` |
+   | `FLAKERADAR_GITHUB_FIXED_STREAK` | `FLAKERADAR_FIXED_STREAK` |
+   | `FLAKERADAR_GITHUB_CLOSE_FIXED` | `FLAKERADAR_CLOSE_FIXED` |
+   | `FLAKERADAR_GITHUB_REOPEN_DAYS` | `FLAKERADAR_REOPEN_DAYS` |
+
+5. Unset `FLAKERADAR_GITHUB_TOKEN` and `FLAKERADAR_GITHUB_ISSUE_LABEL`. Any old
+   name that is still set stops start-up and names its replacement or the
+   Trackers page; the old token is not imported.
+
+6. Start the 0.6 server. It runs the migration in one transaction. If the
    migration fails, the database keeps the 0.5 schema and rows.
+   The migration creates a default GitHub Tracker only when a legacy Issue link
+   or remembered close exists. An install with neither has no Tracker yet.
+
+7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
+   Add a GitHub Tracker first when the list is empty.
+
+8. Set the label on that Tracker when the old label was not `flakeradar`.
 
 A 0.5.0 server is not refused by the migrated database, but every Test and Job
 read fails on the dropped columns. Do not start an older server after 0.6
 migrated the database. To roll back, stop 0.6, restore the backup, and start
 0.5.0.
 
-The migration creates a default GitHub Tracker only when a legacy Issue link or
-remembered close exists. On GitHub the Destination is the Repo until an admin
-can set one. The GitHub token, label and filing settings keep their names, and
-the token still comes from the environment.
+Until you enter the token, links are kept, and nothing is filed or checked.
 
 ## API and MCP changes
 

@@ -20,9 +20,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
     CREATED, CapturedLog, Held, Loopback, TRUNCATED, api, close_issues_after_removal,
-    fail_link_stores, file_for, flaky_job, flaky_row, flaky_test, flaky_test_in, gh_settings,
-    lines_with, link_of, mount_close, mount_create, mount_issue, mount_repo, mount_state, noted,
-    requested_paths, stamp, stamp_link, stamp_note, sync, sync_closed_issues, sync_with, unstopped,
+    close_issues_after_removal_with_token, fail_link_stores, file_for, flaky_job, flaky_row,
+    flaky_test, flaky_test_in, gh_settings, lines_with, link_of, mount_close, mount_create,
+    mount_issue, mount_repo, mount_state, noted, requested_paths, stamp, stamp_link, stamp_note,
+    sync, sync_closed_issues, sync_closed_issues_with_token, sync_with, unstopped,
 };
 
 #[tokio::test]
@@ -364,10 +365,11 @@ async fn nothing_configured_syncs_nothing() {
     let server = MockServer::start().await;
     let settings = Settings::from_map(&std::collections::BTreeMap::new()).expect("the defaults");
 
-    sync_closed_issues(
+    sync_closed_issues_with_token(
         db.connection(),
         &settings,
         &api(&server),
+        None,
         &system_clock(),
         &unstopped(),
     )
@@ -443,7 +445,7 @@ async fn the_sync_rotates_through_its_links_a_batch_at_a_time() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
         .mount(&server)
         .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_SYNC_BATCH", "2")]);
+    let settings = gh_settings(&[("FLAKERADAR_SYNC_BATCH", "2")]);
 
     sync_with(&db, &settings, &server).await;
     assert_eq!(
@@ -492,7 +494,7 @@ async fn a_never_checked_link_goes_before_a_stamped_one() {
 
     let fresh = flaky_test_in(&db, "acme/app", "p3", "t3").await;
     stamp_link(&db, EntityKind::Test, fresh, stamp().number(33)).await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_SYNC_BATCH", "1")]);
+    let settings = gh_settings(&[("FLAKERADAR_SYNC_BATCH", "1")]);
     sync_with(&db, &settings, &server).await;
     assert_eq!(
         requested_paths(&server).await[2..],
@@ -709,7 +711,7 @@ async fn the_sync_rotates_past_a_denied_repo() {
         ResponseTemplate::new(200).set_body_json(json!({"state": "closed"})),
     )
     .await;
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_SYNC_BATCH", "2")]);
+    let settings = gh_settings(&[("FLAKERADAR_SYNC_BATCH", "2")]);
 
     sync_with(&db, &settings, &server).await;
     assert_eq!(
@@ -929,7 +931,7 @@ async fn the_job_sync_rearms_a_closed_issue_and_the_filer_files_again() {
             db.connection(),
             EntityKind::Job,
             &[job],
-            &gh_settings(&[("FLAKERADAR_GITHUB_REOPEN_DAYS", "0")]),
+            &gh_settings(&[("FLAKERADAR_REOPEN_DAYS", "0")]),
             &api(&refile),
             &system_clock(),
             &unstopped()
@@ -1014,10 +1016,11 @@ async fn deleting_a_repo_comments_then_closes_each_issue() {
     let empty = MockServer::start().await;
     let silent =
         close_issues_after_removal(db.connection(), &settings, &api(&empty), "acme/app", &[]).await;
-    let unconfigured = close_issues_after_removal(
+    let unconfigured = close_issues_after_removal_with_token(
         db.connection(),
-        &gh_settings(&[("FLAKERADAR_GITHUB_TOKEN", "")]),
+        &gh_settings(&[]),
         &empty.uri(),
+        None,
         "acme/app",
         &[123],
     )

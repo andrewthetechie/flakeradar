@@ -41,12 +41,11 @@ pub(crate) const TOKEN: &str = "ghs_testtoken";
 /// The settings a filing test runs with.
 pub(crate) fn gh_settings(pairs: &[(&str, &str)]) -> Settings {
     let mut values = vec![
-        ("FLAKERADAR_GITHUB_TOKEN", TOKEN),
         (
             "FLAKERADAR_ENCRYPTION_KEY",
             flakeradar_test_support::TEST_KEY,
         ),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3"),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "0.3"),
     ];
     values.extend_from_slice(pairs);
     let map = values
@@ -66,11 +65,12 @@ pub(crate) fn api(server: &MockServer) -> String {
     server.uri()
 }
 
-/// Points the default Tracker at `base`, stores `settings`' token, and loads the registry.
-pub(crate) async fn trackers_for(
+/// Points the default Tracker at `base`, stores `token`, and loads the registry.
+pub(crate) async fn trackers_for_with_token(
     db: &impl ConnectionTrait,
     settings: &Settings,
     base: &str,
+    token: Option<&str>,
 ) -> Vec<LoadedTracker> {
     let id = flakeradar_test_support::ensure_test_default_tracker(db)
         .await
@@ -80,7 +80,6 @@ pub(crate) async fn trackers_for(
         id,
         &flakeradar_db::trackers::TrackerPatch {
             address: Some(base.trim_end_matches('/').to_owned()),
-            issue_label: Some(settings.github_issue_label.clone()),
             ..flakeradar_db::trackers::TrackerPatch::default()
         },
         flakeradar_test_support::FIXTURE_INSTANT,
@@ -88,36 +87,58 @@ pub(crate) async fn trackers_for(
     .await
     .expect("the Tracker updates")
     .expect("the Tracker exists");
-    let token = settings.github_token.expose();
-    if token.is_empty() {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE trackers SET credential_key_id = NULL, credential_nonce = NULL, \
-             credential_ciphertext = NULL WHERE id = $1",
-            [Value::from(id)],
-        ))
-        .await
-        .expect("the credential clears");
-    } else {
-        let key = settings
-            .totp_keys
-            .current
-            .as_ref()
-            .expect("the test settings have an encryption key");
-        let sealed = credential::seal(key, id, &TrackerToken::new(token)).expect("the token seals");
-        flakeradar_db::trackers::replace_tracker_credential(
-            db,
-            id,
-            &sealed,
-            flakeradar_test_support::FIXTURE_INSTANT,
-        )
-        .await
-        .expect("the credential stores");
+    match token {
+        None | Some("") => {
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE trackers SET credential_key_id = NULL, credential_nonce = NULL, \
+                 credential_ciphertext = NULL WHERE id = $1",
+                [Value::from(id)],
+            ))
+            .await
+            .expect("the credential clears");
+        }
+        Some(token) => {
+            let key = settings
+                .totp_keys
+                .current
+                .as_ref()
+                .expect("the test settings have an encryption key");
+            let sealed =
+                credential::seal(key, id, &TrackerToken::new(token)).expect("the token seals");
+            flakeradar_db::trackers::replace_tracker_credential(
+                db,
+                id,
+                &sealed,
+                flakeradar_test_support::FIXTURE_INSTANT,
+            )
+            .await
+            .expect("the credential stores");
+        }
     }
     let http = Http::new().expect("the HTTP client builds");
     registry::load(db, &settings.totp_keys, &http)
         .await
         .expect("the registry loads")
+}
+
+/// Files one batch through the real Tracker registry and shared filing path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test scenarios pass the token, clock and stop signal explicitly"
+)]
+pub(crate) async fn file_for_with_token(
+    db: &DatabaseConnection,
+    kind: EntityKind,
+    ids: &[i32],
+    settings: &Settings,
+    base: &str,
+    token: Option<&str>,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for_with_token(db, settings, base, token).await;
+    file_for_clients(db, kind, ids, settings, &loaded, clock, stop).await
 }
 
 /// Files one batch through the real Tracker registry and shared filing path.
@@ -130,8 +151,26 @@ pub(crate) async fn file_for(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) -> BatchReport {
-    let loaded = trackers_for(db, settings, base).await;
-    file_for_clients(db, kind, ids, settings, &loaded, clock, stop).await
+    file_for_with_token(db, kind, ids, settings, base, Some(TOKEN), clock, stop).await
+}
+
+/// Records fixed notes through the real Tracker registry and shared path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test scenarios pass the token, clock and stop signal explicitly"
+)]
+pub(crate) async fn note_fixed_for_with_token(
+    db: &DatabaseConnection,
+    kind: EntityKind,
+    ids: &[i32],
+    settings: &Settings,
+    base: &str,
+    token: Option<&str>,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for_with_token(db, settings, base, token).await;
+    note_fixed_for_clients(db, kind, ids, settings, &loaded, clock, stop).await
 }
 
 /// Records fixed notes through the real Tracker registry and shared path.
@@ -144,8 +183,20 @@ pub(crate) async fn note_fixed_for(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) -> BatchReport {
-    let loaded = trackers_for(db, settings, base).await;
-    note_fixed_for_clients(db, kind, ids, settings, &loaded, clock, stop).await
+    note_fixed_for_with_token(db, kind, ids, settings, base, Some(TOKEN), clock, stop).await
+}
+
+/// Syncs closed issues through the real Tracker registry and shared path.
+pub(crate) async fn sync_closed_issues_with_token(
+    db: &DatabaseConnection,
+    settings: &Settings,
+    base: &str,
+    token: Option<&str>,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for_with_token(db, settings, base, token).await;
+    sync_closed_issues_for_clients(db, settings, &loaded, clock, stop).await
 }
 
 /// Syncs closed issues through the real Tracker registry and shared path.
@@ -156,8 +207,7 @@ pub(crate) async fn sync_closed_issues(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) -> BatchReport {
-    let loaded = trackers_for(db, settings, base).await;
-    sync_closed_issues_for_clients(db, settings, &loaded, clock, stop).await
+    sync_closed_issues_with_token(db, settings, base, Some(TOKEN), clock, stop).await
 }
 
 /// Runs the post-Report hook through the real Tracker registry.
@@ -169,19 +219,20 @@ pub(crate) async fn on_report_processed(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) {
-    let loaded = trackers_for(db, settings, base).await;
+    let loaded = trackers_for_with_token(db, settings, base, Some(TOKEN)).await;
     on_report_processed_with(db, outcome, settings, &loaded, clock, stop).await;
 }
 
 /// Closes issues after an admin delete through a Tracker loaded from the database.
-pub(crate) async fn close_issues_after_removal(
+pub(crate) async fn close_issues_after_removal_with_token(
     db: &DatabaseConnection,
     settings: &Settings,
     base: &str,
+    token: Option<&str>,
     repo: &str,
     numbers: &[i32],
 ) -> RemovalReport {
-    let loaded = trackers_for(db, settings, base).await;
+    let loaded = trackers_for_with_token(db, settings, base, token).await;
     let Some(client) = loaded.iter().find_map(LoadedTracker::ready) else {
         return RemovalReport::default();
     };
@@ -198,15 +249,25 @@ pub(crate) async fn close_issues_after_removal(
     close_issues_for_client(client, repo, &issues).await
 }
 
+/// Closes issues after an admin delete through a Tracker loaded from the database.
+pub(crate) async fn close_issues_after_removal(
+    db: &DatabaseConnection,
+    settings: &Settings,
+    base: &str,
+    repo: &str,
+    numbers: &[i32],
+) -> RemovalReport {
+    close_issues_after_removal_with_token(db, settings, base, Some(TOKEN), repo, numbers).await
+}
+
 /// The settings a fixed-note test runs with.
 pub(crate) fn fixed_settings(pairs: &[(&str, &str)]) -> Settings {
     let mut values = vec![
-        ("FLAKERADAR_GITHUB_TOKEN", TOKEN),
         (
             "FLAKERADAR_ENCRYPTION_KEY",
             flakeradar_test_support::TEST_KEY,
         ),
-        ("FLAKERADAR_GITHUB_FIXED_STREAK", "3"),
+        ("FLAKERADAR_FIXED_STREAK", "3"),
     ];
     values.extend_from_slice(pairs);
     let map = values

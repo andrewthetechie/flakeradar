@@ -25,7 +25,7 @@ const TOKEN: &str = "ghs_batch_secret_token";
 fn settings() -> Settings {
     let map = [
         ("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3"),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "0.3"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value.to_owned()))

@@ -290,7 +290,7 @@ async fn a_no_credential_tracker_files_nothing_and_sends_no_request() {
         db.connection(),
         flakeradar_core::model::EntityKind::Test,
         &[test.id],
-        &settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3")]),
+        &settings(&[("FLAKERADAR_ISSUE_MIN_SCORE", "0.3")]),
         &loaded,
         &flakeradar_test_support::system_clock(),
         &tokio_util::sync::CancellationToken::new(),

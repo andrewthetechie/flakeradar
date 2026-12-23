@@ -75,7 +75,7 @@ async fn the_note_step_skips_the_link_this_same_pass_filed(kind: EntityKind) {
         })
         .mount(&server)
         .await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     let outcome = processed_for(kind, &[obj]);
 
     on_report_processed(
@@ -139,7 +139,7 @@ async fn a_processed_report_never_notes_the_issue_it_filed(kind: EntityKind) {
     )
     .await;
     mount_patch(&server, "acme/app", 88, ResponseTemplate::new(200)).await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     let outcome = processed_for(kind, &[live, fresh, linked]);
 
     on_report_processed(
@@ -220,7 +220,7 @@ async fn a_store_failure_ends_the_outcome_and_leaves_its_issue_open() {
     on_report_processed(
         db.connection(),
         &processed(&[filing, noteable], &[job]),
-        &fixed_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3")]),
+        &fixed_settings(&[("FLAKERADAR_ISSUE_MIN_SCORE", "0.3")]),
         &api(&server),
         &system_clock(),
         &unstopped(),
@@ -257,7 +257,7 @@ async fn a_job_store_failure_also_ends_the_outcome() {
     on_report_processed(
         db.connection(),
         &processed(&[noteable], &[job]),
-        &fixed_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3")]),
+        &fixed_settings(&[("FLAKERADAR_ISSUE_MIN_SCORE", "0.3")]),
         &api(&server),
         &system_clock(),
         &unstopped(),

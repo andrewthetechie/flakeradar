@@ -349,8 +349,8 @@ async fn get_settings_answers_the_configured_thresholds_and_the_digest() {
     assert_eq!(result["flake_threshold"], 0.5);
     assert_eq!(result["broken_streak"], 3);
     assert_eq!(result["new_test_days"], 7);
-    assert_eq!(result["github"]["close_fixed"], false);
-    assert_eq!(result["github"]["min_score"], 0.3);
+    assert_eq!(result["filing"]["close_fixed"], false);
+    assert_eq!(result["filing"]["min_score"], 0.3);
     assert_eq!(result["digest"], "mon@09");
 }
 

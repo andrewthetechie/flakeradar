@@ -22,7 +22,7 @@ use crate::trackers::{CloseReason, IssueRef, Tracker};
 
 /// Comments once on the linked issue of each `kind` row whose fix appears to hold.
 ///
-/// Disabled while `github_fixed_streak` is 0. One comment per fix: a comment that
+/// Disabled while `fixed_streak` is 0. One comment per fix: a comment that
 /// posted is stamped before anything else happens, and only a comment that never
 /// reached the Tracker leaves the row noteable for the next Report. Never raises.
 pub async fn note_fixed_for_clients(
@@ -34,7 +34,7 @@ pub async fn note_fixed_for_clients(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) -> BatchReport {
-    let github = settings.github();
+    let github = settings.filing();
     if github.fixed_streak <= 0 || ids.is_empty() {
         return BatchReport::default();
     }
@@ -175,7 +175,7 @@ async fn note_row(
         Ok(()) => {
             health.ok();
             if !stamp_note(db, row, settings, clock.now().with_timezone(&Utc)).await
-                || !settings.github().close_fixed
+                || !settings.filing().close_fixed
             {
                 return Noted::Next;
             }
@@ -234,7 +234,7 @@ async fn stamp_note(
     settings: &Settings,
     now: DateTime<Utc>,
 ) -> bool {
-    let threshold = i32::try_from(settings.github().fixed_streak).unwrap_or(i32::MAX);
+    let threshold = i32::try_from(settings.filing().fixed_streak).unwrap_or(i32::MAX);
     let stamp = match issue_links::stamp_fixed_note(
         db,
         row.target,

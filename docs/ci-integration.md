@@ -201,7 +201,7 @@ stores that try as a pass. Thus the test is still a proven flake, and
 still fails, and the failed tries explain it.
 
 Each failed retry counts as one failure. This includes the count for
-`FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES`. With 2 retries, one run can add 3
+`FLAKERADAR_ISSUE_MIN_FAILURES`. With 2 retries, one run can add 3
 failures.
 
 ## Send job results

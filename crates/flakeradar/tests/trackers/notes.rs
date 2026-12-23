@@ -24,9 +24,9 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use crate::support::{
     CREATED, CapturedLog, Loopback, api, clean_streak_of, clear_note, file_for, fixed_settings,
     flaky_job, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, link_table,
-    mount_comment, mount_create, mount_issue, mount_patch, mount_state, note_fixed_for, note_row,
-    noted, requested_calls, requested_paths, set_clean_streak, stage_mid_request, stamp,
-    stamp_link, stamp_note, sync, sync_with, unstopped,
+    mount_comment, mount_create, mount_issue, mount_patch, mount_state, note_fixed_for,
+    note_fixed_for_with_token, note_row, noted, requested_calls, requested_paths, set_clean_streak,
+    stage_mid_request, stamp, stamp_link, stamp_note, sync, sync_with, unstopped,
 };
 
 /// One Test's stored fixed-note stamp.
@@ -75,12 +75,13 @@ async fn no_token_is_a_silent_no_op() {
     set_clean_streak(&db, "test_cases", test, 5).await;
     let server = MockServer::start().await;
 
-    let report = note_fixed_for(
+    let report = note_fixed_for_with_token(
         db.connection(),
         EntityKind::Test,
         &[test],
-        &fixed_settings(&[("FLAKERADAR_GITHUB_TOKEN", "")]),
+        &fixed_settings(&[]),
         &api(&server),
+        None,
         &system_clock(),
         &unstopped(),
     )
@@ -252,7 +253,7 @@ async fn the_fixed_note_closes_the_issue_only_when_asked() {
 
     // On, with the stamp cleared: that comment, then the close PATCH.
     clear_note(&db, EntityKind::Test, test).await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     note_fixed_for(
         db.connection(),
         EntityKind::Test,
@@ -306,7 +307,7 @@ async fn a_stop_that_fires_during_the_close_ends_the_batch_there() {
         .respond_with(ResponseTemplate::new(201))
         .mount(&server)
         .await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
 
     let report = note_fixed_for(
         db.connection(),
@@ -377,7 +378,7 @@ async fn a_job_issue_is_noted_and_closed_with_the_same_wording() {
     let server = MockServer::start().await;
     mount_comment(&server, "acme/app", 77, ResponseTemplate::new(201)).await;
     mount_patch(&server, "acme/app", 77, ResponseTemplate::new(200)).await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
 
     note_fixed_for(
         db.connection(),
@@ -464,7 +465,7 @@ async fn a_note_ignores_a_row_with_no_live_note() {
     )
     .await;
     set_clean_streak(&db, "test_cases", at_streak, 9).await;
-    let off = fixed_settings(&[("FLAKERADAR_GITHUB_FIXED_STREAK", "0")]);
+    let off = fixed_settings(&[("FLAKERADAR_FIXED_STREAK", "0")]);
     note_fixed_for(
         db.connection(),
         EntityKind::Test,
@@ -536,7 +537,7 @@ async fn a_note_close_that_fails_keeps_the_stamp() {
         ResponseTemplate::new(500).set_body_string("boom"),
     )
     .await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
 
     let report = note_fixed_for(
         db.connection(),
@@ -622,7 +623,7 @@ async fn stopping_waits_for_the_close_and_reads_its_answer() {
     let stopping = stop.clone();
     let closing = {
         let connection = db.connection().clone();
-        let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+        let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
         let api = api(&server);
         let ids = vec![test];
         tokio::spawn(async move {
@@ -730,7 +731,7 @@ async fn a_stop_that_lands_with_the_comment_ends_after_the_stamp() {
         .mount(&server)
         .await;
 
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
@@ -779,7 +780,7 @@ async fn a_repo_denied_close_still_reads_a_stop_that_landed_during_it() {
         .mount(&server)
         .await;
 
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
@@ -872,7 +873,7 @@ async fn a_note_rate_limit_stops_the_batch() {
         ResponseTemplate::new(429).insert_header("x-ratelimit-remaining", "0"),
     )
     .await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
@@ -964,7 +965,7 @@ async fn a_note_permission_403_skips_only_that_repo() {
     )
     .await;
     mount_patch(&server, "acme/b", 72, ResponseTemplate::new(200)).await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
     let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
@@ -1032,7 +1033,7 @@ async fn a_transport_error_on_a_fixed_note_close_ends_the_batch() {
     // The first comment lands, then every later connection is dropped: the close
     // of the first issue is the transport failure that ends the batch.
     let loopback = Loopback::answering(CREATED.to_owned()).await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
 
     let report = note_fixed_for(
         db.connection(),
@@ -1073,7 +1074,7 @@ async fn a_fixed_note_close_whose_connection_dies_keeps_the_stamp() {
     set_clean_streak(&db, "test_cases", test, 3).await;
     // The comment lands, then the close's connection is dropped before it answers.
     let loopback = Loopback::answering(CREATED.to_owned()).await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
 
     let report = note_fixed_for(
         db.connection(),
@@ -1266,7 +1267,7 @@ async fn job_link_change_and_unlink_reset_the_check_stamp() {
         )
         .await;
     }
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_SYNC_BATCH", "2")]);
+    let settings = gh_settings(&[("FLAKERADAR_SYNC_BATCH", "2")]);
     let reads = ReadSettings::default();
 
     issue_links::link_issue(
@@ -1406,7 +1407,7 @@ async fn a_clean_streak_reset_mid_post_is_not_undone_by_the_stamp(kind: EntityKi
         })
         .mount(&server)
         .await;
-    let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
+    let settings = fixed_settings(&[("FLAKERADAR_CLOSE_FIXED", "true")]);
 
     let (report, logged) = CapturedLog::during_call(Box::pin(note_entity_value(
         &db,

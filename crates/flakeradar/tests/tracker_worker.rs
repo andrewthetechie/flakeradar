@@ -93,12 +93,11 @@ async fn legacy_worker(
 /// The settings the task runs with.
 fn settings() -> Settings {
     let map = [
-        ("FLAKERADAR_GITHUB_TOKEN", TOKEN),
         (
             "FLAKERADAR_ENCRYPTION_KEY",
             flakeradar_test_support::TEST_KEY,
         ),
-        ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3"),
+        ("FLAKERADAR_ISSUE_MIN_SCORE", "0.3"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -687,12 +686,11 @@ async fn noteable_test_in(db: &TestDb, repo: &str, number: i32, streak: i32) -> 
 /// The settings a fixed-note run uses, with the streak the tests stage.
 fn note_settings() -> Settings {
     let mut map = std::collections::BTreeMap::new();
-    map.insert("FLAKERADAR_GITHUB_TOKEN".to_owned(), TOKEN.to_owned());
     map.insert(
         "FLAKERADAR_ENCRYPTION_KEY".to_owned(),
         flakeradar_test_support::TEST_KEY.to_owned(),
     );
-    map.insert("FLAKERADAR_GITHUB_FIXED_STREAK".to_owned(), "3".to_owned());
+    map.insert("FLAKERADAR_FIXED_STREAK".to_owned(), "3".to_owned());
     Settings::from_map(&map).expect("the test's settings are valid")
 }
 

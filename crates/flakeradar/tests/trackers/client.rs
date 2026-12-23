@@ -10,7 +10,8 @@ use serde_json::json;
 use wiremock::MockServer;
 
 use crate::support::{
-    CapturedLog, TOKEN, api, close_issues_after_removal, gh_settings, mount_close, requested_paths,
+    CapturedLog, TOKEN, api, close_issues_after_removal_with_token, gh_settings, mount_close,
+    requested_paths,
 };
 
 #[test]
@@ -57,12 +58,13 @@ async fn a_token_the_header_cannot_carry_goes_out_with_no_credentials() {
     let db = TestDb::new().await.expect("a test database");
     // A newline cannot be part of a header value, so `Bearer <token>` is no
     // header at all: the request still goes out, carrying no credentials.
-    let settings = gh_settings(&[("FLAKERADAR_GITHUB_TOKEN", "tok\nen")]);
+    let settings = gh_settings(&[]);
 
-    let logged = CapturedLog::during(close_issues_after_removal(
+    let logged = CapturedLog::during(close_issues_after_removal_with_token(
         db.connection(),
         &settings,
         &api(&server),
+        Some("tok\nen"),
         "acme/app",
         &[123],
     ))
