@@ -173,6 +173,84 @@ async fn the_sync_rearms_a_link_whose_issue_closed() {
 }
 
 #[tokio::test]
+async fn a_destination_differing_only_in_case_does_not_move_a_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "open",
+            "repository_url": "https://api.github.com/repos/Acme/App"
+        })))
+        .mount(&server)
+        .await;
+    sync(&db, &server).await;
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT destination, state FROM issue_links WHERE test_case_id = $1",
+            [Value::from(test)],
+        ))
+        .await
+        .expect("the link reads")
+        .expect("the link exists");
+    assert_eq!(
+        row.try_get::<String>("", "destination")
+            .expect("destination"),
+        "acme/app"
+    );
+    assert_eq!(row.try_get::<String>("", "state").expect("state"), "open");
+
+    let redirect_db = TestDb::new().await.expect("a test database");
+    let redirect_test = flaky_test(&redirect_db).await;
+    stamp_link(
+        &redirect_db,
+        EntityKind::Test,
+        redirect_test,
+        stamp().number(12),
+    )
+    .await;
+    let redirect_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/Acme/App/issues/12"),
+        )
+        .mount(&redirect_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/Acme/App/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "open",
+            "repository_url": "https://api.github.com/repos/Acme/App"
+        })))
+        .mount(&redirect_server)
+        .await;
+    sync(&redirect_db, &redirect_server).await;
+    let row = redirect_db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT destination, state FROM issue_links WHERE test_case_id = $1",
+            [Value::from(redirect_test)],
+        ))
+        .await
+        .expect("the link reads")
+        .expect("the link exists");
+    assert_eq!(
+        row.try_get::<String>("", "destination")
+            .expect("destination"),
+        "acme/app"
+    );
+    assert_eq!(row.try_get::<String>("", "state").expect("state"), "open");
+}
+
+#[tokio::test]
 async fn a_sync_rearms_a_link_from_a_full_documented_closed_issue_answer() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test_in(&db, "octocat/Hello-World", "backend", "test_total").await;

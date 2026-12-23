@@ -438,7 +438,9 @@ impl Tracker for GithubTracker {
                             .and_then(serde_json::Value::as_str)
                             .and_then(destination_from_url);
                         match moved {
-                            Some(destination) if destination != issue.destination => {
+                            Some(destination)
+                                if !destination.eq_ignore_ascii_case(&issue.destination) =>
+                            {
                                 let found =
                                     found_issue(issue, &answer, &destination, &self.web_base);
                                 outcomes.push(IssueOutcome::Moved {
