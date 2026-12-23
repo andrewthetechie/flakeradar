@@ -324,7 +324,8 @@ export function LoginPage({
             {linkState.kind === "ok" && (
               <p>
                 This link connects the User <strong>{linkState.username}</strong> to your account at
-                the identity provider. It works once.
+                the identity provider. It works once. If this User has a password, the password and
+                two-factor codes stop working.
               </p>
             )}
           </div>

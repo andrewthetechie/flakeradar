@@ -844,6 +844,43 @@
         ],
         "type": "object"
       },
+      "CreateUserBody": {
+        "additionalProperties": false,
+        "description": "The create User request body.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "The Access level."
+          },
+          "all_repos": {
+            "description": "Whether the Scope covers every Repo.",
+            "type": "boolean"
+          },
+          "password": {
+            "description": "The initial password; absent or null creates a federated User.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repos": {
+            "description": "The Repo names in a limited Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "username": {
+            "description": "The username.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "access_level"
+        ],
+        "type": "object"
+      },
       "DecisionOut": {
         "description": "`POST /api/oauth/authorize`.",
         "properties": {
@@ -3795,6 +3832,16 @@
       "post": {
         "description": "A missing or null `password` creates a federated User waiting for its first\nlink. A `repos` list without `all_repos` narrows the Scope. A non-empty\n`repos` list with `all_repos` true, or for an admin User, answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
         "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "201": {
             "content": {

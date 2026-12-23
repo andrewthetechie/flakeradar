@@ -133,7 +133,7 @@ The policy of the web UI allows scripts, styles, fonts, and connections from thi
 
 A CI job URL is kept and served only when it is an absolute `http` or `https` URL.
 
-A single-use link secret appears only in the admin link answer and in request bodies to `/api/auth/link` and `/api/auth/oidc/start`. It never appears in a query string, the provider URL, the request log, the `Referer` header or the Audit log. The login page removes it from the address bar after it reads it.
+The link URL carries the secret in its query string, which the login page removes after it reads it. It never reaches a query string to the API or the provider, the request log, the `Referer` header or the Audit log.
 
 ## Audit log entries
 

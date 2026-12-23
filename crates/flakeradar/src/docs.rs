@@ -73,6 +73,7 @@ use utoipa::{Modify, OpenApi};
 use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
+use crate::routes::accounts::CreateUserBody;
 use crate::routes::ops::{self, HealthOut};
 use crate::routes::{account, accounts, admin, issues, login, oauth, oidc, reads, reports};
 
@@ -227,6 +228,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         CiRunFailuresOut,
         IssueLinkIn,
         AccessLevel,
+        CreateUserBody,
         UserOut,
         UserListOut,
         ApiTokenSecretOut,

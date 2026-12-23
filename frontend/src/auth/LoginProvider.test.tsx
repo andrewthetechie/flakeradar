@@ -143,7 +143,7 @@ describe("single-use link page", () => {
     release(jsonResponse(200, { username: "carol" }));
     const named = await screen.findByText("carol");
     expect(named.closest("p")).toHaveTextContent(
-      "This link connects the User carol to your account at the identity provider. It works once.",
+      "This link connects the User carol to your account at the identity provider. It works once. If this User has a password, the password and two-factor codes stop working.",
     );
     expect(button).toBeEnabled();
     expect(button).toHaveFocus();

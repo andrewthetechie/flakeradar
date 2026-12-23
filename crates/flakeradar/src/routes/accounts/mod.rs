@@ -13,6 +13,7 @@ use flakeradar_core::auth::{AccessLevel, AuditOutcome, CallerKind};
 use flakeradar_db::audit::AuditFilter;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use utoipa::ToSchema;
 
 use crate::app::AppState;
 use crate::caller::Auth;
@@ -259,7 +260,7 @@ pub(super) fn parse_bound(text: &str, end_of_day: bool) -> Result<DateTime<Utc>,
 }
 
 /// The create User request body.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserBody {
     /// The username.

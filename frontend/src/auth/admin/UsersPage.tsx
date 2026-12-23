@@ -72,7 +72,7 @@ export function UsersPage() {
   } | null>(null);
   const [linkConfirm, setLinkConfirm] = useState<{
     user: AdminUser;
-    lastLocalAdmin: boolean;
+    lastLocalAdmin: "yes" | "no" | "unknown";
   } | null>(null);
   const [linkConfirmBusy, setLinkConfirmBusy] = useState(false);
   const [linkConfirmError, setLinkConfirmError] = useState<string | null>(null);
@@ -120,33 +120,23 @@ export function UsersPage() {
     }
   };
 
-  const sendLink = async (user: AdminUser) => {
-    setError(null);
-    try {
-      await createLinkFor(user);
-    } catch (e) {
-      setError(e instanceof ApiRequestError ? e.detail : String(e));
-    }
-  };
-
   const requestLink = (user: AdminUser, trigger: HTMLElement | null) => {
     linkTrigger.current = trigger;
-    if (isFederated(user)) {
-      void sendLink(user);
-      return;
+    let lastLocalAdmin: "yes" | "no" | "unknown" = "no";
+    if (!isFederated(user) && !user.disabled_at && user.access_level === "admin") {
+      const complete = page !== null && page.total <= PAGE_SIZE && page.items.length === page.total;
+      if (!complete) {
+        lastLocalAdmin = "unknown";
+      } else {
+        const activeLocalAdmins = page.items.filter(
+          (item) => !item.disabled_at && item.access_level === "admin" && !isFederated(item),
+        );
+        lastLocalAdmin =
+          activeLocalAdmins.length === 1 && activeLocalAdmins[0]?.id === user.id ? "yes" : "no";
+      }
     }
-    const activeLocalAdmins = (page?.items ?? []).filter(
-      (item) => !item.disabled_at && item.access_level === "admin" && !isFederated(item),
-    );
     setLinkConfirmError(null);
-    setLinkConfirm({
-      user,
-      lastLocalAdmin:
-        !user.disabled_at &&
-        user.access_level === "admin" &&
-        activeLocalAdmins.length === 1 &&
-        activeLocalAdmins[0]?.id === user.id,
-    });
+    setLinkConfirm({ user, lastLocalAdmin });
   };
 
   const confirmLink = async () => {
@@ -468,7 +458,24 @@ function groupsText(groups: string[] | null | undefined): string {
   return groups.join(", ");
 }
 
-function linkConfirmBody({ user, lastLocalAdmin }: { user: AdminUser; lastLocalAdmin: boolean }) {
+function linkConfirmBody({
+  user,
+  lastLocalAdmin,
+}: {
+  user: AdminUser;
+  lastLocalAdmin: "yes" | "no" | "unknown";
+}) {
+  if (isFederated(user)) {
+    return (
+      <div className="flex flex-col gap-2">
+        <p>
+          When this link is used, it replaces the provider identity of{" "}
+          <strong>{user.username}</strong>. Whoever completes the provider login with it signs in as{" "}
+          {user.username}.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col gap-2">
       <p>
@@ -476,10 +483,16 @@ function linkConfirmBody({ user, lastLocalAdmin }: { user: AdminUser; lastLocalA
         User. Their password, 2FA and recovery codes are removed, and their sessions and MCP
         connections end.
       </p>
-      {lastLocalAdmin && (
+      {lastLocalAdmin === "yes" && (
         <p>
           <strong>{user.username}</strong> is the last active local admin. The server refuses this
           link when it is used. Make another local admin first.
+        </p>
+      )}
+      {lastLocalAdmin === "unknown" && (
+        <p>
+          If <strong>{user.username}</strong> is the last active local admin, the server refuses the
+          link when it is used.
         </p>
       )}
     </div>
@@ -788,6 +801,13 @@ function LinkDialog({
         Send this link to {user.username}. It works once and expires {formatExpiry(expiresAt)}.
         {replaced && " This link replaces the previous link."}
       </p>
+      {isFederated(user) && (
+        <p className="mb-2 text-sm text-text-2">
+          When this link is used, it replaces the provider identity of{" "}
+          <strong>{user.username}</strong>. Whoever completes the provider login with it signs in as{" "}
+          {user.username}.
+        </p>
+      )}
       <p className="mb-2 text-xs text-muted">This URL is shown once. Copy it now.</p>
       <pre className="mb-3 overflow-x-auto rounded-md border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed">
         {breakable(url)}

@@ -62,7 +62,7 @@ async fn marked(state: &AppState, mut user: UserOut) -> RouteResult<Json<UserOut
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/users", tag = "admin", responses((status = 201, body = UserOut), (status = 409, description = "Username exists"), (status = 422, description = "A field breaks its rule or all_repos and repos contradict")),
+#[utoipa::path(post, path = "/api/admin/users", tag = "admin", request_body = CreateUserBody, responses((status = 201, body = UserOut), (status = 409, description = "Username exists"), (status = 422, description = "A field breaks its rule or all_repos and repos contradict")),
     security(("session" = []))
 )]
 pub async fn create_user(

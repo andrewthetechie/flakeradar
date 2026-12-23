@@ -11,6 +11,7 @@
 
 use chrono::Duration;
 use flakeradar_core::auth::Caller;
+use flakeradar_db::auth::{self as db_auth, AuthError};
 use flakeradar_db::link::{self, LinkClaim};
 use flakeradar_db::oidc_login::{self, NewLoginRequest};
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
@@ -94,6 +95,52 @@ async fn a_link_previews_cancels_and_is_replaced_without_leaking_use() {
             .await
             .expect("cancelled preview"),
         None
+    );
+}
+
+#[tokio::test]
+async fn a_unique_violation_while_creating_a_link_is_a_conflict() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    link::create(db.connection(), user_id, "old-secret", &cli, None, now)
+        .await
+        .expect("the first link");
+    let refused_hash = db_auth::hash_secret("conflict-secret");
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION refuse_conflict_link() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.secret_hash = '{refused_hash}' THEN \
+                 RAISE EXCEPTION 'duplicate key value violates unique constraint' \
+                   USING ERRCODE = '23505'; \
+               END IF; \
+               RETURN NEW; END $$; \
+             CREATE TRIGGER refuse_conflict_link BEFORE INSERT ON user_login_links \
+               FOR EACH ROW EXECUTE FUNCTION refuse_conflict_link();"
+        ))
+        .await
+        .expect("the unique violation trigger installs");
+    let result = link::create(db.connection(), user_id, "conflict-secret", &cli, None, now).await;
+    let Err(AuthError::Conflict(message)) = result else {
+        panic!("expected a conflict, got {result:?}");
+    };
+    assert_eq!(
+        message,
+        "Another admin just created a link for this User. Reload."
+    );
+    assert!(
+        link::preview(db.connection(), "old-secret", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the refused replace leaves the previous link in place"
+    );
+    assert!(
+        link::preview(db.connection(), "conflict-secret", now)
+            .await
+            .expect("preview")
+            .is_none()
     );
 }
 

@@ -69,8 +69,9 @@ pub enum LinkClaim {
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::NotFound`] when the User does not exist, and the
-/// database error when a statement fails.
+/// Returns [`AuthError::NotFound`] when the User does not exist,
+/// [`AuthError::Conflict`] when another admin created a link at the same time,
+/// and the database error when a statement fails.
 pub async fn create(
     db: &(impl ConnectionTrait + TransactionTrait),
     user_id: i64,
@@ -101,7 +102,7 @@ pub async fn create(
         .rows_affected();
     let replaced = removed > 0;
     let expires_at = now + Duration::days(LINK_DAYS);
-    transaction
+    let inserted = transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "INSERT INTO user_login_links (user_id, secret_hash, created_at, expires_at) \
@@ -113,7 +114,16 @@ pub async fn create(
                 Value::from(expires_at),
             ],
         ))
-        .await?;
+        .await;
+    if let Err(error) = inserted {
+        transaction.rollback().await?;
+        if is_unique_violation(&error) {
+            return Err(AuthError::Conflict(
+                "Another admin just created a link for this User. Reload.".to_owned(),
+            ));
+        }
+        return Err(AuthError::Database(DbError::Database(error)));
+    }
     audit::record(
         &transaction,
         AuditRecord {
@@ -133,6 +143,27 @@ pub async fn create(
         replaced,
         expires_at: expires_at.with_timezone(&Utc),
     })
+}
+
+/// Whether a database error is a PostgreSQL unique violation.
+fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::RuntimeErr;
+    use sea_orm::sqlx::error::Error as SqlxError;
+
+    let (sea_orm::DbErr::Conn(runtime)
+    | sea_orm::DbErr::Exec(runtime)
+    | sea_orm::DbErr::Query(runtime)) = error
+    else {
+        return false;
+    };
+    let RuntimeErr::SqlxError(error) = runtime else {
+        return false;
+    };
+    matches!(
+        error.as_ref(),
+        SqlxError::Database(database)
+            if database.code().is_some_and(|code| code.as_ref() == "23505")
+    )
 }
 
 /// Cancels a User's unused link, auditing `link.cancel`.

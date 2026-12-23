@@ -1532,6 +1532,9 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     const named = page.getByText(/This link connects the User/);
     await expect(named).toContainText("carol");
     await expect(named).toContainText("It works once.");
+    await expect(named).toContainText(
+      "If this User has a password, the password and two-factor codes stop working.",
+    );
     const providerButton = page.getByRole("button", { name: "Sign in with Keycloak" });
     await expect(providerButton).toBeFocused();
     // While the valid link is open, the password form sits behind its toggle.
@@ -1654,9 +1657,13 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await expect(row).toContainText("team-a, team-b");
     await expect(row).toContainText(formatWhen("2026-07-20T08:00:00Z"));
     await row.getByRole("button", { name: "Send link" }).click();
+    const confirm = page.getByRole("dialog", { name: "Send link for carol" });
+    await expect(confirm).toContainText("replaces the provider identity of carol");
+    await confirm.getByRole("button", { name: "Create link" }).click();
     const dialog = page.getByRole("dialog", { name: "Single-use link for carol" });
     const firstUrl = "http://127.0.0.1:4173/login?link=secret-1";
     await expect(dialog).toContainText(firstUrl);
+    await expect(dialog).toContainText("replaces the provider identity of carol");
     await expect(dialog).toContainText(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
     await expect(dialog.getByRole("button", { name: "Copy link" })).toBeVisible();
     await shot(page, "18-admin-link-dialog");
@@ -1665,6 +1672,10 @@ test.describe("auth: provider login and single-use links (issue 432)", () => {
     await expect(page.getByText(firstUrl)).toHaveCount(0);
     await expect(row.getByRole("button", { name: "Replace link" })).toBeFocused();
     await row.getByRole("button", { name: "Replace link" }).click();
+    await page
+      .getByRole("dialog", { name: "Replace link for carol" })
+      .getByRole("button", { name: "Create link" })
+      .click();
     const replaceDialog = page.getByRole("dialog", { name: "Single-use link for carol" });
     await expect(replaceDialog).toContainText("replaces the previous link");
     await replaceDialog.getByRole("button", { name: "Done" }).click();

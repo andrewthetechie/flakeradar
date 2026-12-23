@@ -200,9 +200,17 @@ describe("UsersPage", () => {
     renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
     await screen.findByText("carol");
     await user.click(screen.getByRole("button", { name: "Send link" }));
+    const confirm = await screen.findByRole("dialog", { name: "Send link for carol" });
+    expect(confirm).toHaveTextContent("replaces the provider identity of carol");
+    expect(confirm).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as carol",
+    );
+    expect(calls).not.toContain("POST /api/admin/users/2/link");
+    await user.click(within(confirm).getByRole("button", { name: "Create link" }));
     const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
     expect(dialog).toHaveTextContent("http://localhost:8000/login?link=secret-1");
     expect(dialog).toHaveTextContent(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
+    expect(dialog).toHaveTextContent("replaces the provider identity of carol");
     expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -211,6 +219,8 @@ describe("UsersPage", () => {
     expect(replace).toHaveFocus();
 
     await user.click(replace);
+    const replaceConfirm = await screen.findByRole("dialog", { name: "Replace link for carol" });
+    await user.click(within(replaceConfirm).getByRole("button", { name: "Create link" }));
     const second = await screen.findByRole("dialog", { name: "Single-use link for carol" });
     expect(second).toHaveTextContent("http://localhost:8000/login?link=secret-2");
     expect(second).toHaveTextContent("This link replaces the previous link.");
@@ -253,9 +263,12 @@ describe("UsersPage", () => {
     renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
     await screen.findByText("carol");
     await user.click(screen.getByRole("button", { name: "Replace link" }));
+    const confirm = await screen.findByRole("dialog", { name: "Replace link for carol" });
+    await user.click(within(confirm).getByRole("button", { name: "Create link" }));
     await vi.waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent("Provider login is not configured"),
     );
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
     await user.click(screen.getByRole("button", { name: "Cancel link" }));
     await vi.waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent("This User has no active link"),
@@ -335,6 +348,40 @@ describe("UsersPage", () => {
     const dialog = await screen.findByRole("dialog", { name: "Send link for root" });
     expect(dialog).toHaveTextContent("root is the last active local admin");
     expect(dialog).toHaveTextContent("The server refuses this link when it is used");
+  });
+
+  it("uses a conditional last active local admin warning when the page is not complete", async () => {
+    const user = userEvent.setup();
+    stubAuthFetch([
+      [
+        "/api/admin/users",
+        () =>
+          jsonResponse(200, {
+            items: [
+              aUser({
+                id: 3,
+                username: "root",
+                access_level: "admin",
+                all_repos: true,
+                repos: [],
+              }),
+            ],
+            total: 30,
+          }),
+      ],
+    ]);
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("root");
+    const rootRow = screen
+      .getAllByRole("row")
+      .filter((row) => row.textContent?.includes("root"))[0]!;
+    await user.click(within(rootRow).getByRole("button", { name: "Send link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Send link for root" });
+    expect(dialog).toHaveTextContent(
+      "If root is the last active local admin, the server refuses the link when it is used.",
+    );
+    expect(dialog).not.toHaveTextContent("Make another local admin first.");
+    expect(dialog).not.toHaveTextContent("root is the last active local admin. The server refuses");
   });
 
   it("never prints Invalid Date when a CLI-made User has no creator name or date", async () => {
