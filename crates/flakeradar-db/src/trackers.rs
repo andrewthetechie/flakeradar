@@ -331,6 +331,47 @@ pub async fn list_trackers_with_counts(
     Ok(found)
 }
 
+/// Every Tracker with its sealed credential, ordered by id.
+///
+/// The registry reads this once per batch instead of one credential statement
+/// per Tracker.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails, or
+/// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+pub async fn list_trackers_with_credentials(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<(TrackerRow, Option<SealedCredential>)>, DbError> {
+    let sql = "SELECT id AS tracker_id, name AS tracker_name, kind AS tracker_kind, \
+        address AS tracker_address, issue_label AS tracker_issue_label, \
+        declined_label AS tracker_declined_label, \
+        default_destination AS tracker_default_destination, enabled AS tracker_enabled, \
+        is_default AS tracker_is_default, last_success_at AS tracker_last_success_at, \
+        last_error_at AS tracker_last_error_at, last_error AS tracker_last_error, \
+        credential_key_id, credential_nonce, credential_ciphertext \
+        FROM trackers ORDER BY id";
+    let mut found = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        let Some(tracker) = tracker_row_from(&row, "tracker_")? else {
+            continue;
+        };
+        let key_id: Option<String> = get(&row, "credential_key_id")?;
+        let nonce: Option<Vec<u8>> = get(&row, "credential_nonce")?;
+        let ciphertext: Option<Vec<u8>> = get(&row, "credential_ciphertext")?;
+        let credential = match (key_id, nonce, ciphertext) {
+            (Some(key_id), Some(nonce), Some(ciphertext)) => Some(SealedCredential {
+                key_id,
+                nonce,
+                ciphertext,
+            }),
+            _ => None,
+        };
+        found.push((tracker, credential));
+    }
+    Ok(found)
+}
+
 /// The credential columns of one Tracker, or `None` when it has no credential.
 ///
 /// # Errors

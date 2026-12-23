@@ -168,6 +168,11 @@ async fn get_or_create_repo(
     .await
 }
 
+/// The base64 encryption key test settings carry.
+///
+/// It encodes 32 ASCII bytes and is only a fixture; no deployment uses it.
+pub const TEST_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
 /// Builder for a Tracker row.
 #[derive(Debug)]
 pub struct TrackerBuilder {
@@ -179,6 +184,7 @@ pub struct TrackerBuilder {
     enabled: bool,
     is_default: bool,
     default_destination: Option<String>,
+    credential: Option<String>,
 }
 
 /// Builds a default GitHub Tracker named `GitHub`.
@@ -193,6 +199,7 @@ pub fn make_tracker() -> TrackerBuilder {
         enabled: true,
         is_default: true,
         default_destination: None,
+        credential: None,
     }
 }
 
@@ -232,6 +239,13 @@ impl TrackerBuilder {
         self
     }
 
+    /// Sets a plaintext token sealed with [`TEST_KEY`] while the row is created.
+    #[must_use]
+    pub fn credential(mut self, token: &str) -> Self {
+        self.credential = Some(token.to_owned());
+        self
+    }
+
     /// Inserts the Tracker into `db`, or panics naming this builder.
     ///
     /// # Panics
@@ -252,7 +266,7 @@ impl TrackerBuilder {
         self,
         db: &impl ConnectionTrait,
     ) -> Result<flakeradar_db::entities::trackers::Model, TestError> {
-        insert(
+        let stored = insert(
             db,
             flakeradar_db::entities::trackers::ActiveModel {
                 name: Set(self.name),
@@ -268,7 +282,26 @@ impl TrackerBuilder {
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        if let Some(token) = self.credential {
+            let key = flakeradar::totp_key::TotpKey::from_base64(TEST_KEY)
+                .ok_or_else(|| TestError::Fixture("TEST_KEY is not a key".to_owned()))?;
+            let sealed = flakeradar::trackers::credential::seal(
+                &key,
+                stored.id,
+                &flakeradar::trackers::credential::TrackerToken::new(token),
+            )
+            .ok_or_else(|| TestError::Fixture("the Test token did not seal".to_owned()))?;
+            flakeradar_db::trackers::replace_tracker_credential(
+                db,
+                stored.id,
+                &sealed,
+                FIXTURE_INSTANT,
+            )
+            .await
+            .map_err(|error| TestError::Fixture(error.to_string()))?;
+        }
+        Ok(stored)
     }
 }
 

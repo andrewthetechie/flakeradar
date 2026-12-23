@@ -208,7 +208,7 @@ const GITHUB_FLAT_FIELD: &str = "settings.github_";
 /// The directory whose modules must read the `Settings::github` projection instead
 /// of the flat fields, and which this scan covers alongside the settings tool
 /// `crates/flakeradar/src/mcp/tools/get_settings.rs`.
-const GITHUB_SCAN_DIR: &str = "crates/flakeradar/src/github/";
+const GITHUB_SCAN_DIR: &str = "crates/flakeradar/src/trackers/";
 
 /// The settings tool the scan covers as well as the directory: it answers the same
 /// GitHub gates, so it reads the projection too.
@@ -257,13 +257,13 @@ fn the_github_modules_and_the_settings_tool_read_the_projection_not_the_flat_fie
 #[test]
 fn a_flat_github_read_inside_the_github_modules_is_flagged() {
     let offences = github_flat_read_offences(
-        "crates/flakeradar/src/github/filing.rs",
+        "crates/flakeradar/src/trackers/filing.rs",
         "    let score = settings.github_issue_min_score;\n",
     );
     assert_eq!(
         offences,
         vec![
-            "crates/flakeradar/src/github/filing.rs:1: \
+            "crates/flakeradar/src/trackers/filing.rs:1: \
               let score = settings.github_issue_min_score;"
         ],
         "the flat read is reported with its file and line"
@@ -286,14 +286,14 @@ fn a_flat_github_read_inside_the_github_modules_is_flagged() {
         "    let score = settings.github().issue_min_score;\n",
         "    let url = &settings.public_url;\n",
     ] {
-        let clean = github_flat_read_offences("crates/flakeradar/src/github/notes.rs", text);
+        let clean = github_flat_read_offences("crates/flakeradar/src/trackers/notes.rs", text);
         assert!(clean.is_empty(), "{text:?} is reported: {clean:?}");
     }
     // A file outside the scanned directory answers nothing even when it spells the
     // field — this file is such a file.
     assert!(
         github_flat_read_offences(
-            "crates/flakeradar/tests/github/filing.rs",
+            "crates/flakeradar/tests/trackers/filing.rs",
             "    let score = settings.github_issue_min_score;\n",
         )
         .is_empty(),

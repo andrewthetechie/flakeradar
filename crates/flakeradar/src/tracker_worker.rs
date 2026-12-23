@@ -1,59 +1,41 @@
-//! The leader-only GitHub task: files issues and re-arms closed links.
+//! The leader-only Tracker task: files issues and re-arms closed links.
 //!
-//! Every GitHub call runs here, never in the processor loop, so a slow or hanging
-//! GitHub API cannot delay Report processing. The processor hands outcomes over
-//! with a non-blocking [`GitHubWorker::enqueue`]; the task drains the queue and
-//! runs the issue-state sync once per interval, the first time at start-up.
-//!
-//! Queue contents live in this process only: if it dies, outcomes that were
-//! queued but not filed are lost, which is accepted because the next Report that
-//! touches the Test or Job files it. The queue is bounded, so a GitHub outage
-//! cannot grow it without limit: past the bound the oldest outcome is dropped,
-//! logged, and the stalest news loses, as the Notification queue does.
-//!
-//! The task stops when leadership does. A sync's `GET` ends at once, because it
-//! is read-only and a retry costs nothing. A call that changes something at GitHub
-//! runs to its answer and the batch stops after it: the issue-creating `POST`
-//! through storing its link, and a fixed note's comment through its stamp and the
-//! close it asks for. Cancelling one of those mid-flight could strand an issue, post
-//! the same comment again on the next Report, or leave a fixed issue open, so a stop
-//! waits for at most the one request that was in flight.
+//! Every outgoing Tracker call runs here, never in the processor loop. The task
+//! drains the queue and runs the issue-state sync once per interval, the first
+//! time at start-up. Each pass reloads its Trackers from the database, so admin
+//! changes apply without a restart.
 
 // Rust guideline compliant 2026-07-21
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use flakeradar_db::{
-    clock::SharedClock, clock::SharedMonotonic, clock::SystemClock, clock::SystemMonotonic,
-    processing::ProcessOutcome,
-};
+use flakeradar_db::clock::{SharedClock, SharedMonotonic, SystemClock, SystemMonotonic};
+use flakeradar_db::processing::ProcessOutcome;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
 
 use crate::BoxFuture;
-use crate::github::Api;
 use crate::queue::BatchQueue;
 use crate::settings::Settings;
+use crate::trackers::hook::on_report_processed_with;
+use crate::trackers::http::Http;
+use crate::trackers::registry;
+use crate::trackers::sync::sync_closed_issues_for_clients;
 use crate::worker::{LeaderRun, LeaderTask};
 
 /// How many outcomes the queue holds before it drops the oldest.
-///
-/// The same bound as the Notification queue: a GitHub outage is measured in
-/// Reports, and a queue this deep already outlasts the outage that filled it.
 pub const QUEUE_MAX: usize = 1000;
 
-/// A mutex whose poisoning is recovered from, because a task that panicked
-/// elsewhere must not stop the leader from working.
 fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Everything the GitHub task shares with its loop.
-struct GitHubShared {
+/// Everything the Tracker task shares with its loop.
+struct Shared {
     pool: DatabaseConnection,
     settings: Arc<Settings>,
-    api: Api,
+    http: Http,
     sync_interval: Duration,
     queue: BatchQueue<ProcessOutcome>,
     last_sync: Mutex<Option<f64>>,
@@ -61,17 +43,15 @@ struct GitHubShared {
     clock: SharedClock,
 }
 
-impl std::fmt::Debug for GitHubShared {
+impl std::fmt::Debug for Shared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GitHubShared")
+        f.debug_struct("TrackerShared")
             .field("sync_interval", &self.sync_interval)
-            .field("api", &self.api)
             .finish_non_exhaustive()
     }
 }
 
-impl GitHubShared {
-    /// Seconds until the next sync, or `None` when one is due right now.
+impl Shared {
     fn seconds_until_sync(&self) -> Option<f64> {
         let last = *guard(&self.last_sync);
         let elapsed = self.monotonic.now() - last?;
@@ -79,38 +59,68 @@ impl GitHubShared {
         (elapsed < interval).then_some(interval - elapsed)
     }
 
-    /// Queues one outcome, dropping the oldest when the queue is full.
     fn push(&self, outcome: ProcessOutcome) {
         if self.queue.push(outcome).is_some() {
             tracing::warn!(
                 name: "github.queue.dropped",
                 dropped = self.queue.dropped(),
-                "GitHub queue full; dropped the oldest outcome"
+                "Tracker queue full; dropped the oldest outcome"
             );
         }
     }
 
-    /// Files issues for one outcome's touched Tests and Jobs.
+    async fn load(&self) -> Option<Vec<registry::LoadedTracker>> {
+        for attempt in 0..2 {
+            match registry::load(&self.pool, &self.settings.totp_keys, &self.http).await {
+                Ok(loaded) => return Some(loaded),
+                Err(error) if attempt == 0 => {
+                    tracing::warn!(
+                        name: "github.registry_unreadable",
+                        error = %error,
+                        "Tracker batch could not load its Trackers; retrying once"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        name: "github.registry_unreadable",
+                        error = %error,
+                        "Tracker batch could not load its Trackers"
+                    );
+                }
+            }
+        }
+        None
+    }
+
     async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) {
-        crate::github::on_report_processed(
+        let Some(loaded) = self.load().await else {
+            tracing::warn!(
+                name: "github.registry_requeued",
+                "Tracker filing requeued the outcome after its registry could not be read"
+            );
+            self.push(outcome);
+            return;
+        };
+        on_report_processed_with(
             &self.pool,
             &outcome,
             &self.settings,
-            &self.api,
+            &loaded,
             &self.clock,
             stop,
         )
         .await;
     }
 
-    /// Re-arms the links whose issue GitHub reports closed.
     async fn sync(&self, stop: &CancellationToken) {
         *guard(&self.last_sync) = Some(self.monotonic.now());
-        crate::github::sync_closed_issues(&self.pool, &self.settings, &self.api, &self.clock, stop)
+        let Some(loaded) = self.load().await else {
+            return;
+        };
+        sync_closed_issues_for_clients(&self.pool, &self.settings, &loaded, &self.clock, stop)
             .await;
     }
 
-    /// Takes the next queued outcome, waiting at most `seconds`.
     async fn next_outcome(
         &self,
         seconds: f64,
@@ -118,8 +128,6 @@ impl GitHubShared {
     ) -> Option<ProcessOutcome> {
         let delay = Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or_default();
         loop {
-            // The notification future is created before the queue is read, so an
-            // enqueue between the two cannot be missed.
             let notified = self.queue.notified();
             if let Some(outcome) = self.queue.pop() {
                 return Some(outcome);
@@ -132,7 +140,6 @@ impl GitHubShared {
         }
     }
 
-    /// The task's loop: sync when due, otherwise file one queued outcome.
     async fn run(&self, cancel: &CancellationToken) {
         while !cancel.is_cancelled() {
             match self.seconds_until_sync() {
@@ -148,39 +155,35 @@ impl GitHubShared {
     }
 }
 
-/// The leader-only GitHub task: files issues and re-arms closed links.
-///
-/// Every GitHub call runs here. [`GitHubWorker::enqueue`] never waits, and the
-/// task loops on the queue, running the issue-state sync once per interval, the
-/// first time at start-up.
-pub struct GitHubWorker {
-    shared: Arc<GitHubShared>,
+/// The leader-only Tracker task.
+pub struct TrackerWorker {
+    shared: Arc<Shared>,
     run: LeaderRun,
 }
 
-impl std::fmt::Debug for GitHubWorker {
+impl std::fmt::Debug for TrackerWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GitHubWorker")
+        f.debug_struct("TrackerWorker")
             .field("shared", &self.shared)
             .field("running", &self.run.is_running())
             .finish_non_exhaustive()
     }
 }
 
-impl GitHubWorker {
-    /// A task over `pool`, filing into the Repo `api` reaches.
+impl TrackerWorker {
+    /// A task over `pool`, with the shared HTTP client and settings.
     #[must_use]
     pub fn new(
         pool: DatabaseConnection,
         settings: Arc<Settings>,
-        api: Api,
+        http: Http,
         sync_interval: Duration,
     ) -> Self {
         Self {
-            shared: Arc::new(GitHubShared {
+            shared: Arc::new(Shared {
                 pool,
                 settings,
-                api,
+                http,
                 sync_interval,
                 queue: BatchQueue::new(QUEUE_MAX),
                 last_sync: Mutex::new(None),
@@ -209,16 +212,16 @@ impl GitHubWorker {
         self
     }
 
-    /// The queue the task drains, and its own record of what it did with it.
+    /// The queue the task drains.
     #[must_use]
     pub fn queue(&self) -> &BatchQueue<ProcessOutcome> {
         &self.shared.queue
     }
 }
 
-impl LeaderTask for GitHubWorker {
+impl LeaderTask for TrackerWorker {
     fn name(&self) -> &'static str {
-        "GitHub"
+        "Trackers"
     }
 
     fn start(&self) -> BoxFuture<'_, ()> {

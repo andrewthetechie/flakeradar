@@ -2,8 +2,9 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar::github::{self, Api};
 use flakeradar::settings::Secret;
+use flakeradar::trackers as github;
+use flakeradar::trackers::Api;
 use serde_json::json;
 use wiremock::MockServer;
 

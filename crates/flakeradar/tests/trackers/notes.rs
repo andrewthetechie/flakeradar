@@ -7,9 +7,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, TimeZone as _, Utc};
-use flakeradar::github::{self, Api};
 use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
+use flakeradar::trackers as github;
+use flakeradar::trackers::Api;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::clock::SharedClock;
 use flakeradar_db::issue_links::{self, linked_for_check};

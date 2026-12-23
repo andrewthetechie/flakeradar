@@ -59,7 +59,7 @@ pub use error::TestError;
 #[doc(inline)]
 pub use factories::{
     FIXTURE_INSTANT, JobBuilder, JobExecutionBuilder, JobScoreBuilder, PipelineBuilder,
-    ProjectBuilder, ReportBuilder, RunBuilder, TestCaseBuilder, TestExecutionBuilder,
+    ProjectBuilder, ReportBuilder, RunBuilder, TEST_KEY, TestCaseBuilder, TestExecutionBuilder,
     TestScoreBuilder, TrackerBuilder, make_execution, make_job, make_job_execution, make_job_score,
     make_pipeline, make_project, make_report, make_run, make_test_case, make_test_score,
     make_tracker,

@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar::github;
+use flakeradar::trackers as github;
 use flakeradar_core::{
     model::EntityKind, model::ExecutionStatus, parsing::fingerprint, types::CiRunId,
     types::Fingerprint, types::Score,

@@ -15,12 +15,13 @@ use std::fmt;
 
 use anyhow::Context as _;
 use flakeradar_core::dto::MAX_ISSUE_NUMBER;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::HeaderMap;
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
-use super::policy::Verdict;
 use crate::settings::Secret;
+use crate::trackers::http::{Http, HttpError};
+use crate::trackers::policy::Verdict;
 
 /// The GitHub REST base URL production talks to.
 pub const API_BASE: &str = "https://api.github.com";
@@ -57,6 +58,9 @@ pub struct Answer {
     headers: HeaderMap,
     text: String,
     body: Option<Value>,
+    location: Option<String>,
+    final_url: Option<String>,
+    cross_origin_redirect: bool,
 }
 
 /// A request that never reached GitHub.
@@ -79,7 +83,46 @@ impl Answer {
             headers,
             text,
             body,
+            location: None,
+            final_url: None,
+            cross_origin_redirect: false,
         }
+    }
+
+    /// Builds an answer carrying the shared HTTP redirect metadata.
+    #[must_use]
+    pub(crate) fn from_http(
+        status: u16,
+        headers: HeaderMap,
+        text: String,
+        location: Option<String>,
+        final_url: String,
+        cross_origin_redirect: bool,
+    ) -> Self {
+        let mut answer = Self::new(status, headers, text);
+        answer.location = location;
+        answer.final_url = Some(final_url);
+        answer.cross_origin_redirect = cross_origin_redirect;
+        answer
+    }
+
+    /// The redirect target, when the answer was a redirect.
+    #[must_use]
+    pub fn location(&self) -> Option<&str> {
+        self.location.as_deref()
+    }
+
+    /// The URL that produced the final answer, when a request read one.
+    #[must_use]
+    pub fn final_url(&self) -> Option<&str> {
+        self.final_url.as_deref()
+    }
+
+    /// Whether a cross-origin redirect was left unfollowed because a credential
+    /// was attached.
+    #[must_use]
+    pub fn cross_origin_redirect(&self) -> bool {
+        self.cross_origin_redirect
     }
 
     /// The status code the answer carried.
@@ -222,10 +265,10 @@ impl Success {
 /// The GitHub REST client, with its base URL injectable for a test.
 ///
 /// The credential is a [`Secret`], so a `Debug` line cannot print it, and the
-/// token only ever reaches a request header.
+/// token only ever reaches the shared Tracker HTTP layer.
 #[derive(Clone)]
 pub struct Api {
-    client: Client,
+    http: Http,
     base: String,
     token: Secret,
 }
@@ -239,12 +282,14 @@ impl fmt::Debug for Api {
     }
 }
 
-/// The HTTP client every GitHub request goes through.
-///
-/// The timeout is what keeps a slow or unreachable GitHub API from holding a
-/// batch, and the user agent is what every endpoint expects to be told.
-fn github_client() -> anyhow::Result<Client> {
-    crate::trackers::http::build_client()
+/// Formats a transport failure without a credential or URL.
+fn scrubbed_transport(error: &HttpError, token: &str) -> String {
+    match error {
+        HttpError::Address(message) => format!("invalid GitHub URL: {message}"),
+        HttpError::TooLarge | HttpError::TooManyRedirects | HttpError::Transport(_) => {
+            crate::trackers::http::scrub(&error.to_string(), token)
+        }
+    }
 }
 
 impl Api {
@@ -256,7 +301,7 @@ impl Api {
     /// failing to initialize. A client without the timeout would break this
     /// module's error policy, so none is used.
     pub fn new(token: Secret, base: &str) -> anyhow::Result<Self> {
-        Self::with_client_build(token, base, github_client)
+        Self::with_client_build(token, base, crate::trackers::http::build_client)
     }
 
     /// The same client, with `build` making the HTTP client instead.
@@ -274,12 +319,18 @@ impl Api {
         base: &str,
         build: impl FnOnce() -> anyhow::Result<Client>,
     ) -> anyhow::Result<Self> {
-        let client = build().context("building the GitHub HTTP client")?;
-        Ok(Self {
-            client,
+        let http = Http::with_client_build(build).context("building the GitHub HTTP client")?;
+        Ok(Self::from_http(token, base, http))
+    }
+
+    /// A client over an existing shared HTTP builder.
+    #[must_use]
+    pub(crate) fn from_http(token: Secret, base: &str, http: Http) -> Self {
+        Self {
+            http,
             base: base.trim_end_matches('/').to_owned(),
             token,
-        })
+        }
     }
 
     /// A client against the production REST API.
@@ -297,21 +348,10 @@ impl Api {
         !self.token.expose().is_empty()
     }
 
-    /// The headers every request carries.
-    fn headers(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/vnd.github+json"),
-        );
-        headers.insert(
-            "X-GitHub-Api-Version",
-            HeaderValue::from_static(API_VERSION),
-        );
-        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", self.token.expose())) {
-            headers.insert(AUTHORIZATION, value);
-        }
-        headers
+    /// The REST base this client talks to.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base
     }
 
     /// Sends one request and reads its answer.
@@ -321,22 +361,30 @@ impl Api {
         path: &str,
         body: Option<Value>,
     ) -> Result<Answer, TransportError> {
-        let mut request = self
-            .client
-            .request(method, format!("{}{path}", self.base))
-            .headers(self.headers());
-        if let Some(body) = body {
-            request = request.header(CONTENT_TYPE, "application/json").json(&body);
-        }
-        let response = request.send().await.map_err(|error| TransportError {
-            message: error.without_url().to_string(),
-        })?;
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let text = response.text().await.map_err(|error| TransportError {
-            message: error.without_url().to_string(),
-        })?;
-        Ok(Answer::new(status, headers, text))
+        let answer = self
+            .http
+            .send(
+                method,
+                &format!("{}{path}", self.base),
+                Some(self.token.expose()),
+                &[
+                    ("Accept", "application/vnd.github+json"),
+                    ("X-GitHub-Api-Version", API_VERSION),
+                ],
+                body.as_ref(),
+            )
+            .await
+            .map_err(|error| TransportError {
+                message: scrubbed_transport(&error, self.token.expose()),
+            })?;
+        Ok(Answer::from_http(
+            answer.status,
+            answer.headers,
+            answer.text,
+            answer.location,
+            answer.final_url,
+            answer.cross_origin_redirect,
+        ))
     }
 
     /// Creates one issue in `repo`.

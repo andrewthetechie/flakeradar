@@ -592,6 +592,8 @@ pub struct Settings {
     /// How many days a closed issue stays eligible to be reopened instead of
     /// refiled; `0` disables reopening. Defaults to `defaults::REOPEN_DAYS`.
     pub github_reopen_days: i64,
+    /// How many seconds one sync pass may spend on one Tracker.
+    pub sync_budget_seconds: f64,
     /// The public base URL of this instance, used for deep links. Empty means none.
     pub public_url: PublicUrl,
     /// Comma-separated IP addresses or CIDRs whose forwarded client IP headers
@@ -689,6 +691,7 @@ impl Default for Settings {
             github_fixed_streak: 0,
             github_close_fixed: false,
             github_reopen_days: defaults::REOPEN_DAYS,
+            sync_budget_seconds: defaults::SYNC_BUDGET_SECONDS,
             public_url: PublicUrl::default(),
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),
@@ -786,6 +789,10 @@ impl Settings {
         set_if_some(&mut settings.broken_streak, raw.whole("BROKEN_STREAK")?);
         set_if_some(&mut settings.new_test_days, raw.whole("NEW_TEST_DAYS")?);
         read_github(&mut settings, &raw)?;
+        set_if_some(
+            &mut settings.sync_budget_seconds,
+            raw.wait_seconds("SYNC_BUDGET_SECONDS")?,
+        );
         set_if_some(
             &mut settings.public_url,
             raw.text("PUBLIC_URL").map(|text| PublicUrl::parse(&text)),
@@ -913,6 +920,7 @@ impl Settings {
         at_least("GITHUB_SYNC_BATCH", &self.github_sync_batch, &0)?;
         at_least("GITHUB_FIXED_STREAK", &self.github_fixed_streak, &0)?;
         at_least("GITHUB_REOPEN_DAYS", &self.github_reopen_days, &0)?;
+        wait_of("SYNC_BUDGET_SECONDS", self.sync_budget_seconds)?;
         fraction("FLAKE_THRESHOLD", self.flake_threshold)?;
         fraction("RECOVER_THRESHOLD", self.recover_threshold)?;
         // The Recover threshold is the floor of a band that starts at the Flake
@@ -999,8 +1007,8 @@ impl Settings {
     /// these values: the token arrives where the [`crate::github::Api`] is built,
     /// and the public URL stays flat because the webhook render shares it.
     #[must_use]
-    pub fn github(&self) -> crate::github::GithubSettings {
-        crate::github::GithubSettings {
+    pub fn github(&self) -> crate::trackers::TrackerSettings {
+        crate::trackers::TrackerSettings {
             issue_min_score: self.github_issue_min_score,
             issue_min_proven_flakes: self.github_issue_min_proven_flakes,
             issue_min_failures: self.github_issue_min_failures,
@@ -1009,6 +1017,7 @@ impl Settings {
             fixed_streak: self.github_fixed_streak,
             close_fixed: self.github_close_fixed,
             reopen_days: self.github_reopen_days,
+            sync_budget_seconds: self.sync_budget_seconds,
         }
     }
 

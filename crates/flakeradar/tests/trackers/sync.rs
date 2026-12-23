@@ -2,9 +2,10 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar::github::{self, Api, Verdict};
 use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
+use flakeradar::trackers as github;
+use flakeradar::trackers::{Api, Verdict};
 use flakeradar_core::model::EntityKind;
 use std::collections::BTreeSet;
 use std::sync::Arc;

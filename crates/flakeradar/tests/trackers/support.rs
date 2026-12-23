@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flakeradar::github::{self, Api, BatchReport};
 use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
+use flakeradar::trackers as github;
+use flakeradar::trackers::{Api, BatchReport};
 use flakeradar_core::{model::EntityKind, model::ReportStatus};
 use flakeradar_db::processing::ProcessOutcome;
 #[expect(
@@ -35,6 +36,10 @@ pub(crate) const TOKEN: &str = "ghs_testtoken";
 pub(crate) fn gh_settings(pairs: &[(&str, &str)]) -> Settings {
     let mut values = vec![
         ("FLAKERADAR_GITHUB_TOKEN", TOKEN),
+        (
+            "FLAKERADAR_ENCRYPTION_KEY",
+            flakeradar_test_support::TEST_KEY,
+        ),
         ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3"),
     ];
     values.extend_from_slice(pairs);
@@ -59,6 +64,10 @@ pub(crate) fn api(server: &MockServer) -> Api {
 pub(crate) fn fixed_settings(pairs: &[(&str, &str)]) -> Settings {
     let mut values = vec![
         ("FLAKERADAR_GITHUB_TOKEN", TOKEN),
+        (
+            "FLAKERADAR_ENCRYPTION_KEY",
+            flakeradar_test_support::TEST_KEY,
+        ),
         ("FLAKERADAR_GITHUB_FIXED_STREAK", "3"),
     ];
     values.extend_from_slice(pairs);

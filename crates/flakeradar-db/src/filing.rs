@@ -435,6 +435,8 @@ pub struct NoteCandidate {
     pub clean_streak: i32,
     /// The Flakiness score the comment names.
     pub score: Score,
+    /// The Tracker holding the issue.
+    pub tracker_id: i32,
     /// The stored issue id.
     pub issue_id: String,
     /// The issue's Destination.
@@ -454,8 +456,8 @@ fn note_statement(kind: EntityKind) -> String {
         EntityKind::Test => {
             let fix = fix_unnoted("t", EntityKind::Test);
             format!(
-                "SELECT t.id AS id, il.issue_id AS issue_id, il.destination AS destination, \
-                 il.key AS issue_key, t.clean_streak, \
+                "SELECT t.id AS id, il.tracker_id, il.issue_id AS issue_id, \
+                 il.destination AS destination, il.key AS issue_key, t.clean_streak, \
                  t.flakiness_score, r.name AS repo_name, r.default_branch \
                  FROM test_cases t JOIN projects p ON p.id = t.project_id \
                  JOIN repos r ON r.id = p.repo_id \
@@ -468,8 +470,8 @@ fn note_statement(kind: EntityKind) -> String {
         EntityKind::Job => {
             let fix = fix_unnoted("j", EntityKind::Job);
             format!(
-                "SELECT j.id AS id, il.issue_id AS issue_id, il.destination AS destination, \
-                 il.key AS issue_key, j.clean_streak, \
+                "SELECT j.id AS id, il.tracker_id, il.issue_id AS issue_id, \
+                 il.destination AS destination, il.key AS issue_key, j.clean_streak, \
                  j.flakiness_score, r.name AS repo_name, r.default_branch \
                  FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
                  JOIN repos r ON r.id = p.repo_id \
@@ -510,6 +512,7 @@ pub async fn note_candidates(
                 default_branch: get(&row, "default_branch")?,
                 clean_streak: get(&row, "clean_streak")?,
                 score: score(get(&row, "flakiness_score")?, "flakiness_score")?,
+                tracker_id: get(&row, "tracker_id")?,
                 issue_id: get(&row, "issue_id")?,
                 destination: get(&row, "destination")?,
                 key: get(&row, "issue_key")?,

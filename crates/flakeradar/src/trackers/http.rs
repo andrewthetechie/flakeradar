@@ -193,6 +193,17 @@ impl Http {
         })
     }
 
+    /// Builds an HTTP wrapper over a caller-provided client builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns the builder's error.
+    pub fn with_client_build(
+        build: impl FnOnce() -> anyhow::Result<Client>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self { client: build()? })
+    }
+
     /// The underlying client, for a caller that needs only its configuration.
     #[must_use]
     pub fn client(&self) -> &Client {
@@ -248,11 +259,9 @@ impl Http {
                     .map_err(|_error| HttpError::Address("bad request header value".to_owned()))?;
                 request = request.header(header, header_value);
             }
-            if let Some(token) = token.filter(|value| !value.is_empty()) {
-                let value =
-                    HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_error| {
-                        HttpError::Transport("the credential is not a header value".to_owned())
-                    })?;
+            if let Some(token) = token.filter(|value| !value.is_empty())
+                && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+            {
                 request = request.header(AUTHORIZATION, value);
             }
             if let Some(body) = body {

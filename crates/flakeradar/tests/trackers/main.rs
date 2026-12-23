@@ -3,7 +3,7 @@
 //! Every GitHub call goes to a stub server, so a test asserts the request it made
 //! — method, path, body, headers — and never that a function was called.
 //!
-//! One module per file of `flakeradar::github`: `client`, `policy`, `bodies`,
+//! One module per file of `flakeradar::trackers`: `client`, `policy`, `bodies`,
 //! `filing`, `sync` and `notes`, plus `hook` for the `ReportWorker` hook that
 //! composes filing and noting, and `support` for the fixtures they share.
 
@@ -14,6 +14,8 @@
     reason = "a test fails loudly when a stub or an answer does not behave"
 )]
 
+mod adapter;
+mod batches;
 mod bodies;
 mod client;
 mod filing;

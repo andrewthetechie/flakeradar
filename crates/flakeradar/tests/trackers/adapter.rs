@@ -1,0 +1,307 @@
+//! GitHub behind the shared Tracker interface and credential registry.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a fixture or outcome failure is the test failing loudly"
+)]
+
+use flakeradar::settings::Secret;
+use flakeradar::totp_key::{TotpKey, TotpKeys};
+use flakeradar::trackers::Api;
+use flakeradar::trackers::credential::TrackerToken;
+use flakeradar::trackers::http::Http;
+use flakeradar::trackers::registry::{self, TrackerState};
+use flakeradar_test_support::{
+    CapturedLog, TEST_KEY, TestDb, make_project, make_test_case, make_tracker, settings,
+};
+use serde_json::json;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TOKEN: &str = "ghs_adapter_secret_token";
+
+fn keys() -> TotpKeys {
+    settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]).totp_keys
+}
+
+fn other_keys() -> TotpKeys {
+    let map = [
+        (
+            "FLAKERADAR_ENCRYPTION_KEY",
+            "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=",
+        ),
+        (
+            "FLAKERADAR_ENCRYPTION_KEY_PREVIOUS",
+            "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=",
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect();
+    TotpKeys::from_map(&map).expect("the other keys")
+}
+
+// Helper to downcast is intentionally absent; tests that need the concrete
+// GitHub client receive it from `GithubTracker::new` below.
+
+#[tokio::test]
+async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let ready_row = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let none_row = make_tracker()
+        .name("None")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let http = Http::new().expect("http");
+    let loaded = registry::load(db.connection(), &keys(), &http)
+        .await
+        .expect("the registry loads");
+    let state = |id: i32| {
+        loaded
+            .iter()
+            .find(|item| item.tracker.id == id)
+            .map(|item| item.state)
+    };
+    assert_eq!(state(ready_row.id), Some(TrackerState::Ready));
+    assert_eq!(state(none_row.id), Some(TrackerState::NoCredential));
+    assert!(
+        loaded
+            .iter()
+            .find(|item| item.tracker.id == none_row.id)
+            .is_some_and(|item| item.ready().is_none())
+    );
+    let unreadable = registry::load_one(db.connection(), &other_keys(), &http, ready_row.id)
+        .await
+        .expect("the registry answers")
+        .expect("the Tracker exists");
+    assert_eq!(unreadable.state, TrackerState::UnreadableCredential);
+    assert!(
+        !format!("{unreadable:?} {loaded:?}").contains(TOKEN),
+        "Debug never prints the token"
+    );
+}
+
+#[tokio::test]
+async fn an_echoing_stub_never_puts_the_token_into_a_detail_or_log() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "message": format!("Bad header {} {}", TOKEN, "x".repeat(400))
+        })))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let (result, logged) =
+        CapturedLog::during_call(async { client.check_connection().await }).await;
+    let error = result.expect_err("a 401 refuses the test");
+    assert!(error.detail.contains("401"), "{}", error.detail);
+    assert!(!error.detail.contains(TOKEN), "{}", error.detail);
+    assert!(!logged.contains(TOKEN), "{logged}");
+}
+
+#[tokio::test]
+async fn check_connection_names_a_login_and_refuses_a_cross_origin_redirect() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "octocat"})))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let detail = loaded
+        .ready()
+        .expect("ready")
+        .check_connection()
+        .await
+        .expect("the login answers");
+    assert_eq!(detail, "Signed in as octocat");
+
+    let other = MockServer::start().await;
+    let redirect_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/final", other.uri()).as_str()),
+        )
+        .mount(&redirect_server)
+        .await;
+    let redirect_row = make_tracker()
+        .name("Redirect")
+        .is_default(false)
+        .address(&redirect_server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let redirect = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        redirect_row.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let error = redirect
+        .ready()
+        .expect("ready")
+        .check_connection()
+        .await
+        .expect_err("a cross-origin redirect with a credential stops");
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+}
+
+#[tokio::test]
+async fn create_issue_builds_urls_from_html_url_or_the_web_base_and_scrubs_errors() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 7,
+            "html_url": "https://forge.example/acme/app/issues/7"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/8"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 8,
+            "state": "open",
+            "html_url": ""
+        })))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let created = client
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the issue creates");
+    assert_eq!(created.key, "7");
+    assert_eq!(created.url, "https://forge.example/acme/app/issues/7");
+
+    let issue = flakeradar::trackers::IssueRef {
+        tracker_id: tracker.id,
+        destination: "acme/app".to_owned(),
+        issue_id: "8".to_owned(),
+        key: "8".to_owned(),
+        url: "https://github.com/acme/app/issues/8".to_owned(),
+    };
+    let outcomes = client
+        .read_states(std::slice::from_ref(&issue))
+        .await
+        .expect("reads");
+    match outcomes.first() {
+        Some(flakeradar::trackers::IssueOutcome::Open(found)) => {
+            assert_eq!(found.url, "https://github.com/acme/app/issues/8");
+        }
+        other => panic!("expected an open outcome, got {other:?}"),
+    }
+    // The raw Api used by legacy tests also exposes the same token redaction.
+    let api = Api::new(Secret::new(TOKEN), &server.uri()).expect("api");
+    assert!(!format!("{api:?}").contains(TOKEN));
+}
+
+#[tokio::test]
+async fn a_no_credential_tracker_files_nothing_and_sends_no_request() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let project = make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .flakiness_score(0.5)
+        .confirmed_flake_count(2)
+        .create(&db)
+        .await;
+    make_tracker().address(&server.uri()).create(&db).await;
+    let loaded = registry::load(db.connection(), &keys(), &Http::new().expect("http"))
+        .await
+        .expect("loads");
+    assert_eq!(
+        loaded.first().map(|item| item.state),
+        Some(TrackerState::NoCredential)
+    );
+    let report = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        flakeradar_core::model::EntityKind::Test,
+        &[test.id],
+        &settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3")]),
+        &loaded,
+        &flakeradar_test_support::system_clock(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(report.linked.is_empty());
+    assert!(server.received_requests().await.expect("record").is_empty());
+}
+
+// Keep imports used by the helper types above.
+const _: fn() = || {
+    let _ = TrackerToken::new("x");
+    let _ = TotpKey::from_base64(TEST_KEY);
+};

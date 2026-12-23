@@ -19,10 +19,10 @@ use tokio::net::TcpListener;
 
 use crate::app::{AppState, build_app};
 use crate::digest::DigestWorker;
-use crate::github::Api;
-use crate::github_worker::GitHubWorker;
 use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
+use crate::tracker_worker::TrackerWorker;
+use crate::trackers::credential::prepare_credentials;
 use crate::webhooks::WebhookWorker;
 use crate::worker::{AdvisoryLock, LeaderTask, ReportWorker, RetentionPrune};
 
@@ -204,6 +204,9 @@ impl Server {
         crate::totp::prepare(&pool, &settings.totp_keys)
             .await
             .context("checking the stored 2FA secrets")?;
+        prepare_credentials(&pool, &settings.totp_keys)
+            .await
+            .context("checking the stored Tracker credentials")?;
         warn_startup(&pool, &settings).await?;
         let mut state = AppState::new(pool.clone(), Arc::new(settings.clone()))?
             .with_assets(crate::assets::embedded());
@@ -211,6 +214,7 @@ impl Server {
             state = state.with_request_signal(signal);
         }
         let refusals = state.shared_refusals();
+        let http = state.http().clone();
         let app = build_app(state);
         let requested = format!("{}:{}", settings.host, settings.port);
         let listener = TcpListener::bind(&requested)
@@ -244,13 +248,13 @@ impl Server {
             settings.retention(),
             processing,
         )));
-        // The GitHub task re-checks stored links once per prune interval, the
+        // The Tracker task re-checks stored links once per prune interval, the
         // same cadence retention runs on, so one loop drives both.
         let github: Arc<dyn LeaderTask> = Arc::new(
-            GitHubWorker::new(
+            TrackerWorker::new(
                 pool.clone(),
                 Arc::new(settings.clone()),
-                Api::production(settings.github_token.clone())?,
+                http,
                 settings.prune_interval,
             )
             .with_clock(Arc::clone(&clock)),

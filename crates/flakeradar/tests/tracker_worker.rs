@@ -17,11 +17,12 @@ use chrono::{FixedOffset, TimeZone as _, Utc};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use flakeradar::trackers::http::Http;
 use flakeradar::worker::{
     AdvisoryLock, LockSession, ReportProcessor, ReportWorker, WorkerSettings,
 };
-use flakeradar::{BoxFuture, github::Api, settings::Secret, settings::Settings};
-use flakeradar::{github_worker::GitHubWorker, worker::LeaderTask};
+use flakeradar::{BoxFuture, settings::Secret, settings::Settings, trackers::Api};
+use flakeradar::{tracker_worker::TrackerWorker as GitHubWorker, worker::LeaderTask};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::{EntityKind, ReportStatus};
 use flakeradar_db::entities::{projects, reports};
@@ -47,10 +48,56 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 /// The GitHub token the stub expects.
 const TOKEN: &str = "ghs_testtoken";
 
+/// Seeds the default Tracker against `api` and builds the Tracker worker.
+async fn legacy_worker(
+    db: &TestDb,
+    settings: Arc<Settings>,
+    api: Api,
+    interval: Duration,
+) -> GitHubWorker {
+    let id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    flakeradar_db::trackers::update_tracker(
+        db.connection(),
+        id,
+        &flakeradar_db::trackers::TrackerPatch {
+            address: Some(api.base_url().to_owned()),
+            ..flakeradar_db::trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker address updates")
+    .expect("the Tracker exists");
+    let key = flakeradar::totp_key::TotpKey::from_base64(flakeradar_test_support::TEST_KEY)
+        .expect("the fixture key");
+    let sealed = flakeradar::trackers::credential::seal(
+        &key,
+        id,
+        &flakeradar::trackers::credential::TrackerToken::new(TOKEN),
+    )
+    .expect("the fixture token seals");
+    flakeradar_db::trackers::replace_tracker_credential(
+        db.connection(),
+        id,
+        &sealed,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the credential stores");
+    let http = Http::new().expect("the HTTP client builds");
+    GitHubWorker::new(db.connection().clone(), settings, http, interval)
+}
+
 /// The settings the task runs with.
 fn settings() -> Settings {
     let map = [
         ("FLAKERADAR_GITHUB_TOKEN", TOKEN),
+        (
+            "FLAKERADAR_ENCRYPTION_KEY",
+            flakeradar_test_support::TEST_KEY,
+        ),
         ("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3"),
     ]
     .into_iter()
@@ -133,12 +180,13 @@ async fn a_queued_outcome_is_filed_in_the_background() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
     LeaderTask::start(&worker).await;
 
     LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
@@ -167,12 +215,13 @@ async fn the_first_sync_runs_at_start_and_the_next_one_on_the_interval() {
     // The clock is scripted so the interval is crossed without waiting for it: the
     // first three readings say "just synced", and the fourth is past the interval.
     let monotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 0.0, 100.0]));
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_millis(60),
     )
+    .await
     .with_monotonic(monotonic);
     LeaderTask::start(&worker).await;
     // A sync is not a queue batch, so the stub's own record of the `GET`s is the
@@ -204,12 +253,13 @@ async fn the_sync_stamps_a_checked_link_with_the_tasks_clock() {
         .unwrap()
         .fixed_offset();
 
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
     )
+    .await
     .with_clock(Arc::new(FixedClock::new(instant)));
     LeaderTask::start(&worker).await;
     wait_until("the sync stamps the link", || async {
@@ -235,12 +285,13 @@ async fn a_builder_called_after_the_task_started_is_a_no_op() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
     LeaderTask::start(&worker).await;
     // A builder that arrived late must not swap the shared state mid-flight: the
     // guard makes it a no-op, and the task keeps working with what it was built.
@@ -274,14 +325,15 @@ async fn link_of_later(db: &TestDb, test: i32) -> Option<i32> {
 async fn an_outcome_with_no_touched_ids_files_nothing() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         // A long interval keeps the start-up sync out of the way, and the sync
         // finds no linked row to check anyway.
         Duration::from_secs(3600),
-    );
+    )
+    .await;
     LeaderTask::start(&worker).await;
     LeaderTask::enqueue(&worker, &processed(&[])).expect("the queue takes the outcome");
     until_finished(worker.queue(), 1).await;
@@ -298,15 +350,16 @@ async fn an_outcome_with_no_touched_ids_files_nothing() {
 #[tokio::test]
 async fn the_task_names_itself_and_its_debug_line_carries_no_token() {
     let db = TestDb::new().await.expect("a test database");
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
-    assert_eq!(LeaderTask::name(&worker), "GitHub");
+    )
+    .await;
+    assert_eq!(LeaderTask::name(&worker), "Trackers");
     let debug = format!("{worker:?}");
-    assert!(debug.contains("GitHubWorker"), "{debug}");
+    assert!(debug.contains("TrackerWorker"), "{debug}");
     assert!(
         debug.contains("sync_interval"),
         "the shared state's interval is formatted: {debug}"
@@ -320,12 +373,13 @@ async fn the_task_names_itself_and_its_debug_line_carries_no_token() {
 #[tokio::test]
 async fn stopping_a_task_that_never_started_is_fine() {
     let db = TestDb::new().await.expect("a test database");
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
     LeaderTask::stop(&worker).await.expect("nothing to stop");
 
     let worker = Arc::new(worker);
@@ -345,12 +399,13 @@ async fn a_failing_github_call_never_stops_the_task() {
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
     let test = flaky_test(&db).await;
     LeaderTask::start(&worker).await;
     LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
@@ -633,6 +688,10 @@ async fn noteable_test_in(db: &TestDb, repo: &str, number: i32, streak: i32) -> 
 fn note_settings() -> Settings {
     let mut map = std::collections::BTreeMap::new();
     map.insert("FLAKERADAR_GITHUB_TOKEN".to_owned(), TOKEN.to_owned());
+    map.insert(
+        "FLAKERADAR_ENCRYPTION_KEY".to_owned(),
+        flakeradar_test_support::TEST_KEY.to_owned(),
+    );
     map.insert("FLAKERADAR_GITHUB_FIXED_STREAK".to_owned(), "3".to_owned());
     Settings::from_map(&map).expect("the test's settings are valid")
 }
@@ -796,12 +855,13 @@ async fn a_failing_filing_is_logged_and_the_next_outcome_still_files() {
         })
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
 
     let logged = CapturedLog::during(async {
         LeaderTask::start(&worker).await;
@@ -841,12 +901,13 @@ async fn the_fixed_note_runs_in_the_background_for_touched_ids() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 99})))
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(note_settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
 
     LeaderTask::start(&worker).await;
     LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
@@ -875,12 +936,15 @@ async fn the_github_task_starts_and_stops_with_leadership() {
     let linked = linked_test(&db, 12).await;
     let server = MockServer::start().await;
     mount_open_issue(&server, 12).await;
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let worker = leader_worker(&db, Arc::clone(&github));
 
     Arc::clone(&worker).start().await;
@@ -917,12 +981,15 @@ async fn a_lost_lock_connection_stops_the_github_task() {
     let linked = linked_test(&db, 12).await;
     let server = MockServer::start().await;
     mount_open_issue(&server, 12).await;
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let worker = leader_worker(&db, Arc::clone(&github));
 
     Arc::clone(&worker).start().await;
@@ -975,12 +1042,13 @@ async fn stopping_the_task_ends_its_work() {
     let linked = linked_test(&db, 12).await;
     let server = MockServer::start().await;
     mount_open_issue(&server, 12).await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
 
     LeaderTask::start(&worker).await;
     wait_until("the task's first sync asks", || async {
@@ -1009,12 +1077,13 @@ async fn a_queued_outcome_files_through_the_workers_api_for_tests_and_jobs() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
     let mut outcome = processed(&[test]);
     outcome.touched_job_ids = vec![job];
 
@@ -1051,12 +1120,15 @@ async fn a_slow_github_call_does_not_block_processing() {
         .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
         .mount(&server)
         .await;
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let worker = leader_worker(&db, Arc::clone(&github));
 
     Arc::clone(&worker).start().await;
@@ -1086,12 +1158,13 @@ async fn a_sync_that_cannot_answer_is_retried_on_the_next_interval() {
     // The first readings are below the interval, the fourth crosses it: the sync
     // that got a 500 is retried without waiting for a real interval.
     let monotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 0.0, 100.0]));
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_millis(60),
     )
+    .await
     .with_monotonic(monotonic);
 
     LeaderTask::start(&worker).await;
@@ -1132,12 +1205,15 @@ async fn the_github_task_ends_before_the_lock_is_released() {
         .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
         .mount(&server)
         .await;
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let announced = Arc::new(Announced::new(Arc::clone(&github)));
     let worker = leader_worker_over(&db, Arc::clone(&announced) as Arc<dyn LeaderTask>);
 
@@ -1180,23 +1256,26 @@ async fn a_standby_leads_only_after_the_former_github_task_stops() {
         .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
         .mount(&former_server)
         .await;
-    let successor_server = MockServer::start().await;
-    mount_open_issue(&successor_server, 12).await;
-
-    let former_github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &former_server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let former_github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &former_server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let former_end = Arc::new(Announced::new(Arc::clone(&former_github)));
     let former = leader_worker_over(&db, Arc::clone(&former_end) as Arc<dyn LeaderTask>);
-    let successor_github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &successor_server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let successor_github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &former_server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let standby = leader_worker(&db, successor_github);
 
     Arc::clone(&former).start().await;
@@ -1207,16 +1286,19 @@ async fn a_standby_leads_only_after_the_former_github_task_stops() {
     .await;
     Arc::clone(&standby).start().await;
     assert!(!standby.is_leader(), "only one process may lead");
+    let before_standby = requested_calls(&former_server).await.len();
+    tokio::task::yield_now().await;
     assert_eq!(
-        requested_calls(&successor_server).await.len(),
-        0,
-        "a standby has no GitHub task running"
+        requested_calls(&former_server).await.len(),
+        before_standby,
+        "a standby has no Tracker task running"
     );
 
     let test = flaky_test(&db).await;
     LeaderTask::enqueue(former_github.as_ref(), &processed(&[test]))
         .expect("the queue takes the outcome");
     arrived_rx.await.expect("the issue POST is in flight");
+    let before_stop = requested_calls(&former_server).await.len();
     let stopping = {
         let former = Arc::clone(&former);
         tokio::spawn(async move { former.stop().await })
@@ -1226,18 +1308,18 @@ async fn a_standby_leads_only_after_the_former_github_task_stops() {
     former_end.announced().await;
     assert!(!standby.is_leader(), "the standby cannot lead yet");
     assert_eq!(
-        requested_calls(&successor_server).await.len(),
-        0,
-        "and its GitHub task cannot start while the former one is in flight"
+        requested_calls(&former_server).await.len(),
+        before_stop,
+        "and its Tracker task cannot start while the former one is in flight"
     );
 
     release_tx.send(()).expect("the stub is released");
     stopping.await.expect("the former stop finishes");
     wait_until("the standby leads", || async { standby.is_leader() }).await;
-    // Its first sync proves its GitHub task started; by then the former's filing
+    // Its first sync proves its Tracker task started; by then the former's filing
     // has stored one more link, so the sync checks both rows.
-    wait_until("the successor's GitHub task starts", || async {
-        !requested_calls(&successor_server).await.is_empty()
+    wait_until("the successor's Tracker task starts", || async {
+        requested_calls(&former_server).await.len() > before_stop
     })
     .await;
     standby.stop().await;
@@ -1308,12 +1390,15 @@ async fn a_stopped_github_task_files_again_after_a_restart() {
         .mount(&server)
         .await;
     mount_open_issue(&server, 7).await;
-    let worker = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let worker = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
 
     LeaderTask::start(worker.as_ref()).await;
     LeaderTask::enqueue(worker.as_ref(), &processed(&[first]))
@@ -1350,12 +1435,15 @@ async fn leadership_a_failing_processor_drops_files_after_it_returns() {
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
         .mount(&server)
         .await;
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
     let leader: Arc<dyn LeaderTask> = Arc::clone(&github) as Arc<dyn LeaderTask>;
     let worker = Arc::new(
         ReportWorker::new(
@@ -1426,12 +1514,15 @@ async fn a_database_that_drops_the_leader_files_the_next_proven_flake() {
     // The sync interval is short because a restart leaves dead connections in the
     // pool: the run that begins with the new leadership may lose its first read,
     // and the next attempt is one interval away.
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_millis(20),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_millis(20),
+        )
+        .await,
+    );
     let processor = Arc::new(HandsOver::default());
     let leader: Arc<dyn LeaderTask> = Arc::clone(&github) as Arc<dyn LeaderTask>;
     let report_processor: Arc<dyn ReportProcessor> =
@@ -1519,12 +1610,15 @@ async fn a_database_restart_under_the_leader_files_a_real_issue_and_syncs_again(
     // The sync interval is short because a restart leaves dead connections in the
     // pool: the run that begins with the new leadership may lose its first read,
     // and the next attempt is one interval away.
-    let github = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_millis(20),
-    ));
+    let github = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_millis(20),
+        )
+        .await,
+    );
     let processor = Arc::new(HandsOver::default());
     let leader: Arc<dyn LeaderTask> = Arc::clone(&github) as Arc<dyn LeaderTask>;
     let report_processor: Arc<dyn ReportProcessor> =
@@ -1588,23 +1682,26 @@ async fn a_database_restart_under_the_leader_files_a_real_issue_and_syncs_again(
 async fn a_full_queue_drops_every_outcome_past_its_bound() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test(&db).await;
-    let worker = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let worker = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
 
     // No task drains the queue, so every outcome past the bound is one too many.
     let over = 3;
-    for _ in 0..flakeradar::github_worker::QUEUE_MAX + over {
+    for _ in 0..flakeradar::tracker_worker::QUEUE_MAX + over {
         LeaderTask::enqueue(worker.as_ref(), &processed(&[test]))
             .expect("the queue takes the outcome");
     }
 
     assert_eq!(
         queued(worker.queue()),
-        flakeradar::github_worker::QUEUE_MAX,
+        flakeradar::tracker_worker::QUEUE_MAX,
         "the queue holds no more than its bound"
     );
     assert_eq!(
@@ -1623,12 +1720,13 @@ async fn stopping_ends_an_unanswered_sync_get_at_once() {
     // about the stop, independent of how long anything took.
     let other = linked_test_in(&db, "other/app", 13).await;
     let endpoint = Unanswered::start().await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &endpoint.base).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
 
     LeaderTask::start(&worker).await;
     endpoint.arrived().await; // the start-up sync's first GET is in flight
@@ -1665,12 +1763,15 @@ async fn stopping_waits_for_a_comment_post_and_keeps_its_stamp() {
         .respond_with(GatedAnswer::new(arrived, release_rx, 201, 99))
         .mount(&server)
         .await;
-    let worker = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(note_settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let worker = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(note_settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
 
     LeaderTask::start(worker.as_ref()).await;
     LeaderTask::enqueue(worker.as_ref(), &processed(&[test])).expect("the queue takes the outcome");
@@ -1721,12 +1822,15 @@ async fn stopping_waits_for_a_filing_post_and_keeps_its_link() {
         .respond_with(GatedAnswer::new(arrived, release_rx, 201, 77))
         .mount(&server)
         .await;
-    let worker = Arc::new(GitHubWorker::new(
-        db.connection().clone(),
-        Arc::new(settings()),
-        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
-        Duration::from_secs(3600),
-    ));
+    let worker = Arc::new(
+        legacy_worker(
+            &db,
+            Arc::new(settings()),
+            Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+            Duration::from_secs(3600),
+        )
+        .await,
+    );
 
     LeaderTask::start(worker.as_ref()).await;
     LeaderTask::enqueue(worker.as_ref(), &processed(&[test, next]))
@@ -1775,12 +1879,13 @@ async fn a_sync_holds_no_row_lock_across_its_get() {
         .respond_with(GatedAnswer::state(arrived, release_rx, "open"))
         .mount(&server)
         .await;
-    let worker = GitHubWorker::new(
-        db.connection().clone(),
+    let worker = legacy_worker(
+        &db,
         Arc::new(settings()),
         Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
         Duration::from_secs(3600),
-    );
+    )
+    .await;
 
     LeaderTask::start(&worker).await;
     arrived_rx.await.expect("the second row's GET is in flight");

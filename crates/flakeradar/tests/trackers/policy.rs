@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar::github;
+use flakeradar::trackers as github;
 
 /// One answered call, as [`github::Answer::classify`] reads it.
 fn classified(status: u16, headers: &[(&str, &str)], success: github::Success) -> github::Verdict {

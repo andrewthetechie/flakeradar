@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, TimeDelta};
-use flakeradar::github::{self, Api};
 use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
+use flakeradar::trackers as github;
+use flakeradar::trackers::Api;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::clock::SharedClock;
 use flakeradar_test_support::{
@@ -1955,13 +1956,14 @@ async fn a_denied_repos_answer_is_logged_up_to_three_hundred_characters() {
 
     let warnings = lines_with(&logged, "skipped for this Repo");
     assert_eq!(warnings.len(), 1, "{logged}");
-    let kept: String = body.chars().take(300).collect();
-    let cut: String = body.chars().skip(300).collect();
     assert!(
-        warnings[0].contains(&kept),
-        "only the first 300 characters are logged: {logged}"
+        warnings[0].contains("403") && warnings[0].contains("non-JSON answer"),
+        "a non-JSON body is named, not copied: {logged}"
     );
-    assert!(!warnings[0].contains(&cut), "the rest is cut: {logged}");
+    assert!(
+        !warnings[0].contains(&body),
+        "the response body is not logged: {logged}"
+    );
 }
 
 /// Two rows in a Repo whose Issues are off and one in a Repo that works, at each
@@ -2078,7 +2080,8 @@ async fn an_unusable_status_costs_one_issue_and_the_batch_goes_on() {
     let failures = lines_with(&logged, "GitHub issue creation failed");
     assert_eq!(failures.len(), 1, "{logged}");
     assert!(failures[0].contains("acme/a") && failures[0].contains("500"));
-    assert!(failures[0].contains("server exploded"));
+    assert!(failures[0].contains("non-JSON answer"));
+    assert!(!failures[0].contains("server exploded"));
 }
 
 #[tokio::test]
@@ -2143,7 +2146,7 @@ async fn a_malformed_201_body_keeps_the_batch_and_stores_nothing() {
         // returned value carries it, so this line stays a log assertion.
         let warnings = lines_with(&logged, "201 with no issue number");
         assert_eq!(warnings.len(), 1, "{raw}: {logged}");
-        assert!(warnings[0].contains(raw), "{logged}");
+        assert!(!warnings[0].contains(raw) || raw.is_empty(), "{logged}");
     }
 }
 
@@ -2309,6 +2312,9 @@ async fn only_the_newest_window_counts_a_failure() {
             .create(&db)
             .await;
     }
+    let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/repos/acme/win/issues"))

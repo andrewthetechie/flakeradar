@@ -1,0 +1,397 @@
+//! GitHub behind the shared Tracker interface.
+
+// Rust guideline compliant 2026-07-21
+
+pub(crate) mod client;
+
+use crate::BoxFuture;
+use crate::settings::Secret;
+use crate::trackers::http::Http;
+use crate::trackers::policy::Verdict;
+use crate::trackers::{
+    CloseReason, CreateIssue, CreatedIssue, FoundIssue, IssueOutcome, IssueRef, Tracker,
+    TrackerError, TrackerLimits,
+};
+use flakeradar_core::helpers::job_url;
+use flakeradar_core::tracker::{IssueState, TrackerKind};
+use flakeradar_db::trackers::TrackerRow;
+use reqwest::Method;
+
+pub use client::{
+    API_BASE, API_VERSION, Answer, Api, RESPONSE_TEXT_MAX, Success, TIMEOUT_SECONDS, TransportError,
+};
+
+/// The largest issue body GitHub accepts, in code points.
+const BODY_MAX_CHARS: usize = 65_536;
+
+/// The local Tracker HTTP response adapter.
+#[derive(Clone)]
+pub struct GithubTracker {
+    row: TrackerRow,
+    api: Api,
+    web_base: String,
+}
+
+impl std::fmt::Debug for GithubTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubTracker")
+            .field("tracker", &self.row.id)
+            .field("base", &self.api)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The REST base for a stored GitHub address.
+fn rest_base(address: &str) -> String {
+    let trimmed = address.trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case("https://github.com") {
+        API_BASE.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// A Tracker's web base for issue URLs.
+fn web_base(row: &TrackerRow) -> String {
+    row.web_base()
+}
+
+impl GithubTracker {
+    /// Builds a GitHub Tracker client from its row and opened credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared HTTP client build error.
+    pub fn new(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Self> {
+        let api = Api::from_http(token, &rest_base(&row.address), http);
+        Ok(Self {
+            web_base: web_base(&row),
+            row,
+            api,
+        })
+    }
+
+    /// Wraps an existing GitHub REST client, for legacy test fixtures.
+    #[must_use]
+    pub(crate) fn from_api(row: TrackerRow, api: Api) -> Self {
+        Self {
+            web_base: web_base(&row),
+            row,
+            api,
+        }
+    }
+
+    /// The Tracker row this client serves.
+    #[must_use]
+    pub fn row(&self) -> &TrackerRow {
+        &self.row
+    }
+
+    /// The GitHub REST client used by this Tracker.
+    #[must_use]
+    pub fn api(&self) -> &Api {
+        &self.api
+    }
+}
+
+/// Builds a Tracker error from one non-success answer.
+fn failure(answer: &Answer, success: Success) -> TrackerError {
+    let verdict = answer.classify(success);
+    let status = answer.status();
+    let message = answer
+        .json_object()
+        .and_then(|object| object.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| "non-JSON answer".to_owned(), str::to_owned);
+    TrackerError {
+        verdict,
+        retry_after: None,
+        detail: format!("GitHub answered {status}: {message}"),
+        remaining: (verdict == Verdict::RateLimited).then(|| answer.remaining_text()),
+        status: Some(status),
+    }
+}
+
+/// Builds a Tracker error from a transport failure.
+fn unreachable(error: TransportError) -> TrackerError {
+    TrackerError {
+        verdict: Verdict::Unreachable,
+        retry_after: None,
+        detail: error.message,
+        remaining: None,
+        status: None,
+    }
+}
+
+/// A `FoundIssue` built from a stored row when the answer has no usable state.
+fn unchanged(issue: &IssueRef) -> IssueOutcome {
+    IssueOutcome::Unchanged(FoundIssue {
+        issue_id: issue.issue_id.clone(),
+        key: issue.key.clone(),
+        url: issue.url.clone(),
+        destination: issue.destination.clone(),
+        state: IssueState::Open,
+        close_reason: CloseReason::NoReason,
+    })
+}
+
+/// One issue answer mapped into the shared outcome vocabulary.
+fn outcome_of(issue: &IssueRef, answer: &Answer) -> IssueOutcome {
+    let key = answer
+        .issue_number()
+        .map_or_else(|| issue.key.clone(), |number| number.to_string());
+    let html_url = answer
+        .json_object()
+        .and_then(|object| object.get("html_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(job_url)
+        .filter(|url| !url.is_empty());
+    let url = html_url.unwrap_or_else(|| issue.url.clone());
+    let found = FoundIssue {
+        issue_id: issue.issue_id.clone(),
+        key,
+        url,
+        destination: issue.destination.clone(),
+        state: IssueState::Open,
+        close_reason: CloseReason::NoReason,
+    };
+    match answer.issue_state().as_deref() {
+        Some("open") => IssueOutcome::Open(found),
+        Some("closed") => {
+            let reason = match answer.state_reason().as_deref() {
+                Some("not_planned") => CloseReason::Declined,
+                Some(_) | None => CloseReason::Completed,
+            };
+            let state = if reason == CloseReason::Declined {
+                IssueState::Declined
+            } else {
+                IssueState::Open
+            };
+            IssueOutcome::Closed {
+                issue: FoundIssue {
+                    state,
+                    close_reason: reason,
+                    ..found
+                },
+                reason,
+            }
+        }
+        Some(_) | None => IssueOutcome::Unchanged(found),
+    }
+}
+
+impl Tracker for GithubTracker {
+    fn name(&self) -> &str {
+        &self.row.name
+    }
+
+    fn kind(&self) -> TrackerKind {
+        TrackerKind::GitHub
+    }
+
+    fn limits(&self) -> TrackerLimits {
+        TrackerLimits {
+            body_max_chars: BODY_MAX_CHARS,
+            state_batch: 1,
+        }
+    }
+
+    fn check_connection(&self) -> BoxFuture<'_, Result<String, TrackerError>> {
+        Box::pin(async move {
+            let answer = self
+                .api
+                .send(Method::GET, "/user", None)
+                .await
+                .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "Redirected to another origin without the credential. Set the \
+                             address to the final URL."
+                        .to_owned(),
+                    remaining: None,
+                    status: Some(answer.status()),
+                });
+            }
+            let verdict = answer.classify(Success::Fetched);
+            if verdict != Verdict::Accepted {
+                return Err(failure(&answer, Success::Fetched));
+            }
+            let login = answer
+                .json_object()
+                .and_then(|object| object.get("login"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|login| {
+                    !login.is_empty()
+                        && login.chars().count() <= 100
+                        && login.chars().all(|ch| !ch.is_control())
+                });
+            Ok(match login {
+                Some(login) => format!("Signed in as {login}"),
+                None => "Connected".to_owned(),
+            })
+        })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        req: CreateIssue<'a>,
+    ) -> BoxFuture<'a, Result<CreatedIssue, TrackerError>> {
+        Box::pin(async move {
+            let answer = self
+                .api
+                .create_issue(req.destination, req.title, req.body, req.label)
+                .await
+                .map_err(unreachable)?;
+            let verdict = answer.classify(Success::Created);
+            if verdict != Verdict::Accepted {
+                return Err(failure(&answer, Success::Created));
+            }
+            let Some(number) = answer.issue_number() else {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "GitHub issue creation returned 201 with no issue number".to_owned(),
+                    remaining: None,
+                    status: Some(answer.status()),
+                });
+            };
+            let url = answer
+                .json_object()
+                .and_then(|object| object.get("html_url"))
+                .and_then(serde_json::Value::as_str)
+                .map(job_url)
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}/{}/issues/{number}",
+                        self.web_base.trim_end_matches('/'),
+                        req.destination
+                    )
+                });
+            Ok(CreatedIssue {
+                issue_id: number.to_string(),
+                key: number.to_string(),
+                url,
+            })
+        })
+    }
+
+    fn comment<'a>(
+        &'a self,
+        issue: &'a IssueRef,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), TrackerError>> {
+        Box::pin(async move {
+            let Ok(number) = issue.issue_id.parse::<i32>() else {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "the stored issue id is not a GitHub issue number".to_owned(),
+                    remaining: None,
+                    status: None,
+                });
+            };
+            let answer = self
+                .api
+                .comment(&issue.destination, number, body)
+                .await
+                .map_err(unreachable)?;
+            let verdict = answer.classify(Success::Created);
+            if verdict == Verdict::Accepted {
+                Ok(())
+            } else {
+                Err(failure(&answer, Success::Created))
+            }
+        })
+    }
+
+    fn close<'a>(
+        &'a self,
+        issue: &'a IssueRef,
+        reason: CloseReason,
+    ) -> BoxFuture<'a, Result<(), TrackerError>> {
+        Box::pin(async move {
+            let Ok(number) = issue.issue_id.parse::<i32>() else {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "the stored issue id is not a GitHub issue number".to_owned(),
+                    remaining: None,
+                    status: None,
+                });
+            };
+            let reason = match reason {
+                CloseReason::Completed => Some("completed"),
+                CloseReason::Declined => Some("not_planned"),
+                CloseReason::NoReason => None,
+            };
+            let answer = self
+                .api
+                .close_issue(&issue.destination, number, reason)
+                .await
+                .map_err(unreachable)?;
+            let verdict = answer.classify(Success::Fetched);
+            if verdict == Verdict::Accepted {
+                Ok(())
+            } else {
+                Err(failure(&answer, Success::Fetched))
+            }
+        })
+    }
+
+    fn reopen<'a>(&'a self, issue: &'a IssueRef) -> BoxFuture<'a, Result<(), TrackerError>> {
+        Box::pin(async move {
+            let Ok(number) = issue.issue_id.parse::<i32>() else {
+                return Err(TrackerError {
+                    verdict: Verdict::Other,
+                    retry_after: None,
+                    detail: "the stored issue id is not a GitHub issue number".to_owned(),
+                    remaining: None,
+                    status: None,
+                });
+            };
+            let answer = self
+                .api
+                .reopen_issue(&issue.destination, number)
+                .await
+                .map_err(unreachable)?;
+            let verdict = answer.classify(Success::Fetched);
+            if verdict == Verdict::Accepted {
+                Ok(())
+            } else {
+                Err(failure(&answer, Success::Fetched))
+            }
+        })
+    }
+
+    fn read_states<'a>(
+        &'a self,
+        issues: &'a [IssueRef],
+    ) -> BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>> {
+        Box::pin(async move {
+            let mut outcomes = Vec::with_capacity(issues.len());
+            for issue in issues {
+                let Ok(number) = issue.issue_id.parse::<i32>() else {
+                    outcomes.push(unchanged(issue));
+                    continue;
+                };
+                let answer = self
+                    .api
+                    .get_issue(&issue.destination, number)
+                    .await
+                    .map_err(unreachable)?;
+                let verdict = answer.classify(Success::Fetched);
+                match verdict {
+                    Verdict::Accepted => outcomes.push(outcome_of(issue, &answer)),
+                    Verdict::NotFound => outcomes.push(IssueOutcome::NotFound {
+                        destination_readable: true,
+                    }),
+                    _ => return Err(failure(&answer, Success::Fetched)),
+                }
+            }
+            Ok(outcomes)
+        })
+    }
+}

@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::{Method, StatusCode};
-use flakeradar::{app::AppState, app::build_app, github::Api};
+use flakeradar::{app::AppState, app::build_app};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::EntityKind;
 use flakeradar_test_support::{
-    CapturedLog, Reply, TestDb, block_on_db, make_execution, make_job, make_job_execution,
-    make_pipeline, make_project, make_report, make_run, make_test_case, request,
-    request_with_headers, settings, sign_in, stamp, stamp_link,
+    CapturedLog, Reply, TEST_KEY, TestDb, block_on_db, ensure_test_default_tracker, make_execution,
+    make_job, make_job_execution, make_pipeline, make_project, make_report, make_run,
+    make_test_case, request, request_with_headers, settings, sign_in, stamp, stamp_link,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -60,14 +60,48 @@ fn test_app(db: &TestDb, router: Router) -> TestApp {
     }
 }
 
-/// An app whose GitHub client talks to `base`.
-fn app_with_github(db: &TestDb, base: &str) -> TestApp {
-    let api = Api::new(flakeradar::settings::Secret::new(GITHUB_TOKEN), base)
-        .expect("the HTTP client builds");
+/// An app whose default Tracker talks to the stub at `base`.
+async fn app_with_github(db: &TestDb, base: &str) -> TestApp {
+    let id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let row = flakeradar_db::trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("the Tracker reads")
+        .expect("the Tracker exists");
+    flakeradar_db::trackers::update_tracker(
+        db.connection(),
+        id,
+        &flakeradar_db::trackers::TrackerPatch {
+            address: Some(base.to_owned()),
+            ..flakeradar_db::trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the address updates")
+    .expect("the Tracker exists");
+    let key = flakeradar::totp_key::TotpKey::from_base64(TEST_KEY).expect("the fixture key");
+    let sealed = flakeradar::trackers::credential::seal(
+        &key,
+        row.id,
+        &flakeradar::trackers::credential::TrackerToken::new(GITHUB_TOKEN),
+    )
+    .expect("the fixture token seals");
+    flakeradar_db::trackers::replace_tracker_credential(
+        db.connection(),
+        id,
+        &sealed,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the credential stores");
     let router = build_app(
-        AppState::new(db.connection().clone(), Arc::new(settings(&[])))
-            .expect("the app state builds")
-            .with_github(api),
+        AppState::new(
+            db.connection().clone(),
+            Arc::new(settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)])),
+        )
+        .expect("the app state builds"),
     );
     test_app(db, router)
 }
@@ -495,7 +529,7 @@ async fn a_repo_delete_comments_on_and_closes_every_issue_flakeradar_filed() {
     let server = MockServer::start().await;
     mount_closer(&server).await;
     seed_filed_issues(&db).await;
-    let app = app_with_github(&db, &server.uri());
+    let app = app_with_github(&db, &server.uri()).await;
 
     let reply = delete(&app, "/api/repos/acme/app").await;
     assert_eq!(reply.status, StatusCode::OK);
@@ -544,7 +578,7 @@ async fn a_confirming_stub_proves_the_token_never_reaches_a_log_line() {
         .mount(&server)
         .await;
     seed_filed_issues(&db).await;
-    let app = app_with_github(&db, &server.uri());
+    let app = app_with_github(&db, &server.uri()).await;
 
     let logged = CapturedLog::during(async {
         let reply = delete(&app, "/api/repos/acme/app").await;
@@ -580,7 +614,7 @@ async fn a_project_delete_closes_only_its_own_tests_issues() {
         .mount(&server)
         .await;
     seed_filed_issues(&db).await;
-    let app = app_with_github(&db, &server.uri());
+    let app = app_with_github(&db, &server.uri()).await;
 
     let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
     assert_eq!(reply.status, StatusCode::OK);
@@ -628,7 +662,7 @@ async fn an_issue_a_human_linked_is_reported_but_never_closed() {
         .github_issue_number(124)
         .create(&db)
         .await;
-    let app = app_with_github(&db, &server.uri());
+    let app = app_with_github(&db, &server.uri()).await;
 
     let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
     assert_eq!(reply.json()["issue_keys"], json!(["123", "124"]));
@@ -649,7 +683,7 @@ async fn a_delete_that_did_not_happen_closes_nothing() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
     seed_filed_issues(&db).await;
-    let app = app_with_github(&db, &server.uri());
+    let app = app_with_github(&db, &server.uri()).await;
 
     assert_eq!(
         delete(&app, "/api/repos/acme/none").await.status,
@@ -887,7 +921,7 @@ async fn the_issues_close_only_after_the_commit() {
         })
         .mount(&server)
         .await;
-    let app = app_with_github(&db, &server.uri());
+    let app = app_with_github(&db, &server.uri()).await;
 
     let reply = delete(&app, "/api/repos/acme/app").await;
     assert_eq!(reply.status, StatusCode::OK);

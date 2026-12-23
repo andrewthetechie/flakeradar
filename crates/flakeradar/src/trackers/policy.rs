@@ -192,3 +192,12 @@ pub fn action(operation: Operation, verdict: Verdict) -> Action {
         },
     }
 }
+
+/// Why a verdict ends a batch.
+pub(crate) fn batch_stop(verdict: Verdict) -> BatchStop {
+    if verdict == Verdict::Unreachable {
+        BatchStop::Unreachable
+    } else {
+        BatchStop::RateLimited
+    }
+}
