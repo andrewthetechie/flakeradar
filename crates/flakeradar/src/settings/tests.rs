@@ -1229,6 +1229,14 @@ fn oidc_settings_validation_covers_each_rule_and_default() {
             "FLAKERADAR_OIDC_ISSUER",
         ),
         (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "ftp://id.example.com")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "file:///etc/passwd")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
             oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://user:pw@id.example.com")]),
             "FLAKERADAR_OIDC_ISSUER",
         ),
@@ -1288,6 +1296,15 @@ fn oidc_settings_validation_covers_each_rule_and_default() {
         let error = Settings::from_map(&values).expect_err(variable);
         assert!(error.to_string().contains(variable), "{variable}: {error}");
         assert!(!error.to_string().contains("top-secret"), "{error}");
+    }
+
+    for issuer in ["http://localhost:8080/realms/main", "http://[::1]:8080"] {
+        let loopback = Settings::from_map(&oidc(&[("FLAKERADAR_OIDC_ISSUER", issuer)]))
+            .expect("loopback http issuers are accepted");
+        assert_eq!(
+            loopback.oidc.as_ref().expect("OIDC settings").issuer,
+            issuer
+        );
     }
 
     let scoped = Settings::from_map(&oidc(&[(
