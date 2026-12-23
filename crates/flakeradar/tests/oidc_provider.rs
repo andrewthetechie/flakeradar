@@ -99,7 +99,7 @@ async fn a_wrong_metadata_issuer_is_refused() {
     });
     let client = client_for(&provider);
     let error = client
-        .start(instant())
+        .start()
         .await
         .expect_err("a wrong metadata issuer is refused");
     assert!(matches!(error, ProviderError::Metadata), "{error:?}");
@@ -218,6 +218,20 @@ async fn an_hs256_token_signed_with_the_client_secret_is_refused() {
         matches!(error, ProviderError::UnsupportedAlgorithm),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn metadata_that_lists_only_hs256_fails_closed() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.algs = vec!["HS256".to_owned()];
+    });
+    let client = client_for(&provider);
+    let error = client
+        .start()
+        .await
+        .expect_err("metadata without a public-key algorithm is refused");
+    assert!(matches!(error, ProviderError::Metadata), "{error:?}");
 }
 
 #[tokio::test]
@@ -416,7 +430,7 @@ async fn a_discovery_redirect_is_not_followed() {
     });
     let client = client_for(&provider);
     let error = client
-        .start(instant())
+        .start()
         .await
         .expect_err("a discovery redirect is refused");
     assert!(matches!(error, ProviderError::Status), "{error:?}");

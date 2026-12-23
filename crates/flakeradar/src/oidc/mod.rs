@@ -473,9 +473,8 @@ impl OidcClient {
     > {
         let issuer =
             IssuerUrl::new(self.settings.issuer.clone()).map_err(|_| ProviderError::Metadata)?;
-        let mut verifier = CoreIdTokenVerifier::new_confidential_client(
+        let mut verifier = CoreIdTokenVerifier::new_public_client(
             ClientId::new(self.settings.client_id.clone()),
-            ClientSecret::new(self.settings.client_secret.expose().to_owned()),
             issuer,
             provider.jwks.clone(),
         )
@@ -525,6 +524,14 @@ impl OidcClient {
             serde_json::from_slice(&response.body).map_err(|_| ProviderError::Metadata)?;
         let metadata: CoreProviderMetadata =
             serde_json::from_slice(&response.body).map_err(|_| ProviderError::Metadata)?;
+        let advertised = metadata.id_token_signing_alg_values_supported();
+        if !advertised.is_empty()
+            && !advertised.iter().any(|alg| {
+                !alg.uses_shared_secret() && !matches!(alg, CoreJwsSigningAlgorithm::None)
+            })
+        {
+            return Err(ProviderError::Metadata);
+        }
         if metadata.issuer().as_str() != self.settings.issuer {
             return Err(ProviderError::Metadata);
         }
