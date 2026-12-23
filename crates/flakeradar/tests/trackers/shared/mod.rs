@@ -4,7 +4,6 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a stub, fixture or assertion failure is the test failing loudly"
 )]
 
@@ -41,7 +40,7 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every kind with a stub in this build.
-    pub(super) const ALL: &'static [Kind] = &[Kind::GitHub, Kind::Forgejo];
+    pub(super) const ALL: &'static [Self] = &[Self::GitHub, Self::Forgejo];
 
     /// The shared Tracker kind.
     pub(super) fn tracker_kind(self) -> TrackerKind {
@@ -400,7 +399,7 @@ async fn stored_link(db: &TestDb, entity: EntityKind, id: i32) -> Option<LinkRow
          closed_at IS NOT NULL AS closed FROM issue_links WHERE {} = $1",
         column(entity)
     );
-    let Some(row) = db
+    let row = db
         .connection()
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -408,10 +407,7 @@ async fn stored_link(db: &TestDb, entity: EntityKind, id: i32) -> Option<LinkRow
             [Value::from(id)],
         ))
         .await
-        .expect("the link row reads")
-    else {
-        return None;
-    };
+        .expect("the link row reads")?;
     Some(LinkRow {
         state: row.try_get("", "state").expect("state"),
         key: row.try_get("", "key").expect("key"),
@@ -424,6 +420,10 @@ async fn stored_link(db: &TestDb, entity: EntityKind, id: i32) -> Option<LinkRow
 }
 
 /// Seeds one open link row as FlakeRadar would have stored it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared scenarios seed every link field explicitly"
+)]
 async fn seed_link(
     db: &TestDb,
     tracker_id: i32,
@@ -454,6 +454,10 @@ async fn seed_link(
 }
 
 /// Seeds one remembered completed close row for `entity` and `id`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared scenarios seed every link field explicitly"
+)]
 async fn seed_remembered_close(
     db: &TestDb,
     tracker_id: i32,
@@ -1241,7 +1245,7 @@ fn without_code(text: &str) -> String {
         let trimmed = line.trim_start();
         let ticks = trimmed.chars().take_while(|ch| *ch == '`').count();
         if let Some(open) = fence {
-            if ticks == open && trimmed[open..].trim().is_empty() {
+            if ticks == open && trimmed.chars().skip(open).all(char::is_whitespace) {
                 fence = None;
             }
             continue;

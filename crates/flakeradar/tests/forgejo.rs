@@ -89,8 +89,9 @@ async fn real_forgejo() -> Option<Real> {
         .json::<Json>()
         .await
         .expect("the admin user is JSON");
-    let owner = user["login"]
-        .as_str()
+    let owner = user
+        .get("login")
+        .and_then(Json::as_str)
         .expect("the admin user has a login")
         .to_owned();
     Some(Real {
@@ -1412,17 +1413,16 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         let result = tracker_at(&case.uri(), TOKEN)
             .read_states(std::slice::from_ref(&reference))
             .await;
-        match expected {
-            Some(readable) => match result.expect("the read answers").first() {
+        if let Some(readable) = expected {
+            match result.expect("the read answers").first() {
                 Some(IssueOutcome::NotFound {
                     destination_readable,
                 }) => assert_eq!(*destination_readable, readable, "{probe_status}"),
                 other => panic!("expected NotFound for {probe_status}, got {other:?}"),
-            },
-            None => {
-                let error = result.expect_err("the probe error is a Tracker error");
-                assert!(error.unstamped, "{probe_status}: the row stays unstamped");
             }
+        } else {
+            let error = result.expect_err("the probe error is a Tracker error");
+            assert!(error.unstamped, "{probe_status}: the row stays unstamped");
         }
     }
 

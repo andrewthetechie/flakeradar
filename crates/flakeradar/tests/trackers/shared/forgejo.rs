@@ -87,8 +87,15 @@ pub(super) async fn mount_create_ok(
         ResponseTemplate::new(200).set_body_json(json!([{"id": 1, "name": "flakeradar"}])),
     )
     .await;
-    let mut body = issue_body(destination, i64::from(issue_id), IssueModel::Open, url);
-    body["labels"] = json!([{"id": 1, "name": "flakeradar"}]);
+    let body = json!({
+        "id": issue_id,
+        "number": issue_id,
+        "state": "open",
+        "html_url": url,
+        "labels": [{"id": 1, "name": "flakeradar"}],
+        "repository": {"full_name": destination},
+        "pull_request": null
+    });
     mount(
         server,
         "POST",
