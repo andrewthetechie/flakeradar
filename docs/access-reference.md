@@ -33,7 +33,7 @@ An API token has `read` or `write` access, never `admin`. Quarantine and acknowl
 
 ## Scopes
 
-A Scope is `all` or a set of Repo names. `all` includes every Repo, also a Repo created later. A name in a list uses the `owner/name` form. FlakeRadar trims spaces, lowercases each name, and keeps one copy of a duplicate.
+A Scope is `all` or a set of Repo names. `all` includes every Repo, also a Repo created later. A name in a list uses a Repo path of two or more parts, such as `owner/name` or `group/subgroup/name`. FlakeRadar trims spaces, lowercases each name, and keeps one copy of a duplicate.
 
 A Scope entry may name a Repo that has no data yet. The Repo enters the Scope when its first Report arrives.
 

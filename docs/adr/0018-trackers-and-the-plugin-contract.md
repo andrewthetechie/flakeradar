@@ -37,3 +37,9 @@ ADR 0008, where a link was a GitHub issue number in the Test's own Repo.
 - A 404 clears an Issue link only when the token can still read issues in that
   Destination. Before, a token that lost access cleared good links.
 - The `github_issue_*` fields leave the API and MCP with no transition period.
+- Source links use the Repo's manual Forge first, then its Tracker when that is
+  a Forge, then `https://github.com` when a Pipeline uses the `github` provider.
+  A Repo with no known Forge has no source link.
+- A Repo delete is `DELETE /api/repos?repo=`, and a Project delete is
+  `DELETE /api/repos/projects/{project}?repo=`. A nested Repo name in a path
+  segment would be ambiguous.

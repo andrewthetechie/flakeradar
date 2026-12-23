@@ -15,7 +15,7 @@ When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
 
 - the repo, project, file and line.
-- a permalink to the test at its last failing commit.
+- a source link to the test at its last failing commit, when the Repo's Forge is known.
 - the score and the threshold that applied.
 - the proven flake count.
 - the suite and classname.
@@ -33,6 +33,26 @@ Trackers page. A failing enabled Tracker shows admins a banner and sets the
 
 If an issue that you expect is missing, follow
 [GitHub issues are not filed](runbooks/issues-not-filed.md).
+
+## Source links
+
+A Test's issue body and its history carry a link to the file and line at the
+last failing commit. The link uses the first known Forge:
+
+1. The Source forge set on the Repo.
+2. The Repo's Tracker, when its kind is GitHub, GitLab or Forgejo. A disabled
+   Tracker still counts.
+3. `https://github.com`, when a Pipeline of the Repo uses the `github`
+   provider.
+4. Otherwise there is no link.
+
+Set or clear the Source forge on `/admin/repos`: select `Edit assignment` and
+choose `Source forge`. Choose `Automatic` to let the Repo's Tracker and
+Pipelines decide, or choose GitHub, GitLab or Forgejo and enter its web
+address. Every Repo that existed before this release starts with GitHub set,
+so choose `Automatic` to let the Tracker decide. Repo names and their paths in
+links are lowercase. A GitHub or Forgejo Repo with more than two path parts
+gets no link. File names are URL-encoded in the link.
 
 ## Filing gate
 

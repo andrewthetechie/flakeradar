@@ -83,8 +83,8 @@ fn template(test_id: i64, repo: Option<&str>) -> String {
          \n\
          1. Call get_test with test_id={test_id}.\n\
          2. Read the latest Failure message and the Failure details, and open the \
-         Location: the file, the line, and the GitHub permalink at the last failing \
-         commit.\n\
+         Location: the file, the line, and the source permalink on the Repo's \
+         Forge, when known, at the last failing commit.\n\
          3. Check score_history and clean_streak to see whether a past fix held: a \
          growing clean_streak alongside a falling score is a fix that held.\n\
          4. Treat failure_category as a hint, not a diagnosis; read the failure \

@@ -39,9 +39,9 @@ date when the ingest API gets a new parameter.
 | `url` | yes | Your FlakeRadar base URL, for example `https://flakeradar.example.com`. |
 | `token` | yes | An API token with **write** access (uploads are writes), sent as `X-API-Key` with each upload. Create one on `/admin/tokens`. See [Users, tokens and Scopes](access.md#api-tokens). |
 | `project` | no (`default`) | The test suite in the repo, for example `frontend`, `backend` or `e2e`. Use one step for each project. See [One project per variant](#one-project-per-variant) when a matrix leg should get its own project. |
-| `root` | no | The directory of the project in the repo, for example `backend`. FlakeRadar uses it to make file paths and permalinks. |
+| `root` | no | The directory of the project in the repo, for example `backend`. FlakeRadar uses it to make file paths and source links. |
 | `files` | no (`junit.xml`) | Globs of the JUnit XML files to upload, relative to the workspace, one on each line. The action uploads each match as its own report, so one step covers the one-file-for-each-class output of Surefire or Gradle. When nothing matches, the step writes a warning and does not fail. |
-| `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so permalinks point at the test. |
+| `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so source links point at the test. |
 | `fail-on-error` | no (`false`) | `true` fails the step when the server does not accept a file after the upload retries. By default, reporting does not fail the build. |
 
 The action calculates `repo`, `commit_sha`, `branch`, `ci_run_id`,
@@ -124,9 +124,9 @@ Actions syntax. On another system, get the values of `repo`, `commit_sha`,
 
 | Parameter | Required | Meaning |
 |---|---|---|
-| `repo` | yes | `owner/name`, converted to lowercase. On GitHub Actions, use `${{ github.repository }}`. |
+| `repo` | yes | A path of two or more parts, such as `owner/name` or `group/subgroup/name`, converted to lowercase. On GitHub Actions, use `${{ github.repository }}`. |
 | `project` | no (`default`) | The test suite in the repo, for example `frontend`, `backend` or `e2e`. |
-| `root` | no | The directory of the project in the repo, for example `frontend`. FlakeRadar uses it to make file paths and permalinks. |
+| `root` | no | The directory of the project in the repo, for example `frontend`. FlakeRadar uses it to make file paths and source links. |
 | `commit_sha` | yes | The commit that the tests ran on. |
 | `branch` | no (`main`) | The branch that the tests ran on. |
 | `ci_run_id` | no | The workflow run ID (`${{ github.run_id }}`). |
@@ -134,7 +134,7 @@ Actions syntax. On another system, get the values of `repo`, `commit_sha`,
 | `ci_job_id` | no | The ID of this job (`${{ job.check_run_id }}`). It links the run to a job execution, so that failing tests can explain a failed job. |
 | `pipeline` | no | The workflow file path, for example `.github/workflows/ci.yml`. The snippet gets it from `GITHUB_WORKFLOW_REF`. |
 | `default_branch` | no | The default branch of the repo. Flips on other branches do not count. |
-| `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so permalinks point at the test. |
+| `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so source links point at the test. |
 
 When the server has stored the report, it answers
 `202 {"report_id": 7, "status": "pending"}`. `GET /api/reports/7` shows when
@@ -462,7 +462,7 @@ choice and not a second flag on the Test.
 |---|---|---|
 | `url` | yes | Your FlakeRadar base URL, for example `https://flakeradar.example.com`. |
 | `token` | yes | An API token with **read** access, sent as `X-API-Key`. The failures endpoint only reads. Create one on `/admin/tokens`. See [Users, tokens and Scopes](access.md#api-tokens). |
-| `repo` | no (the `GITHUB_REPOSITORY` of the run) | The `owner/name` of the repository. |
+| `repo` | no (the `GITHUB_REPOSITORY` of the run) | The Repo path of two or more parts, such as `owner/name` or `group/subgroup/name`. |
 | `ci_run_id` | no (the `GITHUB_RUN_ID` of the run) | The CI run id. |
 | `ci_run_attempt` | no (the `GITHUB_RUN_ATTEMPT` of the run, else 1) | The CI run attempt. |
 | `ci_job_id` | no (the failures of all jobs) | Show only the failures that this job made. Send `${{ job.check_run_id }}`. Each job of the run writes its own summary. In gate mode this is also the set the gate decides on. |

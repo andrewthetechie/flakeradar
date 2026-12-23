@@ -119,7 +119,7 @@ Vocabulary: a Repo is a path of two or more parts such as 'owner/name' or
 Tier: 'flaky' (it reached the Flake threshold and its score has not yet fallen below the lower Recover threshold), 'suspect' (score above 0, not flaky), 'stable' (score 0, not flaky).
 A 'proven flake' is a commit where the same test both passed and failed.
 Start with list_repos, then top_flaky_tests(repo, project). Use get_test for
-Location (file/line/GitHub permalink at the last failing commit) and the
+Location (file/line/source permalink on the Repo's Forge, when known, at the last failing commit) and the
 failure traceback.
 Each test has a failure_category: the LIKELY cause of its recent failures
 (network, environment, timing, assertion or other), from rules over the
