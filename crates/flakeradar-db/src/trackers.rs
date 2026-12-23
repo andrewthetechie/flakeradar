@@ -118,8 +118,15 @@ pub enum TrackerError {
 
 impl From<DbErr> for TrackerError {
     fn from(error: DbErr) -> Self {
-        if error.to_string().contains("uq_trackers_name") {
+        let text = error.to_string();
+        if text.contains("uq_trackers_name") {
             return Self::DuplicateName("a Tracker with that name already exists".to_owned());
+        }
+        if text.contains("uq_trackers_default") {
+            return Self::DuplicateName(
+                "another Tracker became the default at the same time; read the list and retry"
+                    .to_owned(),
+            );
         }
         Self::Database(DbError::Database(error))
     }
@@ -302,6 +309,29 @@ pub async fn tracker_row(
         is_default AS tracker_is_default, last_success_at AS tracker_last_success_at, \
         last_error_at AS tracker_last_error_at, last_error AS tracker_last_error \
         FROM trackers WHERE id = $1";
+    let row = one(db, sql, vec![Value::from(id)]).await?;
+    match row {
+        Some(row) => tracker_row_from(&row, "tracker_"),
+        None => Ok(None),
+    }
+}
+
+/// One Tracker by id, locked for update inside the caller's transaction.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+pub async fn tracker_row_for_update(
+    db: &impl ConnectionTrait,
+    id: i32,
+) -> Result<Option<TrackerRow>, DbError> {
+    let sql = "SELECT id AS tracker_id, name AS tracker_name, kind AS tracker_kind, \
+        address AS tracker_address, issue_label AS tracker_issue_label, \
+        declined_label AS tracker_declined_label, \
+        default_destination AS tracker_default_destination, enabled AS tracker_enabled, \
+        is_default AS tracker_is_default, last_success_at AS tracker_last_success_at, \
+        last_error_at AS tracker_last_error_at, last_error AS tracker_last_error \
+        FROM trackers WHERE id = $1 FOR UPDATE";
     let row = one(db, sql, vec![Value::from(id)]).await?;
     match row {
         Some(row) => tracker_row_from(&row, "tracker_"),
@@ -562,7 +592,7 @@ pub async fn update_tracker(
     patch: &TrackerPatch,
     now: DateTime<Utc>,
 ) -> Result<Option<TrackerUpdate>, TrackerError> {
-    let Some(current) = tracker_row(db, id).await? else {
+    let Some(current) = tracker_row_for_update(db, id).await? else {
         return Ok(None);
     };
     let name = patch.name.clone().unwrap_or_else(|| current.name.clone());
@@ -711,7 +741,7 @@ pub async fn delete_tracker(
     db: &impl ConnectionTrait,
     id: i32,
 ) -> Result<Option<TrackerRow>, TrackerError> {
-    let Some(current) = tracker_row(db, id).await? else {
+    let Some(current) = tracker_row_for_update(db, id).await? else {
         return Ok(None);
     };
     db.execute_raw(sea_orm::Statement::from_sql_and_values(

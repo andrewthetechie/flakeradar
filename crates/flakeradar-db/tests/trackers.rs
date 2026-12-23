@@ -13,7 +13,9 @@ use flakeradar_db::trackers::{
     self, NewTracker, RepoAssignmentChoice, SealedCredential, TrackerError, TrackerPatch,
 };
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, make_project, make_test_case};
-use sea_orm::{ConnectionTrait as _, DbBackend, EntityTrait as _, Statement, Value};
+use sea_orm::{
+    ConnectionTrait as _, DbBackend, EntityTrait as _, Statement, TransactionTrait as _, Value,
+};
 
 fn sealed() -> SealedCredential {
     SealedCredential {
@@ -427,4 +429,86 @@ async fn a_success_clears_the_error_and_its_time() {
     assert_eq!(row.last_error, None);
     assert_eq!(row.last_error_at, None);
     assert!(row.last_success_at.is_some());
+}
+
+#[tokio::test]
+async fn concurrent_updates_keep_the_locked_row_state() {
+    let db = TestDb::new().await.expect("a test database");
+    let id = insert(&db, &github("GitHub", false, None)).await;
+    let default_patch = TrackerPatch {
+        is_default: Some(true),
+        ..TrackerPatch::default()
+    };
+    let updated = trackers::update_tracker(db.connection(), id, &default_patch, FIXTURE_INSTANT)
+        .await
+        .expect("the update answers")
+        .expect("the Tracker exists");
+    assert!(updated.row.is_default);
+    // That helper ran outside `first`; now hold the row lock in a real transaction.
+    let locked = db.connection().begin().await.expect("locked transaction");
+    trackers::update_tracker(&locked, id, &default_patch, FIXTURE_INSTANT)
+        .await
+        .expect("the locked update answers")
+        .expect("the Tracker exists");
+    let connection = db.connection().clone();
+    let second = tokio::spawn(async move {
+        let tx = connection.begin().await.expect("second transaction");
+        let result = trackers::update_tracker(
+            &tx,
+            id,
+            &TrackerPatch {
+                name: Some("Renamed".to_owned()),
+                ..TrackerPatch::default()
+            },
+            FIXTURE_INSTANT,
+        )
+        .await;
+        result.expect("the second update answers").expect("exists");
+        tx.commit().await.expect("second commit");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    locked.commit().await.expect("first commit");
+    second.await.expect("the second task joins");
+    let row = trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(
+        row.is_default,
+        "the second update kept the first one's default"
+    );
+    assert_eq!(row.name, "Renamed");
+}
+
+#[tokio::test]
+async fn two_simultaneous_defaults_answer_a_duplicate_name_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let first_id = trackers::reserve_tracker_id(db.connection())
+        .await
+        .expect("an id");
+    let second_id = trackers::reserve_tracker_id(db.connection())
+        .await
+        .expect("an id");
+    let first_new = github("First", true, None);
+    let second_new = github("Second", true, None);
+    let first = db.connection().begin().await.expect("first transaction");
+    trackers::insert_tracker(&first, first_id, &first_new, FIXTURE_INSTANT)
+        .await
+        .expect("the first default inserts");
+    let connection = db.connection().clone();
+    let second = tokio::spawn(async move {
+        let tx = connection.begin().await.expect("second transaction");
+        trackers::insert_tracker(&tx, second_id, &second_new, FIXTURE_INSTANT).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    first.commit().await.expect("first commit");
+    let result = second.await.expect("the second task joins");
+    let error = result.expect_err("only one default is allowed");
+    assert!(matches!(error, TrackerError::DuplicateName(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("became the default at the same time"),
+        "{error}"
+    );
 }

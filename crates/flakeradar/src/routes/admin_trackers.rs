@@ -437,7 +437,7 @@ pub async fn update_tracker(
     finish(issues)?;
     let now = state.clock().now().with_timezone(&Utc);
     let tx = state.pool().begin().await?;
-    let current = trackers::tracker_row(&tx, id)
+    let current = trackers::tracker_row_for_update(&tx, id)
         .await?
         .ok_or_else(|| RouteError::NotFound("Tracker not found".to_owned()))?;
     let counts = trackers::tracker_counts(&tx, id)
