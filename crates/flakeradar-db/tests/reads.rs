@@ -1588,14 +1588,14 @@ async fn a_stored_repo_name_the_identity_rule_refuses_is_reported() {
         60,
     )
     .await
-    .expect_err("the stored Repo name is not a lowercase owner/name");
+    .expect_err("the stored Repo name is not a lowercase Repo path");
 
     assert!(
         matches!(
             &refused,
             DbError::UnusableStoredValue { column, what, detail }
                 if *column == "name"
-                    && *what == "a lowercase owner/name"
+                    && *what == "a lowercase Repo path"
                     && detail.contains("got 'not a repo name'")
         ),
         "a stored Repo name outside the rule is reported, got {refused:?}"

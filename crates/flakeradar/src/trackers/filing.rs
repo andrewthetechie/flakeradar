@@ -13,6 +13,7 @@ use chrono::Utc;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::filing::{self, FilingGate};
 use flakeradar_db::issue_links;
+use flakeradar_db::trackers::{self, RepoSourceForge};
 use flakeradar_db::{DbError, clock::SharedClock, reads::get_job};
 use futures_util::StreamExt as _;
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -66,7 +67,7 @@ impl Candidate {
         }
     }
 
-    /// The Repo's `owner/name` the candidate belongs to.
+    /// The Repo's `owner/name` or `group/subgroup/name` the candidate belongs to.
     fn repo(&self) -> &str {
         match self {
             Self::Test(candidate) => &candidate.repo,
@@ -161,13 +162,39 @@ async fn requests(
         })
         .collect();
     let reopen = reopen_map(db, kind, &targets, settings, clock).await;
+    let repos: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.repo().to_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let source_forges = match trackers::source_forges_for_repos(db, &repos).await {
+        Ok(forges) => forges,
+        Err(error) => {
+            tracing::warn!(
+                name: "tracker.filing.source_forges_unreadable",
+                error = %error,
+                "Tracker issue filing could not read Repo source Forges",
+            );
+            BTreeMap::new()
+        }
+    };
     let mut batch = Vec::new();
     for candidate in candidates {
         let body_max_chars = body_limits
             .get(&candidate.tracker_id())
             .copied()
             .unwrap_or(usize::MAX);
-        let (title, body) = candidate_issue(db, &candidate, settings, clock, body_max_chars).await;
+        let source_forge = source_forges.get(candidate.repo());
+        let (title, body) = candidate_issue(
+            db,
+            &candidate,
+            settings,
+            clock,
+            body_max_chars,
+            source_forge,
+        )
+        .await;
         batch.push(FileRequest {
             reopen: reopen.get(&candidate.id()).cloned(),
             tracker_id: candidate.tracker_id(),
@@ -191,6 +218,7 @@ async fn candidate_issue(
     settings: &Settings,
     clock: &SharedClock,
     body_max_chars: usize,
+    source_forge: Option<&RepoSourceForge>,
 ) -> (String, String) {
     match candidate {
         Candidate::Test(c) => {
@@ -214,6 +242,7 @@ async fn candidate_issue(
                     &c.repo,
                     &c.project,
                     &c.root,
+                    source_forge,
                     settings,
                     body_max_chars,
                 ),
@@ -447,10 +476,10 @@ pub(crate) async fn mark_health(
 ) {
     let now = clock.now().with_timezone(&Utc);
     if let Some(error) = health.error {
-        let _ = flakeradar_db::trackers::mark_tracker_error(db, tracker_id, now, &error).await;
+        let _ = trackers::mark_tracker_error(db, tracker_id, now, &error).await;
     }
     if health.accepted {
-        let _ = flakeradar_db::trackers::mark_tracker_success(db, tracker_id, now).await;
+        let _ = trackers::mark_tracker_success(db, tracker_id, now).await;
     }
 }
 

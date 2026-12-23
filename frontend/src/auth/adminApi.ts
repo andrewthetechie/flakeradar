@@ -261,12 +261,15 @@ export interface ProjectDeleteResult {
 }
 
 export const deleteRepo = (repo: string) =>
-  request<RepoDeleteResult>("DELETE", `/api/repos/${repo}`) as Promise<RepoDeleteResult>;
+  request<RepoDeleteResult>(
+    "DELETE",
+    `/api/repos?repo=${encodeURIComponent(repo)}`,
+  ) as Promise<RepoDeleteResult>;
 
 export const deleteProject = (repo: string, project: string) =>
   request<ProjectDeleteResult>(
     "DELETE",
-    `/api/repos/${repo}/projects/${project}`,
+    `/api/repos/projects/${encodeURIComponent(project)}?repo=${encodeURIComponent(repo)}`,
   ) as Promise<ProjectDeleteResult>;
 
 // --- Trackers (issue 435) --------------------------------------------------
@@ -359,6 +362,8 @@ export const deleteTracker = (id: number, confirm = false) =>
 
 // --- Repo Tracker and Destination assignments (issue 435) ------------------
 
+export type ForgeKind = "github" | "gitlab" | "forgejo";
+
 export interface RepoAssignment {
   repo: string;
   use_default_tracker: boolean;
@@ -369,8 +374,10 @@ export interface RepoAssignment {
   effective_tracker_kind: TrackerKind | null;
   destination: string | null;
   effective_destination: string | null;
-  forge_kind: "github" | "gitlab" | "forgejo" | null;
+  forge_kind: ForgeKind | null;
   forge_address: string | null;
+  effective_forge_kind: ForgeKind | null;
+  effective_forge_address: string | null;
 }
 
 export interface RepoAssignmentList {
@@ -382,6 +389,8 @@ export interface RepoAssignmentChoice {
   use_default_tracker: boolean;
   tracker_id: number | null;
   destination: string | null;
+  forge_kind: ForgeKind | null;
+  forge_address: string | null;
 }
 
 export const fetchRepoAssignments = () =>

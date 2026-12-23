@@ -52,7 +52,12 @@ pub(super) fn text(request: &GetPromptRequestParams) -> Result<String, McpError>
     let repo = match fields.and_then(|fields| fields.get("repo")) {
         None | Some(Value::Null) => None,
         Some(Value::String(repo)) => Some(repo.as_str()),
-        Some(_) => return Err(refused("repo", "the Repo's owner/name, in a string")),
+        Some(_) => {
+            return Err(refused(
+                "repo",
+                "the Repo's path, such as owner/name or group/subgroup/name, in a string",
+            ));
+        }
     };
     Ok(template(test_id, repo))
 }
@@ -102,7 +107,8 @@ pub(super) fn definition() -> Prompt {
             PromptArgument::new("test_id")
                 .with_description("The Test's id, from top_flaky_tests or search_tests")
                 .with_required(true),
-            PromptArgument::new("repo").with_description("The Repo's owner/name"),
+            PromptArgument::new("repo")
+                .with_description("The Repo's name, such as owner/name or group/subgroup/name"),
         ]),
     )
     .with_title(TITLE)

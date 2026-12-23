@@ -21,8 +21,7 @@ pub(super) const NAME: &str = "list_projects";
 /// The title a client shows.
 pub(super) const TITLE: &str = "List Projects";
 /// The description a client shows.
-pub(super) const DESCRIPTION: &str =
-    "List the Projects (test suites) of one Repo, e.g. repo='owner/name'.";
+pub(super) const DESCRIPTION: &str = "List the Projects (test suites) of one Repo, e.g. repo='owner/name' or repo='group/subgroup/name'.";
 
 /// Whether this tool answers a list, wrapped in `{"result": …}`.
 ///
@@ -35,7 +34,7 @@ pub(super) const LISTS: bool = true;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListProjectsArgs {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     repo: String,
 }
 

@@ -22,7 +22,7 @@ FR_ATTEMPT="${FR_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}"
 # ci_job_id and default_branch are never user inputs: the composite step passes
 # them from the job/event contexts (see action.yml).
 FR_JOB_ID="${FR_JOB_ID:-}"
-: "${FR_REPO:?FR_REPO (owner/name) is required}"
+: "${FR_REPO:?FR_REPO (owner/name or group/subgroup/name) is required}"
 : "${FR_SHA:?FR_SHA (the commit SHA) is required}"
 
 FR_DEFAULT_BRANCH="${FR_DEFAULT_BRANCH:-}"

@@ -17,6 +17,7 @@ import {
   deleteRepo,
   fetchRepoAssignments,
   fetchTrackers,
+  type ForgeKind,
   type RepoAssignment,
   type RepoAssignmentChoice,
   type TrackerInfo,
@@ -37,6 +38,15 @@ const typeToConfirm = (target: ConfirmTarget): string =>
 
 const errorDetail = (error: unknown): string =>
   error instanceof ApiRequestError ? error.detail : String(error);
+
+const FORGE_KINDS: readonly ForgeKind[] = ["github", "gitlab", "forgejo"];
+
+const forgePlaceholder = (kind: ForgeKind): string =>
+  kind === "github"
+    ? "https://github.com"
+    : kind === "gitlab"
+      ? "https://gitlab.com"
+      : "https://codeberg.org";
 
 export function ReposPage() {
   const [repos, setRepos] = useState<RepoInfo[] | null>(null);
@@ -249,6 +259,19 @@ function AssignmentSummary({
             </dd>
           </>
         )}
+        <dt>Source links</dt>
+        <dd>
+          {assignment.effective_forge_address == null ? (
+            "No known Forge, so no source links."
+          ) : (
+            <>
+              Open on {trackerKindLabel(assignment.effective_forge_kind)} at{" "}
+              <span className="font-mono [overflow-wrap:anywhere]">
+                {breakable(assignment.effective_forge_address)}
+              </span>
+            </>
+          )}
+        </dd>
       </dl>
       {noTracker && (
         <p className="mt-1 text-xs text-muted">
@@ -285,6 +308,10 @@ function AssignmentDialog({
       : "none";
   const [choice, setChoice] = useState(initialChoice);
   const [destination, setDestination] = useState(assignment.destination ?? "");
+  const [forgeKind, setForgeKind] = useState<ForgeKind | "automatic">(
+    assignment.forge_kind ?? "automatic",
+  );
+  const [forgeAddress, setForgeAddress] = useState(assignment.forge_address ?? "");
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
 
@@ -314,6 +341,8 @@ function AssignmentDialog({
         use_default_tracker: useDefault,
         tracker_id: namedId,
         destination: trimmedDestination || null,
+        forge_kind: forgeKind === "automatic" ? null : forgeKind,
+        forge_address: forgeKind === "automatic" ? null : forgeAddress.trim(),
       };
       await assignRepo(assignment.repo, body);
       await onSaved();
@@ -386,6 +415,52 @@ function AssignmentDialog({
             This plugin Tracker needs a Destination for this Repo. Enter one, or set a default
             Destination on the Tracker.
           </p>
+        )}
+        <div>
+          <label className="block text-xs text-text-2">
+            Source forge
+            <select
+              className="control mt-1 w-full text-xs"
+              value={forgeKind}
+              onChange={(e) => {
+                setForgeKind(e.target.value as ForgeKind | "automatic");
+                setError(null);
+              }}
+            >
+              <option value="automatic">Automatic</option>
+              {FORGE_KINDS.map((kind) => (
+                <option key={kind} value={kind}>
+                  {trackerKindLabel(kind)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="mt-1 block text-[11px] text-muted">
+            {forgeKind === "automatic"
+              ? "Use the Repo's Tracker when it is a Forge, or github.com for GitHub Actions reports."
+              : `Source links open on this ${trackerKindLabel(forgeKind)}.`}
+          </span>
+        </div>
+        {forgeKind !== "automatic" && (
+          <div>
+            <label className="block text-xs text-text-2">
+              Forge address
+              <input
+                className="control mt-1 w-full font-mono text-xs"
+                value={forgeAddress}
+                placeholder={forgePlaceholder(forgeKind)}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) => {
+                  setForgeAddress(e.target.value);
+                  setError(null);
+                }}
+              />
+            </label>
+            <span className="mt-1 block text-[11px] text-muted">
+              The web address of the Forge, such as https://github.com.
+            </span>
+          </div>
         )}
         <div className="mt-1 flex justify-end gap-2">
           <button type="button" className="btn" onClick={onClose} disabled={working}>

@@ -268,7 +268,7 @@ async fn denied_requests_are_audited_everywhere() {
     let reply = send_json(
         &app,
         Method::DELETE,
-        "/api/repos/acme/app",
+        "/api/repos?repo=acme%2Fapp",
         &[("x-api-key", write_token.as_str())],
         None,
     )

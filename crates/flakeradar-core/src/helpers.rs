@@ -1,7 +1,7 @@
 //! The small pure helpers the queries and the DTOs share.
 //!
 //! Each one is a rule the queries and the DTOs both read: the tier a score falls
-//! in, whether a Test is broken, the trend arrow, LIKE escaping, GitHub URLs and
+//! in, whether a Test is broken, the trend arrow, LIKE escaping, Forge URLs and
 //! the Report body digest. They live here so the routes, the MCP tools and the
 //! processors cannot answer differently about the same row.
 
@@ -11,9 +11,10 @@ use std::fmt::Write as _;
 
 use sha2::{Digest as _, Sha256};
 
+use crate::identity::normalize_repo;
 use crate::model::{Tier, Trend};
 use crate::text::strip_wire_whitespace;
-use crate::tracker::TrackerKind;
+use crate::tracker::{ForgeKind, TrackerKind};
 use crate::types::Score;
 
 /// The age, in days, of the Score history point a trend is measured from.
@@ -244,7 +245,7 @@ pub fn repo_path(root: &str, file: &str) -> String {
 /// belongs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocationRef<'a> {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: &'a str,
     /// The commit SHA the path is read at.
     pub commit_sha: &'a str,
@@ -256,21 +257,72 @@ pub struct LocationRef<'a> {
     pub line: Option<i64>,
 }
 
-/// A GitHub permalink to a Test's Location at one commit SHA.
+/// A source link to a Test's Location on one Forge, when one can be built.
 ///
-/// The line anchor is added for a 1-based line only.
+/// The base must be an absolute http or https URL without user info, a query or
+/// a fragment. The Repo is normalized, and GitHub and Forgejo accept only two
+/// parts. A commit SHA is one path segment and is never `.` or `..`. File path
+/// segments are percent-safe, drop empty and `.` segments, and refuse `..`. The
+/// line anchor is added for a 1-based line only.
 #[must_use]
-pub fn permalink(location: &LocationRef<'_>) -> String {
-    let url = format!(
-        "https://github.com/{}/blob/{}/{}",
-        location.repo,
-        location.commit_sha,
-        repo_path(location.project_root, location.file)
-    );
-    match location.line {
-        Some(line) if line >= 1 => format!("{url}#L{line}"),
-        _ => url,
+pub fn source_link(kind: ForgeKind, base: &str, location: &LocationRef<'_>) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
     }
+    let repo = normalize_repo(location.repo).ok()?;
+    if matches!(kind, ForgeKind::GitHub | ForgeKind::Forgejo) && repo.split('/').count() != 2 {
+        return None;
+    }
+    let commit_sha = location.commit_sha;
+    if commit_sha.is_empty() || commit_sha.contains('/') || commit_sha == "." || commit_sha == ".."
+    {
+        return None;
+    }
+    let raw_path = repo_path(location.project_root, location.file);
+    let mut path_parts = Vec::new();
+    for part in raw_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            part => path_parts.push(part),
+        }
+    }
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.pop_if_empty();
+        for part in repo.split('/') {
+            segments.push(part);
+        }
+        match kind {
+            ForgeKind::GitHub => {
+                segments.push("blob");
+            }
+            ForgeKind::GitLab => {
+                segments.push("-");
+                segments.push("blob");
+            }
+            ForgeKind::Forgejo => {
+                segments.push("src");
+                segments.push("commit");
+            }
+        }
+        segments.push(commit_sha);
+        for part in path_parts {
+            segments.push(part);
+        }
+    }
+    if let Some(line) = location.line
+        && line >= 1
+    {
+        url.set_fragment(Some(&format!("L{line}")));
+    }
+    Some(url.into())
 }
 
 /// The SHA-256 digest of a Report body, as lowercase hex.

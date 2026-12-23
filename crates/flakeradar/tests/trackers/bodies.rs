@@ -3,11 +3,13 @@
 // Rust guideline compliant 2026-07-21
 
 use flakeradar::trackers as github;
+use flakeradar_core::tracker::ForgeKind;
 use flakeradar_core::{
     model::EntityKind, model::ExecutionStatus, parsing::fingerprint, types::CiRunId,
     types::Fingerprint, types::Score,
 };
 use flakeradar_db::filing::{JobRow, RecentExecution, TestRow};
+use flakeradar_db::trackers::RepoSourceForge;
 use flakeradar_test_support::{
     FIXTURE_INSTANT, TestDb, make_execution, make_job_execution, make_project, make_run,
     make_test_case, system_clock,
@@ -24,6 +26,13 @@ use crate::support::{
 };
 
 const BODY_MAX: usize = 65_536;
+
+fn github_forge() -> RepoSourceForge {
+    RepoSourceForge {
+        kind: ForgeKind::GitHub,
+        base: "https://github.com".to_owned(),
+    }
+}
 
 #[tokio::test]
 async fn a_field_the_body_prices_differently_is_still_the_written_sentence() {
@@ -50,7 +59,14 @@ async fn a_field_the_body_prices_differently_is_still_the_written_sentence() {
     }];
     let settings = gh_settings(&[]);
     let body = github::test_issue_body(
-        &test, &recent, "acme/app", "backend", "", &settings, BODY_MAX,
+        &test,
+        &recent,
+        "acme/app",
+        "backend",
+        "",
+        Some(&github_forge()),
+        &settings,
+        BODY_MAX,
     );
     assert!(
         body.contains(
@@ -109,6 +125,7 @@ fn the_last_failing_commit_has_no_branch_clause_when_no_branch_was_reported() {
         "acme/app",
         "backend",
         "",
+        Some(&github_forge()),
         &gh_settings(&[]),
         BODY_MAX,
     );
@@ -170,10 +187,69 @@ fn the_filed_body_matches_the_recorded_bytes() {
         "acme/app",
         "backend",
         "backend",
+        Some(&github_forge()),
         &gh_settings(&[]),
         BODY_MAX,
     );
     assert_eq!(body, RECORDED_BODY);
+}
+
+#[test]
+fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
+    let test = TestRow {
+        id: 1,
+        classname: "tests.test_cart".to_owned(),
+        name: "test_total".to_owned(),
+        suite: "unit".to_owned(),
+        file: Some("tests/test_cart.py".to_owned()),
+        line: Some(12),
+        fingerprint: digest("unit", "tests.test_cart", "test_total"),
+        flakiness_score: score(0.5),
+        confirmed_flake_count: 1,
+    };
+    let recent = [RecentExecution {
+        status: ExecutionStatus::Failed,
+        message: "AssertionError".to_owned(),
+        details: None,
+        commit_sha: "abc".to_owned(),
+        branch: "main".to_owned(),
+        created_at: FIXTURE_INSTANT,
+    }];
+    let settings = gh_settings(&[]);
+    let body_for = |repo: &str, forge: Option<&RepoSourceForge>| {
+        github::test_issue_body(&test, &recent, repo, "unit", "", forge, &settings, BODY_MAX)
+    };
+    let github = body_for("acme/app", Some(&github_forge()));
+    assert!(
+        github.contains(
+            "- **Permalink (last failing commit):** https://github.com/acme/app/blob/abc/tests/test_cart.py#L12"
+        ),
+        "{github}"
+    );
+    let gitlab_forge = RepoSourceForge {
+        kind: ForgeKind::GitLab,
+        base: "https://gitlab.example".to_owned(),
+    };
+    let gitlab = body_for("group/sub/app", Some(&gitlab_forge));
+    assert!(
+        gitlab.contains(
+            "- **Permalink (last failing commit):** https://gitlab.example/group/sub/app/-/blob/abc/tests/test_cart.py#L12"
+        ),
+        "{gitlab}"
+    );
+    let forgejo_forge = RepoSourceForge {
+        kind: ForgeKind::Forgejo,
+        base: "https://codeberg.org".to_owned(),
+    };
+    let forgejo = body_for("acme/app", Some(&forgejo_forge));
+    assert!(
+        forgejo.contains(
+            "- **Permalink (last failing commit):** https://codeberg.org/acme/app/src/commit/abc/tests/test_cart.py#L12"
+        ),
+        "{forgejo}"
+    );
+    let unknown = body_for("acme/app", None);
+    assert!(!unknown.contains("Permalink"), "{unknown}");
 }
 
 #[test]
@@ -205,6 +281,7 @@ fn both_bodies_name_the_executions_the_filing_reads() {
         "acme/app",
         "backend",
         "",
+        Some(&github_forge()),
         &gh_settings(&[]),
         BODY_MAX,
     );
@@ -447,6 +524,44 @@ async fn a_file_without_a_line_still_gets_a_permalink() {
     );
     assert!(!text.contains("#L"), "{text}");
     assert!(text.contains("`tests/test_x.py`"), "{text}");
+}
+
+#[tokio::test]
+async fn a_filed_body_uses_the_tracker_forge_when_the_repo_has_no_manual_forge() {
+    let db = TestDb::new().await.expect("a test database");
+    let row_id = flaky_test_in(&db, "acme/app", "backend", "t_tracker").await;
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET forge_kind = NULL, forge_address = NULL WHERE name = 'acme/app'",
+        )
+        .await
+        .expect("the manual Forge clears");
+    let server = MockServer::start().await;
+    mount_create(
+        &server,
+        ResponseTemplate::new(201).set_body_json(json!({"number": 78})),
+    )
+    .await;
+
+    file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[row_id],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    let requests = server.received_requests().await.expect("a record");
+    assert_eq!(requests.len(), 1);
+    let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
+    let text = body["body"].as_str().expect("a body");
+    let expected = format!(
+        "- **Permalink (last failing commit):** {}/acme/app/blob/abcdef1234567890/tests/test_cart.py#L12",
+        server.uri()
+    );
+    assert!(text.contains(&expected), "{text}");
 }
 
 #[tokio::test]
@@ -700,6 +815,7 @@ fn a_body_uses_the_trackers_character_limit() {
         "acme/app",
         "backend",
         "backend",
+        Some(&github_forge()),
         &gh_settings(&[]),
         120,
     );

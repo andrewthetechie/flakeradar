@@ -43,7 +43,7 @@ test.describe("ui: mocked API states", () => {
     apiFailures,
   }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: [] },
+      { match: /^\/api\/repos$/, method: "GET", body: [] },
       { match: /^\/api\/summary$/, body: zeroSummary },
       { match: /^\/api\/tests$/, body: emptyTestsPage },
       { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
@@ -71,7 +71,7 @@ test.describe("ui: mocked API states", () => {
 
   test("a 500 on every read shows the error banner", async ({ page, apiFailures }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, status: 500 },
+      { match: /^\/api\/repos$/, method: "GET", status: 500 },
       { match: /^\/api\/summary$/, status: 500 },
       { match: /^\/api\/tests$/, status: 500 },
       { match: /^\/api\/reports\/summary$/, status: 500 },
@@ -93,7 +93,7 @@ test.describe("ui: mocked API states", () => {
   }) => {
     let quarantineCalls = 0;
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
@@ -127,7 +127,7 @@ test.describe("ui: mocked API states", () => {
     apiFailures,
   }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummaryPending") },
@@ -150,7 +150,7 @@ test.describe("ui: mocked API states", () => {
     const longName =
       "test_checkout_total_rounding_with_a_payment_gateway_that_clamps_to_two_decimals_and_then_rounds_bankers_half_even_on_a_decimal_edge_case_so_the_total_stays_at_104_85";
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       {
         match: /^\/api\/tests$/,
@@ -192,7 +192,7 @@ test.describe("ui: mocked API states", () => {
     apiFailures,
   }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
@@ -257,6 +257,8 @@ function assignmentFixture(repo: string, overrides: Record<string, unknown> = {}
     effective_destination: repo,
     forge_kind: null,
     forge_address: null,
+    effective_forge_kind: null,
+    effective_forge_address: null,
     ...overrides,
   };
 }
@@ -589,6 +591,7 @@ test.describe("ui: Tracker pages", () => {
     const mocks = mockApi(page, apiFailures, [
       {
         match: /^\/api\/repos$/,
+        method: "GET",
         body: [{ name: "acme/app", projects: [{ name: "web", root: "web" }] }],
       },
       {
@@ -663,6 +666,7 @@ test.describe("ui: Tracker pages", () => {
     const mocks = mockApi(page, apiFailures, [
       {
         match: /^\/api\/repos$/,
+        method: "GET",
         body: [
           { name: "acme/app", projects: [{ name: "web", root: "web" }] },
           { name: "acme/plugin", projects: [{ name: "default", root: "." }] },
@@ -686,6 +690,8 @@ test.describe("ui: Tracker pages", () => {
             use_default_tracker: boolean;
             tracker_id: number | null;
             destination: string | null;
+            forge_kind: "github" | "gitlab" | "forgejo" | null;
+            forge_address: string | null;
           };
           lastPut = body;
           const repo = new URL(req.url()).searchParams.get("repo")!;
@@ -709,6 +715,12 @@ test.describe("ui: Tracker pages", () => {
               : (body.destination ??
                 (tracker.default_destination as string | null) ??
                 (tracker.kind === "plugin" ? null : repo));
+          assignment.forge_kind = body.forge_kind;
+          assignment.forge_address = body.forge_address;
+          assignment.effective_forge_kind =
+            body.forge_kind ?? (tracker && tracker.kind !== "plugin" ? tracker.kind : null);
+          assignment.effective_forge_address =
+            body.forge_address ?? (tracker && tracker.kind !== "plugin" ? tracker.address : null);
         },
         bodyFn: (url) =>
           assignments.find((a) => a.repo === url.searchParams.get("repo")) ?? assignments[0],
@@ -739,9 +751,41 @@ test.describe("ui: Tracker pages", () => {
       use_default_tracker: false,
       tracker_id: 2,
       destination: "QA",
+      forge_kind: null,
+      forge_address: null,
     });
     await expect(appRow).toContainText("Jira plugin (plugin)");
     await expect(appRow).toContainText("QA");
+
+    // A manual Forge is set on the Repo, and Automatic clears it again.
+    await appRow.getByRole("button", { name: "Edit assignment for acme/app" }).click();
+    const forgeDialog = page.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    await expect(forgeDialog.getByLabel("Source forge")).toHaveValue("automatic");
+    await forgeDialog.getByLabel("Source forge").selectOption("gitlab");
+    await forgeDialog.getByLabel("Forge address").fill("https://gitlab.example");
+    await forgeDialog.getByRole("button", { name: "Save assignment" }).click();
+    await expect(forgeDialog).toHaveCount(0);
+    expect(lastPut).toEqual({
+      use_default_tracker: false,
+      tracker_id: 2,
+      destination: "QA",
+      forge_kind: "gitlab",
+      forge_address: "https://gitlab.example",
+    });
+    await expect(appRow).toContainText("Open on GitLab at https://gitlab.example");
+    await appRow.getByRole("button", { name: "Edit assignment for acme/app" }).click();
+    const clearDialog = page.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    await expect(clearDialog.getByLabel("Source forge")).toHaveValue("gitlab");
+    await clearDialog.getByLabel("Source forge").selectOption("automatic");
+    await clearDialog.getByRole("button", { name: "Save assignment" }).click();
+    await expect(clearDialog).toHaveCount(0);
+    expect(lastPut).toEqual({
+      use_default_tracker: false,
+      tracker_id: 2,
+      destination: "QA",
+      forge_kind: null,
+      forge_address: null,
+    });
 
     // Phone width: the Repo list and the assignment dialog fit.
     await page.setViewportSize({ width: 360, height: 780 });

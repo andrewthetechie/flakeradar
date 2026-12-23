@@ -209,7 +209,7 @@ async fn window_failures(
 pub struct TestCandidate {
     /// The Test itself.
     pub test: TestRow,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Project's name.
     pub project: String,
@@ -228,7 +228,7 @@ pub struct JobCandidate {
     pub job: JobRow,
     /// The Pipeline's name.
     pub pipeline: String,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Tracker the Repo currently resolves to.
     pub tracker_id: i32,
@@ -427,7 +427,7 @@ pub struct NoteCandidate {
     pub target: EntityKind,
     /// The Test's or Job's id.
     pub entity_id: i32,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Repo's Default branch, when it is known.
     pub default_branch: Option<String>,

@@ -691,7 +691,7 @@ async fn ingest_rejects_bad_names() {
     let cases: [(&[(&str, &str)], &str); 4] = [
         (
             &[("repo", "writers-app")],
-            "repo must look like 'owner/name', got 'writers-app'",
+            "repo must look like 'owner/name' or 'group/subgroup/name', got 'writers-app'",
         ),
         (
             &[("project", "front end")],

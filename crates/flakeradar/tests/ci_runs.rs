@@ -1082,7 +1082,7 @@ async fn a_bad_repo_name_answers_the_published_422_body() {
     assert_eq!(reply.status, 422);
     assert_eq!(
         reply.json(),
-        json!({"detail": "repo must look like 'owner/name', got 'acme'"})
+        json!({"detail": "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'"})
     );
 }
 

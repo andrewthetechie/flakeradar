@@ -118,7 +118,7 @@ describe("requests", () => {
     await expect(login("a", "b")).resolves.toMatchObject({ retryAfterSeconds: 0 });
     reply(jsonResponse(500, {}));
     await expect(login("a", "b")).resolves.toMatchObject({ detail: "/api/auth/login -> 500" });
-    stubAuthFetch([["/api/repos/", () => new Response(null, { status: 200 })]]);
+    stubAuthFetch([["/api/repos?", () => new Response(null, { status: 200 })]]);
     await expect(deleteRepo("acme/app")).resolves.toBeUndefined();
   });
 

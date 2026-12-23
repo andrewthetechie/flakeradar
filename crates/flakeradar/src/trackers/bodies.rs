@@ -12,6 +12,7 @@ use flakeradar_core::{
     dto::JobExecutionOut, dto::JobHistoryOut, helpers::repo_path, model::EntityKind, types::Score,
 };
 use flakeradar_db::filing::{JobRow, RecentExecution, TestRow};
+use flakeradar_db::trackers::RepoSourceForge;
 
 use crate::settings::Settings;
 use crate::trackers::text::{code_block, fit_body, plain_line, safe_code, safe_inline};
@@ -266,12 +267,17 @@ impl Body {
 
 /// Renders a self-contained issue body an engineer or agent can act on.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one body renderer takes the test, its evidence, its Repo and its source Forge"
+)]
 pub fn test_issue_body(
     test: &TestRow,
     recent: &[RecentExecution],
     repo: &str,
     project: &str,
     root: &str,
+    source_forge: Option<&RepoSourceForge>,
     settings: &Settings,
     body_max_chars: usize,
 ) -> String {
@@ -292,10 +298,10 @@ pub fn test_issue_body(
         location(path.as_deref(), test.line)
     ));
     let failing = newest_failure(recent);
-    if let Some(permalink) = permalink(test, repo, root, failing.as_ref()) {
+    if let Some(link) = source_link(test, repo, root, failing.as_ref(), source_forge) {
         body.bullet(format!(
             "**Permalink (last failing commit):** {}",
-            safe_inline(&permalink)
+            safe_inline(&link)
         ));
     }
     body.filing_gate(
@@ -372,16 +378,21 @@ fn last_failing_commit(failure: &NewestFailure) -> String {
     }
 }
 
-/// The permalink to the newest failing commit, when the Test reports a file.
-fn permalink(
+/// The source link to the newest failing commit, when the Test reports a file
+/// and its Repo has a known source Forge.
+fn source_link(
     test: &TestRow,
     repo: &str,
     root: &str,
     failing: Option<&NewestFailure>,
+    source_forge: Option<&RepoSourceForge>,
 ) -> Option<String> {
     let file = test.file.as_ref()?;
     let commit_sha = &failing?.commit_sha;
-    Some(flakeradar_core::helpers::permalink(
+    let forge = source_forge?;
+    flakeradar_core::helpers::source_link(
+        forge.kind,
+        &forge.base,
         &flakeradar_core::helpers::LocationRef {
             repo,
             commit_sha,
@@ -389,7 +400,7 @@ fn permalink(
             file,
             line: test.line.map(i64::from),
         },
-    ))
+    )
 }
 
 /// The Test body's table: one row per recent Execution, newest first.
