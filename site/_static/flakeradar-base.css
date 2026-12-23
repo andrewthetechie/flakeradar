@@ -1,0 +1,365 @@
+/* What every page of the site shares, the Sphinx pages and the hand-written
+   ones alike: fonts, the header, buttons and controls, focus. Colours are the
+   dashboard's tokens (flakeradar-tokens.css). */
+
+@font-face {
+  font-family: "IBM Plex Sans Variable";
+  font-style: normal;
+  font-weight: 100 700;
+  font-display: swap;
+  src: url("fonts/ibm-plex-sans-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
+    U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
+    U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans Variable";
+  font-style: normal;
+  font-weight: 100 700;
+  font-display: swap;
+  src: url("fonts/ibm-plex-sans-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191,
+    U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/ibm-plex-mono-latin-ext-400-normal.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
+    U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
+    U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191,
+    U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  --fr-sans: "IBM Plex Sans Variable", system-ui, sans-serif;
+  --fr-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --fr-width: 72rem;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font-family: var(--fr-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 2px;
+}
+
+/* --- header ------------------------------------------------------------- */
+
+.fr-bar {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--fr-width);
+  margin: 0 auto;
+  padding: 1.25rem 1.5rem 0;
+}
+
+.fr-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.625rem;
+  margin-bottom: 1.5rem;
+}
+
+.fr-header a {
+  text-decoration: none;
+}
+
+.fr-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  color: var(--text);
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.fr-brand svg {
+  color: var(--signal);
+}
+
+.fr-sub {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.fr-spacer {
+  margin-left: auto;
+}
+
+.fr-control {
+  box-sizing: border-box;
+  height: 2rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+}
+
+.fr-control::placeholder {
+  color: var(--muted);
+}
+
+.fr-search input {
+  width: 15rem;
+}
+
+.fr-btn {
+  box-sizing: border-box;
+  display: inline-grid;
+  place-items: center;
+  height: 2rem;
+  padding: 0 0.625rem;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--text-2);
+  font: 500 12px/1 var(--fr-sans);
+  cursor: pointer;
+}
+
+.fr-btn:hover {
+  border-color: var(--baseline);
+  color: var(--text);
+}
+
+.fr-icon {
+  width: 2rem;
+  padding: 0;
+}
+
+.fr-nav,
+.fr-toc {
+  display: none;
+}
+
+/* The sun is offered while dark, the moon while light. */
+.fr-moon,
+:root[data-theme="light"] .fr-sun,
+.no-js [data-fr-theme] {
+  display: none;
+}
+
+:root[data-theme="light"] .fr-moon {
+  display: inline;
+}
+
+.fr-skip {
+  position: absolute;
+  left: -999rem;
+}
+
+.fr-skip:focus {
+  left: 1rem;
+  top: 0.5rem;
+  z-index: 60;
+  padding: 0.25rem 0.625rem;
+  border-radius: 0.375rem;
+  background: var(--surface);
+  color: var(--link);
+}
+
+/* --- hand-written pages: the rustdoc entry page and the API page --------- */
+
+.fr-page {
+  box-sizing: border-box;
+  max-width: var(--fr-width);
+  margin: 0 auto;
+  padding: 0 1.5rem 3rem;
+}
+
+.fr-page h1 {
+  font-size: 1.375rem;
+  font-weight: 600;
+}
+
+.fr-page a {
+  color: var(--link);
+  text-decoration: none;
+}
+
+.fr-page a:hover {
+  text-decoration: underline;
+}
+
+.fr-page code {
+  font-family: var(--fr-mono);
+}
+
+.fr-list {
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.fr-list li {
+  padding: 0.625rem 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.fr-list li:last-child {
+  border-bottom: 0;
+}
+
+@media (max-width: 40rem) {
+  .fr-bar {
+    padding: 0.75rem 1rem 0;
+  }
+
+  .fr-header {
+    margin-bottom: 1rem;
+  }
+
+  .fr-sub {
+    display: none;
+  }
+
+  .fr-search {
+    order: 1;
+    width: 100%;
+  }
+
+  .fr-search input {
+    width: 100%;
+  }
+}
+
+/* --- Redoc ---------------------------------------------------------------
+   What Redoc's theme options cannot reach: it paints these white or picks
+   colours for a dark panel. */
+
+.fr-api .fr-bar,
+.fr-api .fr-page {
+  max-width: none;
+}
+
+.fr-api .fr-header {
+  margin-bottom: 0;
+  padding-bottom: 0.75rem;
+}
+
+.fr-api .operation-type,
+.fr-api .http-verb {
+  color: var(--page) !important;
+}
+
+.fr-api h1 {
+  font-size: 1.375rem;
+}
+
+.fr-api h2 {
+  font-size: 1.0625rem;
+}
+
+.fr-api h5 {
+  color: var(--muted) !important;
+}
+
+/* A heading from an operation's description is a link to itself. */
+.fr-api h1,
+.fr-api h2,
+.fr-api h1 a,
+.fr-api h2 a {
+  color: var(--text) !important;
+}
+
+/* The current operation, marked as the dashboard marks the active tab. */
+.fr-api .menu-content li > label.active {
+  background: var(--surface-2) !important;
+}
+
+.fr-api button:has(> .http-verb) svg polygon,
+.fr-api h5 + svg polygon {
+  fill: var(--text-2) !important;
+}
+
+/* The server list that opens under an endpoint. */
+.fr-api button:has(> .http-verb) + div {
+  border: 1px solid var(--line);
+  background: var(--surface-2) !important;
+}
+
+.fr-api button:has(> .http-verb) + div div[role="button"] > div {
+  border-color: var(--line) !important;
+  background: var(--page) !important;
+  color: var(--text) !important;
+}
+
+.fr-api .react-tabs__tab-list li {
+  border: 1px solid var(--line) !important;
+  background: var(--surface-2) !important;
+}
+
+.fr-api .react-tabs__tab-list li.react-tabs__tab--selected {
+  border-color: var(--baseline) !important;
+}
+
+.fr-api .menu-content {
+  border-right: 1px solid var(--line);
+}
+
+.fr-api .token.property,
+.fr-api .token.number,
+.fr-api .token.boolean,
+.fr-api .redoc-json {
+  color: var(--text) !important;
+}
+
+.fr-api .token.string,
+.fr-api .token.string + a {
+  color: var(--link) !important;
+}
+
+.fr-api .token.punctuation,
+.fr-api .token.operator,
+.fr-api .token.keyword,
+.fr-api .token.comment {
+  color: var(--text-2) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  .fr-bar,
+  .fr-skip {
+    display: none;
+  }
+}

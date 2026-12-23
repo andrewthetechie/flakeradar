@@ -72,6 +72,33 @@ Each CI job that needs a database starts its own through
 `.github/postgres-version` names. The action assigns the connection URL to the
 environment variable the job already reads.
 
+## Documentation site
+
+The documentation site (https://andrewthetechie.github.io/flakeradar/) builds
+from the tracked Markdown, the OpenAPI document, the recorded MCP `tools/list`
+answer and a CLI help snapshot; nothing is edited by hand for the site.
+
+A change that a user, an administrator or an API or MCP client can see must
+update the site in the same PR.
+[docs/agents/documentation-site.md](docs/agents/documentation-site.md) says
+which files to change and how to check them.
+
+```bash
+scripts/docs-site.sh           # generate, build and check everything
+scripts/docs-site.sh preview   # serve it at http://127.0.0.1:8410/flakeradar/
+scripts/docs-site.sh test      # unit tests for the generators and checks
+```
+
+The build needs `uv` (it creates the untracked `site/.venv` from the
+committed `uv.lock`) and writes under `target/`. The site reaches `docs/`
+through symlinks (`site/docs`, `site/glossary.md`, and the generated-page
+links); on Windows, turn on Developer Mode and `git config core.symlinks
+true`, or build in WSL. Publishing runs from release tags; see
+[docs/publishing-the-site.md](docs/publishing-the-site.md). The
+`Documentation site` CI job builds and checks a PR that touches the site's
+inputs the same way; Sphinx runs with warnings as errors, so a broken link
+or anchor fails it.
+
 ### Rust coverage
 
 CI measures line and branch coverage on a pinned nightly with
@@ -102,12 +129,13 @@ published contract shows up in review:
 | Test | Files |
 | --- | --- |
 | `crates/flakeradar/tests/contract.rs` | the OpenAPI document in `frontend/openapi.json`, which `frontend/src/api.contract.test.ts` checks the dashboard's wire shapes against, the MCP `initialize` and `tools/list` answers under `crates/flakeradar/tests/fixtures/`, and the `instructions` sentence alone in `tests/parity/golden/mcp/05.json` |
+| `crates/flakeradar/tests/cli_help.rs` | the `--help` text of every subcommand in `crates/flakeradar/tests/fixtures/cli/help.txt`, which the documentation site's command-line page renders |
 | `crates/flakeradar-core/tests/junit_corpus.rs` | what the parser answers for each report in `crates/flakeradar-core/tests/fixtures/junit/`, with each Test fingerprint and Failure category |
 
 After an intended change, rewrite the files and review the diff:
 
 ```bash
-FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(junit_corpus)'
+FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(junit_corpus) | binary(cli_help)'
 ```
 
 To add a parser case, put the report under `fixtures/junit/` and run the same
@@ -221,6 +249,7 @@ rather than one per package:
 | rust toolchain | `rust-toolchain.toml`, the Dockerfile's `rust:` builder image, `rust-version` in `Cargo.toml`, and the README badge |
 | javascript dependencies | everything in `frontend/package.json` |
 | github actions | every `uses:` reference, and the `node-version`, `python-version` and `runs-on` pins in the workflows |
+| python docs site | everything in `site/pyproject.toml`, plus the `uv` version the workflows pin |
 | docker images | the Dockerfile stages, `docker-compose.yml`, and any container image a workflow pins |
 
 A major bump rides in the same PR as the rest of its group. CI is the only

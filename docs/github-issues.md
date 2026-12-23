@@ -31,6 +31,9 @@ To turn off this feature, disable the Tracker or remove its credential on the
 Trackers page. A failing enabled Tracker shows admins a banner and sets the
 `flakeradar_tracker_failing` gauge; no Notification is sent.
 
+If an issue that you expect is missing, follow
+[GitHub issues are not filed](runbooks/issues-not-filed.md).
+
 ## Filing gate
 
 `FLAKERADAR_FLAKE_THRESHOLD` makes a test or job flaky — it stays flaky until its

@@ -73,3 +73,5 @@ An alert for a queue that stops draining:
 - alert: FlakeRadarQueueStuck
   expr: flakeradar_oldest_pending_report_age_seconds > 600
 ```
+
+When it fires, follow [Reports stay pending](runbooks/queue-stuck.md).

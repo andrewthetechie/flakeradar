@@ -179,3 +179,5 @@ that promise; clippy covers only part of the checklist.
 - [ ] New invariant-bearing newtypes have a fallible constructor and no infallible `From`.
 - [ ] Glossary vocabulary in identifiers; fingerprints stay stable.
 - [ ] Lint set unchanged; any override is `#[expect(..., reason = "...")]`.
+- [ ] A user-facing change updates the [documentation site](documentation-site.md), or the PR body
+      says why not.

@@ -193,13 +193,22 @@ impl Drop for TestDb {
     fn drop(&mut self) {
         let maintenance_url = self.maintenance_url.clone();
         let name = self.name.clone();
-        // Dropping the database needs a connection, and the test's own runtime is
-        // parked while this runs, so the cleanup gets its own thread and runtime.
-        // The test's pool is not closed here: a pool only finishes closing when
-        // the runtime that drives it polls again, and this value drops while that
-        // runtime is waiting for this drop. `DROP DATABASE ... WITH (FORCE)`
-        // terminates the pool's connection from the server side instead.
-        let cleanup = std::thread::spawn(move || {
+        // Dropping the database needs a connection, and the test's own pool is
+        // not closed here: a pool only finishes closing when the runtime that
+        // drives it polls again. Running the cleanup synchronously on that
+        // runtime's thread would freeze every task on it, including a pool that
+        // is opening a connection. A PostgreSQL backend in its startup handshake
+        // does not answer the barrier `DROP DATABASE ... WITH (FORCE)` waits on,
+        // so the drop would hold up every test dropping a database until the
+        // statement timeout and leave this database behind. The runtime cancels
+        // its tasks when it drops, which closes such a socket, and then waits for
+        // blocking tasks; the cleanup therefore runs on the blocking pool.
+        //
+        // The drop waits until that task has started, without waiting for the
+        // database: the runtime discards a queued blocking task when it shuts
+        // down, which would leave the database behind. The wait only lets the
+        // blocking pool pick the task up, so the runtime then waits for it.
+        let cleanup = move || {
             let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
                 return;
             };
@@ -208,8 +217,20 @@ impl Drop for TestDb {
                     let _ = drop_database(&maintenance, &name).await;
                 }
             });
-        });
-        let _ = cleanup.join();
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let (started, picked_up) = std::sync::mpsc::channel();
+                drop(handle.spawn_blocking(move || {
+                    let _ = started.send(());
+                    cleanup();
+                }));
+                let _ = picked_up.recv();
+            }
+            Err(_) => {
+                let _ = std::thread::spawn(cleanup).join();
+            }
+        }
     }
 }
 
