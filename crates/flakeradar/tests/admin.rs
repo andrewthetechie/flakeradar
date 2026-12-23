@@ -267,7 +267,7 @@ async fn deleting_a_project_removes_only_its_own_rows() {
     let job = make_job(&pipeline).name("test").create(&db).await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
+    let reply = delete(&app, "/api/repos/projects/backend?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
         reply.json(),
@@ -352,7 +352,7 @@ async fn deleting_a_repo_removes_everything_in_it() {
         .await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/app").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
         reply.json(),
@@ -398,7 +398,7 @@ async fn a_project_delete_reports_its_tests_issue_numbers_and_strands_no_job() {
         .await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
+    let reply = delete(&app, "/api/repos/projects/backend?repo=acme%2Fapp").await;
     assert_eq!(reply.json()["issue_keys"], json!(["123"]));
     assert_eq!(count(&db, "jobs", Some(job.id)).await, 1);
 }
@@ -433,7 +433,7 @@ async fn a_repo_delete_reports_both_scopes_sorted_and_deduplicated() {
         .await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/app").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
     let body = reply.json();
     assert_eq!(body["issue_keys"], json!(["123", "456"]));
     assert_eq!(
@@ -462,7 +462,7 @@ async fn a_delete_sorts_issue_keys_by_number() {
         .await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/order").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Forder").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert_eq!(reply.json()["issue_keys"], json!(["9", "10"]));
 }
@@ -531,7 +531,7 @@ async fn a_repo_delete_comments_on_and_closes_every_issue_flakeradar_filed() {
     seed_filed_issues(&db).await;
     let app = app_with_github(&db, &server.uri()).await;
 
-    let reply = delete(&app, "/api/repos/acme/app").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
         reply.json(),
@@ -581,7 +581,7 @@ async fn a_confirming_stub_proves_the_token_never_reaches_a_log_line() {
     let app = app_with_github(&db, &server.uri()).await;
 
     let logged = CapturedLog::during(async {
-        let reply = delete(&app, "/api/repos/acme/app").await;
+        let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
         assert_eq!(reply.status, StatusCode::OK);
     })
     .await;
@@ -616,7 +616,7 @@ async fn a_project_delete_closes_only_its_own_tests_issues() {
     seed_filed_issues(&db).await;
     let app = app_with_github(&db, &server.uri()).await;
 
-    let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
+    let reply = delete(&app, "/api/repos/projects/backend?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.json()["issue_keys"], json!(["123"]));
     let requests = server
@@ -664,7 +664,7 @@ async fn an_issue_a_human_linked_is_reported_but_never_closed() {
         .await;
     let app = app_with_github(&db, &server.uri()).await;
 
-    let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
+    let reply = delete(&app, "/api/repos/projects/backend?repo=acme%2Fapp").await;
     assert_eq!(reply.json()["issue_keys"], json!(["123", "124"]));
     let requests = server
         .received_requests()
@@ -686,22 +686,22 @@ async fn a_delete_that_did_not_happen_closes_nothing() {
     let app = app_with_github(&db, &server.uri()).await;
 
     assert_eq!(
-        delete(&app, "/api/repos/acme/none").await.status,
+        delete(&app, "/api/repos?repo=acme%2Fnone").await.status,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        delete(&app, "/api/repos/acme/app/projects/none")
+        delete(&app, "/api/repos/projects/none?repo=acme%2Fapp")
             .await
             .status,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        delete(&app, "/api/repos/ac!me/app").await.status,
+        delete(&app, "/api/repos?repo=ac%21me%2Fapp").await.status,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     raise_on_delete(&db, "repos", "40P01").await;
     assert_eq!(
-        delete(&app, "/api/repos/acme/app").await.status,
+        delete(&app, "/api/repos?repo=acme%2Fapp").await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
     let requests = server
@@ -721,7 +721,7 @@ async fn a_project_delete_refuses_a_name_the_identity_rules_refuse() {
         .await;
     let app = app_without_github(&db);
 
-    let refused = delete(&app, "/api/repos/acme/app%20name/projects/backend").await;
+    let refused = delete(&app, "/api/repos/projects/backend?repo=acme%2Fapp%20name").await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
         refused.json()["detail"]
@@ -745,8 +745,8 @@ async fn the_admin_routes_need_the_token() {
     let app = app_without_github(&db);
 
     for uri in [
-        "/api/repos/acme/app",
-        "/api/repos/acme/app/projects/backend",
+        "/api/repos?repo=acme%2Fapp",
+        "/api/repos/projects/backend?repo=acme%2Fapp",
     ] {
         assert_eq!(
             request(&app.app, Method::DELETE, uri).await.status,
@@ -772,15 +772,15 @@ async fn unknown_names_are_404s_that_name_what_is_missing() {
         .await;
     let app = app_without_github(&db);
 
-    let missing_repo = delete(&app, "/api/repos/acme/none").await;
+    let missing_repo = delete(&app, "/api/repos?repo=acme%2Fnone").await;
     assert_eq!(missing_repo.status, StatusCode::NOT_FOUND);
     assert_eq!(missing_repo.json()["detail"], json!("Repo not found"));
 
-    let missing_project = delete(&app, "/api/repos/acme/app/projects/none").await;
+    let missing_project = delete(&app, "/api/repos/projects/none?repo=acme%2Fapp").await;
     assert_eq!(missing_project.status, StatusCode::NOT_FOUND);
     assert_eq!(missing_project.json()["detail"], json!("Project not found"));
 
-    let unknown_repo = delete(&app, "/api/repos/acme/none/projects/backend").await;
+    let unknown_repo = delete(&app, "/api/repos/projects/backend?repo=acme%2Fnone").await;
     assert_eq!(unknown_repo.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown_repo.json()["detail"], json!("Repo not found"));
     assert_eq!(count(&db, "repos", None).await, 1);
@@ -796,7 +796,7 @@ async fn malformed_names_are_refused_before_anything_is_deleted() {
         .await;
     let app = app_without_github(&db);
 
-    let bad_repo = delete(&app, "/api/repos/ac!me/app").await;
+    let bad_repo = delete(&app, "/api/repos?repo=ac%21me%2Fapp").await;
     assert_eq!(bad_repo.status, StatusCode::UNPROCESSABLE_ENTITY);
     let detail = bad_repo.json()["detail"]
         .as_str()
@@ -804,7 +804,7 @@ async fn malformed_names_are_refused_before_anything_is_deleted() {
         .to_owned();
     assert!(detail.contains("group/subgroup/name"), "{detail}");
 
-    let bad_project = delete(&app, "/api/repos/acme/app/projects/bad*project").await;
+    let bad_project = delete(&app, "/api/repos/projects/bad*project?repo=acme%2Fapp").await;
     assert_eq!(bad_project.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(count(&db, "repos", None).await, 1);
 }
@@ -819,10 +819,74 @@ async fn the_names_are_normalized_before_the_lookup() {
         .await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/ACME/App").await;
+    let reply = delete(&app, "/api/repos?repo=ACME%2FApp").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.json()["repo"], json!("acme/app"));
     assert_eq!(count(&db, "repos", None).await, 0);
+}
+
+#[tokio::test]
+async fn the_old_two_segment_delete_paths_are_gone() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let app = app_without_github(&db);
+
+    for uri in [
+        "/api/repos/acme/app",
+        "/api/repos/acme/app/projects/backend",
+    ] {
+        let reply = delete(&app, uri).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    assert_eq!(count(&db, "repos", None).await, 1);
+    assert_eq!(count(&db, "projects", None).await, 1);
+}
+
+#[tokio::test]
+async fn a_repo_delete_needs_the_repo_query_parameter() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let app = app_without_github(&db);
+
+    for uri in ["/api/repos", "/api/repos/projects/backend"] {
+        let reply = delete(&app, uri).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+    }
+    assert_eq!(count(&db, "repos", None).await, 1);
+}
+
+#[tokio::test]
+async fn a_nested_repo_deletes_with_a_raw_or_encoded_query() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_without_github(&db);
+    for (label, query) in [
+        ("raw slash", "group/sub/app"),
+        ("encoded slash", "group%2Fsub%2Fapp"),
+    ] {
+        make_project()
+            .repo("group/sub/app")
+            .project("backend")
+            .create(&db)
+            .await;
+        let project_reply =
+            delete(&app, &format!("/api/repos/projects/backend?repo={query}")).await;
+        assert_eq!(project_reply.status, StatusCode::OK, "{label}");
+        assert_eq!(project_reply.json()["repo"], json!("group/sub/app"));
+        assert_eq!(project_reply.json()["project"], json!("backend"));
+
+        let repo_reply = delete(&app, &format!("/api/repos?repo={query}")).await;
+        assert_eq!(repo_reply.status, StatusCode::OK, "{label}");
+        assert_eq!(repo_reply.json()["repo"], json!("group/sub/app"));
+        assert_eq!(count(&db, "repos", None).await, 0, "{label}");
+    }
 }
 
 #[tokio::test]
@@ -836,7 +900,7 @@ async fn a_deadlock_with_the_processor_is_a_retryable_503() {
     raise_on_delete(&db, "repos", "40P01").await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/app").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         reply.json()["detail"],
@@ -858,7 +922,7 @@ async fn a_serialization_failure_is_the_same_retryable_503() {
     raise_on_delete(&db, "projects", "40001").await;
     let app = app_without_github(&db);
 
-    let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
+    let reply = delete(&app, "/api/repos/projects/backend?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(count(&db, "projects", None).await, 1);
 }
@@ -866,8 +930,8 @@ async fn a_serialization_failure_is_the_same_retryable_503() {
 #[tokio::test]
 async fn any_other_database_error_is_a_500() {
     for (table, path) in [
-        ("repos", "/api/repos/acme/app"),
-        ("projects", "/api/repos/acme/app/projects/backend"),
+        ("repos", "/api/repos?repo=acme%2Fapp"),
+        ("projects", "/api/repos/projects/backend?repo=acme%2Fapp"),
     ] {
         let db = TestDb::new().await.expect("a test database");
         make_project()
@@ -923,7 +987,7 @@ async fn the_issues_close_only_after_the_commit() {
         .await;
     let app = app_with_github(&db, &server.uri()).await;
 
-    let reply = delete(&app, "/api/repos/acme/app").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::OK);
     let counts = visible
         .lock()
@@ -939,8 +1003,12 @@ async fn the_issues_close_only_after_the_commit() {
 #[tokio::test]
 async fn a_deadlock_at_commit_is_the_same_retryable_503() {
     for (table, path, sqlstate) in [
-        ("repos", "/api/repos/acme/app", "40P01"),
-        ("projects", "/api/repos/acme/app/projects/backend", "40001"),
+        ("repos", "/api/repos?repo=acme%2Fapp", "40P01"),
+        (
+            "projects",
+            "/api/repos/projects/backend?repo=acme%2Fapp",
+            "40001",
+        ),
     ] {
         let db = TestDb::new().await.expect("a test database");
         make_project()
@@ -966,8 +1034,8 @@ async fn a_deadlock_at_commit_is_the_same_retryable_503() {
     }
 
     for (table, path) in [
-        ("repos", "/api/repos/acme/app"),
-        ("projects", "/api/repos/acme/app/projects/backend"),
+        ("repos", "/api/repos?repo=acme%2Fapp"),
+        ("projects", "/api/repos/projects/backend?repo=acme%2Fapp"),
     ] {
         let db = TestDb::new().await.expect("a test database");
         make_project()
@@ -1014,7 +1082,7 @@ async fn a_filed_issue_number_that_is_not_numeric_is_not_closed() {
         .expect("the unusable issue id writes");
     let app = app_with_github(&db, &server.uri()).await;
 
-    let reply = delete(&app, "/api/repos/acme/app").await;
+    let reply = delete(&app, "/api/repos?repo=acme%2Fapp").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     let requests = server
         .received_requests()

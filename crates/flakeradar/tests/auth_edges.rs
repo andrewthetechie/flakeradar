@@ -479,13 +479,20 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
             ("host", "localhost:5173"),
         ],
     ] {
-        let reply = send_json(&app, Method::DELETE, "/api/repos/acme/app", &headers, None).await;
+        let reply = send_json(
+            &app,
+            Method::DELETE,
+            "/api/repos?repo=acme%2Fapp",
+            &headers,
+            None,
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{headers:?}");
     }
     let reply = send_json(
         &app,
         Method::DELETE,
-        "/api/repos/acme/app",
+        "/api/repos?repo=acme%2Fapp",
         &[("x-api-key", "stale-shared-token")],
         None,
     )
@@ -494,7 +501,7 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
     let reply = send_json(
         &app,
         Method::DELETE,
-        "/api/repos/acme/app",
+        "/api/repos?repo=acme%2Fapp",
         &admin_write,
         None,
     )

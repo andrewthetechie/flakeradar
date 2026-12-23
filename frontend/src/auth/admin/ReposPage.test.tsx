@@ -90,7 +90,11 @@ function stubBackend({
       if (url === "/api/repos" && method === "GET") {
         return Promise.resolve(jsonResponse(200, repos));
       }
-      if (url.startsWith("/api/repos/") && method === "DELETE") {
+      if (url.startsWith("/api/repos?") && method === "DELETE") {
+        deletes.push(url);
+        return Promise.resolve(jsonResponse(200, { repo: "acme/app", deleted: {} }));
+      }
+      if (url.startsWith("/api/repos/projects/") && method === "DELETE") {
         deletes.push(url);
         return Promise.resolve(jsonResponse(200, { repo: "acme/app", deleted: {} }));
       }
@@ -118,7 +122,7 @@ describe("ReposPage", () => {
     expect(confirm).toBeDisabled();
     await user.type(within(dialog).getByLabelText("Type acme/app/web to confirm"), "acme/app/web");
     await user.click(confirm);
-    await vi.waitFor(() => expect(deletes).toEqual(["/api/repos/acme/app/projects/web"]));
+    await vi.waitFor(() => expect(deletes).toEqual(["/api/repos/projects/web?repo=acme%2Fapp"]));
 
     // Repo delete: type the full Repo path.
     const shopRow = screen
@@ -130,8 +134,37 @@ describe("ReposPage", () => {
     await user.type(within(dialog).getByLabelText("Type demo/shop to confirm"), "demo/shop");
     await user.click(within(dialog).getByRole("button", { name: "Delete" }));
     await vi.waitFor(() =>
-      expect(deletes).toEqual(["/api/repos/acme/app/projects/web", "/api/repos/demo/shop"]),
+      expect(deletes).toEqual([
+        "/api/repos/projects/web?repo=acme%2Fapp",
+        "/api/repos?repo=demo%2Fshop",
+      ]),
     );
+  });
+
+  it("encodes a nested Repo name in the delete query", async () => {
+    const user = userEvent.setup();
+    const { deletes } = stubBackend({
+      repos: [{ name: "group/sub/app", projects: [] }],
+      assignments: [
+        anAssignment({
+          repo: "group/sub/app",
+          effective_destination: "group/sub/app",
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    await screen.findAllByText("group/sub/app");
+    const row = screen
+      .getAllByRole("listitem")
+      .find((li) => li.textContent?.startsWith("group/sub/app"))!;
+    await user.click(within(row).getByRole("button", { name: "Delete repo" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete repo group/sub/app" });
+    await user.type(
+      within(dialog).getByLabelText("Type group/sub/app to confirm"),
+      "group/sub/app",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await vi.waitFor(() => expect(deletes).toEqual(["/api/repos?repo=group%2Fsub%2Fapp"]));
   });
 
   it("shows each Repo's choice, effective Tracker and Destination, and plugin notice", async () => {

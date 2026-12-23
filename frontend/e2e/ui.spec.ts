@@ -43,7 +43,7 @@ test.describe("ui: mocked API states", () => {
     apiFailures,
   }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: [] },
+      { match: /^\/api\/repos$/, method: "GET", body: [] },
       { match: /^\/api\/summary$/, body: zeroSummary },
       { match: /^\/api\/tests$/, body: emptyTestsPage },
       { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
@@ -71,7 +71,7 @@ test.describe("ui: mocked API states", () => {
 
   test("a 500 on every read shows the error banner", async ({ page, apiFailures }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, status: 500 },
+      { match: /^\/api\/repos$/, method: "GET", status: 500 },
       { match: /^\/api\/summary$/, status: 500 },
       { match: /^\/api\/tests$/, status: 500 },
       { match: /^\/api\/reports\/summary$/, status: 500 },
@@ -93,7 +93,7 @@ test.describe("ui: mocked API states", () => {
   }) => {
     let quarantineCalls = 0;
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
@@ -127,7 +127,7 @@ test.describe("ui: mocked API states", () => {
     apiFailures,
   }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummaryPending") },
@@ -150,7 +150,7 @@ test.describe("ui: mocked API states", () => {
     const longName =
       "test_checkout_total_rounding_with_a_payment_gateway_that_clamps_to_two_decimals_and_then_rounds_bankers_half_even_on_a_decimal_edge_case_so_the_total_stays_at_104_85";
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       {
         match: /^\/api\/tests$/,
@@ -192,7 +192,7 @@ test.describe("ui: mocked API states", () => {
     apiFailures,
   }) => {
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
@@ -589,6 +589,7 @@ test.describe("ui: Tracker pages", () => {
     const mocks = mockApi(page, apiFailures, [
       {
         match: /^\/api\/repos$/,
+        method: "GET",
         body: [{ name: "acme/app", projects: [{ name: "web", root: "web" }] }],
       },
       {
@@ -663,6 +664,7 @@ test.describe("ui: Tracker pages", () => {
     const mocks = mockApi(page, apiFailures, [
       {
         match: /^\/api\/repos$/,
+        method: "GET",
         body: [
           { name: "acme/app", projects: [{ name: "web", root: "web" }] },
           { name: "acme/plugin", projects: [{ name: "default", root: "." }] },

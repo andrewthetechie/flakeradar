@@ -239,12 +239,15 @@ export interface ProjectDeleteResult {
 }
 
 export const deleteRepo = (repo: string) =>
-  request<RepoDeleteResult>("DELETE", `/api/repos/${repo}`) as Promise<RepoDeleteResult>;
+  request<RepoDeleteResult>(
+    "DELETE",
+    `/api/repos?repo=${encodeURIComponent(repo)}`,
+  ) as Promise<RepoDeleteResult>;
 
 export const deleteProject = (repo: string, project: string) =>
   request<ProjectDeleteResult>(
     "DELETE",
-    `/api/repos/${repo}/projects/${project}`,
+    `/api/repos/projects/${encodeURIComponent(project)}?repo=${encodeURIComponent(repo)}`,
   ) as Promise<ProjectDeleteResult>;
 
 // --- Trackers (issue 435) --------------------------------------------------

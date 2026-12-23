@@ -55,7 +55,7 @@ impl FromJsonObject for RepoAssignmentIn {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoQuery {
     /// The Repo's name.
-    repo: String,
+    pub repo: String,
 }
 
 impl Validate for RepoQuery {

@@ -54,7 +54,7 @@ const zeroJobSummary = {
 /** Dashboard reads that answer empty, so a signed-in render is quiet. */
 function dashboardMocks(): Mock[] {
   return [
-    { match: /^\/api\/repos$/, body: readFixture("repos") },
+    { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
     { match: /^\/api\/summary$/, body: zeroSummary },
     { match: /^\/api\/tests$/, body: emptyTestsPage },
     { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
@@ -137,7 +137,7 @@ test.describe("auth: login flows", () => {
         },
         bodyFn: () => ({ status: "ok", user: writer }),
       },
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: zeroSummary },
       { match: /^\/api\/tests$/, body: emptyTestsPage },
       { match: /^\/api\/reports\/summary$/, body: { pending: 0, failed: 0 } },
@@ -196,6 +196,7 @@ test.describe("auth: login flows", () => {
       },
       {
         match: /^\/api\/repos$/,
+        method: "GET",
         body: readFixture("repos"),
       },
       { match: /^\/api\/summary$/, body: zeroSummary },
@@ -741,7 +742,7 @@ test.describe("auth: the admin pages", () => {
     const createdBodies: unknown[] = [];
     let revoked = 0;
     const mocks = mockApi(page, apiFailures, [
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       {
         match: /^\/api\/admin\/tokens\/7\/rotate$/,
         onCall: (req) => rotateBodies.push(req.postDataJSON()),
@@ -844,6 +845,7 @@ test.describe("auth: the admin pages", () => {
     const mocks = mockApi(page, apiFailures, [
       {
         match: /^\/api\/repos$/,
+        method: "GET",
         body: [
           { name: "acme/app", projects: [{ name: "web", root: "web" }] },
           { name: "demo/shop", projects: [{ name: "default", root: "." }] },
@@ -880,9 +882,22 @@ test.describe("auth: the admin pages", () => {
         },
       },
       {
-        match: /\/api\/repos\/.+/,
+        match: /^\/api\/repos$/,
+        method: "DELETE",
         status: 204,
-        onCall: (req) => deletes.push(`${req.method()} ${new URL(req.url()).pathname}`),
+        onCall: (req) => {
+          const url = new URL(req.url());
+          deletes.push(`${req.method()} ${url.pathname}${url.search}`);
+        },
+      },
+      {
+        match: /^\/api\/repos\/projects\/[^/]+$/,
+        method: "DELETE",
+        status: 204,
+        onCall: (req) => {
+          const url = new URL(req.url());
+          deletes.push(`${req.method()} ${url.pathname}${url.search}`);
+        },
       },
     ]);
     await page.goto("/admin/repos");
@@ -896,7 +911,7 @@ test.describe("auth: the admin pages", () => {
     await dialog.getByLabel("Type acme/app/web to confirm").fill("acme/app/web");
     await confirm.click();
     await expect(dialog).toHaveCount(0);
-    expect(deletes).toEqual(["DELETE /api/repos/acme/app/projects/web"]);
+    expect(deletes).toEqual(["DELETE /api/repos/projects/web?repo=acme%2Fapp"]);
     mocks.assertNoUnmocked();
   });
 
@@ -1045,7 +1060,7 @@ test.describe("auth: what the signed-in user sees", () => {
           captcha_available: true,
         },
       },
-      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
       { match: /^\/api\/summary$/, body: readFixture("summary") },
       { match: /^\/api\/tests$/, body: readFixture("tests") },
       { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },

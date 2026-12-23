@@ -272,10 +272,7 @@ fn rule(method: &str, path: &str) -> Rule {
             | "/api/tests/{test_id}/acknowledge"
             | "/api/jobs/{job_id}/acknowledge",
         ) => Rule::HumanWrite,
-        (
-            "DELETE",
-            "/api/repos/{owner}/{name}" | "/api/repos/{owner}/{name}/projects/{project}",
-        ) => Rule::AdminDelete,
+        ("DELETE", "/api/repos" | "/api/repos/projects/{project}") => Rule::AdminDelete,
         _ if path.starts_with("/api/admin/") => Rule::Admin,
         _ => panic!("route {method} {path} has no declared access rule"),
     }
@@ -539,6 +536,10 @@ impl Fixture {
             uri.push_str("?repo=acme/one&project=default");
         } else if path == "/api/admin/repos/assignment"
             || path == "/api/ci-runs/{ci_run_id}/failures"
+        {
+            uri.push_str("?repo=acme/one");
+        } else if method == "DELETE"
+            && (path == "/api/repos" || path == "/api/repos/projects/{project}")
         {
             uri.push_str("?repo=acme/one");
         } else if path == "/api/ingest" {
