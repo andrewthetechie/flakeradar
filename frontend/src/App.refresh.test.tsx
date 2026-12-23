@@ -7,6 +7,25 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { History, Job, JobHistory, TestCase, TestPage } from "./api";
 import { aJob, aTest } from "./test/fixtures";
 import App from "./App";
+import { AuthContext, type AuthInfo } from "./auth/AuthContext";
+import { aMe } from "./test/authStub";
+
+const writeAuth: AuthInfo = {
+  me: aMe({ access_level: "write" }),
+  totpAvailable: true,
+  captchaAvailable: true,
+  warnings: [],
+  refresh: vi.fn(async () => {}),
+  signOut: vi.fn(async () => {}),
+};
+
+function renderApp() {
+  return render(
+    <AuthContext.Provider value={writeAuth}>
+      <App />
+    </AuthContext.Provider>,
+  );
+}
 
 /** A Tests list row with an explicit id and name, so assertions stay independent. */
 function testRow(id: number, name: string): TestCase {
@@ -146,7 +165,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?test=5");
-    render(<App />);
+    renderApp();
 
     const lists = () => urls.filter((u) => u.startsWith("/api/tests?")).length;
     const histories = () => urls.filter((u) => u.startsWith("/api/tests/5/history")).length;
@@ -188,7 +207,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?test=5");
-    render(<App />);
+    renderApp();
 
     const lists = () => urls.filter((u) => u.startsWith("/api/tests?")).length;
     const histories = () => urls.filter((u) => u.startsWith("/api/tests/5/history")).length;
@@ -228,7 +247,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?test=5");
-    render(<App />);
+    renderApp();
 
     const lists = () => urls.filter((u) => u.startsWith("/api/tests?")).length;
     const histories = () => urls.filter((u) => u.startsWith("/api/tests/5/history")).length;
@@ -266,7 +285,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
 
     const lists = () => urls.filter((u) => u.startsWith("/api/jobs?")).length;
     const histories = () => urls.filter((u) => u.startsWith("/api/jobs/3/history")).length;
@@ -302,7 +321,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
 
     const lists = () => urls.filter((u) => u.startsWith("/api/jobs?")).length;
     const histories = () => urls.filter((u) => u.startsWith("/api/jobs/3/history")).length;
@@ -340,7 +359,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
 
     const lists = () => urls.filter((u) => u.startsWith("/api/jobs?")).length;
     const histories = () => urls.filter((u) => u.startsWith("/api/jobs/3/history")).length;
@@ -380,7 +399,7 @@ describe("App refresh", () => {
     // Fake timers from the first render: the recovery is the 30 s poll, and a
     // real interval installed before vi.useFakeTimers() would not be advanced.
     vi.useFakeTimers();
-    render(<App />);
+    renderApp();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
@@ -410,7 +429,7 @@ describe("App refresh", () => {
         return json(summary);
       }),
     );
-    render(<App />);
+    renderApp();
 
     const banner = await screen.findByRole("alert");
     expect(banner.textContent).toContain("(offline)");
@@ -443,7 +462,7 @@ describe("App refresh", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=ci-run&repo=a%2Fb&ci_run=99");
-    render(<App />);
+    renderApp();
 
     // Back to the leaderboard while the CI run view's first request is pending.
     act(() => {
@@ -478,7 +497,7 @@ describe("App refresh", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs&repo=a%2Fone");
-    render(<App />);
+    renderApp();
 
     act(() => {
       window.history.pushState(null, "", "/?view=jobs&repo=b%2Ftwo");
@@ -510,7 +529,7 @@ describe("App refresh", () => {
       }),
     );
     window.history.replaceState(null, "", "/?repo=a%2Fone");
-    render(<App />);
+    renderApp();
 
     act(() => {
       window.history.pushState(null, "", "/?repo=b%2Ftwo");
@@ -545,7 +564,7 @@ describe("App refresh", () => {
       }),
     );
     window.history.replaceState(null, "", "/?test=5");
-    render(<App />);
+    renderApp();
 
     // The history answer is held back until the list has painted, so the
     // refresh's setError(null) cannot wipe the banner the drawer raises.
@@ -578,7 +597,7 @@ describe("App refresh", () => {
       }),
     );
     window.history.replaceState(null, "", "/?view=jobs&job=3");
-    render(<App />);
+    renderApp();
 
     expect(await screen.findByText("e2e")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -613,7 +632,7 @@ describe("App refresh", () => {
     );
     vi.useFakeTimers();
     window.history.replaceState(null, "", "/?test=5");
-    render(<App />);
+    renderApp();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -661,7 +680,7 @@ describe("App refresh", () => {
 
   it("shows the banner when an un-quarantine fails", async () => {
     stubFailingQuarantinePost(true);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Un-quarantine" }));
@@ -672,7 +691,7 @@ describe("App refresh", () => {
 
   it("closes the quarantine dialog and shows the banner when the POST fails", async () => {
     stubFailingQuarantinePost(false);
-    render(<App />);
+    renderApp();
     expect(await screen.findByText("login")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Quarantine" }));
@@ -692,7 +711,7 @@ describe("App refresh", () => {
     // reach the caller — a clear is a write like any other.
     stubFailingQuarantinePost(true);
     vi.useFakeTimers();
-    render(<App />);
+    renderApp();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });

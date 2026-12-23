@@ -91,6 +91,7 @@ function renderDrawer(
   onClose = vi.fn(),
   onQ = vi.fn(),
   onAck = vi.fn(),
+  canWrite = true,
 ) {
   const onOpenJob = vi.fn();
   const onOpenCiRun = vi.fn();
@@ -103,12 +104,29 @@ function renderDrawer(
       onToggleAcknowledge={onAck}
       onOpenJob={onOpenJob}
       onOpenCiRun={onOpenCiRun}
+      canWrite={canWrite}
     />,
   );
   return { onClose, onQ, onAck, onOpenJob, onOpenCiRun };
 }
 
 describe("TestDrawer", () => {
+  it("hides the decision buttons when canWrite is omitted", () => {
+    render(
+      <TestDrawer
+        testId={7}
+        history={history}
+        onClose={() => {}}
+        onToggleQuarantine={() => {}}
+        onToggleAcknowledge={() => {}}
+        onOpenJob={() => {}}
+        onOpenCiRun={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Quarantine/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Acknowledge/ })).toBeNull();
+  });
+
   it("marks retries in the execution table", () => {
     renderDrawer();
     expect(screen.getByText(/failed · retry 1/)).toBeInTheDocument();

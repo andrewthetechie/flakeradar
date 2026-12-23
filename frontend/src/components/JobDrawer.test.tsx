@@ -83,7 +83,7 @@ const history: JobHistory = {
   ],
 };
 
-function renderDrawer(overrides: Partial<JobHistory> = {}, onClose = vi.fn()) {
+function renderDrawer(overrides: Partial<JobHistory> = {}, onClose = vi.fn(), canWrite = true) {
   const onOpenTest = vi.fn();
   const onOpenJob = vi.fn();
   const onOpenCiRun = vi.fn();
@@ -97,12 +97,28 @@ function renderDrawer(overrides: Partial<JobHistory> = {}, onClose = vi.fn()) {
       onOpenJob={onOpenJob}
       onOpenCiRun={onOpenCiRun}
       onAcknowledge={onAcknowledge}
+      canWrite={canWrite}
     />,
   );
   return { onClose, onOpenTest, onOpenJob, onOpenCiRun, onAcknowledge };
 }
 
 describe("JobDrawer", () => {
+  it("hides Acknowledge when canWrite is omitted", () => {
+    render(
+      <JobDrawer
+        jobId={3}
+        history={history}
+        onClose={() => {}}
+        onOpenTest={() => {}}
+        onOpenJob={() => {}}
+        onOpenCiRun={() => {}}
+        onAcknowledge={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Acknowledge/ })).toBeNull();
+  });
+
   it("shows header, summary counts and outcome rows", () => {
     renderDrawer();
     expect(screen.getByRole("dialog", { name: "Job detail" })).toBeInTheDocument();
