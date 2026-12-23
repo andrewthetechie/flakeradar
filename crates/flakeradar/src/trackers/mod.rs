@@ -5,6 +5,7 @@
 pub mod bodies;
 pub mod credential;
 pub mod filing;
+pub mod forgejo;
 pub mod github;
 pub mod hook;
 pub mod http;
@@ -19,6 +20,7 @@ pub use bodies::{
     test_issue_body,
 };
 pub use filing::REOPEN_COMMENT;
+pub use forgejo::ForgejoTracker;
 pub use github::{API_BASE, API_VERSION, Answer, Api, GithubTracker, Success, TransportError};
 pub use notes::note_fixed_for_clients;
 pub use policy::{Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action};
