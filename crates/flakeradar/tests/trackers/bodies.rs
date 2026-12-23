@@ -34,6 +34,20 @@ fn github_forge() -> RepoSourceForge {
     }
 }
 
+fn context<'a>(
+    repo: &'a str,
+    project: &'a str,
+    root: &'a str,
+    forge: Option<&'a RepoSourceForge>,
+) -> github::TestIssueContext<'a> {
+    github::TestIssueContext {
+        repo,
+        project,
+        root,
+        source_forge: forge,
+    }
+}
+
 #[tokio::test]
 async fn a_field_the_body_prices_differently_is_still_the_written_sentence() {
     // The run hint falls back when no file was reported, and a Test with no line
@@ -61,10 +75,7 @@ async fn a_field_the_body_prices_differently_is_still_the_written_sentence() {
     let body = github::test_issue_body(
         &test,
         &recent,
-        "acme/app",
-        "backend",
-        "",
-        Some(&github_forge()),
+        context("acme/app", "backend", "", Some(&github_forge())),
         &settings,
         BODY_MAX,
     );
@@ -122,10 +133,7 @@ fn the_last_failing_commit_has_no_branch_clause_when_no_branch_was_reported() {
     let body = github::test_issue_body(
         &test,
         &recent,
-        "acme/app",
-        "backend",
-        "",
-        Some(&github_forge()),
+        context("acme/app", "backend", "", Some(&github_forge())),
         &gh_settings(&[]),
         BODY_MAX,
     );
@@ -184,10 +192,7 @@ fn the_filed_body_matches_the_recorded_bytes() {
     let body = github::test_issue_body(
         &test,
         &recent,
-        "acme/app",
-        "backend",
-        "backend",
-        Some(&github_forge()),
+        context("acme/app", "backend", "backend", Some(&github_forge())),
         &gh_settings(&[]),
         BODY_MAX,
     );
@@ -217,7 +222,13 @@ fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
     }];
     let settings = gh_settings(&[]);
     let body_for = |repo: &str, forge: Option<&RepoSourceForge>| {
-        github::test_issue_body(&test, &recent, repo, "unit", "", forge, &settings, BODY_MAX)
+        github::test_issue_body(
+            &test,
+            &recent,
+            context(repo, "unit", "", forge),
+            &settings,
+            BODY_MAX,
+        )
     };
     let github = body_for("acme/app", Some(&github_forge()));
     assert!(
@@ -278,10 +289,7 @@ fn both_bodies_name_the_executions_the_filing_reads() {
     let test_body = github::test_issue_body(
         &test,
         &[],
-        "acme/app",
-        "backend",
-        "",
-        Some(&github_forge()),
+        context("acme/app", "backend", "", Some(&github_forge())),
         &gh_settings(&[]),
         BODY_MAX,
     );
@@ -812,10 +820,7 @@ fn a_body_uses_the_trackers_character_limit() {
     let body = github::test_issue_body(
         &test,
         &[],
-        "acme/app",
-        "backend",
-        "backend",
-        Some(&github_forge()),
+        context("acme/app", "backend", "backend", Some(&github_forge())),
         &gh_settings(&[]),
         120,
     );
