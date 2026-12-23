@@ -179,6 +179,21 @@ pub(super) async fn mount_issue_moved_unreadable(
     .await;
 }
 
+pub(super) async fn mount_issue_cross_origin_redirect(
+    server: &MockServer,
+    destination: &str,
+    issue_id: &str,
+) {
+    mount(
+        server,
+        "GET",
+        &format!("{}/issues/{issue_id}", project_path(destination)),
+        ResponseTemplate::new(302)
+            .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
+    )
+    .await;
+}
+
 pub(super) async fn mount_issue_missing(server: &MockServer, destination: &str, issue_id: &str) {
     mount(
         server,

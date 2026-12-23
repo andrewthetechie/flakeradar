@@ -231,6 +231,10 @@ impl Stub {
                 github::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
                     .await;
             }
+            Kind::GitLab => {
+                gitlab::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
+                    .await;
+            }
             Kind::Forgejo => {
                 forgejo::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
                     .await;
@@ -938,7 +942,7 @@ async fn a_cross_origin_issue_redirect_keeps_the_link_and_reports_an_error_for_e
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -947,7 +951,7 @@ async fn a_cross_origin_issue_redirect_keeps_the_link_and_reports_an_error_for_e
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: &seed_key(kind, "12"),
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
