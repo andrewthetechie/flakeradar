@@ -1,5 +1,7 @@
 # Authentik
 
+Read [Before you start](index.md#before-you-start) first.
+
 This guide follows the current Authentik documentation. Authentik was not tested
 against a live instance. Confirm the issuer and claims in your own provider.
 The [shared setup](index.md) covers the settings and Group mapping.

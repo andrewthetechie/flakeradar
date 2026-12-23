@@ -110,7 +110,7 @@ A session expires after 7 days without use or 30 days in total. The server updat
 
 A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate cookie binds the request to the browser. On HTTP the cookie is `flakeradar_oidc` with `Path=/api/auth/oidc`. On HTTPS it is `__Host-flakeradar_oidc` with `Path=/` and `Secure`. The cookie is `HttpOnly` and `SameSite=Lax`. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
 
-FlakeRadar caches provider metadata and public keys for 1 hour. A failed refresh serves the cached copy for up to 24 hours and logs `oidc.provider.refresh_failed`. FlakeRadar tries the provider again after 60 seconds while the cached copy serves, or after 5 seconds when no cached copy can serve.
+FlakeRadar caches provider metadata and public keys for 1 hour. A failed refresh serves the cached copy for up to 24 hours and logs `oidc.provider.refresh_failed`. FlakeRadar tries the provider again after 60 seconds while the cached copy serves, or after 5 seconds when no cached copy can serve. A key that the provider withdrew can stay trusted for 1 hour, or up to 24 hours while FlakeRadar cannot reach the provider. A restart drops the cache.
 
 After a provider login, FlakeRadar returns to the same-install page named by `next`. A value that names another origin, holds a backslash or control character, or is longer than 2,048 bytes answers `/`. So does a value that becomes `//host` after dot segments. The web UI applies the same rule.
 

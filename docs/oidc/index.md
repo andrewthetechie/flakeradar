@@ -95,10 +95,12 @@ entry.
 
 A single-use link lasts 7 days and works once. A link names the User in its
 preview without using the link. The link is used only when a provider login
-succeeds. A link for a local User converts that User to a Federated User and
-keeps the same User id. It removes the password and 2FA, and ends earlier
-sessions and MCP connections. Setting a password for a Federated User converts
-them back to a Local User and removes the provider identity.
+succeeds. Whoever completes the provider login with it becomes that User. Send
+it only to that person and cancel it when in doubt. A link for a local User
+converts that User to a Federated User and keeps the same User id. It removes
+the password and 2FA, and ends earlier sessions and MCP connections. Setting a
+password for a Federated User converts them back to a Local User and removes the
+provider identity.
 
 Logout ends only the FlakeRadar session. The provider session can stay open, so
 the logout page says to end it at the provider on a shared computer. Disabling a

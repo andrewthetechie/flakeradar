@@ -1,5 +1,7 @@
 # Google
 
+Read [Before you start](index.md#before-you-start) first.
+
 This guide follows the current Google OpenID Connect documentation. Google was
 not tested against a live instance. Google does not send a `groups` claim, so
 FlakeRadar cannot create Users from Google groups.

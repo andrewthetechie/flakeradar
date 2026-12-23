@@ -1,5 +1,7 @@
 # Microsoft Entra ID
 
+Read [Before you start](index.md#before-you-start) first.
+
 This guide follows the current Microsoft identity platform documentation.
 Microsoft Entra ID was not tested against a live instance. Use the issuer of
 one tenant, not the shared multi-tenant issuer.
@@ -45,8 +47,12 @@ metadata issuer exactly. The `profile` scope returns the default username claim
    `groupMembershipClaims`: `"SecurityGroup"`, `"ApplicationGroup"`, `"All"`, or
    another valid value.
 4. Group values in the `groups` claim are Microsoft Entra group object IDs by
-   default. Map those object IDs on `/admin/group-mappings`, or configure the
-   optional claim name format in the manifest if you need group names.
+   default. Map those object IDs on `/admin/group-mappings`, unless you know the
+   group names are unique and only administrators set them. Microsoft recommends
+   the object ID because it is immutable and unique. A group name is not unique.
+   To emit names instead, configure the optional claim format in the manifest,
+   for example `cloud_displayname` for cloud-only groups, which works only when
+   `groupMembershipClaims` is `ApplicationGroup`.
 5. The `groups` claim goes in the ID token. The Microsoft `UserInfo` endpoint
    returns standard profile claims and does not return groups, so do not rely on
    `UserInfo` for the mapping.

@@ -1,5 +1,7 @@
 # Keycloak
 
+Read [Before you start](index.md#before-you-start) first.
+
 This guide was checked against the Keycloak container in the Playwright `e2e`
 suite: Keycloak 26.4.7, image
 `quay.io/keycloak/keycloak:26.4@sha256:9409c59bdfb65dbffa20b11e6f18b8abb9281d480c7ca402f51ed3d5977e6007`.

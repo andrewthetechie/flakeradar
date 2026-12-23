@@ -1,5 +1,7 @@
 # Okta
 
+Read [Before you start](index.md#before-you-start) first.
+
 This guide follows the current Okta developer documentation. Okta was not tested
 against a live instance. For OpenID Connect single sign-on, Okta recommends its
 org authorization server. Custom authorization servers also work if you need
