@@ -22,6 +22,7 @@ docker compose logs --since 24h flakeradar | grep -E 'Tracker|tracker\.'
 | `Tracker batch finished` with `linked=0 skipped_repos=0 stopped=None` | No test or job passed the [filing gate](../github-issues.md#filing-gate). | Check the minimums below. |
 | `Tracker issue creation skipped for this Repo`, `status=401` | The credential is wrong or expired. GitLab access tokens expire by default. | Enter a new credential on the Trackers page. |
 | The same text, `status=403`, `404` or `410` | The credential lacks issue permission for the Destination, the Destination path is wrong, or issues are off there. | Correct the credential or the Destination. |
+| The same text, `status=405` | The Destination was renamed or transferred. | Update the Repo's Destination or the Tracker's default Destination. |
 | `Tracker unreachable, skipping issue filing` | The server cannot connect to the Tracker address. | Check the address and outbound HTTPS. |
 | `Tracker rate limit; stopping the filing batch` | The Tracker limits the credential. GitLab sends `Retry-After`. | Wait. A later report starts filing again. |
 | `Tracker issue creation failed` | The Tracker refused the issue. The line has the status and the answer. | Read the answer. |
