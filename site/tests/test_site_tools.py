@@ -181,6 +181,15 @@ class RepoLinksTests(unittest.TestCase):
     """The GitHub link builder resolves targets against the checkout."""
 
     def setUp(self):
+        # The link ref comes from the environment; these tests pin the local
+        # default, so no SITE_SOURCE_REF or GITHUB_SHA may leak in (GitHub
+        # Actions sets the latter on every run).
+        self._saved = {
+            name: os.environ.get(name)
+            for name in ["SITE_SOURCE_REF", "GITHUB_SHA"]
+        }
+        os.environ.pop("SITE_SOURCE_REF", None)
+        os.environ.pop("GITHUB_SHA", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self.tmp.name)
         (self.repo / "docs").mkdir()
@@ -190,6 +199,11 @@ class RepoLinksTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
     def test_existing_target_gets_a_blob_url(self):
         url = repo_links.github_link(
