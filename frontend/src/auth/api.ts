@@ -230,7 +230,7 @@ export async function previewLink(token: string): Promise<LinkPreviewOutcome> {
     return { kind: "rate_limited", retryAfterSeconds: retryAfterSeconds(resp) };
   }
   const parsed = await parseBody(resp);
-  return { kind: "invalid", detail: parsed?.detail ?? `/api/auth/link -> ${resp.status}` };
+  return { kind: "invalid", detail: detailOf("/api/auth/link", resp.status, parsed) };
 }
 
 /** What POST /api/auth/oidc/start answers. */
@@ -263,7 +263,7 @@ export async function startProviderLogin(
   return {
     kind: "failed",
     status: resp.status,
-    detail: parsed?.detail ?? `/api/auth/oidc/start -> ${resp.status}`,
+    detail: detailOf("/api/auth/oidc/start", resp.status, parsed),
   };
 }
 
