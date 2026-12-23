@@ -720,7 +720,7 @@ jobs:
 
       - name: Shellcheck the shell scripts
         run: |
-          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh
+          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh
           shellcheck actions/report/report.sh actions/summary/summary.sh
           shellcheck samples/quarantine/nextest/quarantine-filter.sh samples/quarantine/go/quarantine-skip.sh
 

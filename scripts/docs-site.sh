@@ -17,7 +17,6 @@ cd "$repo_root"
 
 OUT=target/site
 GEN=target/site-gen
-STATIC=target/site-static
 
 build() {
   echo "== generating reference pages and assets =="
@@ -26,7 +25,7 @@ build() {
   echo "== building rustdoc =="
   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
   rm -rf "$OUT/rustdoc"
-  cp -r target/doc "$OUT/rustdoc"
+  cp -R target/doc "$OUT/rustdoc"
   cp "$GEN/rustdoc-index.html" "$OUT/rustdoc/index.html"
 
   echo "== building the site =="

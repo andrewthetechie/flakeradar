@@ -33,12 +33,16 @@ version = _RELEASE
 extensions = [
     "myst_parser",
     "sphinx_copybutton",
-    "sphinxcontrib.mermaid",
     "notfound.extension",
     # Our own: sends links that leave the site (ADRs, samples, source files)
     # to GitHub, and fails the build on a link target that does not exist.
     "repo_links",
 ]
+
+# No ```mermaid fence exists in the docs today, so no Mermaid extension is
+# loaded: sphinxcontrib-mermaid pulls its runtime from jsDelivr, which the
+# site must not request. When the first diagram lands, add the extension
+# back with `mermaid_use_local` pointing at a vendored copy.
 
 html_theme = "furo"
 

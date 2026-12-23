@@ -954,6 +954,7 @@ fn publish_scan_files() -> Vec<(String, String)> {
                         | "dist"
                         | "test-results"
                         | "playwright-report"
+                        | ".venv"
                 ) {
                     continue;
                 }

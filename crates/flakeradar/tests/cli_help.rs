@@ -52,18 +52,15 @@ fn all_help() -> String {
         .find_subcommand("admin")
         .unwrap_or_else(|| panic!("the CLI has no admin subcommand"))
         .clone();
-    text.push_str(&format!(
-        "\nflakeradar admin --help\n\n{}",
-        rendered(admin.clone())
-    ));
+    text.push_str("\nflakeradar admin --help\n\n");
+    text.push_str(&rendered(admin.clone()));
     for name in ["create", "reset-password"] {
         let action = admin
             .find_subcommand_mut(name)
             .unwrap_or_else(|| panic!("the CLI has no admin {name} action"));
-        text.push_str(&format!(
-            "\nflakeradar admin {name} --help\n\n{}",
-            rendered(action.clone())
-        ));
+        let heading = format!("\nflakeradar admin {name} --help\n\n");
+        text.push_str(&heading);
+        text.push_str(&rendered(action.clone()));
     }
     text
 }
