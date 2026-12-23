@@ -368,8 +368,16 @@ pub(crate) async fn callback(
             let session_cookie = cookie(&state, &secret, max_age);
             Ok(refused_login(&state, &claimed.return_to, &session_cookie))
         }
-        SignInOutcome::Refused(refusal) => Ok(login_error(&state, refusal_code(refusal))),
-        SignInOutcome::Busy => Ok(login_error(&state, "provider_busy")),
+        other => Ok(login_error(&state, outcome_error_code(&other))),
+    }
+}
+
+/// The `provider_error` code a non-successful provider login redirects with.
+fn outcome_error_code(outcome: &SignInOutcome) -> &'static str {
+    match outcome {
+        SignInOutcome::SignedIn { .. } => "",
+        SignInOutcome::Refused(refusal) => refusal_code(*refusal),
+        SignInOutcome::Busy => "provider_busy",
     }
 }
 
@@ -420,6 +428,34 @@ mod tests {
     use super::{append_cookie, safe_return_target};
 
     const ORIGIN: &str = "http://localhost:8000";
+
+    #[test]
+    fn outcome_codes_name_every_refusal_and_the_busy_wait() {
+        use super::outcome_error_code;
+        use flakeradar_db::federated::{SignInOutcome, SignInRefusal};
+        for (refusal, code) in [
+            (SignInRefusal::Disabled, "disabled"),
+            (SignInRefusal::LinkUnknown, "link_unknown"),
+            (SignInRefusal::LinkExpired, "link_expired"),
+            (SignInRefusal::LinkUsed, "link_used"),
+            (SignInRefusal::IdentityInUse, "identity_in_use"),
+            (SignInRefusal::UnknownIdentity, "unknown_identity"),
+            (SignInRefusal::LastLocalAdmin, "last_local_admin"),
+            (SignInRefusal::UnknownGroups, "unknown_groups"),
+            (SignInRefusal::NoGroupMatch, "no_group_match"),
+            (SignInRefusal::UsernameMissing, "username_missing"),
+        ] {
+            assert_eq!(outcome_error_code(&SignInOutcome::Refused(refusal)), code);
+        }
+        assert_eq!(outcome_error_code(&SignInOutcome::Busy), "provider_busy");
+        assert_eq!(
+            outcome_error_code(&SignInOutcome::SignedIn {
+                user_id: 1,
+                secret: String::new(),
+            }),
+            ""
+        );
+    }
 
     #[test]
     fn a_cookie_value_with_a_control_character_is_not_attached() {
