@@ -17,7 +17,9 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use flakeradar_core::account::{AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut};
+use flakeradar_core::account::{
+    AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut, ProviderLoginOut,
+};
 use flakeradar_core::auth::{
     AccessLevel, AuditOutcome, Caller, CallerKind, PASSWORD_MAX_BYTES, Scope,
 };
@@ -261,7 +263,7 @@ pub(crate) fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
 
 /// The signed-in answer with its session cookie.
 async fn signed_in(state: &AppState, user_id: i64, secret: &str) -> RouteResult<Response> {
-    let Some(user) = auth::get_user(state.pool(), user_id).await? else {
+    let Some(user) = auth::get_user(state.pool(), user_id, state.clock().now()).await? else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, BAD_TICKET).into());
     };
     let max_age = SESSION_TOTAL_DAYS * 24 * 60 * 60;
@@ -354,11 +356,19 @@ pub(crate) async fn auth_state(
         }
         _ => None,
     };
+    let provider = state
+        .settings()
+        .oidc
+        .as_ref()
+        .map(|oidc| ProviderLoginOut {
+            button_label: oidc.button_label.clone(),
+        });
     Ok(Json(AuthStateOut {
         setup_required: login::setup_required(state.pool()).await?,
         user: session.map(|session| MeOut::from(session.user)),
         totp_available: keys.current.is_some(),
         captcha_available: is_https(state.settings()),
+        provider,
         warnings,
     }))
 }

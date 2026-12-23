@@ -16,6 +16,7 @@ use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
     PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
+use flakeradar_core::federated::LoginMethod;
 use rand::Rng as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -441,8 +442,38 @@ async fn replace_repos(
     Ok(())
 }
 
+/// Reads the stored provider groups JSON, where SQL NULL means unknown.
+fn groups_from_json(value: Option<serde_json::Value>) -> Result<Option<Vec<String>>, AuthError> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => {
+            let mut groups = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(AuthError::Database(DbError::UnusableStoredValue {
+                        column: "groups",
+                        what: "a JSON array of strings",
+                        detail: format!("got {item}"),
+                    }));
+                };
+                groups.push(text.to_owned());
+            }
+            Ok(Some(groups))
+        }
+        Some(other) => Err(AuthError::Database(DbError::UnusableStoredValue {
+            column: "groups",
+            what: "a JSON array of strings",
+            detail: format!("got {other}"),
+        })),
+    }
+}
+
 /// Builds a User response from its row and Repo list.
-fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, AuthError> {
+fn user_out(
+    row: &sea_orm::QueryResult,
+    repos: Vec<String>,
+    now: DateTimeWithTimeZone,
+) -> Result<UserOut, AuthError> {
     let access_text: String = get(row, "access_level")?;
     let access = AccessLevel::from_wire(&access_text).ok_or_else(|| {
         AuthError::Database(DbError::UnusableStoredValue {
@@ -452,6 +483,9 @@ fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, A
         })
     })?;
     let all_repos: bool = get(row, "all_repos")?;
+    let password_hash: Option<String> = get(row, "password_hash")?;
+    let stored_groups: Option<serde_json::Value> = get(row, "provider_groups")?;
+    let link_expires_at: Option<DateTimeWithTimeZone> = get(row, "link_expires_at")?;
     Ok(UserOut {
         id: get(row, "id")?,
         username: get(row, "username")?,
@@ -470,28 +504,47 @@ fn user_out(row: &sea_orm::QueryResult, repos: Vec<String>) -> Result<UserOut, A
         created_at: timestamp(row, "created_at")?,
         created_by_name: get(row, "created_by_name")?,
         last_login_at: optional_timestamp(row, "last_login_at")?,
+        login_method: if password_hash.is_some() {
+            LoginMethod::Local
+        } else {
+            LoginMethod::Federated
+        },
+        last_provider_login_at: optional_timestamp(row, "last_provider_login_at")?,
+        provider_groups: groups_from_json(stored_groups)?,
+        link_expires_at: link_expires_at
+            .filter(|at| *at > now)
+            .map(|at| at.with_timezone(&Utc)),
     })
 }
 
 /// The User table columns one read selects.
 const USER_COLUMNS: &str = "id, username, password_hash, must_change_password, \
     access_level, all_repos, disabled_at, created_at, created_by_name, last_login_at, \
+    last_provider_login_at, \
+    (SELECT i.groups FROM user_identities i WHERE i.user_id = users.id) AS provider_groups, \
+    (SELECT l.expires_at FROM user_login_links l \
+      WHERE l.user_id = users.id AND l.used_at IS NULL ORDER BY l.id DESC LIMIT 1) AS link_expires_at, \
     EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL) AS totp_enabled";
 
 /// Loads one User by id inside `db`.
-async fn load_user(db: &impl ConnectionTrait, user_id: i64) -> Result<Option<UserOut>, AuthError> {
+async fn load_user(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTimeWithTimeZone,
+) -> Result<Option<UserOut>, AuthError> {
     let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1");
     let Some(row) = one(db, sql, vec![Value::from(user_id)]).await? else {
         return Ok(None);
     };
     let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
-    Ok(Some(user_out(&row, repos)?))
+    Ok(Some(user_out(&row, repos, now)?))
 }
 
 /// Loads one User by username key inside `db`.
 async fn load_user_by_key(
     db: &impl ConnectionTrait,
     key: &str,
+    now: DateTimeWithTimeZone,
 ) -> Result<Option<UserOut>, AuthError> {
     let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username_key = $1");
     let Some(row) = one(db, sql, vec![Value::from(key.to_owned())]).await? else {
@@ -499,7 +552,7 @@ async fn load_user_by_key(
     };
     let user_id: i64 = get(&row, "id")?;
     let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
-    Ok(Some(user_out(&row, repos)?))
+    Ok(Some(user_out(&row, repos, now)?))
 }
 
 /// Creates a User and audits `user.create` in the same transaction.
@@ -609,7 +662,7 @@ pub async fn create_user_hashed(
         },
     )
     .await?;
-    let out = load_user(&transaction, user_id)
+    let out = load_user(&transaction, user_id, now)
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
@@ -702,7 +755,7 @@ pub async fn create_federated_user(
         },
     )
     .await?;
-    let out = load_user(&transaction, user_id)
+    let out = load_user(&transaction, user_id, now)
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
@@ -734,6 +787,7 @@ pub async fn list_users(
     db: &impl ConnectionTrait,
     limit: i64,
     offset: i64,
+    now: DateTimeWithTimeZone,
 ) -> Result<(Vec<UserOut>, i64), AuthError> {
     let total: i64 = match one(
         db,
@@ -750,7 +804,7 @@ pub async fn list_users(
     for row in rows(db, sql, vec![Value::from(limit), Value::from(offset)]).await? {
         let user_id: i64 = get(&row, "id")?;
         let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
-        users.push(user_out(&row, repos)?);
+        users.push(user_out(&row, repos, now)?);
     }
     Ok((users, total))
 }
@@ -763,8 +817,9 @@ pub async fn list_users(
 pub async fn get_user(
     db: &impl ConnectionTrait,
     user_id: i64,
+    now: DateTimeWithTimeZone,
 ) -> Result<Option<UserOut>, AuthError> {
-    load_user(db, user_id).await
+    load_user(db, user_id, now).await
 }
 
 /// Reads one User by username, ignoring case.
@@ -775,8 +830,9 @@ pub async fn get_user(
 pub async fn find_user_by_username(
     db: &impl ConnectionTrait,
     username: &str,
+    now: DateTimeWithTimeZone,
 ) -> Result<Option<UserOut>, AuthError> {
-    load_user_by_key(db, &username_key(username)).await
+    load_user_by_key(db, &username_key(username), now).await
 }
 
 /// Whether any active local admin exists (password set and not disabled).
@@ -858,7 +914,7 @@ pub async fn update_user(
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
     let active_admins = lock_active_admins(&transaction).await?;
-    let Some(current) = load_user(&transaction, user_id).await? else {
+    let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
@@ -932,7 +988,7 @@ pub async fn update_user(
         },
     )
     .await?;
-    let out = load_user(&transaction, user_id)
+    let out = load_user(&transaction, user_id, now)
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
@@ -954,7 +1010,7 @@ pub async fn disable_user(
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
     let active_admins = lock_active_admins(&transaction).await?;
-    let Some(current) = load_user(&transaction, user_id).await? else {
+    let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
@@ -991,7 +1047,7 @@ pub async fn disable_user(
         )
         .await?;
     }
-    let out = load_user(&transaction, user_id)
+    let out = load_user(&transaction, user_id, now)
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
@@ -1011,7 +1067,7 @@ pub async fn enable_user(
     now: DateTimeWithTimeZone,
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
-    let Some(current) = load_user(&transaction, user_id).await? else {
+    let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
@@ -1038,7 +1094,7 @@ pub async fn enable_user(
         )
         .await?;
     }
-    let out = load_user(&transaction, user_id)
+    let out = load_user(&transaction, user_id, now)
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
@@ -1060,7 +1116,7 @@ pub async fn delete_user(
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
     let active_admins = lock_active_admins(&transaction).await?;
-    let Some(current) = load_user(&transaction, user_id).await? else {
+    let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
@@ -1140,7 +1196,7 @@ pub async fn set_password_hash(
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     let federated = get::<Option<String>>(&locked, "password_hash")?.is_none();
-    let current = load_user(&transaction, user_id)
+    let current = load_user(&transaction, user_id, now)
         .await?
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     if federated {
@@ -1261,6 +1317,7 @@ pub async fn verify_login(
     db: &impl ConnectionTrait,
     username: &str,
     password: &str,
+    now: DateTimeWithTimeZone,
 ) -> Result<Option<UserOut>, AuthError> {
     let key = username_key(username);
     let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username_key = $1");
@@ -1290,7 +1347,7 @@ pub async fn verify_login(
     }
     let user_id: i64 = get(&row, "id")?;
     let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
-    Ok(Some(user_out(&row, repos)?))
+    Ok(Some(user_out(&row, repos, now)?))
 }
 
 /// The Scope of a User response.
@@ -1400,7 +1457,7 @@ pub async fn resolve_session(
     let session_id: i64 = get(&row, "session_id")?;
     let stored_repos: serde_json::Value = get(&row, "repos")?;
     let repos = repos_from_json(&stored_repos);
-    let user = user_out(&row, repos)?;
+    let user = user_out(&row, repos, now)?;
     let last_seen: DateTimeWithTimeZone = get(&row, "session_last_seen_at")?;
     if last_seen <= now - Duration::minutes(1) {
         let _ = db
@@ -1424,6 +1481,10 @@ pub async fn resolve_session(
 /// The User columns with the `u.` alias for joins.
 const USER_COLUMNS_NEW: &str = "u.id, u.username, u.password_hash, u.must_change_password, \
     u.access_level, u.all_repos, u.disabled_at, u.created_at, u.created_by_name, u.last_login_at, \
+    u.last_provider_login_at, \
+    (SELECT i.groups FROM user_identities i WHERE i.user_id = u.id) AS provider_groups, \
+    (SELECT l.expires_at FROM user_login_links l \
+      WHERE l.user_id = u.id AND l.used_at IS NULL ORDER BY l.id DESC LIMIT 1) AS link_expires_at, \
     EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL) AS totp_enabled";
 
 /// A token row's columns.
@@ -2030,6 +2091,10 @@ mod tests {
             created_at: chrono::Utc::now(),
             created_by_name: String::new(),
             last_login_at: None,
+            login_method: flakeradar_core::federated::LoginMethod::Local,
+            last_provider_login_at: None,
+            provider_groups: None,
+            link_expires_at: None,
         };
         assert!(user_scope(&user).expect("admin scope").is_all());
     }

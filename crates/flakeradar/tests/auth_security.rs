@@ -519,7 +519,7 @@ async fn concurrent_admin_demotions_leave_one_active_admin() {
         .count();
     assert_eq!(successes, 1, "left={left:?} right={right:?}");
     assert_eq!(conflicts, 1, "left={left:?} right={right:?}");
-    let (users, _) = db_auth::list_users(db.connection(), 10, 0)
+    let (users, _) = db_auth::list_users(db.connection(), 10, 0, instant())
         .await
         .expect("users");
     let active_admins = users

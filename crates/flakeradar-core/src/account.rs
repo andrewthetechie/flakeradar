@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::auth::{AccessLevel, UserOut};
+use crate::federated::LoginMethod;
 
 /// The signed-in User.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -27,6 +28,8 @@ pub struct MeOut {
     pub must_change_password: bool,
     /// Whether signing in needs a second step.
     pub totp_enabled: bool,
+    /// How the User signs in.
+    pub login_method: LoginMethod,
 }
 
 impl From<UserOut> for MeOut {
@@ -39,6 +42,7 @@ impl From<UserOut> for MeOut {
             repos: user.repos,
             must_change_password: user.must_change_password,
             totp_enabled: user.totp_enabled,
+            login_method: user.login_method,
         }
     }
 }
@@ -52,6 +56,13 @@ pub struct AuthWarningOut {
     pub affected: u64,
 }
 
+/// The provider login button, when an identity provider is configured.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProviderLoginOut {
+    /// The label of the provider login button.
+    pub button_label: String,
+}
+
 /// What the web UI asks first.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AuthStateOut {
@@ -63,6 +74,8 @@ pub struct AuthStateOut {
     pub totp_available: bool,
     /// Whether this instance can ask for a captcha.
     pub captcha_available: bool,
+    /// The provider login button, or null when provider login is off.
+    pub provider: Option<ProviderLoginOut>,
     /// Problems, sent to admins only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<AuthWarningOut>>,
@@ -117,6 +130,26 @@ impl fmt::Debug for OidcStartBody {
 pub struct OidcStartOut {
     /// The provider authorization URL.
     pub authorize_url: String,
+}
+
+/// A single-use link an admin created for a User.
+///
+/// The URL holds the link secret, so `Debug` redacts it.
+#[derive(Clone, Serialize, ToSchema)]
+pub struct UserLinkOut {
+    /// The login URL that carries the link secret.
+    pub url: String,
+    /// When the link expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for UserLinkOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserLinkOut")
+            .field("url", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// What a sign-in step answers.

@@ -281,7 +281,7 @@ async fn database_auth_reports_missing_rows() {
         assert!(matches!(result, Err(AuthError::NotFound(_))), "{result:?}");
     }
     assert!(
-        db_auth::get_user(db.connection(), 9999)
+        db_auth::get_user(db.connection(), 9999, instant())
             .await
             .expect("query")
             .is_none()
@@ -471,19 +471,19 @@ async fn database_auth_verifies_login_and_changes_passwords() {
     let user = seed_alice(&db).await;
     // Login verification and password change helpers.
     assert!(
-        db_auth::verify_login(db.connection(), "nobody", PASSWORD)
+        db_auth::verify_login(db.connection(), "nobody", PASSWORD, instant())
             .await
             .expect("query")
             .is_none()
     );
     assert!(
-        db_auth::verify_login(db.connection(), "alice", "wrong-password-1!")
+        db_auth::verify_login(db.connection(), "alice", "wrong-password-1!", instant())
             .await
             .expect("query")
             .is_none()
     );
     assert!(
-        db_auth::verify_login(db.connection(), "alice", PASSWORD)
+        db_auth::verify_login(db.connection(), "alice", PASSWORD, instant())
             .await
             .expect("query")
             .is_some()
@@ -492,7 +492,7 @@ async fn database_auth_verifies_login_and_changes_passwords() {
         .await
         .expect("change");
     assert!(
-        db_auth::verify_login(db.connection(), "alice", "another-pass-2!")
+        db_auth::verify_login(db.connection(), "alice", "another-pass-2!", instant())
             .await
             .expect("query")
             .is_some()
@@ -501,7 +501,7 @@ async fn database_auth_verifies_login_and_changes_passwords() {
         .await
         .expect("disable");
     assert!(
-        db_auth::verify_login(db.connection(), "alice", "another-pass-2!")
+        db_auth::verify_login(db.connection(), "alice", "another-pass-2!", instant())
             .await
             .expect("query")
             .is_none()
@@ -559,7 +559,7 @@ async fn database_auth_refuses_corrupt_stored_access_levels() {
             .expect("the fixture statement runs");
     }
     assert!(matches!(
-        db_auth::get_user(db.connection(), user.id).await,
+        db_auth::get_user(db.connection(), user.id, instant()).await,
         Err(AuthError::Database(_))
     ));
     assert!(matches!(
@@ -1136,7 +1136,7 @@ async fn auth_validation_and_admin_guard_edges_are_covered() {
             .expect_err("bad token name is refused");
     }
     assert!(
-        db_auth::find_user_by_username(db.connection(), "nobody")
+        db_auth::find_user_by_username(db.connection(), "nobody", instant())
             .await
             .expect("query")
             .is_none()
@@ -1171,7 +1171,7 @@ async fn auth_validation_and_admin_guard_edges_are_covered() {
         ))
         .await
         .expect("update");
-    let loaded = db_auth::get_user(db.connection(), users[0].id)
+    let loaded = db_auth::get_user(db.connection(), users[0].id, instant())
         .await
         .expect("query")
         .expect("user");

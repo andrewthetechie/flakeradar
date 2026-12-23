@@ -30,7 +30,8 @@ pub async fn list_users(
 ) -> RouteResult<Json<UserListOut>> {
     admin(&state, &auth, "user.update", None).await?;
     let (limit, offset) = page.bounds();
-    let (mut items, total) = auth::list_users(state.pool(), limit, offset).await?;
+    let now = state.clock().now();
+    let (mut items, total) = auth::list_users(state.pool(), limit, offset, now).await?;
     for user in &mut items {
         mark_blocked(&state, user).await?;
     }
@@ -105,7 +106,7 @@ pub async fn get_user(
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<Json<UserOut>> {
     admin(&state, &auth, "user.update", Some(&path.id.to_string())).await?;
-    match auth::get_user(state.pool(), path.id).await? {
+    match auth::get_user(state.pool(), path.id, state.clock().now()).await? {
         Some(user) => marked(&state, user).await,
         None => Err(RouteError::NotFound("User not found".to_owned())),
     }
@@ -265,7 +266,10 @@ pub async fn reset_totp(
     ApiPath(path): ApiPath<AdminIdPath>,
 ) -> RouteResult<StatusCode> {
     admin(&state, &auth, "totp.disable", Some(&path.id.to_string())).await?;
-    if auth::get_user(state.pool(), path.id).await?.is_none() {
+    if auth::get_user(state.pool(), path.id, state.clock().now())
+        .await?
+        .is_none()
+    {
         return Err(RouteError::NotFound("User not found".to_owned()));
     }
     totp::reset(

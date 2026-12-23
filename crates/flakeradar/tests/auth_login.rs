@@ -1971,6 +1971,7 @@ async fn an_api_token_from_the_table_has_no_account() {
         repos: user.repos,
         must_change_password: false,
         totp_enabled: false,
+        login_method: flakeradar_core::federated::LoginMethod::Local,
     };
     let answer = format!("{:?}", LoginOut::Ok { user });
     assert!(answer.contains("ada"), "{answer}");
@@ -2156,7 +2157,8 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
         .post("/api/account/password", Some(&cookie), change)
         .await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
-    let direct = db_auth::verify_login(site.db.connection(), "ada", PASSWORD).await;
+    let direct =
+        db_auth::verify_login(site.db.connection(), "ada", PASSWORD, site.clock.now()).await;
     assert!(
         matches!(direct, Err(db_auth::AuthError::Hashing(_))),
         "{direct:?}"
@@ -2182,7 +2184,8 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
 
     // A hash that is unusable for itself stays a plain refusal.
     run("UPDATE users SET password_hash = replace(password_hash, 'v=19', 'v=18')").await;
-    let direct = db_auth::verify_login(site.db.connection(), "ada", PASSWORD).await;
+    let direct =
+        db_auth::verify_login(site.db.connection(), "ada", PASSWORD, site.clock.now()).await;
     assert!(matches!(direct, Ok(None)), "{direct:?}");
 }
 

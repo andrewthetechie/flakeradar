@@ -16,8 +16,8 @@ use axum::routing::get;
 use flakeradar_core::{
     account::{
         AuthStateOut, AuthWarningOut, LinkPreviewBody, LinkPreviewOut, LoginOut, LoginRefusedOut,
-        MeOut, OidcStartBody, OidcStartOut, RecoveryCodesOut, SessionListOut, SessionOut,
-        TotpStartOut,
+        MeOut, OidcStartBody, OidcStartOut, ProviderLoginOut, RecoveryCodesOut, SessionListOut,
+        SessionOut, TotpStartOut, UserLinkOut,
     },
     auth::{
         AccessLevel, ApiTokenCreatedOut, ApiTokenListOut, ApiTokenOut, ApiTokenSecretOut,
@@ -61,6 +61,7 @@ use flakeradar_core::{
     dto::TestOut,
     dto::TestPage,
     dto::ValidationIssue,
+    federated::LoginMethod,
     model::JobStatus,
     oauth::{
         AuthorizeClientOut, AuthorizeOut, DecisionOut, McpAccess, McpClientListOut, McpClientOut,
@@ -164,6 +165,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
     components(schemas(
         AuthStateOut,
         AuthWarningOut,
+        ProviderLoginOut,
         LoginOut,
         LoginRefusedOut,
         LinkPreviewBody,
@@ -171,6 +173,8 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         OidcStartBody,
         OidcStartOut,
         MeOut,
+        UserLinkOut,
+        LoginMethod,
         RecoveryCodesOut,
         SessionListOut,
         SessionOut,

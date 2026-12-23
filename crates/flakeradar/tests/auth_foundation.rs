@@ -1305,7 +1305,7 @@ async fn cli_admin_creates_and_resets_a_user() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let user = db_auth::find_user_by_username(db.connection(), "cliadmin")
+    let user = db_auth::find_user_by_username(db.connection(), "cliadmin", instant())
         .await
         .expect("the lookup runs")
         .expect("the User exists");
