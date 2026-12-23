@@ -48,10 +48,11 @@ Version 0.6 moves Issue links and remembered closes to Trackers and replaces the
 
 8. Set the label on that Tracker when the old label was not `flakeradar`.
 
-A 0.5.0 server is not refused by the migrated database, but every Test and Job
-read fails on the dropped columns. Do not start an older server after 0.6
-migrated the database. To roll back, stop 0.6, restore the backup, and start
-0.5.0.
+A 0.5.0 server does not start against a database that 0.6 migrated:
+`sea-orm-migration` stops with `Migration file of version '...' is missing`
+when the database has a newer migration than the server knows. Do not start an
+older server after 0.6 migrated the database. To roll back, stop 0.6, restore
+the backup, and start 0.5.0.
 
 Until you enter the token, links are kept, and nothing is filed or checked.
 
