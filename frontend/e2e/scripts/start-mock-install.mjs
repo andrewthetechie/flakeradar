@@ -51,6 +51,14 @@ if (!/^[0-9]+$/.test(PG_MAJOR)) {
   );
 }
 const PG_IMAGE = `postgres:${PG_MAJOR}-alpine`;
+// Pinned by digest so a tag change cannot move the provider under the test.
+const KEYCLOAK_IMAGE =
+  "quay.io/keycloak/keycloak:26.4@sha256:9409c59bdfb65dbffa20b11e6f18b8abb9281d480c7ca402f51ed3d5977e6007";
+const KEYCLOAK_CONTAINER = "fr432-keycloak";
+const KEYCLOAK_PORT = Number(process.env.E2E_KEYCLOAK_PORT ?? 18080);
+const KEYCLOAK_ADMIN_PASSWORD = "Keycloak-admin-1!";
+const KEYCLOAK_ISSUER = `http://localhost:${KEYCLOAK_PORT}/realms/flakeradar`;
+const KEYCLOAK_REALM = join(FRONTEND, "e2e", "fixtures", "keycloak-realm.json");
 const REPO = "demo/shop";
 /** Set when CI's test-postgres action provides Postgres instead of this script
  *  owning a container; the database it names must be empty. */
@@ -156,6 +164,53 @@ async function startPostgres() {
       ).stdout?.includes("accepting connections"),
     `${PG_IMAGE} to accept connections`,
   );
+}
+
+async function startKeycloak() {
+  try {
+    run("docker", ["rm", "-f", KEYCLOAK_CONTAINER]);
+  } catch {
+    // Nothing of ours to remove.
+  }
+  run("docker", [
+    "run",
+    "-d",
+    "--name",
+    KEYCLOAK_CONTAINER,
+    "--env",
+    "KC_BOOTSTRAP_ADMIN_USERNAME=admin",
+    "--env",
+    `KC_BOOTSTRAP_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD}`,
+    "--env",
+    "KC_HOSTNAME_STRICT=false",
+    "--publish",
+    `127.0.0.1:${KEYCLOAK_PORT}:8080`,
+    "--mount",
+    `type=bind,source=${KEYCLOAK_REALM},destination=/opt/keycloak/data/import/flakeradar-realm.json,readonly`,
+    KEYCLOAK_IMAGE,
+    "start-dev",
+    "--import-realm",
+    "--http-port=8080",
+  ]);
+  // 120 half-second checks: one minute for the realm import and first start.
+  await waitFor(
+    async () => {
+      const reply = await fetch(`${KEYCLOAK_ISSUER}/.well-known/openid-configuration`);
+      if (!reply.ok) return false;
+      const metadata = await reply.json();
+      return metadata.issuer === KEYCLOAK_ISSUER;
+    },
+    `${KEYCLOAK_IMAGE} to import the flakeradar realm`,
+    120,
+  );
+}
+
+function stopContainer(name) {
+  try {
+    run("docker", ["rm", "-f", name]);
+  } catch {
+    // Already gone.
+  }
 }
 
 /** The Postgres this install writes to. */
@@ -274,9 +329,19 @@ function clearUsers() {
 export default async function startMockInstall() {
   const bin = requireInstall();
   await startPostgres();
+  try {
+    await startKeycloak();
+  } catch (error) {
+    if (!DATABASE_URL) stopContainer(PG_CONTAINER);
+    stopContainer(KEYCLOAK_CONTAINER);
+    throw error;
+  }
   // What the specs' `flakeradar admin create` runs against.
   process.env.E2E_BIN = bin;
   process.env.E2E_CLI_DATABASE_URL = databaseUrl();
+  process.env.E2E_KEYCLOAK_PORT = String(KEYCLOAK_PORT);
+  process.env.E2E_KEYCLOAK_CONTAINER = KEYCLOAK_CONTAINER;
+  process.env.E2E_KEYCLOAK_ADMIN_PASSWORD = KEYCLOAK_ADMIN_PASSWORD;
 
   const core = spawn(bin, [], {
     cwd: ROOT,
@@ -287,6 +352,11 @@ export default async function startMockInstall() {
       FLAKERADAR_PORT: String(PORT),
       FLAKERADAR_PUBLIC_URL: PUBLIC_URL,
       FLAKERADAR_ENCRYPTION_KEY: ENCRYPTION_KEY,
+      FLAKERADAR_OIDC_ISSUER: KEYCLOAK_ISSUER,
+      FLAKERADAR_OIDC_CLIENT_ID: "flakeradar",
+      FLAKERADAR_OIDC_CLIENT_SECRET: "flakeradar-keycloak-secret",
+      FLAKERADAR_OIDC_BUTTON_LABEL: "Sign in with Keycloak",
+      FLAKERADAR_OIDC_SCOPES: "profile",
       // No GitHub token, so no issue filing; no Webhook URL, so no
       // Notifications — this install cannot reach the network.
       RUST_LOG: process.env.E2E_RUST_LOG ?? "warn",
@@ -303,12 +373,9 @@ export default async function startMockInstall() {
 
   const stop = async () => {
     if (core.exitCode === null && core.signalCode === null) core.kill("SIGTERM");
+    stopContainer(KEYCLOAK_CONTAINER);
     if (DATABASE_URL) return; // CI's service outlives this process either way.
-    try {
-      run("docker", ["rm", "-f", PG_CONTAINER]);
-    } catch {
-      // Already gone.
-    }
+    stopContainer(PG_CONTAINER);
   };
 
   try {
