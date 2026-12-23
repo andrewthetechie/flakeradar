@@ -122,6 +122,21 @@ impl std::fmt::Debug for NewUser {
     }
 }
 
+/// The fields of a new federated User an admin creates without a password.
+#[derive(Debug, Clone)]
+pub struct NewFederatedUser {
+    /// The username as typed.
+    pub username: String,
+    /// What the User may do.
+    pub access_level: AccessLevel,
+    /// Whether the Scope covers every Repo.
+    pub all_repos: bool,
+    /// The Repo names in the Scope when not every Repo.
+    pub repos: Vec<String>,
+    /// Who created the User.
+    pub created_by: String,
+}
+
 /// The fields of a new API token an admin creates.
 #[derive(Debug, Clone)]
 pub struct NewToken {
@@ -601,6 +616,99 @@ pub async fn create_user_hashed(
     Ok(out)
 }
 
+/// Creates a password-less federated User waiting for its first link.
+///
+/// Audits `user.create` in the same transaction.
+///
+/// # Errors
+///
+/// Returns [`AuthError::Invalid`] for a bad name, level or Repo,
+/// [`AuthError::Conflict`] for a duplicate username, and the database error.
+pub async fn create_federated_user(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    new: &NewFederatedUser,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<UserOut, AuthError> {
+    let username = validate_username(&new.username)?;
+    let key = username_key(&username);
+    let access = new.access_level;
+    let scope = requested_scope(new.all_repos, &new.repos, access.is_admin())?;
+    let repos = scope.repo_names();
+    let all_repos = scope.is_all();
+    let transaction = db.begin().await?;
+    let exists = one(
+        &transaction,
+        "SELECT 1 AS found FROM users WHERE username_key = $1".to_owned(),
+        vec![Value::from(key.clone())],
+    )
+    .await?;
+    if exists.is_some() {
+        transaction.rollback().await?;
+        return Err(AuthError::Conflict(format!(
+            "a User named '{username}' already exists"
+        )));
+    }
+    let inserted = transaction
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO users \
+             (username, username_key, password_hash, must_change_password, access_level, all_repos, created_at, created_by_name) \
+             VALUES ($1, $2, NULL, FALSE, $3, $4, $5, $6) RETURNING id",
+            vec![
+                Value::from(username.clone()),
+                Value::from(key),
+                Value::from(access.as_str().to_owned()),
+                Value::from(all_repos),
+                Value::from(now),
+                Value::from(new.created_by.clone()),
+            ],
+        ))
+        .await?
+        .ok_or_else(|| {
+            AuthError::Database(DbError::Database(sea_orm::DbErr::RecordNotFound(
+                "the created User answered no id".to_owned(),
+            )))
+        })?;
+    let user_id: i64 = get(&inserted, "id")?;
+    for repo in &repos {
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO user_repos (user_id, repo_name) VALUES ($1, $2)",
+                vec![Value::from(user_id), Value::from(repo.clone())],
+            ))
+            .await?;
+    }
+    audit::record(
+        &transaction,
+        AuditRecord {
+            caller: actor,
+            ip,
+            action: "user.create",
+            repo: None,
+            target: Some(&user_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: Some({
+                let mut facts = user_facts(new.access_level, all_repos, &repos);
+                if let Some(fields) = facts.as_object_mut() {
+                    let _ = fields.insert("name".to_owned(), json!(username));
+                    let _ = fields.insert("login_method".to_owned(), json!("federated"));
+                }
+                facts
+            }),
+            at: now,
+        },
+    )
+    .await?;
+    let out = load_user(&transaction, user_id)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
+    transaction.commit().await?;
+    Ok(out)
+}
+
 /// What the Audit log says a User may do.
 fn user_facts(access: AccessLevel, all_repos: bool, repos: &[String]) -> serde_json::Value {
     json!({ "access_level": access.as_str(), "all_repos": all_repos, "repos": repos })
@@ -671,6 +779,24 @@ pub async fn find_user_by_username(
     load_user_by_key(db, &username_key(username)).await
 }
 
+/// Whether any active local admin exists (password set and not disabled).
+///
+/// # Errors
+///
+/// Returns [`AuthError::Database`] when the query fails.
+pub async fn has_active_local_admin(db: &impl ConnectionTrait) -> Result<bool, AuthError> {
+    let row = one(
+        db,
+        "SELECT EXISTS (SELECT 1 FROM users WHERE access_level = 'admin' \
+                        AND disabled_at IS NULL AND password_hash IS NOT NULL) AS present"
+            .to_owned(),
+        Vec::new(),
+    )
+    .await?
+    .ok_or_else(|| AuthError::NotFound("admin check answered no row".to_owned()))?;
+    Ok(get(&row, "present")?)
+}
+
 /// Locks every active admin row in the transaction so concurrent admin
 /// changes serialize and cannot remove the last active admin together.
 pub(crate) async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<i64>, AuthError> {
@@ -678,7 +804,7 @@ pub(crate) async fn lock_active_admins(db: &impl ConnectionTrait) -> Result<Vec<
     for row in rows(
         db,
         "SELECT id FROM users WHERE access_level = 'admin' AND disabled_at IS NULL \
-         ORDER BY id FOR UPDATE"
+           AND password_hash IS NOT NULL ORDER BY id FOR UPDATE"
             .to_owned(),
         Vec::new(),
     )
@@ -991,6 +1117,43 @@ pub async fn set_password_hash(
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
+    let federated = one(
+        &transaction,
+        "SELECT password_hash IS NULL AS federated FROM users WHERE id = $1".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    .is_some_and(|row| get::<bool>(&row, "federated").unwrap_or(false));
+    if federated {
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM user_identities WHERE user_id = $1",
+                vec![Value::from(user_id)],
+            ))
+            .await?;
+        for table in [
+            "user_totp",
+            "recovery_codes",
+            "totp_failures",
+            "login_tickets",
+        ] {
+            transaction
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    format!("DELETE FROM {table} WHERE user_id = $1"),
+                    vec![Value::from(user_id)],
+                ))
+                .await?;
+        }
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM user_login_links WHERE user_id = $1 AND used_at IS NULL",
+                vec![Value::from(user_id)],
+            ))
+            .await?;
+    }
     let ended = oauth::end_grants(&transaction, user_id, now).await?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
@@ -1010,6 +1173,24 @@ pub async fn set_password_hash(
             vec![Value::from(user_id)],
         ))
         .await?;
+    if federated {
+        audit::record(
+            &transaction,
+            AuditRecord {
+                caller: actor,
+                ip,
+                action: "user.convert",
+                repo: None,
+                target: Some(&user_id.to_string()),
+                outcome: AuditOutcome::Ok,
+                detail: Some(
+                    json!({ "name": current.username, "from": "federated", "to": "local" }),
+                ),
+                at: now,
+            },
+        )
+        .await?;
+    }
     audit::record(
         &transaction,
         AuditRecord {

@@ -331,7 +331,7 @@ pub async fn sign_in_on(
             repo: None,
             target: None,
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(serde_json::json!({ "method": "password" })),
             at: now,
         },
     )

@@ -365,7 +365,7 @@ async fn two_logins_with_one_link_have_one_winner() {
 }
 
 #[tokio::test]
-async fn concurrent_delete_disable_and_password_reset_serialize_with_sign_in() {
+async fn concurrent_admin_changes_serialize_with_sign_in() {
     for action in ["delete", "disable"] {
         let db = TestDb::new().await.expect("a test database");
         let user = local_user(&db, "target", false).await;
@@ -393,4 +393,178 @@ async fn concurrent_delete_disable_and_password_reset_serialize_with_sign_in() {
         );
         let _ = (signed, admin);
     }
+}
+
+#[tokio::test]
+async fn a_federated_admin_does_not_count_as_a_local_admin() {
+    let db = TestDb::new().await.expect("a test database");
+    let local_admin = local_user(&db, "local-root", true).await;
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('fed-root', 'fed-root', NULL, 'admin', true, now(), 'test')",
+        )
+        .await
+        .expect("a federated admin");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO user_identities (user_id, issuer, subject, groups, created_at, updated_at) \
+             SELECT id, 'https://issuer.example', 'fed-root-sub', NULL, now(), now() \
+               FROM users WHERE username_key = 'fed-root'",
+        )
+        .await
+        .expect("identity");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(
+        db.connection(),
+        local_admin,
+        "admin-link",
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("link");
+    let refused = federated::sign_in(
+        db.connection(),
+        &identity("admin-sub"),
+        Some("admin-link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(
+        refused,
+        SignInOutcome::Refused(SignInRefusal::LastLocalAdmin)
+    );
+}
+
+#[tokio::test]
+async fn set_password_converts_a_federated_user_to_local_and_ends_its_access() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "p").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(db.connection(), user, "link", &Caller::cli(), None, now)
+        .await
+        .expect("link");
+    federated::sign_in(
+        db.connection(),
+        &identity("sub"),
+        Some("link"),
+        facts(),
+        now,
+    )
+    .await
+    .expect("linked");
+    db_auth::set_password_hash(
+        db.connection(),
+        user,
+        "another-hash".to_owned(),
+        true,
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("converted");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT password_hash IS NOT NULL AS local, \
+                        (SELECT count(*) FROM user_identities WHERE user_id = users.id) AS identities, \
+                        (SELECT count(*) FROM sessions WHERE user_id = users.id) AS sessions \
+                   FROM users WHERE id = {user}"
+            ),
+        ))
+        .await
+        .expect("user read")
+        .expect("one row");
+    assert!(row.try_get::<bool>("", "local").expect("local"));
+    assert_eq!(row.try_get::<i64>("", "identities").expect("identities"), 0);
+    assert_eq!(row.try_get::<i64>("", "sessions").expect("sessions"), 0);
+    let convert = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*) AS total FROM audit_events \
+                  WHERE action = 'user.convert' AND detail ->> 'from' = 'federated' \
+                    AND detail ->> 'to' = 'local' AND target = '{user}'"
+            ),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(convert.try_get::<i64>("", "total").expect("total"), 1);
+}
+
+#[tokio::test]
+async fn a_password_login_audits_its_method() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = local_user(&db, "ada", false).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let credentials = flakeradar_db::login::by_id(db.connection(), user)
+        .await
+        .expect("credentials")
+        .expect("User");
+    let hash = credentials.password_hash.expect("a local hash");
+    let outcome = flakeradar_db::login::sign_in(
+        db.connection(),
+        flakeradar_db::login::SignIn {
+            user_id: user,
+            password_hash: &hash,
+            ip: None,
+            user_agent: None,
+            previous_secret: None,
+        },
+        &Caller::cli(),
+        now,
+    )
+    .await
+    .expect("password login");
+    assert!(matches!(
+        outcome,
+        flakeradar_db::login::Started::SignedIn(_)
+    ));
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM audit_events \
+              WHERE action = 'login' AND outcome = 'ok' AND detail ->> 'method' = 'password'"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(row.try_get::<i64>("", "total").expect("total"), 1);
+}
+
+#[tokio::test]
+async fn concurrent_password_conversion_serializes_with_sign_in() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = local_user(&db, "target", false).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    link::create(db.connection(), user, "link", &Caller::cli(), None, now)
+        .await
+        .expect("link");
+    let who = identity("sub");
+    let sign_in = federated::sign_in(db.connection(), &who, Some("link"), facts(), now);
+    let cli = Caller::cli();
+    let reset = db_auth::set_password_hash(
+        db.connection(),
+        user,
+        "another-hash".to_owned(),
+        false,
+        &cli,
+        None,
+        now,
+    );
+    let (signed, reset) = tokio::join!(sign_in, reset);
+    let _ = signed.expect("no database error from sign-in");
+    reset.expect("no database error from reset");
 }
