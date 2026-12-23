@@ -399,7 +399,9 @@ impl ForgejoTracker {
             .map_err(unreachable)?;
         match answer.classify(Success::Ok) {
             Verdict::Accepted => Ok(answer.json_array().is_some()),
-            Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound => Ok(false),
+            Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound | Verdict::Gone => {
+                Ok(false)
+            }
             _ => Err(TrackerError {
                 unstamped: true,
                 ..failure(&answer, Success::Ok)

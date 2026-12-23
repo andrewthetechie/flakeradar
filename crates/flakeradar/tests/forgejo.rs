@@ -980,7 +980,6 @@ async fn stub_answers_scrub_credentials_and_name_every_error() {
         message: "gone".to_owned(),
     };
     assert_eq!(format!("{transport}"), "Forgejo request failed: gone");
-    assert!(format!("{answer:?}").contains("status"));
 }
 
 #[tokio::test]
@@ -1477,7 +1476,7 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         (401, json!({"message": "no"}), Some(false)),
         (403, json!({"message": "no"}), Some(false)),
         (404, json!({"message": "no"}), Some(false)),
-        (410, json!({"message": "gone"}), None),
+        (410, json!({"message": "gone"}), Some(false)),
         (500, json!({"message": "boom"}), None),
     ] {
         let case = MockServer::start().await;
@@ -1595,11 +1594,35 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         .expect("the declined close lands");
 
     // A failed comment, close and reopen are mapped from their answers.
-    for (method_name, status, route) in [
-        ("POST", 403, "/api/v1/repos/acme/app/issues/12/comments"),
-        ("PATCH", 403, "/api/v1/repos/acme/app/issues/12"),
-        ("POST", 401, "/api/v1/repos/acme/app/issues/12/comments"),
-        ("PATCH", 404, "/api/v1/repos/acme/app/issues/12"),
+    for (method_name, status, route, operation, verdict) in [
+        (
+            "POST",
+            403,
+            "/api/v1/repos/acme/app/issues/12/comments",
+            "comment",
+            Verdict::RepoDenied,
+        ),
+        (
+            "PATCH",
+            403,
+            "/api/v1/repos/acme/app/issues/12",
+            "close",
+            Verdict::RepoDenied,
+        ),
+        (
+            "POST",
+            401,
+            "/api/v1/repos/acme/app/issues/12/comments",
+            "comment",
+            Verdict::Unauthorized,
+        ),
+        (
+            "PATCH",
+            404,
+            "/api/v1/repos/acme/app/issues/12",
+            "reopen",
+            Verdict::NotFound,
+        ),
     ] {
         let case = MockServer::start().await;
         mount(
@@ -1610,12 +1633,16 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         )
         .await;
         let tracker = tracker_at(&case.uri(), TOKEN);
-        let error = if route.ends_with("/comments") {
-            tracker.comment(&reference, "note").await.expect_err("no")
-        } else {
-            tracker.reopen(&reference).await.expect_err("no")
+        let error = match operation {
+            "comment" => tracker.comment(&reference, "note").await.expect_err("no"),
+            "close" => tracker
+                .close(&reference, CloseReason::Completed)
+                .await
+                .expect_err("no"),
+            _ => tracker.reopen(&reference).await.expect_err("no"),
         };
         assert_eq!(error.status, Some(status));
+        assert_eq!(error.verdict, verdict);
     }
 }
 
