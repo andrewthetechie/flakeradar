@@ -186,7 +186,7 @@ describe("TestDrawer", () => {
         }),
       },
     });
-    expect(screen.getByRole("link", { name: "issue 5" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "issue #5" })).toHaveAttribute(
       "href",
       "https://github.com/andrewthetechie/writers-app/issues/5",
     );
@@ -203,7 +203,7 @@ describe("TestDrawer", () => {
         }),
       },
     });
-    expect(screen.getByRole("link", { name: "issue 5 (declined)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "issue #5 (declined)" })).toBeInTheDocument();
   });
 
   it("never renders a non-http location URL as a link", () => {

@@ -102,7 +102,7 @@ describe("Leaderboard", () => {
         onToggleQuarantine={() => {}}
       />,
     );
-    expect(screen.getByRole("link", { name: "7 (declined)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "#7 (declined)" })).toBeInTheDocument();
   });
 
   it("shows no trend mark and no likely-cause badge when there is none", () => {
@@ -316,7 +316,7 @@ describe("Leaderboard", () => {
         onToggleQuarantine={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("link", { name: "9" }));
+    fireEvent.click(screen.getByRole("link", { name: "#9" }));
     expect(onSelect).not.toHaveBeenCalled();
   });
 

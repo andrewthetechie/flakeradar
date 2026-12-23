@@ -1,6 +1,6 @@
 import type { History, TestCase } from "../api";
 import { breakable } from "../breakable";
-import { daysUntil } from "../format";
+import { daysUntil, formatIssueKey } from "../format";
 import { safeHttpUrl } from "../safeUrl";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
@@ -56,7 +56,7 @@ export function TestDrawer({
                   issue={history.test.issue}
                   className="text-link underline-offset-2 hover:underline"
                 >
-                  issue {history.test.issue.key}
+                  issue {formatIssueKey(history.test.issue)}
                 </IssueLink>
               </>
             )}

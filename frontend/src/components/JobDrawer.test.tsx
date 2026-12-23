@@ -290,7 +290,7 @@ describe("JobDrawer", () => {
         issue: anIssue({ key: "8", url: "https://github.com/acme/app/issues/8" }),
       },
     });
-    expect(screen.getByRole("link", { name: "issue 8" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "issue #8" })).toHaveAttribute(
       "href",
       "https://github.com/acme/app/issues/8",
     );
@@ -304,7 +304,7 @@ describe("JobDrawer", () => {
       },
     });
     // The Tracker serves no URL for a moved issue, so the label stays text.
-    const anchor = screen.getByText("issue 8 (moved)");
+    const anchor = screen.getByText("issue #8 (moved)");
     expect(anchor.tagName).toBe("A");
     expect(anchor).not.toHaveAttribute("href");
   });

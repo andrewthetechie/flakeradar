@@ -153,22 +153,27 @@ describe("IssuePill", () => {
     render(
       <IssuePill issue={anIssue({ key: "42", url: "https://github.com/acme/app/issues/42" })} />,
     );
-    const link = screen.getByRole("link", { name: "42" });
+    const link = screen.getByRole("link", { name: "#42" });
     expect(link).toHaveAttribute("href", "https://github.com/acme/app/issues/42");
     expect(link).toHaveAttribute("title", "Issue link on GitHub");
     expect(link.className).toBe("rounded-full border border-line px-2 text-link hover:underline");
   });
 
+  it("shows a non-GitHub key without a leading hash", () => {
+    render(<IssuePill issue={anIssue({ tracker_kind: "gitlab", key: "42" })} />);
+    expect(screen.getByRole("link", { name: "42" })).toBeInTheDocument();
+  });
+
   it("keeps the host's extra pill classes", () => {
     render(<IssuePill issue={anIssue({ url: "" })} className="text-xs" />);
-    expect(screen.getByText("12").className).toBe(
+    expect(screen.getByText("#12").className).toBe(
       "rounded-full border border-line px-2 text-xs text-link hover:underline",
     );
   });
 
   it("labels an issue that was declined", () => {
     render(<IssuePill issue={anIssue({ key: "42", state: "declined" })} />);
-    expect(screen.getByRole("link", { name: "42 (declined)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "#42 (declined)" })).toBeInTheDocument();
   });
 
   it("renders nothing when no issue is linked", () => {
@@ -188,7 +193,7 @@ describe("StatusIssueCell", () => {
       ),
     );
     expect(screen.getByText("failed")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "7" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "#7" })).toHaveAttribute(
       "title",
       "Issue link on GitHub",
     );
@@ -201,7 +206,7 @@ describe("StatusIssueCell", () => {
       ),
     );
     // No URL, no link role: the moved label stays text in an anchor.
-    const anchor = screen.getByText("7 (moved)");
+    const anchor = screen.getByText("#7 (moved)");
     expect(anchor.tagName).toBe("A");
     expect(anchor).not.toHaveAttribute("href");
   });

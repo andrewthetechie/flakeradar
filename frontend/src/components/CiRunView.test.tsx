@@ -158,7 +158,7 @@ describe("CiRunView", () => {
         })}
       />,
     );
-    expect(screen.getByRole("link", { name: "12 (declined)" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "#12 (declined)" })).toHaveAttribute(
       "href",
       "https://github.com/acme/app/issues/12",
     );
@@ -209,7 +209,7 @@ describe("CiRunView", () => {
     expect(screen.getByText("likely: network")).toBeInTheDocument();
     expect(screen.getByText("0.60")).toBeInTheDocument();
     expect(screen.getByText("flaky")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "12" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "#12" })).toHaveAttribute(
       "href",
       "https://github.com/a/b/issues/12",
     );

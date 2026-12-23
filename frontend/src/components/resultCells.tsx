@@ -3,7 +3,7 @@
 // surface (leaderboards, CI run view) renders identical markup from one module.
 import type { MouseEvent } from "react";
 import type { FailureCategory, Issue, Tier, Trend } from "../api";
-import { formatScore, isAcknowledged } from "../format";
+import { formatIssueKey, formatScore, isAcknowledged } from "../format";
 import { IssueLink } from "./IssueLink";
 import { scoreColor, TIER_CLASS } from "./scoreStyle";
 import { StatusMark } from "./StatusMark";
@@ -174,7 +174,7 @@ export function IssuePill({
       className={`rounded-full border border-line px-2 ${className ? `${className} ` : ""}text-link hover:underline`}
       title={issue ? `Issue link on ${issue.tracker}` : undefined}
     >
-      {issue?.key}
+      {issue ? formatIssueKey(issue) : null}
     </IssueLink>
   );
 }

@@ -1,6 +1,6 @@
 import type { Job, JobExecution, JobHistory } from "../api";
 import { breakable } from "../breakable";
-import { formatWhen } from "../format";
+import { formatIssueKey, formatWhen } from "../format";
 import { IssueLink } from "./IssueLink";
 import { Overlay } from "./Overlay";
 import { isAcknowledged } from "./resultCells";
@@ -62,7 +62,7 @@ export function JobDrawer({
           </h2>
           <div className="mb-3 text-xs text-muted">
             <IssueLink issue={job.issue} className="text-link underline-offset-2 hover:underline">
-              issue {job.issue?.key}
+              {job.issue && `issue ${formatIssueKey(job.issue)}`}
             </IssueLink>
           </div>
           <div className="mb-4 flex justify-end">

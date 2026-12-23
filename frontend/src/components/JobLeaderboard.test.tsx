@@ -398,7 +398,7 @@ describe("JobLeaderboard", () => {
         onSelect={onSelect}
       />,
     );
-    fireEvent.click(screen.getByRole("link", { name: "4" }));
+    fireEvent.click(screen.getByRole("link", { name: "#4" }));
     expect(onSelect).not.toHaveBeenCalled();
   });
 
@@ -430,6 +430,6 @@ describe("JobLeaderboard", () => {
         onSelect={vi.fn()}
       />,
     );
-    expect(screen.getByRole("link", { name: "4 (declined)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "#4 (declined)" })).toBeInTheDocument();
   });
 });

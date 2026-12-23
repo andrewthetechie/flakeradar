@@ -205,7 +205,11 @@ markdown=$(jq -r \
              ((.confirmed_flake_count | tostring)) as $pf |
              (if .quarantined then "yes" else "no" end) as $q |
              (if (.issue != null and .issue.url != "")
-                then "[\(.issue.key)](\(.issue.url))" else "—" end) as $iss |
+                then
+                  (if .issue.tracker_kind == "github" then "[#\(.issue.key)]"
+                   else "[\(.issue.key)]" end) +
+                  "(\(.issue.url))"
+                else "—" end) as $iss |
              "| \($test) | \($st | esc) | \($td) | \($pf) | \($q) | \($iss) |"
            ) ] | join("\n") ))
       end

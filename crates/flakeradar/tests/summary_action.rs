@@ -32,6 +32,7 @@ use flakeradar_db::processing::ProcessingSettings;
 use flakeradar_test_support::{
     TestDb, app, make_project, make_report, post, request_with_headers, sign_in,
 };
+use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -330,6 +331,22 @@ async fn listed_failure(db: &TestDb, app: &Router, name: &str) -> Value {
                 .cloned()
         })
         .unwrap_or_else(|| panic!("{name} is not a listed failure: {listing}"))
+}
+
+/// Links GitHub issue `number` to one Test through the write API.
+async fn link_test_issue(db: &TestDb, app: &Router, test_id: i64, number: i64) {
+    let token = sign_in(db, AccessLevel::Write, None).token;
+    let request = axum::http::Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/tests/{test_id}/issue"))
+        .header("X-API-Key", token.as_str())
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"number": number}).to_string(),
+        ))
+        .expect("the fixture request builds");
+    let reply = flakeradar_test_support::send(app, request).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
 }
 
 /// Quarantines the Test called `name`, the way the dashboard does.
@@ -632,6 +649,10 @@ async fn summary_action_gate_off_writes_the_table_and_never_fails_the_job() {
     let (base_url, serving) = serve(&db).await;
     upload(&db, &app, two_failures_junit()).await;
     process_all(&db).await;
+    let alpha = listed_failure(&db, &app, "test_alpha").await["test_id"]
+        .as_i64()
+        .expect("test_alpha has an id");
+    link_test_issue(&db, &app, alpha, 7).await;
     let file = summary_file("gate_off_writes_the_table_and_never_fails_the_job");
 
     let (code, output) = run_summary(&db, &base_url, "false", "failure", "5", &file, &[]).await;
@@ -654,6 +675,18 @@ async fn summary_action_gate_off_writes_the_table_and_never_fails_the_job() {
             "{name} is not in the table: {written}"
         );
     }
+    assert!(
+        written.contains("[#7](https://github.com/acme/app/issues/7)"),
+        "the linked issue renders its key and URL: {written}"
+    );
+    let beta_row = written
+        .lines()
+        .find(|line| line.contains("test_beta"))
+        .expect("test_beta is in the table");
+    assert!(
+        beta_row.ends_with("| — |"),
+        "an unlinked Test has a dash in its Issue cell: {written}"
+    );
     serving.abort();
 }
 
@@ -669,6 +702,16 @@ async fn summary_action_ignores_another_jobs_failure_in_the_table_and_the_gate()
     upload(&db, &app, one_failure_junit()).await;
     upload_as(&db, &app, other_job_failure_junit(), OTHER_JOB_ID).await;
     process_all(&db).await;
+    let beta = listed_failure(&db, &app, "test_beta").await["test_id"]
+        .as_i64()
+        .expect("test_beta has an id");
+    link_test_issue(&db, &app, beta, 7).await;
+    db.connection()
+        .execute_unprepared(
+            format!("UPDATE issue_links SET url = '' WHERE test_case_id = {beta}").as_str(),
+        )
+        .await
+        .expect("the link URL clears");
     let file = summary_file("second_job");
 
     let (code, output) = run_summary(&db, &base_url, "true", "failure", "5", &file, &[]).await;
@@ -699,6 +742,14 @@ async fn summary_action_ignores_another_jobs_failure_in_the_table_and_the_gate()
     assert!(
         !written.contains("test_gamma"),
         "the other job's Test is not in the table: {written}"
+    );
+    let beta_row = written
+        .lines()
+        .find(|line| line.contains("test_beta"))
+        .expect("test_beta is in the table");
+    assert!(
+        beta_row.ends_with("| — |"),
+        "a link without a URL shows a dash in its Issue cell: {written}"
     );
 
     // The other discriminating branch: with no job filter, both jobs' failures are
