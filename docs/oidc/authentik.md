@@ -2,6 +2,7 @@
 
 This guide follows the current Authentik documentation. Authentik was not tested
 against a live instance. Confirm the issuer and claims in your own provider.
+The [shared setup](index.md) covers the settings and Group mapping.
 
 ## Create the application and provider
 
@@ -31,7 +32,7 @@ Include the trailing slash. The discovery document is served at
 
 Set the FlakeRadar settings:
 
-```dotenv
+```bash
 FLAKERADAR_PUBLIC_URL=https://flakeradar.example.com
 FLAKERADAR_OIDC_ISSUER=https://authentik.example.com/application/o/flakeradar/
 FLAKERADAR_OIDC_CLIENT_ID=<client id>

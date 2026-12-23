@@ -16,9 +16,9 @@ You use FlakeRadar to fix flaky tests
 
 You run a FlakeRadar server
 : [Deploy it](docs/deployment.md), then [create Users and API
-  tokens](docs/access.md). You can also connect an identity provider for
-  sign-in. When something fails, start at the
-  [runbooks](docs/runbooks/index.md).
+  tokens](docs/access.md). You can also [connect an identity provider](docs/oidc/index.md)
+  for sign-in and map provider groups to access. When something fails, start
+  at the [runbooks](docs/runbooks/index.md).
 
 You write an API client
 : Read the [API guide](docs/api.md) and the [reference](reference/index.md).
@@ -45,6 +45,12 @@ docs/deployment
 docs/configuration
 docs/access
 docs/access-reference
+docs/oidc/index
+docs/oidc/keycloak
+docs/oidc/authentik
+docs/oidc/google
+docs/oidc/entra-id
+docs/oidc/okta
 docs/github-issues
 docs/notifications
 docs/monitoring
@@ -62,6 +68,7 @@ docs/runbooks/failed-reports
 docs/runbooks/backup-restore
 docs/runbooks/leaked-token
 docs/runbooks/leaked-link
+docs/runbooks/nobody-can-sign-in-through-the-provider
 docs/runbooks/encryption-key
 docs/runbooks/issues-not-filed
 docs/runbooks/webhooks-not-delivered

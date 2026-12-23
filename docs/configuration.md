@@ -71,7 +71,9 @@ Leave every `OIDC_*` variable empty to keep password login only. When you set an
 It also requires a `FLAKERADAR_PUBLIC_URL` that is an `https://` origin or
 `http://` on localhost. An incomplete or invalid value stops start-up and names
 the variable. The message never includes the client secret. See
-[Identity provider login](access.md#identity-provider-login).
+[Set up an identity provider](oidc/index.md) for the shared steps, the provider
+guides and Group mapping, and [Identity provider login](access.md#identity-provider-login)
+for Users and links.
 
 ## Encryption key
 

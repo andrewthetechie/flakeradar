@@ -181,15 +181,17 @@ Logout ends only the FlakeRadar session. The provider session may stay open, so 
 
 ## Group mapping
 
-Open `/admin/group-mappings` to map provider groups to an Access level and a Scope. Only an admin User session can open the page. An API token gets `403`.
+Open `/admin/group-mappings` to map provider groups to an Access level and a Scope. Only an admin User session can open the page. An API token gets `403`. For the provider settings, see [Set up an identity provider](oidc/index.md). If a provider login is refused, follow [Nobody can sign in through the provider](runbooks/nobody-can-sign-in-through-the-provider.md).
 
-Each rule holds one provider group name, an Access level (`read`, `write`, or `admin`), and a Scope. The group name is exact and case-sensitive. An admin rule always covers all Repos. Leading and trailing whitespace, empty names, control characters, names longer than 255 characters, and duplicate group names answer `422`. Repo names use the `owner/name` form, and `all_repos: true` with a non-empty Repo list answers `422`.
+![The Group mapping page with two rules and a preview](images/group-mappings.png)
 
-A rule with `read`, `all_repos: false` and an empty Repo list is valid. It lets matching Users sign in with access to no Repo. The page labels it `sign-in only, no Repo`.
+Each rule holds one provider group name, an Access level (`read`, `write`, or `admin`), and a Scope. The group name is exact and case-sensitive. An admin rule always covers all Repos. Leading and trailing whitespace, empty names, control characters, names longer than 255 characters, and duplicate group names answer `422`. A preview or save with more than 500 rules answers `422`. Repo names use the `owner/name` form, and `all_repos: true` with a non-empty Repo list answers `422`.
+
+A rule with `read`, `all_repos: false` and an empty Repo list is valid. It lets matching Users sign in with access to no Repo. The page labels it `Sign-in only, no Repos`.
 
 A provider login waits up to 10 seconds for a Group mapping save to release the mapping lock. When the wait ends, it redirects to `/login?provider_error=provider_busy`. The redirect writes no Audit entry. Set any reverse proxy upstream timeout above 10 seconds, or the proxy answers `504` before that redirect.
 
-While at least one rule exists, the Group mapping alone sets the Access level and Scope of Federated Users. The Users page shows those fields as read-only with the hint `Set by Group mapping`. Local Users stay editable. An admin who creates a Federated User under rules gets a placeholder User at `read` with no Repo until the first provider login. With no rules, an admin sets the Access level and Scope by hand.
+While at least one rule exists, the Group mapping alone sets the Access level and Scope of Federated Users. The Users page shows a `Set by Group mapping` link on those fields, and their edit dialog is read-only. Local Users stay editable. An admin who creates a Federated User under rules gets a placeholder User at `read` with no Repo until the first provider login. With no rules, an admin sets the Access level and Scope by hand.
 
 When several rules match the provider groups, only the rules at the highest Access level count. Their Scopes combine. For example, `write` on X and `read` on all Repos give `write` on X only. `write` on X and `write` on Y give `write` on X and Y. `admin` and `read` on X give `admin` on all Repos.
 
@@ -199,12 +201,12 @@ The page shows a preview before Save:
 - Users who lose access completely.
 - Users who get less or different access.
 - Users whose groups are unknown or not stored yet. They keep their access until their next login.
-- Admins who can sign in after the save: local admins and Federated admins with known groups that map to admin.
-- Federated admins whose groups are unknown. They keep admin until a login refuses them.
+- Admins who can sign in after the save: local admins, and with rules Federated admins whose known groups map to admin. With no rules, every active Federated admin counts.
+- Federated admins whose groups are unknown while rules exist. They keep admin until a login refuses them.
 
-Saving the rules applies them to every Federated User at once. A User who loses access completely gets `read` with no Repo, and their sessions, MCP connections and unused sign-in link end. A User who keeps some access but gets less or different access keeps their sessions. A User with unknown groups stays unchanged. Removing the last rule deletes the rules only and keeps every User's access and Scope.
+Saving the rules applies them to every Federated User at once. A User who loses access completely gets `read` with no Repo, and their sessions, MCP connections and unused sign-in link end. A User who keeps some access but gets less or different access keeps their sessions. A User with unknown groups stays unchanged. Each access change writes a `user.update` Audit entry with `source: "group_mapping"`. Removing the last rule deletes the rules only and keeps every User's access and Scope.
 
-The server refuses a save that leaves no admin who can sign in. It answers `409` with `This save leaves no admin who can sign in. Add an admin rule or a local admin first.` When rules exist, an admin PATCH of a Federated User's Access level or Scope answers `409`. The detail is `This User's access is set by the Group mapping`. Two admins who preview the same rules do not overwrite each other silently. A changed rule list or a changed User count answers `409`.
+The server refuses a save that leaves no admin who can sign in. It answers `409` with `This save leaves no admin who can sign in. Add an admin rule or a local admin first.` When rules exist, `PATCH /api/admin/users/{id}` for a Federated User answers `409`. The detail is `This User's access is set by the Group mapping`. Two admins who preview the same rules do not overwrite each other silently. A changed rule list or a changed User count answers `409`.
 
 A Federated admin can remove their own access when another admin remains. The dialog warns that the save ends their session and MCP connections. The save answer is sent, and the next request with that session answers `401`.
 

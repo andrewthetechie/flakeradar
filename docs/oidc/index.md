@@ -75,11 +75,13 @@ to JSON `UserInfo` when the username or groups claim is missing.
 ## Group mapping and Users
 
 Open `/admin/group-mappings` to map provider group names to an Access level and
-Scope. Each rule names one group exactly, with exact case. With several matching
-rules, only the rules at the highest Access level count and their Scopes
-combine. An `admin` rule always covers all Repos. Map the exact group value the
-provider sends. For Keycloak, turn **Full group path** on and map paths such as
-`/team-a`.
+Scope. See [Group mapping](../access.md#group-mapping) for the page and the
+save rules, and the [reference](../access-reference.md#group-mapping) for the
+matching rules and locks. Each rule names one group exactly, with exact case.
+With several matching rules, only the rules at the highest Access level count
+and their Scopes combine. An `admin` rule always covers all Repos. Map the exact
+group value the provider sends. For Keycloak, turn **Full group path** on and
+map paths such as `/team-a`.
 
 Without rules, an admin creates each User on `/admin/users` without a password
 and sends a single-use link. With rules, a first login whose known groups match

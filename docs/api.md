@@ -66,6 +66,8 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 | `POST /api/admin/tokens/{id}/rotate`, `/revoke` | admin User session | Add a new token secret or revoke the token |
 | `GET /api/admin/audit`, `/api/admin/audit/reads` | admin User session | List Audit entries or daily read counts |
 | `GET /api/admin/audit.csv` | admin User session | Download matching Audit entries as CSV |
+| `GET`, `PUT /api/admin/group-mappings` | admin User session | List the Group mapping rules, or save the rules with the preview and the earlier rules they replace. A save applies the rules to every Federated User. See [Group mapping](access.md#group-mapping) |
+| `POST /api/admin/group-mappings/preview` | admin User session | Count the Users and admins that saving these rules changes. A rule field problem answers `422` |
 
 ## Ingest
 

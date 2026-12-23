@@ -7,6 +7,7 @@ The suite imports `frontend/e2e/fixtures/keycloak-realm.json`. It covers first
 login, a changed group, no matching group, a single-use link, logout and login
 again, and a wrong issuer. It also covers a stopped provider and a user disabled
 at Keycloak.
+The [shared setup](index.md) covers the settings and Group mapping.
 
 ## Create the client
 
@@ -26,7 +27,7 @@ at Keycloak.
 
 Set the FlakeRadar settings:
 
-```dotenv
+```bash
 FLAKERADAR_PUBLIC_URL=https://flakeradar.example.com
 FLAKERADAR_OIDC_ISSUER=https://keycloak.example.com/realms/flakeradar
 FLAKERADAR_OIDC_CLIENT_ID=flakeradar

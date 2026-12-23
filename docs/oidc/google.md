@@ -3,6 +3,7 @@
 This guide follows the current Google OpenID Connect documentation. Google was
 not tested against a live instance. Google does not send a `groups` claim, so
 FlakeRadar cannot create Users from Google groups.
+The [shared setup](index.md) covers the settings and Group mapping.
 
 ## Create the OAuth client
 
@@ -17,7 +18,7 @@ FlakeRadar cannot create Users from Google groups.
 
 Set the FlakeRadar settings:
 
-```dotenv
+```bash
 FLAKERADAR_PUBLIC_URL=https://flakeradar.example.com
 FLAKERADAR_OIDC_ISSUER=https://accounts.google.com
 FLAKERADAR_OIDC_CLIENT_ID=<client id>

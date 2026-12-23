@@ -4,6 +4,7 @@ This guide follows the current Okta developer documentation. Okta was not tested
 against a live instance. For OpenID Connect single sign-on, Okta recommends its
 org authorization server. Custom authorization servers also work if you need
 custom claims or policies. They require Okta API Access Management.
+The [shared setup](index.md) covers the settings and Group mapping.
 
 ## Create the OIDC application
 
@@ -16,7 +17,7 @@ custom claims or policies. They require Okta API Access Management.
 
 With the org authorization server, use the org base URL as the issuer:
 
-```dotenv
+```bash
 FLAKERADAR_PUBLIC_URL=https://flakeradar.example.com
 FLAKERADAR_OIDC_ISSUER=https://<yourOktaDomain>
 FLAKERADAR_OIDC_CLIENT_ID=<client id>

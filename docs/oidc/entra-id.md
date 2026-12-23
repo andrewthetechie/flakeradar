@@ -3,6 +3,7 @@
 This guide follows the current Microsoft identity platform documentation.
 Microsoft Entra ID was not tested against a live instance. Use the issuer of
 one tenant, not the shared multi-tenant issuer.
+The [shared setup](index.md) covers the settings and Group mapping.
 
 ## Register the application
 
@@ -19,7 +20,7 @@ one tenant, not the shared multi-tenant issuer.
 
 Use the tenant-specific v2.0 issuer:
 
-```dotenv
+```bash
 FLAKERADAR_PUBLIC_URL=https://flakeradar.example.com
 FLAKERADAR_OIDC_ISSUER=https://login.microsoftonline.com/<tenant-id>/v2.0
 FLAKERADAR_OIDC_CLIENT_ID=<application client id>
