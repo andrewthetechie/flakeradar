@@ -180,14 +180,7 @@ async fn note_row(
             verdict,
             action,
         } => (answer, action, verdict),
-        Call::Unreachable { action } => {
-            // The table's `Note` row answers an outage by ending the batch.
-            return match action {
-                Action::Stop => Noted::Stop(call.stop()),
-                Action::SkipRepo => Noted::SkipRepo { after_close: false },
-                _ => Noted::Next,
-            };
-        }
+        Call::Unreachable => return Noted::Stop(call.stop()),
     };
     match note {
         Action::Use => {
@@ -345,14 +338,7 @@ async fn close_note(row: &NoteCandidate, number: i32, api: &Api) -> Closed {
             verdict,
             action,
         } => (answer, action, verdict),
-        Call::Unreachable { action } => {
-            // The table's `CloseNote` row answers an outage by ending the batch.
-            return match action {
-                Action::Stop => Closed::Stop(call.stop()),
-                Action::SkipRepo => Closed::SkipRepo,
-                _ => Closed::Done,
-            };
-        }
+        Call::Unreachable => return Closed::Stop(call.stop()),
     };
     match note {
         Action::Use => {

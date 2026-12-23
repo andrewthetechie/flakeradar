@@ -983,4 +983,35 @@ mod tests {
             "1 validation error for call[top_flaky_tests]\narguments\n  invalid type: sequence"
         );
     }
+
+    #[test]
+    fn an_answer_that_does_not_serialize_is_a_protocol_error() {
+        use serde::Serialize;
+
+        struct Failing;
+
+        impl Serialize for Failing {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize the answer"))
+            }
+        }
+
+        let value = super::to_value(&Failing).expect_err("a value that fails to serialize");
+        assert!(
+            matches!(value, super::ToolFailure::Protocol(_)),
+            "{value:?}"
+        );
+        let text = super::to_text(&Failing).expect_err("a text that fails to serialize");
+        assert!(matches!(text, super::ToolFailure::Protocol(_)), "{text:?}");
+    }
+
+    #[test]
+    fn unknown_fields_parse_only_a_complete_serde_message() {
+        assert_eq!(
+            super::unknown_field("unknown field `limit`, expected one of `repo`"),
+            Some("limit")
+        );
+        assert_eq!(super::unknown_field("unknown field `limit"), None);
+        assert_eq!(super::unknown_field("something else"), None);
+    }
 }

@@ -11,10 +11,13 @@ use std::collections::BTreeMap;
 
 use chrono::TimeDelta;
 use flakeradar_core::model::EntityKind;
+use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::entities::repos;
 use flakeradar_db::issue_links::{
-    IssueTarget, NewFiledLink, ReopenTarget, StoreFiled, reopenable, store_filed_link,
+    Check, IssueTarget, NewFiledLink, ReopenTarget, StoreFiled, link_of as active_link,
+    record_check, reopenable, store_filed_link,
 };
+use flakeradar_db::reads::{ReadSettings, Scope, get_test};
 use flakeradar_db::trackers::{self, AssignmentError, ResolveAssignmentError};
 use flakeradar_test_support::{
     FIXTURE_INSTANT, TestDb, link_of, make_project, make_test_case, make_tracker, stamp, stamp_link,
@@ -525,4 +528,416 @@ async fn two_writers_share_one_default_github_tracker() {
     );
     let link = link_of(&db, EntityKind::Test, tests[2]).await;
     assert_eq!(link.number, Some(3));
+}
+
+#[tokio::test]
+async fn link_of_reads_a_live_link_and_reports_unusable_stored_values() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let target = IssueTarget {
+        entity: EntityKind::Test,
+        entity_id: test,
+    };
+    assert_eq!(
+        active_link(db.connection(), target)
+            .await
+            .expect("the read answers"),
+        None
+    );
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    let link = active_link(db.connection(), target)
+        .await
+        .expect("the read answers")
+        .expect("the link exists");
+    assert_eq!(link.tracker_kind, TrackerKind::GitHub);
+    assert_eq!(link.destination, "acme/app");
+    assert_eq!(link.issue_id, "12");
+    assert_eq!(link.key, "12");
+    assert_eq!(link.url, "https://github.com/acme/app/issues/12");
+    assert_eq!(link.state, IssueState::Open);
+    assert!(link.filed);
+
+    db.connection()
+        .execute_unprepared("ALTER TABLE issue_links DROP CONSTRAINT ck_issue_links_state")
+        .await
+        .expect("the constraint drops");
+    db.connection()
+        .execute_unprepared("UPDATE issue_links SET state = 'weird'")
+        .await
+        .expect("the drifted state writes");
+    let error = active_link(db.connection(), target)
+        .await
+        .expect_err("an unknown state is reported");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::DbError::UnusableStoredValue { column, what, ref detail }
+                if column == "issue_links.state"
+                    && what == "an Issue link state"
+                    && detail == "weird"
+        ),
+        "{error}"
+    );
+
+    let db = TestDb::new().await.expect("a second test database");
+    let test = stored_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers DROP CONSTRAINT ck_trackers_kind")
+        .await
+        .expect("the constraint drops");
+    db.connection()
+        .execute_unprepared("UPDATE trackers SET kind = 'jira'")
+        .await
+        .expect("the drifted kind writes");
+    let error = active_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+    )
+    .await
+    .expect_err("an unknown Tracker kind is reported");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::DbError::UnusableStoredValue { column, what, ref detail }
+                if column == "trackers.kind"
+                    && what == "a Tracker kind"
+                    && detail == "jira"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn answers_report_unusable_tracker_kind_and_link_state() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let settings = ReadSettings::default();
+    let scope = Scope::for_access(flakeradar_core::auth::Scope::all());
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers DROP CONSTRAINT ck_trackers_kind")
+        .await
+        .expect("the constraint drops");
+    db.connection()
+        .execute_unprepared("UPDATE trackers SET kind = 'jira'")
+        .await
+        .expect("the drifted kind writes");
+    let error = get_test(db.connection(), &scope, i64::from(test), &settings, 10)
+        .await
+        .expect_err("an unknown Tracker kind is reported");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::DbError::UnusableStoredValue { column, what, ref detail }
+                if column == "trackers.kind"
+                    && what == "a Tracker kind"
+                    && detail == "jira"
+        ),
+        "{error}"
+    );
+
+    let db = TestDb::new().await.expect("a second test database");
+    let test = stored_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE issue_links DROP CONSTRAINT ck_issue_links_state")
+        .await
+        .expect("the constraint drops");
+    db.connection()
+        .execute_unprepared("UPDATE issue_links SET state = 'weird'")
+        .await
+        .expect("the drifted state writes");
+    let error = get_test(db.connection(), &scope, i64::from(test), &settings, 10)
+        .await
+        .expect_err("an unknown Issue link state is reported");
+    assert!(
+        matches!(
+            error,
+            flakeradar_db::DbError::UnusableStoredValue { column, what, ref detail }
+                if column == "issue_links.state"
+                    && what == "an Issue link state"
+                    && detail == "weird"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn store_filed_link_resolves_its_tracker_and_takes_an_explicit_url() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let tracker_id = trackers::ensure_default_github_tracker(db.connection(), FIXTURE_INSTANT)
+        .await
+        .expect("the default Tracker exists");
+    let outcome = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink {
+            tracker_id: Some(tracker_id),
+            destination: None,
+            issue_id: "41".to_owned(),
+            key: "41".to_owned(),
+            url: String::new(),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the store answers");
+    assert_eq!(outcome, StoreFiled::Stored);
+    let link = active_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+    )
+    .await
+    .expect("the link reads")
+    .expect("the link exists");
+    assert_eq!(link.tracker_id, tracker_id);
+    assert_eq!(link.destination, "acme/app");
+    assert_eq!(
+        link.url, "https://github.com/acme/app/issues/41",
+        "an empty URL builds the GitHub URL"
+    );
+
+    let db = TestDb::new().await.expect("a second test database");
+    let test = stored_test(&db).await;
+    let tracker_id = trackers::ensure_default_github_tracker(db.connection(), FIXTURE_INSTANT)
+        .await
+        .expect("the default Tracker exists");
+    let explicit = "https://github.com/acme/elsewhere/issues/8";
+    let outcome = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink {
+            tracker_id: Some(tracker_id),
+            destination: Some("acme/elsewhere".to_owned()),
+            issue_id: "8".to_owned(),
+            key: "8".to_owned(),
+            url: explicit.to_owned(),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the store answers");
+    assert_eq!(outcome, StoreFiled::Stored);
+    let link = active_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+    )
+    .await
+    .expect("the link reads")
+    .expect("the link exists");
+    assert_eq!(link.destination, "acme/elsewhere");
+    assert_eq!(link.url, explicit, "an explicit URL is stored as given");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages the missing Tracker, a refusal, a schema loss and a failed write"
+)]
+async fn store_filed_link_reports_a_missing_tracker_refusal_and_write_failure() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let missing = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink {
+            tracker_id: Some(999_999),
+            destination: None,
+            issue_id: "5".to_owned(),
+            key: "5".to_owned(),
+            url: String::new(),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("a missing Tracker is refused");
+    assert!(
+        matches!(
+            missing,
+            flakeradar_db::DbError::Database(sea_orm::DbErr::RecordNotFound(ref message))
+                if message == "Tracker not found"
+        ),
+        "{missing}"
+    );
+
+    let db = TestDb::new().await.expect("a second test database");
+    let project = make_project()
+        .repo("acme/none")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project).create(&db).await.id;
+    let repo = repos::Entity::find_by_id(project.repo_id)
+        .one(db.connection())
+        .await
+        .expect("the Repo reads")
+        .expect("the Repo exists");
+    let mut update = repo.into_active_model();
+    update.use_default_tracker = Set(false);
+    update.tracker_id = Set(None);
+    update
+        .update(db.connection())
+        .await
+        .expect("the Repo uses no Tracker");
+    let refused = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(5),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("a Repo without a Tracker is refused");
+    assert!(
+        matches!(
+            refused,
+            flakeradar_db::DbError::Database(sea_orm::DbErr::RecordNotFound(ref message))
+                if message == "the Repo uses no Tracker"
+        ),
+        "{refused}"
+    );
+
+    let db = TestDb::new().await.expect("a third test database");
+    let test = stored_test(&db).await;
+    db.connection()
+        .execute_unprepared("DROP TABLE trackers CASCADE")
+        .await
+        .expect("the Tracker table drops");
+    let failed = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(5),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("a database failure is reported");
+    assert!(
+        matches!(failed, flakeradar_db::DbError::Database(_)),
+        "{failed}"
+    );
+
+    let db = TestDb::new().await.expect("a fourth test database");
+    let test = stored_test(&db).await;
+    for statement in [
+        "CREATE FUNCTION fail_link_store() RETURNS trigger AS $$ BEGIN \
+         RAISE EXCEPTION 'the link store is broken'; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_link_store BEFORE INSERT ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION fail_link_store()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the failing trigger installs");
+    }
+    let failed = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(5),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("a non-foreign-key write failure is reported");
+    assert!(
+        matches!(failed, flakeradar_db::DbError::Database(_)),
+        "{failed}"
+    );
+}
+
+#[tokio::test]
+async fn record_check_moves_a_link_to_another_destination_and_issue() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let tracker_id = trackers::ensure_default_github_tracker(db.connection(), FIXTURE_INSTANT)
+        .await
+        .expect("the default Tracker exists");
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    let at = FIXTURE_INSTANT + TimeDelta::minutes(3);
+    let moved = record_check(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        tracker_id,
+        "12",
+        Check::Moved {
+            destination: "acme/moved".to_owned(),
+            issue_id: "99".to_owned(),
+            key: "99".to_owned(),
+            url: "https://github.com/acme/moved/issues/99".to_owned(),
+            state: IssueState::Open,
+        },
+        at,
+    )
+    .await
+    .expect("the move writes");
+    assert!(moved, "the moved row is updated");
+    let link = active_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+    )
+    .await
+    .expect("the link reads")
+    .expect("the link exists");
+    assert_eq!(link.destination, "acme/moved");
+    assert_eq!(link.issue_id, "99");
+    assert_eq!(link.key, "99");
+    assert_eq!(link.url, "https://github.com/acme/moved/issues/99");
+    assert_eq!(link.state, IssueState::Open);
+    assert_eq!(link.checked_at, Some(at));
+}
+
+#[tokio::test]
+async fn a_candidate_read_reports_a_resolution_database_error() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    db.connection()
+        .execute_unprepared("DROP TABLE trackers CASCADE")
+        .await
+        .expect("the Tracker table drops");
+    let gate = flakeradar_db::filing::FilingGate::new(0.0, 0, 0, None);
+    let error = flakeradar_db::filing::test_candidates(
+        db.connection(),
+        &[test],
+        &gate,
+        50,
+        FIXTURE_INSTANT.fixed_offset(),
+    )
+    .await
+    .expect_err("the failed resolution is reported");
+    assert!(
+        matches!(error, flakeradar_db::DbError::Database(_)),
+        "{error}"
+    );
 }

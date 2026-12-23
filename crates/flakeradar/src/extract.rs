@@ -740,6 +740,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_path_names_the_index() {
+        let failure = serde_path_to_error::deserialize::<_, Vec<i64>>(Value::from(vec!["seven"]))
+            .expect_err("a string is no integer");
+        let issue = issue_for(failure.path(), "invalid type: string, expected i64");
+        assert_eq!(
+            issue.loc,
+            vec![LocSegment::Field("query".to_owned()), LocSegment::Index(0)]
+        );
+    }
+
+    #[test]
     fn a_path_issue_names_the_type_it_could_not_read() {
         let loc = vec![
             LocSegment::Field("path".to_owned()),

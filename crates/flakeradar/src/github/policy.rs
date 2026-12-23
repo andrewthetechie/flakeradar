@@ -221,12 +221,9 @@ pub(super) enum Call {
         /// What the operation does with the answer.
         action: Action,
     },
-    /// Nothing answered. The same table judged that, so an outage costs what the
-    /// operation's `Unreachable` cell says rather than what a call site assumed.
-    Unreachable {
-        /// What the operation does with no answer at all.
-        action: Action,
-    },
+    /// Nothing answered. A transport failure ends every operation's batch,
+    /// except a post-delete close, which decides that at its own call site.
+    Unreachable,
 }
 
 impl Call {
@@ -236,7 +233,7 @@ impl Call {
     pub(super) fn verdict(&self) -> Verdict {
         match self {
             Self::Answered { verdict, .. } => *verdict,
-            Self::Unreachable { .. } => Verdict::Unreachable,
+            Self::Unreachable => Verdict::Unreachable,
         }
     }
 
@@ -270,9 +267,26 @@ pub(super) async fn step(
         }
         Err(error) => {
             log(&error);
-            Call::Unreachable {
-                action: action(operation, Verdict::Unreachable),
-            }
+            Call::Unreachable
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Answer, BatchStop, Call, Verdict};
+
+    #[test]
+    fn a_call_reports_the_verdict_it_got_and_the_stop_it_asks_for() {
+        let answered = Call::Answered {
+            answer: Answer::new(429, reqwest::header::HeaderMap::new(), String::new()),
+            verdict: Verdict::RateLimited,
+            action: Action::Stop,
+        };
+        assert_eq!(answered.verdict(), Verdict::RateLimited);
+        assert_eq!(answered.stop(), BatchStop::RateLimited);
+        let unreachable = Call::Unreachable;
+        assert_eq!(unreachable.verdict(), Verdict::Unreachable);
+        assert_eq!(unreachable.stop(), BatchStop::Unreachable);
     }
 }

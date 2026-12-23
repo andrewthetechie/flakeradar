@@ -445,7 +445,7 @@ async fn file_one(
         Call::Answered { answer, action, .. } => (answer, action),
         // Filing never carries on without an answer, which is the table's own
         // `File`/`Unreachable` cell.
-        Call::Unreachable { .. } => return Filed::Stop(call.stop()),
+        Call::Unreachable => return Filed::Stop(call.stop()),
     };
     match filing {
         Action::Use => record_filed(db, request, &answer, api, clock).await,
@@ -533,7 +533,7 @@ async fn reopen_one(
         Call::Answered { answer, action, .. } => (answer, action),
         // A reopen never carries on without an answer, which is the table's own
         // `Reopen`/`Unreachable` cell.
-        Call::Unreachable { .. } => return Reopened::Decided(Filed::Stop(call.stop())),
+        Call::Unreachable => return Reopened::Decided(Filed::Stop(call.stop())),
     };
     match filing {
         Action::Use => {

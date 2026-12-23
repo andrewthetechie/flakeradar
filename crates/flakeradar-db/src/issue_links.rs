@@ -713,16 +713,14 @@ fn fk_violation(error: &DbErr) -> Option<String> {
     if !text.contains("23503") && !text.contains("foreign key constraint") {
         return None;
     }
-    for name in [
+    [
         "issue_links_test_case_id_fkey",
         "issue_links_job_id_fkey",
         "issue_links_tracker_id_fkey",
-    ] {
-        if text.contains(name) {
-            return Some(name.to_owned());
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|name| text.contains(name))
+    .map(str::to_owned)
 }
 
 /// Stores the issue FlakeRadar just filed: one upsert that replaces a closed row

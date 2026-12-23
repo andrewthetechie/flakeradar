@@ -1297,3 +1297,37 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
     .expect("the empty read answers");
     assert!(empty.is_empty());
 }
+
+#[tokio::test]
+async fn a_failed_unlink_query_answers_the_plain_text_500() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    db.connection()
+        .execute_unprepared("DROP TABLE issue_links CASCADE")
+        .await
+        .expect("the table is dropped");
+    let reply = delete(&test_app(&db), &format!("/api/tests/{}/issue", test.id)).await;
+    assert_eq!(reply.status, 500);
+    assert_eq!(reply.text(), "Internal Server Error");
+}
+
+#[tokio::test]
+async fn linking_a_repo_that_uses_no_tracker_is_not_linkable() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET use_default_tracker = false, tracker_id = NULL \
+             WHERE name = 'acme/app'",
+        )
+        .await
+        .expect("the Repo uses no Tracker");
+    let reply = put(
+        &test_app(&db),
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reply.json()["detail"], json!("the Repo uses no Tracker"));
+}

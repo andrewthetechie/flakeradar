@@ -1477,3 +1477,37 @@ async fn the_sync_keeps_the_links_url_when_the_answer_has_no_usable_url() {
         "a non-http URL keeps the stored URL"
     );
 }
+
+#[tokio::test]
+async fn a_linked_row_with_an_unusable_issue_id_is_stamped_without_a_request() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE issue_links SET issue_id = 'not-a-number' WHERE test_case_id = {test}"
+        ))
+        .await
+        .expect("the unusable id writes");
+    let server = MockServer::start().await;
+
+    github::sync_closed_issues(
+        db.connection(),
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+
+    assert!(
+        requested_paths(&server).await.is_empty(),
+        "an unusable issue id is never sent as a GET"
+    );
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(link.number, Some(12), "the stored key survives");
+    assert!(
+        link.checked(),
+        "the row was answered for, so it rotates without a request"
+    );
+}

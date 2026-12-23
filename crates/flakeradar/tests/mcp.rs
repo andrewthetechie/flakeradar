@@ -2251,6 +2251,24 @@ async fn a_failing_link_is_an_error_result() {
 }
 
 #[tokio::test]
+async fn a_failing_unlink_is_an_error_result() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let flaky = seed(&db).await;
+    sea_orm::ConnectionTrait::execute_unprepared(db.connection(), "DROP TABLE issue_links CASCADE")
+        .await
+        .expect("the table is dropped");
+    let reply = rpc(
+        &app,
+        "tools/call",
+        Some("unlink_issue"),
+        json!({"name": "unlink_issue", "arguments": {"test_id": flaky}}),
+    )
+    .await;
+    let _ = assert_raised(&reply, "unlink_issue");
+}
+
+#[tokio::test]
 async fn the_transport_answers_over_a_real_socket() {
     // Everything else in this file drives the router with `oneshot`; this binds a
     // port and speaks HTTP to it, so the framing, the headers and the stateless
