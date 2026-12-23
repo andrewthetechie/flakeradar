@@ -1855,6 +1855,109 @@ async fn stopping_waits_for_a_filing_post_and_keeps_its_link() {
     );
 }
 
+#[tokio::test]
+async fn an_outcome_requeued_by_a_broken_registry_is_retried_slowly_and_then_files() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers RENAME TO trackers_hidden")
+        .await
+        .expect("the table is hidden");
+    let log = CapturedLog::install();
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
+    within(
+        "the requeued outcome is retried after its delay",
+        Duration::from_secs(4),
+        async {
+            while log.lines_holding("Tracker filing requeued").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await;
+    let requeues = log.lines_holding("Tracker filing requeued").len();
+    assert!(
+        requeues <= 3,
+        "the broken registry is not hammered in a tight loop: {requeues}"
+    );
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers_hidden RENAME TO trackers")
+        .await
+        .expect("the table is restored");
+    wait_until("the restored registry files the outcome once", || async {
+        stored_number(&db, test).await == Some(7)
+    })
+    .await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+    drop(log);
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![("POST".to_owned(), "/repos/acme/app/issues".to_owned())],
+        "the outcome files exactly once after the registry returns"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_broken_registry_during_a_slice_drain_still_stops_at_the_signal() {
+    let db = TestDb::new().await.expect("a test database");
+    let linked = linked_test(&db, 12).await;
+    let test = flaky_test(&db).await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(GatedAnswer::state(arrived, release_rx, "open"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 77})))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    arrived_rx.await.expect("the sync GET is in flight");
+    LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers RENAME TO trackers_hidden")
+        .await
+        .expect("the table is hidden");
+    release_tx.send(()).expect("the sync GET is released");
+    within(
+        "the stop signal ends the drain with a broken registry",
+        STOP_BOUND,
+        LeaderTask::stop(&worker),
+    )
+    .await
+    .expect("the task stops");
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers_hidden RENAME TO trackers")
+        .await
+        .expect("the table is restored");
+    assert_eq!(stored_number(&db, linked).await, Some(12));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_sync_slice_lets_a_queued_filing_run_before_the_next_slice() {
     let db = TestDb::new().await.expect("a test database");

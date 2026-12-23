@@ -27,6 +27,13 @@ use crate::worker::{LeaderRun, LeaderTask};
 /// How many outcomes the queue holds before it drops the oldest.
 pub const QUEUE_MAX: usize = 1000;
 
+/// How long a requeued outcome waits before its next try.
+///
+/// A database that is starting again must not be hammered, and a read that was
+/// just denied must not be retried in a tight loop. It follows the worker's own
+/// poll delay.
+const RETRY_DELAY: Duration = flakeradar_core::defaults::WORKER_POLL;
+
 fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -92,14 +99,16 @@ impl Shared {
         None
     }
 
-    async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) {
+    /// Files one outcome, answering `false` when the registry could not be read
+    /// and the outcome went back on the queue.
+    async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) -> bool {
         let Some(loaded) = self.load().await else {
             tracing::warn!(
                 name: "tracker.registry_requeued",
                 "Tracker filing requeued the outcome after its registry could not be read"
             );
             self.push(outcome);
-            return;
+            return false;
         };
         on_report_processed_with(
             &self.pool,
@@ -110,6 +119,7 @@ impl Shared {
             stop,
         )
         .await;
+        true
     }
 
     /// Starts a sync pass, or stamps the interval when the registry cannot be read.
@@ -135,9 +145,12 @@ impl Shared {
             )
             .await;
         // A slice yields to queued filings: drain what is waiting now before
-        // the next slice continues this pass.
+        // the next slice continues this pass. A requeued outcome stays queued
+        // for the main loop, never in a tight retry here.
         while let Some(outcome) = self.queue.pop() {
-            self.file(outcome, stop).await;
+            if !self.file(outcome, stop).await {
+                break;
+            }
             self.queue.finish();
         }
         if !pending {
@@ -180,8 +193,14 @@ impl Shared {
                     }
                     Some(seconds) => {
                         if let Some(outcome) = self.next_outcome(seconds, cancel).await {
-                            self.file(outcome, cancel).await;
-                            self.queue.finish();
+                            if self.file(outcome, cancel).await {
+                                self.queue.finish();
+                            } else {
+                                tokio::select! {
+                                    () = cancel.cancelled() => {}
+                                    () = tokio::time::sleep(RETRY_DELAY) => {}
+                                }
+                            }
                         }
                         continue;
                     }
