@@ -139,12 +139,11 @@ export function UsersPage() {
     setLinkConfirm({ user, lastLocalAdmin });
   };
 
-  const confirmLink = async () => {
-    if (linkConfirm === null) return;
+  const confirmLink = async (user: AdminUser) => {
     setLinkConfirmBusy(true);
     setLinkConfirmError(null);
     try {
-      await createLinkFor(linkConfirm.user);
+      await createLinkFor(user);
       setLinkConfirm(null);
     } catch (e) {
       setLinkConfirmError(e instanceof ApiRequestError ? e.detail : String(e));
@@ -404,7 +403,7 @@ export function UsersPage() {
           busy={linkConfirmBusy}
           error={linkConfirmError}
           onClose={() => setLinkConfirm(null)}
-          onConfirm={() => void confirmLink()}
+          onConfirm={() => void confirmLink(linkConfirm.user)}
         />
       )}
       {confirming && (

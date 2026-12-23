@@ -103,6 +103,31 @@ describe("provider button", () => {
 });
 
 describe("single-use link page", () => {
+  it("ignores a link preview that answers or fails after the page is gone", async () => {
+    for (const kind of ["resolve", "reject"] as const) {
+      at(`/login?link=secret-gone-${kind}`);
+      let settle: (value: Response | Error) => void = () => {};
+      const pending = new Promise<Response>((resolve, reject) => {
+        settle = (value) => (value instanceof Error ? reject(value) : resolve(value));
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => (url === "/api/auth/link" ? pending : unmatched(url))),
+      );
+      const { unmount } = render(
+        <LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />,
+      );
+      unmount();
+      settle(kind === "resolve" ? jsonResponse(200, { username: "carol" }) : new Error("offline"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.body.textContent).not.toContain("carol");
+      expect(document.body.textContent).not.toContain("offline");
+      cleanup();
+    }
+  });
+
   it("removes the secret at once, names the User before the button works, and posts it only in bodies", async () => {
     const user = userEvent.setup();
     at("/login?link=secret-token-1&next=%2Faccount");
