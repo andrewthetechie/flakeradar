@@ -657,7 +657,7 @@
             "type": "number"
           },
           "repo": {
-            "description": "The Repo's `owner/name`.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`.",
             "type": "string"
           },
           "reports": {
@@ -1444,7 +1444,7 @@
             "type": "string"
           },
           "repo": {
-            "description": "The Repo's `owner/name`.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`.",
             "type": "string"
           },
           "summary": {
@@ -1696,7 +1696,7 @@
             "type": "string"
           },
           "url": {
-            "description": "A GitHub permalink at the last failing commit, when one exists.",
+            "description": "A source permalink on the Repo's Forge, when one is known.",
             "type": [
               "string",
               "null"
@@ -1923,7 +1923,7 @@
             "type": "string"
           },
           "repo": {
-            "description": "The Repo's `owner/name`, normalized on the way in.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`, normalized on the way in.",
             "type": "string"
           }
         },
@@ -2128,13 +2128,31 @@
       },
       "RepoAssignmentIn": {
         "additionalProperties": false,
-        "description": "The Repo assignment request body.",
+        "description": "The Repo assignment request body.\n\nEvery PUT replaces `use_default_tracker`, `tracker_id` and `destination`;\nsend the current choice as well. The Forge pair is kept when both fields\nare absent and cleared when both are `null`.",
         "properties": {
           "destination": {
             "description": "The Repo's own Destination override.",
             "type": [
               "string",
               "null"
+            ]
+          },
+          "forge_address": {
+            "description": "The manual Forge web address; `null` clears it, absent keeps it. Must be set or cleared with `forge_kind`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forge_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ForgeKind",
+                "description": "The manual Forge kind; `null` clears it, absent keeps it. Must be set or cleared with `forge_address`."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "tracker_id": {
@@ -2191,6 +2209,24 @@
               "null"
             ]
           },
+          "effective_forge_address": {
+            "description": "The Forge web base source links use, when one resolves.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_forge_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ForgeKind",
+                "description": "The Forge kind source links use, when one resolves."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "effective_tracker_id": {
             "description": "The effective Tracker, when one resolves.",
             "format": "int32",
@@ -2236,7 +2272,7 @@
             ]
           },
           "repo": {
-            "description": "The Repo's `owner/name`.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`.",
             "type": "string"
           },
           "tracker_id": {
@@ -2295,7 +2331,7 @@
         "description": "One Repo and its Projects.",
         "properties": {
           "name": {
-            "description": "The Repo's `owner/name`.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`.",
             "type": "string"
           },
           "projects": {
@@ -2405,7 +2441,7 @@
             ]
           },
           "repo": {
-            "description": "The Repo's `owner/name`.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`.",
             "type": "string"
           },
           "retry_count": {
@@ -2867,7 +2903,7 @@
             ]
           },
           "repo": {
-            "description": "The Repo's `owner/name`.",
+            "description": "The Repo's `owner/name` or `group/subgroup/name`.",
             "type": "string"
           },
           "suite": {
@@ -3898,7 +3934,7 @@
         "operationId": "assign_repo",
         "parameters": [
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": true,
@@ -5017,7 +5053,7 @@
             }
           },
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": true,
@@ -5135,7 +5171,7 @@
             }
           },
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": true,
@@ -5338,7 +5374,7 @@
         "operationId": "jobs",
         "parameters": [
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": false,
@@ -5465,7 +5501,7 @@
         "operationId": "jobs_summary",
         "parameters": [
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": false,
@@ -5922,7 +5958,7 @@
             }
           },
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": true,
@@ -6223,6 +6259,59 @@
       }
     },
     "/api/repos": {
+      "delete": {
+        "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Repo, 422 for a name the\nidentity rules refuse, and 503 when PostgreSQL aborted the delete for a lock\ncycle with the processor.",
+        "operationId": "delete_repo",
+        "parameters": [
+          {
+            "description": "An API token secret",
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoDeleteOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Repo not found"
+          },
+          "503": {
+            "description": "The delete raced the report processor; retry"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Deletes a Repo and, by cascade, everything in it.",
+        "tags": [
+          "admin"
+        ]
+      },
       "get": {
         "description": "# Errors\n\nAnswers 500 when the query fails.",
         "operationId": "repos",
@@ -6257,71 +6346,7 @@
         ]
       }
     },
-    "/api/repos/{owner}/{name}": {
-      "delete": {
-        "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Repo, 422 for a name the\nidentity rules refuse, and 503 when PostgreSQL aborted the delete for a lock\ncycle with the processor.",
-        "operationId": "delete_repo",
-        "parameters": [
-          {
-            "description": "An API token secret",
-            "in": "header",
-            "name": "x-api-key",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "description": "The Repo's owner",
-            "in": "path",
-            "name": "owner",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The Repo's name",
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepoDeleteOut"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Repo not found"
-          },
-          "503": {
-            "description": "The delete raced the report processor; retry"
-          }
-        },
-        "security": [
-          {
-            "session": []
-          }
-        ],
-        "summary": "Deletes a Repo and, by cascade, everything in it.",
-        "tags": [
-          "admin"
-        ]
-      }
-    },
-    "/api/repos/{owner}/{name}/projects/{project}": {
+    "/api/repos/projects/{project}": {
       "delete": {
         "description": "# Errors\n\nAnswers 401 without the token, 404 for an unknown Repo or Project, 422 for a\nname the identity rules refuse, and 503 when PostgreSQL aborted the delete\nfor a lock cycle with the processor.",
         "operationId": "delete_project",
@@ -6339,18 +6364,9 @@
             }
           },
           {
-            "description": "The Repo's owner",
-            "in": "path",
-            "name": "owner",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "The Repo's name",
-            "in": "path",
-            "name": "name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
+            "in": "query",
+            "name": "repo",
             "required": true,
             "schema": {
               "type": "string"
@@ -6400,7 +6416,7 @@
         "operationId": "test_summary",
         "parameters": [
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": false,
@@ -6452,7 +6468,7 @@
         "operationId": "tests",
         "parameters": [
           {
-            "description": "The Repo's owner/name",
+            "description": "The Repo's name, such as owner/name or group/subgroup/name",
             "in": "query",
             "name": "repo",
             "required": false,
