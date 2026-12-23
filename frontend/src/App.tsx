@@ -31,11 +31,9 @@ import { APP_VERSION } from "./version";
 export default function App() {
   const [view, setView] = useViewState();
   // The signed-in user, from the shell's provider. Null only when App renders
-  // without the shell — which is what its own tests do — and then the access
-  // gate is not active: today's controls stay. The shell only ever mounts App
-  // with a user.
+  // without the shell; a missing provider gives no write controls.
   const auth = useAuthOrNull();
-  const canWrite = auth?.me.access_level !== "read";
+  const canWrite = auth !== null && auth.me.access_level !== "read";
   const [repos, setRepos] = useState<RepoInfo[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [jobSummary, setJobSummary] = useState<JobSummary | null>(null);

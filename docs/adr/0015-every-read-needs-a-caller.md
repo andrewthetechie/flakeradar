@@ -28,4 +28,4 @@ This replaces the parts of ADR 0010 that call reads and quarantine unauthenticat
   period. There is one install, and its operator replaces the CI secrets by hand.
 - A script that reads the API without a token stops working.
 - Prometheus needs an API token with a Scope of all Repos to scrape `/metrics`.
-- A Repo outside the Scope answers 404, not 403, so its name does not leak.
+- A Repo outside the Scope does not leak. A by-id read or write answers 404, not 403. A list, count or search covers only the Repos in the Scope, and the failures endpoint answers 404.

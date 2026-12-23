@@ -43,7 +43,7 @@ A User and an API token both use a Scope. A `repos` list without `all_repos` set
 
 - A request with no valid credential on a protected route answers `401`.
 - A valid credential below the required Access level answers `403`.
-- A read for a Repo outside the Scope answers `404`, as a missing Repo does. Lists, counts, and searches cover only the Repos in the Scope.
+- A list, count or search covers only the Repos in the Scope. A query that names a Repo outside the Scope returns no rows or zero counts. The failures endpoint answers `404` for a Repo outside the Scope, as it does for an unknown Repo.
 - A read or write by id of an existing row outside the Scope answers `404`, as a missing id does. The server then hands the denial to a bounded background path. That path runs the in-memory refusal limit and looks up the Repo. It then writes one `denied` entry. The entry names the Caller, address, action, Repo, and target (`test:<id>` or `job:<id>` for those rows). An id that does not exist leaves no entry of its own. A window can spend all its lookups without finding a row. It then writes one entry without a Repo or a target. That entry names the Caller and, on the next flush, the number of requests counted after it. Work the path drops counts as suppressed.
 - An upload for a Repo outside the Scope answers `403` with `This credential does not cover that Repo.`, whether or not the Repo exists.
 - `GET /metrics` needs a Scope of all Repos. A narrower Scope answers `403` with `This endpoint requires a Scope of all Repos`.
@@ -115,7 +115,7 @@ The server encrypts the authenticator secret with AES-256-GCM under a key from `
 
 Without a key, the server does not offer 2FA. A User who has 2FA enabled still gets the second step when the key is missing or wrong. 2FA is never skipped because of a configuration error. A wrong or missing key refuses authenticator codes with `Authenticator codes cannot be checked on this server. Use a recovery code.` Recovery codes still work.
 
-`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `totp.secrets_unreadable` with the count and restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `stored 2FA secrets cannot be read` with `affected=<n>` and the restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
 
 To restore unreadable secrets, set `FLAKERADAR_ENCRYPTION_KEY` back to their key, or set the old key as `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
 

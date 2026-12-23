@@ -1,8 +1,7 @@
 // The signed-in state the whole UI reads, held by the shell (Root.tsx) and
 // consumed through useAuth(). The context is null only when a component renders
-// without the shell — which is exactly what the dashboard's own tests do; the
-// shell always provides it. App.tsx treats that null as "the gate is not
-// active" (a write user) so its 77 existing renders keep today's controls.
+// without the shell. App.tsx treats that null as no write access, so a missing
+// provider cannot show write controls. The shell always provides it.
 import { createContext, useContext } from "react";
 import type { AuthState, Me } from "./api";
 

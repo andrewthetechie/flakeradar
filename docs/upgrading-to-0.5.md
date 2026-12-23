@@ -44,7 +44,13 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
    docker compose stop flakeradar
    ```
 
-2. Mandatory backup. Do not recreate the old `db` container before this step. The Compose file of 0.3.0 and 0.4.0 cannot start PostgreSQL 19 on the old volume. Run this after the server stops and before 0.5 starts. The command writes the dump to a file on the host:
+2. Mandatory backup. Do not recreate the old `db` container before this step. The Compose files of 0.3.0 and 0.4.0 mount the old volume at `/var/lib/postgresql/data`. PostgreSQL 19 refuses that mount, also when the volume is empty. To run the old version, use the PostgreSQL image with the major version that created the volume. Read the major version from the `PG_VERSION` file in the old volume, then use `postgres:<major>-alpine`. For example:
+
+   ```bash
+   docker run --rm --entrypoint cat -v <project>_flakeradar-pg:/vol postgres:19-alpine /vol/PG_VERSION
+   ```
+
+   Run this after the server stops and before 0.5 starts. The command writes the dump to a file on the host:
 
    ```bash
    mkdir -p ~/flakeradar-backup
@@ -134,7 +140,7 @@ If FlakeRadar uses a PostgreSQL server you run instead of the Compose `db` servi
 - `401` on API calls after the upgrade: the request has no valid credential. Send `X-API-Key` with a token, or sign in.
 - `/setup` remains visible: no User exists yet. Run step 8.
 - `403` with `This credential does not cover that Repo.`: the token's Scope is too narrow. Widen it on `/admin/tokens` with `Edit`, or use the token for that Repo.
-- `404` for a Repo that exists: the Repo is outside the Caller's Scope. Use the same fix.
+- `404` for a Test, Job or Report id that exists: the row is outside the Caller's Scope. Use the same fix. An empty list or a zero count for a Repo that has data also means the Repo is outside the Scope. The failures endpoint also answers `404` for a Repo outside the Scope.
 - `403` with `An admin User session is required`: admin endpoints take a signed-in admin, not an API token. Sign in as an admin on `/admin/users`.
 - MCP clients cannot connect: `FLAKERADAR_PUBLIC_URL` is unset, or it is not HTTPS (or HTTP on a loopback host). Set it and restart.
 - `flakeradar admin create admin` says the username exists: sign in with that User, create another username, or reset its password with `flakeradar admin reset-password <username>`.
@@ -182,7 +188,7 @@ Reports received after the upgrade are lost. Tests, Jobs, Users, tokens and Audi
 
 #### Roll back with the old volume
 
-If the backup is missing, use the old `flakeradar-pg` volume with the PostgreSQL image that created it. An install from before commit `65f8860` used `postgres:17-alpine` and mounted that volume at `/var/lib/postgresql/data`. Do not mount the old volume with `postgres:19-alpine`: it starts an empty database beside the old files.
+If the backup is missing, use the old `flakeradar-pg` volume with the PostgreSQL image that created it. Read the major version from the `PG_VERSION` file in the volume, then use `postgres:<major>-alpine`. An install from before commit `65f8860` used `postgres:17-alpine` and mounted that volume at `/var/lib/postgresql/data`. Do not mount the old volume with `postgres:19-alpine`: it starts an empty database beside the old files.
 
 1. Stop the 0.5 containers and put the old `.env` back:
 

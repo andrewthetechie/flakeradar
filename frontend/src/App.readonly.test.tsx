@@ -110,6 +110,16 @@ describe("read-only dashboard", () => {
     expect(screen.getByRole("button", { name: /ada/ })).toBeInTheDocument();
   });
 
+  it("hides write controls when App renders without the shell's provider", async () => {
+    const h = history(testRow());
+    stubReads(h);
+    window.history.replaceState(null, "", "/?repo=x/y");
+    render(<App />);
+    expect((await screen.findAllByText("renders")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole("columnheader", { name: "Quarantine" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Un-quarantine|Quarantine/ })).toBeNull();
+  });
+
   it("a write user keeps the controls", async () => {
     const h = history(testRow());
     stubReads(h);

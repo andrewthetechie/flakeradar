@@ -14,7 +14,7 @@ Every request to FlakeRadar needs a credential. A request comes from a **User** 
 | Sign in, first-run page, health checks, API description, OAuth discovery | Open |
 | `/mcp/` | A User signed in through [OAuth](mcp.md). An API token gets `401` |
 
-A Repo outside the Caller's Scope answers `404` on reads, as a missing Repo does. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` whether or not the Repo exists. A request with no valid credential answers `401`. A valid credential that lacks the required level answers `403`.
+A by-id read or write of an existing row outside the Caller's Scope answers `404`, as a missing id does. A list, count or search covers only the Repos in the Scope. A query that names a Repo outside the Scope returns no rows or zero counts. The failures endpoint answers `404` for a Repo outside the Scope, as it does for an unknown Repo. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` whether or not the Repo exists. A request with no valid credential answers `401`. A valid credential that lacks the required level answers `403`.
 
 ## Create the first admin
 
@@ -241,7 +241,7 @@ A token page shows status `active`, `expiring`, `expired`, or `revoked`. A token
 
 ### Limit a token
 
-Create the token with the narrowest `Access level` and `Scope` that works. Click `Edit` to change `Name`, `Access level`, `Scope`, or `Expires` later. The change applies to the next request. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` A read outside the Scope answers `404` as a missing Repo does.
+Create the token with the narrowest `Access level` and `Scope` that works. Click `Edit` to change `Name`, `Access level`, `Scope`, or `Expires` later. The change applies to the next request. An upload outside the Scope answers `403` with `This credential does not cover that Repo.` A by-id read outside the Scope answers `404`, as a missing id does. A list, count or search covers only the Repos in the Scope. The failures endpoint answers `404` for a Repo outside the Scope.
 
 ### Rotate a token
 

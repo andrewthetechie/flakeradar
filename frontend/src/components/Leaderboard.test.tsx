@@ -318,4 +318,32 @@ describe("Leaderboard", () => {
     fireEvent.click(screen.getByRole("link", { name: "#9" }));
     expect(onSelect).not.toHaveBeenCalled();
   });
+
+  it("hides the Quarantine column when canWrite is omitted, and shows it for a write user", () => {
+    const { rerender } = render(
+      <Leaderboard
+        tests={[test]}
+        scope={{ repo: null, project: null }}
+        showStable={false}
+        selectedId={null}
+        onSelect={() => {}}
+        onToggleQuarantine={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("columnheader", { name: "Quarantine" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Quarantine/ })).toBeNull();
+    rerender(
+      <Leaderboard
+        tests={[test]}
+        scope={{ repo: null, project: null }}
+        showStable={false}
+        selectedId={null}
+        onSelect={() => {}}
+        onToggleQuarantine={() => {}}
+        canWrite
+      />,
+    );
+    expect(screen.getByRole("columnheader", { name: "Quarantine" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Quarantine" })).toBeInTheDocument();
+  });
 });

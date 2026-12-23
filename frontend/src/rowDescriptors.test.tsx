@@ -143,6 +143,7 @@ interface HarnessProps<K extends string> {
   refresh: () => Promise<void>;
   registry: RowReloadRegistry<K>;
   handlers: DrawerHandlers;
+  canWrite?: boolean;
 }
 
 const noRefresh = async () => {};
@@ -179,6 +180,7 @@ describe("row descriptor slot", () => {
         refresh={noRefresh}
         registry={registry}
         handlers={handlers}
+        canWrite={true}
       />,
     );
     await flush();
@@ -196,6 +198,26 @@ describe("row descriptor slot", () => {
     expect(lastRender()?.kind).toBe("alpha");
     expect(lastRender()?.ctx).toEqual({ id: 501, data: "alpha-501", handlers, canWrite: true });
     expect(screen.queryByTestId("drawer-omega")).toBeNull();
+  });
+
+  it("passes canWrite false when the caller omits it", async () => {
+    const alpha = fakeRow("alpha", (view) => view.test, ["alpha-501"]);
+    const table = tableOf(alpha);
+    const registry = createRowReloadRegistry<FakeKind>();
+
+    render(
+      <Harness
+        table={table}
+        view={testsView(501)}
+        pageNumber={1}
+        refresh={noRefresh}
+        registry={registry}
+        handlers={handlers}
+      />,
+    );
+    await flush();
+
+    expect(lastRender()?.ctx.canWrite).toBe(false);
   });
 
   it("a table with no displayed row loads nothing, registers nothing and renders nothing", async () => {
