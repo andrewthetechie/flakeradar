@@ -56,6 +56,9 @@ html_theme = "furo"
 # /flakeradar/. Relative links in the Markdown keep working there; the 404
 # page needs the prefix because it cannot be relative.
 notfound_urls_prefix = "/flakeradar/"
+# The not-found page links the landing page with this: its `pathto` answers
+# "#" there.
+html_context = {"site_root": notfound_urls_prefix}
 
 # MyST gives every heading an anchor, so both GitHub and the site resolve
 # `#fragment` links the same way. `deflist` parses definition lists, which

@@ -3,8 +3,8 @@
 
 Fails (exit 1, one line per finding) when:
 
-- an expected page is missing: the landing page, the API page, the rustdoc
-  entry page;
+- an expected page is missing: the landing page, the not-found page, the API
+  page, the rustdoc entry page;
 - a local ``href``/``src`` in any HTML file does not resolve to a built file.
   The rustdoc tree is cargo's own output; a `--no-deps` build inlines doc
   text from dependencies whose relative links cannot resolve, so its pages
@@ -37,6 +37,8 @@ OUT = Path(os.environ.get("FLAKERADAR_SITE_OUT", REPO / "target/site"))
 # expected here to be checked the same way.
 EXPECTED = [
     "index.html",
+    # GitHub Pages answers a missing address with this file only.
+    "404.html",
     "reference/http-api.html",
     "openapi.json",
     "redoc.standalone.js",

@@ -358,6 +358,10 @@ class CheckTests(unittest.TestCase):
         problems = check.check(self.out)
         self.assertTrue(any("missing page" in p for p in problems))
 
+    def test_a_missing_not_found_page_fails(self):
+        (self.out / "404.html").unlink()
+        self.assertIn("missing page: 404.html", check.check(self.out))
+
     def test_a_broken_local_link_fails(self):
         (self.out / "index.html").write_text(
             '<a href="no-such-page/">x</a>', encoding="utf-8"
