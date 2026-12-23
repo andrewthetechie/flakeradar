@@ -33,7 +33,7 @@ docs/concepts
 docs/ci-integration
 docs/mcp
 docs/api
-glossary
+Glossary <glossary>
 ```
 
 ```{toctree}

@@ -26,7 +26,9 @@ _RELEASE = next(
 )
 
 project = "FlakeRadar"
-author = "FlakeRadar contributors"
+# NOTICE names the project and its copyright holders, LICENSE is Apache-2.0.
+# One footer line carries both, without restating personal names.
+copyright = "FlakeRadar contributors. Documentation under the Apache License 2.0."
 release = _RELEASE
 version = _RELEASE
 
@@ -52,8 +54,10 @@ html_theme = "furo"
 notfound_urls_prefix = "/flakeradar/"
 
 # MyST gives every heading an anchor, so both GitHub and the site resolve
-# `#fragment` links the same way.
+# `#fragment` links the same way. `deflist` parses definition lists, which
+# `site/index.md` uses; without it their colons leak into the text.
 myst_heading_anchors = 4
+myst_enable_extensions = ["deflist"]
 
 # ADRs, agent guides, perf notes and research stay GitHub-only; the site
 # links to them on GitHub through the `repo_links` extension. `runbooks/`
