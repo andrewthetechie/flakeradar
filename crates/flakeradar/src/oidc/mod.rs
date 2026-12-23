@@ -52,9 +52,11 @@ const JWKS_REFRESH_SECONDS: i64 = 60;
 const METADATA_MAX_AGE_SECONDS: i64 = 60 * 60;
 /// How long cached provider metadata and keys may serve a fallback, in seconds.
 const METADATA_STALE_MAX_SECONDS: i64 = 24 * 60 * 60;
+/// How long to wait after a failed refresh before trying the provider again.
+const REFRESH_RETRY_SECONDS: i64 = 60;
 
 /// Why a provider login or one of its steps failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ProviderError {
     /// The provider settings are incomplete or invalid for use.
     #[error("the identity provider settings are invalid")]
@@ -282,6 +284,7 @@ struct FetchedProvider {
 struct Cache {
     provider: Option<CachedProvider>,
     last_jwks_refresh: Option<DateTime<FixedOffset>>,
+    last_failure: Option<(DateTime<FixedOffset>, ProviderError)>,
     next_generation: u64,
 }
 
@@ -293,6 +296,7 @@ pub struct OidcClient {
     clock: StdMutex<SharedClock>,
     client: reqwest::Client,
     transport: HttpTransport,
+    refresh_lock: Mutex<()>,
     cache: Mutex<Cache>,
 }
 
@@ -411,9 +415,11 @@ impl OidcClient {
             clock: StdMutex::new(clock),
             client,
             transport,
+            refresh_lock: Mutex::new(()),
             cache: Mutex::new(Cache {
                 provider: None,
                 last_jwks_refresh: None,
+                last_failure: None,
                 next_generation: 0,
             }),
         })
@@ -612,40 +618,85 @@ impl OidcClient {
 
     async fn provider(&self) -> Result<CachedProvider, ProviderError> {
         let now = self.now();
-        let mut cache = self.cache.lock().await;
-        if let Some(provider) = &cache.provider
+        let cached = { self.cache.lock().await.provider.clone() };
+        let Some(provider) = cached else {
+            let refresh = self.refresh_lock.lock().await;
+            return self.refresh_provider_locked(refresh).await;
+        };
+        let age = now - provider.fetched_at;
+        if age <= chrono::Duration::seconds(METADATA_MAX_AGE_SECONDS) {
+            return Ok(provider);
+        }
+        if age <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS) {
+            let Ok(refresh) = self.refresh_lock.try_lock() else {
+                return Ok(provider);
+            };
+            return self.refresh_provider_locked(refresh).await;
+        }
+        let refresh = self.refresh_lock.lock().await;
+        self.refresh_provider_locked(refresh).await
+    }
+
+    async fn refresh_provider_locked(
+        &self,
+        _refresh: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<CachedProvider, ProviderError> {
+        let now = self.now();
+        let (cached, last_failure) = {
+            let cache = self.cache.lock().await;
+            (cache.provider.clone(), cache.last_failure.clone())
+        };
+        if let Some(provider) = &cached
             && now - provider.fetched_at <= chrono::Duration::seconds(METADATA_MAX_AGE_SECONDS)
         {
             return Ok(provider.clone());
         }
-        let fetched = match self.fetch_provider().await {
-            Ok(fetched) => fetched,
+        if let Some((failed_at, error)) = &last_failure
+            && now - *failed_at < chrono::Duration::seconds(REFRESH_RETRY_SECONDS)
+        {
+            if let Some(provider) = &cached
+                && now - provider.fetched_at
+                    <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
+            {
+                return Ok(provider.clone());
+            }
+            return Err(error.clone());
+        }
+        match self.fetch_provider().await {
+            Ok(fetched) => {
+                let mut cache = self.cache.lock().await;
+                cache.next_generation += 1;
+                let metadata = fetched.metadata.set_jwks(fetched.jwks.clone());
+                let provider = CachedProvider {
+                    metadata,
+                    jwks: fetched.jwks,
+                    iss_parameter_supported: fetched.iss_parameter_supported,
+                    generation: cache.next_generation,
+                    fetched_at: now,
+                };
+                cache.provider = Some(provider.clone());
+                cache.last_failure = None;
+                Ok(provider)
+            }
             Err(error) => {
-                if let Some(provider) = &cache.provider
-                    && now - provider.fetched_at
+                let mut cache = self.cache.lock().await;
+                cache.last_failure = Some((now, error.clone()));
+                let fallback = cache.provider.clone().filter(|provider| {
+                    now - provider.fetched_at
                         <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
-                {
+                });
+                drop(cache);
+                if let Some(provider) = fallback {
                     tracing::warn!(
                         name: "oidc.provider.refresh_failed",
                         error = %error,
                         "could not refresh the identity provider metadata and keys; using the cached copy",
                     );
-                    return Ok(provider.clone());
+                    return Ok(provider);
                 }
-                return Err(error);
+                Err(error)
             }
-        };
-        cache.next_generation += 1;
-        let metadata = fetched.metadata.set_jwks(fetched.jwks.clone());
-        let provider = CachedProvider {
-            metadata,
-            jwks: fetched.jwks,
-            iss_parameter_supported: fetched.iss_parameter_supported,
-            generation: cache.next_generation,
-            fetched_at: now,
-        };
-        cache.provider = Some(provider.clone());
-        Ok(provider)
+        }
     }
 
     async fn fetch_provider(&self) -> Result<FetchedProvider, ProviderError> {
@@ -690,6 +741,7 @@ impl OidcClient {
         current: &CachedProvider,
         now: DateTime<FixedOffset>,
     ) -> Result<CachedProvider, ProviderError> {
+        let _refresh = self.refresh_lock.lock().await;
         let mut cache = self.cache.lock().await;
         if let Some(cached) = &cache.provider
             && cached.generation > current.generation
@@ -703,8 +755,15 @@ impl OidcClient {
             return Err(ProviderError::UnknownKey);
         }
         cache.last_jwks_refresh = Some(now);
+        drop(cache);
         let jwks_url = current.metadata.jwks_uri().as_str().to_owned();
         let jwks = self.fetch_jwks(&jwks_url).await?;
+        let mut cache = self.cache.lock().await;
+        if let Some(cached) = &cache.provider
+            && cached.generation > current.generation
+        {
+            return Ok(cached.clone());
+        }
         cache.next_generation += 1;
         let metadata = current.metadata.clone().set_jwks(jwks.clone());
         let refreshed = CachedProvider {
@@ -1020,7 +1079,7 @@ mod tests {
         });
 
         let settings = OidcSettings {
-            issuer: "https://id.example.com".to_owned(),
+            issuer: format!("http://127.0.0.1:{port}"),
             client_id: "client".to_owned(),
             client_secret: Secret::new("secret"),
             button_label: "Sign in".to_owned(),
@@ -1029,7 +1088,7 @@ mod tests {
             groups_claim: "groups".to_owned(),
             login_max_age_hours: 24,
         };
-        let client = OidcClient::new(settings, &PublicUrl::parse("https://flake.example.com"))
+        let client = OidcClient::new(settings, &PublicUrl::parse("http://localhost:8000"))
             .expect("the client builds");
         let error = client
             .get(&format!("http://127.0.0.1:{port}/large"), None, 10)

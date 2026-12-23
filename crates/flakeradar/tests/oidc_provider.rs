@@ -608,14 +608,99 @@ async fn provider_metadata_and_keys_refresh_after_an_hour_and_fall_back_for_a_da
         "{logged}"
     );
 
+    clock.advance(chrono::Duration::seconds(30));
+    let (started, logged) = CapturedLog::during_call(client.start()).await;
+    started.expect("the backoff answers from the cache");
+    assert_eq!(provider.discovery_requests(), 3);
+    assert_eq!(provider.jwks_requests(), 2);
+    assert!(
+        logged.is_empty(),
+        "no warning repeats during backoff: {logged}"
+    );
+
+    clock.advance(chrono::Duration::seconds(31));
+    let started = client.start().await.expect("the retry falls back again");
+    let _ = started;
+    assert_eq!(provider.discovery_requests(), 4);
+    assert_eq!(provider.jwks_requests(), 2);
+
     clock.advance(chrono::Duration::hours(24));
     let error = client
         .start()
         .await
         .expect_err("the cache stops answering after a day");
     assert!(matches!(error, ProviderError::Metadata), "{error:?}");
-    assert_eq!(provider.discovery_requests(), 4);
+    assert_eq!(provider.discovery_requests(), 5);
     assert_eq!(provider.jwks_requests(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_cold_starts_share_one_provider_fetch_and_finish_in_one_delay() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.metadata_delay_ms = Some(1_000);
+    });
+    let client = std::sync::Arc::new(client_for(&provider));
+    let begin = tokio::time::Instant::now();
+    let tasks: Vec<_> = std::iter::repeat_with(|| {
+        let client = std::sync::Arc::clone(&client);
+        tokio::spawn(async move { client.start().await })
+    })
+    .take(5)
+    .collect();
+    for task in tasks {
+        task.await
+            .expect("the start task finishes")
+            .expect("every start succeeds");
+    }
+    assert_eq!(provider.discovery_requests(), 1);
+    assert_eq!(provider.jwks_requests(), 1);
+    assert!(
+        begin.elapsed() < std::time::Duration::from_secs(2),
+        "five starts take about one provider delay: {:?}",
+        begin.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_cache_answers_while_another_login_refreshes_it() {
+    let provider = MockProvider::start().await;
+    let clock = SteppedClock::new(instant());
+    let client = std::sync::Arc::new(client_with_clock(
+        &provider,
+        std::sync::Arc::new(clock.clone()),
+    ));
+    client.start().await.expect("the first login starts");
+    clock.advance(chrono::Duration::minutes(61));
+    provider.update(|config| {
+        config.metadata_delay_ms = Some(1_000);
+    });
+    let first = {
+        let client = std::sync::Arc::clone(&client);
+        tokio::spawn(async move { client.start().await })
+    };
+    for _ in 0..1_000 {
+        if provider.discovery_requests() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(provider.discovery_requests(), 2);
+    let began = tokio::time::Instant::now();
+    client
+        .start()
+        .await
+        .expect("the stale cache answers during the refresh");
+    assert!(
+        began.elapsed() < std::time::Duration::from_millis(100),
+        "the cached copy answers at once: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(provider.discovery_requests(), 2);
+    first
+        .await
+        .expect("the refresh task finishes")
+        .expect("the refresh starts the login");
 }
 
 #[tokio::test]
