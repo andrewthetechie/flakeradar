@@ -174,16 +174,22 @@ pub struct TrackerRow {
 
 impl TrackerRow {
     /// The web address issue URLs use, without a trailing slash.
+    ///
+    /// A Tracker address is the web base, and the REST base is derived from it.
+    /// One trailing `/api/v3`, `/api/v4` or `/api/v1` is removed from an
+    /// address that includes it, including under a subpath.
     #[must_use]
     pub fn web_base(&self) -> String {
         let address = self.address.trim_end_matches('/');
         if address.eq_ignore_ascii_case("https://github.com") {
             return "https://github.com".to_owned();
         }
-        address
-            .strip_suffix("/api/v3")
-            .unwrap_or(address)
-            .to_owned()
+        for suffix in ["/api/v3", "/api/v4", "/api/v1"] {
+            if let Some(base) = address.strip_suffix(suffix) {
+                return base.to_owned();
+            }
+        }
+        address.to_owned()
     }
 }
 
