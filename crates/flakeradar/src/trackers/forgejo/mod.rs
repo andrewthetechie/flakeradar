@@ -29,7 +29,7 @@ pub use client::{API_PATH, Answer, Api, Success, TransportError};
 /// normally far shorter.
 const BODY_MAX_CHARS: usize = 65_536;
 
-/// The local Forgejo Tracker HTTP response adapter.
+/// The Forgejo Tracker adapter over the REST API v1.
 #[derive(Clone)]
 pub struct ForgejoTracker {
     row: TrackerRow,

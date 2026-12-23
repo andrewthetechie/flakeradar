@@ -1279,7 +1279,16 @@ async fn stub_create_and_label_answers_are_checked_after_the_fact() {
         .expect_err("a refused label list is an error");
     assert_eq!(error.verdict, Verdict::RepoDenied);
 
-    for destination in ["", "owner", "owner/", "/repo", "owner/repo/extra"] {
+    for destination in [
+        "",
+        "owner",
+        "owner/",
+        "/repo",
+        "owner/repo/extra",
+        "owner/..",
+        "./repo",
+        "owner/.",
+    ] {
         let tracker = tracker_at("http://127.0.0.1:1", TOKEN);
         let error = tracker
             .create_issue(CreateIssue {

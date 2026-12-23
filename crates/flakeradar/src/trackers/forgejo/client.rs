@@ -359,11 +359,17 @@ fn scrubbed_transport(error: &HttpError, token: &str) -> String {
 ///
 /// Forgejo addresses a repository by `owner/repo`; a Destination with another
 /// shape cannot name one. Percent-encoding keeps a name from adding a path
-/// segment or a query to the request.
+/// segment or a query to the request. A `.` or `..` segment is refused because
+/// the URL parser would normalize it to another path.
 #[must_use]
 pub(super) fn destination_path(destination: &str) -> Option<String> {
     let (owner, repo) = destination.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+    if owner.is_empty()
+        || repo.is_empty()
+        || repo.contains('/')
+        || matches!(owner, "." | "..")
+        || matches!(repo, "." | "..")
+    {
         return None;
     }
     Some(format!(
