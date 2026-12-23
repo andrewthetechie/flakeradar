@@ -93,12 +93,7 @@ export function JobLeaderboard({
                 branches={j.impacted_branches}
                 seconds={j.time_lost_seconds}
               />
-              <StatusIssueCell
-                status={j.last_status}
-                issueNumber={j.github_issue_number}
-                issueUrl={j.github_issue_url}
-                issueClosed={j.github_issue_closed}
-              />
+              <StatusIssueCell status={j.last_status} issue={j.issue} />
               <td className="px-4 py-2.5 align-top text-xs whitespace-nowrap text-text-2">
                 {formatDay(j.last_seen_at)}
               </td>

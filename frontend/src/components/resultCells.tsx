@@ -2,7 +2,7 @@
 // status + issue cell and the pills. Copied from Leaderboard.tsx so every scored
 // surface (leaderboards, CI run view) renders identical markup from one module.
 import type { MouseEvent } from "react";
-import type { FailureCategory, Tier, Trend } from "../api";
+import type { FailureCategory, Issue, Tier, Trend } from "../api";
 import { formatScore, isAcknowledged } from "../format";
 import { IssueLink } from "./IssueLink";
 import { scoreColor, TIER_CLASS } from "./scoreStyle";
@@ -157,58 +157,35 @@ export function ImpactCell({
   );
 }
 
-/** The `#N` pill linking FlakeRadar's issue, or nothing when no issue exists. */
+/** The `key` pill linking the Test's or Job's issue, or nothing when unlinked. */
 export function IssuePill({
-  number,
-  url,
-  closed,
+  issue,
   className,
   onClick,
 }: {
-  number: number | null;
-  url: string | null;
-  /** The linked issue was closed as not planned (CONTEXT.md). */
-  closed?: boolean;
+  issue: Issue | null;
   className?: string;
   onClick?: (e: MouseEvent) => void;
 }) {
   return (
     <IssueLink
-      number={number}
-      url={url}
-      closed={closed}
+      issue={issue}
       onClick={onClick}
       className={`rounded-full border border-line px-2 ${className ? `${className} ` : ""}text-link hover:underline`}
-      title="GitHub issue filed by FlakeRadar"
+      title={issue ? `Issue link on ${issue.tracker}` : undefined}
     >
-      #{number}
+      {issue?.key}
     </IssueLink>
   );
 }
 
 /** Last status + issue pill, the two leaderboards' shared cell. */
-export function StatusIssueCell({
-  status,
-  issueNumber,
-  issueUrl,
-  issueClosed,
-}: {
-  status: string;
-  issueNumber: number | null;
-  issueUrl: string | null;
-  /** The linked issue was closed as not planned (CONTEXT.md). */
-  issueClosed?: boolean;
-}) {
+export function StatusIssueCell({ status, issue }: { status: string; issue: Issue | null }) {
   return (
     <td className="col-status px-4 py-2.5 align-top">
       <span className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap text-text-2">
         <StatusMark status={status} /> {status}
-        <IssuePill
-          number={issueNumber}
-          url={issueUrl}
-          closed={issueClosed}
-          onClick={(e) => e.stopPropagation()}
-        />
+        <IssuePill issue={issue} onClick={(e) => e.stopPropagation()} />
       </span>
     </td>
   );

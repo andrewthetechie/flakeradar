@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { aTest } from "../test/fixtures";
+import { aTest, anIssue } from "../test/fixtures";
 import { Leaderboard, scopeLabel } from "./Leaderboard";
 
 const test = aTest({
@@ -82,15 +82,17 @@ describe("Leaderboard", () => {
     expect(screen.queryByText(/runs/)).toBeNull();
   });
 
-  it("labels the issue pill when the linked issue was closed as not planned", () => {
+  it("labels the issue pill when the linked issue was declined", () => {
     render(
       <Leaderboard
         tests={[
           {
             ...test,
-            github_issue_number: 7,
-            github_issue_url: "https://github.com/acme/app/issues/7",
-            github_issue_closed: true,
+            issue: anIssue({
+              key: "7",
+              url: "https://github.com/acme/app/issues/7",
+              state: "declined",
+            }),
           },
         ]}
         scope={{ repo: null, project: null }}
@@ -100,7 +102,7 @@ describe("Leaderboard", () => {
         onToggleQuarantine={() => {}}
       />,
     );
-    expect(screen.getByRole("link", { name: "#7 (closed as not planned)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "7 (declined)" })).toBeInTheDocument();
   });
 
   it("shows no trend mark and no likely-cause badge when there is none", () => {
@@ -304,8 +306,7 @@ describe("Leaderboard", () => {
         tests={[
           {
             ...test,
-            github_issue_number: 9,
-            github_issue_url: "https://github.com/acme/app/issues/9",
+            issue: anIssue({ key: "9", url: "https://github.com/acme/app/issues/9" }),
           },
         ]}
         scope={{ repo: null, project: null }}
@@ -315,7 +316,7 @@ describe("Leaderboard", () => {
         onToggleQuarantine={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("link", { name: "#9" }));
+    fireEvent.click(screen.getByRole("link", { name: "9" }));
     expect(onSelect).not.toHaveBeenCalled();
   });
 

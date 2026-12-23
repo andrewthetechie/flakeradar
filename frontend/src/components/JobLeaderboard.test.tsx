@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { aJob } from "../test/fixtures";
+import { aJob, anIssue } from "../test/fixtures";
 import { JobLeaderboard } from "./JobLeaderboard";
 
 describe("JobLeaderboard", () => {
@@ -389,8 +389,7 @@ describe("JobLeaderboard", () => {
             confirmed_flake_count: 2,
             last_status: "failed",
             last_seen_at: "2026-09-25T00:00:00Z",
-            github_issue_number: 4,
-            github_issue_url: "https://github.com/acme/app/issues/4",
+            issue: anIssue({ key: "4", url: "https://github.com/acme/app/issues/4" }),
           }),
         ]}
         repo="acme/app"
@@ -399,11 +398,11 @@ describe("JobLeaderboard", () => {
         onSelect={onSelect}
       />,
     );
-    fireEvent.click(screen.getByRole("link", { name: "#4" }));
+    fireEvent.click(screen.getByRole("link", { name: "4" }));
     expect(onSelect).not.toHaveBeenCalled();
   });
 
-  it("labels the issue pill when the linked issue was closed as not planned", () => {
+  it("labels the issue pill when the linked issue was declined", () => {
     render(
       <JobLeaderboard
         jobs={[
@@ -418,9 +417,11 @@ describe("JobLeaderboard", () => {
             confirmed_flake_count: 2,
             last_status: "failed",
             last_seen_at: "2026-09-25T00:00:00Z",
-            github_issue_number: 4,
-            github_issue_url: "https://github.com/acme/app/issues/4",
-            github_issue_closed: true,
+            issue: anIssue({
+              key: "4",
+              url: "https://github.com/acme/app/issues/4",
+              state: "declined",
+            }),
           }),
         ]}
         repo="acme/app"
@@ -429,6 +430,6 @@ describe("JobLeaderboard", () => {
         onSelect={vi.fn()}
       />,
     );
-    expect(screen.getByRole("link", { name: "#4 (closed as not planned)" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "4 (declined)" })).toBeInTheDocument();
   });
 });

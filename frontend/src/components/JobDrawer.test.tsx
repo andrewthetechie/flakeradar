@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { JobHistory } from "../api";
-import { aJob } from "../test/fixtures";
+import { aJob, anIssue } from "../test/fixtures";
 import { JobDrawer } from "./JobDrawer";
 
 const history: JobHistory = {
@@ -287,28 +287,26 @@ describe("JobDrawer", () => {
     renderDrawer({
       job: {
         ...history.job,
-        github_issue_number: 8,
-        github_issue_url: "https://github.com/acme/app/issues/8",
+        issue: anIssue({ key: "8", url: "https://github.com/acme/app/issues/8" }),
       },
     });
-    expect(screen.getByRole("link", { name: "issue #8" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "issue 8" })).toHaveAttribute(
       "href",
       "https://github.com/acme/app/issues/8",
     );
   });
 
-  it("labels the linked issue closed as not planned", () => {
+  it("labels the linked issue moved", () => {
     renderDrawer({
       job: {
         ...history.job,
-        github_issue_number: 8,
-        github_issue_url: "https://github.com/acme/app/issues/8",
-        github_issue_closed: true,
+        issue: anIssue({ key: "8", url: "", state: "moved" }),
       },
     });
-    expect(
-      screen.getByRole("link", { name: "issue #8 (closed as not planned)" }),
-    ).toBeInTheDocument();
+    // The Tracker serves no URL for a moved issue, so the label stays text.
+    const anchor = screen.getByText("issue 8 (moved)");
+    expect(anchor.tagName).toBe("A");
+    expect(anchor).not.toHaveAttribute("href");
   });
 
   it("pluralizes unexplained failures", () => {

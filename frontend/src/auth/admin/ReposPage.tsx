@@ -95,7 +95,7 @@ export function ReposPage() {
           label={targetLabel(target)}
           body={
             target.kind === "repo"
-              ? "Every project, test, run, execution, job and report of this repo is deleted in one transaction, and the GitHub issues FlakeRadar filed are closed. This cannot be undone."
+              ? "Every project, test, run, execution, job and report of this repo is deleted in one transaction, and the issues FlakeRadar filed are closed. This cannot be undone."
               : "The tests, runs, executions and reports of this project are deleted. The repo and its other projects stay. This cannot be undone."
           }
           confirmText="Delete"

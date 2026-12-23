@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { CiRunFailedJob, CiRunFailures, CiRunTestFailure } from "../api";
+import { anIssue } from "../test/fixtures";
 import type { CiRunLoad } from "../viewData";
 import { CiRunView } from "./CiRunView";
 
@@ -25,9 +26,7 @@ function failure(over: Partial<CiRunTestFailure> = {}): CiRunTestFailure {
     fail_streak: 0,
     broken: false,
     quarantined: false,
-    github_issue_number: 12,
-    github_issue_url: "https://github.com/a/b/issues/12",
-    github_issue_closed: false,
+    issue: anIssue({ url: "https://github.com/a/b/issues/12" }),
     /** Whether the Test was first seen within the new-test window. */
     new: false,
     ...over,
@@ -47,9 +46,7 @@ function failedJob(over: Partial<CiRunFailedJob> = {}): CiRunFailedJob {
     flakiness_score: 0.4,
     confirmed_flake_count: 1,
     clean_streak: 0,
-    github_issue_number: null,
-    github_issue_url: null,
-    github_issue_closed: false,
+    issue: null,
     ...over,
   };
 }
@@ -153,11 +150,17 @@ describe("CiRunView", () => {
     }
   });
 
-  it("labels the failure issue pill when the issue was closed as not planned", () => {
-    render(<View run={data({ failures: [failure({ github_issue_closed: true })] })} />);
-    expect(screen.getByRole("link", { name: "#12 (closed as not planned)" })).toHaveAttribute(
+  it("labels the failure issue pill when the issue was declined", () => {
+    render(
+      <View
+        run={data({
+          failures: [failure({ issue: anIssue({ state: "declined" }) })],
+        })}
+      />,
+    );
+    expect(screen.getByRole("link", { name: "12 (declined)" })).toHaveAttribute(
       "href",
-      "https://github.com/a/b/issues/12",
+      "https://github.com/acme/app/issues/12",
     );
   });
 
@@ -191,8 +194,7 @@ describe("CiRunView", () => {
               flakiness_score: 0.05,
               confirmed_flake_count: 0,
               quarantined: true,
-              github_issue_number: null,
-              github_issue_url: null,
+              issue: null,
             }),
           ],
           failed_jobs: [failedJob({ summary: true })],
@@ -207,7 +209,7 @@ describe("CiRunView", () => {
     expect(screen.getByText("likely: network")).toBeInTheDocument();
     expect(screen.getByText("0.60")).toBeInTheDocument();
     expect(screen.getByText("flaky")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "#12" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "12" })).toHaveAttribute(
       "href",
       "https://github.com/a/b/issues/12",
     );

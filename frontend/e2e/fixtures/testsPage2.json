@@ -28,9 +28,7 @@
       "quarantine_expires_at": null,
       "acknowledged_until": null,
       "acknowledge_reason": null,
-      "github_issue_number": null,
-      "github_issue_url": null,
-      "github_issue_closed": false,
+      "issue": null,
       "impacted_runs": 1,
       "impacted_branches": 0,
       "time_lost_seconds": 0.75

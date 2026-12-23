@@ -225,12 +225,16 @@ export function auditCsvUrl(q: AuditQuery): string {
 export interface RepoDeleteResult {
   repo: string;
   deleted: { tests: number; executions: number; jobs: number; reports: number };
+  /** Every Issue link key the removed rows stored. */
+  issue_keys: string[];
 }
 
 export interface ProjectDeleteResult {
   repo: string;
   project: string;
   deleted: { tests: number; executions: number; jobs: number; reports: number };
+  /** Every Issue link key the removed Tests stored. */
+  issue_keys: string[];
 }
 
 export const deleteRepo = (repo: string) =>

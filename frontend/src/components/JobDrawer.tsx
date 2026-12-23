@@ -61,18 +61,9 @@ export function JobDrawer({
             {job.summary && <SummaryBadge className="ml-2" />}
           </h2>
           <div className="mb-3 text-xs text-muted">
-            {job.github_issue_number != null && (
-              <>
-                <IssueLink
-                  number={job.github_issue_number}
-                  url={job.github_issue_url}
-                  closed={job.github_issue_closed}
-                  className="text-link underline-offset-2 hover:underline"
-                >
-                  issue #{job.github_issue_number}
-                </IssueLink>
-              </>
-            )}
+            <IssueLink issue={job.issue} className="text-link underline-offset-2 hover:underline">
+              issue {job.issue?.key}
+            </IssueLink>
           </div>
           <div className="mb-4 flex justify-end">
             {canWrite && (

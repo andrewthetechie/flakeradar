@@ -110,12 +110,7 @@ export function Leaderboard({
                 branches={t.impacted_branches}
                 seconds={t.time_lost_seconds}
               />
-              <StatusIssueCell
-                status={t.last_status}
-                issueNumber={t.github_issue_number}
-                issueUrl={t.github_issue_url}
-                issueClosed={t.github_issue_closed}
-              />
+              <StatusIssueCell status={t.last_status} issue={t.issue} />
               {canWrite && (
                 <td className="col-actions px-4 py-2.5 text-right align-top">
                   <button
