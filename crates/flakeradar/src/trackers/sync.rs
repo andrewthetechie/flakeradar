@@ -186,7 +186,7 @@ async fn slice_tracker(
         state.done = true;
         return state;
     };
-    let budget = settings.filing().sync_budget_seconds.max(0.0);
+    let budget = settings.filing().sync_budget_seconds;
     let started = monotonic.now();
     let now = clock.now().with_timezone(&Utc);
     let mut checked_in_slice = 0_usize;

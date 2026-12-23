@@ -34,6 +34,8 @@ pub async fn on_report_processed_with(
     if !ready {
         return;
     }
+    // `EntityKind::ALL` lists Tests first, so the four batches run in the order
+    // this hook has always used: Test filing, Job filing, Test notes, Job notes.
     let mut filed: BTreeMap<EntityKind, BatchReport> = BTreeMap::new();
     for kind in EntityKind::ALL {
         let ids = match kind {
@@ -46,6 +48,10 @@ pub async fn on_report_processed_with(
         }
         let _ = filed.insert(kind, report);
     }
+    // A filing that stopped the store returned above, so this map holds one report
+    // per entity, and it walks its keys in `EntityKind`'s declared order — the
+    // order `EntityKind::ALL` lists. Each entity filters its own note batch
+    // against the ids its own filing linked.
     for (kind, report) in filed {
         let ids: Vec<i32> = match kind {
             EntityKind::Test => &outcome.touched_test_ids,

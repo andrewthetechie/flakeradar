@@ -11,9 +11,8 @@
 use crate::support::github_fixture;
 use crate::support::unstopped;
 use flakeradar::settings::Secret;
-use flakeradar::totp_key::{TotpKey, TotpKeys};
+use flakeradar::totp_key::TotpKeys;
 use flakeradar::trackers::Api;
-use flakeradar::trackers::credential::TrackerToken;
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::registry::{self, TrackerState};
 use flakeradar_test_support::{
@@ -46,9 +45,6 @@ fn other_keys() -> TotpKeys {
     .collect();
     TotpKeys::from_map(&map).expect("the other keys")
 }
-
-// Helper to downcast is intentionally absent; tests that need the concrete
-// GitHub client receive it from `GithubTracker::new` below.
 
 #[tokio::test]
 async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() {
@@ -456,12 +452,6 @@ async fn a_no_credential_tracker_files_nothing_and_sends_no_request() {
     assert!(report.linked.is_empty());
     assert!(server.received_requests().await.expect("record").is_empty());
 }
-
-// Keep imports used by the helper types above.
-const _: fn() = || {
-    let _ = TrackerToken::new("x");
-    let _ = TotpKey::from_base64(TEST_KEY);
-};
 
 #[tokio::test]
 async fn a_json_escaped_token_never_reaches_a_detail_log_last_error_or_debug() {
