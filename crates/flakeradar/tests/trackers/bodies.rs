@@ -23,6 +23,8 @@ use crate::support::{
     link_of, mount_create, unstopped,
 };
 
+const BODY_MAX: usize = 65_536;
+
 #[tokio::test]
 async fn a_field_the_body_prices_differently_is_still_the_written_sentence() {
     // The run hint falls back when no file was reported, and a Test with no line
@@ -47,7 +49,9 @@ async fn a_field_the_body_prices_differently_is_still_the_written_sentence() {
         created_at: FIXTURE_INSTANT,
     }];
     let settings = gh_settings(&[]);
-    let body = github::test_issue_body(&test, &recent, "acme/app", "backend", "", &settings);
+    let body = github::test_issue_body(
+        &test, &recent, "acme/app", "backend", "", &settings, BODY_MAX,
+    );
     assert!(
         body.contains(
             "# Re-run `tests.test_cart::test_total` via your project's test runner (no file path reported)."
@@ -99,8 +103,15 @@ fn the_last_failing_commit_has_no_branch_clause_when_no_branch_was_reported() {
         branch: String::new(),
         created_at: FIXTURE_INSTANT,
     }];
-    let body =
-        github::test_issue_body(&test, &recent, "acme/app", "backend", "", &gh_settings(&[]));
+    let body = github::test_issue_body(
+        &test,
+        &recent,
+        "acme/app",
+        "backend",
+        "",
+        &gh_settings(&[]),
+        BODY_MAX,
+    );
     assert!(
         body.contains("- **Last failing commit:** `abcdef1234567890`\n"),
         "a run that reported no branch names only the commit: {body}"
@@ -160,6 +171,7 @@ fn the_filed_body_matches_the_recorded_bytes() {
         "backend",
         "backend",
         &gh_settings(&[]),
+        BODY_MAX,
     );
     assert_eq!(body, RECORDED_BODY);
 }
@@ -187,9 +199,17 @@ fn both_bodies_name_the_executions_the_filing_reads() {
         confirmed_flake_count: 0,
     };
     let heading = format!("### Last {} executions", github::BODY_EXECUTIONS);
-    let test_body =
-        github::test_issue_body(&test, &[], "acme/app", "backend", "", &gh_settings(&[]));
-    let job_body = github::job_issue_body(&job, "ci", "acme/app", None, &gh_settings(&[]));
+    let test_body = github::test_issue_body(
+        &test,
+        &[],
+        "acme/app",
+        "backend",
+        "",
+        &gh_settings(&[]),
+        BODY_MAX,
+    );
+    let job_body =
+        github::job_issue_body(&job, "ci", "acme/app", None, &gh_settings(&[]), BODY_MAX);
     for body in [test_body, job_body] {
         assert!(
             body.lines().any(|line| line == heading),
@@ -258,7 +278,7 @@ async fn a_job_body_without_history_still_carries_the_table_heading() {
         flakiness_score: score(0.5),
         confirmed_flake_count: 1,
     };
-    let body = github::job_issue_body(&job, "ci", "acme/app", None, &gh_settings(&[]));
+    let body = github::job_issue_body(&job, "ci", "acme/app", None, &gh_settings(&[]), BODY_MAX);
     assert!(body.contains("**Job:** `unit`"), "{body}");
     assert!(body.contains("**Flakiness score:**"), "{body}");
     assert!(!body.contains("Unexplained failures"), "{body}");
@@ -351,7 +371,14 @@ fn a_job_body_names_every_outcome_runner_and_link_it_has() {
         }],
         score_history: Vec::new(),
     };
-    let body = github::job_issue_body(&job, "ci", "acme/app", Some(&history), &gh_settings(&[]));
+    let body = github::job_issue_body(
+        &job,
+        "ci",
+        "acme/app",
+        Some(&history),
+        &gh_settings(&[]),
+        BODY_MAX,
+    );
     assert!(body.contains("| skipped |"), "{body}");
     assert!(
         body.contains("[job](https://ci.example.com/job/9)"),
@@ -635,4 +662,29 @@ async fn a_job_body_omits_the_runner_section_without_an_unexplained_failure() {
     .await;
     let body = only_issue_body(&server).await;
     assert!(!body.contains("Failures by runner"), "{body}");
+}
+
+#[test]
+fn a_body_uses_the_trackers_character_limit() {
+    let test = TestRow {
+        id: 1,
+        classname: "tests.test_cart".to_owned(),
+        name: "test_total".to_owned(),
+        suite: "unit".to_owned(),
+        file: Some("tests/test_cart.py".to_owned()),
+        line: Some(12),
+        fingerprint: digest("unit", "tests.test_cart", "test_total"),
+        flakiness_score: score(0.5),
+        confirmed_flake_count: 2,
+    };
+    let body = github::test_issue_body(
+        &test,
+        &[],
+        "acme/app",
+        "backend",
+        "backend",
+        &gh_settings(&[]),
+        120,
+    );
+    assert!(body.chars().count() <= 120, "{body}");
 }

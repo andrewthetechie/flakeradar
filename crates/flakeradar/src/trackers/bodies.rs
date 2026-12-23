@@ -48,13 +48,6 @@ pub const BODY_RUNNERS: usize = 3;
 /// that name the cause.
 pub const SAMPLE_FAILURE_MAX: usize = 1500;
 
-/// The largest body GitHub accepts, in code points.
-///
-/// The renderer cuts an over-long body on a character boundary with any code
-/// fence closed. Raising it asks GitHub for more than it accepts; lowering it
-/// truncates real evidence early.
-pub const GITHUB_BODY_MAX_CHARS: usize = 65_536;
-
 /// The issue title a filed Test gets.
 pub(crate) fn test_title(classname: &str, name: &str) -> String {
     format!(
@@ -265,9 +258,9 @@ impl Body {
         self.lines.extend(rows);
     }
 
-    /// The body as GitHub receives it, shortened to its limit with fences closed.
-    fn render(self) -> String {
-        fit_body(&self.lines.join("\n"), GITHUB_BODY_MAX_CHARS)
+    /// The body as the Tracker receives it, shortened to its limit with fences closed.
+    fn render(self, max_chars: usize) -> String {
+        fit_body(&self.lines.join("\n"), max_chars)
     }
 }
 
@@ -280,6 +273,7 @@ pub fn test_issue_body(
     project: &str,
     root: &str,
     settings: &Settings,
+    body_max_chars: usize,
 ) -> String {
     let mut body = Body::new(format!(
         "FlakeRadar detected a flaky test: `{}::{}`",
@@ -352,7 +346,7 @@ pub fn test_issue_body(
         "_Fingerprint: `{}`_",
         safe_code(&format!("{}", test.fingerprint))
     ));
-    body.render()
+    body.render(body_max_chars)
 }
 
 /// How a body names a Test's Location, or says the runner reported none.
@@ -422,6 +416,7 @@ pub fn job_issue_body(
     repo: &str,
     history: Option<&JobHistoryOut>,
     settings: &Settings,
+    body_max_chars: usize,
 ) -> String {
     let mut body = Body::new(format!(
         "FlakeRadar detected a flaky CI job: `{}` / `{}`",
@@ -454,7 +449,7 @@ pub fn job_issue_body(
         "|---|---|---|---|---|---|",
         rows,
     );
-    body.render()
+    body.render(body_max_chars)
 }
 
 /// The bullets that say what a Job's failures were and which runners they

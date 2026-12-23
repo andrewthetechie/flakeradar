@@ -140,6 +140,7 @@ async fn requests(
     ids: &[i32],
     settings: &Settings,
     clock: &SharedClock,
+    body_limits: &BTreeMap<i32, usize>,
 ) -> Vec<FileRequest> {
     let gate = filing_gate(settings);
     let window = settings.score_window;
@@ -162,6 +163,10 @@ async fn requests(
     let reopen = reopen_map(db, kind, &targets, settings, clock).await;
     let mut batch = Vec::new();
     for candidate in candidates {
+        let body_max_chars = body_limits
+            .get(&candidate.tracker_id())
+            .copied()
+            .unwrap_or(usize::MAX);
         let (title, body) = match &candidate {
             Candidate::Test(c) => {
                 let read = filing::recent_executions(db, c.test.id, BODY_EXECUTIONS).await;
@@ -178,7 +183,15 @@ async fn requests(
                 };
                 (
                     test_title(&c.test.classname, &c.test.name),
-                    test_issue_body(&c.test, &recent, &c.repo, &c.project, &c.root, settings),
+                    test_issue_body(
+                        &c.test,
+                        &recent,
+                        &c.repo,
+                        &c.project,
+                        &c.root,
+                        settings,
+                        body_max_chars,
+                    ),
                 )
             }
             Candidate::Job(c) => {
@@ -205,7 +218,14 @@ async fn requests(
                 };
                 (
                     job_title(&c.pipeline, &c.job.name),
-                    job_issue_body(&c.job, &c.pipeline, &c.repo, history.as_ref(), settings),
+                    job_issue_body(
+                        &c.job,
+                        &c.pipeline,
+                        &c.repo,
+                        history.as_ref(),
+                        settings,
+                        body_max_chars,
+                    ),
                 )
             }
         };
@@ -304,7 +324,15 @@ pub async fn file_for_clients(
     if ids.is_empty() {
         return BatchReport::default();
     }
-    let requests = requests(db, kind, ids, settings, clock).await;
+    let body_limits: BTreeMap<i32, usize> = trackers
+        .iter()
+        .filter_map(|loaded| {
+            loaded
+                .ready()
+                .map(|client| (loaded.tracker.id, client.limits().body_max_chars))
+        })
+        .collect();
+    let requests = requests(db, kind, ids, settings, clock, &body_limits).await;
     let mut by_tracker: BTreeMap<i32, Vec<FileRequest>> = BTreeMap::new();
     for request in requests {
         by_tracker

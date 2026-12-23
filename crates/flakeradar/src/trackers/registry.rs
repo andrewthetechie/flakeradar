@@ -9,10 +9,10 @@ use flakeradar_db::trackers::{self, SealedCredential, TrackerRow};
 use sea_orm::ConnectionTrait;
 
 use crate::totp_key::TotpKeys;
+use crate::trackers::Tracker;
 use crate::trackers::credential::open;
 use crate::trackers::github::GithubTracker;
 use crate::trackers::http::Http;
-use crate::trackers::{Tracker, TrackerLimits};
 
 /// Why a Tracker has no client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +138,4 @@ pub async fn load_one(
     };
     let credential = trackers::tracker_credential(db, id).await?;
     Ok(Some(build(row, credential, keys, http)))
-}
-
-/// A Tracker's limits, when a client is ready.
-#[must_use]
-pub fn limits_of(tracker: &LoadedTracker) -> Option<TrackerLimits> {
-    tracker.ready().map(Tracker::limits)
 }
