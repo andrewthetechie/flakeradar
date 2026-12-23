@@ -1,0 +1,75 @@
+name: Test Forgejo
+description: Start a throwaway Forgejo container for the Forgejo Tracker tests.
+
+# The image is the official Forgejo image from the Forgejo release team at
+# codeberg.org/forgejo/forgejo. Its OCI labels name the source
+# https://codeberg.org/forgejo/forgejo and the licence GPL-3.0-or-later. The
+# digest pins Forgejo 17.0.4 on the release manifest list, and the container is
+# removed by the job's cleanup step.
+
+inputs:
+  port:
+    description: Host port to publish Forgejo on, bound to 127.0.0.1.
+    default: "3390"
+
+runs:
+  using: composite
+  steps:
+    - name: Start Forgejo
+      shell: bash
+      env:
+        PORT: ${{ inputs.port }}
+        CONTAINER: fr435-forgejo
+        IMAGE: codeberg.org/forgejo/forgejo@sha256:e48e91547a2d7dcfc32e667d27a5b168e3e38d08e8d242dcfdc3d945d725ea66
+      run: |
+        set -euo pipefail
+        docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
+        docker run --detach --rm --name "$CONTAINER" \
+          --publish "127.0.0.1:${PORT}:3000" \
+          --env FORGEJO__database__DB_TYPE=sqlite3 \
+          --env "FORGEJO__server__ROOT_URL=http://127.0.0.1:${PORT}/" \
+          --env FORGEJO__server__DOMAIN=127.0.0.1 \
+          --env FORGEJO__security__INSTALL_LOCK=true \
+          --env FORGEJO__service__DISABLE_REGISTRATION=true \
+          "$IMAGE"
+        ready=0
+        for _ in $(seq 1 60); do
+          if curl -fsS "http://127.0.0.1:${PORT}/api/v1/version" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$ready" -ne 1 ]; then
+          echo "::error::Forgejo did not answer on 127.0.0.1:${PORT}"
+          docker logs "$CONTAINER" || true
+          docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
+          exit 1
+        fi
+
+    - name: Create the test user and tokens
+      shell: bash
+      env:
+        PORT: ${{ inputs.port }}
+        CONTAINER: fr435-forgejo
+      run: |
+        set -euo pipefail
+        docker exec -u git "$CONTAINER" forgejo admin user create \
+          --username fr435 --password 'Fr435Password!23' \
+          --email fr435@example.test --admin --must-change-password=false
+        admin=$(docker exec -u git "$CONTAINER" forgejo admin user generate-access-token \
+          --username fr435 --token-name adminall --raw --scopes all | tr -d '\r\n')
+        token=$(docker exec -u git "$CONTAINER" forgejo admin user generate-access-token \
+          --username fr435 --token-name trackerissue --raw --scopes write:issue | tr -d '\r\n')
+        if [ -z "$admin" ] || [ -z "$token" ]; then
+          echo "::error::Forgejo did not issue the test tokens"
+          docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
+          exit 1
+        fi
+        echo "::add-mask::$admin"
+        echo "::add-mask::$token"
+        {
+          echo "FLAKERADAR_TEST_FORGEJO_URL=http://127.0.0.1:${PORT}"
+          echo "FLAKERADAR_TEST_FORGEJO_ADMIN_TOKEN=$admin"
+          echo "FLAKERADAR_TEST_FORGEJO_TOKEN=$token"
+        } >> "$GITHUB_ENV"
