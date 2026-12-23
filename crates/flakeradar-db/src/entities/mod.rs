@@ -27,6 +27,7 @@ pub mod test_executions;
 pub mod test_runs;
 pub mod test_score_history;
 pub mod totp_failures;
+pub mod tracker_write_keys;
 pub mod trackers;
 pub mod user_repos;
 pub mod user_totp;
