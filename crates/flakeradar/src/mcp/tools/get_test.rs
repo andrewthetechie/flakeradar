@@ -31,7 +31,8 @@ pub(super) const TITLE: &str = "Get Test";
 pub(super) const DESCRIPTION: &str =
     "Everything about one test: pass test_id, or repo + project + name
 (+ classname when the name is ambiguous). Returns Location with a
-source permalink on the Repo's Forge, when known, at the last failing commit, the latest failure's
+source permalink on the Repo's Forge, when known, at the last failing \
+commit, the latest failure's\n\
 message and details (traceback, capped at 4 KB), and recent executions.";
 
 /// Whether this tool answers a list, wrapped in `{"result": …}`.
