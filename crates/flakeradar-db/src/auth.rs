@@ -655,6 +655,7 @@ pub async fn create_user_hashed(
                 let mut facts = user_facts(new.access_level, all_repos, &repos);
                 if let Some(fields) = facts.as_object_mut() {
                     let _ = fields.insert("name".to_owned(), json!(username));
+                    let _ = fields.insert("login_method".to_owned(), json!("local"));
                 }
                 facts
             }),

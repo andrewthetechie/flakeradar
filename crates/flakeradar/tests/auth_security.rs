@@ -475,7 +475,7 @@ fn password_and_request_debug_output_never_prints_the_password() {
     assert!(printed.contains("<redacted>"), "{printed}");
     let create = CreateUserBody {
         username: "alice".to_owned(),
-        password: "super-secret-pw-1!".to_owned(),
+        password: Some("super-secret-pw-1!".to_owned()),
         access_level: AccessLevel::Read,
         all_repos: true,
         repos: Vec::new(),

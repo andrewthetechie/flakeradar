@@ -152,6 +152,8 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         accounts::admin_users::enable_user,
         accounts::admin_users::reset_password,
         accounts::admin_users::reset_totp,
+        accounts::admin_users::create_user_link,
+        accounts::admin_users::cancel_user_link,
         accounts::admin_tokens::list_tokens,
         accounts::admin_tokens::create_token,
         accounts::admin_tokens::get_token,

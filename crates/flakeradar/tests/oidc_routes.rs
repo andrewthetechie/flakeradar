@@ -902,3 +902,188 @@ async fn the_provider_routes_are_limited_per_address() {
     .await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
 }
+
+async fn admin_cookie(db: &TestDb, name: &str, now: DateTime<FixedOffset>) -> String {
+    let user = db_auth::create_user(
+        db.connection(),
+        &db_auth::NewUser {
+            username: name.to_owned(),
+            password: PASSWORD.to_owned(),
+            access_level: AccessLevel::Admin,
+            all_repos: true,
+            repos: Vec::new(),
+            must_change_password: false,
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("an admin User");
+    let (_id, secret) = db_auth::create_session(db.connection(), user.id, now, None, None)
+        .await
+        .expect("an admin session");
+    format!("flakeradar_session={secret}")
+}
+
+#[tokio::test]
+async fn admin_creates_a_federated_user_and_manages_its_link() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let cookie = admin_cookie(&db, "root", clock.now()).await;
+    let admin_headers = vec![
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("host", "localhost:8000"),
+    ];
+
+    // Absent password creates a federated User waiting for a link.
+    let created = call(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        &admin_headers,
+        Some(json!({"username": "fed", "access_level": "read", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let user = created.json();
+    assert_eq!(user["login_method"], json!("federated"));
+    assert_eq!(user["provider_groups"], Value::Null);
+    assert_eq!(user["link_expires_at"], Value::Null);
+    assert_eq!(user["last_provider_login_at"], Value::Null);
+    let user_id = user["id"].as_i64().expect("an id");
+
+    // An empty password string is still a refused local password.
+    let empty = call(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        &admin_headers,
+        Some(json!({"username": "empty", "password": "", "access_level": "read", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A link is returned once and previews without being spent.
+    let link_uri = format!("/api/admin/users/{user_id}/link");
+    let first = call(&app, Method::POST, &link_uri, &admin_headers, None).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let first = first.json();
+    let first_url = Url::parse(first["url"].as_str().expect("a URL")).expect("URL parses");
+    assert_eq!(first_url.origin().ascii_serialization(), ORIGIN);
+    assert_eq!(first_url.path(), "/login");
+    let first_secret = first_url
+        .query_pairs()
+        .find(|(key, _)| key == "link")
+        .map(|(_, value)| value.into_owned())
+        .expect("a link secret");
+    assert!(first["expires_at"].is_string());
+    let preview = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &post_headers(ORIGIN),
+        Some(json!({"token": first_secret})),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
+    assert_eq!(preview.json()["username"], json!("fed"));
+
+    // Replacing makes the old link unknown.
+    let second = call(&app, Method::POST, &link_uri, &admin_headers, None).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    let second_url = Url::parse(second.json()["url"].as_str().expect("a URL")).expect("URL");
+    let second_secret = second_url
+        .query_pairs()
+        .find(|(key, _)| key == "link")
+        .map(|(_, value)| value.into_owned())
+        .expect("a link secret");
+    assert_ne!(first_secret, second_secret);
+    let stale = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &post_headers(ORIGIN),
+        Some(json!({"token": first_secret})),
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::NOT_FOUND);
+
+    // The User list shows the active link expiry.
+    let listed = call(&app, Method::GET, "/api/admin/users", &admin_headers, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let listed = listed.json();
+    let fed = listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == json!(user_id))
+        .expect("the federated User");
+    assert_eq!(fed["login_method"], json!("federated"));
+    assert!(fed["link_expires_at"].is_string());
+
+    // 2FA reset is refused for a federated User.
+    let reset = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{user_id}/totp/reset"),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(reset.status, StatusCode::CONFLICT, "{}", reset.text());
+
+    // Cancelling removes the link, and a second cancel answers 404.
+    let cancelled = call(&app, Method::DELETE, &link_uri, &admin_headers, None).await;
+    assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
+    let gone = call(
+        &app,
+        Method::POST,
+        "/api/auth/link",
+        &post_headers(ORIGIN),
+        Some(json!({"token": second_secret})),
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let again = call(&app, Method::DELETE, &link_uri, &admin_headers, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+
+    let actions = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(DISTINCT action) AS total FROM audit_events \
+              WHERE action IN ('link.create', 'link.replace', 'link.cancel')"
+                .to_owned(),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    assert_eq!(
+        actions.try_get::<i64>("", "total").expect("total"),
+        3,
+        "link create, replace and cancel are audited"
+    );
+}
+
+#[tokio::test]
+async fn creating_a_link_is_refused_when_provider_login_is_off() {
+    let (db, clock, app) = site(None, ORIGIN).await;
+    let cookie = admin_cookie(&db, "root", clock.now()).await;
+    let user = pending_user(&db, "fed", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{user}/link"),
+        &[
+            ("cookie", cookie.as_str()),
+            ("origin", ORIGIN),
+            ("host", "localhost:8000"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+}

@@ -28,8 +28,8 @@ use admin_tokens::{
     create_token, get_token, list_tokens, revoke_token, rotate_token, update_token,
 };
 use admin_users::{
-    create_user, delete_user, disable_user, enable_user, get_user, list_users, reset_password,
-    reset_totp, update_user,
+    cancel_user_link, create_user, create_user_link, delete_user, disable_user, enable_user,
+    get_user, list_users, reset_password, reset_totp, update_user,
 };
 
 /// The largest page an admin list returns.
@@ -50,6 +50,10 @@ pub fn router() -> axum::Router<AppState> {
         .route("/api/admin/users/{id}/enable", post(enable_user))
         .route("/api/admin/users/{id}/password", post(reset_password))
         .route("/api/admin/users/{id}/totp/reset", post(reset_totp))
+        .route(
+            "/api/admin/users/{id}/link",
+            post(create_user_link).delete(cancel_user_link),
+        )
         .route("/api/admin/tokens", get(list_tokens).post(create_token))
         .route("/api/admin/tokens/{id}", get(get_token).patch(update_token))
         .route("/api/admin/tokens/{id}/rotate", post(rotate_token))
@@ -260,8 +264,9 @@ pub(super) fn parse_bound(text: &str, end_of_day: bool) -> Result<DateTime<Utc>,
 pub struct CreateUserBody {
     /// The username.
     pub username: String,
-    /// The initial password.
-    pub password: String,
+    /// The initial password; absent or null creates a federated User.
+    #[serde(default)]
+    pub password: Option<String>,
     /// The Access level.
     pub access_level: AccessLevel,
     /// Whether the Scope covers every Repo.
@@ -276,7 +281,7 @@ impl std::fmt::Debug for CreateUserBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CreateUserBody")
             .field("username", &self.username)
-            .field("password", &"<redacted>")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("access_level", &self.access_level)
             .field("all_repos", &self.all_repos)
             .field("repos", &self.repos)
