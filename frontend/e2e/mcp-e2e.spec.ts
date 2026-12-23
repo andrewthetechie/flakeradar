@@ -146,7 +146,7 @@ async function openApproval(page: Page, url: string, clientName: string) {
   await page.goto(url);
   await page.getByLabel("Username").fill(ADMIN.username);
   await page.getByLabel("Password", { exact: true }).fill(ADMIN.password);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await patiently(page.getByRole("heading", { name: clientName })).toBeVisible();
 }
 
