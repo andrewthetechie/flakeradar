@@ -898,6 +898,34 @@ async fn the_same_number_in_another_destination_is_a_conflict_unless_replaced() 
 }
 
 #[tokio::test]
+async fn a_mixed_case_destination_accepts_its_own_issue_url() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("Acme/Triage".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+    let expected = "https://github.com/Acme/Triage/issues/12";
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12, "url": expected}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["url"], json!(expected));
+}
+
+#[tokio::test]
 async fn a_link_route_builds_the_url_on_a_stub_tracker_address() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;

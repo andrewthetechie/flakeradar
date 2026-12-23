@@ -349,7 +349,7 @@ pub(crate) fn check_link(
         let normalized = strip_wire_whitespace(url)
             .trim_end_matches('/')
             .to_lowercase();
-        if normalized != expected {
+        if normalized != expected.to_lowercase() {
             return Err(IssueLinkError::NotLinkable(format!(
                 "url must be {expected}: the issue must be in the {}'s Destination",
                 target.name()
