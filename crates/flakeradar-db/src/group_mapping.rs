@@ -283,10 +283,7 @@ pub async fn replace_rules(
             .await?;
             let _ = oauth::end_grants_for(&transaction, &lost, now).await?;
         }
-        for (user_id, username, old, new) in audits {
-            record_access_update(&transaction, user_id, username, &old, &new, actor, ip, now)
-                .await?;
-        }
+        record_access_updates(&transaction, &audits, actor, ip, now).await?;
     }
 
     if changed_rules {
@@ -631,6 +628,53 @@ pub(crate) async fn record_access_update(
         },
     )
     .await?;
+    Ok(())
+}
+
+/// Records one `user.update` Audit entry for each access change in one statement.
+async fn record_access_updates(
+    db: &impl ConnectionTrait,
+    audits: &[(i64, &str, MappedAccess, MappedAccess)],
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    if audits.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<JsonValue> = audits
+        .iter()
+        .map(|(user_id, username, old, new)| {
+            json!({
+                "target": user_id.to_string(),
+                "detail": {
+                    "name": username,
+                    "old": access_facts(old),
+                    "new": access_facts(new),
+                    "source": "group_mapping",
+                },
+            })
+        })
+        .collect();
+    let caller = audit::AuditCaller::from(actor);
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO audit_events \
+         (at, caller_kind, caller_id, caller_name, client_name, secret_id, action, repo, target, outcome, ip, detail) \
+         SELECT $1, $2, $3, $4, $5, $6, 'user.update', NULL, r.target, 'ok', $7, r.detail \
+           FROM jsonb_to_recordset($8::jsonb) AS r(target text, detail jsonb)",
+        vec![
+            Value::from(now),
+            Value::from(caller.kind.as_str().to_owned()),
+            caller.id.map_or(Value::BigInt(None), Value::from),
+            Value::from(caller.name),
+            caller.client_name.map_or(Value::String(None), Value::from),
+            caller.secret_id.map_or(Value::BigInt(None), Value::from),
+            ip.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::from(JsonValue::Array(rows)),
+        ],
+    );
+    db.execute_raw(statement).await?;
     Ok(())
 }
 

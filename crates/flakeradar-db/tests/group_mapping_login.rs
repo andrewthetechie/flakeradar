@@ -16,8 +16,9 @@ use flakeradar_db::auth::UserPatch;
 use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
 use flakeradar_db::group_mapping::{preview_rules, replace_rules};
 use flakeradar_db::link;
-use flakeradar_test_support::{FIXTURE_INSTANT, TestDb, wait_until};
-use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
+use flakeradar_db::{DbSettings, connect_session};
+use flakeradar_test_support::{CapturedLog, FIXTURE_INSTANT, TestDb, wait_until};
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement, TransactionTrait};
 
 fn rule(group: &str, level: AccessLevel, all: bool, repos: &[&str]) -> MappingRule {
     let scope = if all {
@@ -73,6 +74,67 @@ async fn count(db: &TestDb, from_where: &str) -> i64 {
         &format!("SELECT count(*)::bigint AS value FROM {from_where}"),
     )
     .await
+}
+
+async fn insert_numbered_federated_users(db: &TestDb, count: usize) {
+    let mut values = Vec::new();
+    for index in 0..count {
+        values.push(format!(
+            "('user-{index}', 'user-{index}', NULL, 'read', true, now(), 'test')"
+        ));
+    }
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, \
+              created_at, created_by_name) VALUES {}",
+            values.join(", ")
+        ))
+        .await
+        .expect("the federated Users insert");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO user_identities \
+             (user_id, issuer, subject, groups, created_at, updated_at) \
+             SELECT id, 'https://issuer.example', 'subject-' || split_part(username_key, '-', 2), '[\"team\"]'::jsonb, \
+                    now(), now() \
+               FROM users WHERE username_key LIKE 'user-%'",
+        )
+        .await
+        .expect("the identities insert");
+}
+
+async fn count_save_statements(
+    db: &TestDb,
+    rules: &[MappingRule],
+    expected_before: &[MappingRule],
+    expected_change: u64,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> usize {
+    let preview = preview_rules(db.connection(), rules, None)
+        .await
+        .expect("preview");
+    // The test pool logs every SQL statement at INFO, so the capture sees each
+    // statement that the save runs.
+    let log = CapturedLog::install();
+    let saved = replace_rules(
+        db.connection(),
+        rules,
+        &preview,
+        expected_before,
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("the save commits");
+    let statements = log.lines_holding("sqlx::query").len();
+    drop(log);
+    assert_eq!(
+        saved.change, expected_change,
+        "the save changes the expected Users"
+    );
+    statements
 }
 
 #[expect(
@@ -1049,40 +1111,15 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
     let old_rule = rule("team", AccessLevel::Read, true, &[]);
     seed_rules(&db, std::slice::from_ref(&old_rule), now).await;
 
-    let mut values = Vec::new();
-    for index in 0..200 {
-        values.push(format!(
-            "('user-{index}', 'user-{index}', NULL, 'read', true, now(), 'test')"
-        ));
-    }
-    db.connection()
-        .execute_unprepared(&format!(
-            "INSERT INTO users \
-             (username, username_key, password_hash, access_level, all_repos, \
-              created_at, created_by_name) VALUES {}",
-            values.join(", ")
-        ))
-        .await
-        .expect("200 federated Users");
-    db.connection()
-        .execute_unprepared(
-            "INSERT INTO user_identities \
-             (user_id, issuer, subject, groups, created_at, updated_at) \
-             SELECT id, 'https://issuer.example', 'subject-' || split_part(username_key, '-', 2), '[\"team\"]'::jsonb, \
-                    now(), now() \
-               FROM users WHERE username_key LIKE 'user-%'",
-        )
-        .await
-        .expect("200 identities");
+    insert_numbered_federated_users(&db, 200).await;
 
     let new_rule = rule("team", AccessLevel::Write, false, &["acme/x"]);
-    let new_rules = vec![new_rule];
+    let new_rules = vec![new_rule.clone()];
     let preview = preview_rules(db.connection(), &new_rules, None)
         .await
         .expect("preview");
     assert_eq!(preview.change, 200);
 
-    let started = std::time::Instant::now();
     let last_user = scalar(
         &db,
         "SELECT max(id)::bigint AS value FROM users WHERE username_key LIKE 'user-%'",
@@ -1098,7 +1135,7 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
     let save_connection = db.connection().clone();
     let save_rules = new_rules.clone();
     let save_preview = preview;
-    let save_before = vec![old_rule];
+    let save_before = vec![old_rule.clone()];
     let save = tokio::spawn(async move {
         replace_rules(
             &save_connection,
@@ -1126,7 +1163,15 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
             .await
         }));
     }
-    wait_for_lock_wait(&db, "pg_advisory_xact_lock_shared").await;
+    // The pool has five connections: the blocker and the save hold two, and
+    // the three remaining connections let three logins wait on the shared
+    // lock. The other logins wait for a pool connection. The probe uses its
+    // own connection so it cannot compete with the logins for the pool.
+    let probe = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a separate probe connection");
+    wait_for_lock_wait_count_on(&probe, "pg_advisory_xact_lock_shared", 3).await;
+    probe.close().await.expect("the probe closes");
     blocker.commit().await.expect("the save resumes");
     for login in logins {
         let outcome = login
@@ -1142,12 +1187,7 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
         .await
         .expect("the save task finishes")
         .expect("the save commits");
-    let elapsed = started.elapsed();
     assert_eq!(saved.change, 200);
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "the set-based save stays under two seconds, took {elapsed:?}"
-    );
 
     let user = scalar(
         &db,
@@ -1172,6 +1212,46 @@ async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
         (level.as_str(), all, repos),
         ("write", false, vec!["acme/x".to_owned()]),
         "a login after the save reads the new rules"
+    );
+
+    let large_statements = count_save_statements(
+        &db,
+        std::slice::from_ref(&old_rule),
+        std::slice::from_ref(&new_rule),
+        200,
+        now,
+    )
+    .await;
+
+    let small_db = TestDb::new().await.expect("a small test database");
+    seed_rules(&small_db, std::slice::from_ref(&new_rule), now).await;
+    insert_numbered_federated_users(&small_db, 2).await;
+    small_db
+        .connection()
+        .execute_unprepared(
+            "UPDATE users SET access_level = 'write', all_repos = false \
+              WHERE username_key LIKE 'user-%'; \
+             INSERT INTO user_repos (user_id, repo_name) \
+             SELECT id, 'acme/x' FROM users WHERE username_key LIKE 'user-%'",
+        )
+        .await
+        .expect("the two Users hold the old rule's access");
+    let small_statements = count_save_statements(
+        &small_db,
+        std::slice::from_ref(&old_rule),
+        std::slice::from_ref(&new_rule),
+        2,
+        now,
+    )
+    .await;
+    assert!(
+        large_statements > 0,
+        "the statement log captures the save statements"
+    );
+    assert_eq!(
+        small_statements, large_statements,
+        "a save runs the same number of statements for 2 and 200 changed Users: \
+         {small_statements} and {large_statements}"
     );
 }
 
@@ -1223,10 +1303,17 @@ async fn wait_for_lock_wait(db: &TestDb, sql_fragment: &str) {
 }
 
 async fn wait_for_lock_wait_count(db: &TestDb, sql_fragment: &str, expected: i64) {
-    let connection = db.connection().clone();
+    wait_for_lock_wait_count_on(db.connection(), sql_fragment, expected).await;
+}
+
+async fn wait_for_lock_wait_count_on(
+    connection: &DatabaseConnection,
+    sql_fragment: &str,
+    expected: i64,
+) {
     wait_until("the statements wait on the lock", || {
-        let connection = connection.clone();
         let fragment = sql_fragment.to_owned();
+        let connection = connection.clone();
         async move {
             let row = connection
                 .query_one_raw(Statement::from_string(
