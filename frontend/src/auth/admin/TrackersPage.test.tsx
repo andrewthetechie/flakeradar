@@ -331,8 +331,14 @@ describe("TrackersPage", () => {
     expect(document.activeElement).toBe(dialog);
     const kind = within(dialog).getByLabelText("Kind");
     expect(kind).toHaveValue("github");
-    expect(within(kind).getAllByRole("option")).toHaveLength(1);
-    expect(within(kind).getByRole("option")).toHaveTextContent("GitHub");
+    expect(within(kind).getAllByRole("option")).toHaveLength(2);
+    expect(within(kind).getByRole("option", { name: "GitHub" })).toBeInTheDocument();
+    expect(within(kind).getByRole("option", { name: "Forgejo" })).toBeInTheDocument();
+    fireEvent.change(kind, { target: { value: "forgejo" } });
+    expect(within(dialog).getByLabelText("Address")).toHaveAttribute(
+      "placeholder",
+      "https://codeberg.org",
+    );
     fireEvent.change(kind, { target: { value: "github" } });
     expect(within(dialog).getByLabelText("Issue label")).toHaveValue("flakeradar");
     expect(within(dialog).getByLabelText("Declined label")).toHaveValue("wontfix");

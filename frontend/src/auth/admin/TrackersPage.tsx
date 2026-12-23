@@ -26,8 +26,11 @@ import {
 import { ApiRequestError } from "../api";
 import type { TrackerKind } from "../../api";
 
-// Only the kind the server accepts in this release is offered here.
-const KINDS: readonly TrackerKind[] = ["github"];
+// The kinds the server accepts in this release.
+const KINDS: readonly TrackerKind[] = ["github", "forgejo"];
+
+const addressPlaceholder = (kind: TrackerKind) =>
+  kind === "forgejo" ? "https://codeberg.org" : "https://github.com";
 
 /** Server normalization: an address loses trailing slashes. */
 const normalizeAddress = (value: string) => value.trim().replace(/\/+$/, "");
@@ -585,7 +588,7 @@ function TrackerFormDialog({
             <input
               className="control mt-1 w-full font-mono text-xs"
               value={address}
-              placeholder="https://github.com"
+              placeholder={addressPlaceholder(kind)}
               spellCheck={false}
               autoComplete="off"
               inputMode="url"
