@@ -1204,7 +1204,7 @@ fn oidc_settings_validation_covers_each_rule_and_default() {
     assert_eq!(parsed_oidc.username_claim, "preferred_username");
     assert_eq!(parsed_oidc.groups_claim, "groups");
     assert_eq!(parsed_oidc.login_max_age_hours, 24);
-    assert!(parsed_oidc.scopes.is_empty());
+    assert_eq!(parsed_oidc.scopes, Vec::<String>::new());
     assert!(minimal.provider_configured());
 
     let invalid: Vec<(BTreeMap<String, String>, &str)> = vec![
