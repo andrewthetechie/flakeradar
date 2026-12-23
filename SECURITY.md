@@ -63,7 +63,8 @@ or invalid credential answers `401`. A known Caller that may not act answers
 - **Retired settings.** The shared-token and insecure-start settings from 0.4
   no longer configure the server. If either is present at start-up, the server
   logs one warning with its variable name and continues with the new
-  authentication path. `docs/upgrading-to-0.5.md` describes the replacement.
+  authentication path. `docs/upgrading-to-0.5.md` describes the replacement;
+  `docs/upgrading-to-0.6.md` covers the Issue link migration.
 - **Settings validation.** A setting outside what its field means stops start-up
   with exit status 1 instead of scoring wrongly. A NaN or out-of-range
   `FLAKERADAR_SCORE_DECAY` would otherwise mark every Test flaky.

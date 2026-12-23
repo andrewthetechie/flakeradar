@@ -420,6 +420,22 @@ async fn resolve_assignment_refuses_a_plugin_tracker_without_a_destination() {
 }
 
 #[tokio::test]
+async fn resolve_assignment_refuses_an_unknown_repo() {
+    let db = TestDb::new().await.expect("a test database");
+    let error = trackers::resolve_assignment(db.connection(), "acme/missing", FIXTURE_INSTANT)
+        .await
+        .expect_err("an unknown Repo is refused");
+    assert!(
+        matches!(
+            error,
+            ResolveAssignmentError::Refused(AssignmentError::RepoNotFound(ref repo))
+                if repo == "acme/missing"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn two_writers_share_one_default_github_tracker() {
     let db = TestDb::new().await.expect("a test database");
     let mut tests = Vec::new();

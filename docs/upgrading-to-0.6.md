@@ -19,8 +19,9 @@ and replaces the `github_issue_*` response fields with an `issue` object.
    migration fails, the database keeps the 0.5 schema and rows.
 
 A 0.5.0 server is not refused by the migrated database, but every Test and Job
-read fails on the dropped columns. Do not start an older server after 0.6 has
-migrated. To roll back, stop 0.6, restore the backup, and start 0.5.0.
+read fails on the dropped columns. Do not start an older server after 0.6
+migrated the database. To roll back, stop 0.6, restore the backup, and start
+0.5.0.
 
 The migration creates a default GitHub Tracker only when a legacy Issue link or
 remembered close exists. On GitHub the Destination is the Repo until an admin
