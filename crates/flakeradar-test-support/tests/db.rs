@@ -107,3 +107,121 @@ async fn a_panicking_closure_panics_the_caller() {
         |_own| async move { panic!("the closure panicked") },
     );
 }
+
+/// PostgreSQL protocol version 3.0, as a `StartupMessage` carries it.
+const PROTOCOL_VERSION_3_0: u32 = 196_608;
+
+/// The database name in `url`, without its query string.
+fn database_name(url: &str) -> String {
+    let rest = url.split_once("://").expect("a URL has a scheme").1;
+    let tail = rest.split_once('/').expect("a URL names a database").1;
+    tail.split(['?', '#'])
+        .next()
+        .expect("a split yields one part")
+        .to_owned()
+}
+
+/// The user and `host:port` in `url`, for a raw startup packet.
+fn url_parts(url: &str) -> (String, String) {
+    let rest = url.split_once("://").expect("a URL has a scheme").1;
+    let authority = rest.split('/').next().expect("a URL has an authority");
+    let (userinfo, host_port) = authority
+        .rsplit_once('@')
+        .map_or(("", authority), |(userinfo, host)| (userinfo, host));
+    let user = userinfo
+        .split_once(':')
+        .map_or(userinfo, |(user, _password)| user);
+    (user.to_owned(), host_port.to_owned())
+}
+
+/// Whether database `name` exists on the server `maintenance_url` names.
+fn database_exists(maintenance_url: &str, name: &str) -> bool {
+    let name = name.to_owned();
+    block_on_db(maintenance_url, move |connection| async move {
+        let statement = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_database WHERE datname = $1",
+            [name.into()],
+        );
+        let row = connection.query_one_raw(statement).await?;
+        Ok(row.is_some())
+    })
+    .expect("the maintenance database answers")
+}
+
+/// Drops the test database while a connection is mid-handshake.
+///
+/// A PostgreSQL backend that is still starting does not answer the barrier
+/// `DROP DATABASE` waits on. A cleanup that blocks the test runtime before the
+/// runtime stops its tasks therefore waits for the statement timeout and leaves
+/// the database behind.
+#[test]
+fn a_database_is_removed_when_a_connection_is_mid_handshake_as_the_runtime_stops() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime builds");
+    let (maintenance_url, database) = runtime.block_on(async {
+        let db = TestDb::new().await.expect("a test database");
+        let maintenance_url = db.maintenance_url().to_owned();
+        let database = database_name(db.url());
+        let (user, address) = url_parts(db.url());
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let name = database.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+
+            let mut socket = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("the database server accepts a connection");
+            let mut fields = Vec::new();
+            fields.extend_from_slice(b"user\0");
+            fields.extend_from_slice(user.as_bytes());
+            fields.extend_from_slice(b"\0database\0");
+            fields.extend_from_slice(name.as_bytes());
+            fields.push(0);
+            fields.push(0);
+            let length =
+                u32::try_from(fields.len() + 8).expect("the startup packet fits a u32 length");
+            let mut packet = Vec::with_capacity(fields.len() + 8);
+            packet.extend_from_slice(&length.to_be_bytes());
+            packet.extend_from_slice(&PROTOCOL_VERSION_3_0.to_be_bytes());
+            packet.extend_from_slice(&fields);
+            socket
+                .write_all(&packet)
+                .await
+                .expect("the startup packet is written");
+            sent.send(())
+                .expect("the test waits for the startup packet");
+            std::future::pending::<()>().await;
+        });
+        received
+            .await
+            .expect("the connection sent its startup packet");
+        drop(db);
+        (maintenance_url, database)
+    });
+    drop(runtime);
+    assert!(
+        !database_exists(&maintenance_url, &database),
+        "dropping TestDb left {database} behind after a connection was mid-handshake at runtime shutdown"
+    );
+}
+
+/// Drops the test database from outside a runtime context.
+#[test]
+fn a_database_dropped_outside_a_runtime_is_removed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime builds");
+    let db = runtime.block_on(async { TestDb::new().await.expect("a test database") });
+    let maintenance_url = db.maintenance_url().to_owned();
+    let database = database_name(db.url());
+    drop(db);
+    assert!(
+        !database_exists(&maintenance_url, &database),
+        "dropping TestDb outside a runtime left {database} behind"
+    );
+    drop(runtime);
+}

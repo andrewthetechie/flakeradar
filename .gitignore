@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# The site builder's environment (site/uv.lock is committed; this is not).
+site/.venv/
 
 # Node
 frontend/node_modules/

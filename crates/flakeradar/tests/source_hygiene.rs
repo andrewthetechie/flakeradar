@@ -938,42 +938,56 @@ fn is_publish_scan_file(path: &Path) -> bool {
 /// Every file under the workspace that may publish PostgreSQL, except build and
 /// dependency directories.
 fn publish_scan_files() -> Vec<(String, String)> {
-    fn visit(directory: &Path, root: &Path, found: &mut Vec<(String, String)>) {
-        for entry in std::fs::read_dir(directory).expect("the tree is readable") {
-            let path = entry.expect("a directory entry").path();
-            let name = path
-                .file_name()
-                .and_then(|file| file.to_str())
-                .unwrap_or_default();
-            if path.is_dir() {
-                if matches!(
-                    name,
-                    "target"
-                        | ".git"
-                        | "node_modules"
-                        | "dist"
-                        | "test-results"
-                        | "playwright-report"
-                ) {
-                    continue;
-                }
-                visit(&path, root, found);
-            } else if is_publish_scan_file(&path) {
-                let text = std::fs::read_to_string(&path).expect("a scanned file is readable");
-                let relative = path
-                    .strip_prefix(root)
-                    .expect("the file sits under the workspace root")
-                    .to_string_lossy()
-                    .into_owned();
-                found.push((relative, text));
-            }
-        }
-    }
     let root = workspace_root();
     let mut found = Vec::new();
-    visit(&root, &root, &mut found);
+    publish_visit(&root, &root, &mut found);
     found.sort();
     found
+}
+
+/// The publish-scan walk: symlinks are skipped, not followed and not read.
+fn publish_visit(directory: &Path, root: &Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(directory).expect("the tree is readable") {
+        let entry = entry.expect("a directory entry");
+        // A symlink is neither followed nor read: `site/` links into
+        // `docs/` and `CONTEXT.md` (scanned at their real paths) and into
+        // `target/` (absent on a fresh checkout, where the link dangles).
+        if entry
+            .file_type()
+            .expect("a directory entry has a type")
+            .is_symlink()
+        {
+            continue;
+        }
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|file| file.to_str())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if matches!(
+                name,
+                "target"
+                    | ".git"
+                    | "node_modules"
+                    | "dist"
+                    | "test-results"
+                    | "playwright-report"
+                    | ".venv"
+            ) {
+                continue;
+            }
+            publish_visit(&path, root, found);
+        } else if is_publish_scan_file(&path) {
+            let text = std::fs::read_to_string(&path).expect("a scanned file is readable");
+            let relative = path
+                .strip_prefix(root)
+                .expect("the file sits under the workspace root")
+                .to_string_lossy()
+                .into_owned();
+            found.push((relative, text));
+        }
+    }
 }
 
 /// The positions and lengths of `-p` and `--publish` flags in one line.
@@ -1182,6 +1196,34 @@ fn publish_scan_covers_scripts_workflows_actions_compose_and_web_sources() {
     ] {
         assert!(!is_publish_scan_file(Path::new(name)), "{name} is scanned");
     }
+}
+
+/// A symlink is not read: `site/` links into `target/`, which does not exist
+/// on a fresh checkout, and the scan must not fail there.
+#[cfg(unix)]
+#[test]
+fn publish_scan_skips_symlinks() {
+    let root = std::env::temp_dir().join(format!("flakeradar-publish-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("the fixture directory is writable");
+    std::fs::write(
+        root.join("real.md"),
+        "docker run -p 127.0.0.1:5432:5432 db\n",
+    )
+    .expect("the fixture file is writable");
+    std::os::unix::fs::symlink(root.join("absent"), root.join("dangling.md"))
+        .expect("the dangling symlink is created");
+    let mut found = Vec::new();
+    publish_visit(&root, &root, &mut found);
+    std::fs::remove_dir_all(&root).expect("the fixture directory is removed");
+    assert_eq!(
+        found
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["real.md"],
+        "the dangling symlink must not be read"
+    );
 }
 
 /// Every shape of a published database port that leaves loopback is reported.

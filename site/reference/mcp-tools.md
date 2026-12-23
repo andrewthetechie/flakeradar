@@ -1,0 +1,1 @@
+../../target/site-gen/reference/mcp-tools.md

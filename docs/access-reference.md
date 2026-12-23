@@ -110,6 +110,10 @@ A session expires after 7 days without use or 30 days in total. The server updat
 
 A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate cookie binds the request to the browser. On HTTP the cookie is `flakeradar_oidc` with `Path=/api/auth/oidc`. On HTTPS it is `__Host-flakeradar_oidc` with `Path=/` and `Secure`. The cookie is `HttpOnly` and `SameSite=Lax`. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
 
+FlakeRadar caches provider metadata and public keys for 1 hour. A failed refresh serves the cached copy for up to 24 hours and logs `oidc.provider.refresh_failed`. FlakeRadar tries the provider again after 60 seconds while the cached copy serves, or after 5 seconds when no cached copy can serve.
+
+After a provider login, FlakeRadar returns to the same-install page named by `next`. A value that names another origin, holds a backslash or control character, or is longer than 2,048 bytes answers `/`. So does a value that becomes `//host` after dot segments. The web UI applies the same rule.
+
 A session ends at once when:
 
 - the User signs out, or clicks `End` on the session at `/account`.
@@ -203,7 +207,7 @@ Common actions:
 - Audit: `audit.export`.
 - Read counts: `read.repos`, `read.tests`, `read.summary`, `read.jobs`, `read.quarantine`, `read.reports`, `read.ci_runs`, `read.metrics`, `read.mcp`.
 
-A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A Group mapping change to a User also records `source: "group_mapping"`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A first-login User also records `provider_username`. The User's `created_by_name` is `identity provider`. A `user.convert` entry records `from` and `to`.
+A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A Group mapping change to a User also records `source: "group_mapping"`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A first-login User also records `provider_username`. The User's `created_by_name` is `identity provider`. A `user.convert` entry records `from` and `to`. A `link.create` or `link.replace` entry names the User id as target and records `replaced` and `expires_at`. A `link.use` entry records `replaced`. A `link.cancel` entry records `reason` when an account change caused the cancellation.
 
 A `group_mapping.update` entry records `before`, `after`, `gain`, `lose`, `change`, and `unknown_groups`. A preview or list writes no Audit entry. A save that does not change the rules writes no `group_mapping.update` entry.
 
@@ -256,6 +260,7 @@ The server writes one entry for each source, reason, action, Repo, and known Cal
 - Session cookies are `Secure` and use the `__Host-` name only when the value is an `https` origin.
 - Comment and notification links use the value as their base.
 - MCP sign-in uses the value as the OAuth issuer. It must be an `https://` URL, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`, with no path, query, fragment, or user information. Without a usable value, the OAuth endpoints answer `404` and `/mcp/` refuses every request.
+- Identity provider login uses the value as the public origin. It must be an `https://` origin, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`, with no path. The provider redirect URI is `<origin>/api/auth/oidc/callback`. Provider settings stop start-up without such a value.
 - After a change of `FLAKERADAR_PUBLIC_URL`, an MCP client must sign in again.
 
 Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies lack `Secure` and the `__Host-` name. The captcha stays off, and MCP sign-in answers `404`. Set the variable to the public HTTPS origin. When the server listens on more than loopback without an `https` origin, it logs a warning at start-up.
