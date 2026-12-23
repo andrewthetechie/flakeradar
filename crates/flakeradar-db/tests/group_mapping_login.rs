@@ -1,0 +1,1034 @@
+//! Provider login with Group mapping rules: the decision table, first-login
+//! Users, username numbering, stored groups and concurrency with a save.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test fails loudly when a login outcome or stored row is wrong"
+)]
+
+use flakeradar_core::auth::{AccessLevel, Caller, Scope};
+use flakeradar_core::federated::{Groups, VerifiedIdentity};
+use flakeradar_core::group_mapping::MappingRule;
+use flakeradar_db::federated::{self, SignInFacts, SignInOutcome, SignInRefusal};
+use flakeradar_db::group_mapping::{preview_rules, replace_rules};
+use flakeradar_db::link;
+use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
+use sea_orm::{ConnectionTrait, Statement};
+
+fn rule(group: &str, level: AccessLevel, all: bool, repos: &[&str]) -> MappingRule {
+    let scope = if all {
+        Scope::All
+    } else {
+        Scope::from_repos(repos.iter().map(|name| (*name).to_owned()))
+            .expect("valid test Repo names")
+    };
+    MappingRule {
+        group: group.to_owned(),
+        access_level: level,
+        scope,
+    }
+}
+
+fn identity(subject: &str, username: Option<&str>, groups: Groups) -> VerifiedIdentity {
+    VerifiedIdentity {
+        issuer: "https://issuer.example".to_owned(),
+        subject: subject.to_owned(),
+        username: username.map(str::to_owned),
+        groups,
+    }
+}
+
+fn known(groups: &[&str]) -> Groups {
+    Groups::Known(groups.iter().map(|group| (*group).to_owned()).collect())
+}
+
+fn facts() -> SignInFacts<'static> {
+    SignInFacts {
+        ip: Some("127.0.0.1"),
+        user_agent: Some("group-mapping-test"),
+        previous_secret: None,
+    }
+}
+
+async fn scalar(db: &TestDb, sql: &str) -> i64 {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            sql.to_owned(),
+        ))
+        .await
+        .expect("the query runs")
+        .expect("one row");
+    row.try_get("", "value").expect("a value")
+}
+
+async fn count(db: &TestDb, from_where: &str) -> i64 {
+    scalar(
+        db,
+        &format!("SELECT count(*)::bigint AS value FROM {from_where}"),
+    )
+    .await
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "the outer None means no identity and the inner None unknown groups"
+)]
+async fn insert_user(
+    db: &TestDb,
+    name: &str,
+    local: bool,
+    level: &str,
+    all_repos: bool,
+    repos: &[&str],
+    groups: Option<Option<&[&str]>>,
+) -> i64 {
+    let hash = if local {
+        "'$argon2id$placeholder'"
+    } else {
+        "NULL"
+    };
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "INSERT INTO users \
+                 (username, username_key, password_hash, access_level, all_repos, \
+                  created_at, created_by_name) \
+                 VALUES ('{name}', '{}', {hash}, '{level}', {all_repos}, now(), 'test') \
+                 RETURNING id",
+                name.to_lowercase()
+            ),
+        ))
+        .await
+        .expect("the User inserts")
+        .expect("one id row");
+    let id: i64 = row.try_get("", "id").expect("an id");
+    for repo in repos {
+        db.connection()
+            .execute_unprepared(&format!(
+                "INSERT INTO user_repos (user_id, repo_name) VALUES ({id}, '{repo}')"
+            ))
+            .await
+            .expect("a Repo row");
+    }
+    if let Some(groups) = groups {
+        let groups_json = groups
+            .map(|list| serde_json::to_string(&list).expect("json"))
+            .map_or_else(|| "NULL".to_owned(), |text| format!("'{text}'::jsonb"));
+        db.connection()
+            .execute_unprepared(&format!(
+                "INSERT INTO user_identities \
+                 (user_id, issuer, subject, groups, created_at, updated_at) \
+                 VALUES ({id}, 'https://issuer.example', '{name}', {groups_json}, now(), now())"
+            ))
+            .await
+            .expect("an identity");
+    }
+    id
+}
+
+async fn insert_session_and_grant(
+    db: &TestDb,
+    user_id: i64,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) {
+    let stamp = now.to_rfc3339();
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO sessions (user_id, secret_hash, created_at, last_seen_at) \
+             VALUES ({user_id}, repeat('{user_id}', 64), '{stamp}', '{stamp}')"
+        ))
+        .await
+        .expect("a session");
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO oauth_grants \
+             (user_id, client_id, client_name, resource, read_only, created_at, last_used_at) \
+             VALUES ({user_id}, 'client-{user_id}', 'Client', 'https://flake.example/mcp/', \
+                     false, '{stamp}', '{stamp}')"
+        ))
+        .await
+        .expect("a grant");
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO oauth_tokens \
+             (secret_hash, grant_id, kind, read_only, expires_at) \
+             SELECT repeat('{user_id}', 64), id, 'access', false, \
+                    '{stamp}'::timestamptz + interval '30 days' \
+               FROM oauth_grants WHERE user_id = {user_id} LIMIT 1"
+        ))
+        .await
+        .expect("a token");
+}
+
+async fn seed_rules(
+    db: &TestDb,
+    rules: &[MappingRule],
+    now: chrono::DateTime<chrono::FixedOffset>,
+) {
+    let admin = insert_user(db, "seed-admin", true, "admin", true, &[], None).await;
+    let _ = admin;
+    let preview = preview_rules(db.connection(), rules, None)
+        .await
+        .expect("preview");
+    replace_rules(
+        db.connection(),
+        rules,
+        &preview,
+        &[],
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("seed rules");
+}
+
+async fn access_and_repos(
+    db: &TestDb,
+    user_id: i64,
+) -> (String, bool, Vec<String>, Option<serde_json::Value>) {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT u.access_level, u.all_repos, \
+                        COALESCE((SELECT jsonb_agg(r.repo_name ORDER BY r.repo_name) \
+                                    FROM user_repos r WHERE r.user_id = u.id), '[]'::jsonb) AS repos, \
+                        i.groups AS groups \
+                   FROM users u LEFT JOIN user_identities i ON i.user_id = u.id \
+                  WHERE u.id = {user_id}"
+            ),
+        ))
+        .await
+        .expect("the User is readable")
+        .expect("one row");
+    let level: String = row.try_get("", "access_level").expect("level");
+    let all: bool = row.try_get("", "all_repos").expect("all");
+    let repos: serde_json::Value = row.try_get("", "repos").expect("repos");
+    let repos: Vec<String> = serde_json::from_value(repos).expect("array");
+    let groups: Option<serde_json::Value> = row.try_get("", "groups").expect("groups");
+    (level, all, repos, groups)
+}
+
+async fn make_link(
+    db: &TestDb,
+    user_id: i64,
+    secret: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> i64 {
+    link::create(db.connection(), user_id, secret, &Caller::cli(), None, now)
+        .await
+        .expect("a link");
+    link::preview(db.connection(), secret, now)
+        .await
+        .expect("preview")
+        .expect("a live link")
+        .link_id
+}
+
+#[tokio::test]
+async fn unknown_groups_refuse_without_changing_sessions_groups_or_a_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let user = insert_user(
+        &db,
+        "ada",
+        false,
+        "write",
+        false,
+        &["acme/x"],
+        Some(Some(&["team"])),
+    )
+    .await;
+    insert_session_and_grant(&db, user, now).await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("ada", Some("ada"), Groups::Unknown),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UnknownGroups)
+    );
+    let (level, _, repos, groups) = access_and_repos(&db, user).await;
+    assert_eq!(level, "write");
+    assert_eq!(repos, vec!["acme/x".to_owned()]);
+    assert_eq!(groups, Some(serde_json::json!(["team"])));
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {user}")).await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("oauth_grants WHERE user_id = {user}")).await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'failed' \
+             AND detail->>'reason' = 'unknown_groups'"
+        )
+        .await,
+        1
+    );
+
+    let target = insert_user(&db, "zero", true, "read", true, &[], None).await;
+    insert_session_and_grant(&db, target, now).await;
+    let link_id = make_link(&db, target, "zero-link", now).await;
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("zero", Some("zero"), Groups::Unknown),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UnknownGroups)
+    );
+    assert!(
+        link::preview(db.connection(), "zero-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "a refused login does not use up the link"
+    );
+    assert_eq!(
+        count(&db, &format!("user_identities WHERE user_id = {target}")).await,
+        0
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {target}")).await,
+        1,
+        "a refused login leaves the earlier session alone"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("users WHERE id = {target} AND password_hash IS NOT NULL")
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn no_group_match_resets_a_known_identity_and_stores_its_groups() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let user = insert_user(
+        &db,
+        "ada",
+        false,
+        "write",
+        false,
+        &["acme/x"],
+        Some(Some(&["team"])),
+    )
+    .await;
+    insert_session_and_grant(&db, user, now).await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("ada", Some("ada"), known(&["other"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::NoGroupMatch));
+    let (level, all, repos, groups) = access_and_repos(&db, user).await;
+    assert_eq!(
+        (level.as_str(), all, repos),
+        ("read", false, Vec::new()),
+        "a User with no matching rule loses the stale access"
+    );
+    assert_eq!(
+        groups,
+        Some(serde_json::json!(["other"])),
+        "the known groups from the refused login are stored"
+    );
+    assert_eq!(
+        count(&db, &format!("user_identities WHERE user_id = {user}")).await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {user}")).await,
+        0
+    );
+    assert_eq!(
+        count(&db, &format!("oauth_grants WHERE user_id = {user}")).await,
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{user}' \
+                 AND detail->>'source' = 'group_mapping' \
+                 AND detail->'old'->>'access_level' = 'write' \
+                 AND detail->'new'->>'access_level' = 'read'"
+            )
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'denied' \
+             AND detail->>'reason' = 'no_group_match'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_link_target_keeps_its_password_sessions_and_link_on_no_match() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let target = insert_user(&db, "local", true, "write", false, &["acme/x"], None).await;
+    insert_session_and_grant(&db, target, now).await;
+    let link_id = make_link(&db, target, "local-link", now).await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("local", Some("local"), known(&["other"])),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::NoGroupMatch));
+    assert!(
+        link::preview(db.connection(), "local-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the link stays usable"
+    );
+    let (level, all, repos, groups) = access_and_repos(&db, target).await;
+    assert_eq!(
+        (level.as_str(), all, repos),
+        ("write", false, vec!["acme/x".to_owned()])
+    );
+    assert_eq!(
+        groups, None,
+        "no identity or groups were written on the link path"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("users WHERE id = {target} AND password_hash IS NOT NULL")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {target}")).await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("audit_events WHERE action = 'user.update' AND target = '{target}'")
+        )
+        .await,
+        0
+    );
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("stranger", Some("stranger"), known(&["other"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(outcome, SignInOutcome::Refused(SignInRefusal::NoGroupMatch));
+    assert_eq!(
+        count(&db, "users WHERE username_key = 'stranger'").await,
+        0,
+        "a no-match login creates no User"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'denied' \
+             AND detail->>'reason' = 'no_group_match'"
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_valid_link_applies_the_mapped_access_after_conversion() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[
+            rule("team", AccessLevel::Write, false, &["acme/x"]),
+            rule("boss", AccessLevel::Admin, true, &[]),
+        ],
+        now,
+    )
+    .await;
+    let target = insert_user(&db, "convert", true, "read", true, &[], None).await;
+    insert_session_and_grant(&db, target, now).await;
+    let link_id = make_link(&db, target, "convert-link", now).await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("convert", Some("convert"), known(&["team"])),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(outcome, SignInOutcome::SignedIn { user_id, .. } if user_id == target));
+    let (level, all, repos, groups) = access_and_repos(&db, target).await;
+    assert_eq!((level.as_str(), all), ("write", false));
+    assert_eq!(repos, vec!["acme/x".to_owned()]);
+    assert_eq!(groups, Some(serde_json::json!(["team"])));
+    assert_eq!(
+        count(
+            &db,
+            &format!("users WHERE id = {target} AND password_hash IS NULL")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{target}' \
+                 AND detail->>'source' = 'group_mapping'"
+            )
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("audit_events WHERE action = 'user.convert' AND target = '{target}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {target}")).await,
+        1,
+        "conversion ends the earlier session and creates the new one"
+    );
+}
+
+#[tokio::test]
+async fn a_known_identity_gets_the_mapped_access_and_keeps_its_sessions() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[
+            rule("team", AccessLevel::Write, false, &["acme/x"]),
+            rule("boss", AccessLevel::Admin, true, &[]),
+        ],
+        now,
+    )
+    .await;
+    let user = insert_user(&db, "ada", false, "read", false, &[], Some(Some(&["old"]))).await;
+    insert_session_and_grant(&db, user, now).await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("ada", Some("ada"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(outcome, SignInOutcome::SignedIn { user_id, .. } if user_id == user));
+    let (level, all, repos, groups) = access_and_repos(&db, user).await;
+    assert_eq!((level.as_str(), all), ("write", false));
+    assert_eq!(repos, vec!["acme/x".to_owned()]);
+    assert_eq!(groups, Some(serde_json::json!(["team"])));
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {user}")).await,
+        2,
+        "a Scope change keeps the earlier session and adds the new one"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{user}' \
+                 AND detail->>'source' = 'group_mapping'"
+            )
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            &format!(
+                "SELECT count(*)::bigint AS value FROM users WHERE id = {user} \
+                 AND last_provider_login_at = '{now}'::timestamptz"
+            )
+        )
+        .await,
+        1
+    );
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("ada", Some("ada"), known(&["boss"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(outcome, SignInOutcome::SignedIn { .. }));
+    let (level, all, repos, groups) = access_and_repos(&db, user).await;
+    assert_eq!((level.as_str(), all, repos), ("admin", true, Vec::new()));
+    assert_eq!(groups, Some(serde_json::json!(["boss"])));
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'user.update' AND target = '{user}' \
+                 AND detail->>'source' = 'group_mapping'"
+            )
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_first_login_creates_the_user_with_the_mapped_access_and_audits_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[
+            rule("team", AccessLevel::Write, false, &["acme/x"]),
+            rule("boss", AccessLevel::Admin, true, &[]),
+        ],
+        now,
+    )
+    .await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("new-sub", Some("alice"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    let SignInOutcome::SignedIn { user_id, .. } = outcome else {
+        panic!("expected SignedIn, got {outcome:?}");
+    };
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT username, created_by_name, password_hash, access_level, all_repos \
+                   FROM users WHERE id = {user_id}"
+            ),
+        ))
+        .await
+        .expect("the User is readable")
+        .expect("one row");
+    assert_eq!(
+        row.try_get::<String>("", "created_by_name").expect("name"),
+        "identity provider"
+    );
+    assert_eq!(
+        row.try_get::<String>("", "username").expect("username"),
+        "alice"
+    );
+    assert_eq!(
+        row.try_get::<Option<String>>("", "password_hash")
+            .expect("hash"),
+        None
+    );
+    assert_eq!(
+        row.try_get::<String>("", "access_level").expect("level"),
+        "write"
+    );
+    let (_, all, repos, groups) = access_and_repos(&db, user_id).await;
+    assert_eq!((all, repos), (false, vec!["acme/x".to_owned()]));
+    assert_eq!(groups, Some(serde_json::json!(["team"])));
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {user_id}")).await,
+        1
+    );
+    let detail: serde_json::Value = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT detail FROM audit_events \
+                  WHERE action = 'user.create' AND target = '{user_id}'"
+            ),
+        ))
+        .await
+        .expect("audit row")
+        .expect("one row")
+        .try_get("", "detail")
+        .expect("detail");
+    assert_eq!(detail["provider_username"], "alice");
+    assert_eq!(detail["login_method"], "federated");
+    assert_eq!(detail["name"], "alice");
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'ok' \
+             AND detail->>'method' = 'provider'"
+        )
+        .await,
+        1
+    );
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("boss-sub", Some("root"), known(&["boss"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    let SignInOutcome::SignedIn { user_id, .. } = outcome else {
+        panic!("expected SignedIn, got {outcome:?}");
+    };
+    let (level, all, repos, _) = access_and_repos(&db, user_id).await;
+    assert_eq!((level.as_str(), all, repos), ("admin", true, Vec::new()));
+}
+
+#[tokio::test]
+async fn a_first_login_without_a_usable_username_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    for username in [None, Some("   "), Some("bad\nname"), Some(&"x".repeat(101))] {
+        let outcome = federated::sign_in(
+            db.connection(),
+            &identity("missing-sub", username, known(&["team"])),
+            None,
+            facts(),
+            now,
+        )
+        .await
+        .expect("verdict");
+        assert_eq!(
+            outcome,
+            SignInOutcome::Refused(SignInRefusal::UsernameMissing)
+        );
+    }
+    assert_eq!(
+        count(&db, "users WHERE username_key = 'missing-sub'").await,
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'failed' \
+             AND detail->>'reason' = 'username_missing'"
+        )
+        .await,
+        4
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scenario sets up its rows, runs the race and checks the stored result"
+)]
+async fn first_logins_number_colliding_usernames_up_to_fifty_attempts() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+
+    let first_identity = identity("sub-a", Some("alice"), known(&["team"]));
+    let second_identity = identity("sub-b", Some("alice"), known(&["team"]));
+    let (first, second) = tokio::join!(
+        federated::sign_in(db.connection(), &first_identity, None, facts(), now,),
+        federated::sign_in(db.connection(), &second_identity, None, facts(), now,)
+    );
+    assert!(matches!(
+        first.expect("verdict"),
+        SignInOutcome::SignedIn { .. }
+    ));
+    assert!(matches!(
+        second.expect("verdict"),
+        SignInOutcome::SignedIn { .. }
+    ));
+    let mut names: Vec<String> = db
+        .connection()
+        .query_all_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT username FROM users WHERE username_key IN ('alice', 'alice-2') \
+             ORDER BY username_key"
+                .to_owned(),
+        ))
+        .await
+        .expect("query")
+        .into_iter()
+        .map(|row| row.try_get("", "username").expect("name"))
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["alice".to_owned(), "alice-2".to_owned()]);
+
+    let other = federated::sign_in(
+        db.connection(),
+        &identity("sub-c", Some("Alice"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(other, SignInOutcome::SignedIn { .. }));
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*)::bigint AS value FROM users WHERE username = 'Alice-3'"
+        )
+        .await,
+        1,
+        "a capital A collides with the lowercase key and takes the next number"
+    );
+
+    let long = "z".repeat(100);
+    let first_long = insert_user(&db, &long, true, "read", true, &[], None).await;
+    let _ = first_long;
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("sub-long", Some(&long), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(matches!(outcome, SignInOutcome::SignedIn { .. }));
+    assert_eq!(
+        scalar(
+            &db,
+            &format!(
+                "SELECT count(*)::bigint AS value FROM users \
+                 WHERE username = '{}-2' AND length(username) = 100",
+                "z".repeat(98)
+            )
+        )
+        .await,
+        1,
+        "a long name loses trailing characters so the suffix fits in 100 characters"
+    );
+
+    let db = TestDb::new().await.expect("a test database");
+    seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+    for number in 1..=50 {
+        let name = if number == 1 {
+            "bob".to_owned()
+        } else {
+            format!("bob-{number}")
+        };
+        let _ = insert_user(&db, &name, true, "read", true, &[], None).await;
+    }
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("bob-sub", Some("bob"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert_eq!(
+        outcome,
+        SignInOutcome::Refused(SignInRefusal::UsernameMissing)
+    );
+    assert_eq!(
+        count(&db, "users WHERE username = 'bob-51'").await,
+        0,
+        "numbering stops after fifty attempts"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scenario sets up its rows, runs the race and checks the stored result"
+)]
+async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let _admin = insert_user(&db, "admin", true, "admin", true, &[], None).await;
+    let old_rule = rule("team", AccessLevel::Read, true, &[]);
+    seed_rules(&db, std::slice::from_ref(&old_rule), now).await;
+
+    let mut values = Vec::new();
+    for index in 0..200 {
+        values.push(format!(
+            "('user-{index}', 'user-{index}', NULL, 'read', true, now(), 'test')"
+        ));
+    }
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, \
+              created_at, created_by_name) VALUES {}",
+            values.join(", ")
+        ))
+        .await
+        .expect("200 federated Users");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO user_identities \
+             (user_id, issuer, subject, groups, created_at, updated_at) \
+             SELECT id, 'https://issuer.example', 'subject-' || split_part(username_key, '-', 2), '[\"team\"]'::jsonb, \
+                    now(), now() \
+               FROM users WHERE username_key LIKE 'user-%'",
+        )
+        .await
+        .expect("200 identities");
+
+    let new_rule = rule("team", AccessLevel::Write, false, &["acme/x"]);
+    let new_rules = vec![new_rule];
+    let preview = preview_rules(db.connection(), &new_rules, None)
+        .await
+        .expect("preview");
+    assert_eq!(preview.change, 200);
+
+    let started = std::time::Instant::now();
+    let save_connection = db.connection().clone();
+    let save_rules = new_rules.clone();
+    let save_preview = preview;
+    let save_before = vec![old_rule];
+    let save = tokio::spawn(async move {
+        replace_rules(
+            &save_connection,
+            &save_rules,
+            &save_preview,
+            &save_before,
+            &Caller::cli(),
+            None,
+            now,
+        )
+        .await
+    });
+    let mut logins = Vec::new();
+    for index in 0..20 {
+        let connection = db.connection().clone();
+        logins.push(tokio::spawn(async move {
+            federated::sign_in(
+                &connection,
+                &identity(&format!("subject-{index}"), None, known(&["team"])),
+                None,
+                facts(),
+                now,
+            )
+            .await
+        }));
+    }
+    for login in logins {
+        let outcome = login
+            .await
+            .expect("the login task finishes")
+            .expect("no database error");
+        assert!(
+            matches!(outcome, SignInOutcome::SignedIn { .. }),
+            "a login during the save succeeds: {outcome:?}"
+        );
+    }
+    let saved = save
+        .await
+        .expect("the save task finishes")
+        .expect("the save commits");
+    let elapsed = started.elapsed();
+    assert_eq!(saved.change, 200);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "the set-based save stays under two seconds, took {elapsed:?}"
+    );
+
+    let user = scalar(
+        &db,
+        "SELECT id AS value FROM users WHERE username_key = 'user-21'",
+    )
+    .await;
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("subject-21", None, known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("fresh login");
+    assert!(
+        matches!(outcome, SignInOutcome::SignedIn { user_id, .. } if user_id == user),
+        "{outcome:?}"
+    );
+    let (level, all, repos, _) = access_and_repos(&db, user).await;
+    assert_eq!(
+        (level.as_str(), all, repos),
+        ("write", false, vec!["acme/x".to_owned()]),
+        "a login after the save reads the new rules"
+    );
+}

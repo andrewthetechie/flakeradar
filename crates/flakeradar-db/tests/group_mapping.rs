@@ -4,7 +4,6 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a test fails loudly when storage answers the wrong rows or error"
 )]
 
@@ -37,6 +36,10 @@ enum Identity<'a> {
     Known(&'a [&'a str]),
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fixture names the User's row and identity in one call"
+)]
 async fn insert_user(
     db: &TestDb,
     name: &str,
@@ -515,10 +518,7 @@ async fn a_save_that_leaves_no_admin_who_can_sign_in_is_refused() {
         .expect("preview");
     assert_eq!(preview.admins_after, 0);
     assert_eq!(preview.admins_unknown_groups, 0);
-    assert_eq!(
-        preview.actor_loses_access, false,
-        "read is still some access"
-    );
+    assert!(!preview.actor_loses_access, "read is still some access");
 
     let error = replace_rules(
         db.connection(),
@@ -616,6 +616,10 @@ async fn a_federated_admin_can_remove_their_own_access_and_loses_sessions() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers empty preview numbers, admin counts and the saved rows"
+)]
 async fn empty_rules_keep_users_and_report_unknown_and_admin_numbers() {
     let db = TestDb::new().await.expect("a test database");
     let now = FIXTURE_INSTANT.fixed_offset();

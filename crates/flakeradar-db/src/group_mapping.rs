@@ -130,10 +130,6 @@ pub async fn preview_rules(
 /// preview, or when no admin can sign in after the save, and
 /// [`AuthError::Database`] when a statement fails.
 #[expect(
-    clippy::too_many_arguments,
-    reason = "the save needs the rules, the confirmed preview, the old list and its audit facts"
-)]
-#[expect(
     clippy::too_many_lines,
     reason = "the lock order, checks and set-based apply read best in one transaction"
 )]
@@ -612,6 +608,10 @@ fn access_facts(access: &MappedAccess) -> JsonValue {
 }
 
 /// Records `user.update` for one access change caused by the Group mapping.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the entry names the row, its old and new access, the actor and the request"
+)]
 pub(crate) async fn record_access_update(
     db: &impl ConnectionTrait,
     user_id: i64,
@@ -648,4 +648,96 @@ pub(crate) async fn record_access_update(
 #[must_use]
 pub fn no_access_placeholder() -> MappedAccess {
     MappedAccess::from_row(NO_ACCESS_LEVEL, false, Vec::new())
+}
+
+/// Applies mapped access to one User and audits the change when it differs.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the write updates the row, its Repos and one Audit entry"
+)]
+pub(crate) async fn apply_mapped_access(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    username: &str,
+    current: &MappedAccess,
+    target: &MappedAccess,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    if classify_change(current, Some(target)) == AccessChange::Unchanged {
+        return Ok(());
+    }
+    let _ = exec(
+        db,
+        "UPDATE users SET access_level = $2, all_repos = $3 WHERE id = $1",
+        vec![
+            Value::from(user_id),
+            Value::from(target.access_level.as_str().to_owned()),
+            Value::from(target.scope.is_all()),
+        ],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "DELETE FROM user_repos WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    for repo in target.scope.repo_names() {
+        let _ = exec(
+            db,
+            "INSERT INTO user_repos (user_id, repo_name) VALUES ($1, $2)",
+            vec![Value::from(user_id), Value::from(repo)],
+        )
+        .await?;
+    }
+    record_access_update(db, user_id, username, current, target, actor, ip, now).await?;
+    Ok(())
+}
+
+/// Stores the safe placeholder access and ends the User's connections.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub(crate) async fn apply_no_access(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    username: &str,
+    old: &MappedAccess,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+) -> Result<(), DbError> {
+    let placeholder = no_access_placeholder();
+    let _ = exec(
+        db,
+        "UPDATE users SET access_level = $2, all_repos = $3 WHERE id = $1",
+        vec![
+            Value::from(user_id),
+            Value::from(placeholder.access_level.as_str().to_owned()),
+            Value::from(placeholder.scope.is_all()),
+        ],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "DELETE FROM user_repos WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "DELETE FROM sessions WHERE user_id = $1",
+        vec![Value::from(user_id)],
+    )
+    .await?;
+    let _ = oauth::end_grants_for(db, &[user_id], now).await?;
+    record_access_update(db, user_id, username, old, &placeholder, actor, ip, now).await?;
+    Ok(())
 }

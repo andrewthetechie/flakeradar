@@ -265,6 +265,9 @@ fn refusal_code(refusal: SignInRefusal) -> &'static str {
         SignInRefusal::IdentityInUse => "identity_in_use",
         SignInRefusal::UnknownIdentity => "unknown_identity",
         SignInRefusal::LastLocalAdmin => "last_local_admin",
+        SignInRefusal::UnknownGroups => "unknown_groups",
+        SignInRefusal::NoGroupMatch => "no_group_match",
+        SignInRefusal::UsernameMissing => "username_missing",
     }
 }
 
@@ -366,6 +369,7 @@ pub(crate) async fn callback(
             Ok(refused_login(&state, &claimed.return_to, &session_cookie))
         }
         SignInOutcome::Refused(refusal) => Ok(login_error(&state, refusal_code(refusal))),
+        SignInOutcome::Busy => Ok(login_error(&state, "provider_busy")),
     }
 }
 

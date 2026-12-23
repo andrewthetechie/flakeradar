@@ -279,6 +279,7 @@ async fn a_known_identity_updates_groups_and_creates_a_session() {
             secret
         }
         SignInOutcome::Refused(refused) => panic!("expected SignedIn, got {refused:?}"),
+        SignInOutcome::Busy => panic!("expected SignedIn, got Busy"),
     };
     assert!(
         flakeradar_db::login::session_id(db.connection(), &secret)
@@ -630,6 +631,7 @@ async fn a_federated_session_ends_at_the_provider_login_age_but_a_local_one_does
     let federated_secret = match signed {
         SignInOutcome::SignedIn { secret, .. } => secret,
         SignInOutcome::Refused(refused) => panic!("expected SignedIn, got {refused:?}"),
+        SignInOutcome::Busy => panic!("expected SignedIn, got Busy"),
     };
     let (_id, local_secret) = db_auth::create_session(db.connection(), local, now, None, None)
         .await
@@ -1079,7 +1081,8 @@ async fn wait_for_user_row_lock(db: &TestDb) {
                     "SELECT count(*) AS total FROM pg_stat_activity \
                       WHERE datname = current_database() \
                         AND wait_event_type = 'Lock' \
-                        AND query ILIKE '%FROM users WHERE id = %FOR UPDATE%'"
+                        AND (query ILIKE '%FROM users WHERE id = %FOR UPDATE%' \
+                             OR query ILIKE '%WHERE u.id = $1 FOR UPDATE OF u%')"
                         .to_owned(),
                 ))
                 .await
