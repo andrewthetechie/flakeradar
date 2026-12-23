@@ -475,7 +475,7 @@ async fn file_one(
                 );
                 return Filed::Stop(BatchStop::Unreachable);
             }
-            if error.detail.contains("201 with no issue number") {
+            if error.status == Some(201) && error.verdict == Verdict::Other {
                 tracing::warn!(
                     name: "github.filing.create_without_number",
                     repo = %request.repo,
