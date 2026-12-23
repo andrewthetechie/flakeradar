@@ -497,35 +497,37 @@ function linkConfirmBody({
   user: AdminUser;
   lastLocalAdmin: "yes" | "no" | "unknown";
 }) {
-  if (isFederated(user)) {
-    return (
-      <div className="flex flex-col gap-2">
-        <p>
-          When this link is used, it replaces the provider identity of{" "}
-          <strong>{user.username}</strong>. Whoever completes the provider login with it signs in as{" "}
-          {user.username}.
-        </p>
-      </div>
-    );
-  }
   return (
     <div className="flex flex-col gap-2">
       <p>
-        When this link is used, FlakeRadar converts <strong>{user.username}</strong> to a Federated
-        User. Their password, 2FA and recovery codes are removed, and their sessions and MCP
-        connections end.
+        Whoever completes the provider login with it signs in as <strong>{user.username}</strong>.
+        Send it only to that person.
       </p>
-      {lastLocalAdmin === "yes" && (
+      {isFederated(user) ? (
         <p>
-          <strong>{user.username}</strong> is the last active local admin. The server refuses this
-          link when it is used. Make another local admin first.
+          When this link is used, it replaces the provider identity of{" "}
+          <strong>{user.username}</strong>.
         </p>
-      )}
-      {lastLocalAdmin === "unknown" && (
-        <p>
-          If <strong>{user.username}</strong> is the last active local admin, the server refuses the
-          link when it is used.
-        </p>
+      ) : (
+        <>
+          <p>
+            When this link is used, FlakeRadar converts <strong>{user.username}</strong> to a
+            Federated User. Their password, 2FA and recovery codes are removed, and their sessions
+            and MCP connections end.
+          </p>
+          {lastLocalAdmin === "yes" && (
+            <p>
+              <strong>{user.username}</strong> is the last active local admin. The server refuses
+              this link when it is used. Make another local admin first.
+            </p>
+          )}
+          {lastLocalAdmin === "unknown" && (
+            <p>
+              If <strong>{user.username}</strong> is the last active local admin, the server refuses
+              the link when it is used.
+            </p>
+          )}
+        </>
       )}
     </div>
   );
@@ -838,11 +840,14 @@ function LinkDialog({
         Send this link to {user.username}. It works once and expires {formatExpiry(expiresAt)}.
         {replaced && " This link replaces the previous link."}
       </p>
+      <p className="mb-2 text-sm text-text-2">
+        Whoever completes the provider login with it signs in as <strong>{user.username}</strong>.
+        Send it only to that person.
+      </p>
       {isFederated(user) && (
         <p className="mb-2 text-sm text-text-2">
           When this link is used, it replaces the provider identity of{" "}
-          <strong>{user.username}</strong>. Whoever completes the provider login with it signs in as{" "}
-          {user.username}.
+          <strong>{user.username}</strong>.
         </p>
       )}
       <p className="mb-2 text-xs text-muted">This URL is shown once. Copy it now.</p>

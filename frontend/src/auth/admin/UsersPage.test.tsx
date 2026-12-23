@@ -206,11 +206,14 @@ describe("UsersPage", () => {
     const confirm = await screen.findByRole("dialog", { name: "Send link for carol" });
     expect(confirm).toHaveTextContent("replaces the provider identity of carol");
     expect(confirm).toHaveTextContent(
-      "Whoever completes the provider login with it signs in as carol",
+      "Whoever completes the provider login with it signs in as carol. Send it only to that person.",
     );
     expect(calls).not.toContain("POST /api/admin/users/2/link");
     await user.click(within(confirm).getByRole("button", { name: "Create link" }));
     const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
+    expect(dialog).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as carol. Send it only to that person.",
+    );
     expect(dialog).toHaveTextContent("http://localhost:8000/login#link=secret-1");
     expect(dialog).toHaveTextContent(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
     expect(dialog).toHaveTextContent("replaces the provider identity of carol");
@@ -339,12 +342,18 @@ describe("UsersPage", () => {
     await screen.findByText("bob");
     await user.click(screen.getByRole("button", { name: "Send link" }));
     const dialog = await screen.findByRole("dialog", { name: "Send link for bob" });
+    expect(dialog).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as bob. Send it only to that person.",
+    );
     expect(dialog).toHaveTextContent("converts bob to a Federated User");
     expect(dialog).toHaveTextContent("password, 2FA and recovery codes are removed");
     expect(dialog).toHaveTextContent("sessions and MCP connections end");
     expect(linkPosts).toBe(0);
     await user.click(within(dialog).getByRole("button", { name: "Create link" }));
     const linkDialog = await screen.findByRole("dialog", { name: "Single-use link for bob" });
+    expect(linkDialog).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as bob. Send it only to that person.",
+    );
     expect(linkDialog).toHaveTextContent("http://localhost:8000/login#link=local-1");
     expect(linkPosts).toBe(1);
   });
