@@ -30,6 +30,7 @@ use crate::middleware::{
     cors_layer, no_store, report_arrival, request_log_layer, require_authenticated,
 };
 use crate::oauth::{OAuthServices, metadata::MetadataClient};
+use crate::oidc::OidcClient;
 use crate::password::Passwords;
 use crate::refusals::RefusalLimit;
 use crate::routes;
@@ -86,6 +87,7 @@ pub struct AppState {
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
+    oidc: Option<Arc<OidcClient>>,
     refusals: Arc<RefusalLimit>,
     forwarded_peer_warned: Arc<Mutex<BTreeSet<IpAddr>>>,
 }
@@ -106,15 +108,30 @@ impl AppState {
     /// [`Api::new`].
     pub fn new(pool: DatabaseConnection, settings: Arc<Settings>) -> anyhow::Result<Self> {
         let github = Api::production(settings.github_token.clone())?;
+        let clock: SharedClock = Arc::new(SystemClock);
+        let oidc = match &settings.oidc {
+            Some(configured) => Some(Arc::new(
+                OidcClient::with_clock(
+                    configured.clone(),
+                    &settings.public_url,
+                    Arc::clone(&clock),
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("the identity provider client cannot be built: {error}")
+                })?,
+            )),
+            None => None,
+        };
         Ok(Self {
             pool,
             settings,
             github,
             assets: Arc::new(NoAssets),
-            clock: Arc::new(SystemClock),
+            clock,
             request_signal: None,
             signin: Arc::default(),
             oauth: Arc::default(),
+            oidc,
             refusals: Arc::default(),
             forwarded_peer_warned: Arc::new(Mutex::new(BTreeSet::new())),
         })
@@ -124,6 +141,9 @@ impl AppState {
     /// which instant a request wrote.
     #[must_use]
     pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        if let Some(oidc) = &self.oidc {
+            oidc.set_clock(Arc::clone(&clock));
+        }
         self.clock = clock;
         self
     }
@@ -175,6 +195,12 @@ impl AppState {
     #[must_use]
     pub fn oauth(&self) -> &OAuthServices {
         &self.oauth
+    }
+
+    /// The configured identity provider client, when provider login is on.
+    #[must_use]
+    pub fn oidc(&self) -> Option<&Arc<OidcClient>> {
+        self.oidc.as_ref()
     }
 
     /// The limit on auditing refused credentials.

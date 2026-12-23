@@ -15,6 +15,7 @@ function renderAs(access_level: "read" | "write") {
     me: aMe({ access_level }),
     totpAvailable: true,
     captchaAvailable: true,
+    provider: null,
     warnings: [],
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),

@@ -110,3 +110,39 @@ fn a_trusted_proxy_with_a_leading_zero_octet_is_refused() {
         assert!(matches!(error, SettingsError::OutOfRange { .. }), "{entry}");
     }
 }
+
+#[test]
+fn oidc_claim_and_client_id_values_refuse_bad_input() {
+    let base = [
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "secret"),
+    ];
+    for (key, value) in [
+        ("FLAKERADAR_OIDC_CLIENT_ID", "cli\nent".to_owned()),
+        ("FLAKERADAR_OIDC_USERNAME_CLAIM", "bad\u{7}name".to_owned()),
+        ("FLAKERADAR_OIDC_GROUPS_CLAIM", "bad\u{7}name".to_owned()),
+        ("FLAKERADAR_OIDC_GROUPS_CLAIM", "a".repeat(129)),
+    ] {
+        let mut pairs = base.to_vec();
+        if let Some((_, existing)) = pairs.iter_mut().find(|(name, _)| *name == key) {
+            *existing = &value;
+        } else {
+            pairs.push((key, value.as_str()));
+        }
+        let error = read(&pairs).expect_err(key);
+        assert!(error.to_string().contains(key), "{key}: {error}");
+    }
+    let path_public = [
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com/radar"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "secret"),
+    ];
+    let error = read(&path_public).expect_err("a public URL with a path is no OIDC issuer");
+    assert!(
+        error.to_string().contains("FLAKERADAR_PUBLIC_URL"),
+        "{error}"
+    );
+}

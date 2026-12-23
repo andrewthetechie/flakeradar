@@ -3,7 +3,7 @@
 // `ApiRequestError` with the server's detail; a 401 has already reached the
 // shell's unauthorized hook by the time the page sees the throw.
 
-import { request, type AccessLevel, type EventPage } from "./api";
+import { request, type AccessLevel, type EventPage, type LoginMethod } from "./api";
 
 // --- Users -----------------------------------------------------------------
 
@@ -21,14 +21,23 @@ export interface AdminUser {
   second_factor_blocked: boolean;
   disabled_at: string | null;
   created_at: string;
-  /** The primary spelling; `created_by` covers a server that omits the suffix. */
-  created_by_name: string;
-  created_by?: string;
+  /** The primary spelling; `created_by` covers a server that omits the suffix.
+   *  Either can be null for a User the CLI created without a named creator. */
+  created_by_name?: string | null;
+  created_by?: string | null;
   last_login_at: string | null;
+  login_method: LoginMethod;
+  last_provider_login_at: string | null;
+  provider_groups: string[] | null;
+  link_expires_at: string | null;
 }
 
 /** The creator's name, whichever of the two spellings the server sent. */
-export const createdBy = (user: AdminUser): string => user.created_by_name ?? user.created_by ?? "";
+export const createdBy = (user: AdminUser): string => {
+  const primary = user.created_by_name?.trim();
+  if (primary) return primary;
+  return user.created_by?.trim() ?? "";
+};
 
 export interface UserPage {
   items: AdminUser[];
@@ -37,7 +46,8 @@ export interface UserPage {
 
 export interface NewUser {
   username: string;
-  password: string;
+  /** A missing password creates a Federated User waiting for a link. */
+  password?: string;
   access_level: AccessLevel;
   all_repos: boolean;
   repos: string[];
@@ -69,6 +79,18 @@ export const adminSetPassword = (id: number, newPassword: string) =>
 
 export const adminResetTotp = (id: number) =>
   request<void>("POST", `/api/admin/users/${id}/totp/reset`);
+
+/** A single-use sign-in link: the URL carries the secret and shows once. */
+export interface UserLink {
+  url: string;
+  expires_at: string;
+}
+
+export const createUserLink = (id: number) =>
+  request<UserLink>("POST", `/api/admin/users/${id}/link`) as Promise<UserLink>;
+
+export const cancelUserLink = (id: number) =>
+  request<void>("DELETE", `/api/admin/users/${id}/link`);
 
 // --- API tokens ------------------------------------------------------------
 

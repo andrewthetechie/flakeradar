@@ -18,9 +18,9 @@
 
 use flakeradar_db::entities::{
     job_executions, job_score_history, jobs, login_tickets, oauth_codes, oauth_grants,
-    oauth_requests, oauth_tokens, pipelines, projects, recovery_codes, reports, repos, sessions,
-    test_cases, test_executions, test_runs, test_score_history, totp_failures, user_repos,
-    user_totp, users,
+    oauth_requests, oauth_tokens, oidc_login_requests, pipelines, projects, recovery_codes,
+    reports, repos, sessions, test_cases, test_executions, test_runs, test_score_history,
+    totp_failures, user_identities, user_login_links, user_repos, user_totp, users,
 };
 use flakeradar_test_support::{
     TestDb, make_execution, make_job, make_pipeline, make_project, make_run, make_test_case,
@@ -78,6 +78,12 @@ relations! {
     users::Entity => totp_failures::Entity,
     users::Entity => user_repos::Entity,
     users::Entity => user_totp::Entity,
+    users::Entity => user_identities::Entity,
+    users::Entity => user_login_links::Entity,
+    user_identities::Entity => users::Entity,
+    user_login_links::Entity => users::Entity,
+    user_login_links::Entity => oidc_login_requests::Entity,
+    oidc_login_requests::Entity => user_login_links::Entity,
     login_tickets::Entity => users::Entity,
     recovery_codes::Entity => users::Entity,
     sessions::Entity => users::Entity,
@@ -97,7 +103,7 @@ relations! {
 async fn every_generated_relation_resolves() {
     // One per foreign key in the baseline schema, counted so a generation that
     // drops one is visible here rather than as a query that returns nothing.
-    assert_eq!(resolve_every_relation(), 45);
+    assert_eq!(resolve_every_relation(), 51);
 }
 
 #[tokio::test]

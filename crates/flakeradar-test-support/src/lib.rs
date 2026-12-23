@@ -32,6 +32,7 @@ mod junit;
 mod links;
 mod mcp;
 mod monotonic;
+mod oidc;
 mod postgres;
 mod snapshot;
 mod wait;
@@ -74,6 +75,10 @@ pub use mcp::{
 };
 #[doc(inline)]
 pub use monotonic::ScriptedMonotonic;
+#[doc(inline)]
+pub use oidc::{
+    MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, MockProviderConfig, MockTokenAlgorithm,
+};
 #[doc(inline)]
 pub use postgres::ensure_postgres;
 #[doc(inline)]

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+use crate::federated::LoginMethod;
 use crate::identity::{IdentityError, normalize_repo};
 
 /// The fewest characters a password may hold.
@@ -464,6 +465,14 @@ pub struct UserOut {
     pub created_by_name: String,
     /// When the User last signed in.
     pub last_login_at: Option<DateTime<Utc>>,
+    /// How the User signs in.
+    pub login_method: LoginMethod,
+    /// When the User last signed in through the provider, if ever.
+    pub last_provider_login_at: Option<DateTime<Utc>>,
+    /// The provider groups from the last login, or `None` when unknown.
+    pub provider_groups: Option<Vec<String>>,
+    /// When the User's live single-use link expires, if one exists.
+    pub link_expires_at: Option<DateTime<Utc>>,
 }
 
 /// The status an API token has at a moment in time.

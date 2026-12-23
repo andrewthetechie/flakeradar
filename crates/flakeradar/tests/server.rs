@@ -885,3 +885,67 @@ async fn a_shutdown_flushes_refusal_counts_before_the_report_worker_stops() {
         .expect("the serving task ends")
         .expect("the server stops cleanly");
 }
+
+#[tokio::test]
+async fn start_up_logs_when_a_provider_has_no_active_local_admin() {
+    let db = TestDb::new().await.expect("a test database");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('fed-root', 'fed-root', NULL, 'admin', true, now(), 'test')",
+        )
+        .await
+        .expect("a federated admin");
+    let configured = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_HOST", "127.0.0.1"),
+        ("FLAKERADAR_PORT", "0"),
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "flakeradar"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "client-secret"),
+    ]);
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(configured))
+            .await
+            .expect("the server starts with a provider and no local admin");
+        drop(server);
+    })
+    .await;
+    assert!(
+        logged.contains("no active local admin"),
+        "a provider with no active local admin logs an error: {logged}"
+    );
+
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users \
+             (username, username_key, password_hash, access_level, all_repos, created_at, created_by_name) \
+             VALUES ('local-root', 'local-root', 'stored-hash', 'admin', true, now(), 'test')",
+        )
+        .await
+        .expect("a local admin");
+    let configured = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_HOST", "127.0.0.1"),
+        ("FLAKERADAR_PORT", "0"),
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "flakeradar"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "client-secret"),
+    ]);
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(configured))
+            .await
+            .expect("the server starts with a local admin");
+        drop(server);
+    })
+    .await;
+    assert!(
+        !logged.contains("no active local admin"),
+        "a local admin clears the start-up error: {logged}"
+    );
+}

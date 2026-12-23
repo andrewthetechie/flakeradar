@@ -76,19 +76,33 @@ impl FromRequestParts<AppState> for Signed {
     }
 }
 
+/// A User whose current password matched, with the stored hash it matched.
+struct Confirmed {
+    user: Credentials,
+    password_hash: String,
+}
+
 /// Checks the password a change asks for, under the login limits.
 ///
-/// Answers the User's credentials, or the response that refuses the request.
+/// Answers the confirmed User and stored hash, or the response that refuses
+/// the request.
 async fn confirm_password(
     state: &AppState,
     signed: &Signed,
     password: String,
     action: &str,
-) -> RouteResult<Result<Credentials, Response>> {
+) -> RouteResult<Result<Confirmed, Response>> {
     bounded(&password)?;
     let user = login::by_id(state.pool(), signed.user_id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authentication required"))?;
+    let Some(password_hash) = user.password_hash.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "This User signs in through the identity provider",
+        )
+        .into());
+    };
     let ip = signed.client_ip.as_deref();
     let name = flakeradar_db::auth::username_key(&user.username);
     for limit in [Limit::Address(ip), Limit::Pair(&name, ip)] {
@@ -98,10 +112,16 @@ async fn confirm_password(
             return Ok(Err(response));
         }
     }
-    let stored = Some(user.password_hash.clone());
-    let matches = state.signin().passwords.verify(password, stored).await?;
+    let matches = state
+        .signin()
+        .passwords
+        .verify(password, Some(password_hash.clone()))
+        .await?;
     if matches {
-        return Ok(Ok(user));
+        return Ok(Ok(Confirmed {
+            user,
+            password_hash,
+        }));
     }
     let now = state.clock().now();
     state.signin().guard.fail(Key::Address(ip), now);
@@ -162,16 +182,18 @@ pub(crate) async fn change_password(
         )
         .into());
     }
-    let user =
-        match confirm_password(&state, &signed, body.current_password, "password.change").await? {
-            Ok(user) => user,
-            Err(response) => return Ok(response),
-        };
+    let Confirmed {
+        user,
+        password_hash: old_hash,
+    } = match confirm_password(&state, &signed, body.current_password, "password.change").await? {
+        Ok(confirmed) => confirmed,
+        Err(response) => return Ok(response),
+    };
     let hash = state.signin().passwords.hash(body.new_password).await?;
     let changed = login::change_password(
         state.pool(),
         user.user_id,
-        &user.password_hash,
+        &old_hash,
         &hash,
         client.cookie.as_deref().unwrap_or_default(),
         &signed.caller,
@@ -220,16 +242,15 @@ pub(crate) async fn totp_start(
     let Some(key) = &state.settings().totp_keys.current else {
         return Err(ApiError::new(StatusCode::CONFLICT, "2FA is not available").into());
     };
-    let user = match confirm_password(&state, &signed, body.current_password, "totp.enable").await?
-    {
-        Ok(user) => user,
-        Err(response) => return Ok(response),
-    };
+    let Confirmed { user, .. } =
+        match confirm_password(&state, &signed, body.current_password, "totp.enable").await? {
+            Ok(confirmed) => confirmed,
+            Err(response) => return Ok(response),
+        };
     let secret = totp::new_secret();
-    let sealed = totp::seal(key, user.user_id, &secret);
-    let Some((sealed, enrollment)) = sealed.zip(totp::enrollment(&secret, &user.username)) else {
-        return Err(internal(&"a TOTP secret could not be prepared"));
-    };
+    let (sealed, enrollment) = totp::seal(key, user.user_id, &secret)
+        .zip(totp::enrollment(&secret, &user.username))
+        .ok_or_else(|| internal(&"a TOTP secret could not be prepared"))?;
     if !totp_store::start(state.pool(), &sealed, state.clock().now()).await? {
         return Err(already_on());
     }
@@ -354,9 +375,9 @@ pub(crate) async fn totp_disable(
     signed: Signed,
     SecretJson(body): SecretJson<CurrentPasswordBody>,
 ) -> RouteResult<Response> {
-    let user =
+    let Confirmed { user, .. } =
         match confirm_password(&state, &signed, body.current_password, "totp.disable").await? {
-            Ok(user) => user,
+            Ok(confirmed) => confirmed,
             Err(response) => return Ok(response),
         };
     totp_store::disable(

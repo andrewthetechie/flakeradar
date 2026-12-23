@@ -23,4 +23,12 @@ ignore = [
   # `sea-orm` release that stops offering the SQLite driver. Bump that dependency,
   # then `cargo update`, and delete this entry.
   "RUSTSEC-2026-0459",
+  # RUSTSEC-2023-0071: the Marvin attack in `rsa` through timing.
+  #
+  # `openidconnect` 4.1.0 depends on `rsa` for provider public-key verification.
+  # FlakeRadar never uses `rsa` for private-key operations: it only verifies
+  # provider ID-token signatures with the provider's public keys. The crate has
+  # no fixed release yet; remove this entry when a fixed `openidconnect` / `rsa`
+  # release ships.
+  "RUSTSEC-2023-0071",
 ]

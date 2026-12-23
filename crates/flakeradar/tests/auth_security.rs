@@ -475,7 +475,7 @@ fn password_and_request_debug_output_never_prints_the_password() {
     assert!(printed.contains("<redacted>"), "{printed}");
     let create = CreateUserBody {
         username: "alice".to_owned(),
-        password: "super-secret-pw-1!".to_owned(),
+        password: Some("super-secret-pw-1!".to_owned()),
         access_level: AccessLevel::Read,
         all_repos: true,
         repos: Vec::new(),
@@ -519,7 +519,7 @@ async fn concurrent_admin_demotions_leave_one_active_admin() {
         .count();
     assert_eq!(successes, 1, "left={left:?} right={right:?}");
     assert_eq!(conflicts, 1, "left={left:?} right={right:?}");
-    let (users, _) = db_auth::list_users(db.connection(), 10, 0)
+    let (users, _) = db_auth::list_users(db.connection(), 10, 0, instant())
         .await
         .expect("users");
     let active_admins = users

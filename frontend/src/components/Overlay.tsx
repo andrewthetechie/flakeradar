@@ -54,11 +54,21 @@ export function Overlay({
 
   // A modal moves focus into itself when it opens: keyboard and screen-reader
   // users start inside the dialog, not behind it. The panel is outline-none so
-  // the programmatic focus draws no ring (everything inside is tabbable).
+  // the programmatic focus draws no ring (everything inside is tabbable). When
+  // the dialog closes, focus goes back to the control that opened it.
   const panelRef = useRef<HTMLElement | null>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
   const setPanel = useCallback((node: HTMLElement | null) => {
     panelRef.current = node;
-    if (node != null) node.focus();
+    if (node != null) {
+      previousFocus.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      node.focus();
+    } else {
+      const previous = previousFocus.current;
+      previousFocus.current = null;
+      if (previous?.isConnected) previous.focus();
+    }
   }, []);
 
   return (

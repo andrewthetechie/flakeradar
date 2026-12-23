@@ -901,7 +901,7 @@ async fn cli_terminal_prompt_reads_a_password_and_refuses_mismatch() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        db_auth::find_user_by_username(db.connection(), "ptyadmin")
+        db_auth::find_user_by_username(db.connection(), "ptyadmin", instant())
             .await
             .expect("query")
             .is_some()

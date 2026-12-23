@@ -17,6 +17,7 @@ export function aMe(overrides: Partial<Me> = {}): Me {
     repos: [],
     must_change_password: false,
     totp_enabled: false,
+    login_method: "local",
     ...overrides,
   };
 }

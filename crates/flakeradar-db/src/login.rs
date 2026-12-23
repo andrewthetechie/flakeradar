@@ -17,6 +17,7 @@ use crate::auth::{
     AuthError, SESSION_IDLE_DAYS, SESSION_TOTAL_DAYS, create_session, hash_secret, random_secret,
 };
 use crate::error::DbError;
+use crate::link;
 use crate::oauth;
 use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
 
@@ -33,8 +34,8 @@ pub struct Credentials {
     pub user_id: i64,
     /// The username as stored.
     pub username: String,
-    /// The Argon2id PHC string.
-    pub password_hash: String,
+    /// The Argon2id PHC string; `None` for a federated User.
+    pub password_hash: Option<String>,
     /// Whether the User is disabled.
     pub disabled: bool,
     /// Whether the User must choose a new password.
@@ -290,7 +291,7 @@ pub async fn sign_in_on(
     if optional_timestamp(&row, "disabled_at")?.is_some() {
         return Ok(Verified::Refused);
     }
-    if get::<String>(&row, "password_hash")? != facts.password_hash {
+    if get::<Option<String>>(&row, "password_hash")?.as_deref() != Some(facts.password_hash) {
         return Ok(Verified::Refused);
     }
     if get::<bool>(&row, "totp_enabled")? && !second_factor {
@@ -331,7 +332,7 @@ pub async fn sign_in_on(
             repo: None,
             target: None,
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(serde_json::json!({ "method": "password" })),
             at: now,
         },
     )
@@ -530,6 +531,15 @@ pub async fn change_password(
         &transaction,
         "DELETE FROM login_tickets WHERE user_id = $1",
         vec![Value::from(user_id)],
+    )
+    .await?;
+    let _ = link::cancel_unused(
+        &transaction,
+        user_id,
+        actor,
+        ip,
+        now,
+        Some("password.change"),
     )
     .await?;
     audit::record(

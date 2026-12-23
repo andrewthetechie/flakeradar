@@ -79,6 +79,12 @@ describe("formatWhen", () => {
   it("falls back to the runtime locale", () => {
     expect(formatWhen("2026-01-05T09:07:00Z")).toContain("5");
   });
+
+  it("shows a dash instead of Invalid Date for missing or bad values", () => {
+    expect(formatWhen(null)).toBe("—");
+    expect(formatWhen(undefined)).toBe("—");
+    expect(formatWhen("not a date")).toBe("—");
+  });
 });
 
 describe("formatExpiry", () => {
@@ -90,6 +96,11 @@ describe("formatExpiry", () => {
 
   it("names any other year", () => {
     expect(formatExpiry("2027-03-09T09:07:00Z", now, "en-US")).toBe("Mar 9, 2027, 09:07 AM");
+  });
+
+  it("shows a dash instead of Invalid Date for missing or bad values", () => {
+    expect(formatExpiry(null)).toBe("—");
+    expect(formatExpiry("not a date")).toBe("—");
   });
 });
 

@@ -322,15 +322,16 @@ export function useRowDrawerSlot<K extends string = RowKind>(
   const rowId = open == null ? null : open.rowId(view);
 
   const loader = useCallback<GuardedLoader<unknown>>(
-    // The entry keeps its own null-row arm, so the load stays total on its own.
-    async (guard, request) => (open == null ? null : open.load(rowId, guard, request)),
+    // The hook calls the loader only while an entry is enabled, so open is
+    // non-null here; the entry's own load keeps its null-row arm.
+    (guard, request) => open!.load(rowId, guard, request),
     // pageNumber and refresh are unread here on purpose: they are the re-fetch
     // triggers of the drawer loads this replaces, carried on the loader's
     // identity — a scope or page change hands back a new `refresh`, an
     // imperative refresh() call does not (see guardedLoad.ts). The table entry
     // is a module-level declaration, so its kind identifies it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [open?.kind, rowId, pageNumber, refresh],
+    [open, rowId, pageNumber, refresh],
   );
 
   const load = useRowHistoryLoad<unknown, K>(loader, {
