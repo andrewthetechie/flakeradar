@@ -31,7 +31,15 @@ To turn off this feature, disable the Tracker or remove its credential on the
 Trackers page.
 
 If an issue that you expect is missing, follow
-[GitHub issues are not filed](runbooks/issues-not-filed.md).
+[Issues are not filed](runbooks/issues-not-filed.md).
+
+## Other issue systems
+
+A plugin Tracker connects FlakeRadar to another issue system and holds that
+system's credential. See [Tracker plugins](tracker-plugins.md) for the contract,
+[Write a Tracker plugin](tracker-plugin-guide.md) for the check command and
+sample, and [Map a plugin to Jira or Linear](tracker-plugin-jira-linear.md) for
+Jira and Linear details.
 
 ## Filing gate
 

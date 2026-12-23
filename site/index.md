@@ -48,6 +48,16 @@ docs/github-issues
 docs/notifications
 docs/monitoring
 docs/upgrading-to-0.5
+docs/upgrading-to-0.6
+```
+
+```{toctree}
+:caption: Tracker plugins
+:hidden:
+
+docs/tracker-plugins
+docs/tracker-plugin-guide
+docs/tracker-plugin-jira-linear
 ```
 
 ```{toctree}
