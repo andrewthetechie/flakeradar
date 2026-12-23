@@ -4,7 +4,6 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a stub, fixture or assertion failure is the test failing loudly"
 )]
 
@@ -38,7 +37,7 @@ pub(super) enum Kind {
 
 impl Kind {
     /// Every kind with a stub in this build.
-    pub(super) const ALL: &'static [Kind] = &[Kind::GitHub];
+    pub(super) const ALL: &'static [Self] = &[Self::GitHub];
 
     /// The shared Tracker kind.
     pub(super) fn tracker_kind(self) -> TrackerKind {
@@ -358,7 +357,7 @@ async fn stored_link(db: &TestDb, entity: EntityKind, id: i32) -> Option<LinkRow
          closed_at IS NOT NULL AS closed FROM issue_links WHERE {} = $1",
         column(entity)
     );
-    let Some(row) = db
+    let row = db
         .connection()
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -366,10 +365,7 @@ async fn stored_link(db: &TestDb, entity: EntityKind, id: i32) -> Option<LinkRow
             [Value::from(id)],
         ))
         .await
-        .expect("the link row reads")
-    else {
-        return None;
-    };
+        .expect("the link row reads")?;
     Some(LinkRow {
         state: row.try_get("", "state").expect("state"),
         key: row.try_get("", "key").expect("key"),
@@ -381,17 +377,16 @@ async fn stored_link(db: &TestDb, entity: EntityKind, id: i32) -> Option<LinkRow
     })
 }
 
+/// The link fields a shared scenario seeds.
+struct SeedLink<'a> {
+    destination: &'a str,
+    issue_id: &'a str,
+    key: &'a str,
+    url: &'a str,
+}
+
 /// Seeds one open link row as FlakeRadar would have stored it.
-async fn seed_link(
-    db: &TestDb,
-    tracker_id: i32,
-    entity: EntityKind,
-    id: i32,
-    destination: &str,
-    issue_id: &str,
-    key: &str,
-    url: &str,
-) {
+async fn seed_link(db: &TestDb, tracker_id: i32, entity: EntityKind, id: i32, link: SeedLink<'_>) {
     issue_links::store_filed_link(
         db.connection(),
         IssueTarget {
@@ -400,10 +395,10 @@ async fn seed_link(
         },
         NewFiledLink {
             tracker_id: Some(tracker_id),
-            destination: Some(destination.to_owned()),
-            issue_id: issue_id.to_owned(),
-            key: key.to_owned(),
-            url: url.to_owned(),
+            destination: Some(link.destination.to_owned()),
+            issue_id: link.issue_id.to_owned(),
+            key: link.key.to_owned(),
+            url: link.url.to_owned(),
         },
         FIXTURE_INSTANT,
     )
@@ -417,12 +412,9 @@ async fn seed_remembered_close(
     tracker_id: i32,
     entity: EntityKind,
     id: i32,
-    destination: &str,
-    issue_id: &str,
-    key: &str,
-    url: &str,
+    link: SeedLink<'_>,
 ) {
-    seed_link(db, tracker_id, entity, id, destination, issue_id, key, url).await;
+    seed_link(db, tracker_id, entity, id, link).await;
     let sql = format!(
         "UPDATE issue_links SET state = 'closed', closed_at = $2, checked_at = $2 WHERE {} = $1",
         column(entity)
@@ -606,10 +598,12 @@ async fn a_fixed_note_comments_and_closes_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &format!("{}/acme/app/issues/12", stub.address()),
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &format!("{}/acme/app/issues/12", stub.address()),
+            },
         )
         .await;
         set_clean_streak(&db, EntityKind::Test, test, 5).await;
@@ -652,10 +646,12 @@ async fn a_recently_closed_issue_is_reopened_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &format!("{}/acme/app/issues/12", stub.address()),
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &format!("{}/acme/app/issues/12", stub.address()),
+            },
         )
         .await;
         stub.mount_reopen_ok("acme/app", "12").await;
@@ -706,10 +702,12 @@ async fn a_completed_close_rearms_the_link_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue("acme/app", "12", IssueModel::ClosedCompleted, &url)
@@ -741,10 +739,12 @@ async fn a_declined_issue_is_kept_and_reopening_it_marks_the_link_open_for_every
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue("acme/app", "12", IssueModel::ClosedDeclined, &url)
@@ -796,10 +796,12 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue_moved_unreadable("acme/app", "12").await;
@@ -830,10 +832,12 @@ async fn a_missing_issue_clears_the_link_when_the_destination_is_readable() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue_missing("acme/app", "12").await;
@@ -873,10 +877,12 @@ async fn a_missing_issue_keeps_the_link_when_the_destination_is_unreadable() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue_missing("acme/app", "12").await;
@@ -914,10 +920,12 @@ async fn a_lost_credential_keeps_the_link_on_sync_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue_fails("acme/app", "12", 401, &[]).await;
@@ -973,10 +981,12 @@ async fn a_rate_limit_stops_sync_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         stub.mount_issue_fails("acme/app", "12", 429, &[("retry-after", "60")])
@@ -1029,10 +1039,12 @@ async fn an_outage_stops_filing_and_sync_for_every_kind() {
             tracker_id,
             EntityKind::Test,
             test,
-            "acme/app",
-            "12",
-            "12",
-            &url,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: "12",
+                url: &url,
+            },
         )
         .await;
         let report = sync(&db).await;
@@ -1184,7 +1196,7 @@ fn without_code(text: &str) -> String {
         let trimmed = line.trim_start();
         let ticks = trimmed.chars().take_while(|ch| *ch == '`').count();
         if let Some(open) = fence {
-            if ticks == open && trimmed[open..].trim().is_empty() {
+            if ticks == open && trimmed.chars().skip(open).all(char::is_whitespace) {
                 fence = None;
             }
             continue;

@@ -3362,6 +3362,24 @@ impl github::Tracker for CreatedRateLimited {
     ) -> flakeradar::BoxFuture<'a, Result<Vec<github::IssueOutcome>, github::TrackerError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    fn find_issue<'a>(
+        &'a self,
+        _destination: &'a str,
+        _key: Option<&'a str>,
+        _url: Option<&'a str>,
+    ) -> flakeradar::BoxFuture<'a, Result<github::FoundIssue, github::TrackerError>> {
+        Box::pin(async {
+            Err(github::TrackerError {
+                verdict: github::Verdict::Other,
+                retry_after: None,
+                detail: "not used".to_owned(),
+                remaining: None,
+                status: None,
+                unstamped: false,
+            })
+        })
+    }
 }
 
 #[tokio::test]
