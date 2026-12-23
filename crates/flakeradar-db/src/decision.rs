@@ -432,7 +432,7 @@ pub async fn set_decision(
             binds.values().to_vec(),
         ))
         .await?;
-    let target = entity_id.to_string();
+    let target = audit::Target::from(kind).audit_target(entity_id);
     audit::record(
         &transaction,
         AuditRecord {

@@ -12,8 +12,12 @@
 //!
 //! Each key performs at most 33 lookups in a window: the running lookup plus at
 //! most 32 queued targets. A stream of missing ids therefore cannot become one
-//! lookup per request. A failed window write releases the key for its next
-//! refusal, and a failed count flush keeps the counts for the next try.
+//! lookup per request, and a window whose lookups all missed while it counted
+//! refusals stands in one entry without a Repo, which says nothing about any id.
+//! A failed window write releases the key for its next refusal, and a failed
+//! count flush keeps the counts for the next try. What waits for an entry is an
+//! [`AuditCaller`], never a `Caller`: an entry needs no Access or Scope, and a
+//! copy kept for a minute must not carry one.
 
 // Rust guideline compliant 2026-07-21
 
@@ -22,9 +26,9 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Duration, FixedOffset};
-use flakeradar_core::auth::{AccessLevel, AuditOutcome, Caller, CallerKind, Scope};
+use flakeradar_core::auth::{AuditOutcome, Caller, CallerKind};
 use flakeradar_db::DbError;
-use flakeradar_db::audit::{self, AuditRecord, Target};
+use flakeradar_db::audit::{self, AuditCaller, AuditRecord, Target};
 use sea_orm::DatabaseConnection;
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -147,7 +151,7 @@ struct Window {
 /// One suppressed by-id miss whose target still needs a lookup.
 #[derive(Debug, Clone)]
 struct PendingDenial {
-    caller: Caller,
+    caller: AuditCaller,
     ip: Option<String>,
     target: Target,
     id: i64,
@@ -267,7 +271,7 @@ pub(crate) struct Ticket {
 struct DenialJob {
     pool: DatabaseConnection,
     ticket: Ticket,
-    caller: Caller,
+    caller: AuditCaller,
     ip: Option<String>,
     target: Target,
     id: i64,
@@ -452,17 +456,9 @@ impl RefusalLimit {
         }
     }
 
-    /// Counts admitted work the background path could not take.
+    /// Counts admitted work a path could not take, as a failed write does.
     fn abandon(&self, ticket: &Ticket) {
-        if let Some(window) = self.state().windows.get_mut(&ticket.key)
-            && window.opened == ticket.opened
-            && window.entry.is_none()
-        {
-            window.in_flight = false;
-            window.running = None;
-            window.pending.clear();
-            window.suppressed += 1;
-        }
+        self.failed(ticket);
     }
 
     /// Releases the window after a lookup error and drops queued targets.
@@ -548,14 +544,12 @@ fn network_of(ip: Option<&str>) -> Option<String> {
     Some(format!("{}/48", Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0)))
 }
 
-/// The Caller of a request that proved nothing.
-fn nobody() -> Caller {
-    Caller {
+/// The Caller facts of a request that proved nothing.
+fn nobody() -> AuditCaller {
+    AuditCaller {
         kind: CallerKind::Anonymous,
         id: None,
         name: String::new(),
-        access: AccessLevel::Read,
-        scope: Scope::Repos(BTreeSet::new()),
         client_name: None,
         secret_id: None,
     }
@@ -624,7 +618,7 @@ pub(crate) async fn record_known_on(
             pool.clone(),
             Arc::clone(refusals),
             ticket,
-            Some(caller.clone()),
+            Some(AuditCaller::from(caller)),
             None,
             repo.map(str::to_owned),
             target.map(str::to_owned),
@@ -662,7 +656,7 @@ pub(crate) async fn write(
         state.pool().clone(),
         state.shared_refusals(),
         ticket,
-        caller.cloned(),
+        caller.map(AuditCaller::from),
         client_name.map(str::to_owned),
         repo.map(str::to_owned),
         target.map(str::to_owned),
@@ -680,7 +674,7 @@ async fn write_spawned(
     pool: DatabaseConnection,
     refusals: Arc<RefusalLimit>,
     ticket: Ticket,
-    caller: Option<Caller>,
+    caller: Option<AuditCaller>,
     client_name: Option<String>,
     repo: Option<String>,
     target: Option<String>,
@@ -696,8 +690,8 @@ async fn write_spawned(
             &pool,
             &refusals,
             ticket,
-            caller.as_ref(),
-            client_name.as_deref(),
+            caller,
+            client_name,
             repo.as_deref(),
             target.as_deref(),
             ip.as_deref(),
@@ -716,19 +710,37 @@ async fn write_on(
     pool: &DatabaseConnection,
     refusals: &RefusalLimit,
     ticket: Ticket,
-    caller: Option<&Caller>,
-    client_name: Option<&str>,
+    caller: Option<AuditCaller>,
+    client_name: Option<String>,
     repo: Option<&str>,
     target: Option<&str>,
     ip: Option<&str>,
 ) {
     flush_on(pool, refusals, false).await;
-    let mut who = caller.cloned().unwrap_or_else(nobody);
+    let mut who = caller.unwrap_or_else(nobody);
     if let Some(name) = client_name {
-        who.client_name = Some(name.to_owned());
+        who.client_name = Some(name);
     }
-    let entry = AuditRecord {
-        caller: &who,
+    let entry = entry_of(&ticket, who, repo, target, ip);
+    match audit::record_returning_id(pool, entry).await {
+        Ok(id) => refusals.written(&ticket, id),
+        Err(error) => {
+            warn(&error);
+            refusals.failed(&ticket);
+        }
+    }
+}
+
+/// The entry `ticket` writes for `who`.
+fn entry_of<'a>(
+    ticket: &Ticket,
+    who: AuditCaller,
+    repo: Option<&'a str>,
+    target: Option<&'a str>,
+    ip: Option<&'a str>,
+) -> AuditRecord<'a, AuditCaller> {
+    AuditRecord {
+        caller: who,
         ip,
         action: ticket.key.action,
         repo,
@@ -740,13 +752,6 @@ async fn write_on(
             "suppressed": 0,
         })),
         at: ticket.now,
-    };
-    match audit::record_returning_id(pool, entry).await {
-        Ok(id) => refusals.written(&ticket, id),
-        Err(error) => {
-            warn(&error);
-            refusals.failed(&ticket);
-        }
     }
 }
 
@@ -820,7 +825,7 @@ pub(crate) fn deny_miss(
     id: i64,
 ) {
     let pending = PendingDenial {
-        caller: caller.clone(),
+        caller: AuditCaller::from(caller),
         ip: ip.map(str::to_owned),
         target,
         id,
@@ -862,6 +867,45 @@ pub(crate) fn deny_miss(
 }
 
 impl RefusalLimit {
+    /// Stands a window's counted refusals in one entry without a Repo or a
+    /// target.
+    ///
+    /// Only after the window's last lookup missed with nothing left to look up,
+    /// and only while it still counts refusals. The entry names the Caller and,
+    /// on the next flush, the number; it carries no id, so it cannot say whether
+    /// one exists. A failed write releases the window without counting, since
+    /// the ticket stands for refusals already counted.
+    async fn stand_in(&self, job: &DenialJob) {
+        let ticket = {
+            let mut state = self.state();
+            let Some(window) = state.windows.get_mut(&job.ticket.key) else {
+                return;
+            };
+            if window.opened != job.ticket.opened
+                || window.entry.is_some()
+                || window.in_flight
+                || window.suppressed == 0
+            {
+                return;
+            }
+            window.in_flight = true;
+            Ticket {
+                key: job.ticket.key.clone(),
+                opened: job.ticket.opened,
+                now: job.ticket.now,
+                counted: false,
+            }
+        };
+        let entry = entry_of(&ticket, job.caller.clone(), None, None, job.ip.as_deref());
+        match audit::record_returning_id(&job.pool, entry).await {
+            Ok(id) => self.written(&ticket, id),
+            Err(error) => {
+                warn(&error);
+                self.cancel(&ticket);
+            }
+        }
+    }
+
     /// Drains the background queue, one lookup and entry at a time.
     async fn run(self: Arc<Self>) {
         loop {
@@ -885,7 +929,7 @@ impl RefusalLimit {
                         &job.pool,
                         &self,
                         job.ticket,
-                        Some(&job.caller),
+                        Some(job.caller),
                         None,
                         Some(&repo),
                         Some(&target),
@@ -893,8 +937,8 @@ impl RefusalLimit {
                     )
                     .await;
                 }
-                Ok(None) => {
-                    if let Some(next) = self.next_after_miss(&job.ticket) {
+                Ok(None) => match self.next_after_miss(&job.ticket) {
+                    Some(next) => {
                         let ticket = Ticket {
                             key: job.ticket.key,
                             opened: job.ticket.opened,
@@ -915,7 +959,8 @@ impl RefusalLimit {
                             .unwrap_or_else(PoisonError::into_inner);
                         background.queue.push_front(next_job);
                     }
-                }
+                    None => self.stand_in(&job).await,
+                },
                 Err(error) => {
                     warn(&error);
                     self.cancel(&job.ticket);
