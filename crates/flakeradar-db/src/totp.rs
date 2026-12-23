@@ -610,7 +610,7 @@ mod tests {
         .expect("the audit entry writes");
         let row = db
             .connection()
-            .query_one_raw(sea_orm::Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 sea_orm::DbBackend::Postgres,
                 "SELECT detail::text AS detail FROM audit_events WHERE action = 'totp.test' \
                  ORDER BY id DESC LIMIT 1"
