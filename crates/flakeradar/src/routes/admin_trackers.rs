@@ -451,7 +451,9 @@ pub async fn update_tracker(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!(
-                "Changing the address of a Tracker with {} live links requires confirm=true",
+                "Changing the address of a Tracker with {} live links requires confirm=true. \
+                 Existing links are checked on the new address next; ones not found there are \
+                 cleared.",
                 counts.live_links
             ),
         )
