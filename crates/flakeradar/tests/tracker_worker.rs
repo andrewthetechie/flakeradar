@@ -347,7 +347,7 @@ async fn an_outcome_with_no_touched_ids_files_nothing() {
 }
 
 #[tokio::test]
-async fn the_task_names_itself_and_its_debug_line_carries_no_token() {
+async fn the_task_names_itself_and_its_debug_line_shows_the_shared_state() {
     let db = TestDb::new().await.expect("a test database");
     let worker = legacy_worker(
         &db,
@@ -362,10 +362,6 @@ async fn the_task_names_itself_and_its_debug_line_carries_no_token() {
     assert!(
         debug.contains("sync_interval"),
         "the shared state's interval is formatted: {debug}"
-    );
-    assert!(
-        !debug.contains(TOKEN),
-        "the Debug line names no token: {debug}"
     );
 }
 

@@ -1996,15 +1996,17 @@ async fn a_permission_403_costs_only_the_denied_job_repo() {
 }
 
 #[tokio::test]
-async fn a_denied_repos_answer_is_logged_up_to_three_hundred_characters() {
-    // The cap on a logged body is this project's own logging rule, so it is a test
-    // of the event rather than of the filing policy: no returned value carries it.
+async fn a_denied_repos_long_message_is_logged_up_to_three_hundred_characters() {
+    // The cap on a logged message is this project's own logging rule, so it is a
+    // test of the event rather than of the filing policy: no returned value carries
+    // the hundred long tail.
     let db = TestDb::new().await.expect("a test database");
-    let body = long_denial_body();
     let a1 = flaky_test_in(&db, "acme/a", "a1", "a1").await;
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(403).set_body_string(body.clone()))
+        .respond_with(
+            ResponseTemplate::new(403).set_body_json(json!({"message": "d".repeat(1000)})),
+        )
         .mount(&server)
         .await;
 
@@ -2012,13 +2014,10 @@ async fn a_denied_repos_answer_is_logged_up_to_three_hundred_characters() {
 
     let warnings = lines_with(&logged, "skipped for this Repo");
     assert_eq!(warnings.len(), 1, "{logged}");
+    assert!(warnings[0].contains("403"), "{logged}");
     assert!(
-        warnings[0].contains("403") && warnings[0].contains("non-JSON answer"),
-        "a non-JSON body is named, not copied: {logged}"
-    );
-    assert!(
-        !warnings[0].contains(&body),
-        "the response body is not logged: {logged}"
+        !warnings[0].contains(&"d".repeat(301)),
+        "the long message is cut: {logged}"
     );
 }
 

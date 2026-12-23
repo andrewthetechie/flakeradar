@@ -280,7 +280,7 @@ impl Http {
                 request = request.header(CONTENT_TYPE, "application/json").json(body);
             }
             let mut response = request.send().await.map_err(|error| {
-                HttpError::Transport(scrub(&error.without_url().to_string(), token.unwrap_or("")))
+                HttpError::Transport(transport_text(error, token.unwrap_or("")))
             })?;
             let status = response.status().as_u16();
             let headers = response.headers().clone();
@@ -295,9 +295,11 @@ impl Http {
                 return Err(HttpError::TooLarge);
             }
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|error| {
-                HttpError::Transport(scrub(&error.without_url().to_string(), token.unwrap_or("")))
-            })? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| HttpError::Transport(transport_text(error, token.unwrap_or(""))))?
+            {
                 if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
                     return Err(HttpError::TooLarge);
                 }
@@ -344,6 +346,14 @@ impl Http {
         }
         Err(HttpError::TooManyRedirects)
     }
+}
+
+/// The scrubbed text of a transport failure, naming a timeout plainly.
+fn transport_text(error: reqwest::Error, token: &str) -> String {
+    if error.is_timeout() {
+        return "the request timed out".to_owned();
+    }
+    scrub(&error.without_url().to_string(), token)
 }
 
 /// Builds the one client with the shared timeout, user agent and manual redirects.

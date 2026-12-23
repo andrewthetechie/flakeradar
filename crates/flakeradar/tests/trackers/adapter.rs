@@ -101,7 +101,7 @@ async fn an_echoing_stub_never_puts_the_token_into_a_detail_or_log() {
         .and(path("/user"))
         .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "message": format!("Bad header {} {}", TOKEN, "x".repeat(400))
+            "message": format!("Bad header {TOKEN}")
         })))
         .mount(&server)
         .await;

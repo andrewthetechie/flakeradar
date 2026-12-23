@@ -2,16 +2,20 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::time::Duration;
+
 use flakeradar::settings::Secret;
 use flakeradar::trackers as github;
 use flakeradar::trackers::Api;
-use flakeradar_test_support::TestDb;
+use flakeradar::trackers::http::{Http, HttpError, RESPONSE_LIMIT_BYTES};
+use flakeradar_test_support::{TestDb, Unanswered};
+use reqwest::Method;
 use serde_json::json;
 use wiremock::MockServer;
 
 use crate::support::{
-    CapturedLog, TOKEN, api, close_issues_after_removal_with_token, gh_settings, mount_close,
-    requested_paths,
+    CapturedLog, Loopback, TOKEN, api, close_issues_after_removal_with_token, gh_settings,
+    mount_close, requested_paths,
 };
 
 #[test]
@@ -94,6 +98,64 @@ async fn a_token_the_header_cannot_carry_goes_out_with_no_credentials() {
         !logged.contains("tok"),
         "a token never reaches a log line: {logged}"
     );
+}
+
+#[test]
+fn an_echoing_answer_debug_omits_its_body_and_token() {
+    let answer = github::Answer::new(
+        401,
+        reqwest::header::HeaderMap::new(),
+        format!("Authorization: Bearer {TOKEN}"),
+    );
+    let debug = format!("{answer:?}");
+    assert!(!debug.contains(TOKEN), "{debug}");
+}
+
+#[tokio::test]
+async fn a_call_that_never_answers_ends_at_the_fifteen_second_deadline() {
+    let endpoint = Unanswered::start().await;
+    let http = Http::new().expect("the HTTP client builds");
+    let url = format!("{}/never", endpoint.base);
+    let call =
+        tokio::spawn(async move { http.send(Method::GET, &url, Some(TOKEN), &[], None).await });
+    endpoint.arrived().await;
+    tokio::time::pause();
+    assert!(
+        !call.is_finished(),
+        "the held answer keeps the call open until the deadline"
+    );
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let error = call
+        .await
+        .expect("the call task joins")
+        .expect_err("the deadline ends the call");
+    assert!(
+        matches!(&error, HttpError::Transport(detail) if detail.contains("timed out")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_chunked_body_over_the_cap_is_refused_without_a_content_length() {
+    let chunk = "x".repeat(RESPONSE_LIMIT_BYTES + 1);
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+        chunk.len()
+    );
+    let loopback = Loopback::answering(answer).await;
+    let http = Http::new().expect("the HTTP client builds");
+    let error = http
+        .send(
+            Method::GET,
+            &format!("{}/chunked", loopback.base),
+            Some(TOKEN),
+            &[],
+            None,
+        )
+        .await
+        .expect_err("a chunked body over the cap is refused");
+    assert!(matches!(error, HttpError::TooLarge), "{error}");
 }
 
 #[test]
