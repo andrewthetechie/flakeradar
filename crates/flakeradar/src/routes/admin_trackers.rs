@@ -173,6 +173,11 @@ fn check_credential(value: &str, issues: &mut Vec<ValidationIssue>) {
             "credential",
             format!("credential must be at most {CREDENTIAL_MAX} bytes"),
         ));
+    } else if value.trim() != value || value.trim().is_empty() {
+        issues.push(value_error(
+            "credential",
+            "credential must not start or end with whitespace",
+        ));
     } else if value.chars().any(char::is_control) {
         issues.push(value_error(
             "credential",

@@ -156,6 +156,10 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": ""}),
             "credential",
         ),
+        (
+            json!({"name": "Bad", "kind": "github", "address": "https://github.com", "credential": " ghs_secret"}),
+            "whitespace",
+        ),
     ] {
         let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
