@@ -23,6 +23,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::audit::{self, AuditRecord};
 use crate::auth::AuthError;
 use crate::error::DbError;
+use crate::link;
 use crate::oauth;
 use crate::sql::{
     bigint_array, get, groups_from_json, one, optional_timestamp, repos_from_json, rows, text_array,
@@ -282,6 +283,17 @@ pub async fn replace_rules(
             )
             .await?;
             let _ = oauth::end_grants_for(&transaction, &lost, now).await?;
+            for user_id in &lost {
+                let _ = link::cancel_unused(
+                    &transaction,
+                    *user_id,
+                    actor,
+                    ip,
+                    now,
+                    Some("group_mapping.update"),
+                )
+                .await?;
+            }
         }
         record_access_updates(&transaction, &audits, actor, ip, now).await?;
     }

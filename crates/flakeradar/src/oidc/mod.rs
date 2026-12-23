@@ -8,6 +8,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use base64::Engine as _;
@@ -15,6 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, FixedOffset, Utc};
 use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_db::auth::random_secret;
+use flakeradar_db::clock::{SharedClock, SystemClock};
 use openidconnect::core::{
     CoreClient, CoreClientAuthMethod, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet,
     CoreJwsSigningAlgorithm, CoreProviderMetadata,
@@ -46,9 +48,17 @@ const TOKEN_MAX_BYTES: usize = 1024 * 1024;
 const USERINFO_MAX_BYTES: usize = 256 * 1024;
 /// The least time between two JWKS fetches.
 const JWKS_REFRESH_SECONDS: i64 = 60;
+/// How long cached provider metadata and keys stay fresh, in seconds.
+const METADATA_MAX_AGE_SECONDS: i64 = 60 * 60;
+/// How long cached provider metadata and keys may serve a fallback, in seconds.
+const METADATA_STALE_MAX_SECONDS: i64 = 24 * 60 * 60;
+/// How long to wait after a failed refresh when the cache serves as fallback.
+const REFRESH_RETRY_SECONDS: i64 = 60;
+/// How long to wait after a failed refresh when no cached copy can serve.
+const COLD_REFRESH_RETRY_SECONDS: i64 = 5;
 
 /// Why a provider login or one of its steps failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ProviderError {
     /// The provider settings are incomplete or invalid for use.
     #[error("the identity provider settings are invalid")]
@@ -262,19 +272,33 @@ struct CachedProvider {
     metadata: CoreProviderMetadata,
     jwks: CoreJsonWebKeySet,
     iss_parameter_supported: bool,
+    generation: u64,
+    fetched_at: DateTime<FixedOffset>,
+}
+
+/// One fresh discovery document and its keys, before caching.
+struct FetchedProvider {
+    metadata: CoreProviderMetadata,
+    jwks: CoreJsonWebKeySet,
+    iss_parameter_supported: bool,
 }
 
 struct Cache {
     provider: Option<CachedProvider>,
     last_jwks_refresh: Option<DateTime<FixedOffset>>,
+    last_failure: Option<(DateTime<FixedOffset>, ProviderError)>,
+    next_generation: u64,
 }
 
 /// The OIDC provider client for one configured provider.
 pub struct OidcClient {
     settings: OidcSettings,
     redirect_uri: String,
+    allow_http_loopback: bool,
+    clock: StdMutex<SharedClock>,
     client: reqwest::Client,
     transport: HttpTransport,
+    refresh_lock: Mutex<()>,
     cache: Mutex<Cache>,
 }
 
@@ -286,7 +310,19 @@ impl std::fmt::Debug for OidcClient {
     }
 }
 
-fn provider_url_is_secure(text: &str) -> bool {
+fn host_is_loopback(url: &Url) -> bool {
+    url.host().is_some_and(|host| match host {
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+    })
+}
+
+fn is_http_loopback(url: &Url) -> bool {
+    url.scheme() == "http" && host_is_loopback(url)
+}
+
+fn provider_url_is_secure(text: &str, allow_http_loopback: bool) -> bool {
     let Ok(url) = Url::parse(text) else {
         return false;
     };
@@ -295,13 +331,34 @@ fn provider_url_is_secure(text: &str) -> bool {
     }
     match url.scheme() {
         "https" => true,
-        "http" => url.host().is_some_and(|host| match host {
-            url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
-            url::Host::Ipv4(address) => address.is_loopback(),
-            url::Host::Ipv6(address) => address.is_loopback(),
-        }),
+        "http" => allow_http_loopback && host_is_loopback(&url),
         _ => false,
     }
+}
+
+fn metadata_endpoints_are_secure(
+    metadata: &CoreProviderMetadata,
+    allow_http_loopback: bool,
+) -> Result<(), ProviderError> {
+    if !provider_url_is_secure(
+        metadata.authorization_endpoint().as_str(),
+        allow_http_loopback,
+    ) {
+        return Err(ProviderError::Metadata);
+    }
+    let token_endpoint = metadata.token_endpoint().ok_or(ProviderError::Metadata)?;
+    if !provider_url_is_secure(token_endpoint.as_str(), allow_http_loopback) {
+        return Err(ProviderError::Metadata);
+    }
+    if let Some(userinfo) = metadata.userinfo_endpoint()
+        && !provider_url_is_secure(userinfo.as_str(), allow_http_loopback)
+    {
+        return Err(ProviderError::Metadata);
+    }
+    if !provider_url_is_secure(metadata.jwks_uri().as_str(), allow_http_loopback) {
+        return Err(ProviderError::Metadata);
+    }
+    Ok(())
 }
 
 fn http_error(error: &reqwest::Error) -> ProviderError {
@@ -321,9 +378,26 @@ impl OidcClient {
     /// URL cannot be used, and [`ProviderError::Url`] when the HTTP client
     /// cannot be built.
     pub fn new(settings: OidcSettings, public_url: &PublicUrl) -> Result<Self, ProviderError> {
-        if !provider_url_is_secure(&settings.issuer) || public_url.issuer().is_none() {
+        Self::with_clock(settings, public_url, Arc::new(SystemClock))
+    }
+
+    /// Builds a client whose cache ages read `clock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::Config`] when the public origin or a provider
+    /// URL cannot be used, and [`ProviderError::Url`] when the HTTP client
+    /// cannot be built.
+    pub fn with_clock(
+        settings: OidcSettings,
+        public_url: &PublicUrl,
+        clock: SharedClock,
+    ) -> Result<Self, ProviderError> {
+        if !provider_url_is_secure(&settings.issuer, true) || public_url.issuer().is_none() {
             return Err(ProviderError::Config);
         }
+        let allow_http_loopback =
+            Url::parse(&settings.issuer).is_ok_and(|url| is_http_loopback(&url));
         let origin = public_url.origin().ok_or(ProviderError::Config)?;
         let redirect_uri = format!("{origin}/api/auth/oidc/callback");
         let client = reqwest::Client::builder()
@@ -339,13 +413,30 @@ impl OidcClient {
         Ok(Self {
             settings,
             redirect_uri,
+            allow_http_loopback,
+            clock: StdMutex::new(clock),
             client,
             transport,
+            refresh_lock: Mutex::new(()),
             cache: Mutex::new(Cache {
                 provider: None,
                 last_jwks_refresh: None,
+                last_failure: None,
+                next_generation: 0,
             }),
         })
+    }
+
+    /// Replaces the clock that ages the cached provider metadata and keys.
+    pub(crate) fn set_clock(&self, clock: SharedClock) {
+        *self.clock.lock().unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    fn now(&self) -> DateTime<FixedOffset> {
+        self.clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .now()
     }
 
     /// Starts a provider login with fresh state, nonce and PKCE verifier.
@@ -528,10 +619,96 @@ impl OidcClient {
     }
 
     async fn provider(&self) -> Result<CachedProvider, ProviderError> {
-        let mut cache = self.cache.lock().await;
-        if let Some(provider) = &cache.provider {
+        let now = self.now();
+        let cached = { self.cache.lock().await.provider.clone() };
+        let Some(provider) = cached else {
+            let refresh = self.refresh_lock.lock().await;
+            return self.refresh_provider_locked(refresh).await;
+        };
+        let age = now - provider.fetched_at;
+        if age <= chrono::Duration::seconds(METADATA_MAX_AGE_SECONDS) {
+            return Ok(provider);
+        }
+        if age <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS) {
+            let Ok(refresh) = self.refresh_lock.try_lock() else {
+                return Ok(provider);
+            };
+            return self.refresh_provider_locked(refresh).await;
+        }
+        let refresh = self.refresh_lock.lock().await;
+        self.refresh_provider_locked(refresh).await
+    }
+
+    async fn refresh_provider_locked(
+        &self,
+        _refresh: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<CachedProvider, ProviderError> {
+        let now = self.now();
+        let (cached, last_failure) = {
+            let cache = self.cache.lock().await;
+            (cache.provider.clone(), cache.last_failure.clone())
+        };
+        if let Some(provider) = &cached
+            && now - provider.fetched_at <= chrono::Duration::seconds(METADATA_MAX_AGE_SECONDS)
+        {
             return Ok(provider.clone());
         }
+        let fallback = cached.filter(|provider| {
+            now - provider.fetched_at <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
+        });
+        let retry_seconds = if fallback.is_some() {
+            REFRESH_RETRY_SECONDS
+        } else {
+            COLD_REFRESH_RETRY_SECONDS
+        };
+        if let Some((failed_at, error)) = &last_failure
+            && now - *failed_at < chrono::Duration::seconds(retry_seconds)
+        {
+            if let Some(provider) = fallback {
+                return Ok(provider);
+            }
+            return Err(error.clone());
+        }
+        match self.fetch_provider().await {
+            Ok(fetched) => {
+                let fetched_at = self.now();
+                let mut cache = self.cache.lock().await;
+                cache.next_generation += 1;
+                let metadata = fetched.metadata.set_jwks(fetched.jwks.clone());
+                let provider = CachedProvider {
+                    metadata,
+                    jwks: fetched.jwks,
+                    iss_parameter_supported: fetched.iss_parameter_supported,
+                    generation: cache.next_generation,
+                    fetched_at,
+                };
+                cache.provider = Some(provider.clone());
+                cache.last_failure = None;
+                Ok(provider)
+            }
+            Err(error) => {
+                let failed_at = self.now();
+                let mut cache = self.cache.lock().await;
+                cache.last_failure = Some((failed_at, error.clone()));
+                let fallback = cache.provider.clone().filter(|provider| {
+                    failed_at - provider.fetched_at
+                        <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
+                });
+                drop(cache);
+                if let Some(provider) = fallback {
+                    tracing::warn!(
+                        name: "oidc.provider.refresh_failed",
+                        error = %error,
+                        "could not refresh the identity provider metadata and keys; using the cached copy",
+                    );
+                    return Ok(provider);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn fetch_provider(&self) -> Result<FetchedProvider, ProviderError> {
         let discovery_url = format!(
             "{}/.well-known/openid-configuration",
             self.settings.issuer.trim_end_matches('/')
@@ -555,34 +732,17 @@ impl OidcClient {
         if metadata.issuer().as_str() != self.settings.issuer {
             return Err(ProviderError::Metadata);
         }
-        if !provider_url_is_secure(metadata.authorization_endpoint().as_str()) {
-            return Err(ProviderError::Metadata);
-        }
-        let token_endpoint = metadata.token_endpoint().ok_or(ProviderError::Metadata)?;
-        if !provider_url_is_secure(token_endpoint.as_str()) {
-            return Err(ProviderError::Metadata);
-        }
-        if let Some(userinfo) = metadata.userinfo_endpoint()
-            && !provider_url_is_secure(userinfo.as_str())
-        {
-            return Err(ProviderError::Metadata);
-        }
-        if !provider_url_is_secure(metadata.jwks_uri().as_str()) {
-            return Err(ProviderError::Metadata);
-        }
+        metadata_endpoints_are_secure(&metadata, self.allow_http_loopback)?;
         let jwks = self.fetch_jwks(metadata.jwks_uri().as_str()).await?;
-        let metadata = metadata.set_jwks(jwks.clone());
         let iss_parameter_supported = value
             .get("authorization_response_iss_parameter_supported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let provider = CachedProvider {
+        Ok(FetchedProvider {
             metadata,
             jwks,
             iss_parameter_supported,
-        };
-        cache.provider = Some(provider.clone());
-        Ok(provider)
+        })
     }
 
     async fn refresh_jwks(
@@ -590,7 +750,13 @@ impl OidcClient {
         current: &CachedProvider,
         now: DateTime<FixedOffset>,
     ) -> Result<CachedProvider, ProviderError> {
+        let _refresh = self.refresh_lock.lock().await;
         let mut cache = self.cache.lock().await;
+        if let Some(cached) = &cache.provider
+            && cached.generation > current.generation
+        {
+            return Ok(cached.clone());
+        }
         if cache
             .last_jwks_refresh
             .is_some_and(|at| now - at < chrono::Duration::seconds(JWKS_REFRESH_SECONDS))
@@ -598,13 +764,23 @@ impl OidcClient {
             return Err(ProviderError::UnknownKey);
         }
         cache.last_jwks_refresh = Some(now);
+        drop(cache);
         let jwks_url = current.metadata.jwks_uri().as_str().to_owned();
         let jwks = self.fetch_jwks(&jwks_url).await?;
+        let mut cache = self.cache.lock().await;
+        if let Some(cached) = &cache.provider
+            && cached.generation > current.generation
+        {
+            return Ok(cached.clone());
+        }
+        cache.next_generation += 1;
         let metadata = current.metadata.clone().set_jwks(jwks.clone());
         let refreshed = CachedProvider {
             metadata,
             jwks,
             iss_parameter_supported: current.iss_parameter_supported,
+            generation: cache.next_generation,
+            fetched_at: current.fetched_at,
         };
         cache.provider = Some(refreshed.clone());
         Ok(refreshed)
@@ -634,7 +810,7 @@ impl OidcClient {
         bearer: Option<&str>,
         limit: usize,
     ) -> Result<BoundedResponse, ProviderError> {
-        if !provider_url_is_secure(url) {
+        if !provider_url_is_secure(url, self.allow_http_loopback) {
             return Err(ProviderError::Metadata);
         }
         let mut builder = self.client.get(url);
@@ -710,24 +886,60 @@ fn claim_groups(claims: &Value, name: &str) -> Groups {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthorizationStart, BoundedResponse, CallbackInput, ExpectedLogin, claim_groups,
-        provider_url_is_secure,
+        AuthorizationStart, BoundedResponse, CallbackInput, ExpectedLogin, ProviderError,
+        claim_groups, metadata_endpoints_are_secure, provider_url_is_secure,
     };
     use flakeradar_core::federated::Groups;
     use serde_json::json;
 
     #[test]
     fn provider_urls_require_https_except_loopback() {
-        assert!(provider_url_is_secure("https://id.example.com/realms/main"));
-        assert!(provider_url_is_secure("http://localhost:8080/realms/main"));
-        assert!(provider_url_is_secure("http://127.0.0.1:8080"));
-        assert!(provider_url_is_secure("http://[::1]:8080"));
-        assert!(!provider_url_is_secure("http://id.example.com"));
-        assert!(!provider_url_is_secure("https://user:pass@id.example.com"));
-        assert!(!provider_url_is_secure("https://:pass@id.example.com"));
-        assert!(!provider_url_is_secure("not a url"));
-        assert!(!provider_url_is_secure("file:///etc/passwd"));
-        assert!(!provider_url_is_secure("ftp://id.example.com"));
+        assert!(provider_url_is_secure(
+            "https://id.example.com/realms/main",
+            false
+        ));
+        assert!(provider_url_is_secure(
+            "http://localhost:8080/realms/main",
+            true
+        ));
+        assert!(provider_url_is_secure("http://127.0.0.1:8080", true));
+        assert!(provider_url_is_secure("http://[::1]:8080", true));
+        assert!(!provider_url_is_secure("http://localhost:8080", false));
+        assert!(!provider_url_is_secure("http://127.0.0.1:8080", false));
+        assert!(!provider_url_is_secure("http://id.example.com", true));
+        assert!(!provider_url_is_secure("http://id.example.com", false));
+        assert!(!provider_url_is_secure(
+            "https://user:pass@id.example.com",
+            true
+        ));
+        assert!(!provider_url_is_secure(
+            "https://:pass@id.example.com",
+            true
+        ));
+        assert!(!provider_url_is_secure("not a url", true));
+        assert!(!provider_url_is_secure("file:///etc/passwd", true));
+        assert!(!provider_url_is_secure("ftp://id.example.com", true));
+    }
+
+    #[test]
+    fn an_https_issuer_refuses_loopback_http_metadata_endpoints() {
+        use openidconnect::core::CoreProviderMetadata;
+        use serde_json::json;
+        let metadata: CoreProviderMetadata = serde_json::from_value(json!({
+            "issuer": "https://id.example.com",
+            "authorization_endpoint": "https://id.example.com/authorize",
+            "token_endpoint": "http://127.0.0.1:8080/token",
+            "jwks_uri": "https://id.example.com/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("the metadata parses");
+        let error = metadata_endpoints_are_secure(&metadata, false)
+            .expect_err("loopback HTTP is refused for an HTTPS issuer");
+        assert!(matches!(error, ProviderError::Metadata), "{error:?}");
+        metadata_endpoints_are_secure(&metadata, true)
+            .expect("a loopback issuer accepts loopback HTTP endpoints");
     }
 
     #[test]
@@ -841,6 +1053,11 @@ mod tests {
             .await
             .expect_err("an insecure URL is refused");
         assert!(matches!(error, ProviderError::Metadata), "{error:?}");
+        let error = client
+            .get("http://127.0.0.1:1/jwks", None, 1024)
+            .await
+            .expect_err("loopback HTTP is refused for an HTTPS issuer");
+        assert!(matches!(error, ProviderError::Metadata), "{error:?}");
     }
 
     #[tokio::test]
@@ -871,7 +1088,7 @@ mod tests {
         });
 
         let settings = OidcSettings {
-            issuer: "https://id.example.com".to_owned(),
+            issuer: format!("http://127.0.0.1:{port}"),
             client_id: "client".to_owned(),
             client_secret: Secret::new("secret"),
             button_label: "Sign in".to_owned(),
@@ -880,7 +1097,7 @@ mod tests {
             groups_claim: "groups".to_owned(),
             login_max_age_hours: 24,
         };
-        let client = OidcClient::new(settings, &PublicUrl::parse("https://flake.example.com"))
+        let client = OidcClient::new(settings, &PublicUrl::parse("http://localhost:8000"))
             .expect("the client builds");
         let error = client
             .get(&format!("http://127.0.0.1:{port}/large"), None, 10)
@@ -906,5 +1123,136 @@ mod tests {
             .expect_err("a chunked transport body over the limit is refused");
         assert!(matches!(error, HttpError::TooLarge), "{error:?}");
         server.abort();
+    }
+    #[tokio::test]
+    async fn a_key_refresh_without_a_newer_copy_fetches_and_replaces_the_same_generation() {
+        use super::{CachedProvider, OidcClient};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        use axum::Router;
+        use axum::routing::get;
+        use openidconnect::core::{CoreJsonWebKeySet, CoreProviderMetadata};
+        use serde_json::json;
+
+        async fn set_cache(
+            client: &OidcClient,
+            provider: Option<CachedProvider>,
+            last_refresh: chrono::DateTime<chrono::FixedOffset>,
+        ) {
+            let mut cache = client.cache.lock().await;
+            cache.provider = provider;
+            cache.last_jwks_refresh = Some(last_refresh);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("the address").port();
+        let app = Router::new().route("/jwks", get(|| async { axum::Json(json!({"keys": []})) }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let issuer = format!("http://127.0.0.1:{port}");
+        let metadata: CoreProviderMetadata = serde_json::from_value(json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("the metadata parses");
+        let jwks = CoreJsonWebKeySet::new(Vec::new());
+        let fetched_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00")
+            .expect("a fixed instant");
+        let current = CachedProvider {
+            metadata: metadata.clone().set_jwks(jwks.clone()),
+            jwks: jwks.clone(),
+            iss_parameter_supported: false,
+            generation: 1,
+            fetched_at,
+        };
+        let settings = OidcSettings {
+            issuer: issuer.clone(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = OidcClient::new(settings, &PublicUrl::parse("http://localhost:8000"))
+            .expect("the client builds");
+        let stale_refresh = fetched_at - chrono::Duration::seconds(61);
+        set_cache(&client, Some(current.clone()), stale_refresh).await;
+        let refreshed = client
+            .refresh_jwks(&current, fetched_at)
+            .await
+            .expect("a same-generation cache does not skip the fetch");
+        assert_eq!(refreshed.generation, 1);
+
+        set_cache(&client, None, stale_refresh).await;
+        let refreshed = client
+            .refresh_jwks(&current, fetched_at)
+            .await
+            .expect("a missing cache does not skip the fetch");
+        assert_eq!(refreshed.generation, 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_login_that_waits_for_a_key_refresh_uses_the_newer_cached_keys() {
+        use super::{CachedProvider, OidcClient};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        use openidconnect::core::{CoreJsonWebKeySet, CoreProviderMetadata};
+        use serde_json::json;
+        let metadata: CoreProviderMetadata = serde_json::from_value(json!({
+            "issuer": "https://id.example.com",
+            "authorization_endpoint": "https://id.example.com/authorize",
+            "token_endpoint": "https://id.example.com/token",
+            "jwks_uri": "https://id.example.com/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("the metadata parses");
+        let jwks = CoreJsonWebKeySet::new(Vec::new());
+        let fetched_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00")
+            .expect("a fixed instant");
+        let current = CachedProvider {
+            metadata: metadata.clone().set_jwks(jwks.clone()),
+            jwks: jwks.clone(),
+            iss_parameter_supported: false,
+            generation: 1,
+            fetched_at,
+        };
+        let cached = CachedProvider {
+            metadata: metadata.set_jwks(jwks.clone()),
+            jwks,
+            iss_parameter_supported: false,
+            generation: 2,
+            fetched_at,
+        };
+        let settings = OidcSettings {
+            issuer: "https://id.example.com".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = OidcClient::new(settings, &PublicUrl::parse("https://flake.example.com"))
+            .expect("the client builds");
+        client.cache.lock().await.provider = Some(cached);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00")
+            .expect("a fixed instant");
+        let answer = client
+            .refresh_jwks(&current, now)
+            .await
+            .expect("the waiting login reads the newer cached keys");
+        assert_eq!(answer.generation, 2);
     }
 }

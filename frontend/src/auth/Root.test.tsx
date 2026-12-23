@@ -165,6 +165,26 @@ describe("the shell", () => {
     expect(urls).toEqual(["/api/auth/state"]);
   });
 
+  it("signed out, a link secret is read from the fragment and removed before the rewrite", async () => {
+    at("/login#link=secret-root-1");
+    stubAuthFetch([
+      ["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))],
+      ["/api/auth/link", () => jsonResponse(200, { username: "carol" })],
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getByText("carol")).toBeInTheDocument());
+    await wait(() => expect(window.location.hash).toBe(""));
+    expect(window.location.pathname + window.location.search).toBe("/login");
+  });
+
+  it("signed in, a link fragment is removed from the address", async () => {
+    at("/login#link=secret-root-2");
+    stubAuthFetch([...stubSignedIn(aMe({ access_level: "admin" }))]);
+    render(<Root />);
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    await wait(() => expect(window.location.hash).toBe(""));
+  });
+
   it("an explicit /login?next= keeps its own target", async () => {
     at("/login?next=%2F%3Frepo%3Dx");
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);

@@ -550,6 +550,79 @@ async fn a_provider_error_redirects_with_provider_refused_and_is_audited() {
 }
 
 #[tokio::test]
+async fn an_error_callback_without_a_matching_state_keeps_a_running_login_cookie() {
+    let provider = MockProvider::start().await;
+    let (_db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    let headers = vec![
+        ("host", "localhost:8000"),
+        ("cookie", started.binding.as_str()),
+    ];
+    for uri in [
+        "/api/auth/oidc/callback?error=access_denied&state=wrong",
+        "/api/auth/oidc/callback?error=access_denied",
+    ] {
+        let reply = call(&app, Method::GET, uri, &headers, None).await;
+        assert_eq!(
+            reply.header("location").as_deref(),
+            Some("/login?provider_error=provider_refused")
+        );
+        assert!(
+            !set_cookies(&reply)
+                .iter()
+                .any(|value| value.starts_with("flakeradar_oidc=")),
+            "the running login cookie stays: {uri}"
+        );
+    }
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER, "{}", signed.text());
+
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    let matching = format!(
+        "/api/auth/oidc/callback?error=access_denied&state={}",
+        started.state
+    );
+    let reply = call(
+        &app,
+        Method::GET,
+        &matching,
+        &[
+            ("host", "localhost:8000"),
+            ("cookie", started.binding.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        set_cookies(&reply)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_oidc=;") && value.contains("Max-Age=0")),
+        "a matching error clears the binding"
+    );
+    let stopped = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        stopped.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+}
+
+#[tokio::test]
 async fn a_state_is_used_once_expires_and_needs_the_bound_browser() {
     let provider = MockProvider::start().await;
     let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
@@ -645,16 +718,12 @@ async fn a_state_is_used_once_expires_and_needs_the_bound_browser() {
 }
 
 #[tokio::test]
-async fn a_refused_link_login_redirects_and_keeps_the_link_usable() {
+async fn a_disabled_user_refuses_a_started_provider_login() {
     let provider = MockProvider::start().await;
     let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
     let user = pending_user(&db, "ada", clock.now()).await;
     add_link(&db, user, "link-secret", clock.now()).await;
-    db_auth::disable_user(db.connection(), user, &Caller::cli(), None, clock.now())
-        .await
-        .expect("disabled");
-
-    let started = start(
+    let first = start(
         &app,
         &provider,
         ORIGIN,
@@ -662,6 +731,21 @@ async fn a_refused_link_login_redirects_and_keeps_the_link_usable() {
         None,
     )
     .await;
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &first.state,
+        Some(&first.code),
+        Some(&first.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER);
+
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    db_auth::disable_user(db.connection(), user, &Caller::cli(), None, clock.now())
+        .await
+        .expect("disabled");
     let refused = callback(
         &app,
         Some(&provider),
@@ -681,15 +765,6 @@ async fn a_refused_link_login_redirects_and_keeps_the_link_usable() {
             .any(|value| value.starts_with("flakeradar_session=")),
         "a refusal starts no session"
     );
-    let preview = call(
-        &app,
-        Method::POST,
-        "/api/auth/link",
-        &post_headers(ORIGIN),
-        Some(json!({"token": "link-secret"})),
-    )
-    .await;
-    assert_eq!(preview.status, StatusCode::OK, "the link stays live");
     let audit = db
         .connection()
         .query_one_raw(sea_orm::Statement::from_string(
@@ -704,33 +779,6 @@ async fn a_refused_link_login_redirects_and_keeps_the_link_usable() {
         .expect("audit read")
         .expect("one row");
     assert_eq!(audit.try_get::<i64>("", "total").expect("total"), 1);
-
-    db_auth::enable_user(db.connection(), user, &Caller::cli(), None, clock.now())
-        .await
-        .expect("enabled");
-    let retry = start(
-        &app,
-        &provider,
-        ORIGIN,
-        json!({"next": "/", "link": "link-secret"}),
-        None,
-    )
-    .await;
-    let signed = callback(
-        &app,
-        Some(&provider),
-        &retry.state,
-        Some(&retry.code),
-        Some(&retry.binding),
-        None,
-    )
-    .await;
-    assert_eq!(signed.status, StatusCode::SEE_OTHER);
-    assert!(
-        set_cookies(&signed)
-            .iter()
-            .any(|value| value.starts_with("flakeradar_session="))
-    );
 }
 
 #[tokio::test]
@@ -826,7 +874,28 @@ async fn an_https_instance_sets_secure_cookies() {
     )
     .await;
     let header = started.reply.header("set-cookie").expect("cookie");
-    assert!(header.contains("Secure"), "{header}");
+    assert!(header.starts_with("__Host-flakeradar_oidc="), "{header}");
+    assert!(header.contains("; Path=/;"), "{header}");
+    assert!(header.ends_with("; Secure"), "{header}");
+    let value = started
+        .binding
+        .split_once('=')
+        .expect("a cookie pair")
+        .1
+        .to_owned();
+    let plain = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&format!("flakeradar_oidc={value}")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        plain.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
     let reply = callback(
         &app,
         Some(&provider),
@@ -836,11 +905,20 @@ async fn an_https_instance_sets_secure_cookies() {
         None,
     )
     .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
     let cookies = set_cookies(&reply);
     assert!(
         cookies.iter().any(
             |value| value.starts_with("__Host-flakeradar_session=") && value.contains("Secure")
         ),
+        "{cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|value| value.starts_with("__Host-flakeradar_oidc=;")
+                && value.contains("Path=/;")
+                && value.contains("Max-Age=0")),
         "{cookies:?}"
     );
 }
@@ -1023,11 +1101,12 @@ async fn admin_creates_a_federated_user_and_manages_its_link() {
     let first_url = Url::parse(first["url"].as_str().expect("a URL")).expect("URL parses");
     assert_eq!(first_url.origin().ascii_serialization(), ORIGIN);
     assert_eq!(first_url.path(), "/login");
+    assert!(first_url.query().is_none(), "{}", first_url);
     let first_secret = first_url
-        .query_pairs()
-        .find(|(key, _)| key == "link")
-        .map(|(_, value)| value.into_owned())
-        .expect("a link secret");
+        .fragment()
+        .and_then(|fragment| fragment.strip_prefix("link="))
+        .map(str::to_owned)
+        .expect("a link secret in the fragment");
     assert!(first["expires_at"].is_string());
     let preview = call(
         &app,
@@ -1044,11 +1123,12 @@ async fn admin_creates_a_federated_user_and_manages_its_link() {
     let second = call(&app, Method::POST, &link_uri, &admin_headers, None).await;
     assert_eq!(second.status, StatusCode::OK, "{}", second.text());
     let second_url = Url::parse(second.json()["url"].as_str().expect("a URL")).expect("URL");
+    assert!(second_url.query().is_none(), "{}", second_url);
     let second_secret = second_url
-        .query_pairs()
-        .find(|(key, _)| key == "link")
-        .map(|(_, value)| value.into_owned())
-        .expect("a link secret");
+        .fragment()
+        .and_then(|fragment| fragment.strip_prefix("link="))
+        .map(str::to_owned)
+        .expect("a link secret in the fragment");
     assert_ne!(first_secret, second_secret);
     let stale = call(
         &app,
@@ -1114,6 +1194,261 @@ async fn admin_creates_a_federated_user_and_manages_its_link() {
         actions.try_get::<i64>("", "total").expect("total"),
         3,
         "link create, replace and cancel are audited"
+    );
+}
+
+async fn link_is_live(app: &Router, token: &str) -> bool {
+    call(
+        app,
+        Method::POST,
+        "/api/auth/link",
+        &post_headers(ORIGIN),
+        Some(json!({"token": token})),
+    )
+    .await
+    .status
+        == StatusCode::OK
+}
+
+async fn link_cancel_reasons(db: &TestDb, user_id: i64) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let rows = db
+        .connection()
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT detail ->> 'reason' AS reason FROM audit_events                   WHERE action = 'link.cancel' AND target = '{user_id}' ORDER BY id"
+            ),
+        ))
+        .await
+        .expect("audit read");
+    for row in rows {
+        reasons.push(
+            row.try_get::<Option<String>>("", "reason")
+                .expect("a reason")
+                .unwrap_or_default(),
+        );
+    }
+    reasons
+}
+
+#[tokio::test]
+async fn admin_and_cli_password_resets_cancel_live_links_and_new_password_signs_in() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let cookie = admin_cookie(&db, "root", clock.now()).await;
+    let admin_headers = vec![
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("host", "localhost:8000"),
+    ];
+    let user = local_user(&db, "victim", clock.now()).await;
+    add_link(&db, user, "victim-link", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{user}/password"),
+        &admin_headers,
+        Some(json!({"new_password": "battery-staple-2!"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert!(!link_is_live(&app, "victim-link").await);
+    assert_eq!(link_cancel_reasons(&db, user).await, ["password.reset"]);
+    let login = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        &post_headers(ORIGIN),
+        Some(json!({"username": "victim", "password": "battery-staple-2!"})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+
+    let cli_user = local_user(&db, "cli-victim", clock.now()).await;
+    add_link(&db, cli_user, "cli-link", clock.now()).await;
+    db_auth::set_password_hash(
+        db.connection(),
+        cli_user,
+        "another-hash".to_owned(),
+        false,
+        &Caller::cli(),
+        None,
+        clock.now(),
+    )
+    .await
+    .expect("the CLI reset");
+    assert!(!link_is_live(&app, "cli-link").await);
+    assert_eq!(link_cancel_reasons(&db, cli_user).await, ["password.reset"]);
+}
+
+#[tokio::test]
+async fn own_password_change_disable_and_admin_mfa_reset_cancel_live_links() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let cookie = admin_cookie(&db, "root", clock.now()).await;
+    let admin_headers = vec![
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("host", "localhost:8000"),
+    ];
+
+    let own = local_user(&db, "own", clock.now()).await;
+    add_link(&db, own, "own-link", clock.now()).await;
+    let login = call(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        &post_headers(ORIGIN),
+        Some(json!({"username": "own", "password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let session = cookie_pair(
+        &set_cookies(&login)
+            .into_iter()
+            .find(|value| value.starts_with("flakeradar_session="))
+            .expect("the session cookie"),
+    );
+    let changed = call(
+        &app,
+        Method::POST,
+        "/api/account/password",
+        &[
+            ("cookie", session.as_str()),
+            ("origin", ORIGIN),
+            ("host", "localhost:8000"),
+        ],
+        Some(json!({"current_password": PASSWORD, "new_password": "battery-staple-2!"})),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.text());
+    assert!(!link_is_live(&app, "own-link").await);
+    assert_eq!(link_cancel_reasons(&db, own).await, ["password.change"]);
+
+    let disabled = local_user(&db, "disabled", clock.now()).await;
+    add_link(&db, disabled, "disabled-link", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{disabled}/disable"),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(!link_is_live(&app, "disabled-link").await);
+    assert_eq!(link_cancel_reasons(&db, disabled).await, ["user.disable"]);
+    let created = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{disabled}/link"),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let created_url =
+        Url::parse(created.json()["url"].as_str().expect("a URL")).expect("the URL parses");
+    let hidden = created_url
+        .fragment()
+        .and_then(|fragment| fragment.strip_prefix("link="))
+        .expect("a link secret")
+        .to_owned();
+    assert!(link_is_live(&app, &hidden).await);
+    let reply = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{disabled}/enable"),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(!link_is_live(&app, "disabled-link").await);
+    assert!(!link_is_live(&app, &hidden).await);
+    assert_eq!(
+        link_cancel_reasons(&db, disabled).await,
+        ["user.disable", "user.enable"]
+    );
+
+    let cleared = local_user(&db, "cleared", clock.now()).await;
+    add_link(&db, cleared, "cleared-link", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{cleared}/totp/reset"),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert!(!link_is_live(&app, "cleared-link").await);
+    assert_eq!(link_cancel_reasons(&db, cleared).await, ["totp.reset"]);
+}
+
+#[tokio::test]
+async fn access_or_scope_changes_cancel_a_live_link_but_an_identical_patch_does_not() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let cookie = admin_cookie(&db, "root", clock.now()).await;
+    let admin_headers = vec![
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("host", "localhost:8000"),
+    ];
+    let promoted = local_user(&db, "promoted", clock.now()).await;
+    add_link(&db, promoted, "promoted-link", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{promoted}"),
+        &admin_headers,
+        Some(json!({"access_level": "write", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(!link_is_live(&app, "promoted-link").await);
+    assert_eq!(link_cancel_reasons(&db, promoted).await, ["user.update"]);
+
+    let demoted = local_user(&db, "demoted", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{demoted}"),
+        &admin_headers,
+        Some(json!({"access_level": "admin", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    add_link(&db, demoted, "demoted-link", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{demoted}"),
+        &admin_headers,
+        Some(json!({"access_level": "write", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(!link_is_live(&app, "demoted-link").await);
+    assert_eq!(link_cancel_reasons(&db, demoted).await, ["user.update"]);
+
+    let unchanged = local_user(&db, "unchanged", clock.now()).await;
+    add_link(&db, unchanged, "unchanged-link", clock.now()).await;
+    let reply = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/users/{unchanged}"),
+        &admin_headers,
+        Some(json!({"access_level": "read", "all_repos": true, "repos": []})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(link_is_live(&app, "unchanged-link").await);
+    assert_eq!(
+        link_cancel_reasons(&db, unchanged).await,
+        Vec::<String>::new()
     );
 }
 

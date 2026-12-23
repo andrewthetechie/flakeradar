@@ -341,7 +341,7 @@ pub async fn create_user_link(
     .await?;
     let base = state.settings().public_url.as_str().trim_end_matches('/');
     Ok(Json(UserLinkOut {
-        url: format!("{base}/login?link={secret}"),
+        url: format!("{base}/login#link={secret}"),
         expires_at: created.expires_at,
     }))
 }

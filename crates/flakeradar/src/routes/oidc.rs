@@ -1,9 +1,10 @@
 //! Provider login over HTTP: link preview, login start and the callback.
 //!
 //! The link secret travels only in request bodies, never in a query string.
-//! The binding cookie is plain `flakeradar_oidc` with `Path=/api/auth/oidc`,
-//! `HttpOnly`, `SameSite=Lax` and `Secure` on HTTPS. Callback refusals redirect
-//! to `/login?provider_error=<code>`; the frontend maps the code to a message.
+//! The binding cookie is `flakeradar_oidc` with `Path=/api/auth/oidc` on HTTP,
+//! and `__Host-flakeradar_oidc` with `Path=/` on HTTPS. It is `HttpOnly` and
+//! `SameSite=Lax`. Callback refusals redirect to `/login?provider_error=<code>`;
+//! the frontend maps the code to a message.
 
 // Rust guideline compliant 2026-07-21
 
@@ -32,8 +33,10 @@ use crate::routes::login::{
     BODY_LIMIT, Client, SecretJson, anonymous, cookie, record, same_site, too_many,
 };
 
-/// The browser-binding cookie name.
+/// The browser-binding cookie name on HTTP.
 pub(crate) const BINDING_COOKIE: &str = "flakeradar_oidc";
+/// The browser-binding cookie name on HTTPS.
+pub(crate) const SECURE_BINDING_COOKIE: &str = "__Host-flakeradar_oidc";
 /// How long the browser-binding cookie and login request live, in seconds.
 const BINDING_MAX_AGE: i64 = 600;
 /// The longest return page the provider login stores.
@@ -51,18 +54,25 @@ pub fn router() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
-fn binding_cookie(state: &AppState, secret: &str, max_age: i64) -> String {
-    let flag = if is_https(state.settings()) {
-        "; Secure"
+fn binding_cookie_name(state: &AppState) -> &'static str {
+    if is_https(state.settings()) {
+        SECURE_BINDING_COOKIE
     } else {
-        ""
-    };
-    format!(
-        "{BINDING_COOKIE}={secret}; HttpOnly; SameSite=Lax; Path=/api/auth/oidc; Max-Age={max_age}{flag}"
-    )
+        BINDING_COOKIE
+    }
 }
 
-fn binding_secret(headers: &HeaderMap) -> Option<String> {
+fn binding_cookie(state: &AppState, secret: &str, max_age: i64) -> String {
+    let name = binding_cookie_name(state);
+    if is_https(state.settings()) {
+        format!("{name}={secret}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}; Secure")
+    } else {
+        format!("{name}={secret}; HttpOnly; SameSite=Lax; Path=/api/auth/oidc; Max-Age={max_age}")
+    }
+}
+
+fn binding_secret(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let expected = binding_cookie_name(state);
     for value in headers.get_all(COOKIE) {
         let Ok(text) = value.to_str() else {
             continue;
@@ -71,7 +81,7 @@ fn binding_secret(headers: &HeaderMap) -> Option<String> {
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            if name == BINDING_COOKIE {
+            if name == expected {
                 return Some(value.trim().to_owned());
             }
         }
@@ -85,14 +95,20 @@ fn append_cookie(response: &mut Response, value: &str) {
     }
 }
 
-fn login_error(state: &AppState, code: &str) -> Response {
+fn error_redirect(state: &AppState, code: &str, clear_binding: bool) -> Response {
     let mut response = (
         StatusCode::SEE_OTHER,
         [(LOCATION, format!("/login?provider_error={code}"))],
     )
         .into_response();
-    append_cookie(&mut response, &binding_cookie(state, "", 0));
+    if clear_binding {
+        append_cookie(&mut response, &binding_cookie(state, "", 0));
+    }
     response
+}
+
+fn login_error(state: &AppState, code: &str) -> Response {
+    error_redirect(state, code, true)
 }
 
 fn refused_login(state: &AppState, return_to: &str, session_cookie: &str) -> Response {
@@ -314,13 +330,24 @@ pub(crate) async fn callback(
     };
     if query.error.is_some() {
         audit_refusal(&state, &client, "provider_refused").await;
-        return Ok(login_error(&state, "provider_refused"));
+        let matching = match (query.state.as_deref(), binding_secret(&state, &headers)) {
+            (Some(state_value), Some(browser_secret)) => oidc_login::claim(
+                state.pool(),
+                &hash_secret(state_value),
+                &hash_secret(&browser_secret),
+                now,
+            )
+            .await?
+            .is_some(),
+            _ => false,
+        };
+        return Ok(error_redirect(&state, "provider_refused", matching));
     }
     let (Some(code), Some(state_value)) = (query.code.as_deref(), query.state.as_deref()) else {
         audit_refusal(&state, &client, "invalid_request").await;
         return Ok(login_error(&state, "invalid_request"));
     };
-    let Some(browser_secret) = binding_secret(&headers) else {
+    let Some(browser_secret) = binding_secret(&state, &headers) else {
         audit_refusal(&state, &client, "login_expired").await;
         return Ok(login_error(&state, "login_expired"));
     };

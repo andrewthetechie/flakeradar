@@ -90,7 +90,7 @@ The preview answers these counters: `gain`, `lose`, `change`, `unknown_groups`, 
 
 A save takes the advisory lock `726_300_004` exclusively. A login and an admin User change take it shared before any row lock, so a login or change and a save cannot interleave. A save checks `expected_before` against the stored rule list and checks `expected` against the preview it recomputes under the lock. A rule list change answers `409` with `The Group mapping changed since the preview. Preview again.` A User change answers `409` with `The Users changed since the preview. Preview again.` A save with `admins_after` of 0 answers `409` with `This save leaves no admin who can sign in. Add an admin rule or a local admin first.`
 
-A save applies the rules to every Federated User in one transaction. A User with unknown groups or no stored identity stays unchanged and is counted in `unknown_groups`. A User with known groups and a matching rule gets the mapped Access level and Scope. A User with no matching rule gets the placeholder Access level `read`, `all_repos: false`, and an empty Repo list. On complete loss, FlakeRadar deletes the User's sessions and MCP grants and writes a `user.update` Audit entry with `source: "group_mapping"`. On less or different access, FlakeRadar updates the row and leaves sessions alone. A local User never changes. An empty rule list deletes the rules only.
+A save applies the rules to every Federated User in one transaction. A User with unknown groups or no stored identity stays unchanged and is counted in `unknown_groups`. A User with known groups and a matching rule gets the mapped Access level and Scope. A User with no matching rule gets the placeholder Access level `read`, `all_repos: false`, and an empty Repo list. On complete loss, FlakeRadar deletes the User's sessions, MCP grants and unused sign-in link, and writes a `user.update` Audit entry with `source: "group_mapping"`. On less or different access, FlakeRadar updates the row and leaves sessions alone. A local User never changes. An empty rule list deletes the rules only.
 
 Creating a Federated User under rules stores the placeholder `read` with no Repo until the first login. When rules exist, `PATCH /api/admin/users/{id}` for a Federated User answers `409` with `This User's access is set by the Group mapping`. Local Users stay editable.
 
@@ -108,7 +108,7 @@ A sign-in creates a session with a random secret of 32 bytes in unpadded base64u
 
 A session expires after 7 days without use or 30 days in total. The server updates `last_seen_at` at most once a minute. An expired session answers `401`. A federated User's session also ends after the provider-login age (`FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS`, default 24, range 1 to 168). A local User's session is not affected by that age.
 
-A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate `flakeradar_oidc` cookie binds the request to the browser. The cookie is `HttpOnly`, `SameSite=Lax`, has `Path=/api/auth/oidc`, and is `Secure` on HTTPS. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
+A provider login stores a login request for 10 minutes with the state, nonce, PKCE verifier, return page and optional link. A separate cookie binds the request to the browser. On HTTP the cookie is `flakeradar_oidc` with `Path=/api/auth/oidc`. On HTTPS it is `__Host-flakeradar_oidc` with `Path=/` and `Secure`. The cookie is `HttpOnly` and `SameSite=Lax`. The first callback uses up the state. A callback with an unknown, used or expired state, or from another browser, redirects to `/login?provider_error=login_expired`.
 
 A session ends at once when:
 
@@ -118,7 +118,7 @@ A session ends at once when:
 - an admin sets the password, or the CLI resets the password. All sessions end.
 - an admin resets the User's 2FA, or the CLI resets the password with `--clear-2fa`. All sessions end.
 - an admin disables or deletes the User. All sessions end.
-- a Group mapping save or a provider login gives the User no matching rule. All sessions and MCP grants end. A change to less or different access keeps them.
+- a Group mapping save or a provider login gives the User no matching rule. All sessions and MCP grants end. A Group mapping save also ends the unused sign-in link; a provider login keeps it. A change to less or different access keeps them.
 
 A User who signs in with 2FA first gets a login ticket after the password step. The ticket lives for 5 minutes and accepts 5 attempts. The ticket is spent on a successful code, and the code itself works once.
 
@@ -168,7 +168,7 @@ The policy of the web UI allows scripts, styles, fonts, and connections from thi
 
 A CI job URL is kept and served only when it is an absolute `http` or `https` URL.
 
-The link URL carries the secret in its query string, which the login page removes after it reads it. It never reaches a query string to the API or the provider, the request log, the `Referer` header or the Audit log.
+The link URL carries the secret in its fragment (`#link=<secret>`). A browser does not send the fragment to the server. The login page reads it and clears it from the address bar. The secret never reaches a query string to the API or the provider, the request log, the `Referer` header or the Audit log. The browser history of the first visit can still hold it. A leaked link lets whoever uses it become that User. Cancel the link when in doubt.
 
 ## Audit log entries
 
@@ -208,6 +208,19 @@ A `user.*` or `token.*` entry names its target in `detail.name`. An update recor
 A `group_mapping.update` entry records `before`, `after`, `gain`, `lose`, `change`, and `unknown_groups`. A preview or list writes no Audit entry. A save that does not change the rules writes no `group_mapping.update` entry.
 
 A `login` entry records `detail.method` as `password` or `provider`. A refused provider login records the reason in `detail.reason`. The reasons are `disabled`, `link_unknown`, `link_expired`, `link_used`, `identity_in_use`, `unknown_identity`, and `last_local_admin`. Further reasons are `unknown_groups`, `no_group_match`, `username_missing`, `login_expired`, `invalid_request`, `provider_refused`, `provider_failed`, `provider_unavailable` or `provider_disabled`. A `provider_busy` refusal redirects to the login page and writes no Audit entry.
+
+FlakeRadar cancels an unused sign-in link when an account change makes it stale. It records `link.cancel` with `detail.reason` for these changes:
+
+- `password.reset`: an admin or the CLI sets a password.
+- `password.change`: the User changes the password.
+- `user.disable`: an admin disables the User.
+- `user.enable`: an admin enables the User.
+- `totp.reset`: an admin resets 2FA.
+- `totp.enable` or `totp.disable`: the User turns 2FA on or off.
+- `user.update`: an admin changes the User's Access level or Scope.
+- `group_mapping.update`: a Group mapping save removes all access from the User. A mapped login does not cancel the link.
+
+A direct cancellation by an admin has no `detail.reason`.
 
 `login.second_factor_required` has outcome `ok`. It records a correct password that still needs the second factor.
 

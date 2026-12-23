@@ -153,6 +153,51 @@ fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
     )
 }
 
+/// Deletes a User's unused link inside an existing transaction.
+///
+/// The caller must hold the User's row lock first: User rows lock before link
+/// rows. Records `link.cancel` when a link existed. `reason` names the account
+/// change that cancelled the link; `None` is an admin's direct cancellation.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement or Audit insert fails.
+pub(crate) async fn cancel_unused(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    actor: &Caller,
+    ip: Option<&str>,
+    now: DateTimeWithTimeZone,
+    reason: Option<&str>,
+) -> Result<bool, DbError> {
+    let removed = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM user_login_links WHERE user_id = $1 AND used_at IS NULL",
+            vec![Value::from(user_id)],
+        ))
+        .await?
+        .rows_affected();
+    if removed == 0 {
+        return Ok(false);
+    }
+    audit::record(
+        db,
+        AuditRecord {
+            caller: actor,
+            ip,
+            action: "link.cancel",
+            repo: None,
+            target: Some(&user_id.to_string()),
+            outcome: AuditOutcome::Ok,
+            detail: reason.map(|reason| serde_json::json!({ "reason": reason })),
+            at: now,
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Cancels a User's unused link, auditing `link.cancel`.
 ///
 /// Answers `false` when the User has no unused link.
@@ -168,32 +213,11 @@ pub async fn cancel(
     now: DateTimeWithTimeZone,
 ) -> Result<bool, AuthError> {
     let transaction = db.begin().await?;
-    let removed = transaction
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "DELETE FROM user_login_links WHERE user_id = $1 AND used_at IS NULL",
-            vec![Value::from(user_id)],
-        ))
-        .await?
-        .rows_affected();
-    if removed == 0 {
+    crate::login::lock_user(&transaction, user_id).await?;
+    if !cancel_unused(&transaction, user_id, actor, ip, now, None).await? {
         transaction.rollback().await?;
         return Ok(false);
     }
-    audit::record(
-        &transaction,
-        AuditRecord {
-            caller: actor,
-            ip,
-            action: "link.cancel",
-            repo: None,
-            target: Some(&user_id.to_string()),
-            outcome: AuditOutcome::Ok,
-            detail: None,
-            at: now,
-        },
-    )
-    .await?;
     transaction.commit().await?;
     Ok(true)
 }

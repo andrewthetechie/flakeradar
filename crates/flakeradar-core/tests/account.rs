@@ -34,7 +34,7 @@ fn debug_output_redacts_link_secrets_and_tokens() {
     assert!(!format!("{without_link:?}").contains("secret-link-token"));
 
     let link = UserLinkOut {
-        url: "https://flake.example.com/login?link=secret-link-token".to_owned(),
+        url: "https://flake.example.com/login#link=secret-link-token".to_owned(),
         expires_at: DateTime::parse_from_rfc3339("2026-07-29T12:00:00Z")
             .expect("the fixture instant parses")
             .with_timezone(&Utc),

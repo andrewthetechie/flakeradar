@@ -838,6 +838,98 @@ async fn a_known_identity_gets_the_mapped_access_and_keeps_its_sessions() {
 }
 
 #[tokio::test]
+async fn a_mapped_login_and_access_change_keep_a_link_but_losing_all_access_cancels_it() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let write_rule = rule("team", AccessLevel::Write, false, &["acme/x"]);
+    seed_rules(&db, std::slice::from_ref(&write_rule), now).await;
+    let user = insert_user(&db, "ada", false, "read", true, &[], Some(Some(&["team"]))).await;
+    make_link(&db, user, "mapped-link", now).await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("ada", Some("ada"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(
+        matches!(outcome, SignInOutcome::SignedIn { user_id, .. } if user_id == user),
+        "{outcome:?}"
+    );
+    assert!(
+        link::preview(db.connection(), "mapped-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "a mapped login keeps the unused link"
+    );
+
+    let read_rule = rule("team", AccessLevel::Read, true, &[]);
+    let preview = preview_rules(db.connection(), std::slice::from_ref(&read_rule), None)
+        .await
+        .expect("preview");
+    assert_eq!((preview.lose, preview.change), (0, 1));
+    let saved = replace_rules(
+        db.connection(),
+        std::slice::from_ref(&read_rule),
+        &preview,
+        std::slice::from_ref(&write_rule),
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("the save commits");
+    assert_eq!((saved.lose, saved.change), (0, 1));
+    assert!(
+        link::preview(db.connection(), "mapped-link", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "a save that keeps access keeps the unused link"
+    );
+
+    let losing_rule = rule("boss", AccessLevel::Read, true, &[]);
+    let preview = preview_rules(db.connection(), std::slice::from_ref(&losing_rule), None)
+        .await
+        .expect("preview");
+    assert_eq!(preview.lose, 1);
+    let saved = replace_rules(
+        db.connection(),
+        std::slice::from_ref(&losing_rule),
+        &preview,
+        std::slice::from_ref(&read_rule),
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("the save commits");
+    assert_eq!(saved.lose, 1);
+    assert!(
+        link::preview(db.connection(), "mapped-link", now)
+            .await
+            .expect("preview")
+            .is_none(),
+        "a save that removes all access cancels the unused link"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action = 'link.cancel' AND target = '{user}' \
+                 AND detail->>'reason' = 'group_mapping.update'"
+            )
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_first_login_creates_the_user_with_the_mapped_access_and_audits_it() {
     let db = TestDb::new().await.expect("a test database");
     let now = FIXTURE_INSTANT.fixed_offset();

@@ -16,6 +16,7 @@ use sea_orm::{
 use crate::audit::{self, AuditRecord};
 use crate::auth::hash_secret;
 use crate::error::DbError;
+use crate::link;
 use crate::oauth;
 use crate::sql::{get, one, rows};
 
@@ -242,6 +243,15 @@ pub async fn confirm(
         ],
     )
     .await?;
+    let _ = link::cancel_unused(
+        &transaction,
+        sealed.user_id,
+        actor,
+        ip,
+        now,
+        Some("totp.enable"),
+    )
+    .await?;
     record(
         &transaction,
         "totp.enable",
@@ -455,6 +465,8 @@ pub async fn disable(
     let transaction = db.begin().await?;
     crate::login::lock_user(&transaction, user_id).await?;
     remove(&transaction, user_id).await?;
+    let _ =
+        link::cancel_unused(&transaction, user_id, actor, ip, now, Some("totp.disable")).await?;
     record(&transaction, "totp.disable", user_id, actor, ip, now, None).await?;
     transaction.commit().await?;
     Ok(())
@@ -491,6 +503,7 @@ pub async fn reset(
         vec![Value::from(user_id)],
     )
     .await?;
+    let _ = link::cancel_unused(&transaction, user_id, actor, ip, now, Some("totp.reset")).await?;
     record(
         &transaction,
         "totp.disable",
@@ -507,7 +520,57 @@ pub async fn reset(
 
 #[cfg(test)]
 mod tests {
-    use super::Confirmation;
+    use super::{Confirmation, record};
+    use flakeradar_core::auth::Caller;
+    use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
+    use sea_orm::{ConnectionTrait, Statement};
+
+    #[tokio::test]
+    async fn a_non_object_detail_still_records_the_audit_entry() {
+        let db = TestDb::new().await.expect("a test database");
+        let now = FIXTURE_INSTANT.fixed_offset();
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "INSERT INTO users \
+                 (username, username_key, password_hash, access_level, all_repos, \
+                  created_at, created_by_name) \
+                 VALUES ('ada', 'ada', 'placeholder', 'read', true, now(), 'test') \
+                 RETURNING id"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the User inserts")
+            .expect("one id row");
+        let user_id: i64 = row.try_get("", "id").expect("an id");
+        let detail = serde_json::json!(["not", "an", "object"]);
+        record(
+            db.connection(),
+            "totp.disable",
+            user_id,
+            &Caller::cli(),
+            None,
+            now,
+            Some(detail.clone()),
+        )
+        .await
+        .expect("the Audit entry writes");
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                format!(
+                    "SELECT detail FROM audit_events \
+                      WHERE action = 'totp.disable' AND target = '{user_id}'"
+                ),
+            ))
+            .await
+            .expect("the Audit row reads")
+            .expect("one row");
+        let saved: serde_json::Value = row.try_get("", "detail").expect("detail");
+        assert_eq!(saved, detail);
+    }
 
     #[test]
     fn a_confirmation_never_shows_the_session_secret_or_the_code_hashes() {

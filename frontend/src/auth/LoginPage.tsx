@@ -3,7 +3,7 @@
 // a code or recovery code under the ticket the first step hands out. The server
 // may ask for an ALTCHA proof of work after repeated failures (401 with
 // captcha_required), and may slow the next attempt down (429 with Retry-After,
-// counted down on the button). A single-use link (`?link=`) names its User
+// counted down on the button). A single-use link (`#link=`) names its User
 // before the person goes on, and the secret leaves the address bar at once.
 // Focus follows the step change, and every error is announced through a
 // role="alert" line.
@@ -19,6 +19,7 @@ import {
 } from "./api";
 import { CaptchaField } from "./CaptchaField";
 import { GENERIC_PROVIDER_ERROR, providerErrorMessage } from "./providerErrors";
+import { linkTokenFromHash, removeLinkFromFragment } from "./routes";
 import { assign, isWebUrl } from "./redirect";
 
 type Step = { kind: "password" } | { kind: "totp"; ticket: string };
@@ -71,11 +72,8 @@ export function LoginPage({
   const [providerBusy, setProviderBusy] = useState(false);
   const [showPasswordForm, setShowPasswordForm] = useState(false);
   // Read the single-use link once, into memory only. It is never stored in
-  // localStorage, a title or a log, and never sent in a URL query string.
-  const [linkToken] = useState<string | null>(() => {
-    const raw = new URLSearchParams(window.location.search).get("link");
-    return raw === null || raw === "" ? null : raw;
-  });
+  // localStorage, a title or a log, and never sent to the server in the URL.
+  const [linkToken] = useState<string | null>(() => linkTokenFromHash(window.location.hash));
   const [linkState, setLinkState] = useState<LinkState>(
     linkToken === null ? { kind: "none" } : { kind: "loading" },
   );
@@ -120,11 +118,7 @@ export function LoginPage({
   // Take the link secret out of the address bar and the history entry at once.
   useLayoutEffect(() => {
     if (linkToken === null) return;
-    const params = new URLSearchParams(window.location.search);
-    params.delete("link");
-    const query = params.toString();
-    const clean = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
-    window.history.replaceState(null, "", clean);
+    removeLinkFromFragment();
   }, [linkToken]);
 
   useEffect(() => {

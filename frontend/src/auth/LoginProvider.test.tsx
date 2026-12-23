@@ -105,7 +105,7 @@ describe("provider button", () => {
 describe("single-use link page", () => {
   it("ignores a link preview that answers or fails after the page is gone", async () => {
     for (const kind of ["resolve", "reject"] as const) {
-      at(`/login?link=secret-gone-${kind}`);
+      at(`/login#link=secret-gone-${kind}`);
       let settle: (value: Response | Error) => void = () => {};
       const pending = new Promise<Response>((resolve, reject) => {
         settle = (value) => (value instanceof Error ? reject(value) : resolve(value));
@@ -130,7 +130,7 @@ describe("single-use link page", () => {
 
   it("removes the secret at once, names the User before the button works, and posts it only in bodies", async () => {
     const user = userEvent.setup();
-    at("/login?link=secret-token-1&next=%2Faccount");
+    at("/login?next=%2Faccount#link=secret-token-1");
     let release: (response: Response) => void = () => {};
     const preview = new Promise<Response>((resolve) => (release = resolve));
     const calls: Call[] = [];
@@ -156,6 +156,7 @@ describe("single-use link page", () => {
     );
     // The address bar is already clean before the preview answers.
     expect(window.location.search).toBe("?next=%2Faccount");
+    expect(window.location.hash).toBe("");
     expect(document.body.textContent).not.toContain("secret-token-1");
     expect(document.title).not.toContain("secret-token-1");
     expect(window.localStorage.length).toBe(0);
@@ -197,7 +198,7 @@ describe("single-use link page", () => {
       [() => Promise.reject(new Error("offline")), "Could not reach the FlakeRadar API"],
     ];
     for (const [reply, expected] of cases) {
-      at("/login?link=secret-token-2");
+      at("/login#link=secret-token-2");
       stubCalls(({ url }) => (url === "/api/auth/link" ? reply() : unmatched(url)));
       render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
       await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected));
@@ -208,8 +209,17 @@ describe("single-use link page", () => {
     }
   });
 
+  it("ignores a link in the query string", async () => {
+    at("/login?link=secret-query");
+    const calls = stubCalls(({ url }) => unmatched(url));
+    render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(screen.queryByText("Checking this link…")).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
   it("says provider login is off when a link opens without a configured provider", async () => {
-    at("/login?link=secret-token-3");
+    at("/login#link=secret-token-3");
     stubCalls(({ url }) =>
       url === "/api/auth/link" ? jsonResponse(200, { username: "carol" }) : unmatched(url),
     );
@@ -223,7 +233,7 @@ describe("single-use link page", () => {
 
   it("refuses a start whose link became unusable before the button was pressed", async () => {
     const user = userEvent.setup();
-    at("/login?link=secret-token-4");
+    at("/login#link=secret-token-4");
     stubCalls(({ url }) => {
       if (url === "/api/auth/link") return jsonResponse(200, { username: "carol" });
       if (url === "/api/auth/oidc/start")

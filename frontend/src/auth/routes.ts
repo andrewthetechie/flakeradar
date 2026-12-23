@@ -126,6 +126,23 @@ export function loginUrlFor(target: string): string {
   return q ? `/login?${q}` : "/login";
 }
 
+/** The single-use link secret in a URL fragment, or null when there is none. */
+export function linkTokenFromHash(hash: string): string | null {
+  const raw = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash).get("link");
+  return raw === null || raw === "" ? null : raw;
+}
+
+/** Removes `link` from the current fragment, keeping the path, query and rest. */
+export function removeLinkFromFragment(): void {
+  if (window.location.hash === "") return;
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  if (!params.has("link")) return;
+  params.delete("link");
+  const rest = params.toString();
+  const clean = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ""}`;
+  window.history.replaceState(null, "", clean);
+}
+
 /** The current path and query as a return target: what the 401 redirect hands
  *  to /login so the user comes back to the page they were reading. */
 export function currentReturnTarget(): string {

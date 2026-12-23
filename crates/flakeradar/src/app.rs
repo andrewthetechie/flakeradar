@@ -108,9 +108,15 @@ impl AppState {
     /// [`Api::new`].
     pub fn new(pool: DatabaseConnection, settings: Arc<Settings>) -> anyhow::Result<Self> {
         let github = Api::production(settings.github_token.clone())?;
+        let clock: SharedClock = Arc::new(SystemClock);
         let oidc = match &settings.oidc {
             Some(configured) => Some(Arc::new(
-                OidcClient::new(configured.clone(), &settings.public_url).map_err(|error| {
+                OidcClient::with_clock(
+                    configured.clone(),
+                    &settings.public_url,
+                    Arc::clone(&clock),
+                )
+                .map_err(|error| {
                     anyhow::anyhow!("the identity provider client cannot be built: {error}")
                 })?,
             )),
@@ -121,7 +127,7 @@ impl AppState {
             settings,
             github,
             assets: Arc::new(NoAssets),
-            clock: Arc::new(SystemClock),
+            clock,
             request_signal: None,
             signin: Arc::default(),
             oauth: Arc::default(),
@@ -135,6 +141,9 @@ impl AppState {
     /// which instant a request wrote.
     #[must_use]
     pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        if let Some(oidc) = &self.oidc {
+            oidc.set_clock(Arc::clone(&clock));
+        }
         self.clock = clock;
         self
     }

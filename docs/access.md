@@ -155,7 +155,22 @@ Only active local admins count for the last admin rule. A federated admin does n
 
 Behind a reverse proxy, list the proxy in `FLAKERADAR_TRUSTED_PROXIES`. Without that entry, every client shares the proxy address for the login and provider limits, and one client can spend the limit for everyone.
 
-To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login?link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link. The page reads the secret from the address and clears it from the address bar. The secret travels only in request bodies and never appears in logs, the `Referer` header or the provider URL.
+To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login#link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link.
+
+The page reads the secret from the fragment and clears it from the address bar. A browser does not send the fragment to the server. So the secret does not appear in server or proxy access logs, the `Referer` header or the provider URL. The browser history of the first visit can still hold it.
+
+Whoever uses the link can become that User. Cancel the link when you are not sure who has it.
+
+An unused link also ends at these changes:
+
+- An admin or the CLI sets a password.
+- The User changes the password.
+- An admin disables or enables the User.
+- An admin resets 2FA, or the User turns 2FA on or off.
+- An admin changes the User's Access level or Scope.
+- A Group mapping save removes all access from the User. A mapped login and a mapping save that keeps some access do not end the link.
+
+After one of these changes, the admin page says that FlakeRadar cancelled the link.
 
 A local User keeps the password until the link is used. The conversion then deletes the password, 2FA and recovery codes, and ends earlier sessions and MCP connections. The User keeps the same User id, Access level and Scope. When Group mapping rules exist, the mapping then sets their Access level and Scope.
 
@@ -184,7 +199,7 @@ The page shows a preview before Save:
 - Admins who can sign in after the save: local admins and Federated admins with known groups that map to admin.
 - Federated admins whose groups are unknown. They keep admin until a login refuses them.
 
-Saving the rules applies them to every Federated User at once. A User who loses access completely gets `read` with no Repo, and their sessions and MCP connections end. A User who keeps some access but gets less or different access keeps their sessions. A User with unknown groups stays unchanged. Removing the last rule deletes the rules only and keeps every User's access and Scope.
+Saving the rules applies them to every Federated User at once. A User who loses access completely gets `read` with no Repo, and their sessions, MCP connections and unused sign-in link end. A User who keeps some access but gets less or different access keeps their sessions. A User with unknown groups stays unchanged. Removing the last rule deletes the rules only and keeps every User's access and Scope.
 
 The server refuses a save that leaves no admin who can sign in. It answers `409` with `This save leaves no admin who can sign in. Add an admin rule or a local admin first.` When rules exist, an admin PATCH of a Federated User's Access level or Scope answers `409`. The detail is `This User's access is set by the Group mapping`. Two admins who preview the same rules do not overwrite each other silently. A changed rule list or a changed User count answers `409`.
 

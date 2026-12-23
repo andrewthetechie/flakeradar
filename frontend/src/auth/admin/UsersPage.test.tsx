@@ -186,7 +186,7 @@ describe("UsersPage", () => {
           linked = true;
           return Promise.resolve(
             jsonResponse(200, {
-              url: `http://localhost:8000/login?link=secret-${links}`,
+              url: `http://localhost:8000/login#link=secret-${links}`,
               expires_at: "2026-07-29T12:00:00Z",
             }),
           );
@@ -216,7 +216,7 @@ describe("UsersPage", () => {
     const confirm = await screen.findByRole("dialog", { name: "Send link for carol" });
     expect(confirm).toHaveTextContent("replaces the provider identity of carol");
     expect(confirm).toHaveTextContent(
-      "Whoever completes the provider login with it signs in as carol",
+      "Whoever completes the provider login with it signs in as carol. Send it only to that person.",
     );
     expect(confirm).toHaveTextContent(
       "When rules exist, the Group mapping then sets their Access level and Scope.",
@@ -224,7 +224,10 @@ describe("UsersPage", () => {
     expect(calls).not.toContain("POST /api/admin/users/2/link");
     await user.click(within(confirm).getByRole("button", { name: "Create link" }));
     const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
-    expect(dialog).toHaveTextContent("http://localhost:8000/login?link=secret-1");
+    expect(dialog).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as carol. Send it only to that person.",
+    );
+    expect(dialog).toHaveTextContent("http://localhost:8000/login#link=secret-1");
     expect(dialog).toHaveTextContent(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
     expect(dialog).toHaveTextContent("replaces the provider identity of carol");
     expect(dialog).toHaveTextContent(
@@ -233,7 +236,7 @@ describe("UsersPage", () => {
     expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.queryByText("http://localhost:8000/login?link=secret-1")).toBeNull();
+    expect(screen.queryByText("http://localhost:8000/login#link=secret-1")).toBeNull();
     const replace = screen.getByRole("button", { name: "Replace link" });
     expect(replace).toHaveFocus();
 
@@ -241,13 +244,48 @@ describe("UsersPage", () => {
     const replaceConfirm = await screen.findByRole("dialog", { name: "Replace link for carol" });
     await user.click(within(replaceConfirm).getByRole("button", { name: "Create link" }));
     const second = await screen.findByRole("dialog", { name: "Single-use link for carol" });
-    expect(second).toHaveTextContent("http://localhost:8000/login?link=secret-2");
+    expect(second).toHaveTextContent("http://localhost:8000/login#link=secret-2");
     expect(second).toHaveTextContent("This link replaces the previous link.");
     await user.click(within(second).getByRole("button", { name: "Done" }));
 
     await user.click(screen.getByRole("button", { name: "Cancel link" }));
     await vi.waitFor(() => expect(calls).toContain("DELETE /api/admin/users/2/link"));
     expect(await screen.findByRole("button", { name: "Send link" })).toBeInTheDocument();
+  });
+
+  it("says an admin action cancelled the unused sign-in link", async () => {
+    const user = userEvent.setup();
+    let disabled = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2/disable" && init?.method === "POST") {
+          disabled = true;
+          return Promise.resolve(jsonResponse(200, aUser({ disabled_at: "2026-07-21T12:00:00Z" })));
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [
+              aUser({
+                link_expires_at: disabled ? null : "2026-07-29T12:00:00Z",
+                disabled_at: disabled ? "2026-07-21T12:00:00Z" : null,
+              }),
+            ],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Disable" }));
+    const dialog = await screen.findByRole("dialog", { name: "Disable bob" });
+    await user.click(within(dialog).getByRole("button", { name: "Disable" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "The unused sign-in link for bob was cancelled.",
+      ),
+    );
   });
 
   it("announces a refused link and a refused cancel", async () => {
@@ -310,7 +348,7 @@ describe("UsersPage", () => {
           linkPosts++;
           return Promise.resolve(
             jsonResponse(200, {
-              url: "http://localhost:8000/login?link=local-1",
+              url: "http://localhost:8000/login#link=local-1",
               expires_at: "2026-07-29T12:00:00Z",
             }),
           );
@@ -324,6 +362,9 @@ describe("UsersPage", () => {
     await screen.findByText("bob");
     await user.click(screen.getByRole("button", { name: "Send link" }));
     const dialog = await screen.findByRole("dialog", { name: "Send link for bob" });
+    expect(dialog).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as bob. Send it only to that person.",
+    );
     expect(dialog).toHaveTextContent("converts bob to a Federated User");
     expect(dialog).toHaveTextContent("password, 2FA and recovery codes are removed");
     expect(dialog).toHaveTextContent("sessions and MCP connections end");
@@ -333,7 +374,10 @@ describe("UsersPage", () => {
     expect(linkPosts).toBe(0);
     await user.click(within(dialog).getByRole("button", { name: "Create link" }));
     const linkDialog = await screen.findByRole("dialog", { name: "Single-use link for bob" });
-    expect(linkDialog).toHaveTextContent("http://localhost:8000/login?link=local-1");
+    expect(linkDialog).toHaveTextContent(
+      "Whoever completes the provider login with it signs in as bob. Send it only to that person.",
+    );
+    expect(linkDialog).toHaveTextContent("http://localhost:8000/login#link=local-1");
     expect(linkDialog).toHaveTextContent(
       "When rules exist, the Group mapping then sets their Access level and Scope.",
     );
@@ -580,6 +624,49 @@ describe("UsersPage", () => {
     });
   });
 
+  it("a scope-only edit cancels the link, and an unchanged edit says nothing", async () => {
+    const user = userEvent.setup();
+    let saveCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2" && init?.method === "PATCH") {
+          saveCount += 1;
+          return Promise.resolve(
+            jsonResponse(200, aUser({ link_expires_at: "2026-07-29T12:00:00Z" })),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [aUser({ link_expires_at: "2026-07-29T12:00:00Z" })],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage();
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const unchanged = screen.getByRole("dialog", { name: "Edit bob" });
+    await user.click(within(unchanged).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(saveCount).toBe(1));
+    expect(screen.queryByRole("status")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit bob" });
+    await user.type(
+      within(dialog).getByLabelText("Repo name to add to the scope"),
+      "ACME/API{Enter}",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "The unused sign-in link for bob was cancelled.",
+      ),
+    );
+    expect(saveCount).toBe(2);
+  });
+
   it("disable and enable go through their confirms", async () => {
     const user = userEvent.setup();
     const posts: string[] = [];
@@ -635,7 +722,7 @@ describe("UsersPage", () => {
     expect(dialog).toBeInTheDocument(); // still open on the refusal
   });
 
-  it("sets a new password for a user", async () => {
+  it("sets a new password for a user and says the link was cancelled", async () => {
     const user = userEvent.setup();
     let sent: unknown = null;
     vi.stubGlobal(
@@ -647,7 +734,12 @@ describe("UsersPage", () => {
           sent = JSON.parse(String(init.body));
           return Promise.resolve(new Response(null, { status: 204 }));
         }
-        return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [aUser({ link_expires_at: "2026-07-29T12:00:00Z" })],
+            total: 1,
+          }),
+        );
       }),
     );
     renderPage();
@@ -657,6 +749,11 @@ describe("UsersPage", () => {
     await user.type(within(dialog).getByLabelText(/New password/), "new-admin-set-1!");
     await user.click(within(dialog).getByRole("button", { name: "Set password" }));
     await vi.waitFor(() => expect(sent).toEqual({ new_password: "new-admin-set-1!" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "The unused sign-in link for bob was cancelled.",
+      ),
+    );
     expect(screen.queryByRole("dialog", { name: "Set a new password for bob" })).toBeNull();
   });
 
@@ -866,7 +963,7 @@ describe("UsersPage", () => {
           listed = false;
           return Promise.resolve(
             jsonResponse(200, {
-              url: "http://localhost:8000/login?link=gone-1",
+              url: "http://localhost:8000/login#link=gone-1",
               expires_at: "2026-07-29T12:00:00Z",
             }),
           );
