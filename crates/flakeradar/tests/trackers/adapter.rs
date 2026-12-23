@@ -609,6 +609,43 @@ async fn a_rate_limit_header_and_a_long_message_are_scrubbed_and_capped() {
 }
 
 #[tokio::test]
+async fn a_json_error_without_a_message_is_named_as_such() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"error": "nope"})))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .check_connection()
+        .await
+        .expect_err("the 403 refuses");
+    assert!(
+        error.detail.contains("answer without a message"),
+        "{}",
+        error.detail
+    );
+    assert!(!error.detail.contains("non-JSON"), "{}", error.detail);
+}
+
+#[tokio::test]
 async fn a_not_found_issue_probes_the_repo_for_readable_issues() {
     let cases = [
         (200, json!({"has_issues": true}), Some(true)),

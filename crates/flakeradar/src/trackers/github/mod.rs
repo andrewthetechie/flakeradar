@@ -88,11 +88,13 @@ impl GithubTracker {
 fn failure(answer: &Answer, success: Success) -> TrackerError {
     let verdict = answer.classify(success);
     let status = answer.status();
-    let message = answer
-        .json_object()
-        .and_then(|object| object.get("message"))
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| "non-JSON answer".to_owned(), str::to_owned);
+    let message = match answer.json_object() {
+        None => "non-JSON answer".to_owned(),
+        Some(object) => object
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "answer without a message".to_owned(), str::to_owned),
+    };
     TrackerError {
         verdict,
         retry_after: None,
