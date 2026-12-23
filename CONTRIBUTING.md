@@ -120,12 +120,13 @@ published contract shows up in review:
 | Test | Files |
 | --- | --- |
 | `crates/flakeradar/tests/contract.rs` | the OpenAPI document in `frontend/openapi.json`, which `frontend/src/api.contract.test.ts` checks the dashboard's wire shapes against, the MCP `initialize` and `tools/list` answers under `crates/flakeradar/tests/fixtures/`, and the `instructions` sentence alone in `tests/parity/golden/mcp/05.json` |
+| `crates/flakeradar/tests/cli_help.rs` | the `--help` text of every subcommand in `crates/flakeradar/tests/fixtures/cli-help.txt`, which the documentation site's command-line page renders |
 | `crates/flakeradar-core/tests/junit_corpus.rs` | what the parser answers for each report in `crates/flakeradar-core/tests/fixtures/junit/`, with each Test fingerprint and Failure category |
 
 After an intended change, rewrite the files and review the diff:
 
 ```bash
-FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(junit_corpus)'
+FLAKERADAR_RECORD_SNAPSHOTS=1 cargo nextest run --all-features -E 'binary(contract) | binary(junit_corpus) | binary(cli_help)'
 ```
 
 To add a parser case, put the report under `fixtures/junit/` and run the same
