@@ -128,7 +128,8 @@ async fn a_second_migration_run_migrates_nothing() {
             "0007_digest_state",
             "0008_auth",
             "0009_login",
-            "0010_oauth"
+            "0010_oauth",
+            "0012_trackers"
         ]
     );
 }
@@ -209,34 +210,37 @@ async fn the_added_acknowledge_columns_are_nullable() {
 
 /// The columns `0005_issue_reopen` adds, as the applied schema records them: both
 /// nullable, with the integer and timestamp types the migration asks for.
+/// The legacy link columns are gone after 0012 and the new table carries the
+/// Issue link states.
 #[tokio::test]
-async fn the_added_issue_reopen_columns_are_nullable() {
+async fn the_legacy_issue_columns_are_dropped_and_issue_links_has_its_shape() {
     let db = TestDb::new().await.expect("a migrated test database");
-    for (table, column, data_type) in [
-        ("test_cases", "github_issue_last_closed_number", "integer"),
-        (
-            "test_cases",
+    for table in ["test_cases", "jobs"] {
+        for column in [
+            "github_issue_number",
+            "github_issue_filed",
+            "github_issue_checked_at",
+            "github_issue_closed",
+            "github_issue_fixed_noted_at",
+            "github_issue_last_closed_number",
             "github_issue_last_closed_at",
-            "timestamp with time zone",
-        ),
-        ("jobs", "github_issue_last_closed_number", "integer"),
-        (
-            "jobs",
-            "github_issue_last_closed_at",
-            "timestamp with time zone",
-        ),
-    ] {
-        assert_eq!(
-            column_shape(db.connection(), table, column).await,
-            (data_type.to_owned(), "YES".to_owned()),
-            "{table}.{column} is {data_type} and nullable"
-        );
+        ] {
+            assert!(
+                !column_exists(db.connection(), table, column).await,
+                "{table}.{column} is dropped"
+            );
+        }
     }
+    assert_eq!(
+        column_shape(db.connection(), "issue_links", "state").await,
+        ("character varying".to_owned(), "NO".to_owned())
+    );
+    assert_eq!(
+        column_shape(db.connection(), "issue_links", "closed_at").await,
+        ("timestamp with time zone".to_owned(), "YES".to_owned())
+    );
 }
 
-/// The column `0006_first_seen` adds, as the applied schema records it: NOT NULL,
-/// backfilled from each Test's earliest Execution, or from `last_seen_at` when
-/// the Test has none.
 #[tokio::test]
 async fn the_added_first_seen_column_is_not_null_and_backfilled() {
     let db = TestDb::new().await.expect("a migrated test database");
@@ -394,7 +398,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        10,
+        11,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -443,9 +447,17 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
         "the added migration is recorded under its own name"
     );
     assert_eq!(
-        migrations.get(9).expect("a set with ten entries").name(),
+        migrations.get(9).expect("a set with eleven entries").name(),
         "0010_oauth",
         "the added migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(10)
+            .expect("a set with eleven entries")
+            .name(),
+        "0012_trackers",
+        "the Trackers migration is recorded under its own name"
     );
 }
 
@@ -498,6 +510,262 @@ async fn unrelated_tables_do_not_make_a_database_foreign() {
         .await
         .expect("a database with no app table is migrated");
     assert_eq!(app_tables(db.connection()).await, APP_TABLES);
+}
+
+/// A fresh database with no legacy links gets no Tracker.
+#[tokio::test]
+async fn an_empty_database_gets_no_tracker() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let count = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS value FROM trackers".to_owned(),
+        ))
+        .await
+        .expect("trackers reads")
+        .expect("a count");
+    assert_eq!(count.try_get::<i64>("", "value").expect("count"), 0);
+}
+
+/// Every legacy link and remembered close on Tests and Jobs moves to a default
+/// GitHub Tracker, declined stays declined, and Repos get their forge.
+#[tokio::test]
+async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    Migrator::up(db.connection(), Some(10))
+        .await
+        .expect("migrations through 0010 apply");
+    let checked = "2026-11-01T10:00:00+00:00";
+    let noted = "2026-11-02T10:00:00+00:00";
+    let closed = "2026-11-03T10:00:00+00:00";
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO repos (id, name, created_at) VALUES (1, 'acme/app', now());\
+             INSERT INTO projects (id, repo_id, name, root, created_at) \
+               VALUES (1, 1, 'backend', '', now());\
+             INSERT INTO pipelines (id, repo_id, provider, name, created_at) \
+               VALUES (1, 1, 'github', 'ci', now());\
+             INSERT INTO test_cases (id, project_id, fingerprint, name, last_seen_at, \
+               first_seen_at, github_issue_number, github_issue_filed, \
+               github_issue_checked_at, github_issue_closed, github_issue_fixed_noted_at, \
+               github_issue_last_closed_number, github_issue_last_closed_at) VALUES \
+               (1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'open', now(), now(), 11, true, '2026-11-01T10:00:00+00:00', false, '2026-11-02T10:00:00+00:00', NULL, NULL), \
+               (2, 1, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'declined', now(), now(), 12, false, NULL, true, NULL, NULL, NULL), \
+               (3, 1, 'cccccccccccccccccccccccccccccccccccccccc', 'closed', now(), now(), NULL, NULL, NULL, false, NULL, 13, '2026-11-03T10:00:00+00:00');\
+             INSERT INTO jobs (id, pipeline_id, name, last_seen_at, created_at, \
+               github_issue_number, github_issue_filed, github_issue_checked_at, \
+               github_issue_closed, github_issue_fixed_noted_at, \
+               github_issue_last_closed_number, github_issue_last_closed_at) VALUES \
+               (1, 1, 'open-job', now(), now(), 21, true, '2026-11-01T10:00:00+00:00', false, '2026-11-02T10:00:00+00:00', NULL, NULL), \
+               (2, 1, 'declined-job', now(), now(), 22, false, NULL, true, NULL, NULL, NULL), \
+               (3, 1, 'closed-job', now(), now(), NULL, NULL, NULL, false, NULL, 23, '2026-11-03T10:00:00+00:00');",
+        )
+        .await
+        .expect("legacy rows insert");
+    run_migrations(db.connection())
+        .await
+        .expect("0012 applies to the legacy database");
+
+    let tracker = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT name, kind, address, issue_label, declined_label, enabled, is_default, \
+                    credential_key_id FROM trackers"
+                .to_owned(),
+        ))
+        .await
+        .expect("trackers reads")
+        .expect("one Tracker");
+    assert_eq!(
+        tracker.try_get::<String>("", "name").expect("name"),
+        "GitHub"
+    );
+    assert_eq!(
+        tracker.try_get::<String>("", "kind").expect("kind"),
+        "github"
+    );
+    assert_eq!(
+        tracker.try_get::<String>("", "address").expect("address"),
+        "https://github.com"
+    );
+    assert!(tracker.try_get::<bool>("", "is_default").expect("default"));
+    assert_eq!(
+        tracker
+            .try_get::<Option<String>>("", "credential_key_id")
+            .expect("credential"),
+        None
+    );
+    let forge = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT forge_kind, forge_address FROM repos WHERE id = 1".to_owned(),
+        ))
+        .await
+        .expect("repos reads")
+        .expect("one Repo");
+    assert_eq!(
+        forge.try_get::<String>("", "forge_kind").expect("kind"),
+        "github"
+    );
+    assert_eq!(
+        forge.try_get::<String>("", "forge_address").expect("forge"),
+        "github.com"
+    );
+
+    let rows = db
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT test_case_id, job_id, destination, issue_id, key, url, state, filed, \
+                    closed_at, checked_at, fixed_noted_at FROM issue_links \
+              ORDER BY destination, test_case_id NULLS LAST, job_id"
+                .to_owned(),
+        ))
+        .await
+        .expect("links read");
+    assert_eq!(rows.len(), 6);
+    let state_of =
+        |row: &sea_orm::QueryResult| -> String { row.try_get("", "state").expect("state") };
+    assert!(rows.iter().all(|row| {
+        row.try_get::<String>("", "destination")
+            .expect("destination")
+            == "acme/app"
+    }));
+    let open_test = rows
+        .iter()
+        .find(|row| row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(1))
+        .expect("open test link");
+    assert_eq!(state_of(open_test), "open");
+    assert_eq!(open_test.try_get::<String>("", "key").expect("key"), "11");
+    assert_eq!(open_test.try_get::<bool>("", "filed").expect("filed"), true);
+    assert!(
+        open_test
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "checked_at")
+            .expect("checked")
+            .is_some()
+    );
+    assert!(
+        open_test
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "fixed_noted_at")
+            .expect("noted")
+            .is_some()
+    );
+    let declined_test = rows
+        .iter()
+        .find(|row| row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(2))
+        .expect("declined test link");
+    assert_eq!(state_of(declined_test), "declined");
+    assert_eq!(
+        declined_test.try_get::<String>("", "key").expect("key"),
+        "12"
+    );
+    let closed_test = rows
+        .iter()
+        .find(|row| row.try_get::<Option<i32>>("", "test_case_id").expect("id") == Some(3))
+        .expect("closed test link");
+    assert_eq!(state_of(closed_test), "closed");
+    assert_eq!(closed_test.try_get::<String>("", "key").expect("key"), "13");
+    assert_eq!(
+        closed_test
+            .try_get::<Option<String>>("", "url")
+            .expect("url")
+            .as_deref(),
+        Some("https://github.com/acme/app/issues/13")
+    );
+    assert!(
+        closed_test
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "closed_at")
+            .expect("closed_at")
+            .is_some()
+    );
+    let open_job = rows
+        .iter()
+        .find(|row| row.try_get::<Option<i32>>("", "job_id").expect("id") == Some(1))
+        .expect("open job link");
+    assert_eq!(state_of(open_job), "open");
+    assert_eq!(open_job.try_get::<String>("", "key").expect("key"), "21");
+    let declined_job = rows
+        .iter()
+        .find(|row| row.try_get::<Option<i32>>("", "job_id").expect("id") == Some(2))
+        .expect("declined job link");
+    assert_eq!(state_of(declined_job), "declined");
+    let closed_job = rows
+        .iter()
+        .find(|row| row.try_get::<Option<i32>>("", "job_id").expect("id") == Some(3))
+        .expect("closed job link");
+    assert_eq!(state_of(closed_job), "closed");
+    assert_eq!(closed_job.try_get::<String>("", "key").expect("key"), "23");
+    let _ = (checked, noted, closed);
+}
+
+/// A failure half way through 0012 rolls the whole migration back.
+#[tokio::test]
+async fn a_failed_migration_leaves_the_legacy_schema_and_rows_untouched() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    Migrator::up(db.connection(), Some(10))
+        .await
+        .expect("migrations through 0010 apply");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO repos (id, name, created_at) VALUES (1, 'acme/old', now());\
+             INSERT INTO projects (id, repo_id, name, root, created_at) \
+               VALUES (1, 1, 'default', '', now());\
+             INSERT INTO test_cases (id, project_id, fingerprint, name, last_seen_at, \
+               first_seen_at, github_issue_number) VALUES \
+               (1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 't', now(), now(), 9);\
+             CREATE FUNCTION refuse_repo_update() RETURNS trigger LANGUAGE plpgsql AS \
+               'BEGIN RAISE EXCEPTION ''the repo update failed''; END';\
+             CREATE TRIGGER refuse_repo_update BEFORE UPDATE ON repos \
+               FOR EACH ROW EXECUTE FUNCTION refuse_repo_update();",
+        )
+        .await
+        .expect("legacy rows and the failing trigger are created");
+    let error = run_migrations(db.connection())
+        .await
+        .expect_err("the interrupted migration fails");
+    assert!(error.to_string().contains("repo update failed"), "{error}");
+    assert!(
+        column_exists(db.connection(), "test_cases", "github_issue_number").await,
+        "the legacy column is still there"
+    );
+    assert!(
+        !column_exists(db.connection(), "repos", "forge_kind").await,
+        "the earlier Repo column addition rolled back"
+    );
+    let trackers_table = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT to_regclass('public.trackers') IS NOT NULL AS present".to_owned(),
+        ))
+        .await
+        .expect("schema readable")
+        .expect("one row");
+    assert!(
+        !trackers_table
+            .try_get::<bool>("", "present")
+            .expect("presence"),
+        "the Tracker table creation rolled back"
+    );
+    let versions = applied_versions(db.connection()).await;
+    assert!(!versions.iter().any(|version| version == "0012_trackers"));
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT github_issue_number FROM test_cases WHERE id = 1".to_owned(),
+        ))
+        .await
+        .expect("legacy row reads")
+        .expect("the Test exists");
+    assert_eq!(
+        row.try_get::<Option<i32>>("", "github_issue_number")
+            .expect("number"),
+        Some(9)
+    );
 }
 
 // Statement splitting is not reachable through a database test alone, so its

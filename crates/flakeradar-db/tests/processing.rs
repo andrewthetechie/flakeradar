@@ -1136,12 +1136,14 @@ async fn a_zero_clean_streak_clears_the_fixed_note_and_a_positive_one_keeps_it()
     let held = flakeradar_test_support::make_test_case(&project)
         .name("t_keep")
         .clean_streak(3)
+        .github_issue_number(1)
         .github_issue_fixed_noted_at(at().fixed_offset())
         .create(&db)
         .await;
     let broke = flakeradar_test_support::make_test_case(&project)
         .name("t_fail")
         .clean_streak(3)
+        .github_issue_number(1)
         .github_issue_fixed_noted_at(at().fixed_offset())
         .create(&db)
         .await;
@@ -1164,9 +1166,19 @@ async fn a_zero_clean_streak_clears_the_fixed_note_and_a_positive_one_keeps_it()
         .expect("the Test")
         .expect("the Test exists");
     assert_eq!(broke.clean_streak, 0);
-    assert_eq!(broke.github_issue_fixed_noted_at, None);
+    assert_eq!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, broke.id)
+            .await
+            .noted_at,
+        None
+    );
     assert!(held.clean_streak > 0);
-    assert!(held.github_issue_fixed_noted_at.is_some());
+    assert!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, held.id)
+            .await
+            .noted_at
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -1176,6 +1188,7 @@ async fn a_positive_clean_streak_keeps_the_fixed_note() {
     flakeradar_test_support::make_test_case(&project)
         .name("t")
         .clean_streak(3)
+        .github_issue_number(1)
         .github_issue_fixed_noted_at(at().fixed_offset())
         .create(&db)
         .await;
@@ -1186,7 +1199,12 @@ async fn a_positive_clean_streak_keeps_the_fixed_note() {
     drain(&db, &settings()).await;
     let row = test(&db).await;
     assert!(row.clean_streak > 0);
-    assert!(row.github_issue_fixed_noted_at.is_some());
+    assert!(
+        flakeradar_test_support::link_of(&db, EntityKind::Test, row.id)
+            .await
+            .noted_at
+            .is_some()
+    );
 }
 
 #[tokio::test]

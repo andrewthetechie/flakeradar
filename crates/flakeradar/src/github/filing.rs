@@ -13,6 +13,7 @@ use chrono::Utc;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::filing::{self, FilingGate};
 use flakeradar_db::issue_links;
+use flakeradar_db::trackers;
 use flakeradar_db::{DbError, clock::SharedClock, reads::get_job};
 use sea_orm::{ConnectionTrait, TransactionSession as _, TransactionTrait};
 use tokio_util::sync::CancellationToken;
@@ -63,11 +64,43 @@ pub async fn file_for(
     if !api.configured() || ids.is_empty() {
         return BatchReport::default();
     }
+    let now = clock.now().with_timezone(&Utc);
+    match db.begin().await {
+        Ok(tx) => match trackers::ensure_default_github_tracker(&tx, now).await {
+            Ok(_) => {
+                if let Err(error) = tx.commit().await {
+                    tracing::warn!(
+                        name: "github.filing.default_tracker_unwritable",
+                        error = %error,
+                        "GitHub issue filing could not commit the default Tracker",
+                    );
+                    return BatchReport::default();
+                }
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                tracing::warn!(
+                    name: "github.filing.default_tracker_unwritable",
+                    error = %error,
+                    "GitHub issue filing could not ensure the default Tracker",
+                );
+                return BatchReport::default();
+            }
+        },
+        Err(error) => {
+            tracing::warn!(
+                name: "github.filing.default_tracker_unwritable",
+                error = %error,
+                "GitHub issue filing could not open a transaction for the default Tracker",
+            );
+            return BatchReport::default();
+        }
+    }
     let batch = requests(db, kind, ids, settings, clock).await;
     if batch.is_empty() {
         return BatchReport::default();
     }
-    let report = file_batch(db, batch, settings, api, stop).await;
+    let report = file_batch(db, batch, settings, api, clock, stop).await;
     report.log(Operation::File);
     report
 }
@@ -96,6 +129,22 @@ impl Candidate {
         match self {
             Self::Test(candidate) => &candidate.repo,
             Self::Job(candidate) => &candidate.repo,
+        }
+    }
+
+    /// The effective Destination the issue goes to.
+    fn destination(&self) -> &str {
+        match self {
+            Self::Test(candidate) => &candidate.destination,
+            Self::Job(candidate) => &candidate.destination,
+        }
+    }
+
+    /// The Tracker the Repo currently resolves to.
+    fn tracker_id(&self) -> i32 {
+        match self {
+            Self::Test(candidate) => candidate.tracker_id,
+            Self::Job(candidate) => candidate.tracker_id,
         }
     }
 }
@@ -142,8 +191,19 @@ async fn requests(
             }
         },
     };
-    let ids: Vec<i32> = candidates.iter().map(Candidate::id).collect();
-    let reopen = reopen_map(db, kind, &ids, settings, clock).await;
+    let targets: BTreeMap<i32, issue_links::ReopenTarget> = candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.id(),
+                issue_links::ReopenTarget {
+                    tracker_id: candidate.tracker_id(),
+                    destination: candidate.destination().to_owned(),
+                },
+            )
+        })
+        .collect();
+    let reopen = reopen_map(db, kind, &targets, settings, clock).await;
     let mut batch = Vec::new();
     for candidate in candidates {
         let (title, body) = match &candidate {
@@ -194,7 +254,9 @@ async fn requests(
             }
         };
         batch.push(FileRequest {
-            reopen: reopen.get(&candidate.id()).copied(),
+            reopen: reopen.get(&candidate.id()).cloned(),
+            tracker_id: candidate.tracker_id(),
+            destination: candidate.destination().to_owned(),
             ..FileRequest::new(
                 kind,
                 candidate.id(),
@@ -218,12 +280,12 @@ async fn requests(
 async fn reopen_map(
     db: &(impl ConnectionTrait + TransactionTrait),
     kind: EntityKind,
-    ids: &[i32],
+    targets: &BTreeMap<i32, issue_links::ReopenTarget>,
     settings: &Settings,
     clock: &SharedClock,
-) -> BTreeMap<i32, i32> {
+) -> BTreeMap<i32, issue_links::RememberedClose> {
     let now = clock.now().with_timezone(&Utc);
-    match issue_links::reopenable(db, kind, ids, settings.github().reopen_days, now).await {
+    match issue_links::reopenable(db, kind, targets, settings.github().reopen_days, now).await {
         Ok(reopen) => reopen,
         Err(error) => {
             tracing::warn!(
@@ -245,8 +307,12 @@ struct FileRequest {
     repo: String,
     title: String,
     body: String,
+    /// The Tracker the Repo currently resolves to.
+    tracker_id: i32,
+    /// The effective Destination the issue goes to.
+    destination: String,
     /// The issue a recent completed close cleared, when this filing reopens it.
-    reopen: Option<i32>,
+    reopen: Option<issue_links::RememberedClose>,
 }
 
 impl FileRequest {
@@ -256,9 +322,11 @@ impl FileRequest {
         Self {
             target,
             entity_id,
+            destination: repo.clone(),
             repo,
             title,
             body,
+            tracker_id: 0,
             reopen: None,
         }
     }
@@ -289,6 +357,7 @@ async fn file_batch(
     batch: Vec<FileRequest>,
     settings: &Settings,
     api: &Api,
+    clock: &SharedClock,
     stop: &CancellationToken,
 ) -> BatchReport {
     let mut report = BatchReport::default();
@@ -305,7 +374,7 @@ async fn file_batch(
         if report.skipped.contains(&request.repo) {
             continue;
         }
-        match file_one(db, &request, settings, api).await {
+        match file_one(db, &request, settings, api, clock).await {
             Filed::Linked(entity_id) => {
                 report.linked.insert(entity_id);
             }
@@ -328,9 +397,10 @@ async fn file_one(
     request: &FileRequest,
     settings: &Settings,
     api: &Api,
+    clock: &SharedClock,
 ) -> Filed {
-    if let Some(number) = request.reopen {
-        match reopen_one(db, request, number, api).await {
+    if let Some(close) = &request.reopen {
+        match reopen_one(db, request, close, api, clock).await {
             Reopened::Decided(filed) => return filed,
             // The issue is gone; the create below files a fresh one.
             Reopened::Rearm => {}
@@ -342,7 +412,7 @@ async fn file_one(
         // Boxed so the batch's frame holds a pointer rather than the request's own
         // future while `step` runs.
         Box::pin(api.create_issue(
-            &request.repo,
+            &request.destination,
             &request.title,
             &request.body,
             &settings.github().issue_label,
@@ -364,7 +434,7 @@ async fn file_one(
         Call::Unreachable { .. } => return Filed::Stop(call.stop()),
     };
     match filing {
-        Action::Use => record_filed(db, request, &answer, api).await,
+        Action::Use => record_filed(db, request, &answer, api, clock).await,
         Action::Stop => {
             tracing::warn!(
                 name: "github.filing.rate_limited",
@@ -415,15 +485,26 @@ enum Reopened {
 async fn reopen_one(
     db: &(impl ConnectionTrait + TransactionTrait),
     request: &FileRequest,
-    number: i32,
+    close: &issue_links::RememberedClose,
     api: &Api,
+    clock: &SharedClock,
 ) -> Reopened {
+    let Ok(number) = close.issue_id.parse::<i32>() else {
+        tracing::warn!(
+            name: "github.filing.reopen_issue_id_unusable",
+            entity = request.target.as_str(),
+            entity_id = request.entity_id,
+            destination = %request.destination,
+            "the remembered close has no GitHub issue number; filing a fresh issue"
+        );
+        return Reopened::Rearm;
+    };
     let call = step(
         Operation::Reopen,
         Success::Fetched,
         // Boxed so the batch's frame holds a pointer rather than the request's own
         // future while `step` runs.
-        Box::pin(api.reopen_issue(&request.repo, number)),
+        Box::pin(api.reopen_issue(&request.destination, number)),
         |error| {
             tracing::warn!(
                 name: "github.filing.reopen_unreachable",
@@ -443,7 +524,7 @@ async fn reopen_one(
     match filing {
         Action::Use => {
             comment_on_reopen(request, number, api).await;
-            store_reopened_link(db, request, number).await
+            store_reopened_link(db, request, number, clock).await
         }
         Action::Stop => {
             tracing::warn!(
@@ -498,8 +579,9 @@ async fn store_reopened_link(
     db: &(impl ConnectionTrait + TransactionTrait),
     request: &FileRequest,
     number: i32,
+    clock: &SharedClock,
 ) -> Reopened {
-    match commit_filed_link(db, request, number).await {
+    match commit_filed_link(db, request, number, clock).await {
         FiledLink::Stored => {
             tracing::info!(
                 name: "github.filing.reopened",
@@ -510,6 +592,28 @@ async fn store_reopened_link(
                 "reopened a GitHub issue"
             );
             Reopened::Decided(Filed::Linked(request.entity_id))
+        }
+        FiledLink::AlreadyLinked => {
+            tracing::warn!(
+                name: "github.filing.reopen_already_linked",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                destination = %request.destination,
+                number,
+                "a live Issue link appeared while reopening; left the issue open"
+            );
+            Reopened::Decided(Filed::Next)
+        }
+        FiledLink::TrackerGone => {
+            tracing::warn!(
+                name: "github.filing.reopen_tracker_gone",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                destination = %request.destination,
+                number,
+                "the Tracker was deleted while reopening; left the issue open"
+            );
+            Reopened::Decided(Filed::Next)
         }
         FiledLink::RowGone => {
             tracing::warn!(
@@ -542,7 +646,10 @@ async fn store_reopened_link(
 
 /// Posts the reopen comment, best effort: a failure is logged, nothing undone.
 async fn comment_on_reopen(request: &FileRequest, number: i32, api: &Api) {
-    match api.comment(&request.repo, number, REOPEN_COMMENT).await {
+    match api
+        .comment(&request.destination, number, REOPEN_COMMENT)
+        .await
+    {
         Ok(answer) if answer.classify(Success::Created) == Verdict::Accepted => {}
         Ok(answer) => {
             tracing::warn!(
@@ -569,10 +676,14 @@ async fn comment_on_reopen(request: &FileRequest, number: i32, api: &Api) {
 /// What storing one filed issue's number found.
 #[derive(Debug)]
 enum FiledLink {
-    /// The number is stored on the row.
+    /// The issue is stored on the row.
     Stored,
+    /// A live link appeared before the store, so this new issue is left open.
+    AlreadyLinked,
     /// The row was deleted between the filing `POST` and this store.
     RowGone,
+    /// The Tracker row was deleted between the filing `POST` and this store.
+    TrackerGone,
     /// The store failed, so the row may still be there and the issue is live.
     StoreFailed(DbError),
 }
@@ -586,6 +697,7 @@ async fn record_filed(
     request: &FileRequest,
     answer: &Answer,
     api: &Api,
+    clock: &SharedClock,
 ) -> Filed {
     let Some(number) = answer.issue_number() else {
         tracing::warn!(
@@ -596,7 +708,7 @@ async fn record_filed(
         );
         return Filed::Next;
     };
-    match commit_filed_link(db, request, number).await {
+    match commit_filed_link(db, request, number, clock).await {
         FiledLink::Stored => {
             tracing::info!(
                 name: "github.filing.filed",
@@ -611,7 +723,7 @@ async fn record_filed(
         FiledLink::RowGone => {
             // The row vanished mid-filing: the number is referenced nowhere, so
             // close the issue just created, best effort.
-            let _ = close_issues_after_removal(&request.repo, &[number], api).await;
+            let _ = close_issues_after_removal(&request.destination, &[number], api).await;
             tracing::warn!(
                 name: "github.filing.row_gone",
                 entity = request.target.as_str(),
@@ -619,6 +731,29 @@ async fn record_filed(
                 repo = %request.repo,
                 number,
                 "row deleted (admin delete) while filing; closed the new issue"
+            );
+            Filed::Next
+        }
+        FiledLink::AlreadyLinked => {
+            tracing::warn!(
+                name: "github.filing.already_linked",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                destination = %request.destination,
+                number,
+                "a live Issue link appeared before the filed issue could be stored; left the new issue open"
+            );
+            Filed::Next
+        }
+        FiledLink::TrackerGone => {
+            let _ = close_issues_after_removal(&request.destination, &[number], api).await;
+            tracing::warn!(
+                name: "github.filing.tracker_gone",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                destination = %request.destination,
+                number,
+                "the Tracker was deleted while filing; closed the new issue"
             );
             Filed::Next
         }
@@ -650,6 +785,7 @@ async fn commit_filed_link(
     db: &(impl ConnectionTrait + TransactionTrait),
     request: &FileRequest,
     number: i32,
+    clock: &SharedClock,
 ) -> FiledLink {
     let savepoint = match db.begin().await {
         Ok(savepoint) => savepoint,
@@ -657,26 +793,45 @@ async fn commit_filed_link(
     };
     let stored = issue_links::store_filed_link(
         &savepoint,
-        request.target,
-        i64::from(request.entity_id),
-        number,
+        issue_links::IssueTarget {
+            entity: request.target,
+            entity_id: i32::try_from(request.entity_id).unwrap_or(i32::MAX),
+        },
+        issue_links::NewFiledLink {
+            tracker_id: Some(request.tracker_id),
+            destination: Some(request.destination.clone()),
+            issue_id: number.to_string(),
+            key: number.to_string(),
+            url: String::new(),
+        },
+        clock.now().with_timezone(&Utc),
     )
     .await;
-    // A vanished row is an UPDATE that affected no row: the admin delete won the
-    // race, so the number is referenced nowhere and the new issue is stranded.
-    let affected = match stored {
-        Ok(affected) => affected,
+    let outcome = match stored {
+        Ok(outcome) => outcome,
         Err(error) => {
             let _ = savepoint.rollback().await;
             return FiledLink::StoreFailed(error);
         }
     };
-    if affected == 0 {
-        let _ = savepoint.rollback().await;
-        return FiledLink::RowGone;
+    match outcome {
+        issue_links::StoreFiled::Stored => {
+            if let Err(error) = savepoint.commit().await {
+                return FiledLink::StoreFailed(DbError::Database(error));
+            }
+            FiledLink::Stored
+        }
+        issue_links::StoreFiled::AlreadyLinked => {
+            let _ = savepoint.rollback().await;
+            FiledLink::AlreadyLinked
+        }
+        issue_links::StoreFiled::EntityGone => {
+            let _ = savepoint.rollback().await;
+            FiledLink::RowGone
+        }
+        issue_links::StoreFiled::TrackerGone => {
+            let _ = savepoint.rollback().await;
+            FiledLink::TrackerGone
+        }
     }
-    if let Err(error) = savepoint.commit().await {
-        return FiledLink::StoreFailed(DbError::Database(error));
-    }
-    FiledLink::Stored
 }

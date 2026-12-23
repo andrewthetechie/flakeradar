@@ -23,7 +23,7 @@ use flakeradar::worker::{
 use flakeradar::{BoxFuture, github::Api, settings::Secret, settings::Settings};
 use flakeradar::{github_worker::GitHubWorker, worker::LeaderTask};
 use flakeradar_core::auth::AccessLevel;
-use flakeradar_core::model::ReportStatus;
+use flakeradar_core::model::{EntityKind, ReportStatus};
 use flakeradar_db::entities::{projects, reports};
 use flakeradar_db::{
     DbError, DbSettings, WORKER_LOCK_KEY, connect, connect_session, processing::ProcessOutcome,
@@ -31,9 +31,9 @@ use flakeradar_db::{
 };
 use flakeradar_test_support::{
     CapturedLog, FixedClock, ScriptedMonotonic, TestDb, Unanswered, app, database_name, dropped,
-    end_session, lock_holder, lock_holder_pid, lock_is_free, make_job, make_junit, make_pipeline,
-    make_project, make_report, make_test_case, post, queued, sign_in, until_finished, wait_until,
-    within,
+    end_session, link_of, lock_holder, lock_holder_pid, lock_is_free, make_job, make_junit,
+    make_pipeline, make_project, make_report, make_test_case, post, queued, sign_in, stamp,
+    stamp_link, until_finished, wait_until, within,
 };
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{
@@ -142,21 +142,7 @@ async fn a_queued_outcome_is_filed_in_the_background() {
     assert_eq!(requests[0].url.path(), "/repos/acme/app/issues");
     LeaderTask::stop(&worker).await.expect("the task stops");
 
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_number FROM test_cases WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the row reads")
-        .expect("the Test exists");
-    assert_eq!(
-        row.try_get::<Option<i32>>("", "github_issue_number")
-            .expect("a number"),
-        Some(7)
-    );
+    assert_eq!(link_of(&db, EntityKind::Test, test).await.number, Some(7));
 }
 
 #[tokio::test]
@@ -170,14 +156,7 @@ async fn the_first_sync_runs_at_start_and_the_next_one_on_the_interval() {
         .await;
     // One linked Test, so a sync has something to ask about.
     let test = flaky_test(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_number = 12 WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the link writes");
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
 
     // The clock is scripted so the interval is crossed without waiting for it: the
     // first three readings say "just synced", and the fourth is past the interval.
@@ -213,14 +192,7 @@ async fn the_sync_stamps_a_checked_link_with_the_tasks_clock() {
         .mount(&server)
         .await;
     let test = flaky_test(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_number = 12 WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the link writes");
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
     let instant = Utc
         .with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
         .unwrap()
@@ -240,19 +212,8 @@ async fn the_sync_stamps_a_checked_link_with_the_tasks_clock() {
     .await;
     LeaderTask::stop(&worker).await.expect("the task stops");
 
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_checked_at FROM test_cases WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the stamp reads")
-        .expect("the Test exists");
     assert_eq!(
-        row.try_get::<Option<chrono::DateTime<FixedOffset>>>("", "github_issue_checked_at")
-            .expect("a timestamp"),
+        link_of(&db, EntityKind::Test, test).await.checked_at,
         Some(instant),
         "the task's own sync stamped the clock it was given"
     );
@@ -300,18 +261,7 @@ async fn a_builder_called_after_the_task_started_is_a_no_op() {
 
 /// The number the row's filing stored, once the task has finished with it.
 async fn link_of_later(db: &TestDb, test: i32) -> Option<i32> {
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_number FROM test_cases WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the row reads")
-        .expect("the Test exists");
-    row.try_get::<Option<i32>>("", "github_issue_number")
-        .expect("a number")
+    link_of(db, EntityKind::Test, test).await.number
 }
 
 #[tokio::test]
@@ -441,18 +391,7 @@ fn leader_worker_over(db: &TestDb, task: Arc<dyn LeaderTask>) -> Arc<ReportWorke
 
 /// One Test's stored issue-check stamp.
 async fn checked_at(db: &TestDb, id: i32) -> Option<chrono::DateTime<FixedOffset>> {
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_checked_at FROM test_cases WHERE id = $1",
-            [Value::from(id)],
-        ))
-        .await
-        .expect("the stamp reads")
-        .expect("the Test exists");
-    row.try_get("", "github_issue_checked_at")
-        .expect("the stamp is a timestamp")
+    link_of(db, EntityKind::Test, id).await.checked_at
 }
 
 /// A lock session that counts the attempts to take the processor lock.
@@ -694,32 +633,12 @@ fn note_settings() -> Settings {
 
 /// The stored issue number of one Test.
 async fn stored_number(db: &TestDb, id: i32) -> Option<i32> {
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_number FROM test_cases WHERE id = $1",
-            [Value::from(id)],
-        ))
-        .await
-        .expect("the row reads")
-        .expect("the Test exists");
-    row.try_get("", "github_issue_number").expect("a number")
+    link_of(db, EntityKind::Test, id).await.number
 }
 
 /// Whether one Test carries the fixed-note stamp.
 async fn noted(db: &TestDb, id: i32) -> bool {
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_fixed_noted_at IS NOT NULL AS noted FROM test_cases WHERE id = $1",
-            [Value::from(id)],
-        ))
-        .await
-        .expect("the row reads")
-        .expect("the Test exists");
-    row.try_get("", "noted").expect("noted")
+    link_of(db, EntityKind::Test, id).await.noted()
 }
 
 /// The method and path of every request a stub server was asked for.

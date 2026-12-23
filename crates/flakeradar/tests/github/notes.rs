@@ -32,18 +32,7 @@ use crate::support::{
 
 /// One Test's stored fixed-note stamp.
 async fn noted_at(db: &TestDb, id: i32) -> Option<DateTime<FixedOffset>> {
-    let row = db
-        .connection()
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT github_issue_fixed_noted_at FROM test_cases WHERE id = $1",
-            [Value::from(id)],
-        ))
-        .await
-        .expect("the stamp reads")
-        .expect("the Test exists");
-    row.try_get("", "github_issue_fixed_noted_at")
-        .expect("the stamp is a timestamp")
+    link_of(db, EntityKind::Test, id).await.noted_at
 }
 
 #[tokio::test]
@@ -264,14 +253,7 @@ async fn the_fixed_note_closes_the_issue_only_when_asked() {
     );
 
     // On, with the stamp cleared: that comment, then the close PATCH.
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_fixed_noted_at = NULL WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the stamp clears");
+    clear_note(&db, EntityKind::Test, test).await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
     github::note_fixed_for(
         db.connection(),
@@ -1211,15 +1193,7 @@ async fn note_entity_value(
 async fn link_writes_reset_the_closed_flag() {
     let db = TestDb::new().await.expect("a test database");
     let flagged = flaky_test_in(&db, "acme/app", "flagged", "flagged").await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_number = 11, github_issue_filed = TRUE, \
-             github_issue_closed = TRUE WHERE id = $1",
-            [Value::from(flagged)],
-        ))
-        .await
-        .expect("the fixture link writes");
+    stamp_link(&db, EntityKind::Test, flagged, stamp().number(11).closed()).await;
 
     issue_links::unlink_issue(
         db.connection(),
@@ -1248,17 +1222,24 @@ async fn link_writes_reset_the_closed_flag() {
     );
 
     let relinked = flaky_test_in(&db, "acme/app", "p2", "relinked").await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_number = 11, github_issue_closed = TRUE WHERE id = $1",
-            [Value::from(relinked)],
-        ))
-        .await
-        .expect("the fixture link writes");
-    issue_links::store_filed_link(db.connection(), EntityKind::Test, i64::from(relinked), 44)
-        .await
-        .expect("the fresh link writes");
+    stamp_link(
+        &db,
+        EntityKind::Test,
+        relinked,
+        stamp().last_closed(11, flakeradar_test_support::FIXTURE_INSTANT.fixed_offset()),
+    )
+    .await;
+    issue_links::store_filed_link(
+        db.connection(),
+        issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: relinked,
+        },
+        issue_links::NewFiledLink::from_number(44),
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the fresh link writes");
     assert_eq!(
         link_of(&db, EntityKind::Test, relinked).await.number,
         Some(44),
@@ -1407,6 +1388,11 @@ async fn a_clean_streak_reset_mid_post_is_not_undone_by_the_stamp(kind: EntityKi
     let obj = note_row(&db, kind, "acme/app", "linked", Some(77), 3).await;
     let server = MockServer::start().await;
     let table = link_table(kind);
+    let column = if table == "test_cases" {
+        "test_case_id"
+    } else {
+        "job_id"
+    };
     let url = db.url().to_owned();
     Mock::given(any())
         .respond_with(move |request: &Request| {
@@ -1414,8 +1400,9 @@ async fn a_clean_streak_reset_mid_post_is_not_undone_by_the_stamp(kind: EntityKi
                 stage_mid_request(
                     &url,
                     format!(
-                        "UPDATE {table} SET clean_streak = 0, \
-                         github_issue_fixed_noted_at = NULL WHERE id = {obj}"
+                        "WITH changed AS (UPDATE {table} SET clean_streak = 0 \
+                         WHERE id = {obj} RETURNING id) UPDATE issue_links \
+                         SET fixed_noted_at = NULL WHERE {column} = {obj}",
                     ),
                 );
             }
@@ -1524,8 +1511,10 @@ async fn an_unlink_clears_both_halves_and_a_rearm_keeps_its_stamp() {
     assert!(!link.closed);
 
     let server = MockServer::start().await;
-    mount_state(
+    mount_issue(
         &server,
+        "acme/app",
+        22,
         ResponseTemplate::new(200)
             .set_body_json(json!({"state": "closed", "state_reason": "completed"})),
     )
@@ -1538,7 +1527,10 @@ async fn an_unlink_clears_both_halves_and_a_rearm_keeps_its_stamp() {
     );
     let link = link_of(&db, EntityKind::Test, rearmed).await;
     assert_eq!(link.number, None, "the re-arm clears the number");
-    assert!(link.checked(), "and keeps the stamp it just wrote");
+    assert!(
+        link.checked(),
+        "and keeps the stamp it just wrote: {link:?}"
+    );
     assert!(
         !link_of(&db, EntityKind::Test, unlinked).await.checked(),
         "and leaves the unlinked row alone"
@@ -1561,8 +1553,10 @@ async fn an_unlink_after_a_rearm_clears_the_kept_stamp(kind: EntityKind) {
         }
     };
     let server = MockServer::start().await;
-    mount_state(
+    mount_issue(
         &server,
+        "acme/app",
+        i32::try_from(number).expect("a number"),
         ResponseTemplate::new(200).set_body_json(json!({"state": "closed"})),
     )
     .await;
@@ -1623,19 +1617,8 @@ async fn an_unlink_rearms_a_declined_link_and_the_filer_files_it_again() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test(&db).await;
     let job = flaky_job(&db).await;
-    for (table, id, number) in [("test_cases", test, 11), ("jobs", job, 22)] {
-        db.connection()
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                format!(
-                    "UPDATE {table} SET github_issue_number = $2, github_issue_filed = TRUE, \
-                     github_issue_closed = TRUE WHERE id = $1"
-                ),
-                [Value::from(id), Value::from(number)],
-            ))
-            .await
-            .expect("the declined link writes");
-    }
+    stamp_link(&db, EntityKind::Test, test, stamp().number(11).closed()).await;
+    stamp_link(&db, EntityKind::Job, job, stamp().number(22).closed()).await;
 
     issue_links::unlink_issue(
         db.connection(),
@@ -1716,9 +1699,17 @@ async fn every_link_write_clears_the_fixed_note_stamp() {
     stamp_note(&db, EntityKind::Test, unlinked).await;
     stamp_note(&db, EntityKind::Job, job).await;
 
-    issue_links::store_filed_link(db.connection(), EntityKind::Test, i64::from(filed), 11)
-        .await
-        .expect("the filer stores what GitHub created");
+    issue_links::store_filed_link(
+        db.connection(),
+        issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: filed,
+        },
+        issue_links::NewFiledLink::from_number(11),
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the filer stores what GitHub created");
     assert!(!noted(&db, "test_cases", filed).await);
 
     issue_links::link_issue(

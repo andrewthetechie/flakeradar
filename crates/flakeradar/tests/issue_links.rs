@@ -816,8 +816,8 @@ async fn replacing_a_link_puts_it_back_at_the_front_of_the_sync_rotation() {
         .await
         .expect("the rotation list reads");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].number, 12);
-    assert_eq!(rows[0].repo, "acme/app");
+    assert_eq!(rows[0].key, "12");
+    assert_eq!(rows[0].destination, "acme/app");
 
     delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     let empty = flakeradar_db::issue_links::linked_for_check(db.connection(), EntityKind::Test, 10)
@@ -1084,7 +1084,10 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
     let flakeradar_db::issue_links::LinkedOut::Test(out) = linked else {
         panic!("a Test target answers a Test");
     };
-    assert_eq!(out.github_issue_number, Some(11));
+    assert_eq!(
+        out.issue.as_ref().map(|issue| issue.key.as_str()),
+        Some("11")
+    );
 }
 
 #[tokio::test]
@@ -1167,7 +1170,9 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
     use std::collections::BTreeMap;
 
     use chrono::{TimeZone as _, Utc};
-    use flakeradar_db::issue_links::{reopenable, store_filed_link};
+    use flakeradar_db::issue_links::{
+        IssueTarget, NewFiledLink, ReopenTarget, reopenable, store_filed_link,
+    };
 
     let db = TestDb::new().await.expect("a test database");
     let mut rows = Vec::new();
@@ -1193,15 +1198,23 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
             &db,
             EntityKind::Test,
             id,
-            stamp().number(11).last_closed(12, instant.fixed_offset()),
+            stamp().last_closed(12, instant.fixed_offset()),
         )
         .await;
     }
 
     // FlakeRadar files a new issue over the stored close.
-    store_filed_link(db.connection(), EntityKind::Test, i64::from(refiled), 13)
-        .await
-        .expect("the filed link stores");
+    store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: refiled,
+        },
+        NewFiledLink::from_number(13),
+        instant,
+    )
+    .await
+    .expect("the filed link stores");
     // A person links a new issue over the stored close.
     let reply = put(
         &test_app(&db),
@@ -1230,19 +1243,47 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
         "a row nobody re-links keeps its stored close"
     );
 
-    let found = reopenable(
+    let tracker_id = flakeradar_db::trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker")
+        .id;
+    let targets: BTreeMap<i32, ReopenTarget> = [
+        (kept, "acme/kept"),
+        (refiled, "acme/refiled"),
+        (relinked, "acme/relinked"),
+    ]
+    .into_iter()
+    .map(|(id, destination)| {
+        (
+            id,
+            ReopenTarget {
+                tracker_id,
+                destination: destination.to_owned(),
+            },
+        )
+    })
+    .collect();
+    let found = reopenable(db.connection(), EntityKind::Test, &targets, 7, instant)
+        .await
+        .expect("the read answers");
+    assert_eq!(
+        found.keys().copied().collect::<Vec<_>>(),
+        vec![kept],
+        "only the row nobody relinked keeps its close"
+    );
+    assert_eq!(found[&kept].key, "12");
+
+    let empty = reopenable(
         db.connection(),
         EntityKind::Test,
-        &[kept, refiled, relinked],
+        &BTreeMap::new(),
         7,
         instant,
     )
     .await
-    .expect("the read answers");
-    assert_eq!(found, BTreeMap::from([(kept, 12)]));
-
-    let empty = reopenable(db.connection(), EntityKind::Test, &[], 7, instant)
-        .await
-        .expect("the empty read answers");
+    .expect("the empty read answers");
     assert!(empty.is_empty());
 }

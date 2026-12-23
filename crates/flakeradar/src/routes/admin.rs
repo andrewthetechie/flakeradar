@@ -100,12 +100,7 @@ pub async fn delete_repo(
     else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Repo not found").into());
     };
-    let _ = crate::github::close_issues_after_removal(
-        &deleted.out.repo,
-        &deleted.filed,
-        state.github(),
-    )
-    .await;
+    close_filed_issues(&deleted.filed, state.github()).await;
     Ok(Json(deleted.out))
 }
 
@@ -163,13 +158,25 @@ pub async fn delete_project(
             return Err(ApiError::new(StatusCode::NOT_FOUND, "Project not found").into());
         }
     };
-    let _ = crate::github::close_issues_after_removal(
-        &deleted.out.repo,
-        &deleted.filed,
-        state.github(),
-    )
-    .await;
+    close_filed_issues(&deleted.filed, state.github()).await;
     Ok(Json(deleted.out))
+}
+
+/// Closes the issues FlakeRadar filed, grouped by Destination, best effort.
+async fn close_filed_issues(filed: &[flakeradar_db::FiledIssue], api: &crate::github::Api) {
+    let mut by_destination: std::collections::BTreeMap<&str, Vec<i32>> =
+        std::collections::BTreeMap::new();
+    for issue in filed {
+        if let Ok(number) = issue.issue_id.parse::<i32>() {
+            by_destination
+                .entry(issue.destination.as_str())
+                .or_default()
+                .push(number);
+        }
+    }
+    for (destination, numbers) in by_destination {
+        let _ = crate::github::close_issues_after_removal(destination, &numbers, api).await;
+    }
 }
 
 /// Allows an admin User session only. An API token is never an admin.

@@ -29,7 +29,7 @@ use crate::attribution::{
 };
 use crate::batching::chunks;
 use crate::error::DbError;
-use crate::issue_links::fixed_note_reset;
+use crate::issue_links::clear_fixed_notes;
 use crate::sql::{execution_status, get, placeholder_list, rows, value_row};
 
 /// The score window as a bind parameter: a setting far past `i32` is capped,
@@ -271,7 +271,7 @@ pub async fn rescore(
         })
         .collect();
     let changes = tier_changes(db, writes.notices, &planned).await?;
-    write_updates(db, writes.update, &updates).await?;
+    write_updates(db, kind, writes.update, &updates).await?;
     history::write_day_counts(db, kind, &updates, day_counts, settings).await?;
     Ok(changes)
 }
@@ -331,9 +331,7 @@ async fn old_states(
 /// numbers the next row's placeholders, so the two statements cannot drift from
 /// their binds.
 struct BulkUpdate {
-    /// The `UPDATE ... FROM (VALUES` the rows follow, assembled once at first use
-    /// from [`crate::issue_links::fixed_note_reset`], where the reset `CASE` the
-    /// head carries lives.
+    /// The `UPDATE ... FROM (VALUES` the rows follow, assembled once.
     head: String,
     /// The `) AS v(...) WHERE ...` the rows precede.
     tail: &'static str,
@@ -343,13 +341,11 @@ struct BulkUpdate {
 
 /// The Tests' rescore write, which also stores the Failure category and Fail streak.
 static TEST_UPDATES: LazyLock<BulkUpdate> = LazyLock::new(|| BulkUpdate {
-    head: format!(
-        "UPDATE test_cases AS t SET flakiness_score = v.flakiness_score, \
+    head: "UPDATE test_cases AS t SET flakiness_score = v.flakiness_score, \
              confirmed_flake_count = v.confirmed_flake_count, \
              failure_category = v.failure_category, clean_streak = v.clean_streak, \
-             fail_streak = v.fail_streak, flaky_since = v.flaky_since, {} FROM (VALUES ",
-        fixed_note_reset("t"),
-    ),
+             fail_streak = v.fail_streak, flaky_since = v.flaky_since FROM (VALUES "
+        .to_owned(),
     tail: ") AS v(id, flakiness_score, confirmed_flake_count, failure_category, clean_streak, \
              fail_streak, flaky_since, reset_note) WHERE t.id = v.id",
     row: |update| {
@@ -374,12 +370,10 @@ static TEST_UPDATES: LazyLock<BulkUpdate> = LazyLock::new(|| BulkUpdate {
 
 /// The Jobs' rescore write: no Failure category is scored and no Fail streak kept.
 static JOB_UPDATES: LazyLock<BulkUpdate> = LazyLock::new(|| BulkUpdate {
-    head: format!(
-        "UPDATE jobs AS j SET flakiness_score = v.flakiness_score, \
+    head: "UPDATE jobs AS j SET flakiness_score = v.flakiness_score, \
              confirmed_flake_count = v.confirmed_flake_count, clean_streak = v.clean_streak, \
-             flaky_since = v.flaky_since, {} FROM (VALUES ",
-        fixed_note_reset("j"),
-    ),
+             flaky_since = v.flaky_since FROM (VALUES "
+        .to_owned(),
     tail: ") AS v(id, flakiness_score, confirmed_flake_count, clean_streak, flaky_since, \
              reset_note) WHERE j.id = v.id",
     row: |update| {
@@ -443,12 +437,15 @@ fn writes(kind: EntityKind) -> &'static Writes {
     }
 }
 
-/// Writes one chunk-set of rescores, one statement per chunk.
+/// Writes one chunk-set of rescores, one statement per chunk, then clears the
+/// fixed-note stamps of the rows whose Clean streak returned to 0.
 ///
-/// The fixed-note reset both heads carry is [`crate::issue_links::fixed_note_reset`],
-/// the Issue-link module's one statement for that transition.
+/// The clear is a second statement, after the score update; a note stamped between
+/// them is harmless because the note gate also needs a Clean streak at or above
+/// `fixed_streak`.
 async fn write_updates(
     db: &impl ConnectionTrait,
+    kind: EntityKind,
     updates: &BulkUpdate,
     rows: &[Update],
 ) -> Result<(), DbError> {
@@ -472,6 +469,12 @@ async fn write_updates(
             values,
         ))
         .await?;
+        let reset: Vec<i32> = chunk
+            .iter()
+            .filter(|update| update.clear_fixed_note)
+            .map(|update| update.id)
+            .collect();
+        clear_fixed_notes(db, kind, &reset).await?;
     }
     Ok(())
 }

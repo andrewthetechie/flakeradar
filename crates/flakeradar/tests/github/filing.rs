@@ -729,26 +729,7 @@ async fn a_row_deleted_while_reopening_leaves_the_issue_open(kind: EntityKind) {
     mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
     // The admin delete wins the race: a trigger that suppresses the row's UPDATE
     // makes the link store affect no row, which is what a vanished row behaves as.
-    db.connection()
-        .execute_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "CREATE FUNCTION drop_reopen_link() RETURNS trigger AS $$ BEGIN \
-             RETURN NULL; END; $$ LANGUAGE plpgsql"
-                .to_owned(),
-        ))
-        .await
-        .expect("the vanish trigger installs");
-    db.connection()
-        .execute_raw(Statement::from_string(
-            DbBackend::Postgres,
-            format!(
-                "CREATE TRIGGER drop_reopen_link BEFORE UPDATE ON {} \
-                 FOR EACH ROW EXECUTE FUNCTION drop_reopen_link()",
-                link_table(kind)
-            ),
-        ))
-        .await
-        .expect("the vanish trigger installs");
+    vanish_on_update(&db, link_table(kind), id).await;
 
     let (filed, logged) = CapturedLog::during_call(github::file_for(
         db.connection(),
@@ -878,15 +859,10 @@ async fn a_last_closed_read_that_fails_files_fresh_and_the_store_stops_the_batch
     let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
     // The read of the remembered closes is what fails: the columns it selects
     // are gone, which is what a schema drift the server does not know behaves as.
-    for statement in [
-        "ALTER TABLE test_cases DROP COLUMN github_issue_last_closed_number",
-        "ALTER TABLE test_cases DROP COLUMN github_issue_last_closed_at",
-    ] {
-        db.connection()
-            .execute_unprepared(statement)
-            .await
-            .expect("the column is dropped");
-    }
+    db.connection()
+        .execute_unprepared("ALTER TABLE issue_links DROP COLUMN closed_at CASCADE")
+        .await
+        .expect("the close column is dropped");
     let server = MockServer::start().await;
     mount_create(
         &server,
@@ -1437,24 +1413,7 @@ async fn a_row_deleted_while_filing_closes_the_issue_it_just_created() {
     // The admin delete wins the race: by the time the filer stores its number the
     // row it selected no longer takes the write, so the UPDATE affects no row. A
     // trigger that suppresses the update is how the loser's statement behaves.
-    db.connection()
-        .execute_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "CREATE FUNCTION drop_link() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ \
-             LANGUAGE plpgsql"
-                .to_owned(),
-        ))
-        .await
-        .expect("the vanish trigger installs");
-    db.connection()
-        .execute_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "CREATE TRIGGER drop_link BEFORE UPDATE ON test_cases \
-             FOR EACH ROW EXECUTE FUNCTION drop_link()"
-                .to_owned(),
-        ))
-        .await
-        .expect("the vanish trigger installs");
+    vanish_on_update(&db, "test_cases", test).await;
 
     let filed = github::file_for(
         db.connection(),
@@ -1761,9 +1720,12 @@ async fn unlink(db: &TestDb, kind: EntityKind, id: i32) {
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
-                "UPDATE {} SET github_issue_number = NULL, github_issue_filed = NULL, \
-                 github_issue_checked_at = NULL, github_issue_closed = FALSE WHERE id = $1",
-                link_table(kind)
+                "DELETE FROM issue_links WHERE {} = $1",
+                if link_table(kind) == "test_cases" {
+                    "test_case_id"
+                } else {
+                    "job_id"
+                }
             ),
             [Value::from(id)],
         ))
@@ -2541,19 +2503,23 @@ async fn vanish_on_update(db: &TestDb, table: &str, id: i32) {
     db.connection()
         .execute_raw(Statement::from_string(
             DbBackend::Postgres,
-            "CREATE FUNCTION vanish_link() RETURNS trigger AS $$ BEGIN \
-             IF NEW.id = $1 THEN RETURN NULL; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"
-                .replace("$1", &id.to_string()),
+            format!(
+                "CREATE FUNCTION vanish_link() RETURNS trigger AS $$ BEGIN \
+                 IF (NEW.test_case_id IS NOT NULL AND NEW.test_case_id = {id}) \
+                    OR (NEW.job_id IS NOT NULL AND NEW.job_id = {id}) THEN \
+                   DELETE FROM {table} WHERE id = {id}; \
+                 END IF; \
+                 RETURN NEW; END; $$ LANGUAGE plpgsql"
+            ),
         ))
         .await
         .expect("the vanish function installs");
     db.connection()
         .execute_raw(Statement::from_string(
             DbBackend::Postgres,
-            format!(
-                "CREATE TRIGGER vanish_link BEFORE UPDATE ON {table} \
-                 FOR EACH ROW EXECUTE FUNCTION vanish_link()"
-            ),
+            "CREATE TRIGGER vanish_link BEFORE INSERT ON issue_links \
+             FOR EACH ROW EXECUTE FUNCTION vanish_link()"
+                .to_owned(),
         ))
         .await
         .expect("the vanish trigger installs");

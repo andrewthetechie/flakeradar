@@ -16,20 +16,13 @@ pub struct Model {
     pub confirmed_flake_count: i32,
     pub last_status: String,
     pub last_seen_at: DateTimeWithTimeZone,
-    pub github_issue_number: Option<i32>,
     pub created_at: DateTimeWithTimeZone,
     pub clean_streak: i32,
     pub summary: bool,
-    pub github_issue_checked_at: Option<DateTimeWithTimeZone>,
-    pub github_issue_filed: Option<bool>,
-    pub github_issue_closed: bool,
-    pub github_issue_fixed_noted_at: Option<DateTimeWithTimeZone>,
     pub flaky_since: Option<DateTimeWithTimeZone>,
     pub acknowledged_until: Option<DateTimeWithTimeZone>,
     #[sea_orm(column_type = "Text", nullable)]
     pub acknowledge_reason: Option<String>,
-    pub github_issue_last_closed_number: Option<i32>,
-    pub github_issue_last_closed_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -38,6 +31,8 @@ pub enum Relation {
     JobExecutions,
     #[sea_orm(has_many = "super::job_score_history::Entity")]
     JobScoreHistory,
+    #[sea_orm(has_many = "super::issue_links::Entity")]
+    IssueLinks,
     #[sea_orm(
         belongs_to = "super::pipelines::Entity",
         from = "Column::PipelineId",
@@ -57,6 +52,12 @@ impl Related<super::job_executions::Entity> for Entity {
 impl Related<super::job_score_history::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::JobScoreHistory.def()
+    }
+}
+
+impl Related<super::issue_links::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::IssueLinks.def()
     }
 }
 

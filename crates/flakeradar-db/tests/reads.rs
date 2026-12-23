@@ -551,7 +551,7 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         "the row the window leaves is a flaky one"
     );
     assert_eq!(
-        row.github_issue_number, None,
+        row.issue, None,
         "`has_issue: false` answers rows with no linked Issue"
     );
 
@@ -599,7 +599,7 @@ async fn list_for_answers_what_list_answers_for_either_entity() {
         "the Job the window leaves is a flaky one"
     );
     assert_eq!(
-        row.github_issue_number, None,
+        row.issue, None,
         "`has_issue: false` answers rows with no linked Issue"
     );
 }

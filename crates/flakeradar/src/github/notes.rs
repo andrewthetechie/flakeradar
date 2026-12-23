@@ -142,6 +142,16 @@ async fn note_row(
     clock: &SharedClock,
     stop: &CancellationToken,
 ) -> Noted {
+    let Ok(number) = row.issue_id.parse::<i32>() else {
+        tracing::warn!(
+            name: "github.notes.issue_id_unusable",
+            entity = row.target.as_str(),
+            entity_id = row.entity_id,
+            repo = %row.repo,
+            "linked issue has no GitHub number; skipping the fixed-note comment"
+        );
+        return Noted::Next;
+    };
     let body = fixed_comment(
         row.target,
         i64::from(row.entity_id),
@@ -153,7 +163,7 @@ async fn note_row(
     let call = step(
         Operation::Note,
         Success::Created,
-        Box::pin(api.comment(&row.repo, row.number, &body)),
+        Box::pin(api.comment(&row.destination, number, &body)),
         |error| {
             tracing::warn!(
                 name: "github.notes.unreachable",
@@ -191,7 +201,7 @@ async fn note_row(
             if stop.is_cancelled() {
                 return Noted::Stop(BatchStop::Stopped);
             }
-            match close_note(row, api).await {
+            match close_note(row, number, api).await {
                 Closed::Stop(stop_reason) => Noted::Stop(stop_reason),
                 Closed::SkipRepo => Noted::SkipRepo { after_close: true },
                 Closed::Done if stop.is_cancelled() => Noted::Stop(BatchStop::Stopped),
@@ -243,7 +253,7 @@ async fn stamp_note(
         db,
         row.target,
         i64::from(row.entity_id),
-        row.number,
+        &row.issue_id,
         threshold,
         now,
     )
@@ -266,7 +276,7 @@ async fn stamp_note(
     tracing::info!(
         name: "github.notes.noted",
         repo = %row.repo,
-        number = row.number,
+        issue_id = %row.issue_id,
         entity = row.target.as_str(),
         entity_id = row.entity_id,
         "noted that the fix appears to hold"
@@ -282,7 +292,7 @@ fn log_note_stamp_failure(state: Option<NoteRowState>, row: &NoteCandidate) {
             entity = row.target.as_str(),
             entity_id = row.entity_id,
             repo = %row.repo,
-            number = row.number,
+            issue_id = %row.issue_id,
             "row deleted (admin delete) while noting its issue"
         ),
         Some(state) => tracing::warn!(
@@ -290,7 +300,7 @@ fn log_note_stamp_failure(state: Option<NoteRowState>, row: &NoteCandidate) {
             entity = row.target.as_str(),
             entity_id = row.entity_id,
             streak = state.clean_streak,
-            number = ?state.issue_number,
+            issue_id = ?state.issue_id,
             "row stopped being noteable while its comment was posted"
         ),
     }
@@ -314,11 +324,11 @@ enum Closed {
 /// A close that was already sent runs to its answer, so a stop cannot leave an
 /// issue open after its fix was noted. A rate limit ends the whole batch rather
 /// than only this issue.
-async fn close_note(row: &NoteCandidate, api: &Api) -> Closed {
+async fn close_note(row: &NoteCandidate, number: i32, api: &Api) -> Closed {
     let call = step(
         Operation::CloseNote,
         Success::Fetched,
-        Box::pin(api.close_issue(&row.repo, row.number, Some("completed"))),
+        Box::pin(api.close_issue(&row.destination, number, Some("completed"))),
         |error| {
             tracing::warn!(
                 name: "github.notes.close_unreachable",
@@ -349,7 +359,7 @@ async fn close_note(row: &NoteCandidate, api: &Api) -> Closed {
             tracing::info!(
                 name: "github.notes.closed",
                 repo = %row.repo,
-                number = row.number,
+                number = number,
                 "closed an issue after noting the fix"
             );
             Closed::Done
@@ -359,7 +369,7 @@ async fn close_note(row: &NoteCandidate, api: &Api) -> Closed {
                 name: "github.notes.close_rate_limited",
                 remaining = %close.remaining_text(),
                 repo = %row.repo,
-                number = row.number,
+                number = number,
                 "GitHub rate limit; stopping the fixed-close batch"
             );
             Closed::Stop(batch_stop(verdict))
@@ -378,7 +388,7 @@ async fn close_note(row: &NoteCandidate, api: &Api) -> Closed {
             tracing::warn!(
                 name: "github.notes.close_failed",
                 repo = %row.repo,
-                number = row.number,
+                number = number,
                 status = close.status(),
                 body = %close.short_text(),
                 "GitHub close after noting the fix failed"

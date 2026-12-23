@@ -6,7 +6,6 @@ use flakeradar::github::{self, Api, Verdict};
 use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
 use flakeradar_core::model::EntityKind;
-use flakeradar_db::issue_links;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -242,7 +241,10 @@ async fn the_sync_rearms_a_link_whose_issue_is_gone() {
     let link = link_of(&db, EntityKind::Test, test).await;
     assert_eq!(link.number, None);
     assert_eq!(link.filed, None, "the flag resets with the number");
-    assert!(link.checked(), "the row rotates like a checked one");
+    assert!(
+        !link.checked(),
+        "a gone issue leaves no checked row to rotate"
+    );
     assert!(!link.closed, "a row with no number keeps no stale flag");
 }
 
@@ -384,9 +386,9 @@ async fn a_sync_whose_rotation_list_cannot_be_read_makes_no_request() {
     let test = flaky_test(&db).await;
     stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
     db.connection()
-        .execute_unprepared("DROP TABLE test_cases CASCADE")
+        .execute_unprepared("ALTER TABLE issue_links RENAME TO issue_links_hidden")
         .await
-        .expect("the table is dropped");
+        .expect("the link table is hidden");
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200))
@@ -409,15 +411,7 @@ async fn a_sync_whose_rotation_list_cannot_be_read_makes_no_request() {
 async fn the_sync_leaves_an_unknown_issue_state_alone() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_number = 12, github_issue_filed = TRUE, \
-             github_issue_closed = TRUE WHERE id = $1",
-            [Value::from(test)],
-        ))
-        .await
-        .expect("the flagged link writes");
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12).closed()).await;
     let server = MockServer::start().await;
     mount_state(
         &server,
@@ -826,7 +820,7 @@ async fn gone_issue_rearms_its_link(kind: EntityKind) {
     );
     let link = link_of(&db, kind, id).await;
     assert_eq!(link.number, None, "a gone issue re-arms");
-    assert!(link.checked(), "and the check stamp is kept");
+    assert!(!link.checked(), "and no checked row is left behind");
     assert!(!link.closed, "and the declined flag is not set");
     assert_eq!(
         link.last_closed_number, None,
@@ -1223,7 +1217,14 @@ async fn a_link_replaced_during_the_sync_get_survives() {
     // issue. The answer to the old number must not touch the new link.
     let relink = async {
         arrived_rx.await.expect("the sync's GET arrives");
-        issue_links::store_filed_link(db.connection(), EntityKind::Test, i64::from(test), 99)
+        db.connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE issue_links SET issue_id = '99', key = '99', \
+                 url = 'https://github.com/acme/app/issues/99', checked_at = NULL \
+                 WHERE test_case_id = $1",
+                [Value::from(test)],
+            ))
             .await
             .expect("the link is replaced");
         release.send(()).expect("the GET is released");

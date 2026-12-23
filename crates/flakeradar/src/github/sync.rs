@@ -63,9 +63,19 @@ pub async fn sync_closed_issues(
     }
     let now = clock.now().with_timezone(&Utc);
     for (target, row) in rows {
-        if report.skipped.contains(&row.repo) {
-            // An unreadable Repo this run: rotate it like a checked row.
-            record_check(db, target, &row, issue_links::Check::Kept, now).await;
+        if report.skipped.contains(&row.destination) {
+            // An unreadable Destination this run: rotate it like a checked row.
+            record_check(
+                db,
+                target,
+                &row,
+                issue_links::Check::Kept {
+                    key: row.key.clone(),
+                    url: row.url.clone(),
+                },
+                now,
+            )
+            .await;
             continue;
         }
         let ctx = CheckContext {
@@ -111,12 +121,33 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
             now,
             stop,
         } = *self;
+        let Ok(number) = row.issue_id.parse::<i32>() else {
+            tracing::warn!(
+                name: "github.sync.issue_id_unusable",
+                destination = %row.destination,
+                target = target.as_str(),
+                entity_id = row.entity_id,
+                "linked issue has no GitHub number; skipping its check",
+            );
+            record_check(
+                db,
+                target,
+                row,
+                issue_links::Check::Kept {
+                    key: row.key.clone(),
+                    url: row.url.clone(),
+                },
+                now,
+            )
+            .await;
+            return ControlFlow::Continue(());
+        };
         let Some(call) = until_stopped(
             stop,
             step(
                 Operation::Sync,
                 Success::Fetched,
-                Box::pin(api.get_issue(&row.repo, row.number)),
+                Box::pin(api.get_issue(&row.destination, number)),
                 |error| {
                     tracing::warn!(
                         name: "github.sync.unreachable",
@@ -149,8 +180,8 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
             Action::Rearm => {
                 tracing::info!(
                     name: "github.sync.issue_gone",
-                    repo = %row.repo,
-                    number = row.number,
+                    repo = %row.destination,
+                    number = row.key,
                     target = target.as_str(),
                     entity_id = row.entity_id,
                     "issue gone; re-arming the link"
@@ -160,15 +191,21 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
             Action::SkipRepo => {
                 tracing::warn!(
                     name: "github.sync.repo_skipped",
-                    repo = %row.repo,
+                    repo = %row.destination,
                     status = answer.status(),
                     body = %answer.short_text(),
-                    "GitHub issue-state sync skipped for this Repo"
+                    "GitHub issue-state sync skipped for this Destination"
                 );
-                report.skipped.insert(row.repo.clone());
-                issue_links::Check::Kept
+                report.skipped.insert(row.destination.clone());
+                issue_links::Check::Kept {
+                    key: row.key.clone(),
+                    url: row.url.clone(),
+                }
             }
-            Action::SkipRow => issue_links::Check::Kept,
+            Action::SkipRow => issue_links::Check::Kept {
+                key: row.key.clone(),
+                url: row.url.clone(),
+            },
             Action::Stop => {
                 tracing::warn!(
                     name: "github.sync.rate_limited",
@@ -183,6 +220,18 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
 }
 
 /// What one answered check means for its link, with the line that says why.
+fn refreshed_key_url(answer: &Answer, row: &issue_links::LinkedIssue) -> (String, String) {
+    let key = answer
+        .issue_number()
+        .map_or_else(|| row.key.clone(), |number| number.to_string());
+    let url = answer
+        .json_object()
+        .and_then(|body| body.get("html_url"))
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| row.url.clone(), str::to_owned);
+    (key, url)
+}
+
 fn sync_decision(
     answer: &Answer,
     row: &issue_links::LinkedIssue,
@@ -191,21 +240,22 @@ fn sync_decision(
     match answer.issue_state().as_deref() {
         Some("closed") => {
             let reason = answer.state_reason();
+            let (key, url) = refreshed_key_url(answer, row);
             if reason.as_deref() == Some("not_planned") {
                 tracing::info!(
                     name: "github.sync.issue_declined",
-                    repo = %row.repo,
-                    number = row.number,
+                    repo = %row.destination,
+                    number = %row.key,
                     target = target.as_str(),
                     entity_id = row.entity_id,
                     "issue closed as not planned; keeping the link"
                 );
-                issue_links::Check::Declined
+                issue_links::Check::Declined { key, url }
             } else {
                 tracing::info!(
                     name: "github.sync.issue_closed",
-                    repo = %row.repo,
-                    number = row.number,
+                    repo = %row.destination,
+                    number = %row.key,
                     target = target.as_str(),
                     entity_id = row.entity_id,
                     reason = %reason.as_deref().unwrap_or("without a reason"),
@@ -216,18 +266,25 @@ fn sync_decision(
         }
         Some("open") => {
             // Possibly reopened after a close as not planned: filing is live again.
-            issue_links::Check::Reopened
+            let (key, url) = refreshed_key_url(answer, row);
+            issue_links::Check::Open { key, url }
         }
-        Some(_) => issue_links::Check::Kept,
+        Some(_) => {
+            let (key, url) = refreshed_key_url(answer, row);
+            issue_links::Check::Kept { key, url }
+        }
         None => {
             tracing::warn!(
                 name: "github.sync.unusable_body",
-                repo = %row.repo,
-                number = row.number,
+                repo = %row.destination,
+                number = %row.key,
                 body = %answer.short_text(),
                 "GitHub issue-state sync got an unusable 200 body"
             );
-            issue_links::Check::Kept
+            issue_links::Check::Kept {
+                key: row.key.clone(),
+                url: row.url.clone(),
+            }
         }
     }
 }
@@ -240,8 +297,18 @@ async fn record_check(
     check: issue_links::Check,
     at: DateTime<Utc>,
 ) {
-    if let Err(error) =
-        issue_links::record_check(db, target, i64::from(row.entity_id), row.number, check, at).await
+    if let Err(error) = issue_links::record_check(
+        db,
+        issue_links::IssueTarget {
+            entity: target,
+            entity_id: row.entity_id,
+        },
+        row.tracker_id,
+        &row.issue_id,
+        check,
+        at,
+    )
+    .await
     {
         tracing::warn!(
             name: "github.sync.check_unwritable",

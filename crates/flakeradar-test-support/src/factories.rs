@@ -168,6 +168,106 @@ async fn get_or_create_repo(
     .await
 }
 
+/// Builder for a Tracker row.
+#[derive(Debug)]
+pub struct TrackerBuilder {
+    name: String,
+    kind: String,
+    address: String,
+    issue_label: String,
+    declined_label: String,
+    enabled: bool,
+    is_default: bool,
+    default_destination: Option<String>,
+}
+
+/// Builds a default GitHub Tracker named `GitHub`.
+#[must_use]
+pub fn make_tracker() -> TrackerBuilder {
+    TrackerBuilder {
+        name: "GitHub".to_owned(),
+        kind: "github".to_owned(),
+        address: "https://github.com".to_owned(),
+        issue_label: "flakeradar".to_owned(),
+        declined_label: "wontfix".to_owned(),
+        enabled: true,
+        is_default: true,
+        default_destination: None,
+    }
+}
+
+impl TrackerBuilder {
+    /// Sets the Tracker's name.
+    #[must_use]
+    pub fn name(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.name);
+        self
+    }
+
+    /// Sets the Tracker's kind.
+    #[must_use]
+    pub fn kind(mut self, kind: &str) -> Self {
+        kind.clone_into(&mut self.kind);
+        self
+    }
+
+    /// Sets the Tracker's address.
+    #[must_use]
+    pub fn address(mut self, address: &str) -> Self {
+        address.clone_into(&mut self.address);
+        self
+    }
+
+    /// Sets the Tracker's default Destination.
+    #[must_use]
+    pub fn default_destination(mut self, destination: &str) -> Self {
+        self.default_destination = Some(destination.to_owned());
+        self
+    }
+
+    /// Sets whether the Tracker is the default.
+    #[must_use]
+    pub fn is_default(mut self, is_default: bool) -> Self {
+        self.is_default = is_default;
+        self
+    }
+
+    /// Inserts the Tracker into `db`, or panics naming this builder.
+    pub async fn create(self, db: &TestDb) -> flakeradar_db::entities::trackers::Model {
+        self.build(db.connection())
+            .await
+            .expect("TrackerBuilder: the Tracker inserts")
+    }
+
+    /// Inserts the Tracker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestError::Database`] when the insert violates a constraint.
+    pub async fn build(
+        self,
+        db: &impl ConnectionTrait,
+    ) -> Result<flakeradar_db::entities::trackers::Model, TestError> {
+        insert(
+            db,
+            flakeradar_db::entities::trackers::ActiveModel {
+                name: Set(self.name),
+                kind: Set(self.kind),
+                address: Set(self.address),
+                issue_label: Set(self.issue_label),
+                declined_label: Set(self.declined_label),
+                default_destination: Set(self.default_destination),
+                enabled: Set(self.enabled),
+                is_default: Set(self.is_default),
+                created_at: Set(now()),
+                updated_at: Set(now()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+}
+
 /// Builder for a Test inside one Project.
 #[derive(Debug)]
 pub struct TestCaseBuilder {
@@ -415,7 +515,9 @@ impl TestCaseBuilder {
         let flaky_since = self
             .flaky_since
             .unwrap_or_else(|| default_flaky_since(self.flakiness_score));
-        insert(
+        let issue_number = self.github_issue_number;
+        let issue_noted_at = self.github_issue_fixed_noted_at;
+        let built = insert(
             db,
             test_cases::ActiveModel {
                 project_id: Set(self.project_id),
@@ -440,15 +542,21 @@ impl TestCaseBuilder {
                 quarantine_expires_at: Set(self.quarantine_expires_at),
                 acknowledged_until: Set(self.acknowledged_until),
                 acknowledge_reason: Set(self.acknowledge_reason),
-                github_issue_number: Set(self.github_issue_number),
-                github_issue_filed: Set(None),
-                github_issue_checked_at: Set(None),
-                github_issue_closed: Set(false),
-                github_issue_fixed_noted_at: Set(self.github_issue_fixed_noted_at),
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        if let Some(number) = issue_number {
+            crate::links::stage_builder_link(
+                db,
+                flakeradar_core::model::EntityKind::Test,
+                built.id,
+                number,
+                issue_noted_at,
+            )
+            .await?;
+        }
+        Ok(built)
     }
 }
 
@@ -913,7 +1021,9 @@ impl JobBuilder {
     ///
     /// Returns [`TestError::Database`] when the insert violates a constraint.
     pub async fn build(self, db: &impl ConnectionTrait) -> Result<jobs::Model, TestError> {
-        insert(
+        let issue_number = self.github_issue_number;
+        let issue_noted_at = self.github_issue_fixed_noted_at;
+        let built = insert(
             db,
             jobs::ActiveModel {
                 pipeline_id: Set(self.pipeline_id),
@@ -927,18 +1037,24 @@ impl JobBuilder {
                 clean_streak: Set(self.clean_streak),
                 last_status: Set("passed".to_owned()),
                 last_seen_at: Set(self.last_seen_at.unwrap_or_else(now)),
-                github_issue_number: Set(self.github_issue_number),
-                github_issue_filed: Set(None),
-                github_issue_checked_at: Set(None),
-                github_issue_closed: Set(false),
-                github_issue_fixed_noted_at: Set(self.github_issue_fixed_noted_at),
                 acknowledged_until: Set(self.acknowledged_until),
                 acknowledge_reason: Set(self.acknowledge_reason),
                 created_at: Set(now()),
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        if let Some(number) = issue_number {
+            crate::links::stage_builder_link(
+                db,
+                flakeradar_core::model::EntityKind::Job,
+                built.id,
+                number,
+                issue_noted_at,
+            )
+            .await?;
+        }
+        Ok(built)
     }
 }
 

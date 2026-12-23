@@ -11,6 +11,13 @@ pub struct Model {
     pub name: String,
     pub created_at: DateTimeWithTimeZone,
     pub default_branch: Option<String>,
+    pub tracker_id: Option<i32>,
+    pub use_default_tracker: bool,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub destination: Option<String>,
+    pub forge_kind: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub forge_address: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -21,6 +28,14 @@ pub enum Relation {
     Projects,
     #[sea_orm(has_many = "super::reports::Entity")]
     Reports,
+    #[sea_orm(
+        belongs_to = "super::trackers::Entity",
+        from = "Column::TrackerId",
+        to = "super::trackers::Column::Id",
+        on_update = "NoAction",
+        on_delete = "SetNull"
+    )]
+    Trackers,
 }
 
 impl Related<super::pipelines::Entity> for Entity {
@@ -38,6 +53,12 @@ impl Related<super::projects::Entity> for Entity {
 impl Related<super::reports::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Reports.def()
+    }
+}
+
+impl Related<super::trackers::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Trackers.def()
     }
 }
 

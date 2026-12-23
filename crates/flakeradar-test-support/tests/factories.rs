@@ -14,8 +14,9 @@
 use std::fmt::Write as _;
 
 use chrono::{TimeZone as _, Utc};
+use flakeradar_core::model::EntityKind;
 use flakeradar_test_support::{
-    FIXTURE_INSTANT, TestDb, make_execution, make_job, make_job_execution, make_job_score,
+    FIXTURE_INSTANT, TestDb, link_of, make_execution, make_job, make_job_execution, make_job_score,
     make_pipeline, make_project, make_report, make_run, make_test_case, make_test_score,
 };
 use sea_orm::{DatabaseConnection, EntityTrait};
@@ -101,7 +102,10 @@ async fn a_test_has_the_documented_defaults_and_a_fingerprint_from_its_identity(
     assert_eq!(test_case.fail_streak, 0);
     assert_eq!(test_case.last_status, "passed");
     assert!(!test_case.quarantined);
-    assert_eq!(test_case.github_issue_number, None);
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test_case.id).await.number,
+        None
+    );
 }
 
 #[tokio::test]
@@ -123,7 +127,10 @@ async fn a_test_builder_stores_its_name_classname_suite_and_issue_number() {
     assert_eq!(test_case.name, "test_login");
     assert_eq!(test_case.classname, "tests.test_login");
     assert_eq!(test_case.suite, "e2e");
-    assert_eq!(test_case.github_issue_number, Some(123));
+    assert_eq!(
+        link_of(&db, EntityKind::Test, built.id).await.number,
+        Some(123)
+    );
     let expected = hex(&Sha1::digest(b"e2e::tests.test_login::test_login"));
     assert_eq!(test_case.fingerprint, expected);
 }
@@ -294,7 +301,7 @@ async fn a_pipeline_and_its_job_have_the_documented_defaults() {
     assert!(!job.summary);
     assert_eq!(job.flakiness_score, 0.0);
     assert_eq!(job.last_status, "passed");
-    assert_eq!(job.github_issue_number, None);
+    assert_eq!(link_of(&db, EntityKind::Job, job.id).await.number, None);
 
     let other = make_pipeline()
         .repo("other/app")
@@ -321,9 +328,10 @@ async fn a_pipeline_and_its_job_have_the_documented_defaults() {
         .expect("a Job");
     assert_eq!(named.name, "e2e");
     assert!(named.summary);
-    assert_eq!(named.github_issue_number, Some(456));
+    let link = link_of(&db, EntityKind::Job, named.id).await;
+    assert_eq!(link.number, Some(456));
     assert_eq!(
-        named.github_issue_fixed_noted_at.map(|at| at.to_string()),
+        link.noted_at.map(|at| at.to_string()),
         Some("2026-01-02 03:04:05 +00:00".to_owned())
     );
 }

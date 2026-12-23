@@ -523,12 +523,17 @@ pub(crate) async fn set_clean_streak(db: &TestDb, table: &str, id: i32, streak: 
 
 /// Whether one Test or Job carries the fixed-note stamp.
 pub(crate) async fn noted(db: &TestDb, table: &str, id: i32) -> bool {
+    let column = if table == "test_cases" {
+        "test_case_id"
+    } else {
+        "job_id"
+    };
     let row = db
         .connection()
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
-                "SELECT github_issue_fixed_noted_at IS NOT NULL AS noted FROM {table} WHERE id = $1"
+                "SELECT EXISTS (SELECT 1 FROM issue_links WHERE {column} = $1                  AND fixed_noted_at IS NOT NULL) AS noted"
             ),
             [Value::from(id)],
         ))
@@ -587,15 +592,14 @@ pub(crate) fn stage_mid_request(url: &str, sql: String) {
 /// A trigger that raises is a statement the server refuses, which no savepoint
 /// can rescue: that is what separates a store failure from a row deleted between
 /// the filing `POST` and its store.
-pub(crate) async fn fail_link_stores(db: &TestDb, table: &str) {
+pub(crate) async fn fail_link_stores(db: &TestDb, _table: &str) {
     for statement in [
         "CREATE FUNCTION fail_link() RETURNS trigger AS $$ BEGIN \
          RAISE EXCEPTION 'the link store is broken'; END; $$ LANGUAGE plpgsql"
             .to_owned(),
-        format!(
-            "CREATE TRIGGER fail_link BEFORE UPDATE ON {table} \
-             FOR EACH ROW EXECUTE FUNCTION fail_link()"
-        ),
+        "CREATE TRIGGER fail_link BEFORE INSERT OR UPDATE ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION fail_link()"
+            .to_owned(),
     ] {
         db.connection()
             .execute_raw(Statement::from_string(DbBackend::Postgres, statement))
@@ -762,15 +766,24 @@ pub(crate) async fn clean_streak_of(db: &TestDb, table: &str, id: i32) -> i32 {
 
 /// One Test's or Job's stored issue number.
 pub(crate) async fn number_of(db: &TestDb, table: &str, id: i32) -> Option<i32> {
+    let column = if table == "test_cases" {
+        "test_case_id"
+    } else {
+        "job_id"
+    };
     let row = db
         .connection()
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            format!("SELECT github_issue_number FROM {table} WHERE id = $1"),
+            format!("SELECT key FROM issue_links WHERE {column} = $1 AND state <> 'closed'"),
             [Value::from(id)],
         ))
         .await
-        .expect("the row reads")
-        .expect("the row exists");
-    row.try_get("", "github_issue_number").expect("a number")
+        .expect("the row reads");
+    row.and_then(|row| {
+        row.try_get::<String>("", "key")
+            .expect("a key")
+            .parse::<i32>()
+            .ok()
+    })
 }
