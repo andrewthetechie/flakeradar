@@ -39,7 +39,7 @@ STATIC = REPO / "target/site-static"
 
 OPENAPI = REPO / "frontend/openapi.json"
 MCP_TOOLS = REPO / "crates/flakeradar/tests/fixtures/mcp-tools-list.json"
-CLI_HELP = REPO / "crates/flakeradar/tests/fixtures/cli-help.txt"
+CLI_HELP = REPO / "crates/flakeradar/tests/fixtures/cli/help.txt"
 REDOC_BUNDLE = REPO / "crates/flakeradar/assets/redoc.standalone.js"
 CARGO_TOML = REPO / "Cargo.toml"
 

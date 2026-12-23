@@ -32,12 +32,13 @@ REPO = Path(__file__).resolve().parent.parent
 OUT = Path(os.environ.get("FLAKERADAR_SITE_OUT", REPO / "target/site"))
 
 # Pages the build owes us, relative to the output root. The API spec is
-# fetched by the page's inline script, so the HTML scan cannot see it; it
-# is expected here to be checked the same way.
+# fetched by the page's inline script from the root (`../openapi.json`
+# against reference/http-api.html), so the HTML scan cannot see it; it is
+# expected here to be checked the same way.
 EXPECTED = [
     "index.html",
     "reference/http-api.html",
-    "reference/openapi.json",
+    "openapi.json",
     "redoc.standalone.js",
     "rustdoc/index.html",
 ]

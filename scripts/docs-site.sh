@@ -19,6 +19,9 @@ OUT=target/site
 GEN=target/site-gen
 
 build() {
+  # A stale output must never hide a missing file: start empty.
+  rm -rf "$OUT" "$GEN"
+
   echo "== generating reference pages and assets =="
   python3 site/_ext/generate.py
 

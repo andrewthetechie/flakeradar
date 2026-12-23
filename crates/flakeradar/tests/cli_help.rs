@@ -1,6 +1,6 @@
 //! The command-line help, compared whole with a committed text snapshot.
 //!
-//! The documentation site renders `tests/fixtures/cli-help.txt` on its
+//! The documentation site renders `tests/fixtures/cli/help.txt` on its
 //! command-line page, so a changed flag, subcommand or help text shows up
 //! as a diff of the snapshot file. The version is replaced by `<version>`,
 //! so a version bump changes no snapshot.
@@ -22,7 +22,7 @@ use clap::CommandFactory;
 use flakeradar::cli::Cli;
 
 /// The snapshot the documentation site renders.
-const SNAPSHOT: &str = "tests/fixtures/cli-help.txt";
+const SNAPSHOT: &str = "tests/fixtures/cli/help.txt";
 
 /// The path of `relative`, which is relative to this crate's directory.
 fn crate_path(relative: &str) -> PathBuf {

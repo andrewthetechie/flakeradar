@@ -822,7 +822,7 @@ jobs:
               - 'Cargo.toml'
               - 'frontend/openapi.json'
               - 'crates/flakeradar/tests/fixtures/mcp-tools-list.json'
-              - 'crates/flakeradar/tests/fixtures/cli-help.txt'
+              - 'crates/flakeradar/tests/fixtures/cli/help.txt'
               - 'crates/flakeradar/tests/cli_help.rs'
               - 'crates/flakeradar/src/docs.rs'
               - 'crates/flakeradar/assets/redoc.standalone.js'
