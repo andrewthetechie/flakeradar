@@ -182,9 +182,6 @@ pub(crate) async fn mount_create(server: &MockServer, answer: ResponseTemplate) 
         .await;
 }
 
-/// The `github_issue_*` columns of one Test.
-/// Reads one Test's or Job's Issue link.
-/// Stamps one Test's link columns, as an earlier pass would have.
 /// A processed Report outcome for `tests` and `jobs`.
 pub(crate) fn processed(tests: &[i32], jobs: &[i32]) -> ProcessOutcome {
     ProcessOutcome {

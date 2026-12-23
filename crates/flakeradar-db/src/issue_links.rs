@@ -25,7 +25,7 @@ use flakeradar_core::{
     helpers::issue_url,
     model::EntityKind,
     text::strip_wire_whitespace,
-    tracker::{IssueOut, IssueState, TrackerKind},
+    tracker::{IssueState, TrackerKind},
 };
 use sea_orm::{
     ConnectionTrait, DbBackend, DbErr, Statement, TransactionSession, TransactionTrait, Value,
@@ -131,20 +131,6 @@ pub struct StoredLink {
     pub checked_at: Option<DateTime<Utc>>,
     /// When a fixed-note comment was stamped.
     pub fixed_noted_at: Option<DateTime<Utc>>,
-}
-
-impl StoredLink {
-    /// This link as the API's issue object.
-    #[must_use]
-    pub fn issue_out(&self) -> IssueOut {
-        IssueOut {
-            tracker: self.tracker_name.clone(),
-            tracker_kind: self.tracker_kind,
-            key: self.key.clone(),
-            url: self.url.clone(),
-            state: self.state,
-        }
-    }
 }
 
 /// One row of the sync's rotation list.
@@ -346,8 +332,7 @@ pub async fn link_of(
     active_link(db, target).await
 }
 
-/// Reads the link columns of an already-selected row: kept for compatibility with
-/// the old callers until they query [`link_of`] directly.
+/// Checks the link rules for `number` and its optional `url` against `destination`.
 pub(crate) fn check_link(
     target: EntityKind,
     current: Option<&StoredLink>,

@@ -220,8 +220,8 @@ async fn job_windows(
 /// Flip scoring looks only at Executions on the Repo's Default branch, while
 /// Proven flakes still count on every branch. `day_counts` adds each row's
 /// executions and failures to today's Score history row. A Clean streak of 0 also
-/// clears `github_issue_fixed_noted_at`; any other streak leaves it alone, which
-/// is what the bulk update's per-row reset flag does.
+/// clears the link's `fixed_noted_at` through [`clear_fixed_notes`] after the bulk
+/// update; any other streak leaves it alone.
 ///
 /// A row Acknowledged past the clock is still written, but sends no Notification,
 /// and the skipped Notification is not sent when the acknowledgement ends.

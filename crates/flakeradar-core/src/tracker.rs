@@ -28,9 +28,6 @@ pub enum TrackerKind {
 }
 
 impl TrackerKind {
-    /// Every kind, in the order the schema check lists them.
-    pub const ALL: [Self; 4] = [Self::GitHub, Self::GitLab, Self::Forgejo, Self::Plugin];
-
     /// The wire spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -81,9 +78,6 @@ pub enum ForgeKind {
 }
 
 impl ForgeKind {
-    /// The three Forge kinds, in schema order.
-    pub const ALL: [Self; 3] = [Self::GitHub, Self::GitLab, Self::Forgejo];
-
     /// The wire spelling.
     #[must_use]
     pub fn as_str(self) -> &'static str {
