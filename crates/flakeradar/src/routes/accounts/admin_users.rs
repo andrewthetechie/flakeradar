@@ -72,47 +72,44 @@ pub async fn create_user(
 ) -> RouteResult<(StatusCode, Json<UserOut>)> {
     admin(&state, &auth, "user.create", None).await?;
     let now = state.clock().now();
-    let user = match body.password {
-        Some(password) => {
-            let new = NewUser {
-                username: body.username,
-                password,
-                access_level: body.access_level,
-                all_repos: body.all_repos,
-                repos: body.repos,
-                must_change_password: true,
-                created_by: auth.caller.name.clone(),
-            };
-            // Checked first, so a refused password is never hashed.
-            validate_password(&new.password).map_err(AuthError::from)?;
-            let hash = state.signin().passwords.hash(new.password.clone()).await?;
-            auth::create_user_hashed(
-                state.pool(),
-                &new,
-                hash,
-                &auth.caller,
-                auth.client_ip.as_deref(),
-                now,
-            )
-            .await?
-        }
-        None => {
-            let new = NewFederatedUser {
-                username: body.username,
-                access_level: body.access_level,
-                all_repos: body.all_repos,
-                repos: body.repos,
-                created_by: auth.caller.name.clone(),
-            };
-            auth::create_federated_user(
-                state.pool(),
-                &new,
-                &auth.caller,
-                auth.client_ip.as_deref(),
-                now,
-            )
-            .await?
-        }
+    let user = if let Some(password) = body.password {
+        let new = NewUser {
+            username: body.username,
+            password,
+            access_level: body.access_level,
+            all_repos: body.all_repos,
+            repos: body.repos,
+            must_change_password: true,
+            created_by: auth.caller.name.clone(),
+        };
+        // Checked first, so a refused password is never hashed.
+        validate_password(&new.password).map_err(AuthError::from)?;
+        let hash = state.signin().passwords.hash(new.password.clone()).await?;
+        auth::create_user_hashed(
+            state.pool(),
+            &new,
+            hash,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            now,
+        )
+        .await?
+    } else {
+        let new = NewFederatedUser {
+            username: body.username,
+            access_level: body.access_level,
+            all_repos: body.all_repos,
+            repos: body.repos,
+            created_by: auth.caller.name.clone(),
+        };
+        auth::create_federated_user(
+            state.pool(),
+            &new,
+            &auth.caller,
+            auth.client_ip.as_deref(),
+            now,
+        )
+        .await?
     };
     Ok((StatusCode::CREATED, Json(user)))
 }

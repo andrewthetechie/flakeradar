@@ -973,6 +973,10 @@ async fn admin_cookie(db: &TestDb, name: &str, now: DateTime<FixedOffset>) -> St
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers creating, previewing, replacing and cancelling a link"
+)]
 async fn admin_creates_a_federated_user_and_manages_its_link() {
     let provider = MockProvider::start().await;
     let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
