@@ -5,7 +5,7 @@ The encryption key protects the authenticator secrets of 2FA.
 ## Symptom
 
 - At sign-in, a User gets `Authenticator codes cannot be checked on this server. Use a recovery code.`
-- Admins see a warning on each page.
+- Admins see a banner on each page: `2FA secrets cannot be decrypted.`
 - The server does not start, and the message names `FLAKERADAR_ENCRYPTION_KEY`.
 
 ## Confirm

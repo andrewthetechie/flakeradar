@@ -72,12 +72,13 @@ database. Data that arrived after the backup is lost.
 ### Release binary
 
 Stop FlakeRadar. Create a new, empty database, load the dump into it, and point
-FlakeRadar at it. The old database stays as it is. Replace the host, the user
-and the password:
+FlakeRadar at it. The old database stays as it is. Replace the host and the
+user. `psql` asks for the password, so the password stays out of the shell
+history:
 
 ```bash
-psql "postgresql://flakeradar:PASSWORD@localhost:5432/postgres" -c 'CREATE DATABASE flakeradar_restored'
-psql "postgresql://flakeradar:PASSWORD@localhost:5432/flakeradar_restored" -q -v ON_ERROR_STOP=1 -f ~/flakeradar-backup/flakeradar.sql
+psql "postgresql://flakeradar@localhost:5432/postgres" -c 'CREATE DATABASE flakeradar_restored'
+psql "postgresql://flakeradar@localhost:5432/flakeradar_restored" -q -v ON_ERROR_STOP=1 -f ~/flakeradar-backup/flakeradar.sql
 ```
 
 Set `FLAKERADAR_DATABASE_URL` to the new database, then start FlakeRadar. Give
@@ -92,6 +93,10 @@ curl -fsS http://127.0.0.1:8000/api/health/ready
 Then sign in and open the dashboard. Your Repos and Tests are there. Your API
 tokens work again, as they were at the time of the backup. A token that you
 revoked after the backup is active again, so revoke it again.
+
+The same is true of a password that you changed after the backup, a User you
+disabled, and the sessions you ended. All are as they were at the time of
+the backup. Change them again.
 
 ## Explanation
 

@@ -35,7 +35,9 @@ These steps are the same for Docker Compose and for a release binary.
 curl -s -o /dev/null -w '%{http_code}\n' -H "X-API-Key: <the old secret>" http://127.0.0.1:8000/api/reports/summary
 ```
 
-The answer is `401`. The same command with the new secret answers `200`.
+The answer is `401`. The old secret is dead by the time this check runs, so
+typing it here stays harmless. Run this check only after the rotation. The
+same command with the new secret answers `200`.
 
 ## Explanation
 

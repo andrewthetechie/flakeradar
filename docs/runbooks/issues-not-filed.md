@@ -26,7 +26,8 @@ If no line explains it, check in this order:
 
 1. `FLAKERADAR_GITHUB_TOKEN` is set, and the server started after you set it.
 2. The score is at least `FLAKERADAR_GITHUB_ISSUE_MIN_SCORE`, and the other
-   minimums are met. A `suspect` test gets no issue.
+   minimums are met. With the default minimums a `suspect` test gets no
+   issue; the gate reads the score, not the tier.
 3. Nobody acknowledged the test or job.
 4. The test or job has no issue link already.
 5. A new report arrived for it. FlakeRadar files issues only after it processes

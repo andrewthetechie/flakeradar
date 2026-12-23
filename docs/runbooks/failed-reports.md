@@ -14,7 +14,7 @@ Set a token with a Scope that covers the Repo. Retry and delete need `write`
 access.
 
 ```bash
-export FLAKERADAR_TOKEN="<token secret>"
+read -rsp 'Token secret: ' FLAKERADAR_TOKEN; export FLAKERADAR_TOKEN; echo
 curl -sS -H "X-API-Key: $FLAKERADAR_TOKEN" http://127.0.0.1:8000/api/reports/summary
 curl -sS -H "X-API-Key: $FLAKERADAR_TOKEN" "http://127.0.0.1:8000/api/reports?status=failed"
 ```
@@ -34,6 +34,7 @@ Read the `detail` field of the answer.
 | `413`, `Report exceeds 20 MB limit` | Split the test run, or remove captured output from the XML. |
 | `422`, `Not a valid JUnit XML report` | The file is not JUnit XML, or it is cut off. Correct the file that your test runner writes. |
 | `422`, a list of fields | A query parameter is missing or wrong. `loc` names it. See [Ingest](../api.md#ingest). |
+| `400`, `Not a valid JUnit XML report: testcase time` | A `<testcase>` has a `time` that is not a number. | Correct the file that your test runner writes. |
 
 After you fix the cause, run the CI job again. The server has no copy of a
 refused report.
@@ -44,6 +45,8 @@ refused report.
 |---|---|---|
 | `OperationalError` | A temporary database error. FlakeRadar already tried again. | Repair the database, then retry. |
 | `DBAPIError` or `DataError` | The database refused a value. | Read the server log. Retry after an upgrade or a correction, or delete the report. |
+| `ParseError` or `ValidationError` | A stored report body that this server cannot read, for example one written by another version. | Retry after an upgrade, or delete the report. |
+| `RuntimeError` | A parser run did not finish. | Retry the report. |
 
 Retry one report. Replace `ID`:
 
@@ -65,8 +68,9 @@ These commands are the same for Docker Compose and for a release binary.
 curl -sS -H "X-API-Key: $FLAKERADAR_TOKEN" http://127.0.0.1:8000/api/reports/ID
 ```
 
-A retried report has the status `processed`. The summary shows fewer failed
-reports.
+Right after the retry the report is `pending`. It turns `processed` once the
+processor handled it, or `failed` again. The summary shows fewer failed
+reports once it is processed.
 
 ## Explanation
 
