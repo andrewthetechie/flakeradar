@@ -35,7 +35,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "List the Projects (test suites) of one Repo, e.g. repo='owner/name'.",
+      "description": "List the Projects (test suites) of one Repo, e.g. repo='owner/name' or repo='group/subgroup/name'.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
