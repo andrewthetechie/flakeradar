@@ -42,6 +42,8 @@ const anAssignment = (overrides: Partial<RepoAssignment> = {}): RepoAssignment =
   effective_destination: "acme/app",
   forge_kind: null,
   forge_address: null,
+  effective_forge_kind: null,
+  effective_forge_address: null,
   ...overrides,
 });
 
@@ -315,6 +317,8 @@ describe("ReposPage", () => {
       use_default_tracker: false,
       tracker_id: 2,
       destination: "team/triage",
+      forge_kind: null,
+      forge_address: null,
     });
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
@@ -378,6 +382,8 @@ describe("ReposPage", () => {
       use_default_tracker: false,
       tracker_id: null,
       destination: null,
+      forge_kind: null,
+      forge_address: null,
     });
 
     // The default choice when no default exists says so.
@@ -390,6 +396,95 @@ describe("ReposPage", () => {
         "No default Tracker is set; this Repo files nothing until one is chosen.",
       ),
     ).toBeVisible();
+  });
+
+  it("keeps a manual Forge when saving a Destination and shows the effective Forge", async () => {
+    const user = userEvent.setup();
+    const { puts } = stubBackend({
+      assignments: [
+        anAssignment({
+          tracker_id: 1,
+          tracker_name: "main GitHub",
+          forge_kind: "gitlab",
+          forge_address: "https://gitlab.example",
+          effective_forge_kind: "gitlab",
+          effective_forge_address: "https://gitlab.example",
+          effective_destination: "group/sub/app",
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    const row = (await screen.findAllByText("acme/app"))[0]!.closest("li")!;
+    expect(row).toHaveTextContent("Open on GitLab at https://gitlab.example");
+    await user.click(within(row).getByRole("button", { name: "Edit assignment for acme/app" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    expect(within(dialog).getByLabelText("Source forge")).toHaveValue("gitlab");
+    expect(within(dialog).getByLabelText("Forge address")).toHaveValue("https://gitlab.example");
+    await user.type(within(dialog).getByLabelText("Destination override"), "group/triage");
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body).toEqual({
+      use_default_tracker: true,
+      tracker_id: null,
+      destination: "group/triage",
+      forge_kind: "gitlab",
+      forge_address: "https://gitlab.example",
+    });
+  });
+
+  it("shows the legacy Forge address and clears the manual Forge with Automatic", async () => {
+    const user = userEvent.setup();
+    const { puts } = stubBackend({
+      assignments: [
+        anAssignment({
+          forge_kind: "github",
+          forge_address: "https://github.com",
+          effective_forge_kind: "github",
+          effective_forge_address: "https://github.com",
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    const row = (await screen.findAllByText("acme/app"))[0]!.closest("li")!;
+    expect(row).toHaveTextContent("Open on GitHub at https://github.com");
+    await user.click(within(row).getByRole("button", { name: "Edit assignment for acme/app" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    expect(within(dialog).getByLabelText("Source forge")).toHaveValue("github");
+    expect(within(dialog).getByLabelText("Forge address")).toHaveValue("https://github.com");
+    await user.selectOptions(within(dialog).getByLabelText("Source forge"), "automatic");
+    expect(within(dialog).queryByLabelText("Forge address")).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body).toEqual({
+      use_default_tracker: true,
+      tracker_id: null,
+      destination: null,
+      forge_kind: null,
+      forge_address: null,
+    });
+  });
+
+  it("saves a newly chosen Forge kind and address", async () => {
+    const user = userEvent.setup();
+    const { puts } = stubBackend();
+    render(<ReposPage />);
+    const row = (await screen.findAllByText("acme/app"))[0]!.closest("li")!;
+    expect(row).toHaveTextContent("No known Forge, so no source links.");
+    await user.click(within(row).getByRole("button", { name: "Edit assignment for acme/app" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    expect(within(dialog).getByLabelText("Source forge")).toHaveValue("automatic");
+    expect(within(dialog).queryByLabelText("Forge address")).toBeNull();
+    await user.selectOptions(within(dialog).getByLabelText("Source forge"), "forgejo");
+    await user.type(within(dialog).getByLabelText("Forge address"), "https://codeberg.org");
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0].body).toEqual({
+      use_default_tracker: true,
+      tracker_id: null,
+      destination: null,
+      forge_kind: "forgejo",
+      forge_address: "https://codeberg.org",
+    });
   });
 
   it("blocks a plugin Tracker that has no Destination and shows the validation error", async () => {
@@ -433,6 +528,8 @@ describe("ReposPage", () => {
       use_default_tracker: false,
       tracker_id: 2,
       destination: "QA",
+      forge_kind: null,
+      forge_address: null,
     });
   });
 

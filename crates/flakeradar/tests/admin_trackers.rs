@@ -1209,6 +1209,176 @@ async fn repo_assignment_routes_list_and_store_choices() {
 }
 
 #[tokio::test]
+async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    make_project().repo("acme/one").create(&db).await;
+    let uri = "/api/admin/repos/assignment?repo=acme%2Fone";
+
+    let set = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "forge_kind": "gitlab",
+            "forge_address": "https://gitlab.example/"
+        })),
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.text());
+    let body = set.json();
+    assert_eq!(body["use_default_tracker"], json!(false));
+    assert_eq!(body["tracker_id"], json!(null));
+    assert_eq!(body["effective_tracker_id"], json!(null));
+    assert_eq!(body["forge_kind"], json!("gitlab"));
+    assert_eq!(body["forge_address"], json!("https://gitlab.example"));
+    assert_eq!(body["effective_forge_kind"], json!("gitlab"));
+    assert_eq!(
+        body["effective_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge": {"change": "set", "kind": "gitlab", "address": "https://gitlab.example"}
+        }))
+    );
+
+    let kept = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": "acme/triage"
+        })),
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
+    let body = kept.json();
+    assert_eq!(body["destination"], json!("acme/triage"));
+    assert_eq!(body["forge_kind"], json!("gitlab"));
+    assert_eq!(body["forge_address"], json!("https://gitlab.example"));
+    assert_eq!(
+        body["effective_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": "acme/triage",
+            "forge": {"change": "unchanged"}
+        }))
+    );
+
+    let cleared = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge_kind": null,
+            "forge_address": null
+        })),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    let body = cleared.json();
+    assert_eq!(body["forge_kind"], json!(null));
+    assert_eq!(body["forge_address"], json!(null));
+    assert_eq!(body["effective_forge_kind"], json!(null));
+    assert_eq!(body["effective_forge_address"], json!(null));
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge": {"change": "cleared"}
+        }))
+    );
+
+    for payload in [
+        json!({"use_default_tracker": false, "forge_kind": "gitlab"}),
+        json!({"use_default_tracker": false, "forge_address": "https://gitlab.example"}),
+        json!({"forge_kind": null, "forge_address": "https://gitlab.example"}),
+        json!({"forge_kind": "gitlab", "forge_address": null}),
+    ] {
+        let refused = send_json(&app, Method::PUT, uri, Some(payload.clone())).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{payload}: {}",
+            refused.text()
+        );
+        assert!(
+            refused
+                .text()
+                .contains("forge_kind and forge_address must be set or cleared together"),
+            "{payload}: {}",
+            refused.text()
+        );
+    }
+    let bad_address = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "forge_kind": "gitlab",
+            "forge_address": "gitlab.example"
+        })),
+    )
+    .await;
+    assert_eq!(bad_address.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_address.text().contains("address must be an absolute"),
+        "{}",
+        bad_address.text()
+    );
+
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET forge_kind = 'github', forge_address = 'github.com' \
+             WHERE name = 'acme/one'",
+        )
+        .await
+        .expect("the legacy Forge row writes");
+    let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
+    let body = listed.json();
+    assert_eq!(body["items"][0]["forge_kind"], json!("github"));
+    assert_eq!(
+        body["items"][0]["forge_address"],
+        json!("https://github.com")
+    );
+    assert_eq!(body["items"][0]["effective_forge_kind"], json!("github"));
+    assert_eq!(
+        body["items"][0]["effective_forge_address"],
+        json!("https://github.com")
+    );
+
+    let missing = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fmissing",
+        Some(json!({
+            "use_default_tracker": false,
+            "forge_kind": "gitlab",
+            "forge_address": "https://gitlab.example"
+        })),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_credential_replace_whose_tracker_vanishes_before_the_update_is_not_found() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);

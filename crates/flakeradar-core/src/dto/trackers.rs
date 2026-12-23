@@ -150,6 +150,17 @@ fn nullable_string<'de, D: Deserializer<'de>>(
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+/// Reads an optional Forge kind where `null` clears it and an absent field keeps it.
+#[expect(
+    clippy::option_option,
+    reason = "None keeps the field unchanged while Some(None) clears it"
+)]
+fn nullable_forge_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<ForgeKind>>, D::Error> {
+    Option::<ForgeKind>::deserialize(deserializer).map(Some)
+}
+
 /// The PATCH Tracker request body.
 ///
 /// Changing the address or the kind removes the credential. Enter it again.
@@ -223,6 +234,10 @@ pub struct RepoAssignmentOut {
     pub forge_kind: Option<ForgeKind>,
     /// The Repo's Forge address, when one is set.
     pub forge_address: Option<String>,
+    /// The Forge kind source links use, when one resolves.
+    pub effective_forge_kind: Option<ForgeKind>,
+    /// The Forge web base source links use, when one resolves.
+    pub effective_forge_address: Option<String>,
 }
 
 /// Every Repo assignment, ordered by Repo name.
@@ -235,6 +250,10 @@ pub struct RepoAssignmentListOut {
 }
 
 /// The Repo assignment request body.
+///
+/// Every PUT replaces `use_default_tracker`, `tracker_id` and `destination`;
+/// send the current choice as well. The Forge pair is kept when both fields
+/// are absent and cleared when both are `null`.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepoAssignmentIn {
@@ -247,4 +266,10 @@ pub struct RepoAssignmentIn {
     /// The Repo's own Destination override.
     #[serde(default)]
     pub destination: Option<String>,
+    /// The manual Forge kind; `null` clears it, absent keeps it. Must be set or cleared with `forge_address`.
+    #[serde(default, deserialize_with = "nullable_forge_kind")]
+    pub forge_kind: Option<Option<ForgeKind>>,
+    /// The manual Forge web address; `null` clears it, absent keeps it. Must be set or cleared with `forge_kind`.
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub forge_address: Option<Option<String>>,
 }

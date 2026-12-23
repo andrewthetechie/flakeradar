@@ -79,6 +79,7 @@ pub struct ProjectBuilder {
     repo: String,
     project: String,
     root: String,
+    forge: Option<(String, String)>,
 }
 
 /// Builds a Project named `default` in the Repo `acme/app`.
@@ -88,6 +89,7 @@ pub fn make_project() -> ProjectBuilder {
         repo: "acme/app".to_owned(),
         project: "default".to_owned(),
         root: String::new(),
+        forge: None,
     }
 }
 
@@ -113,6 +115,13 @@ impl ProjectBuilder {
         self
     }
 
+    /// Sets the Repo's manual Forge kind and web address.
+    #[must_use]
+    pub fn forge(mut self, kind: &str, address: &str) -> Self {
+        self.forge = Some((kind.to_owned(), address.to_owned()));
+        self
+    }
+
     /// Inserts the Project into `db`, or panics naming this builder.
     ///
     /// # Panics
@@ -130,7 +139,13 @@ impl ProjectBuilder {
     ///
     /// Returns [`TestError::Database`] when the insert violates a constraint.
     pub async fn build(self, db: &impl ConnectionTrait) -> Result<projects::Model, TestError> {
-        let repo = get_or_create_repo(db, &self.repo).await?;
+        let mut repo = get_or_create_repo(db, &self.repo).await?;
+        if let Some((kind, address)) = self.forge {
+            let mut update = repo.into_active_model();
+            update.forge_kind = Set(Some(kind));
+            update.forge_address = Set(Some(address));
+            repo = update.update(db).await?;
+        }
         insert(
             db,
             projects::ActiveModel {
