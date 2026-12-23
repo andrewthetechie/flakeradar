@@ -2,7 +2,6 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar::trackers as github;
 use flakeradar_core::{model::EntityKind, model::ReportStatus};
 use flakeradar_test_support::{TestDb, system_clock};
 use serde_json::json;
@@ -12,7 +11,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use crate::support::{
     api, clean_streak_of, fail_link_stores, fixed_settings, flaky_job, flaky_test, gh_settings,
     link_of, link_table, mount_comment, mount_create, mount_patch, note_row, noted, number_of,
-    processed, processed_for, requested_calls, stage_mid_request, unstopped,
+    on_report_processed, processed, processed_for, requested_calls, stage_mid_request, unstopped,
 };
 
 #[tokio::test]
@@ -28,7 +27,7 @@ async fn a_failed_report_is_never_filed_and_a_processed_one_is() {
 
     let mut failed = processed(&[test], &[]);
     failed.status = ReportStatus::Failed;
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &failed,
         &gh_settings(&[]),
@@ -45,7 +44,7 @@ async fn a_failed_report_is_never_filed_and_a_processed_one_is() {
             .is_empty()
     );
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &processed(&[test], &[]),
         &gh_settings(&[]),
@@ -79,7 +78,7 @@ async fn the_note_step_skips_the_link_this_same_pass_filed(kind: EntityKind) {
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
     let outcome = processed_for(kind, &[obj]);
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &outcome,
         &settings,
@@ -143,7 +142,7 @@ async fn a_processed_report_never_notes_the_issue_it_filed(kind: EntityKind) {
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
     let outcome = processed_for(kind, &[live, fresh, linked]);
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &outcome,
         &settings,
@@ -176,7 +175,7 @@ async fn a_processed_report_never_notes_the_issue_it_filed(kind: EntityKind) {
     );
     assert!(!noted(&db, table, live).await, "and never noted");
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &outcome,
         &settings,
@@ -218,7 +217,7 @@ async fn a_store_failure_ends_the_outcome_and_leaves_its_issue_open() {
     .await;
     fail_link_stores(&db, "test_cases").await;
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &processed(&[filing, noteable], &[job]),
         &fixed_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3")]),
@@ -255,7 +254,7 @@ async fn a_job_store_failure_also_ends_the_outcome() {
     .await;
     fail_link_stores(&db, "jobs").await;
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &processed(&[noteable], &[job]),
         &fixed_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.3")]),
@@ -298,7 +297,7 @@ async fn the_test_note_batch_runs_before_the_job_note_batch() {
     )
     .await;
 
-    github::on_report_processed(
+    on_report_processed(
         db.connection(),
         &processed(&[test], &[job]),
         &fixed_settings(&[]),

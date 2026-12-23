@@ -2,10 +2,9 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
 use flakeradar::trackers as github;
-use flakeradar::trackers::{Api, Verdict};
+use flakeradar::trackers::Verdict;
 use flakeradar_core::model::EntityKind;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -20,10 +19,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
-    CREATED, CapturedLog, Held, Loopback, TOKEN, TRUNCATED, api, fail_link_stores, flaky_job,
-    flaky_row, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, mount_close,
-    mount_create, mount_issue, mount_state, noted, requested_paths, stamp, stamp_link, stamp_note,
-    sync, sync_with, unstopped,
+    CREATED, CapturedLog, Held, Loopback, TRUNCATED, api, close_issues_after_removal,
+    fail_link_stores, file_for, flaky_job, flaky_row, flaky_test, flaky_test_in, gh_settings,
+    lines_with, link_of, mount_close, mount_create, mount_issue, mount_state, noted,
+    requested_paths, stamp, stamp_link, stamp_note, sync, sync_closed_issues, sync_with, unstopped,
 };
 
 #[tokio::test]
@@ -45,7 +44,7 @@ async fn the_sync_stamps_a_checked_link_with_the_clock_it_was_given() {
         .fixed_offset();
     let clock: SharedClock = Arc::new(FixedClock::new(instant));
 
-    github::sync_closed_issues(
+    sync_closed_issues(
         db.connection(),
         &gh_settings(&[]),
         &api(&server),
@@ -139,7 +138,7 @@ async fn the_sync_rearms_a_link_whose_issue_closed() {
         .fixed_offset();
     let clock: SharedClock = Arc::new(FixedClock::new(instant));
 
-    github::sync_closed_issues(
+    sync_closed_issues(
         db.connection(),
         &gh_settings(&[]),
         &api(&server),
@@ -364,10 +363,10 @@ async fn nothing_configured_syncs_nothing() {
     let server = MockServer::start().await;
     let settings = Settings::from_map(&std::collections::BTreeMap::new()).expect("the defaults");
 
-    github::sync_closed_issues(
+    sync_closed_issues(
         db.connection(),
         &settings,
-        &Api::new(Secret::new(""), &server.uri()).expect("the HTTP client builds"),
+        &api(&server),
         &system_clock(),
         &unstopped(),
     )
@@ -512,10 +511,10 @@ async fn a_sync_stops_at_a_transport_error_with_one_request() {
     // Every connection is accepted and dropped without an answer at all.
     let loopback = Loopback::dropping().await;
 
-    let report = github::sync_closed_issues(
+    let report = sync_closed_issues(
         db.connection(),
         &gh_settings(&[]),
-        &Api::new(Secret::new(TOKEN), &loopback.base).expect("the HTTP client builds"),
+        &loopback.base,
         &system_clock(),
         &unstopped(),
     )
@@ -891,7 +890,7 @@ async fn the_job_sync_rearms_a_closed_issue_and_the_filer_files_again() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
     )
     .await;
-    github::file_for(
+    file_for(
         db.connection(),
         EntityKind::Job,
         &[job],
@@ -924,7 +923,7 @@ async fn the_job_sync_rearms_a_closed_issue_and_the_filer_files_again() {
     // close moments ago, so the default window would reopen 77 and this test
     // asserts the re-armed Job is filed a fresh issue instead.
     assert_eq!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[job],
@@ -947,14 +946,27 @@ async fn the_job_sync_rearms_a_closed_issue_and_the_filer_files_again() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test asserts every refusal and close of the post-delete batch"
+)]
 async fn deleting_a_repo_comments_then_closes_each_issue() {
+    let db = TestDb::new().await.expect("a test database");
+    let settings = gh_settings(&[]);
     let server = MockServer::start().await;
     for number in [123, 456] {
         mount_close(&server, number, 201, false).await;
         mount_close(&server, number, 200, true).await;
     }
 
-    let report = github::close_issues_after_removal("acme/app", &[123, 456], &api(&server)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&server),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     let requests = server.received_requests().await.expect("a record");
     let calls: Vec<(String, String)> = requests
         .iter()
@@ -998,11 +1010,14 @@ async fn deleting_a_repo_comments_then_closes_each_issue() {
 
     // No numbers and no token are both silent.
     let empty = MockServer::start().await;
-    let silent = github::close_issues_after_removal("acme/app", &[], &api(&empty)).await;
-    let unconfigured = github::close_issues_after_removal(
+    let silent =
+        close_issues_after_removal(db.connection(), &settings, &api(&empty), "acme/app", &[]).await;
+    let unconfigured = close_issues_after_removal(
+        db.connection(),
+        &gh_settings(&[("FLAKERADAR_GITHUB_TOKEN", "")]),
+        &empty.uri(),
         "acme/app",
         &[123],
-        &Api::new(Secret::new(""), &empty.uri()).expect("the HTTP client builds"),
     )
     .await;
     assert!(
@@ -1026,7 +1041,14 @@ async fn deleting_a_repo_comments_then_closes_each_issue() {
     mount_close(&gone, 123, 404, false).await;
     mount_close(&gone, 456, 201, false).await;
     mount_close(&gone, 456, 200, true).await;
-    let report = github::close_issues_after_removal("acme/app", &[123, 456], &api(&gone)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&gone),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     assert_eq!(
         requested_paths(&gone).await,
         vec![
@@ -1050,13 +1072,21 @@ async fn deleting_a_repo_comments_then_closes_each_issue() {
 
 #[tokio::test]
 async fn a_failed_post_delete_request_costs_only_that_issue() {
+    let db = TestDb::new().await.expect("a test database");
+    let settings = gh_settings(&[]);
     // A 500 on the comment.
     let failed_comment = MockServer::start().await;
     mount_close(&failed_comment, 123, 500, false).await;
     mount_close(&failed_comment, 456, 201, false).await;
     mount_close(&failed_comment, 456, 200, true).await;
-    let report =
-        github::close_issues_after_removal("acme/app", &[123, 456], &api(&failed_comment)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&failed_comment),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     assert_eq!(
         requested_paths(&failed_comment).await,
         vec![
@@ -1082,8 +1112,14 @@ async fn a_failed_post_delete_request_costs_only_that_issue() {
     mount_close(&gone_close, 123, 404, true).await;
     mount_close(&gone_close, 456, 201, false).await;
     mount_close(&gone_close, 456, 200, true).await;
-    let report =
-        github::close_issues_after_removal("acme/app", &[123, 456], &api(&gone_close)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&gone_close),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     assert_eq!(
         requested_paths(&gone_close).await,
         vec![
@@ -1110,8 +1146,14 @@ async fn a_failed_post_delete_request_costs_only_that_issue() {
     mount_close(&failed_close, 123, 500, true).await;
     mount_close(&failed_close, 456, 201, false).await;
     mount_close(&failed_close, 456, 200, true).await;
-    let report =
-        github::close_issues_after_removal("acme/app", &[123, 456], &api(&failed_close)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&failed_close),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     assert_eq!(
         requested_paths(&failed_close).await,
         vec![
@@ -1135,9 +1177,16 @@ async fn a_failed_post_delete_request_costs_only_that_issue() {
 
 #[tokio::test]
 async fn the_post_delete_close_reports_the_issue_nothing_answered() {
+    let db = TestDb::new().await.expect("a test database");
     // Nothing listens on this port.
-    let api = Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds");
-    let report = github::close_issues_after_removal("acme/app", &[123], &api).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &gh_settings(&[]),
+        "http://127.0.0.1:1",
+        "acme/app",
+        &[123],
+    )
+    .await;
     assert_eq!(
         report.refused.get(&123),
         Some(&Verdict::Unreachable),
@@ -1151,11 +1200,19 @@ async fn the_post_delete_close_reports_the_issue_nothing_answered() {
 
 #[tokio::test]
 async fn a_rate_limit_on_either_post_delete_request_stops_the_batch() {
+    let db = TestDb::new().await.expect("a test database");
+    let settings = gh_settings(&[]);
     let comment_limit = MockServer::start().await;
     mount_close(&comment_limit, 123, 429, false).await;
     mount_close(&comment_limit, 456, 201, false).await;
-    let report =
-        github::close_issues_after_removal("acme/app", &[123, 456], &api(&comment_limit)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&comment_limit),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     assert_eq!(
         requested_paths(&comment_limit).await,
         vec!["/repos/acme/app/issues/123/comments"],
@@ -1179,8 +1236,14 @@ async fn a_rate_limit_on_either_post_delete_request_stops_the_batch() {
         .mount(&close_limit)
         .await;
     mount_close(&close_limit, 456, 201, false).await;
-    let report =
-        github::close_issues_after_removal("acme/app", &[123, 456], &api(&close_limit)).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&close_limit),
+        "acme/app",
+        &[123, 456],
+    )
+    .await;
     assert_eq!(
         requested_paths(&close_limit).await,
         vec![
@@ -1231,11 +1294,11 @@ async fn a_link_replaced_during_the_sync_get_survives() {
         release.send(()).expect("the GET is released");
     };
     let settings = gh_settings(&[]);
-    let api = api(&server);
+    let base = server.uri();
     let clock = system_clock();
     let stop = unstopped();
     tokio::join!(
-        github::sync_closed_issues(db.connection(), &settings, &api, &clock, &stop),
+        sync_closed_issues(db.connection(), &settings, &base, &clock, &stop),
         relink
     );
 
@@ -1256,10 +1319,17 @@ async fn a_body_that_dies_after_the_status_line_is_a_transport_error() {
     // The status line and headers arrive, then the connection dies mid-body, so
     // the answer is unusable: the step must fail rather than read a short text
     // and report what it guessed from it.
+    let db = TestDb::new().await.expect("a test database");
     let loopback = Loopback::answering(TRUNCATED.to_owned()).await;
-    let api = Api::new(Secret::new(TOKEN), &loopback.base).expect("the HTTP client builds");
 
-    let report = github::close_issues_after_removal("acme/app", &[123], &api).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &gh_settings(&[]),
+        &loopback.base,
+        "acme/app",
+        &[123],
+    )
+    .await;
 
     assert_eq!(
         loopback.accepted(),
@@ -1281,10 +1351,17 @@ async fn a_body_that_dies_after_the_status_line_is_a_transport_error() {
 async fn a_post_delete_close_whose_connection_dies_costs_that_issue() {
     // The comment lands, then the close's connection is dropped before it
     // answers: that one issue is lost and the batch goes on.
+    let db = TestDb::new().await.expect("a test database");
     let loopback = Loopback::answering(CREATED.to_owned()).await;
-    let api = Api::new(Secret::new(TOKEN), &loopback.base).expect("the HTTP client builds");
 
-    let report = github::close_issues_after_removal("acme/app", &[123], &api).await;
+    let report = close_issues_after_removal(
+        db.connection(),
+        &gh_settings(&[]),
+        &loopback.base,
+        "acme/app",
+        &[123],
+    )
+    .await;
 
     assert_eq!(
         loopback.accepted(),
@@ -1329,7 +1406,7 @@ async fn a_test_sync_rearms_its_closed_issue_and_the_filer_files_again() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
     )
     .await;
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],

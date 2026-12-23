@@ -71,16 +71,6 @@ impl GithubTracker {
         })
     }
 
-    /// Wraps an existing GitHub REST client, for legacy test fixtures.
-    #[must_use]
-    pub(crate) fn from_api(row: TrackerRow, api: Api) -> Self {
-        Self {
-            web_base: web_base(&row),
-            row,
-            api,
-        }
-    }
-
     /// The Tracker row this client serves.
     #[must_use]
     pub fn row(&self) -> &TrackerRow {

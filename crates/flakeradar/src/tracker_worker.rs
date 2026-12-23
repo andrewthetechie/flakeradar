@@ -113,12 +113,18 @@ impl Shared {
     }
 
     async fn sync(&self, stop: &CancellationToken) {
-        *guard(&self.last_sync) = Some(self.monotonic.now());
         let Some(loaded) = self.load().await else {
+            // A failed read still counts as this interval's attempt, so a broken
+            // database is retried once per interval rather than in a tight loop.
+            *guard(&self.last_sync) = Some(self.monotonic.now());
             return;
         };
         sync_closed_issues_for_clients(&self.pool, &self.settings, &loaded, &self.clock, stop)
             .await;
+        // The next sync is one interval after this pass finishes. Marking the
+        // start would make a pass that takes longer than the interval run back to
+        // back and starve queued filings.
+        *guard(&self.last_sync) = Some(self.monotonic.now());
     }
 
     async fn next_outcome(

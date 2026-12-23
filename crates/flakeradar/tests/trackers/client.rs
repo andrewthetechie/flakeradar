@@ -5,10 +5,13 @@
 use flakeradar::settings::Secret;
 use flakeradar::trackers as github;
 use flakeradar::trackers::Api;
+use flakeradar_test_support::TestDb;
 use serde_json::json;
 use wiremock::MockServer;
 
-use crate::support::{CapturedLog, TOKEN, mount_close, requested_paths};
+use crate::support::{
+    CapturedLog, TOKEN, api, close_issues_after_removal, gh_settings, mount_close, requested_paths,
+};
 
 #[test]
 fn an_issue_state_reason_that_is_not_text_reads_as_none() {
@@ -51,12 +54,19 @@ async fn a_token_the_header_cannot_carry_goes_out_with_no_credentials() {
     let server = MockServer::start().await;
     mount_close(&server, 123, 201, false).await;
     mount_close(&server, 123, 200, true).await;
+    let db = TestDb::new().await.expect("a test database");
     // A newline cannot be part of a header value, so `Bearer <token>` is no
     // header at all: the request still goes out, carrying no credentials.
-    let api = Api::new(Secret::new("tok\nen"), &server.uri()).expect("the HTTP client builds");
+    let settings = gh_settings(&[("FLAKERADAR_GITHUB_TOKEN", "tok\nen")]);
 
-    let logged =
-        CapturedLog::during(github::close_issues_after_removal("acme/app", &[123], &api)).await;
+    let logged = CapturedLog::during(close_issues_after_removal(
+        db.connection(),
+        &settings,
+        &api(&server),
+        "acme/app",
+        &[123],
+    ))
+    .await;
 
     let requests = server
         .received_requests()

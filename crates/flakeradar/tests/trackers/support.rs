@@ -5,11 +5,18 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
-use flakeradar::trackers as github;
-use flakeradar::trackers::{Api, BatchReport};
+use flakeradar::trackers::BatchReport;
+use flakeradar::trackers::credential::{self, TrackerToken};
+use flakeradar::trackers::filing::file_for_clients;
+use flakeradar::trackers::hook::on_report_processed_with;
+use flakeradar::trackers::http::Http;
+use flakeradar::trackers::notes::note_fixed_for_clients;
+use flakeradar::trackers::registry::{self, LoadedTracker};
+use flakeradar::trackers::sync::{close_issues_for_client, sync_closed_issues_for_clients};
+use flakeradar::trackers::{IssueRef, RemovalReport};
 use flakeradar_core::{model::EntityKind, model::ReportStatus};
+use flakeradar_db::clock::SharedClock;
 use flakeradar_db::processing::ProcessOutcome;
 #[expect(
     unused_imports,
@@ -22,8 +29,7 @@ use flakeradar_test_support::{
     TestDb, block_on_db, make_execution, make_job, make_job_execution, make_pipeline, make_project,
     make_run, make_test_case, system_clock,
 };
-use sea_orm::ConnectionTrait as _;
-use sea_orm::{DbBackend, Statement, Value};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, Value};
 use serde_json::Value as Json;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
@@ -55,9 +61,141 @@ pub(crate) fn unstopped() -> CancellationToken {
     CancellationToken::new()
 }
 
-/// A client pointed at the stub server.
-pub(crate) fn api(server: &MockServer) -> Api {
-    Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds")
+/// The base URL of the stub server.
+pub(crate) fn api(server: &MockServer) -> String {
+    server.uri()
+}
+
+/// Points the default Tracker at `base`, stores `settings`' token, and loads the registry.
+pub(crate) async fn trackers_for(
+    db: &impl ConnectionTrait,
+    settings: &Settings,
+    base: &str,
+) -> Vec<LoadedTracker> {
+    let id = flakeradar_test_support::ensure_test_default_tracker(db)
+        .await
+        .expect("the default Tracker exists");
+    let _ = flakeradar_db::trackers::update_tracker(
+        db,
+        id,
+        &flakeradar_db::trackers::TrackerPatch {
+            address: Some(base.trim_end_matches('/').to_owned()),
+            issue_label: Some(settings.github_issue_label.clone()),
+            ..flakeradar_db::trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let token = settings.github_token.expose();
+    if token.is_empty() {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE trackers SET credential_key_id = NULL, credential_nonce = NULL, \
+             credential_ciphertext = NULL WHERE id = $1",
+            [Value::from(id)],
+        ))
+        .await
+        .expect("the credential clears");
+    } else {
+        let key = settings
+            .totp_keys
+            .current
+            .as_ref()
+            .expect("the test settings have an encryption key");
+        let sealed = credential::seal(key, id, &TrackerToken::new(token)).expect("the token seals");
+        flakeradar_db::trackers::replace_tracker_credential(
+            db,
+            id,
+            &sealed,
+            flakeradar_test_support::FIXTURE_INSTANT,
+        )
+        .await
+        .expect("the credential stores");
+    }
+    let http = Http::new().expect("the HTTP client builds");
+    registry::load(db, &settings.totp_keys, &http)
+        .await
+        .expect("the registry loads")
+}
+
+/// Files one batch through the real Tracker registry and shared filing path.
+pub(crate) async fn file_for(
+    db: &DatabaseConnection,
+    kind: EntityKind,
+    ids: &[i32],
+    settings: &Settings,
+    base: &str,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for(db, settings, base).await;
+    file_for_clients(db, kind, ids, settings, &loaded, clock, stop).await
+}
+
+/// Records fixed notes through the real Tracker registry and shared path.
+pub(crate) async fn note_fixed_for(
+    db: &DatabaseConnection,
+    kind: EntityKind,
+    ids: &[i32],
+    settings: &Settings,
+    base: &str,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for(db, settings, base).await;
+    note_fixed_for_clients(db, kind, ids, settings, &loaded, clock, stop).await
+}
+
+/// Syncs closed issues through the real Tracker registry and shared path.
+pub(crate) async fn sync_closed_issues(
+    db: &DatabaseConnection,
+    settings: &Settings,
+    base: &str,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) -> BatchReport {
+    let loaded = trackers_for(db, settings, base).await;
+    sync_closed_issues_for_clients(db, settings, &loaded, clock, stop).await
+}
+
+/// Runs the post-Report hook through the real Tracker registry.
+pub(crate) async fn on_report_processed(
+    db: &DatabaseConnection,
+    outcome: &ProcessOutcome,
+    settings: &Settings,
+    base: &str,
+    clock: &SharedClock,
+    stop: &CancellationToken,
+) {
+    let loaded = trackers_for(db, settings, base).await;
+    on_report_processed_with(db, outcome, settings, &loaded, clock, stop).await;
+}
+
+/// Closes issues after an admin delete through a Tracker loaded from the database.
+pub(crate) async fn close_issues_after_removal(
+    db: &DatabaseConnection,
+    settings: &Settings,
+    base: &str,
+    repo: &str,
+    numbers: &[i32],
+) -> RemovalReport {
+    let loaded = trackers_for(db, settings, base).await;
+    let Some(client) = loaded.iter().find_map(LoadedTracker::ready) else {
+        return RemovalReport::default();
+    };
+    let issues: Vec<IssueRef> = numbers
+        .iter()
+        .map(|number| IssueRef {
+            tracker_id: 0,
+            destination: repo.to_owned(),
+            issue_id: number.to_string(),
+            key: number.to_string(),
+            url: String::new(),
+        })
+        .collect();
+    close_issues_for_client(client, repo, &issues).await
 }
 
 /// The settings a fixed-note test runs with.
@@ -669,7 +807,7 @@ pub(crate) async fn file_batch(
     server: &MockServer,
 ) -> BatchReport {
     let settings = gh_settings(&[]);
-    github::file_for(
+    file_for(
         db.connection(),
         kind,
         ids,
@@ -698,10 +836,10 @@ pub(crate) async fn note_batch(
     kind: EntityKind,
     db: &TestDb,
     ids: &[i32],
-    api: &Api,
+    api: &str,
 ) -> BatchReport {
     let settings = fixed_settings(&[]);
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         kind,
         ids,
@@ -730,7 +868,7 @@ pub(crate) async fn sync_with(
     settings: &Settings,
     server: &MockServer,
 ) -> BatchReport {
-    github::sync_closed_issues(
+    sync_closed_issues(
         db.connection(),
         settings,
         &api(server),

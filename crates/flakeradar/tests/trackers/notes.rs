@@ -7,10 +7,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, TimeZone as _, Utc};
-use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
 use flakeradar::trackers as github;
-use flakeradar::trackers::Api;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::clock::SharedClock;
 use flakeradar_db::issue_links::{self, linked_for_check};
@@ -24,11 +22,11 @@ use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use crate::support::{
-    CREATED, CapturedLog, Loopback, TOKEN, api, clean_streak_of, clear_note, fixed_settings,
+    CREATED, CapturedLog, Loopback, api, clean_streak_of, clear_note, file_for, fixed_settings,
     flaky_job, flaky_test, flaky_test_in, gh_settings, lines_with, link_of, link_table,
-    mount_comment, mount_create, mount_issue, mount_patch, mount_state, note_row, noted,
-    requested_calls, requested_paths, set_clean_streak, stage_mid_request, stamp, stamp_link,
-    stamp_note, sync, sync_with, unstopped,
+    mount_comment, mount_create, mount_issue, mount_patch, mount_state, note_fixed_for, note_row,
+    noted, requested_calls, requested_paths, set_clean_streak, stage_mid_request, stamp,
+    stamp_link, stamp_note, sync, sync_with, unstopped,
 };
 
 /// One Test's stored fixed-note stamp.
@@ -50,7 +48,7 @@ async fn a_fixed_note_is_stamped_with_the_clock_it_was_given() {
         .fixed_offset();
     let clock: SharedClock = Arc::new(FixedClock::new(instant));
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -76,14 +74,13 @@ async fn no_token_is_a_silent_no_op() {
     stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
     set_clean_streak(&db, "test_cases", test, 5).await;
     let server = MockServer::start().await;
-    let api = Api::new(Secret::new(""), &server.uri()).expect("the HTTP client builds");
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
-        &fixed_settings(&[]),
-        &api,
+        &fixed_settings(&[("FLAKERADAR_GITHUB_TOKEN", "")]),
+        &api(&server),
         &system_clock(),
         &unstopped(),
     )
@@ -114,7 +111,7 @@ async fn the_fixed_note_comments_once_with_the_configured_sentence() {
         .await;
 
     let settings = fixed_settings(&[("FLAKERADAR_PUBLIC_URL", "https://flakes.example.com/")]);
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -136,7 +133,7 @@ async fn the_fixed_note_comments_once_with_the_configured_sentence() {
     );
 
     // A second pass finds the stamp and posts nothing more.
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -150,7 +147,7 @@ async fn the_fixed_note_comments_once_with_the_configured_sentence() {
 
     // A failed run reset the Clean streak and the stamp: the fix is noteable again.
     clear_note(&db, EntityKind::Test, test).await;
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -191,7 +188,7 @@ async fn the_fixed_note_names_the_default_branch_when_it_is_known() {
         .mount(&server)
         .await;
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -238,7 +235,7 @@ async fn the_fixed_note_closes_the_issue_only_when_asked() {
         .await;
 
     // CLOSE_FIXED off: a comment alone.
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -256,7 +253,7 @@ async fn the_fixed_note_closes_the_issue_only_when_asked() {
     // On, with the stamp cleared: that comment, then the close PATCH.
     clear_note(&db, EntityKind::Test, test).await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -311,7 +308,7 @@ async fn a_stop_that_fires_during_the_close_ends_the_batch_there() {
         .await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -352,7 +349,7 @@ async fn the_fixed_note_is_disabled_while_the_streak_is_zero() {
         .expect("the streak writes");
     let server = MockServer::start().await;
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -382,7 +379,7 @@ async fn a_job_issue_is_noted_and_closed_with_the_same_wording() {
     mount_patch(&server, "acme/app", 77, ResponseTemplate::new(200)).await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Job,
         &[job],
@@ -438,7 +435,7 @@ async fn a_note_ignores_a_row_with_no_live_note() {
     set_clean_streak(&db, "test_cases", declined, 9).await;
     let server = MockServer::start().await;
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[short, unlinked, declined],
@@ -468,7 +465,7 @@ async fn a_note_ignores_a_row_with_no_live_note() {
     .await;
     set_clean_streak(&db, "test_cases", at_streak, 9).await;
     let off = fixed_settings(&[("FLAKERADAR_GITHUB_FIXED_STREAK", "0")]);
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[at_streak],
@@ -505,7 +502,7 @@ async fn a_note_skips_a_job_of_another_provider() {
     set_clean_streak(&db, "jobs", job.id, 3).await;
     let server = MockServer::start().await;
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Job,
         &[job.id],
@@ -542,7 +539,7 @@ async fn a_note_close_that_fails_keeps_the_stamp() {
     .await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -570,7 +567,7 @@ async fn a_note_close_that_fails_keeps_the_stamp() {
         "a 500 on one close is neither a stop nor a skipped Repo"
     );
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -630,7 +627,7 @@ async fn stopping_waits_for_the_close_and_reads_its_answer() {
         let api = api(&server);
         let ids = vec![test];
         tokio::spawn(async move {
-            github::note_fixed_for(
+            note_fixed_for(
                 &connection,
                 EntityKind::Test,
                 &ids,
@@ -679,7 +676,7 @@ async fn a_stop_that_already_fired_ends_the_batch_before_its_first_row() {
     stop.cancel();
 
     let (report, logged) = CapturedLog::during_call(Box::pin(async {
-        github::note_fixed_for(
+        note_fixed_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -735,7 +732,7 @@ async fn a_stop_that_lands_with_the_comment_ends_after_the_stamp() {
         .await;
 
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -784,7 +781,7 @@ async fn a_repo_denied_close_still_reads_a_stop_that_landed_during_it() {
         .await;
 
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -838,7 +835,7 @@ async fn a_note_rate_limit_stops_the_batch() {
             .mount(&server)
             .await;
 
-        github::note_fixed_for(
+        note_fixed_for(
             db.connection(),
             EntityKind::Test,
             &[first, second],
@@ -877,7 +874,7 @@ async fn a_note_rate_limit_stops_the_batch() {
     )
     .await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[first, second],
@@ -928,7 +925,7 @@ async fn a_note_permission_403_skips_only_that_repo() {
     mount_comment(&server, "acme/b", 72, ResponseTemplate::new(201)).await;
     mount_comment(&server, "acme/a", 73, ResponseTemplate::new(201)).await;
 
-    github::note_fixed_for(
+    note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[a1, other, a2],
@@ -969,7 +966,7 @@ async fn a_note_permission_403_skips_only_that_repo() {
     .await;
     mount_patch(&server, "acme/b", 72, ResponseTemplate::new(200)).await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[a, b],
@@ -1004,9 +1001,9 @@ async fn a_note_network_error_ends_the_batch() {
     stamp_link(&db, EntityKind::Test, test, stamp().number(77).checked()).await;
     set_clean_streak(&db, "test_cases", test, 3).await;
     // Nothing listens on this port.
-    let api = Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds");
+    let api = "http://127.0.0.1:1".to_owned();
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1038,12 +1035,12 @@ async fn a_transport_error_on_a_fixed_note_close_ends_the_batch() {
     let loopback = Loopback::answering(CREATED.to_owned()).await;
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[first, second],
         &settings,
-        &Api::new(Secret::new(TOKEN), &loopback.base).expect("the HTTP client builds"),
+        &loopback.base,
         &system_clock(),
         &unstopped(),
     )
@@ -1077,15 +1074,14 @@ async fn a_fixed_note_close_whose_connection_dies_keeps_the_stamp() {
     set_clean_streak(&db, "test_cases", test, 3).await;
     // The comment lands, then the close's connection is dropped before it answers.
     let loopback = Loopback::answering(CREATED.to_owned()).await;
-    let api = Api::new(Secret::new(TOKEN), &loopback.base).expect("the HTTP client builds");
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_CLOSE_FIXED", "true")]);
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[test],
         &settings,
-        &api,
+        &loopback.base,
         &system_clock(),
         &unstopped(),
     )
@@ -1122,7 +1118,7 @@ async fn an_unusable_note_comment_status_leaves_the_row_unstamped() {
         .mount(&server)
         .await;
 
-    let report = github::note_fixed_for(
+    let report = note_fixed_for(
         db.connection(),
         EntityKind::Test,
         &[bad, other],
@@ -1150,7 +1146,7 @@ async fn an_unusable_note_comment_status_leaves_the_row_unstamped() {
 }
 
 /// The fixed-note entry point of one entity.
-async fn note_entity(db: &TestDb, kind: EntityKind, ids: &[i32], settings: &Settings, api: &Api) {
+async fn note_entity(db: &TestDb, kind: EntityKind, ids: &[i32], settings: &Settings, api: &str) {
     note_entity_value(db, kind, ids, settings, api).await;
 }
 
@@ -1160,11 +1156,11 @@ async fn note_entity_value(
     kind: EntityKind,
     ids: &[i32],
     settings: &Settings,
-    api: &Api,
+    api: &str,
 ) -> github::BatchReport {
     match kind {
         EntityKind::Test => {
-            github::note_fixed_for(
+            note_fixed_for(
                 db.connection(),
                 EntityKind::Test,
                 ids,
@@ -1176,7 +1172,7 @@ async fn note_entity_value(
             .await
         }
         EntityKind::Job => {
-            github::note_fixed_for(
+            note_fixed_for(
                 db.connection(),
                 EntityKind::Job,
                 ids,
@@ -1665,7 +1661,7 @@ async fn an_unlink_rearms_a_declined_link_and_the_filer_files_it_again() {
         ResponseTemplate::new(201).set_body_json(json!({"number": 77})),
     )
     .await;
-    github::file_for(
+    file_for(
         db.connection(),
         EntityKind::Test,
         &[test],

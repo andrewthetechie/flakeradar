@@ -5,10 +5,8 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, TimeDelta};
-use flakeradar::settings::Secret;
 use flakeradar::settings::Settings;
 use flakeradar::trackers as github;
-use flakeradar::trackers::Api;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::clock::SharedClock;
 use flakeradar_test_support::{
@@ -24,7 +22,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
     CapturedLog, TOKEN, api, explain_job_execution, fail_link_stores, file_batch,
-    file_batch_logged, fixed_settings, flaky_job, flaky_job_in, flaky_row, flaky_test,
+    file_batch_logged, file_for, fixed_settings, flaky_job, flaky_job_in, flaky_row, flaky_test,
     flaky_test_in, gh_settings, lines_with, link_of, link_table, mount_comment, mount_create,
     mount_patch, note_batch, requested_calls, requested_paths, stamp, stamp_link, unstopped,
 };
@@ -35,14 +33,13 @@ async fn no_token_is_a_silent_no_op() {
     let test = flaky_test(&db).await;
     let server = MockServer::start().await;
     let settings = Settings::from_map(&std::collections::BTreeMap::new()).expect("the defaults");
-    let api = Api::new(Secret::new(""), &server.uri()).expect("the HTTP client builds");
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
         &settings,
-        &api,
+        &api(&server),
         &system_clock(),
         &unstopped(),
     )
@@ -71,7 +68,7 @@ async fn a_flaky_test_is_filed_in_its_own_repo_with_its_evidence() {
     .await;
     let settings = gh_settings(&[]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -184,7 +181,7 @@ async fn a_recently_closed_issue_is_reopened_not_refiled(kind: EntityKind) {
     .await;
     mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         kind,
         &[id],
@@ -266,7 +263,7 @@ async fn a_stale_or_disabled_reopen_refiles(kind: EntityKind, days: i64, setting
     )
     .await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         kind,
         &[id],
@@ -346,7 +343,7 @@ async fn an_oversized_reopen_window_reopens_instead_of_panicking(kind: EntityKin
     .await;
     mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         kind,
         &[id],
@@ -402,7 +399,7 @@ async fn a_gone_issue_refiles_after_the_reopen_fails(kind: EntityKind, status: u
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -471,7 +468,7 @@ async fn a_rate_limited_reopen_stops_the_batch(kind: EntityKind) {
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -539,7 +536,7 @@ async fn a_denied_reopen_skips_that_repo(kind: EntityKind) {
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -610,7 +607,7 @@ async fn a_reopen_that_fails_for_another_reason_costs_the_row_nothing(kind: Enti
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -668,7 +665,7 @@ async fn a_failed_reopen_comment_leaves_the_reopen_standing(kind: EntityKind) {
     .await;
     mount_comment(&server, "acme/app", 12, ResponseTemplate::new(500)).await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -732,7 +729,7 @@ async fn a_row_deleted_while_reopening_leaves_the_issue_open(kind: EntityKind) {
     // makes the link store affect no row, which is what a vanished row behaves as.
     vanish_on_update(&db, link_table(kind), id).await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -794,7 +791,7 @@ async fn a_reopen_store_failure_stops_the_batch(kind: EntityKind) {
     mount_comment(&server, "acme/app", 12, ResponseTemplate::new(201)).await;
     fail_link_stores(&db, link_table(kind)).await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         kind,
         &[id],
@@ -871,7 +868,7 @@ async fn a_last_closed_read_that_fails_files_fresh_and_the_store_stops_the_batch
     )
     .await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         EntityKind::Test,
         &[id],
@@ -908,9 +905,9 @@ async fn a_last_closed_read_that_fails_files_fresh_and_the_store_stops_the_batch
 async fn a_network_error_at_the_reopen_stops_the_batch_and_stores_nothing() {
     let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
     // Nothing listens on this port.
-    let api = Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds");
+    let api = "http://127.0.0.1:1".to_owned();
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         EntityKind::Test,
         &[id],
@@ -950,7 +947,7 @@ async fn a_test_below_the_score_gate_is_not_filed() {
     .await;
     let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.9")]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -983,7 +980,7 @@ async fn the_proven_flake_gate_and_the_failure_gate_each_withhold_a_filing() {
 
     let flakes = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "3")]);
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -998,7 +995,7 @@ async fn the_proven_flake_gate_and_the_failure_gate_each_withhold_a_filing() {
     );
     let failures = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2")]);
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -1014,7 +1011,7 @@ async fn the_proven_flake_gate_and_the_failure_gate_each_withhold_a_filing() {
     // One failure in the window meets a gate of one.
     let one = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "1")]);
     assert_eq!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -1044,7 +1041,7 @@ async fn a_link_a_human_made_is_never_refiled() {
     let server = MockServer::start().await;
     let settings = gh_settings(&[]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1095,7 +1092,7 @@ async fn an_acknowledged_row_is_never_filed() {
         (EntityKind::Test, vec![test], "test_cases", test),
         (EntityKind::Job, vec![job], "jobs", job),
     ] {
-        let filed = github::file_for(
+        let filed = file_for(
             db.connection(),
             kind,
             &ids,
@@ -1141,7 +1138,7 @@ async fn a_lapsed_acknowledgement_files_again() {
     let settings = gh_settings(&[]);
     let clock: SharedClock = Arc::new(FixedClock::new(FIXTURE_INSTANT.fixed_offset()));
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1180,7 +1177,7 @@ async fn a_row_at_the_fixed_note_streak_has_no_live_flake_to_file() {
     .await;
     let settings = fixed_settings(&[]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[at_streak, below],
@@ -1233,7 +1230,7 @@ async fn a_rate_limit_stops_the_batch_without_storing_anything() {
     )
     .await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[first, second.id],
@@ -1280,7 +1277,7 @@ async fn a_permission_403_skips_that_repo_and_files_the_other_one() {
         .mount(&server)
         .await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[denied, allowed.id],
@@ -1324,7 +1321,7 @@ async fn a_bad_credentials_401_skips_that_repo_and_files_the_other_one() {
         .mount(&server)
         .await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[first, second, allowed],
@@ -1347,7 +1344,7 @@ async fn issues_disabled_skips_the_rest_of_that_repo() {
     mount_create(&server, ResponseTemplate::new(410)).await;
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -1375,7 +1372,7 @@ async fn a_201_without_a_number_stores_no_link() {
     .await;
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -1416,7 +1413,7 @@ async fn a_row_deleted_while_filing_closes_the_issue_it_just_created() {
     // trigger that suppresses the update is how the loser's statement behaves.
     vanish_on_update(&db, "test_cases", test).await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1453,7 +1450,7 @@ async fn a_store_failure_leaves_the_issue_open_and_stops_the_batch() {
     // a savepoint cannot save a statement the server refuses.
     fail_link_stores(&db, "test_cases").await;
 
-    let (filed, logged) = CapturedLog::during_call(github::file_for(
+    let (filed, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         EntityKind::Test,
         &[first, second],
@@ -1487,9 +1484,9 @@ async fn a_network_error_stops_the_batch_and_stores_nothing() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test(&db).await;
     // Nothing listens on this port.
-    let api = Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds");
+    let api = "http://127.0.0.1:1".to_owned();
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1520,7 +1517,7 @@ async fn the_configured_label_is_used() {
     .await;
     let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_LABEL", "flaky-test")]);
 
-    github::file_for(
+    file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1546,7 +1543,7 @@ async fn a_flaky_job_is_filed_with_its_pipeline_and_unexplained_failures() {
     )
     .await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Job,
         &[job],
@@ -1592,7 +1589,7 @@ async fn a_job_of_another_provider_is_never_filed() {
     let server = MockServer::start().await;
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[job.id],
@@ -1625,12 +1622,12 @@ async fn unreadable_candidate_scenario(kind: EntityKind) {
         .execute_unprepared("DROP TABLE test_cases, jobs CASCADE")
         .await
         .expect("the tables are dropped");
-    let api = Api::new(Secret::new(TOKEN), "http://127.0.0.1:1").expect("the HTTP client builds");
+    let api = "http://127.0.0.1:1".to_owned();
 
     let settings = gh_settings(&[]);
     let fired = match kind {
         EntityKind::Test => {
-            github::file_for(
+            file_for(
                 db.connection(),
                 EntityKind::Test,
                 &[row],
@@ -1642,7 +1639,7 @@ async fn unreadable_candidate_scenario(kind: EntityKind) {
             .await
         }
         EntityKind::Job => {
-            github::file_for(
+            file_for(
                 db.connection(),
                 EntityKind::Job,
                 &[row],
@@ -1689,7 +1686,7 @@ async fn a_test_whose_executions_cannot_be_read_is_still_filed_without_them() {
     )
     .await;
 
-    let fired = github::file_for(
+    let fired = file_for(
         db.connection(),
         EntityKind::Test,
         &[test],
@@ -1707,11 +1704,11 @@ async fn a_test_whose_executions_cannot_be_read_is_still_filed_without_them() {
 #[tokio::test]
 async fn the_filing_gate_reads_the_configured_minimums() {
     let settings = fixed_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_SCORE", "0.75")]);
-    let gate = github::filing_gate(&settings);
+    let gate = flakeradar::trackers::filing::filing_gate(&settings);
     assert!((gate.min_score - 0.75).abs() < f64::EPSILON);
     assert_eq!(gate.fixed_streak, Some(3));
 
-    let off = github::filing_gate(&gh_settings(&[]));
+    let off = flakeradar::trackers::filing::filing_gate(&gh_settings(&[]));
     assert_eq!(off.fixed_streak, None, "0 disables the fixed-note signal");
 }
 
@@ -1750,7 +1747,7 @@ async fn a_linked_row_and_a_calm_row_are_both_left_alone() {
         .expect("the score writes");
     let server = MockServer::start().await;
 
-    let filed_ids = github::file_for(
+    let filed_ids = file_for(
         db.connection(),
         EntityKind::Test,
         &[filed, calm],
@@ -1784,7 +1781,7 @@ async fn a_kept_not_planned_link_is_never_refiled() {
     let server = MockServer::start().await;
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[wont_fix],
@@ -2048,7 +2045,7 @@ async fn an_unusable_status_costs_one_issue_and_the_batch_goes_on() {
         .mount(&server)
         .await;
 
-    let (report, logged) = CapturedLog::during_call(github::file_for(
+    let (report, logged) = CapturedLog::during_call(file_for(
         db.connection(),
         EntityKind::Test,
         &[a1, a2],
@@ -2111,7 +2108,7 @@ async fn a_malformed_201_body_keeps_the_batch_and_stores_nothing() {
             .mount(&server)
             .await;
 
-        let (report, logged) = CapturedLog::during_call(github::file_for(
+        let (report, logged) = CapturedLog::during_call(file_for(
             db.connection(),
             EntityKind::Test,
             &[a, b],
@@ -2171,7 +2168,7 @@ async fn two_proven_flakes_meet_the_proven_flake_gate() {
     let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_PROVEN_FLAKES", "2")]);
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[under],
@@ -2195,7 +2192,7 @@ async fn two_proven_flakes_meet_the_proven_flake_gate() {
         .await
         .expect("the count writes");
     assert_eq!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[over],
@@ -2225,7 +2222,7 @@ async fn a_second_failure_meets_the_min_failures_gate() {
     let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2")]);
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -2262,7 +2259,7 @@ async fn a_second_failure_meets_the_min_failures_gate() {
         .await;
 
     assert_eq!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Test,
             &[test],
@@ -2326,7 +2323,7 @@ async fn only_the_newest_window_counts_a_failure() {
         ("FLAKERADAR_SCORE_WINDOW", "3"),
     ]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[old.id, new.id],
@@ -2408,7 +2405,7 @@ async fn the_failure_gate_counts_the_overall_window_only() {
         ("FLAKERADAR_SCORE_WINDOW", "5"),
     ]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[test.id],
@@ -2445,7 +2442,7 @@ async fn a_job_history_that_cannot_be_read_is_logged_and_the_issue_still_files()
         .expect("the Job executions table is dropped");
 
     let logged = CapturedLog::during(async {
-        let filed = github::file_for(
+        let filed = file_for(
             db.connection(),
             EntityKind::Job,
             &[job],
@@ -2486,7 +2483,7 @@ async fn a_huge_id_list_stays_under_the_bind_limit() {
     let mut ids = vec![test];
     ids.extend(10_000_000..10_040_000);
 
-    github::file_for(
+    file_for(
         db.connection(),
         EntityKind::Test,
         &ids,
@@ -2560,7 +2557,7 @@ async fn a_row_deleted_while_filing_leaves_the_rest_of_the_batch_filed() {
         .mount(&server)
         .await;
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Test,
         &[a, b],
@@ -2609,7 +2606,7 @@ async fn the_job_row_deleted_while_filing_closes_the_new_issue() {
         .mount(&server)
         .await;
 
-    github::file_for(
+    file_for(
         db.connection(),
         EntityKind::Job,
         &[job],
@@ -2644,7 +2641,7 @@ async fn a_job_that_was_reported_is_not_filed_twice() {
     .await;
 
     assert_eq!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[job],
@@ -2659,7 +2656,7 @@ async fn a_job_that_was_reported_is_not_filed_twice() {
         1
     );
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[job],
@@ -2681,15 +2678,14 @@ async fn a_job_filing_without_a_token_is_silent() {
     let job = flaky_job_in(&db, "acme/app", ".github/workflows/ci.yml", "unit").await;
     let server = MockServer::start().await;
     let settings = Settings::from_map(&std::collections::BTreeMap::new()).expect("the defaults");
-    let api = Api::new(Secret::new(""), &server.uri()).expect("the HTTP client builds");
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[job],
             &settings,
-            &api,
+            &api(&server),
             &system_clock(),
             &unstopped()
         )
@@ -2732,7 +2728,7 @@ async fn only_unexplained_job_failures_meet_the_min_failures_gate() {
     let settings = gh_settings(&[("FLAKERADAR_GITHUB_ISSUE_MIN_FAILURES", "2")]);
 
     assert!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[all_explained],
@@ -2763,7 +2759,7 @@ async fn only_unexplained_job_failures_meet_the_min_failures_gate() {
     explain_job_execution(&db, "mix-1").await;
 
     assert_eq!(
-        github::file_for(
+        file_for(
             db.connection(),
             EntityKind::Job,
             &[mixed],
@@ -2830,7 +2826,7 @@ async fn the_job_failure_gate_counts_the_overall_window_only() {
         ("FLAKERADAR_SCORE_WINDOW", "5"),
     ]);
 
-    let filed = github::file_for(
+    let filed = file_for(
         db.connection(),
         EntityKind::Job,
         &[job.id],

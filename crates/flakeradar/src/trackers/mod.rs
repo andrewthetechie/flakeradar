@@ -3,7 +3,6 @@
 // Rust guideline compliant 2026-07-21
 
 pub mod bodies;
-pub mod compat;
 pub mod credential;
 pub mod filing;
 pub mod github;
@@ -18,10 +17,6 @@ pub mod text;
 pub use bodies::{
     BODY_EXECUTIONS, BODY_RUNNERS, SAMPLE_FAILURE_MAX, fixed_comment, job_issue_body, run_hint,
     test_issue_body,
-};
-pub use compat::{
-    close_issues_after_removal, file_for, filing_gate, note_fixed_for, on_report_processed,
-    sync_closed_issues,
 };
 pub use filing::REOPEN_COMMENT;
 pub use github::{
