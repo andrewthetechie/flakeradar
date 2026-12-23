@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use flakeradar::settings::Secret;
@@ -10,11 +10,14 @@ use flakeradar::trackers::http::Http;
 use flakeradar::trackers::plugin::PluginApi;
 use flakeradar::trackers::registry::{self, LoadedTracker};
 use flakeradar::trackers::{CloseReason, CreateIssue, IssueOutcome, IssueRef, Tracker};
+use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::tracker_write_keys::IdempotencyKey;
 use flakeradar_db::trackers::TrackerRow;
 use flakeradar_test_support::{TEST_KEY, TestDb, make_tracker, settings};
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::{Value as Json, json};
+use tokio::io::AsyncWriteExt as _;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -817,4 +820,775 @@ async fn plugin_api_rejects_find_without_exactly_one_selector() {
             .expect_err("one selector is required");
         assert_eq!(error.detail, "find needs exactly one of key or url");
     }
+}
+
+/// Records one request the raw plugin received.
+#[derive(Clone)]
+struct SeenRequest {
+    path: String,
+    key: Option<String>,
+    body: Json,
+}
+
+struct RawState {
+    next_id: i32,
+    creates: HashMap<String, Json>,
+    create_count: usize,
+    comments: HashMap<String, ()>,
+    requests: Vec<SeenRequest>,
+    drop_create: bool,
+    drop_comment: bool,
+}
+
+impl RawState {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            creates: HashMap::new(),
+            create_count: 0,
+            comments: HashMap::new(),
+            requests: Vec::new(),
+            drop_create: false,
+            drop_comment: false,
+        }
+    }
+}
+
+/// A small stateful plugin over a loopback socket that can drop an answer after
+/// storing its accepted write.
+struct RawPlugin {
+    base: String,
+    state: Arc<Mutex<RawState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RawPlugin {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the raw plugin binds");
+        let address = listener.local_addr().expect("the raw plugin address");
+        let state = Arc::new(Mutex::new(RawState::new()));
+        let served = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let state = Arc::clone(&served);
+                tokio::spawn(async move {
+                    handle_raw_request(&mut socket, &state).await;
+                });
+            }
+        });
+        Self {
+            base: format!("http://{address}"),
+            state,
+            task,
+        }
+    }
+
+    fn set_drop_create(&self) {
+        self.state.lock().expect("raw state").drop_create = true;
+    }
+
+    fn set_drop_comment(&self) {
+        self.state.lock().expect("raw state").drop_comment = true;
+    }
+
+    fn requests_to(&self, path: &str) -> Vec<SeenRequest> {
+        self.state
+            .lock()
+            .expect("raw state")
+            .requests
+            .iter()
+            .filter(|request| request.path == path)
+            .cloned()
+            .collect()
+    }
+
+    fn create_count(&self) -> usize {
+        self.state.lock().expect("raw state").create_count
+    }
+
+    fn comment_count(&self) -> usize {
+        self.state.lock().expect("raw state").comments.len()
+    }
+}
+
+impl Drop for RawPlugin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_raw_request(
+    socket: &mut tokio::net::TcpStream,
+) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = socket.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+            let mut lines = head.split("\r\n");
+            let mut first = lines.next()?.split_whitespace();
+            let method = first.next()?.to_owned();
+            let path = first.next()?.to_owned();
+            let mut headers = HashMap::new();
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+                }
+            }
+            let length = headers
+                .get("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+            while buffer.len() < body_start + length {
+                let read = socket.read(&mut chunk).await.ok()?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body = buffer
+                .get(body_start..(body_start + length).min(buffer.len()))
+                .unwrap_or_default()
+                .to_vec();
+            return Some((method, path, headers, body));
+        }
+    }
+}
+
+async fn respond_raw(
+    socket: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: Option<&str>,
+    body: &str,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let content_type =
+        content_type.map_or_else(String::new, |value| format!("Content-Type: {value}\r\n"));
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(head.as_bytes()).await;
+    let _ = socket.write_all(body.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+async fn handle_raw_request(socket: &mut tokio::net::TcpStream, state: &Arc<Mutex<RawState>>) {
+    let Some((method, path, headers, body)) = read_raw_request(socket).await else {
+        return;
+    };
+    let key = headers.get("idempotency-key").cloned();
+    let parsed: Json = serde_json::from_slice(&body).unwrap_or(Json::Null);
+    state.lock().expect("raw state").requests.push(SeenRequest {
+        path: path.clone(),
+        key: key.clone(),
+        body: parsed,
+    });
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/v1/describe") => {
+            respond_raw(
+                socket,
+                200,
+                "OK",
+                Some("application/json"),
+                &describe_body(10, 1000).to_string(),
+            )
+            .await;
+        }
+        ("POST", "/v1/issues") => {
+            let Some(key) = key else {
+                respond_raw(
+                    socket,
+                    400,
+                    "Bad Request",
+                    Some("application/problem+json"),
+                    &json!({
+                        "type": "about:blank",
+                        "title": "Bad Request",
+                        "status": 400,
+                        "detail": "missing key"
+                    })
+                    .to_string(),
+                )
+                .await;
+                return;
+            };
+            let (issue, drop_it) = {
+                let mut guard = state.lock().expect("raw state");
+                let issue = match guard.creates.get(&key).cloned() {
+                    Some(issue) => issue,
+                    None => {
+                        let id = guard.next_id;
+                        guard.next_id += 1;
+                        guard.create_count += 1;
+                        let issue = issue_json(
+                            &id.to_string(),
+                            &format!("QA-{id}"),
+                            &format!("https://jira.example/browse/QA-{id}"),
+                            "open",
+                            "none",
+                        );
+                        guard.creates.insert(key, issue.clone());
+                        issue
+                    }
+                };
+                let drop_it = guard.drop_create;
+                guard.drop_create = false;
+                (issue, drop_it)
+            };
+            if drop_it {
+                let _ = socket.shutdown().await;
+                return;
+            }
+            respond_raw(
+                socket,
+                201,
+                "Created",
+                Some("application/json"),
+                &issue.to_string(),
+            )
+            .await;
+        }
+        ("POST", "/v1/issues/comment") => {
+            let Some(key) = key else {
+                respond_raw(
+                    socket,
+                    400,
+                    "Bad Request",
+                    Some("application/problem+json"),
+                    &json!({
+                        "type": "about:blank",
+                        "title": "Bad Request",
+                        "status": 400,
+                        "detail": "missing key"
+                    })
+                    .to_string(),
+                )
+                .await;
+                return;
+            };
+            let drop_it = {
+                let mut guard = state.lock().expect("raw state");
+                let first = !guard.comments.contains_key(&key);
+                if first {
+                    guard.comments.insert(key, ());
+                }
+                let drop_it = first && guard.drop_comment;
+                guard.drop_comment = false;
+                drop_it
+            };
+            if drop_it {
+                let _ = socket.shutdown().await;
+                return;
+            }
+            respond_raw(socket, 204, "No Content", None, "").await;
+        }
+        ("POST", "/v1/issues/close") => {
+            respond_raw(socket, 204, "No Content", None, "").await;
+        }
+        ("POST", "/v1/issues/reopen") => {
+            respond_raw(socket, 204, "No Content", None, "").await;
+        }
+        _ => {
+            respond_raw(
+                socket,
+                404,
+                "Not Found",
+                Some("application/problem+json"),
+                &json!({
+                    "type": "about:blank",
+                    "title": "Not Found",
+                    "status": 404,
+                    "detail": "unknown operation"
+                })
+                .to_string(),
+            )
+            .await;
+        }
+    }
+}
+
+fn fixture_clock() -> flakeradar_db::clock::SharedClock {
+    Arc::new(flakeradar_test_support::FixedClock::new(
+        flakeradar_test_support::FIXTURE_INSTANT.fixed_offset(),
+    ))
+}
+
+async fn loaded_plugins(db: &TestDb) -> Vec<LoadedTracker> {
+    registry::load(db.connection(), &keys(), &Http::new().expect("http"))
+        .await
+        .expect("the registry loads")
+}
+
+async fn plugin_tracker_id(db: &TestDb, address: &str, name: &str) -> i32 {
+    use flakeradar::trackers::credential::{self, TrackerToken};
+
+    let id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = flakeradar_db::trackers::update_tracker(
+        db.connection(),
+        id,
+        &flakeradar_db::trackers::TrackerPatch {
+            name: Some(name.to_owned()),
+            kind: Some(TrackerKind::Plugin),
+            address: Some(address.trim_end_matches('/').to_owned()),
+            default_destination: Some(Some("QA".to_owned())),
+            ..flakeradar_db::trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let key = flakeradar::totp_key::TotpKey::from_base64(TEST_KEY).expect("the test key");
+    let sealed = credential::seal(&key, id, &TrackerToken::new(TOKEN)).expect("the token seals");
+    let _ = flakeradar_db::trackers::replace_tracker_credential(
+        db.connection(),
+        id,
+        &sealed,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the credential stores");
+    id
+}
+
+async fn write_key_rows(db: &TestDb, tracker_id: i32) -> Vec<String> {
+    db.connection()
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT idempotency_key FROM tracker_write_keys WHERE tracker_id = $1 \
+             ORDER BY id",
+            [sea_orm::Value::from(tracker_id)],
+        ))
+        .await
+        .expect("the key rows read")
+        .into_iter()
+        .map(|row| {
+            row.try_get::<String>("", "idempotency_key")
+                .expect("a key row")
+        })
+        .collect()
+}
+
+async fn stored_link(db: &TestDb, test: i32) -> Option<flakeradar_db::issue_links::StoredLink> {
+    flakeradar_db::issue_links::link_of(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+    )
+    .await
+    .expect("the link reads")
+}
+
+#[tokio::test]
+async fn a_lost_create_answer_reuses_its_key_after_a_restart_and_stores_one_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let plugin = RawPlugin::start().await;
+    let tracker_id = plugin_tracker_id(&db, &plugin.base, "LostCreate").await;
+    plugin.set_drop_create();
+    let settings = crate::support::gh_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let first = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert!(first.linked.is_empty());
+    assert!(stored_link(&db, test).await.is_none());
+    let keys_after_loss = write_key_rows(&db, tracker_id).await;
+    assert_eq!(keys_after_loss.len(), 1);
+    assert_eq!(plugin.create_count(), 1);
+    assert_eq!(plugin.requests_to("/v1/issues").len(), 1);
+
+    let restarted = loaded_plugins(&db).await;
+    let second = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &restarted,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(second.linked.into_iter().collect::<Vec<_>>(), vec![test]);
+    let link = stored_link(&db, test).await.expect("the link stores");
+    assert_eq!(link.issue_id, "1");
+    assert_eq!(link.key, "QA-1");
+    assert_eq!(link.destination, "QA");
+    assert_eq!(link.state, IssueState::Open);
+    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(plugin.create_count(), 1, "the plugin created one issue");
+    let sent = plugin.requests_to("/v1/issues");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].key.as_deref(), Some(keys_after_loss[0].as_str()));
+    assert_eq!(sent[1].key, sent[0].key, "the restart reused its key");
+    assert_eq!(sent[1].body["destination"], json!("QA"));
+}
+
+#[tokio::test]
+async fn create_refusals_keep_or_clear_their_key_across_retries() {
+    use flakeradar::trackers::Verdict;
+
+    struct KeyedQueue {
+        keys: Arc<Mutex<Vec<String>>>,
+        responses: Mutex<VecDeque<ResponseTemplate>>,
+    }
+
+    impl Respond for KeyedQueue {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let key = request
+                .headers
+                .get("idempotency-key")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            self.keys.lock().expect("keys").push(key);
+            self.responses
+                .lock()
+                .expect("responses")
+                .pop_front()
+                .expect("a queued response")
+        }
+    }
+
+    for (index, (status, keeps)) in [
+        (401, true),
+        (403, true),
+        (409, true),
+        (429, true),
+        (500, true),
+        (422, false),
+        (404, false),
+        (410, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = TestDb::new().await.expect("a test database");
+        let test = crate::support::flaky_test(&db).await;
+        let server = MockServer::start().await;
+        mount_describe(&server, 10, 1000).await;
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let responses = VecDeque::from([
+            ResponseTemplate::new(status).set_body_json(json!({
+                "type": "about:blank",
+                "title": "Refused",
+                "status": status,
+                "detail": "no"
+            })),
+            ResponseTemplate::new(201).set_body_json(issue_json(
+                "7",
+                "QA-7",
+                "https://jira.example/browse/QA-7",
+                "open",
+                "none",
+            )),
+        ]);
+        Mock::given(method("POST"))
+            .and(path("/v1/issues"))
+            .respond_with(KeyedQueue {
+                keys: Arc::clone(&keys),
+                responses: Mutex::new(responses),
+            })
+            .mount(&server)
+            .await;
+        let tracker_id = plugin_tracker_id(&db, &server.uri(), &format!("Keep{index}")).await;
+        let settings = crate::support::gh_settings(&[]);
+        let clock = fixture_clock();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let loaded = loaded_plugins(&db).await;
+        let first = flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &settings,
+            &loaded,
+            &clock,
+            &stop,
+        )
+        .await;
+        assert!(first.linked.is_empty(), "{status}");
+        let first_sent = keys
+            .lock()
+            .expect("keys")
+            .last()
+            .cloned()
+            .expect("a key was sent");
+        let rows = write_key_rows(&db, tracker_id).await;
+        if keeps {
+            assert_eq!(rows, vec![first_sent.clone()], "{status}");
+        } else {
+            assert!(rows.is_empty(), "{status}");
+        }
+        let verdict = match status {
+            401 => Verdict::Unauthorized,
+            403 => Verdict::RepoDenied,
+            404 => Verdict::NotFound,
+            410 => Verdict::Gone,
+            429 => Verdict::RateLimited,
+            _ => Verdict::Other,
+        };
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert!(tracker.last_error.is_some(), "{status}: {verdict:?}");
+
+        let restarted = loaded_plugins(&db).await;
+        let second = flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &settings,
+            &restarted,
+            &clock,
+            &stop,
+        )
+        .await;
+        assert_eq!(
+            second.linked.into_iter().collect::<Vec<_>>(),
+            vec![test],
+            "{status}"
+        );
+        let sent = keys.lock().expect("keys").clone();
+        assert_eq!(sent.len(), 2, "{status}");
+        if keeps {
+            assert_eq!(sent[1], first_sent, "{status}: the same key retries");
+        } else {
+            assert_ne!(sent[1], first_sent, "{status}: a fresh key is sent");
+        }
+        assert!(write_key_rows(&db, tracker_id).await.is_empty(), "{status}");
+        let link = stored_link(&db, test).await.expect("the link stores");
+        assert_eq!(link.issue_id, "7", "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_store_failure_keeps_the_key_and_a_retry_returns_the_same_issue() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let plugin = RawPlugin::start().await;
+    let tracker_id = plugin_tracker_id(&db, &plugin.base, "StoreFailure").await;
+    crate::support::fail_link_stores(&db, "issue_links").await;
+    let settings = crate::support::gh_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let first = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(
+        first.stopped,
+        Some(flakeradar::trackers::BatchStop::StoreFailed)
+    );
+    let keys = write_key_rows(&db, tracker_id).await;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(plugin.create_count(), 1);
+    assert!(stored_link(&db, test).await.is_none());
+    db.connection()
+        .execute_unprepared("DROP TRIGGER fail_link ON issue_links; DROP FUNCTION fail_link()")
+        .await
+        .expect("the failing trigger drops");
+
+    let restarted = loaded_plugins(&db).await;
+    let second = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &restarted,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(second.linked.into_iter().collect::<Vec<_>>(), vec![test]);
+    let sent = plugin.requests_to("/v1/issues");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].key, sent[1].key);
+    assert_eq!(sent[0].key.as_deref(), Some(keys[0].as_str()));
+    assert_eq!(plugin.create_count(), 1);
+    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(
+        stored_link(&db, test).await.expect("the link stores").key,
+        "QA-1"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_fixed_note_answer_reuses_its_key_and_stamps_once() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let plugin = RawPlugin::start().await;
+    let tracker_id = plugin_tracker_id(&db, &plugin.base, "FixedNote").await;
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(tracker_id),
+            destination: Some("QA".to_owned()),
+            issue_id: "12".to_owned(),
+            key: "QA-12".to_owned(),
+            url: "https://jira.example/browse/QA-12".to_owned(),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the link stores");
+    crate::support::set_clean_streak(&db, "test_cases", test, 5).await;
+    plugin.set_drop_comment();
+    let settings = crate::support::fixed_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let (first, logged) = flakeradar_test_support::CapturedLog::during_call(async {
+        flakeradar::trackers::notes::note_fixed_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &settings,
+            &loaded,
+            &clock,
+            &stop,
+        )
+        .await
+    })
+    .await;
+    assert_eq!(
+        first.stopped,
+        Some(flakeradar::trackers::BatchStop::Unreachable)
+    );
+    let keys = write_key_rows(&db, tracker_id).await;
+    assert_eq!(keys.len(), 1);
+    assert!(
+        !logged.contains(&keys[0]),
+        "the key never reaches a log line"
+    );
+    assert_eq!(plugin.comment_count(), 1);
+    assert!(!crate::support::noted(&db, "test_cases", test).await);
+
+    let restarted = loaded_plugins(&db).await;
+    let second = flakeradar::trackers::notes::note_fixed_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &restarted,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(second.stopped, None);
+    assert!(crate::support::noted(&db, "test_cases", test).await);
+    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    assert_eq!(plugin.comment_count(), 1, "the comment posted once");
+    let comments = plugin.requests_to("/v1/issues/comment");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0].key, comments[1].key);
+    assert_eq!(comments[0].key.as_deref(), Some(keys[0].as_str()));
+}
+
+#[tokio::test]
+async fn a_reopen_comment_uses_and_clears_its_key_with_the_stored_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let plugin = RawPlugin::start().await;
+    let tracker_id = plugin_tracker_id(&db, &plugin.base, "ReopenComment").await;
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(tracker_id),
+            destination: Some("QA".to_owned()),
+            issue_id: "12".to_owned(),
+            key: "QA-12".to_owned(),
+            url: "https://jira.example/browse/QA-12".to_owned(),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the link stores");
+    db.connection()
+        .execute_unprepared(
+            "UPDATE issue_links SET state = 'closed', closed_at = now(), \
+             checked_at = now() WHERE test_case_id IS NOT NULL",
+        )
+        .await
+        .expect("the close is remembered");
+    let settings = crate::support::gh_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let report = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(report.linked.into_iter().collect::<Vec<_>>(), vec![test]);
+    let link = stored_link(&db, test)
+        .await
+        .expect("the reopened link stays");
+    assert_eq!(link.issue_id, "12");
+    assert_eq!(link.state, IssueState::Open);
+    assert!(link.filed);
+    assert!(write_key_rows(&db, tracker_id).await.is_empty());
+    let reopens = plugin.requests_to("/v1/issues/reopen");
+    let comments = plugin.requests_to("/v1/issues/comment");
+    assert_eq!(reopens.len(), 1);
+    assert_eq!(comments.len(), 1);
+    let key = comments[0]
+        .key
+        .as_deref()
+        .expect("the comment carries a key");
+    assert!(IdempotencyKey::from_wire(key).is_some());
+    assert!(
+        comments[0].body["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("reopened this issue"))
+    );
 }

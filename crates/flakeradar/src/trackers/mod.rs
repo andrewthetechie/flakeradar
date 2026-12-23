@@ -175,6 +175,25 @@ pub struct TrackerError {
     pub unstamped: bool,
 }
 
+impl TrackerError {
+    /// Whether a pending plugin write key stays for the next try.
+    ///
+    /// A lost answer, throttling, a server error and a credential refusal keep
+    /// the key because the plugin may have accepted the request first. Other
+    /// 4xx refusals clear it because the plugin rejected the request.
+    pub(crate) fn keeps_idempotency_key(&self) -> bool {
+        if matches!(self.verdict, Verdict::Unreachable | Verdict::RateLimited) {
+            return true;
+        }
+        match self.status {
+            Some(status) if (400..500).contains(&status) => {
+                matches!(status, 401 | 403 | 409 | 429)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// One configured Tracker adapter.
 pub trait Tracker: Send + Sync {
     /// The Tracker's display name.

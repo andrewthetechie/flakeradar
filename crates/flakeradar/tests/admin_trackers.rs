@@ -1378,3 +1378,64 @@ async fn a_plugin_tracker_creates_seals_its_token_and_tests_its_contract() {
     assert!(actions.iter().any(|action| action == "tracker.create"));
     assert!(!actions.iter().any(|action| action == "tracker.test"));
 }
+
+#[tokio::test]
+async fn changing_a_trackers_address_clears_its_pending_write_keys() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Jira",
+            "kind": "plugin",
+            "address": "https://old.example",
+            "default_destination": "QA",
+            "credential": "plugin-token"
+        }),
+    )
+    .await;
+    let id = json_id(&tracker);
+    let project = make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project).create(&db).await.id;
+    let _ = flakeradar_db::tracker_write_keys::key_for(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        flakeradar_db::tracker_write_keys::Operation::Create,
+        id,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending key");
+    let count = || async {
+        db.connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT count(*)::BIGINT AS value FROM tracker_write_keys WHERE tracker_id = $1",
+                [sea_orm::Value::from(id)],
+            ))
+            .await
+            .expect("the count reads")
+            .expect("one row")
+            .try_get::<i64>("", "value")
+            .expect("a count")
+    };
+    assert_eq!(count().await, 1);
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": "https://new.example"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(count().await, 0);
+}

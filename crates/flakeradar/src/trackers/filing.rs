@@ -13,6 +13,7 @@ use chrono::Utc;
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::filing::{self, FilingGate};
 use flakeradar_db::issue_links;
+use flakeradar_db::tracker_write_keys::{self, IdempotencyKey};
 use flakeradar_db::{DbError, clock::SharedClock, reads::get_job};
 use futures_util::StreamExt as _;
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -490,21 +491,91 @@ async fn file_one(
             Reopened::Rearm => {}
         }
     }
-    let call = client
-        .create_issue(CreateIssue {
-            destination: &request.destination,
-            title: &request.title,
-            body: &request.body,
-            label: issue_label,
-        })
-        .await;
+    let key = match write_key(
+        db,
+        request,
+        client,
+        tracker_write_keys::Operation::Create,
+        "",
+        clock,
+    )
+    .await
+    {
+        Ok(key) => key,
+        Err(error) => {
+            let detail = crate::trackers::http::scrub(
+                &format!("Tracker issue filing could not store its write key: {error}"),
+                "",
+            );
+            tracing::warn!(
+                name: "tracker.filing.key_failed",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                repo = %request.repo,
+                error = %error,
+                "Tracker issue filing could not store its write key"
+            );
+            health.fail(&TrackerError {
+                verdict: Verdict::Other,
+                retry_after: None,
+                detail,
+                remaining: None,
+                status: None,
+                unstamped: false,
+            });
+            return Filed::Next;
+        }
+    };
+    let call = match &key {
+        Some(key) => {
+            client
+                .create_issue_with_key(
+                    CreateIssue {
+                        destination: &request.destination,
+                        title: &request.title,
+                        body: &request.body,
+                        label: issue_label,
+                    },
+                    key,
+                )
+                .await
+        }
+        None => {
+            client
+                .create_issue(CreateIssue {
+                    destination: &request.destination,
+                    title: &request.title,
+                    body: &request.body,
+                    label: issue_label,
+                })
+                .await
+        }
+    };
     match call {
         Ok(created) => {
             health.ok();
-            record_filed(db, request, &created, client, clock, health).await
+            record_filed(db, request, &created, client, key.as_ref(), clock, health).await
         }
         Err(error) => {
             health.fail(&error);
+            if let Some(key) = &key
+                && !error.keeps_idempotency_key()
+                && let Err(clear_error) = tracker_write_keys::clear_matching(
+                    db,
+                    issue_target(request),
+                    tracker_write_keys::Operation::Create,
+                    key,
+                )
+                .await
+            {
+                tracing::warn!(
+                    name: "tracker.filing.key_clear_failed",
+                    entity = request.target.as_str(),
+                    entity_id = request.entity_id,
+                    error = %clear_error,
+                    "Tracker issue filing could not clear its write key"
+                );
+            }
             if error.verdict == Verdict::Unreachable {
                 tracing::warn!(
                     name: "tracker.filing.unreachable",
@@ -596,8 +667,43 @@ async fn reopen_one(
     match client.reopen(&issue).await {
         Ok(()) => {
             health.ok();
-            comment_on_reopen(request, &issue, client, health).await;
-            store_reopened_link(db, request, close, clock).await
+            let key = match write_key(
+                db,
+                request,
+                client,
+                tracker_write_keys::Operation::ReopenComment,
+                &close.issue_id,
+                clock,
+            )
+            .await
+            {
+                Ok(key) => key,
+                Err(error) => {
+                    let detail = crate::trackers::http::scrub(
+                        &format!("Tracker reopen comment could not store its write key: {error}"),
+                        "",
+                    );
+                    tracing::warn!(
+                        name: "tracker.filing.key_failed",
+                        entity = request.target.as_str(),
+                        entity_id = request.entity_id,
+                        repo = %request.repo,
+                        error = %error,
+                        "Tracker reopen comment could not store its write key"
+                    );
+                    health.fail(&TrackerError {
+                        verdict: Verdict::Other,
+                        retry_after: None,
+                        detail,
+                        remaining: None,
+                        status: None,
+                        unstamped: false,
+                    });
+                    None
+                }
+            };
+            comment_on_reopen(db, request, &issue, client, key.as_ref(), health).await;
+            store_reopened_link(db, request, close, key.as_ref(), clock).await
         }
         Err(error) => {
             health.fail(&error);
@@ -662,6 +768,7 @@ async fn store_reopened_link(
     db: &DatabaseConnection,
     request: &FileRequest,
     close: &issue_links::RememberedClose,
+    key: Option<&IdempotencyKey>,
     clock: &SharedClock,
 ) -> Reopened {
     let link = NewLink {
@@ -671,7 +778,8 @@ async fn store_reopened_link(
         key: close.key.clone(),
         url: close.url.clone(),
     };
-    match commit_filed_link(db, request, &link, clock).await {
+    let pending = key.map(|key| (key, tracker_write_keys::Operation::ReopenComment));
+    match commit_filed_link(db, request, &link, pending, clock).await {
         FiledLink::Stored => {
             tracing::info!(
                 name: "tracker.filing.reopened",
@@ -734,15 +842,40 @@ async fn store_reopened_link(
 
 /// Posts the reopen comment, best effort: a failure is logged, nothing undone.
 async fn comment_on_reopen(
+    db: &DatabaseConnection,
     request: &FileRequest,
     issue: &IssueRef,
     client: &dyn Tracker,
+    key: Option<&IdempotencyKey>,
     health: &mut Health,
 ) {
-    match client.comment(issue, REOPEN_COMMENT).await {
+    let call = match (client.requires_idempotency_key(), key) {
+        (true, None) => return,
+        (true, Some(key)) => client.comment_with_key(issue, REOPEN_COMMENT, key).await,
+        (false, _) => client.comment(issue, REOPEN_COMMENT).await,
+    };
+    match call {
         Ok(()) => health.ok(),
         Err(error) => {
             health.fail(&error);
+            if let Some(key) = key
+                && !error.keeps_idempotency_key()
+                && let Err(clear_error) = tracker_write_keys::clear_matching(
+                    db,
+                    issue_target(request),
+                    tracker_write_keys::Operation::ReopenComment,
+                    key,
+                )
+                .await
+            {
+                tracing::warn!(
+                    name: "tracker.filing.key_clear_failed",
+                    entity = request.target.as_str(),
+                    entity_id = request.entity_id,
+                    error = %clear_error,
+                    "Tracker reopen comment could not clear its write key"
+                );
+            }
             tracing::warn!(
                 name: "tracker.filing.reopen_comment_failed",
                 repo = %request.repo,
@@ -790,12 +923,46 @@ struct NewLink {
     url: String,
 }
 
+/// The link target a rendered request writes for.
+fn issue_target(request: &FileRequest) -> issue_links::IssueTarget {
+    issue_links::IssueTarget {
+        entity: request.target,
+        entity_id: request.entity_id,
+    }
+}
+
+/// The pending write key for one plugin request, committed before its call.
+async fn write_key(
+    db: &DatabaseConnection,
+    request: &FileRequest,
+    client: &dyn Tracker,
+    operation: tracker_write_keys::Operation,
+    issue_id: &str,
+    clock: &SharedClock,
+) -> Result<Option<IdempotencyKey>, DbError> {
+    if !client.requires_idempotency_key() {
+        return Ok(None);
+    }
+    tracker_write_keys::key_for(
+        db,
+        issue_target(request),
+        operation,
+        request.tracker_id,
+        &request.destination,
+        issue_id,
+        clock.now().with_timezone(&Utc),
+    )
+    .await
+    .map(Some)
+}
+
 /// Records one filed issue's outcome, answering where the batch goes next.
 async fn record_filed(
     db: &DatabaseConnection,
     request: &FileRequest,
     created: &crate::trackers::CreatedIssue,
     client: &dyn Tracker,
+    key: Option<&IdempotencyKey>,
     clock: &SharedClock,
     health: &mut Health,
 ) -> Filed {
@@ -806,7 +973,8 @@ async fn record_filed(
         key: created.key.clone(),
         url: created.url.clone(),
     };
-    match commit_filed_link(db, request, &link, clock).await {
+    let pending = key.map(|key| (key, tracker_write_keys::Operation::Create));
+    match commit_filed_link(db, request, &link, pending, clock).await {
         FiledLink::Stored => {
             tracing::info!(
                 name: "tracker.filing.filed",
@@ -900,14 +1068,16 @@ async fn commit_filed_link(
     db: &DatabaseConnection,
     request: &FileRequest,
     link: &NewLink,
+    key: Option<(&IdempotencyKey, tracker_write_keys::Operation)>,
     clock: &SharedClock,
 ) -> FiledLink {
+    let transaction = match db.begin().await {
+        Ok(transaction) => transaction,
+        Err(error) => return FiledLink::StoreFailed(DbError::Database(error)),
+    };
     let stored = issue_links::store_filed_link(
-        db,
-        issue_links::IssueTarget {
-            entity: request.target,
-            entity_id: request.entity_id,
-        },
+        &transaction,
+        issue_target(request),
         issue_links::NewFiledLink {
             tracker_id: Some(link.tracker_id),
             destination: Some(link.destination.clone()),
@@ -920,8 +1090,22 @@ async fn commit_filed_link(
     .await;
     let outcome = match stored {
         Ok(outcome) => outcome,
-        Err(error) => return FiledLink::StoreFailed(error),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            return FiledLink::StoreFailed(error);
+        }
     };
+    if let Some((key, operation)) = key
+        && let Err(error) =
+            tracker_write_keys::clear_matching(&transaction, issue_target(request), operation, key)
+                .await
+    {
+        let _ = transaction.rollback().await;
+        return FiledLink::StoreFailed(error);
+    }
+    if let Err(error) = transaction.commit().await {
+        return FiledLink::StoreFailed(DbError::Database(error));
+    }
     match outcome {
         issue_links::StoreFiled::Stored => FiledLink::Stored,
         issue_links::StoreFiled::AlreadyLinked => FiledLink::AlreadyLinked,

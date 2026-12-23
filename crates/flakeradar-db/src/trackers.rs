@@ -713,6 +713,11 @@ pub async fn update_tracker(
         ],
     ))
     .await?;
+    if clear {
+        crate::tracker_write_keys::clear_all_for_tracker(db, id)
+            .await
+            .map_err(TrackerError::Database)?;
+    }
     Ok(tracker_row(db, id).await?.map(|row| TrackerUpdate {
         row,
         credential_cleared: clear,

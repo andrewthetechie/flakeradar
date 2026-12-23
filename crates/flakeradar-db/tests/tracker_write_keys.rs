@@ -12,6 +12,9 @@ use flakeradar_db::issue_links::IssueTarget;
 use flakeradar_db::tracker_write_keys::{
     IdempotencyKey, Operation, clear_all_for_tracker, clear_matching, key_for,
 };
+use flakeradar_db::trackers::{
+    SealedCredential, TrackerPatch, replace_tracker_credential, update_tracker,
+};
 use flakeradar_test_support::{
     FIXTURE_INSTANT, TestDb, make_job, make_pipeline, make_project, make_test_case, make_tracker,
 };
@@ -392,4 +395,103 @@ fn keys_validate_their_wire_shape_and_never_debug_their_text() {
     let key = IdempotencyKey::from_wire("V1St0G3tQ0RleU5vdGVz").expect("a valid key");
     assert_eq!(key.expose(), "V1St0G3tQ0RleU5vdGVz");
     assert!(!format!("{key:?}").contains(key.expose()));
+}
+
+#[tokio::test]
+async fn changing_a_trackers_address_or_kind_clears_its_keys_but_replacing_its_credential_keeps_them()
+ {
+    let db = TestDb::new().await.expect("a test database");
+    let fixture = fixture(&db).await;
+    let _ = key_for(
+        db.connection(),
+        fixture.test,
+        Operation::Create,
+        fixture.tracker,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending key");
+    let sealed = SealedCredential {
+        key_id: "key".to_owned(),
+        nonce: vec![1, 2, 3],
+        ciphertext: vec![4, 5, 6],
+    };
+    assert!(
+        replace_tracker_credential(db.connection(), fixture.tracker, &sealed, FIXTURE_INSTANT)
+            .await
+            .expect("the credential replaces")
+    );
+    assert_eq!(
+        keys_for(&db, fixture.tracker).await,
+        1,
+        "replacing the credential keeps pending keys"
+    );
+
+    let same_address = TrackerPatch {
+        address: Some("https://github.com/".to_owned()),
+        ..TrackerPatch::default()
+    };
+    let updated = update_tracker(
+        db.connection(),
+        fixture.tracker,
+        &same_address,
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the update answers")
+    .expect("the Tracker exists");
+    assert!(!updated.credential_cleared);
+    assert_eq!(
+        keys_for(&db, fixture.tracker).await,
+        1,
+        "writing the same address with a trailing slash keeps keys"
+    );
+
+    let new_address = TrackerPatch {
+        address: Some("https://github.example".to_owned()),
+        ..TrackerPatch::default()
+    };
+    let updated = update_tracker(
+        db.connection(),
+        fixture.tracker,
+        &new_address,
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the update answers")
+    .expect("the Tracker exists");
+    assert!(updated.credential_cleared);
+    assert_eq!(
+        keys_for(&db, fixture.tracker).await,
+        0,
+        "an address change clears pending keys"
+    );
+
+    let _ = key_for(
+        db.connection(),
+        fixture.test,
+        Operation::Create,
+        fixture.tracker,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("another pending key");
+    let new_kind = TrackerPatch {
+        kind: Some(flakeradar_core::tracker::TrackerKind::Plugin),
+        ..TrackerPatch::default()
+    };
+    let updated = update_tracker(db.connection(), fixture.tracker, &new_kind, FIXTURE_INSTANT)
+        .await
+        .expect("the update answers")
+        .expect("the Tracker exists");
+    assert!(updated.credential_cleared);
+    assert_eq!(
+        keys_for(&db, fixture.tracker).await,
+        0,
+        "a kind change clears pending keys"
+    );
 }
