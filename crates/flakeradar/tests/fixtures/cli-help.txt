@@ -1,0 +1,54 @@
+flakeradar --help
+
+Self-hosted flaky-test and flaky-job detection
+
+Usage: flakeradar [COMMAND]
+
+Commands:
+  serve        Serve the API, the MCP endpoint and the embedded dashboard
+  healthcheck  Check that a running server answers `GET /api/health`
+  admin        Manage Users in the database
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help (see more with '--help')
+  -V, --version  Print version
+
+flakeradar admin --help
+
+Manage Users in the database
+
+Usage: admin <COMMAND>
+
+Commands:
+  create          Create a User in the database
+  reset-password  Set a User's password, and optionally clear their second factor
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+flakeradar admin create --help
+
+Create a User in the database
+
+Usage: create <USERNAME>
+
+Arguments:
+  <USERNAME>  The User's username
+
+Options:
+  -h, --help  Print help
+
+flakeradar admin reset-password --help
+
+Set a User's password, and optionally clear their second factor
+
+Usage: reset-password [OPTIONS] <USERNAME>
+
+Arguments:
+  <USERNAME>  The User's username
+
+Options:
+      --clear-2fa  Also clear the User's second factor
+  -h, --help       Print help
