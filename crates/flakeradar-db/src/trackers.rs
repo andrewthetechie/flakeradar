@@ -82,6 +82,15 @@ pub struct TrackerPatch {
     pub is_default: Option<bool>,
 }
 
+/// What one Tracker update changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerUpdate {
+    /// The updated Tracker row.
+    pub row: TrackerRow,
+    /// Whether the update deleted the sealed credential.
+    pub credential_cleared: bool,
+}
+
 /// The Repo's choice of Tracker and Destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoAssignmentChoice {
@@ -421,7 +430,10 @@ pub async fn reserve_tracker_id(db: &impl ConnectionTrait) -> Result<i32, DbErro
     get(&row, "id")
 }
 
-/// Inserts one Tracker with `id`.
+/// Inserts one Tracker with `id`, inside the caller's transaction.
+///
+/// The default switch and the insert commit or roll back together with the
+/// caller's transaction.
 ///
 /// # Errors
 ///
@@ -482,6 +494,10 @@ pub async fn insert_tracker(
 
 /// Updates one Tracker, clearing its credential when its address or kind changes.
 ///
+/// Runs inside the caller's transaction: the default switch, the update and the
+/// credential clear commit or roll back together. Answers whether the credential
+/// was cleared so the caller can audit it.
+///
 /// # Errors
 ///
 /// Returns [`TrackerError::NotFound`], [`TrackerError::DuplicateName`] or
@@ -491,7 +507,7 @@ pub async fn update_tracker(
     id: i32,
     patch: &TrackerPatch,
     now: DateTime<Utc>,
-) -> Result<Option<TrackerRow>, TrackerError> {
+) -> Result<Option<TrackerUpdate>, TrackerError> {
     let Some(current) = tracker_row(db, id).await? else {
         return Ok(None);
     };
@@ -553,7 +569,12 @@ pub async fn update_tracker(
         ],
     ))
     .await?;
-    Ok(tracker_row(db, id).await?)
+    Ok(tracker_row(db, id)
+        .await?
+        .map(|row| TrackerUpdate {
+            row,
+            credential_cleared: clear,
+        }))
 }
 
 /// Replaces a Tracker's sealed credential in place, keeping its id and links.

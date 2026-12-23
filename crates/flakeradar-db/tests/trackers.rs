@@ -76,7 +76,8 @@ async fn changing_the_address_path_or_kind_clears_the_credential() {
         .await
         .expect("the update answers")
         .expect("the Tracker exists");
-    assert_eq!(updated.address, "https://example.test/github");
+    assert_eq!(updated.row.address, "https://example.test/github");
+    assert!(updated.credential_cleared);
     assert!(
         trackers::tracker_credential(db.connection(), id)
             .await
@@ -94,7 +95,8 @@ async fn changing_the_address_path_or_kind_clears_the_credential() {
         .await
         .expect("the update answers")
         .expect("the Tracker exists");
-    assert_eq!(updated.kind, TrackerKind::GitLab);
+    assert_eq!(updated.row.kind, TrackerKind::GitLab);
+    assert!(updated.credential_cleared);
     assert!(
         trackers::tracker_credential(db.connection(), id)
             .await
@@ -111,10 +113,11 @@ async fn rewriting_only_a_trailing_slash_keeps_the_credential() {
         address: Some("https://github.com/".to_owned()),
         ..TrackerPatch::default()
     };
-    trackers::update_tracker(db.connection(), id, &patch, FIXTURE_INSTANT)
+    let updated = trackers::update_tracker(db.connection(), id, &patch, FIXTURE_INSTANT)
         .await
         .expect("the update answers")
         .expect("the Tracker exists");
+    assert!(!updated.credential_cleared);
     assert!(
         trackers::tracker_credential(db.connection(), id)
             .await
