@@ -61,6 +61,9 @@ credentials. Without `FLAKERADAR_ENCRYPTION_KEY`, users cannot turn on 2FA and n
 Tracker credential can be saved. A user who has 2FA on is always asked for the
 second step, also when the key is missing or wrong.
 
+If the server cannot read its secrets, follow
+[The encryption key is lost or changed](runbooks/encryption-key.md).
+
 To change the key, set the new one as `FLAKERADAR_ENCRYPTION_KEY` and the old one as
 `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret
 and Tracker credential again at start-up, so nobody enrolls again and no credential
