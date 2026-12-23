@@ -561,41 +561,57 @@ fn find_link<'a>(
 fn assert_link_row(row: &sea_orm::QueryResult, expected: &ExpectedLink<'_>) {
     assert_eq!(
         row.try_get::<i32>("", "tracker_id").expect("tracker_id"),
-        expected.tracker_id
+        expected.tracker_id,
+        "tracker_id"
     );
     assert_eq!(
         row.try_get::<String>("", "destination")
             .expect("destination"),
-        expected.destination
+        expected.destination,
+        "destination"
     );
     assert_eq!(
         row.try_get::<String>("", "issue_id").expect("issue_id"),
-        expected.issue_id
+        expected.issue_id,
+        "issue_id"
     );
-    assert_eq!(row.try_get::<String>("", "key").expect("key"), expected.key);
-    assert_eq!(row.try_get::<String>("", "url").expect("url"), expected.url);
+    assert_eq!(
+        row.try_get::<String>("", "key").expect("key"),
+        expected.key,
+        "key"
+    );
+    assert_eq!(
+        row.try_get::<String>("", "url").expect("url"),
+        expected.url,
+        "url"
+    );
     assert_eq!(
         row.try_get::<String>("", "state").expect("state"),
-        expected.state
+        expected.state,
+        "state"
     );
     assert_eq!(
         row.try_get::<bool>("", "filed").expect("filed"),
-        expected.filed
+        expected.filed,
+        "filed"
     );
     assert_eq!(
         row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "checked_at")
             .expect("checked_at"),
-        expected.checked_at
+        expected.checked_at,
+        "checked_at"
     );
     assert_eq!(
         row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "fixed_noted_at")
             .expect("fixed_noted_at"),
-        expected.fixed_noted_at
+        expected.fixed_noted_at,
+        "fixed_noted_at"
     );
     assert_eq!(
         row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "closed_at")
             .expect("closed_at"),
-        expected.closed_at
+        expected.closed_at,
+        "closed_at"
     );
 }
 
