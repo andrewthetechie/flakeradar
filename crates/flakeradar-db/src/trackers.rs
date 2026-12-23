@@ -1133,45 +1133,41 @@ pub async fn source_forges_for_repos(
         let tracker_address: Option<String> = get(&row, "tracker_address")?;
         let has_github_pipeline: bool = get(&row, "has_github_pipeline")?;
 
-        let forge = match (manual_kind, manual_address) {
-            (Some(kind), Some(address)) => {
-                let kind =
-                    ForgeKind::from_wire(&kind).ok_or_else(|| DbError::UnusableStoredValue {
-                        column: "repos.forge_kind",
-                        what: "a Forge kind",
-                        detail: kind,
+        let forge = if let (Some(kind), Some(address)) = (manual_kind, manual_address) {
+            let kind = ForgeKind::from_wire(&kind).ok_or_else(|| DbError::UnusableStoredValue {
+                column: "repos.forge_kind",
+                what: "a Forge kind",
+                detail: kind,
+            })?;
+            Some(RepoSourceForge {
+                kind,
+                base: canonical_forge_address(address),
+            })
+        } else {
+            let from_tracker = match tracker_kind {
+                Some(kind) => {
+                    let kind = TrackerKind::from_wire(&kind).ok_or_else(|| {
+                        DbError::UnusableStoredValue {
+                            column: "trackers.kind",
+                            what: "a Tracker kind",
+                            detail: kind,
+                        }
                     })?;
-                Some(RepoSourceForge {
-                    kind,
-                    base: canonical_forge_address(address),
-                })
-            }
-            _ => {
-                let from_tracker = match tracker_kind {
-                    Some(kind) => {
-                        let kind = TrackerKind::from_wire(&kind).ok_or_else(|| {
-                            DbError::UnusableStoredValue {
-                                column: "trackers.kind",
-                                what: "a Tracker kind",
-                                detail: kind,
-                            }
-                        })?;
-                        forge_kind_of(kind).and_then(|kind| {
-                            tracker_address.map(|address| RepoSourceForge {
-                                kind,
-                                base: web_base_from_address(&address),
-                            })
+                    forge_kind_of(kind).and_then(|kind| {
+                        tracker_address.map(|address| RepoSourceForge {
+                            kind,
+                            base: web_base_from_address(&address),
                         })
-                    }
-                    None => None,
-                };
-                from_tracker.or_else(|| {
-                    has_github_pipeline.then(|| RepoSourceForge {
-                        kind: ForgeKind::GitHub,
-                        base: "https://github.com".to_owned(),
                     })
+                }
+                None => None,
+            };
+            from_tracker.or_else(|| {
+                has_github_pipeline.then(|| RepoSourceForge {
+                    kind: ForgeKind::GitHub,
+                    base: "https://github.com".to_owned(),
                 })
-            }
+            })
         };
         if let Some(forge) = forge {
             let _ = forges.insert(repo, forge);

@@ -69,6 +69,75 @@ impl Validate for RepoQuery {
     }
 }
 
+fn check_destination(destination: &str, issues: &mut Vec<ValidationIssue>) {
+    let count = destination.chars().count();
+    if count == 0 || count > DESTINATION_MAX {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: format!("destination must be 1 to {DESTINATION_MAX} characters"),
+            input: None,
+            ctx: None,
+        });
+    } else if destination.chars().any(char::is_control) {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: "destination must be printable text".to_owned(),
+            input: None,
+            ctx: None,
+        });
+    } else if has_dot_part(destination) {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: "destination must not contain a '.' or '..' path part".to_owned(),
+            input: None,
+            ctx: None,
+        });
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "None keeps the Forge, Some(None) clears it and Some(Some(forge)) sets it"
+)]
+fn check_forge(
+    body: &RepoAssignmentIn,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<Option<RepoForge>> {
+    match (&body.forge_kind, &body.forge_address) {
+        (None, None) => None,
+        (Some(None), Some(None)) => Some(None),
+        (Some(Some(kind)), Some(Some(address))) => match validate_address(address) {
+            Ok(address) => Some(Some(RepoForge {
+                kind: *kind,
+                address,
+            })),
+            Err(error) => {
+                issues.push(ValidationIssue {
+                    r#type: "value_error".to_owned(),
+                    loc: body_loc("forge_address"),
+                    msg: error.to_string(),
+                    input: None,
+                    ctx: None,
+                });
+                None
+            }
+        },
+        _ => {
+            issues.push(ValidationIssue {
+                r#type: "value_error".to_owned(),
+                loc: body_loc("forge_kind"),
+                msg: "forge_kind and forge_address must be set or cleared together".to_owned(),
+                input: None,
+                ctx: None,
+            });
+            None
+        }
+    }
+}
+
 fn body_loc(field: &str) -> Vec<LocSegment> {
     vec![
         LocSegment::Field("body".to_owned()),
@@ -182,63 +251,9 @@ pub async fn assign_repo(
         });
     }
     if let Some(destination) = &body.destination {
-        let count = destination.chars().count();
-        if count == 0 || count > DESTINATION_MAX {
-            issues.push(ValidationIssue {
-                r#type: "value_error".to_owned(),
-                loc: body_loc("destination"),
-                msg: format!("destination must be 1 to {DESTINATION_MAX} characters"),
-                input: None,
-                ctx: None,
-            });
-        } else if destination.chars().any(char::is_control) {
-            issues.push(ValidationIssue {
-                r#type: "value_error".to_owned(),
-                loc: body_loc("destination"),
-                msg: "destination must be printable text".to_owned(),
-                input: None,
-                ctx: None,
-            });
-        } else if has_dot_part(destination) {
-            issues.push(ValidationIssue {
-                r#type: "value_error".to_owned(),
-                loc: body_loc("destination"),
-                msg: "destination must not contain a '.' or '..' path part".to_owned(),
-                input: None,
-                ctx: None,
-            });
-        }
+        check_destination(destination, &mut issues);
     }
-    let forge_choice = match (&body.forge_kind, &body.forge_address) {
-        (None, None) => None,
-        (Some(None), Some(None)) => Some(None),
-        (Some(Some(kind)), Some(Some(address))) => match validate_address(address) {
-            Ok(address) => Some(Some(RepoForge {
-                kind: *kind,
-                address,
-            })),
-            Err(error) => {
-                issues.push(ValidationIssue {
-                    r#type: "value_error".to_owned(),
-                    loc: body_loc("forge_address"),
-                    msg: error.to_string(),
-                    input: None,
-                    ctx: None,
-                });
-                None
-            }
-        },
-        _ => {
-            issues.push(ValidationIssue {
-                r#type: "value_error".to_owned(),
-                loc: body_loc("forge_kind"),
-                msg: "forge_kind and forge_address must be set or cleared together".to_owned(),
-                input: None,
-                ctx: None,
-            });
-            None
-        }
-    };
+    let forge_choice = check_forge(&body, &mut issues);
     if issues.is_empty()
         && let Some(tracker_id) = body.tracker_id
         && let Some(tracker) = trackers::tracker_row(state.pool(), tracker_id).await?
@@ -278,7 +293,7 @@ pub async fn assign_repo(
         trackers::set_repo_forge(&tx, &repo, forge_change.as_ref()).await?;
         assignment.forge = forge_change;
     }
-    let mut forges = trackers::source_forges_for_repos(&tx, &[repo.clone()]).await?;
+    let mut forges = trackers::source_forges_for_repos(&tx, std::slice::from_ref(&repo)).await?;
     let effective_forge = forges.remove(&repo);
     let target = repo.clone();
     audit::record(

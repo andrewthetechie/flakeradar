@@ -536,10 +536,8 @@ impl Fixture {
             uri.push_str("?repo=acme/one&project=default");
         } else if path == "/api/admin/repos/assignment"
             || path == "/api/ci-runs/{ci_run_id}/failures"
-        {
-            uri.push_str("?repo=acme/one");
-        } else if method == "DELETE"
-            && (path == "/api/repos" || path == "/api/repos/projects/{project}")
+            || (method == "DELETE"
+                && (path == "/api/repos" || path == "/api/repos/projects/{project}"))
         {
             uri.push_str("?repo=acme/one");
         } else if path == "/api/ingest" {

@@ -1209,6 +1209,10 @@ async fn repo_assignment_routes_list_and_store_choices() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers set, keep, clear, split-pair, bad address, legacy and missing Repo"
+)]
 async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);

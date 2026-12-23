@@ -1305,11 +1305,17 @@ async fn a_location_anchors_only_a_positive_line() {
 async fn location_url(app: &Router, test_id: i32) -> Value {
     get(app, &format!("/api/tests/{test_id}/history"))
         .await
-        .json()["location"]["url"]
-        .clone()
+        .json()
+        .pointer("/location/url")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers every source Forge, nested Repos and the unknown case"
+)]
 async fn a_location_url_follows_the_source_forge_and_is_null_when_none_is_known() {
     let db = TestDb::new().await.expect("a test database");
     let nested = make_project()

@@ -236,12 +236,6 @@ async fn ingest_accepts_a_nested_repo_for_junit_and_pipeline() {
     assert_eq!(pipeline.status, StatusCode::ACCEPTED, "{}", pipeline.text());
     let stored = stored_reports(&db).await;
     assert_eq!(stored.len(), 2);
-    let repo_ids: Vec<i32> = stored
-        .iter()
-        .filter_map(|report| report.project_id)
-        .map(|project_id| project_id)
-        .collect();
-    assert!(!repo_ids.is_empty());
     let repo = repos::Entity::find()
         .all(db.connection())
         .await

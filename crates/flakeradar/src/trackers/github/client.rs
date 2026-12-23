@@ -281,7 +281,9 @@ fn scrubbed_transport(error: &HttpError, token: &str) -> String {
 /// Encodes every Destination part for a GitHub API path, refusing `.`, `..` and
 /// empty parts so a stored Destination cannot climb out of `/repos/`.
 fn destination_path(destination: &str) -> Result<String, TransportError> {
-    let mut url = Url::parse("https://destination.invalid").map_err(|_| invalid_destination())?;
+    let mut url = Url::parse("https://destination.invalid")
+        .ok()
+        .ok_or_else(invalid_destination)?;
     {
         let mut segments = url
             .path_segments_mut()

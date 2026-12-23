@@ -478,6 +478,10 @@ async fn a_manual_forge_sets_clears_and_canonicalizes_the_legacy_github_host() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers every precedence step and the disabled Tracker case"
+)]
 async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
     let db = TestDb::new().await.expect("a test database");
     for repo in [
