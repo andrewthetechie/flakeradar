@@ -52,8 +52,10 @@ const JWKS_REFRESH_SECONDS: i64 = 60;
 const METADATA_MAX_AGE_SECONDS: i64 = 60 * 60;
 /// How long cached provider metadata and keys may serve a fallback, in seconds.
 const METADATA_STALE_MAX_SECONDS: i64 = 24 * 60 * 60;
-/// How long to wait after a failed refresh before trying the provider again.
+/// How long to wait after a failed refresh when the cache serves as fallback.
 const REFRESH_RETRY_SECONDS: i64 = 60;
+/// How long to wait after a failed refresh when no cached copy can serve.
+const COLD_REFRESH_RETRY_SECONDS: i64 = 5;
 
 /// Why a provider login or one of its steps failed.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -651,19 +653,25 @@ impl OidcClient {
         {
             return Ok(provider.clone());
         }
+        let fallback = cached.filter(|provider| {
+            now - provider.fetched_at <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
+        });
+        let retry_seconds = if fallback.is_some() {
+            REFRESH_RETRY_SECONDS
+        } else {
+            COLD_REFRESH_RETRY_SECONDS
+        };
         if let Some((failed_at, error)) = &last_failure
-            && now - *failed_at < chrono::Duration::seconds(REFRESH_RETRY_SECONDS)
+            && now - *failed_at < chrono::Duration::seconds(retry_seconds)
         {
-            if let Some(provider) = &cached
-                && now - provider.fetched_at
-                    <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
-            {
-                return Ok(provider.clone());
+            if let Some(provider) = fallback {
+                return Ok(provider);
             }
             return Err(error.clone());
         }
         match self.fetch_provider().await {
             Ok(fetched) => {
+                let fetched_at = self.now();
                 let mut cache = self.cache.lock().await;
                 cache.next_generation += 1;
                 let metadata = fetched.metadata.set_jwks(fetched.jwks.clone());
@@ -672,17 +680,18 @@ impl OidcClient {
                     jwks: fetched.jwks,
                     iss_parameter_supported: fetched.iss_parameter_supported,
                     generation: cache.next_generation,
-                    fetched_at: now,
+                    fetched_at,
                 };
                 cache.provider = Some(provider.clone());
                 cache.last_failure = None;
                 Ok(provider)
             }
             Err(error) => {
+                let failed_at = self.now();
                 let mut cache = self.cache.lock().await;
-                cache.last_failure = Some((now, error.clone()));
+                cache.last_failure = Some((failed_at, error.clone()));
                 let fallback = cache.provider.clone().filter(|provider| {
-                    now - provider.fetched_at
+                    failed_at - provider.fetched_at
                         <= chrono::Duration::seconds(METADATA_STALE_MAX_SECONDS)
                 });
                 drop(cache);

@@ -635,6 +635,59 @@ async fn provider_metadata_and_keys_refresh_after_an_hour_and_fall_back_for_a_da
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_cold_failed_fetch_waits_five_seconds_from_its_finish_for_retries() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.metadata_bad_json = true;
+        config.metadata_delay_ms = Some(20_000);
+    });
+    let clock = SteppedClock::new(instant());
+    let client = std::sync::Arc::new(client_with_clock(
+        &provider,
+        std::sync::Arc::new(clock.clone()),
+    ));
+    let first = {
+        let client = std::sync::Arc::clone(&client);
+        tokio::spawn(async move { client.start().await })
+    };
+    for _ in 0..1_000 {
+        if provider.discovery_requests() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(provider.discovery_requests(), 1);
+    clock.advance(chrono::Duration::seconds(20));
+    let second = {
+        let client = std::sync::Arc::clone(&client);
+        tokio::spawn(async move { client.start().await })
+    };
+    first
+        .await
+        .expect("the first task finishes")
+        .expect_err("the first fetch fails");
+    second
+        .await
+        .expect("the waiting task finishes")
+        .expect_err("the waiting fetch fails from the backoff");
+    assert_eq!(provider.discovery_requests(), 1);
+
+    clock.advance(chrono::Duration::seconds(4));
+    client
+        .start()
+        .await
+        .expect_err("four seconds after the failure still waits");
+    assert_eq!(provider.discovery_requests(), 1);
+
+    clock.advance(chrono::Duration::seconds(2));
+    client
+        .start()
+        .await
+        .expect_err("a retry starts after five seconds");
+    assert_eq!(provider.discovery_requests(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn five_cold_starts_share_one_provider_fetch_and_finish_in_one_delay() {
     let provider = MockProvider::start().await;
     provider.update(|config| {
