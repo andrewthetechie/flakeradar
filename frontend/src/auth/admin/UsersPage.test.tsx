@@ -590,6 +590,49 @@ describe("UsersPage", () => {
     });
   });
 
+  it("a scope-only edit cancels the link, and an unchanged edit says nothing", async () => {
+    const user = userEvent.setup();
+    let saveCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/users/2" && init?.method === "PATCH") {
+          saveCount += 1;
+          return Promise.resolve(
+            jsonResponse(200, aUser({ link_expires_at: "2026-07-29T12:00:00Z" })),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [aUser({ link_expires_at: "2026-07-29T12:00:00Z" })],
+            total: 1,
+          }),
+        );
+      }),
+    );
+    renderPage();
+    await screen.findByText("bob");
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const unchanged = screen.getByRole("dialog", { name: "Edit bob" });
+    await user.click(within(unchanged).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(saveCount).toBe(1));
+    expect(screen.queryByRole("status")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit bob" });
+    await user.type(
+      within(dialog).getByLabelText("Repo name to add to the scope"),
+      "ACME/API{Enter}",
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "The unused sign-in link for bob was cancelled.",
+      ),
+    );
+    expect(saveCount).toBe(2);
+  });
+
   it("disable and enable go through their confirms", async () => {
     const user = userEvent.setup();
     const posts: string[] = [];
@@ -641,7 +684,7 @@ describe("UsersPage", () => {
     expect(dialog).toBeInTheDocument(); // still open on the refusal
   });
 
-  it("sets a new password for a user", async () => {
+  it("sets a new password for a user and says the link was cancelled", async () => {
     const user = userEvent.setup();
     let sent: unknown = null;
     vi.stubGlobal(
@@ -651,7 +694,12 @@ describe("UsersPage", () => {
           sent = JSON.parse(String(init.body));
           return Promise.resolve(new Response(null, { status: 204 }));
         }
-        return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
+        return Promise.resolve(
+          jsonResponse(200, {
+            items: [aUser({ link_expires_at: "2026-07-29T12:00:00Z" })],
+            total: 1,
+          }),
+        );
       }),
     );
     renderPage();
@@ -661,6 +709,11 @@ describe("UsersPage", () => {
     await user.type(within(dialog).getByLabelText(/New password/), "new-admin-set-1!");
     await user.click(within(dialog).getByRole("button", { name: "Set password" }));
     await vi.waitFor(() => expect(sent).toEqual({ new_password: "new-admin-set-1!" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "The unused sign-in link for bob was cancelled.",
+      ),
+    );
     expect(screen.queryByRole("dialog", { name: "Set a new password for bob" })).toBeNull();
   });
 
