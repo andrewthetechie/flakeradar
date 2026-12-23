@@ -265,22 +265,34 @@ impl Body {
     }
 }
 
+/// The Repo, Project, root and source Forge one Test issue body describes.
+#[derive(Debug, Clone, Copy)]
+pub struct TestIssueContext<'a> {
+    /// The Repo's name.
+    pub repo: &'a str,
+    /// The Project's name.
+    pub project: &'a str,
+    /// The Project root the reported file is relative to.
+    pub root: &'a str,
+    /// The Repo's known source Forge, when one is known.
+    pub source_forge: Option<&'a RepoSourceForge>,
+}
+
 /// Renders a self-contained issue body an engineer or agent can act on.
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one body renderer takes the test, its evidence, its Repo and its source Forge"
-)]
 pub fn test_issue_body(
     test: &TestRow,
     recent: &[RecentExecution],
-    repo: &str,
-    project: &str,
-    root: &str,
-    source_forge: Option<&RepoSourceForge>,
+    context: TestIssueContext<'_>,
     settings: &Settings,
     body_max_chars: usize,
 ) -> String {
+    let TestIssueContext {
+        repo,
+        project,
+        root,
+        source_forge,
+    } = context;
     let mut body = Body::new(format!(
         "FlakeRadar detected a flaky test: `{}::{}`",
         safe_code(&test.classname),

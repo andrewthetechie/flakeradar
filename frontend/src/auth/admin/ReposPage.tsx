@@ -48,6 +48,24 @@ const forgePlaceholder = (kind: ForgeKind): string =>
       ? "https://gitlab.com"
       : "https://codeberg.org";
 
+const isForgePlaceholder = (address: string): boolean =>
+  FORGE_KINDS.some((kind) => forgePlaceholder(kind) === address);
+
+const isUsableForgeAddress = (address: string): boolean => {
+  try {
+    const url = new URL(address);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.search === "" &&
+      url.hash === ""
+    );
+  } catch {
+    return false;
+  }
+};
+
 export function ReposPage() {
   const [repos, setRepos] = useState<RepoInfo[] | null>(null);
   const [assignments, setAssignments] = useState<RepoAssignment[]>([]);
@@ -222,6 +240,10 @@ function AssignmentSummary({
   );
   const pluginNeedsDestination =
     assignment.effective_tracker_kind === "plugin" && assignment.effective_destination == null;
+  const nestedForgeWithoutLinks =
+    (assignment.effective_forge_kind === "github" ||
+      assignment.effective_forge_kind === "forgejo") &&
+    assignment.repo.split("/").length !== 2;
   const choice = assignment.use_default_tracker
     ? "Default Tracker"
     : assignment.tracker_id != null
@@ -263,6 +285,10 @@ function AssignmentSummary({
         <dd>
           {assignment.effective_forge_address == null ? (
             "No known Forge, so no source links."
+          ) : nestedForgeWithoutLinks ? (
+            "No source links: GitHub and Forgejo Repos have two path parts. Choose GitLab or Automatic."
+          ) : !isUsableForgeAddress(assignment.effective_forge_address) ? (
+            "No source links: the Forge address is not an absolute http or https web address."
           ) : (
             <>
               Open on {trackerKindLabel(assignment.effective_forge_kind)} at{" "}
@@ -423,7 +449,14 @@ function AssignmentDialog({
               className="control mt-1 w-full text-xs"
               value={forgeKind}
               onChange={(e) => {
-                setForgeKind(e.target.value as ForgeKind | "automatic");
+                const next = e.target.value as ForgeKind | "automatic";
+                setForgeKind(next);
+                if (
+                  next !== "automatic" &&
+                  (forgeAddress === "" || isForgePlaceholder(forgeAddress))
+                ) {
+                  setForgeAddress(forgePlaceholder(next));
+                }
                 setError(null);
               }}
             >
@@ -437,7 +470,7 @@ function AssignmentDialog({
           </label>
           <span className="mt-1 block text-[11px] text-muted">
             {forgeKind === "automatic"
-              ? "Use the Repo's Tracker when it is a Forge, or github.com for GitHub Actions reports."
+              ? "Use the Repo's Tracker when it is a Forge, or github.com when a Pipeline report names the github provider."
               : `Source links open on this ${trackerKindLabel(forgeKind)}.`}
           </span>
         </div>

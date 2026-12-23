@@ -18,8 +18,8 @@ pub mod sync;
 pub mod text;
 
 pub use bodies::{
-    BODY_EXECUTIONS, BODY_RUNNERS, SAMPLE_FAILURE_MAX, fixed_comment, job_issue_body, run_hint,
-    test_issue_body,
+    BODY_EXECUTIONS, BODY_RUNNERS, SAMPLE_FAILURE_MAX, TestIssueContext, fixed_comment,
+    job_issue_body, run_hint, test_issue_body,
 };
 pub use filing::REOPEN_COMMENT;
 pub use forgejo::ForgejoTracker;

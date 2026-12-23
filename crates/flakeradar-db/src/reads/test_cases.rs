@@ -63,15 +63,9 @@ pub async fn get_test(
     let jobs = test_job_links(db, &link_scope, &ci_job_ids).await?;
 
     let (last_failing_sha, last_failing_branch) = last_failing(db, stored_id).await?;
-    let source_forge = trackers::source_forge_for_repo(db, &test.repo).await?;
 
     let root: String = get(&row, "project_root")?;
-    let location = location_out(
-        &test,
-        &root,
-        last_failing_sha.as_deref(),
-        source_forge.as_ref(),
-    );
+    let location = location_out(db, &test, &root, last_failing_sha.as_deref()).await?;
 
     let history = score_history::window_rows(db, EntityKind::Test, stored_id, today).await?;
     Ok(Some(HistoryOut {
@@ -150,32 +144,65 @@ async fn last_failing(
 }
 
 /// The Test's file in the Repo, with the source link to the last failing commit.
-fn location_out(
+///
+/// The source Forge is read only when a file and a failing commit both exist,
+/// because no other Location carries a link.
+async fn location_out(
+    db: &impl ConnectionTrait,
     test: &TestOut,
     root: &str,
     last_failing_sha: Option<&str>,
-    source_forge: Option<&RepoSourceForge>,
-) -> Option<LocationOut> {
-    let file = test.file.as_deref().filter(|file| !file.is_empty())?;
-    let url = last_failing_sha.and_then(|sha| {
-        let forge = source_forge?;
-        source_link(
-            forge.kind,
-            &forge.base,
-            &LocationRef {
-                repo: &test.repo,
-                commit_sha: sha,
-                project_root: root,
-                file,
-                line: test.line,
-            },
-        )
-    });
-    Some(LocationOut {
+) -> Result<Option<LocationOut>, DbError> {
+    let Some(file) = test.file.as_deref().filter(|file| !file.is_empty()) else {
+        return Ok(None);
+    };
+    let url = match last_failing_sha {
+        Some(sha) => {
+            let source_forge = source_forge_for_location(db, &test.repo).await?;
+            source_forge.and_then(|forge| {
+                source_link(
+                    forge.kind,
+                    &forge.base,
+                    &LocationRef {
+                        repo: &test.repo,
+                        commit_sha: sha,
+                        project_root: root,
+                        file,
+                        line: test.line,
+                    },
+                )
+            })
+        }
+        None => None,
+    };
+    Ok(Some(LocationOut {
         path: repo_path(root, file),
         line: test.line,
         url,
-    })
+    }))
+}
+
+/// The Repo's source Forge, or `None` with a warning when the stored rows are unusable.
+///
+/// A downgrade can leave a Tracker kind this version does not know. Issue filing
+/// logs the same refusal and files without a link, so a Test read answers the
+/// Test without a link too.
+async fn source_forge_for_location(
+    db: &impl ConnectionTrait,
+    repo: &str,
+) -> Result<Option<RepoSourceForge>, DbError> {
+    match trackers::source_forge_for_repo(db, repo).await {
+        Ok(forge) => Ok(forge),
+        Err(error) => {
+            tracing::warn!(
+                name: "reads.test.source_forge_unreadable",
+                error = %error,
+                repo = %repo,
+                "Test detail could not read the Repo's source Forge",
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The distinct Jobs whose executions share a `ci_job_id` with these Runs, in this Repo.

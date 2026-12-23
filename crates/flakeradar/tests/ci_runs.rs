@@ -64,6 +64,36 @@ async fn an_unknown_repo_is_a_404() {
 }
 
 #[tokio::test]
+async fn a_nested_repo_lists_its_ci_run_failures() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("nested_failure")
+        .flakiness_score(0.6)
+        .create(&db)
+        .await;
+    let run = make_run(&project)
+        .ci_run_id("nested-1")
+        .commit_sha("abc")
+        .create(&db)
+        .await;
+    make_execution(&test, &run)
+        .status("failed")
+        .message("boom")
+        .create(&db)
+        .await;
+    let body = get(&app(&db, &[]), &url("nested-1", "group%2Fsub%2Fapp", ""))
+        .await
+        .json();
+    assert_eq!(body["failures"][0]["name"], json!("nested_failure"));
+    assert_eq!(body["total_failures"], json!(1));
+}
+
+#[tokio::test]
 async fn an_invalid_repo_is_a_422() {
     let db = TestDb::new().await.expect("a test database");
     assert_eq!(

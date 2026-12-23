@@ -9,7 +9,7 @@ use flakeradar_core::auth::AuditOutcome;
 use flakeradar_core::dto::{
     LocSegment, RepoAssignmentIn, RepoAssignmentListOut, RepoAssignmentOut, ValidationIssue,
 };
-use flakeradar_core::identity::normalize_repo;
+use flakeradar_core::identity::{has_dot_part, normalize_repo};
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::trackers::{
@@ -69,24 +69,7 @@ impl Validate for RepoQuery {
     }
 }
 
-fn body_loc(field: &str) -> Vec<LocSegment> {
-    vec![
-        LocSegment::Field("body".to_owned()),
-        LocSegment::Field(field.to_owned()),
-    ]
-}
-
-/// What the assignment request asks for the Repo's manual Forge.
-enum ForgeChoice {
-    Unchanged,
-    Cleared,
-    Set(RepoForge),
-}
-
-fn validate_destination(body: &RepoAssignmentIn, issues: &mut Vec<ValidationIssue>) {
-    let Some(destination) = &body.destination else {
-        return;
-    };
+fn check_destination(destination: &str, issues: &mut Vec<ValidationIssue>) {
     let count = destination.chars().count();
     if count == 0 || count > DESTINATION_MAX {
         issues.push(ValidationIssue {
@@ -104,18 +87,33 @@ fn validate_destination(body: &RepoAssignmentIn, issues: &mut Vec<ValidationIssu
             input: None,
             ctx: None,
         });
+    } else if has_dot_part(destination) || destination.split('/').any(str::is_empty) {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: "destination must not contain a '.', '..' or empty path part".to_owned(),
+            input: None,
+            ctx: None,
+        });
     }
 }
 
-fn forge_choice(body: &RepoAssignmentIn, issues: &mut Vec<ValidationIssue>) -> ForgeChoice {
+#[expect(
+    clippy::option_option,
+    reason = "None keeps the Forge, Some(None) clears it and Some(Some(forge)) sets it"
+)]
+fn check_forge(
+    body: &RepoAssignmentIn,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<Option<RepoForge>> {
     match (&body.forge_kind, &body.forge_address) {
-        (None, None) => ForgeChoice::Unchanged,
-        (Some(None), Some(None)) => ForgeChoice::Cleared,
+        (None, None) => None,
+        (Some(None), Some(None)) => Some(None),
         (Some(Some(kind)), Some(Some(address))) => match validate_address(address) {
-            Ok(address) => ForgeChoice::Set(RepoForge {
+            Ok(address) => Some(Some(RepoForge {
                 kind: *kind,
                 address,
-            }),
+            })),
             Err(error) => {
                 issues.push(ValidationIssue {
                     r#type: "value_error".to_owned(),
@@ -124,7 +122,7 @@ fn forge_choice(body: &RepoAssignmentIn, issues: &mut Vec<ValidationIssue>) -> F
                     input: None,
                     ctx: None,
                 });
-                ForgeChoice::Unchanged
+                None
             }
         },
         _ => {
@@ -135,9 +133,16 @@ fn forge_choice(body: &RepoAssignmentIn, issues: &mut Vec<ValidationIssue>) -> F
                 input: None,
                 ctx: None,
             });
-            ForgeChoice::Unchanged
+            None
         }
     }
+}
+
+fn body_loc(field: &str) -> Vec<LocSegment> {
+    vec![
+        LocSegment::Field("body".to_owned()),
+        LocSegment::Field(field.to_owned()),
+    ]
 }
 
 fn assignment_out(
@@ -245,8 +250,10 @@ pub async fn assign_repo(
             ctx: None,
         });
     }
-    validate_destination(&body, &mut issues);
-    let forge_choice = forge_choice(&body, &mut issues);
+    if let Some(destination) = &body.destination {
+        check_destination(destination, &mut issues);
+    }
+    let forge_choice = check_forge(&body, &mut issues);
     if issues.is_empty()
         && let Some(tracker_id) = body.tracker_id
         && let Some(tracker) = trackers::tracker_row(state.pool(), tracker_id).await?
@@ -272,9 +279,9 @@ pub async fn assign_repo(
         destination: body.destination.clone(),
     };
     let forge_audit = match &forge_choice {
-        ForgeChoice::Unchanged => json!({"change": "unchanged"}),
-        ForgeChoice::Cleared => json!({"change": "cleared"}),
-        ForgeChoice::Set(forge) => json!({
+        None => json!({"change": "unchanged"}),
+        Some(None) => json!({"change": "cleared"}),
+        Some(Some(forge)) => json!({
             "change": "set",
             "kind": forge.kind,
             "address": forge.address,
@@ -282,16 +289,9 @@ pub async fn assign_repo(
     };
     let tx = state.pool().begin().await?;
     let mut assignment = trackers::assign_repo(&tx, &repo, &choice, now).await?;
-    match forge_choice {
-        ForgeChoice::Unchanged => {}
-        ForgeChoice::Cleared => {
-            trackers::set_repo_forge(&tx, &repo, None).await?;
-            assignment.forge = None;
-        }
-        ForgeChoice::Set(forge) => {
-            trackers::set_repo_forge(&tx, &repo, Some(&forge)).await?;
-            assignment.forge = Some(forge);
-        }
+    if let Some(forge_change) = forge_choice {
+        trackers::set_repo_forge(&tx, &repo, forge_change.as_ref()).await?;
+        assignment.forge = forge_change;
     }
     let mut forges = trackers::source_forges_for_repos(&tx, std::slice::from_ref(&repo)).await?;
     let effective_forge = forges.remove(&repo);

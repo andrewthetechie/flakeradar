@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::settings::Settings;
 use crate::trackers::bodies::{
-    BODY_EXECUTIONS, job_issue_body, job_title, test_issue_body, test_title,
+    BODY_EXECUTIONS, TestIssueContext, job_issue_body, job_title, test_issue_body, test_title,
 };
 use crate::trackers::policy::{
     Action, BatchReport, BatchStop, Operation, Verdict, action, batch_stop,
@@ -239,10 +239,12 @@ async fn candidate_issue(
                 test_issue_body(
                     &c.test,
                     &recent,
-                    &c.repo,
-                    &c.project,
-                    &c.root,
-                    source_forge,
+                    TestIssueContext {
+                        repo: &c.repo,
+                        project: &c.project,
+                        root: &c.root,
+                        source_forge,
+                    },
                     settings,
                     body_max_chars,
                 ),

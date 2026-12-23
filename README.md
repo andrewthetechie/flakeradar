@@ -48,8 +48,9 @@ A solo developer with a 30-second test suite does not need FlakeRadar.
   and a fail on the same commit set the score to 0.6 or higher.
 - One instance keeps data for many repos. Each repo can have more than one
   test suite (project), for example `frontend`, `backend` and `e2e`.
-- Each flaky test shows its file and line, a GitHub permalink at the last
-  failing commit, and the full traceback of each failure.
+- Each flaky test shows its file and line, a source permalink on the Repo's
+  Forge when known at the last failing commit, and the full traceback of each
+  failure.
 - Fixed rules give each failure a likely cause: network, environment, timing,
   assertion or other.
 - A daily score history shows if a test becomes worse or better, and a clean

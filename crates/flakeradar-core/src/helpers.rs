@@ -263,7 +263,8 @@ pub struct LocationRef<'a> {
 /// a fragment. The Repo is normalized, and GitHub and Forgejo accept only two
 /// parts. A commit SHA is one path segment and is never `.` or `..`. File path
 /// segments are percent-safe, drop empty and `.` segments, and refuse `..`. The
-/// line anchor is added for a 1-based line only.
+/// line anchor is added for a 1-based line only. Answers `None` for any other
+/// base, Repo, SHA or path.
 #[must_use]
 pub fn source_link(kind: ForgeKind, base: &str, location: &LocationRef<'_>) -> Option<String> {
     let mut url = url::Url::parse(base).ok()?;

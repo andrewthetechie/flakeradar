@@ -199,7 +199,7 @@ these conditions:
 | `list_projects(repo)` | The projects of one repo. |
 | `top_flaky_tests(repo, project?, limit=20, include_suspect=true, file?, category?, new_within_days?, sort?)` | The worst tests first. `category` (network, environment, timing, assertion or other) filters by likely cause. `new_within_days=N` (1 to 90) lists only what became flaky in the last N days. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the tests that broke the most CI runs first. |
 | `search_tests(repo, query, project?, limit=20)` | Tests whose name, classname or file contains `query`. |
-| `get_test(test_id \| repo+project+name[+classname], executions_limit=20)` | The location and GitHub permalink, the last failing commit, the latest failure message and traceback (4 KB maximum), recent executions, and up to 30 days of score history. |
+| `get_test(test_id \| repo+project+name[+classname], executions_limit=20)` | The location and source permalink on the Repo's Forge when known, the last failing commit, the latest failure message and traceback (4 KB maximum), recent executions, and up to 30 days of score history. |
 | `top_flaky_jobs(repo, limit=20, include_suspect=true, new_within_days?, sort?)` | The worst CI jobs first. Scores count only unexplained failures. `new_within_days=N` (1 to 90) lists only what became flaky in the last N days. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the jobs that broke the most CI runs first. |
 | `search_jobs(repo, query, limit=20)` | Jobs whose name or pipeline contains `query`. |
 | `get_job(job_id \| repo+name[+pipeline], executions_limit=20)` | Unexplained and explained failures, recent executions with the tests that explain them, and up to 30 days of score history. |
@@ -221,14 +221,14 @@ reads the same evidence.
 | Argument | Required | Meaning |
 |---|---|---|
 | `test_id` | yes | The test's id, from `top_flaky_tests` or `search_tests`, as a positive integer in a string. |
-| `repo` | no | The repo's `owner/name`. |
+| `repo` | no | The repo's path, such as `owner/name` or `group/subgroup/name`. |
 
 The prompt text tells the agent to:
 
 1. call `get_test` with that `test_id`;
 2. read the latest failure message and the Failure details, and open the
-   Location: the file, the line, and the GitHub permalink at the last failing
-   commit;
+   Location: the file, the line, and the source permalink on the Repo's Forge,
+   when known, at the last failing commit;
 3. check `score_history` and `clean_streak` to see whether a past fix held;
 4. treat `failure_category` as a hint, not a diagnosis;
 5. when it files an issue, call `link_issue` with that issue number and the

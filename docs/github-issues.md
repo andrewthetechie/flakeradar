@@ -10,7 +10,8 @@ read [Forgejo issues](forgejo-issues.md).
 Add a GitHub Tracker on the [Trackers page](trackers.md) in the web UI and enter a fine-grained
 PAT with Issues:write on your repos. The credential is stored encrypted with
 `FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Set the Tracker's issue
-label there too. A new Tracker uses `flakeradar`.
+label there too. A new Tracker uses `flakeradar`. A Destination on a Tracker or
+on a Repo assignment may not contain a `.`, `..` or empty path part.
 
 GitHub Enterprise may work through a custom Tracker address, but it is not
 tested.
@@ -19,7 +20,7 @@ When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
 
 - the repo, project, file and line.
-- a permalink to the test at its last failing commit.
+- a source link to the test at its last failing commit, when the Repo's Forge is known.
 - the score and the threshold that applied.
 - the proven flake count.
 - the suite and classname.
@@ -37,6 +38,30 @@ sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 
 If an issue that you expect is missing, follow
 [Issues are not filed](runbooks/issues-not-filed.md).
+
+## Source links
+
+A Test's issue body and its history carry a link to the file and line at the
+last failing commit. The link uses the first known Forge:
+
+1. The Source forge set on the Repo.
+2. The Repo's Tracker, when its kind is GitHub, GitLab or Forgejo. A disabled
+   Tracker still counts.
+3. `https://github.com`, when a Pipeline report of the Repo names the `github`
+   provider. A JUnit upload alone names no Forge.
+4. Otherwise there is no link.
+
+Set or clear the Source forge on `/admin/repos`: select `Edit assignment` and
+choose `Source forge`. Choose `Automatic` to let the Repo's Tracker and
+Pipelines decide, or choose GitHub, GitLab or Forgejo and enter its web
+address. Every Repo that existed before this release starts with GitHub set,
+so choose `Automatic` to let the Tracker decide. Repo names and their paths in
+links are lowercase. A GitHub or Forgejo Repo with more than two path parts
+gets no link. File names are URL-encoded in the link.
+
+A Repo with only JUnit uploads and no forge Tracker has no source link until
+you set its Source forge. `/admin/repos` shows `No known Forge, so no source
+links.` for it.
 
 ## Filing gate
 

@@ -475,7 +475,7 @@ describe("ReposPage", () => {
     expect(within(dialog).getByLabelText("Source forge")).toHaveValue("automatic");
     expect(within(dialog).queryByLabelText("Forge address")).toBeNull();
     await user.selectOptions(within(dialog).getByLabelText("Source forge"), "forgejo");
-    await user.type(within(dialog).getByLabelText("Forge address"), "https://codeberg.org");
+    expect(within(dialog).getByLabelText("Forge address")).toHaveValue("https://codeberg.org");
     await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
     await vi.waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0].body).toEqual({
@@ -484,6 +484,124 @@ describe("ReposPage", () => {
       destination: null,
       forge_kind: "forgejo",
       forge_address: "https://codeberg.org",
+    });
+  });
+
+  it("says when no source link can be built from the Repo's Forge", async () => {
+    const invalid =
+      "No source links: the Forge address is not an absolute http or https web address.";
+    const rows = [
+      {
+        repo: "group/sub/app",
+        kind: "github" as const,
+        address: "https://github.com",
+        expected:
+          "No source links: GitHub and Forgejo Repos have two path parts. Choose GitLab or Automatic.",
+      },
+      {
+        repo: "group/sub/forgejo",
+        kind: "forgejo" as const,
+        address: "https://codeberg.org",
+        expected:
+          "No source links: GitHub and Forgejo Repos have two path parts. Choose GitLab or Automatic.",
+      },
+      {
+        repo: "group/sub/gitlab",
+        kind: "gitlab" as const,
+        address: "https://gitlab.com",
+        expected: "Open on GitLab at https://gitlab.com",
+      },
+      {
+        repo: "acme/plain",
+        kind: "github" as const,
+        address: "http://github.com",
+        expected: "Open on GitHub at http://github.com",
+      },
+      {
+        repo: "acme/bare",
+        kind: "github" as const,
+        address: "github.com",
+        expected: invalid,
+      },
+      {
+        repo: "acme/ftp",
+        kind: "github" as const,
+        address: "ftp://github.com",
+        expected: invalid,
+      },
+      {
+        repo: "acme/user",
+        kind: "github" as const,
+        address: "https://user@github.com",
+        expected: invalid,
+      },
+      {
+        repo: "acme/pass",
+        kind: "github" as const,
+        address: "https://:secret@github.com",
+        expected: invalid,
+      },
+      {
+        repo: "acme/query",
+        kind: "github" as const,
+        address: "https://github.com/?q=1",
+        expected: invalid,
+      },
+      {
+        repo: "acme/fragment",
+        kind: "github" as const,
+        address: "https://github.com/#top",
+        expected: invalid,
+      },
+    ];
+    stubBackend({
+      repos: rows.map((row) => ({ name: row.repo, projects: [] })),
+      assignments: rows.map((row) =>
+        anAssignment({
+          repo: row.repo,
+          effective_forge_kind: row.kind,
+          effective_forge_address: row.address,
+          effective_destination: row.repo,
+        }),
+      ),
+    });
+    render(<ReposPage />);
+    await screen.findAllByText(rows[0]!.repo);
+    for (const row of rows) {
+      const item = screen.getAllByText(row.repo)[0]!.closest("li")!;
+      expect(item).toHaveTextContent(row.expected);
+    }
+  });
+
+  it("sets the Forge address placeholder when the Forge kind changes and keeps a custom address", async () => {
+    const user = userEvent.setup();
+    const { puts } = stubBackend();
+    render(<ReposPage />);
+    const row = (await screen.findAllByText("acme/app"))[0]!.closest("li")!;
+    await user.click(within(row).getByRole("button", { name: "Edit assignment for acme/app" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    expect(
+      within(dialog).getByText(
+        "Use the Repo's Tracker when it is a Forge, or github.com when a Pipeline report names the github provider.",
+      ),
+    ).toBeInTheDocument();
+    await user.selectOptions(within(dialog).getByLabelText("Source forge"), "gitlab");
+    expect(within(dialog).getByLabelText("Forge address")).toHaveValue("https://gitlab.com");
+    await user.selectOptions(within(dialog).getByLabelText("Source forge"), "forgejo");
+    expect(within(dialog).getByLabelText("Forge address")).toHaveValue("https://codeberg.org");
+    const address = within(dialog).getByLabelText("Forge address");
+    await user.clear(address);
+    await user.type(address, "https://git.example");
+    await user.selectOptions(within(dialog).getByLabelText("Source forge"), "github");
+    expect(within(dialog).getByLabelText("Forge address")).toHaveValue("https://git.example");
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.body).toEqual({
+      use_default_tracker: true,
+      tracker_id: null,
+      destination: null,
+      forge_kind: "github",
+      forge_address: "https://git.example",
     });
   });
 

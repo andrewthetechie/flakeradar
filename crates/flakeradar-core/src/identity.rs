@@ -96,15 +96,23 @@ pub enum IdentityError {
 /// ```
 pub fn normalize_repo(raw: &str) -> Result<String, IdentityError> {
     let value = strip_wire_whitespace(raw).to_lowercase();
-    let valid = value.chars().count() <= REPO_MAX
-        && REPO_RE.is_match(&value)
-        && !value.split('/').any(|part| part == "." || part == "..");
+    let valid =
+        value.chars().count() <= REPO_MAX && REPO_RE.is_match(&value) && !has_dot_part(&value);
     if !valid {
         return Err(IdentityError::Repo {
             raw: raw.to_owned(),
         });
     }
     Ok(value)
+}
+
+/// Whether a slash-separated name has a `.` or `..` part.
+///
+/// A percent-encoded link or API path cannot make such a part safe, so the
+/// naming rules refuse it before it reaches a URL.
+#[must_use]
+pub fn has_dot_part(value: &str) -> bool {
+    value.split('/').any(|part| part == "." || part == "..")
 }
 
 /// Normalizes a Project name, falling back to [`DEFAULT_PROJECT`].
