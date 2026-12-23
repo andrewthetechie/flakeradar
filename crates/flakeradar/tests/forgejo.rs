@@ -1533,3 +1533,44 @@ async fn stub_reads_redirects_moves_and_probes_answer_by_the_shared_rules() {
         assert_eq!(error.status, Some(status));
     }
 }
+
+#[tokio::test]
+async fn stub_an_address_ending_in_api_v1_uses_its_web_base_once() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 5, "name": "flakeradar"}])),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/api/v1/repos/acme/app/issues",
+        ResponseTemplate::new(201).set_body_json(json!({
+            "number": 7,
+            "state": "open",
+            "html_url": format!("{}/acme/app/issues/7", server.uri()),
+            "labels": [{"id": 5, "name": "flakeradar"}]
+        })),
+    )
+    .await;
+    let address = format!("{}/api/v1", server.uri());
+    let created = tracker_at(&address, "forgejo_secret_token")
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the issue creates");
+    assert_eq!(created.url, format!("{}/acme/app/issues/7", server.uri()));
+    let api = Api::new(
+        Secret::new("token"),
+        &format!("{}/forge/api/v1/", server.uri()),
+    )
+    .expect("the api builds");
+    assert_eq!(api.base_url(), format!("{}/forge/api/v1", server.uri()));
+}
