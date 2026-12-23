@@ -834,7 +834,8 @@ pub async fn mark_tracker_success(
 ) -> Result<(), DbError> {
     db.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DbBackend::Postgres,
-        "UPDATE trackers SET last_success_at = $2, last_error = NULL, updated_at = $2 WHERE id = $1",
+        "UPDATE trackers SET last_success_at = $2, last_error_at = NULL, last_error = NULL, \
+         updated_at = $2 WHERE id = $1",
         [Value::from(id), Value::from(at)],
     ))
     .await?;

@@ -400,3 +400,28 @@ async fn web_base_maps_public_github_and_strips_api_v3() {
         "http://127.0.0.1:8080"
     );
 }
+
+#[tokio::test]
+async fn a_success_clears_the_error_and_its_time() {
+    let db = TestDb::new().await.expect("a test database");
+    let id = insert(&db, &github("GitHub", true, None)).await;
+    trackers::mark_tracker_error(db.connection(), id, FIXTURE_INSTANT, "boom")
+        .await
+        .expect("the error stores");
+    let failed = trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(failed.last_error.as_deref(), Some("boom"));
+    assert!(failed.last_error_at.is_some());
+    trackers::mark_tracker_success(db.connection(), id, FIXTURE_INSTANT)
+        .await
+        .expect("the success stores");
+    let row = trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(row.last_error, None);
+    assert_eq!(row.last_error_at, None);
+    assert!(row.last_success_at.is_some());
+}
