@@ -19,7 +19,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::audit::{self, AuditRecord};
 use crate::auth::{hash_secret, random_secret};
 use crate::error::DbError;
-use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
+use crate::sql::{bigint_array, get, one, optional_timestamp, required_one, rows, timestamp};
 
 /// How long an authorization request waits for the User's decision.
 pub const REQUEST_MINUTES: i64 = 10;
@@ -1184,6 +1184,41 @@ pub(crate) async fn end_grants(
         db,
         "DELETE FROM oauth_grants WHERE user_id = $1",
         vec![Value::from(user_id)],
+    )
+    .await?;
+    Ok(connected)
+}
+
+/// Ends every grant of each named User, answering how many were connections.
+///
+/// The caller must already hold the User rows, so no approval can add a grant
+/// in between.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn end_grants_for(
+    db: &impl ConnectionTrait,
+    user_ids: &[i64],
+    now: DateTimeWithTimeZone,
+) -> Result<u64, DbError> {
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let connected = exec(
+        db,
+        "DELETE FROM oauth_grants g WHERE g.user_id = ANY($1::bigint[]) \
+         AND (EXISTS (SELECT 1 FROM oauth_tokens t \
+           WHERE t.grant_id = g.id AND t.used_at IS NULL AND t.expires_at > $2) \
+         OR EXISTS (SELECT 1 FROM oauth_codes c \
+           WHERE c.grant_id = g.id AND c.used_at IS NULL AND c.expires_at > $2))",
+        vec![bigint_array(user_ids), Value::from(now)],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "DELETE FROM oauth_grants WHERE user_id = ANY($1::bigint[])",
+        vec![bigint_array(user_ids)],
     )
     .await?;
     Ok(connected)
