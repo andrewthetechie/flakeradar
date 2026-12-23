@@ -1446,4 +1446,31 @@ mod tests {
         shutdown(db.connection(), &limit, std::time::Duration::ZERO).await;
         assert!(limit.take_worker().is_none());
     }
+
+    /// The paths of a database that answers, beside those of one that does not.
+    #[tokio::test]
+    async fn counts_reach_their_entry_and_a_shutdown_waits_for_the_worker() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let limit = Arc::new(RefusalLimit::default());
+        let admit = || limit.admit("a", "r", None, None, Some("192.0.2.1"), start(), None);
+
+        // The entry of a refusal that was already counted takes it off the count.
+        let mut ticket = admit().expect("due");
+        assert!(admit().is_none(), "counted");
+        ticket.counted = true;
+        limit.written(&ticket, 1);
+        assert_eq!(limit.state().windows[&ticket.key].suppressed, 0);
+
+        assert!(admit().is_none(), "counted into the entry");
+        flush_on(db.connection(), &limit, true).await;
+        assert!(limit.take_counts(true).is_empty(), "the flush took it");
+
+        limit.background.lock().expect("the lock").worker = Some(tokio::spawn(async {}));
+        assert!(admit().is_none());
+        shutdown(db.connection(), &limit, std::time::Duration::from_secs(30)).await;
+        assert!(limit.take_worker().is_none());
+        assert!(limit.take_counts(true).is_empty(), "nothing is left behind");
+    }
 }
