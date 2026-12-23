@@ -429,38 +429,12 @@ async fn finish_locked<Txn: ConnectionTrait + TransactionSession>(
     Ok(out)
 }
 
-/// Resolves the Repo's effective Tracker and Destination for a link write,
-/// creating the default GitHub Tracker when the install has none.
-async fn resolved_assignment(
-    db: &impl ConnectionTrait,
-    repo: &str,
-    now: DateTime<Utc>,
-) -> Result<(i32, String), LinkError> {
-    let mut assignments = trackers::assignments_for_repos(db, &[repo.to_owned()]).await?;
-    let Some(assignment) = assignments.remove(repo) else {
-        return Err(IssueLinkError::NotFound(format!("Repo {repo} not found")).into());
-    };
-    let (tracker, destination) =
-        if let (Some(tracker), Some(destination)) = (assignment.tracker, assignment.destination) {
-            (tracker, destination)
-        } else {
-            let id = trackers::ensure_default_github_tracker(db, now).await?;
-            let tracker = trackers::tracker_row(db, id).await?.ok_or_else(|| {
-                IssueLinkError::NotFound("the default Tracker is missing".to_owned())
-            })?;
-            let destination = tracker
-                .default_destination
-                .clone()
-                .unwrap_or_else(|| repo.to_owned());
-            (tracker, destination)
-        };
-    if !tracker.kind.is_forge() && destination.is_empty() {
-        return Err(IssueLinkError::NotLinkable(
-            "the Repo's Destination is required for a plugin Tracker".to_owned(),
-        )
-        .into());
+/// Maps an assignment refusal to the link route's refusal kind.
+fn assignment_refusal(error: trackers::AssignmentError) -> IssueLinkError {
+    match error {
+        trackers::AssignmentError::RepoNotFound(detail) => IssueLinkError::NotFound(detail),
+        other => IssueLinkError::NotLinkable(other.to_string()),
     }
-    Ok((tracker.id, destination))
 }
 
 /// Writes a link row for `link_issue`: keeps a same-issue row's stamps and
@@ -572,12 +546,23 @@ pub async fn link_issue(
         entity_id: i32::try_from(target_id).unwrap_or(i32::MAX),
     };
     let current = active_link(&transaction, issue_target).await?;
-    let (tracker_id, destination) = resolved_assignment(
+    let (tracker, destination) = match trackers::resolve_assignment(
         &transaction,
         &repo,
         settings.clock.now().with_timezone(&Utc),
     )
-    .await?;
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(trackers::ResolveAssignmentError::Database(error)) => {
+            return Err(LinkError::Database(error));
+        }
+        Err(trackers::ResolveAssignmentError::Refused(error)) => {
+            transaction.rollback().await?;
+            return Err(assignment_refusal(error).into());
+        }
+    };
+    let tracker_id = tracker.id;
     if let Err(error) = check_link(target, current.as_ref(), number, &destination, url, replace) {
         transaction.rollback().await?;
         return Err(error.into());
@@ -777,47 +762,29 @@ pub async fn store_filed_link(
     };
     let (tracker_id, destination) = match (link.tracker_id, link.destination.clone()) {
         (Some(tracker_id), Some(destination)) => (tracker_id, destination),
-        (provided_tracker, provided_destination) => {
-            let assignment = trackers::assignments_for_repos(db, std::slice::from_ref(&repo))
+        (Some(tracker_id), None) => {
+            let tracker = trackers::tracker_row(db, tracker_id)
                 .await?
-                .remove(&repo);
-            let assignment_tracker = assignment.as_ref().and_then(|item| item.tracker.as_ref());
-            match (provided_tracker, assignment_tracker, provided_destination) {
-                (Some(id), _, Some(destination)) => (id, destination),
-                (Some(id), _, None) => {
-                    let tracker = trackers::tracker_row(db, id).await?.ok_or_else(|| {
-                        DbError::Database(DbErr::RecordNotFound("Tracker not found".to_owned()))
-                    })?;
-                    let destination = tracker
-                        .default_destination
-                        .clone()
-                        .or_else(|| tracker.kind.is_forge().then(|| repo.clone()))
-                        .unwrap_or_default();
-                    (id, destination)
-                }
-                (None, Some(tracker), Some(destination)) => (tracker.id, destination),
-                (None, Some(tracker), None) => {
-                    let destination = assignment
-                        .as_ref()
-                        .and_then(|item| item.destination.clone())
-                        .or_else(|| tracker.default_destination.clone())
-                        .or_else(|| tracker.kind.is_forge().then(|| repo.clone()))
-                        .unwrap_or_default();
-                    (tracker.id, destination)
-                }
-                (None, None, destination) => {
-                    let id = trackers::ensure_default_github_tracker(db, now).await?;
-                    let tracker = trackers::tracker_row(db, id).await?.ok_or_else(|| {
-                        DbError::Database(DbErr::RecordNotFound(
-                            "default Tracker missing".to_owned(),
-                        ))
-                    })?;
-                    let destination = destination
-                        .or_else(|| tracker.default_destination.clone())
-                        .unwrap_or_else(|| repo.clone());
-                    (tracker.id, destination)
-                }
-            }
+                .ok_or_else(|| {
+                    DbError::Database(DbErr::RecordNotFound("Tracker not found".to_owned()))
+                })?;
+            let destination =
+                trackers::effective_destination(&tracker, &repo, None).unwrap_or_default();
+            (tracker_id, destination)
+        }
+        (None, provided_destination) => {
+            let (tracker, resolved_destination) =
+                match trackers::resolve_assignment(db, &repo, now).await {
+                    Ok(resolved) => resolved,
+                    Err(trackers::ResolveAssignmentError::Database(error)) => return Err(error),
+                    Err(trackers::ResolveAssignmentError::Refused(error)) => {
+                        return Err(DbError::Database(DbErr::RecordNotFound(error.to_string())));
+                    }
+                };
+            (
+                tracker.id,
+                provided_destination.unwrap_or(resolved_destination),
+            )
         }
     };
     let issue_url_value = if link.url.is_empty() {

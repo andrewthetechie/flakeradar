@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use flakeradar_core::tracker::{ForgeKind, TrackerKind};
-use sea_orm::{ConnectionTrait, Value};
+use sea_orm::{ConnectionTrait, DbErr, Value};
 
 use crate::error::DbError;
 use crate::sql::{get, one, optional_timestamp, rows, text_array};
@@ -58,17 +58,44 @@ pub struct RepoForge {
     pub address: String,
 }
 
-/// A Repo's resolved Tracker, Destination and Forge.
+/// A Repo's Tracker, Destination override, default choice and Forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoAssignment {
     /// The Repo's name.
     pub repo: String,
     /// The Tracker the Repo uses, or `None` when it uses none or no default exists.
     pub tracker: Option<TrackerRow>,
-    /// The effective Destination, when the assignment has one.
+    /// The Repo's own Destination override, when one is set.
     pub destination: Option<String>,
+    /// Whether the Repo uses the default Tracker.
+    pub uses_default: bool,
     /// The Repo's known Forge, when one is set.
     pub forge: Option<RepoForge>,
+}
+
+/// Why a Repo has no usable Tracker and Destination.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AssignmentError {
+    /// The Repo does not exist.
+    #[error("Repo {0} not found")]
+    RepoNotFound(String),
+    /// The Repo is set to use no Tracker.
+    #[error("the Repo uses no Tracker")]
+    NoTracker,
+    /// The Repo needs a Destination for its plugin Tracker.
+    #[error("the Repo's Destination is required")]
+    MissingDestination,
+}
+
+/// Everything resolving a Repo's assignment can fail with.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveAssignmentError {
+    /// The Repo has no Tracker or Destination for a link.
+    #[error(transparent)]
+    Refused(#[from] AssignmentError),
+    /// A statement failed.
+    #[error(transparent)]
+    Database(#[from] DbError),
 }
 
 /// One Tracker read from a row whose columns use the `tracker_` prefix.
@@ -184,7 +211,7 @@ pub async fn ensure_default_github_tracker(
     .await?;
     match row {
         Some(row) => get(&row, "id"),
-        None => Err(DbError::Database(sea_orm::DbErr::RecordNotFound(
+        None => Err(DbError::Database(DbErr::RecordNotFound(
             "the default Tracker was not created".to_owned(),
         ))),
     }
@@ -204,7 +231,7 @@ pub async fn assignments_for_repos(
         return Ok(assignments);
     }
     let sql = "SELECT r.name AS repo_name, r.destination AS repo_destination, \
-        r.forge_kind, r.forge_address, \
+        r.use_default_tracker AS repo_uses_default, r.forge_kind, r.forge_address, \
         tr.id AS tracker_id, tr.name AS tracker_name, tr.kind AS tracker_kind, \
         tr.address AS tracker_address, tr.issue_label AS tracker_issue_label, \
         tr.declined_label AS tracker_declined_label, \
@@ -221,13 +248,8 @@ pub async fn assignments_for_repos(
     for row in rows(db, sql, vec![text_array(repos)]).await? {
         let repo: String = get(&row, "repo_name")?;
         let tracker = tracker_row_from(&row, "tracker_")?;
-        let repo_destination: Option<String> = get(&row, "repo_destination")?;
-        let destination = match &tracker {
-            Some(tracker) => repo_destination
-                .or_else(|| tracker.default_destination.clone())
-                .or_else(|| tracker.kind.is_forge().then(|| repo.clone())),
-            None => None,
-        };
+        let destination: Option<String> = get(&row, "repo_destination")?;
+        let uses_default: bool = get(&row, "repo_uses_default")?;
         let forge_kind: Option<String> = get(&row, "forge_kind")?;
         let forge_address: Option<String> = get(&row, "forge_address")?;
         let forge = match (forge_kind, forge_address) {
@@ -248,11 +270,61 @@ pub async fn assignments_for_repos(
                 repo,
                 tracker,
                 destination,
+                uses_default,
                 forge,
             },
         );
     }
     Ok(assignments)
+}
+
+/// The Destination a Tracker and Repo pair resolves to, when one exists.
+pub(crate) fn effective_destination(
+    tracker: &TrackerRow,
+    repo: &str,
+    repo_destination: Option<String>,
+) -> Option<String> {
+    repo_destination
+        .or_else(|| tracker.default_destination.clone())
+        .or_else(|| tracker.kind.is_forge().then(|| repo.to_owned()))
+}
+
+/// Resolves one Repo to its Tracker and Destination, creating the default
+/// GitHub Tracker when the Repo uses the default and none exists yet.
+///
+/// # Errors
+///
+/// Returns [`ResolveAssignmentError::Refused`] when the Repo does not exist,
+/// uses no Tracker or has no Destination for its plugin Tracker, and
+/// [`ResolveAssignmentError::Database`] when a statement fails.
+pub async fn resolve_assignment(
+    db: &impl ConnectionTrait,
+    repo: &str,
+    now: DateTime<Utc>,
+) -> Result<(TrackerRow, String), ResolveAssignmentError> {
+    let mut assignments = assignments_for_repos(db, &[repo.to_owned()]).await?;
+    let Some(assignment) = assignments.remove(repo) else {
+        return Err(AssignmentError::RepoNotFound(repo.to_owned()).into());
+    };
+    match (assignment.tracker, assignment.uses_default) {
+        (Some(tracker), _) => {
+            let destination = effective_destination(&tracker, repo, assignment.destination)
+                .ok_or(AssignmentError::MissingDestination)?;
+            Ok((tracker, destination))
+        }
+        (None, true) => {
+            let id = ensure_default_github_tracker(db, now).await?;
+            let tracker = tracker_row(db, id).await?.ok_or_else(|| {
+                DbError::Database(DbErr::RecordNotFound(
+                    "the default Tracker was not created".to_owned(),
+                ))
+            })?;
+            let destination = effective_destination(&tracker, repo, assignment.destination)
+                .unwrap_or_else(|| repo.to_owned());
+            Ok((tracker, destination))
+        }
+        (None, false) => Err(AssignmentError::NoTracker.into()),
+    }
 }
 
 /// Records a Tracker's last accepted batch.

@@ -26,6 +26,7 @@ use crate::decision::DecisionKind;
 use crate::error::DbError;
 use crate::issue_links::{fix_unnoted, unlinked};
 use crate::sql::{Fragment, execution_status, fingerprint, get, rows, score};
+use crate::trackers::{self, ResolveAssignmentError};
 
 /// The gate every fileable row must pass, as one value.
 ///
@@ -276,6 +277,25 @@ fn gate_clauses(
     )
 }
 
+/// Resolves one Repo's Tracker and Destination, caching the answer for the batch.
+async fn resolved_for_repo(
+    db: &impl ConnectionTrait,
+    repo: &str,
+    now: DateTime<Utc>,
+    cache: &mut BTreeMap<String, Option<(i32, String)>>,
+) -> Result<Option<(i32, String)>, DbError> {
+    if let Some(found) = cache.get(repo) {
+        return Ok(found.clone());
+    }
+    let found = match trackers::resolve_assignment(db, repo, now).await {
+        Ok((tracker, destination)) => Some((tracker.id, destination)),
+        Err(ResolveAssignmentError::Database(error)) => return Err(error),
+        Err(ResolveAssignmentError::Refused(_)) => None,
+    };
+    let _ = cache.insert(repo.to_owned(), found.clone());
+    Ok(found)
+}
+
 /// The Tests that meet `gate` and still have no open issue.
 ///
 /// `window` is the number of newest Executions the failure minimum counts over,
@@ -293,33 +313,34 @@ pub async fn test_candidates(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<TestCandidate>, DbError> {
     let mut candidates = Vec::new();
+    let mut assignments = BTreeMap::new();
+    let now_utc = now.with_timezone(&Utc);
     for chunk in chunks(test_ids) {
         // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
         let clauses = gate_clauses(&mut binds, gate, "t", EntityKind::Test, now);
         let sql = format!(
-            "SELECT t.*, p.name AS project_name, p.root AS root, r.name AS repo_name, \
-                    tr.id AS tracker_id, \
-                    COALESCE(r.destination, tr.default_destination, \
-                      CASE WHEN tr.kind <> 'plugin' THEN r.name END) AS destination \
+            "SELECT t.*, p.name AS project_name, p.root AS root, r.name AS repo_name \
              FROM test_cases t JOIN projects p ON p.id = t.project_id \
              JOIN repos r ON r.id = p.repo_id \
-             LEFT JOIN trackers manual ON manual.id = r.tracker_id \
-             LEFT JOIN trackers def ON def.is_default \
-             JOIN trackers tr ON tr.id = CASE WHEN r.use_default_tracker THEN def.id \
-               ELSE manual.id END \
              WHERE t.id = ANY({ids}::INTEGER[]){clauses} \
              ORDER BY t.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
+            let repo: String = get(&row, "repo_name")?;
+            let Some((tracker_id, destination)) =
+                resolved_for_repo(db, &repo, now_utc, &mut assignments).await?
+            else {
+                continue;
+            };
             candidates.push(TestCandidate {
                 test: test_row(&row)?,
-                repo: get(&row, "repo_name")?,
+                repo,
                 project: get(&row, "project_name")?,
                 root: get(&row, "root")?,
-                tracker_id: get(&row, "tracker_id")?,
-                destination: get(&row, "destination")?,
+                tracker_id,
+                destination,
             });
         }
     }
@@ -354,32 +375,33 @@ pub async fn job_candidates(
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<JobCandidate>, DbError> {
     let mut candidates = Vec::new();
+    let mut assignments = BTreeMap::new();
+    let now_utc = now.with_timezone(&Utc);
     for chunk in chunks(job_ids) {
         // The id chunk binds first, so every clause the gate adds lands after it.
         let mut binds = Fragment::new(String::new());
         let ids = binds.bind(int_array(chunk));
         let clauses = gate_clauses(&mut binds, gate, "j", EntityKind::Job, now);
         let sql = format!(
-            "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name, \
-                    tr.id AS tracker_id, \
-                    COALESCE(r.destination, tr.default_destination, \
-                      CASE WHEN tr.kind <> 'plugin' THEN r.name END) AS destination \
+            "SELECT j.*, p.name AS pipeline_name, r.name AS repo_name \
              FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
              JOIN repos r ON r.id = p.repo_id \
-             LEFT JOIN trackers manual ON manual.id = r.tracker_id \
-             LEFT JOIN trackers def ON def.is_default \
-             JOIN trackers tr ON tr.id = CASE WHEN r.use_default_tracker THEN def.id \
-               ELSE manual.id END \
              WHERE j.id = ANY({ids}::INTEGER[]) AND p.provider = 'github'{clauses} \
              ORDER BY j.id"
         );
         for row in rows(db, sql, binds.values().to_vec()).await? {
+            let repo: String = get(&row, "repo_name")?;
+            let Some((tracker_id, destination)) =
+                resolved_for_repo(db, &repo, now_utc, &mut assignments).await?
+            else {
+                continue;
+            };
             candidates.push(JobCandidate {
                 job: job_row(&row)?,
                 pipeline: get(&row, "pipeline_name")?,
-                repo: get(&row, "repo_name")?,
-                tracker_id: get(&row, "tracker_id")?,
-                destination: get(&row, "destination")?,
+                repo,
+                tracker_id,
+                destination,
             });
         }
     }
