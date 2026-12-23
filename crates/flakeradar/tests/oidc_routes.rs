@@ -1339,6 +1339,23 @@ async fn own_password_change_disable_and_admin_mfa_reset_cancel_live_links() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert!(!link_is_live(&app, "disabled-link").await);
     assert_eq!(link_cancel_reasons(&db, disabled).await, ["user.disable"]);
+    let created = call(
+        &app,
+        Method::POST,
+        &format!("/api/admin/users/{disabled}/link"),
+        &admin_headers,
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let created_url =
+        Url::parse(created.json()["url"].as_str().expect("a URL")).expect("the URL parses");
+    let hidden = created_url
+        .fragment()
+        .and_then(|fragment| fragment.strip_prefix("link="))
+        .expect("a link secret")
+        .to_owned();
+    assert!(link_is_live(&app, &hidden).await);
     let reply = call(
         &app,
         Method::POST,
@@ -1349,6 +1366,11 @@ async fn own_password_change_disable_and_admin_mfa_reset_cancel_live_links() {
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     assert!(!link_is_live(&app, "disabled-link").await);
+    assert!(!link_is_live(&app, &hidden).await);
+    assert_eq!(
+        link_cancel_reasons(&db, disabled).await,
+        ["user.disable", "user.enable"]
+    );
 
     let cleared = local_user(&db, "cleared", clock.now()).await;
     add_link(&db, cleared, "cleared-link", clock.now()).await;

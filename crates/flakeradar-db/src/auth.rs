@@ -1086,6 +1086,8 @@ pub async fn enable_user(
                 vec![Value::from(user_id)],
             ))
             .await?;
+        let _ =
+            link::cancel_unused(&transaction, user_id, actor, ip, now, Some("user.enable")).await?;
         audit::record(
             &transaction,
             AuditRecord {

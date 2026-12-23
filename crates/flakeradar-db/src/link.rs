@@ -212,6 +212,7 @@ pub async fn cancel(
     now: DateTimeWithTimeZone,
 ) -> Result<bool, AuthError> {
     let transaction = db.begin().await?;
+    crate::login::lock_user(&transaction, user_id).await?;
     if !cancel_unused(&transaction, user_id, actor, ip, now, None).await? {
         transaction.rollback().await?;
         return Ok(false);
