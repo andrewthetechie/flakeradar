@@ -16,12 +16,12 @@ at Keycloak.
    example `flakeradar`.
 3. On **Capability config**, enable **Client authentication** and
    **Standard flow**. Disable direct access grants and implicit flow.
-4. On **Login settings**, set **Valid redirect URIs** to
-   `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` and **Web origins** to
-   `<FLAKERADAR_PUBLIC_URL>`.
-5. On the same **Capability config** step, set **PKCE Method** to `S256`.
+4. On the same **Capability config** screen, set **PKCE Method** to `S256`.
    Keycloak 26.3 and later show it there. In 26.2 and earlier it is **Proof Key
    for Code Exchange Code Challenge Method** under the client's **Advanced** tab.
+5. On **Login settings**, set **Valid redirect URIs** to
+   `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` and **Web origins** to
+   `<FLAKERADAR_PUBLIC_URL>`.
 6. On **Credentials**, copy the client secret.
 
 Set the FlakeRadar settings:
