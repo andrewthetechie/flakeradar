@@ -550,6 +550,79 @@ async fn a_provider_error_redirects_with_provider_refused_and_is_audited() {
 }
 
 #[tokio::test]
+async fn an_error_callback_without_a_matching_state_keeps_a_running_login_cookie() {
+    let provider = MockProvider::start().await;
+    let (_db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    let headers = vec![
+        ("host", "localhost:8000"),
+        ("cookie", started.binding.as_str()),
+    ];
+    for uri in [
+        "/api/auth/oidc/callback?error=access_denied&state=wrong",
+        "/api/auth/oidc/callback?error=access_denied",
+    ] {
+        let reply = call(&app, Method::GET, uri, &headers, None).await;
+        assert_eq!(
+            reply.header("location").as_deref(),
+            Some("/login?provider_error=provider_refused")
+        );
+        assert!(
+            !set_cookies(&reply)
+                .iter()
+                .any(|value| value.starts_with("flakeradar_oidc=")),
+            "the running login cookie stays: {uri}"
+        );
+    }
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER, "{}", signed.text());
+
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/"}), None).await;
+    let matching = format!(
+        "/api/auth/oidc/callback?error=access_denied&state={}",
+        started.state
+    );
+    let reply = call(
+        &app,
+        Method::GET,
+        &matching,
+        &[
+            ("host", "localhost:8000"),
+            ("cookie", started.binding.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        set_cookies(&reply)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_oidc=;") && value.contains("Max-Age=0")),
+        "a matching error clears the binding"
+    );
+    let stopped = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        stopped.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+}
+
+#[tokio::test]
 async fn a_state_is_used_once_expires_and_needs_the_bound_browser() {
     let provider = MockProvider::start().await;
     let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;

@@ -95,14 +95,20 @@ fn append_cookie(response: &mut Response, value: &str) {
     }
 }
 
-fn login_error(state: &AppState, code: &str) -> Response {
+fn error_redirect(state: &AppState, code: &str, clear_binding: bool) -> Response {
     let mut response = (
         StatusCode::SEE_OTHER,
         [(LOCATION, format!("/login?provider_error={code}"))],
     )
         .into_response();
-    append_cookie(&mut response, &binding_cookie(state, "", 0));
+    if clear_binding {
+        append_cookie(&mut response, &binding_cookie(state, "", 0));
+    }
     response
+}
+
+fn login_error(state: &AppState, code: &str) -> Response {
+    error_redirect(state, code, true)
 }
 
 fn refused_login(state: &AppState, return_to: &str, session_cookie: &str) -> Response {
@@ -321,7 +327,18 @@ pub(crate) async fn callback(
     };
     if query.error.is_some() {
         audit_refusal(&state, &client, "provider_refused").await;
-        return Ok(login_error(&state, "provider_refused"));
+        let matching = match (query.state.as_deref(), binding_secret(&state, &headers)) {
+            (Some(state_value), Some(browser_secret)) => oidc_login::claim(
+                state.pool(),
+                &hash_secret(state_value),
+                &hash_secret(&browser_secret),
+                now,
+            )
+            .await?
+            .is_some(),
+            _ => false,
+        };
+        return Ok(error_redirect(&state, "provider_refused", matching));
     }
     let (Some(code), Some(state_value)) = (query.code.as_deref(), query.state.as_deref()) else {
         audit_refusal(&state, &client, "invalid_request").await;
