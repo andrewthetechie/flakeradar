@@ -168,7 +168,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             "name",
         ),
         (
-            json!({"name": "Bad", "kind": "gitlab", "address": "https://github.com"}),
+            json!({"name": "Bad", "kind": "forgejo", "address": "https://github.com"}),
             "kind",
         ),
         (
@@ -1534,9 +1534,29 @@ async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
         &app,
         Method::PATCH,
         &format!("/api/admin/trackers/{id}"),
-        Some(json!({"kind": "gitlab"})),
+        Some(json!({"kind": "plugin"})),
     )
     .await;
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(refused.text().contains("kind"), "{}", refused.text());
+}
+
+#[tokio::test]
+async fn an_admin_creates_a_gitlab_tracker_with_its_web_address() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitLab",
+            "kind": "gitlab",
+            "address": "https://gitlab.com/",
+            "credential": "glpat_secret_token"
+        }),
+    )
+    .await;
+    assert_eq!(created["kind"], json!("gitlab"));
+    assert_eq!(created["address"], json!("https://gitlab.com"));
+    assert_eq!(created["has_credential"], json!(true));
+    assert!(!created.to_string().contains("glpat_secret_token"));
 }

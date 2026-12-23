@@ -1743,3 +1743,143 @@ async fn a_link_route_accepts_a_url_without_a_number_on_a_forge_without_credenti
         json!("https://github.com/acme/app/issues/14")
     );
 }
+
+#[tokio::test]
+async fn a_gitlab_link_builds_gitlab_urls_and_accepts_work_items_links() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = trackers::update_tracker(
+        db.connection(),
+        tracker_id,
+        &trackers::TrackerPatch {
+            kind: Some(TrackerKind::GitLab),
+            address: Some("https://gitlab.com".to_owned()),
+            ..trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let app = test_app(&db);
+    let by_key = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "#12"}),
+    )
+    .await;
+    assert_eq!(by_key.status, StatusCode::OK, "{}", by_key.text());
+    assert_eq!(by_key.json()["issue"]["key"], json!("#12"));
+    assert_eq!(
+        by_key.json()["issue"]["url"],
+        json!("https://gitlab.com/acme/app/-/issues/12")
+    );
+
+    let work_item = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"url": "https://gitlab.com/acme/app/-/work_items/13"}),
+    )
+    .await;
+    assert_eq!(work_item.status, StatusCode::OK, "{}", work_item.text());
+    assert_eq!(work_item.json()["issue"]["key"], json!("#13"));
+
+    let outside = put(
+        &app,
+        &format!("/api/tests/{}/issue?replace=true", test.id),
+        &json!({"url": "https://gitlab.com/other/project/-/issues/14"}),
+    )
+    .await;
+    assert_eq!(outside.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_gitlab_link_by_key_reads_a_nested_destination_and_keeps_its_work_item_url() {
+    use flakeradar::totp_key::TotpKeys;
+    use flakeradar::trackers::credential::{self, TrackerToken};
+    use flakeradar_db::trackers::TrackerPatch;
+    use flakeradar_test_support::{FIXTURE_INSTANT, TEST_KEY};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    let url = format!("{}/group/sub/app/-/work_items/12", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/group%2Fsub%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 10012,
+            "iid": 12,
+            "project_id": 4,
+            "state": "opened",
+            "labels": [],
+            "moved_to_id": null,
+            "web_url": url,
+            "references": {"short": "#12"},
+        })))
+        .mount(&server)
+        .await;
+    let id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _ = trackers::update_tracker(
+        db.connection(),
+        id,
+        &TrackerPatch {
+            kind: Some(TrackerKind::GitLab),
+            address: Some(server.uri()),
+            ..TrackerPatch::default()
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Tracker updates")
+    .expect("the Tracker exists");
+    let keys = TotpKeys::from_map(
+        &std::iter::once(("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+    )
+    .expect("the test keys");
+    let sealed = credential::seal(
+        keys.current.as_ref().expect("the current key"),
+        id,
+        &TrackerToken::new("glpat_link_secret"),
+    )
+    .expect("the credential seals");
+    let _ = trackers::replace_tracker_credential(db.connection(), id, &sealed, FIXTURE_INSTANT)
+        .await
+        .expect("the credential stores");
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("group/sub/app".to_owned()),
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "#12"}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["key"], json!("#12"));
+    assert_eq!(reply.json()["issue"]["url"], json!(url));
+    assert_eq!(
+        server.received_requests().await.expect("record")[0]
+            .url
+            .path(),
+        "/api/v4/projects/group%2Fsub%2Fapp/issues/12"
+    );
+}

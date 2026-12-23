@@ -10,7 +10,7 @@ A runbook repairs one failure. Find your symptom in the table.
 | An API token is in a log, a commit or a chat. | [An API token leaked](leaked-token.md) |
 | A sign-in link is in a log, a commit or a chat. | [A sign-in link leaked](leaked-link.md) |
 | Authenticator codes are refused, or the server cannot read 2FA secrets. | [The encryption key is lost or changed](encryption-key.md) |
-| A flaky test or job has no GitHub issue. | [GitHub issues are not filed](issues-not-filed.md) |
+| A flaky test or job has no issue on its Tracker. | [Issues are not filed](issues-not-filed.md) |
 | No message arrives in Slack or at your webhook. | [Notifications do not arrive](webhooks-not-delivered.md) |
 | You must protect the data, or get it back. | [Back up and restore the database](backup-restore.md) |
 | An admin lost the password or the authenticator. | [Recover a lost admin password or 2FA](../access.md#recover-a-lost-admin-password-or-2fa) |

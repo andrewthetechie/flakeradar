@@ -14,6 +14,7 @@ use crate::trackers::Tracker;
 use crate::trackers::credential::open;
 use crate::trackers::forgejo::ForgejoTracker;
 use crate::trackers::github::GithubTracker;
+use crate::trackers::gitlab::GitLabTracker;
 use crate::trackers::http::Http;
 
 /// Why a Tracker has no client.
@@ -90,6 +91,21 @@ pub fn build(
                 Err(state) => state,
             }
         }
+        flakeradar_core::tracker::TrackerKind::GitLab => {
+            match build_client(&row, credential, keys, |row, token| {
+                GitLabTracker::new(row, token, http.clone())
+                    .map(|client| Arc::new(client) as Arc<dyn Tracker>)
+            }) {
+                Ok(client) => {
+                    return LoadedTracker {
+                        tracker: row,
+                        client: Some(client),
+                        state: TrackerState::Ready,
+                    };
+                }
+                Err(state) => state,
+            }
+        }
         flakeradar_core::tracker::TrackerKind::Forgejo => {
             match build_client(&row, credential, keys, |row, token| {
                 ForgejoTracker::new(row, token, http.clone())
@@ -105,7 +121,7 @@ pub fn build(
                 Err(state) => state,
             }
         }
-        _ => TrackerState::UnsupportedKind,
+        flakeradar_core::tracker::TrackerKind::Plugin => TrackerState::UnsupportedKind,
     };
     LoadedTracker {
         tracker: row,

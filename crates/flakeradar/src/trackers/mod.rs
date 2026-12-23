@@ -7,6 +7,7 @@ pub mod credential;
 pub mod filing;
 pub mod forgejo;
 pub mod github;
+pub mod gitlab;
 pub mod hook;
 pub mod http;
 pub mod links;

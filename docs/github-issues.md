@@ -2,7 +2,8 @@
 
 FlakeRadar can open a GitHub issue when a test or job becomes flaky. It can
 also link issues that other tools or people filed, and it keeps each link
-current.
+current. For GitLab, read [GitLab issues](gitlab-issues.md); for Forgejo,
+read [Forgejo issues](forgejo-issues.md).
 
 ## Turn on issue filing
 
@@ -35,7 +36,7 @@ To turn off this feature, disable the Tracker or remove its credential on the
 sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 
 If an issue that you expect is missing, follow
-[GitHub issues are not filed](runbooks/issues-not-filed.md).
+[Issues are not filed](runbooks/issues-not-filed.md).
 
 ## Filing gate
 
@@ -157,8 +158,13 @@ issue that you linked.
 ```bash
 curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
   -H "X-API-Key: $FLAKERADAR_TOKEN" -H "Content-Type: application/json" \
-  -d '{"number": 123, "url": "https://github.com/owner/name/issues/123"}'
+  -d '{"key": "#123"}'
 ```
+
+Send `url` instead of `key` when the caller has the issue URL. When the Tracker
+has a credential, FlakeRadar reads the issue before storing the link; if the
+Tracker cannot answer, the route answers `503` and stores nothing. A forge
+Tracker without a credential accepts links and builds the URL.
 
 - For a job, use `/api/jobs/{id}/issue`. Get the id from `/api/tests`,
   `/api/jobs` or the MCP tools.

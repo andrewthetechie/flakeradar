@@ -20,6 +20,7 @@ mod batches;
 mod bodies;
 mod client;
 mod filing;
+mod gitlab;
 mod hook;
 mod notes;
 mod policy;
