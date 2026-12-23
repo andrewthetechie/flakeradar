@@ -979,4 +979,44 @@ async fn a_token_scope_accepts_a_nested_repo_name() {
     .await;
     assert_eq!(hidden.status, StatusCode::OK, "{}", hidden.text());
     assert_eq!(hidden.json()["total"], json!(0));
+    let prefix = make_project()
+        .repo("group/sub")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_test_case(&prefix)
+        .name("scoped_prefix")
+        .flakiness_score(0.6)
+        .create(&db)
+        .await;
+    let prefix_token = seed_token(&db, "prefix", AccessLevel::Read, false, &["group/sub"]).await;
+    let prefix_headers = [("x-api-key", prefix_token.as_str())];
+    let deeper = send_json(
+        &app,
+        Method::GET,
+        "/api/tests?repo=group%2Fsub%2Fapp&project=backend",
+        &prefix_headers,
+        None,
+    )
+    .await;
+    assert_eq!(deeper.status, StatusCode::OK, "{}", deeper.text());
+    assert_eq!(
+        deeper.json()["total"],
+        json!(0),
+        "a Scope names one Repo, not its child"
+    );
+    let shorter = send_json(
+        &app,
+        Method::GET,
+        "/api/tests?repo=group%2Fsub&project=backend",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(shorter.status, StatusCode::OK, "{}", shorter.text());
+    assert_eq!(
+        shorter.json()["total"],
+        json!(0),
+        "a nested Scope does not match a parent Repo"
+    );
 }
