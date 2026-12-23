@@ -32,9 +32,11 @@ curl -H "X-API-Key: $FLAKERADAR_TOKEN" \
 ```
 
 Without a valid credential an endpoint answers `401`. A valid credential
-without the required level answers `403`. A Repo outside the Caller's Scope
-answers `404` on reads, exactly as a missing Repo does, and `403` on an
-upload.
+without the required level answers `403`. A by-id read or write of an existing
+row outside the Caller's Scope answers `404`, as a missing id does. A list,
+count or search covers only the Repos in the Scope. A query that names a Repo
+outside the Scope returns no rows or zero counts. The failures endpoint answers
+`404` for a Repo outside the Scope. An upload outside the Scope answers `403`.
 
 ## Authentication, account and admin endpoints
 
