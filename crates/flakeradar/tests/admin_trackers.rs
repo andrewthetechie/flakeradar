@@ -1327,3 +1327,42 @@ async fn a_delete_whose_tracker_vanishes_between_statements_is_not_found() {
         "the refused delete writes no Audit entry"
     );
 }
+
+#[tokio::test]
+async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "Codeberg",
+            "kind": "forgejo",
+            "address": "https://codeberg.org/forgejo/",
+            "credential": "forgejo_secret_token"
+        }),
+    )
+    .await;
+    assert_eq!(created["kind"], json!("forgejo"));
+    assert_eq!(created["address"], json!("https://codeberg.org/forgejo"));
+    assert_eq!(created["credential_state"], json!("ready"));
+    let id = json_id(&created);
+    let changed = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "github"})),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+    assert_eq!(changed.json()["kind"], json!("github"));
+    assert_eq!(changed.json()["has_credential"], json!(false));
+    let refused = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "gitlab"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text().contains("kind"), "{}", refused.text());
+}

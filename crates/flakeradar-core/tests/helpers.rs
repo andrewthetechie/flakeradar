@@ -124,3 +124,32 @@ fn body_digest_is_sha256_hex() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
+
+#[test]
+fn tracker_issue_urls_and_display_keys_follow_the_kind() {
+    use flakeradar_core::helpers::{issue_display_key, tracker_issue_url};
+    use flakeradar_core::tracker::TrackerKind;
+
+    assert_eq!(
+        tracker_issue_url(
+            TrackerKind::GitHub,
+            "https://gitlab.com/",
+            "group/sub/app",
+            "#12"
+        ),
+        "https://gitlab.com/group/sub/app/issues/12"
+    );
+    assert_eq!(
+        tracker_issue_url(
+            TrackerKind::GitLab,
+            "https://gitlab.com",
+            "group/sub/app",
+            "12"
+        ),
+        "https://gitlab.com/group/sub/app/-/issues/12"
+    );
+    assert_eq!(issue_display_key(TrackerKind::GitHub, "12"), "12");
+    assert_eq!(issue_display_key(TrackerKind::GitLab, "12"), "#12");
+    assert_eq!(issue_display_key(TrackerKind::Forgejo, "#7"), "#7");
+    assert_eq!(issue_display_key(TrackerKind::Plugin, "QA-1"), "QA-1");
+}

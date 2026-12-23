@@ -1195,24 +1195,28 @@
         "type": "object"
       },
       "IssueLinkIn": {
-        "description": "A human's Issue link decision.",
+        "description": "A human's Issue link decision: a key or a URL.",
         "properties": {
+          "key": {
+            "description": "The issue's display key, such as `12` or `#12`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "number": {
-            "description": "The GitHub issue number.",
+            "description": "The issue number, the legacy spelling of the key.",
             "format": "int64",
             "type": "integer"
           },
           "url": {
-            "description": "The issue's url, when the caller has one.",
+            "description": "The issue's URL, when the caller has one.",
             "type": [
               "string",
               "null"
             ]
           }
         },
-        "required": [
-          "number"
-        ],
         "type": "object"
       },
       "IssueOut": {

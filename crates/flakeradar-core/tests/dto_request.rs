@@ -513,3 +513,24 @@ fn a_job_url_that_is_not_a_string_is_an_issue() {
     let issues = validated(&body).expect_err("a url is a string");
     assert_eq!(issues.len(), 1, "{issues:?}");
 }
+
+#[test]
+fn an_issue_link_body_takes_a_key_or_a_url() {
+    let by_key: IssueLinkIn =
+        serde_json::from_value(json!({"key": "#12"})).expect("a body with only a key deserializes");
+    assert_eq!(by_key.key.as_deref(), Some("#12"));
+    assert_eq!(by_key.number, 0);
+    let by_url: IssueLinkIn =
+        serde_json::from_value(json!({"url": "https://github.com/o/r/issues/3"}))
+            .expect("a body with only a url deserializes");
+    assert_eq!(
+        by_url.url.as_deref(),
+        Some("https://github.com/o/r/issues/3")
+    );
+    let empty =
+        IssueLinkIn::from_value(&serde_json::Map::new()).expect_err("an empty body is refused");
+    assert_eq!(empty.len(), 1);
+    let bad_key = IssueLinkIn::from_value(json!({"key": "  "}).as_object().expect("an object"))
+        .expect_err("an empty key is refused");
+    assert_eq!(bad_key[0].r#type, "string_too_short");
+}

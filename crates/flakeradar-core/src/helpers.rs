@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::model::{Tier, Trend};
 use crate::text::strip_wire_whitespace;
+use crate::tracker::TrackerKind;
 use crate::types::Score;
 
 /// The age, in days, of the Score history point a trend is measured from.
@@ -180,8 +181,43 @@ pub fn escape_like(text: &str) -> String {
 #[must_use]
 pub fn issue_url(web_base: &str, repo: &str, number: Option<i64>) -> Option<String> {
     let number = number?;
+    Some(tracker_issue_url(
+        TrackerKind::GitHub,
+        web_base,
+        repo,
+        &number.to_string(),
+    ))
+}
+
+/// The issue URL one Tracker kind builds for a Destination and issue id.
+///
+/// GitLab puts `/-/` before `issues`; Forgejo and plugins use the GitHub shape.
+#[must_use]
+pub fn tracker_issue_url(
+    kind: TrackerKind,
+    web_base: &str,
+    destination: &str,
+    issue_id: &str,
+) -> String {
     let base = web_base.trim_end_matches('/');
-    Some(format!("{base}/{repo}/issues/{number}"))
+    let destination = destination.trim_matches('/');
+    let id = issue_id.trim_start_matches('#');
+    match kind {
+        TrackerKind::GitLab => format!("{base}/{destination}/-/issues/{id}"),
+        TrackerKind::GitHub | TrackerKind::Forgejo | TrackerKind::Plugin => {
+            format!("{base}/{destination}/issues/{id}")
+        }
+    }
+}
+
+/// The display key one Tracker kind stores for an issue id.
+#[must_use]
+pub fn issue_display_key(kind: TrackerKind, issue_id: &str) -> String {
+    let id = issue_id.trim_start_matches('#');
+    match kind {
+        TrackerKind::GitLab | TrackerKind::Forgejo => format!("#{id}"),
+        TrackerKind::GitHub | TrackerKind::Plugin => id.to_owned(),
+    }
 }
 
 /// A reported file path made relative to the Repo root.

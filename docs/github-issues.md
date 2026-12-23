@@ -11,6 +11,9 @@ PAT with Issues:write on your repos. The credential is stored encrypted with
 `FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Set the Tracker's issue
 label there too. A new Tracker uses `flakeradar`.
 
+GitHub Enterprise may work through a custom Tracker address, but it is not
+tested.
+
 When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
 

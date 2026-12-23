@@ -5,9 +5,11 @@
 pub mod bodies;
 pub mod credential;
 pub mod filing;
+pub mod forgejo;
 pub mod github;
 pub mod hook;
 pub mod http;
+pub mod links;
 pub mod notes;
 pub mod policy;
 pub mod registry;
@@ -19,6 +21,7 @@ pub use bodies::{
     test_issue_body,
 };
 pub use filing::REOPEN_COMMENT;
+pub use forgejo::ForgejoTracker;
 pub use github::{API_BASE, API_VERSION, Answer, Api, GithubTracker, Success, TransportError};
 pub use notes::note_fixed_for_clients;
 pub use policy::{Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action};
@@ -206,4 +209,11 @@ pub trait Tracker: Send + Sync {
         &'a self,
         issues: &'a [IssueRef],
     ) -> BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>>;
+    /// Finds one issue in `destination` by its key or its URL.
+    fn find_issue<'a>(
+        &'a self,
+        destination: &'a str,
+        key: Option<&'a str>,
+        url: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<FoundIssue, TrackerError>>;
 }

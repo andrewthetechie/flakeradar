@@ -23,5 +23,6 @@ mod filing;
 mod hook;
 mod notes;
 mod policy;
+mod shared;
 mod support;
 mod sync;

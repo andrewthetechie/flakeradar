@@ -377,7 +377,7 @@ async fn repo_assignments_list_every_repo_in_name_order_and_assign_stores_a_choi
 }
 
 #[tokio::test]
-async fn web_base_maps_public_github_and_strips_api_v3() {
+async fn web_base_maps_public_github_and_strips_one_rest_suffix() {
     let db = TestDb::new().await.expect("a test database");
     let public = insert(&db, &github("GitHub", true, None)).await;
     assert_eq!(
@@ -388,28 +388,35 @@ async fn web_base_maps_public_github_and_strips_api_v3() {
             .web_base(),
         "https://github.com"
     );
-    let mut api = github("Self", false, None);
-    api.address = "https://git.example/api/v3".to_owned();
-    let id = insert(&db, &api).await;
-    assert_eq!(
-        trackers::tracker_row(db.connection(), id)
-            .await
-            .expect("the Tracker reads")
-            .expect("the Tracker exists")
-            .web_base(),
-        "https://git.example"
-    );
-    let mut stub = github("Stub", false, None);
-    stub.address = "http://127.0.0.1:8080/".to_owned();
-    let id = insert(&db, &stub).await;
-    assert_eq!(
-        trackers::tracker_row(db.connection(), id)
-            .await
-            .expect("the Tracker reads")
-            .expect("the Tracker exists")
-            .web_base(),
-        "http://127.0.0.1:8080"
-    );
+    let cases = [
+        ("https://git.example/api/v3", "https://git.example"),
+        ("https://git.example/api/v4", "https://git.example"),
+        ("https://git.example/api/v4/", "https://git.example"),
+        ("https://git.example/api/v1", "https://git.example"),
+        (
+            "https://example.com/gitlab/api/v4",
+            "https://example.com/gitlab",
+        ),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+        (
+            "https://example.com/api/v3/api/v4",
+            "https://example.com/api/v3",
+        ),
+    ];
+    for (index, (address, expected)) in cases.into_iter().enumerate() {
+        let mut row = github(&format!("Self {index}"), false, None);
+        row.address = address.to_owned();
+        let id = insert(&db, &row).await;
+        assert_eq!(
+            trackers::tracker_row(db.connection(), id)
+                .await
+                .expect("the Tracker reads")
+                .expect("the Tracker exists")
+                .web_base(),
+            expected,
+            "{address}"
+        );
+    }
 }
 
 #[tokio::test]

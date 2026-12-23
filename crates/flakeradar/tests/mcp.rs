@@ -2379,3 +2379,24 @@ async fn stored_non_http_job_urls_are_filtered_on_mcp() {
     .await;
     assert_eq!(body["failed_jobs"][0]["url"], "");
 }
+
+#[tokio::test]
+async fn link_issue_takes_a_key_or_a_url() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let flaky = seed(&db).await;
+    let by_key = call(&app, "link_issue", json!({"key": "#31", "test_id": flaky})).await;
+    assert_eq!(by_key["issue"]["key"], "31");
+    assert_eq!(
+        by_key["issue"]["url"],
+        "https://github.com/andrewthetechie/writers-app/issues/31"
+    );
+    let own_url = "https://github.com/andrewthetechie/writers-app/issues/31";
+    let again = call(
+        &app,
+        "link_issue",
+        json!({"url": own_url, "test_id": flaky}),
+    )
+    .await;
+    assert_eq!(again["issue"]["key"], "31");
+}
