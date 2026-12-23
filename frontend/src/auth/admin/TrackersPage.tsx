@@ -73,7 +73,9 @@ export function TrackersPage() {
 
   const confirmDelete = useConfirmAction(() => setDeleting(null));
 
-  const runTest = async (tracker: TrackerInfo) => {
+  // `saved` follows a credential save: a test that does not answer is then
+  // reported as a failed test, so that it never reads as a failed save.
+  const runTest = async (tracker: TrackerInfo, saved = false) => {
     setTesting(tracker.id);
     setTestResult(null);
     setError(null);
@@ -82,7 +84,12 @@ export function TrackersPage() {
       setTestResult({ tracker: tracker.name, ok: result.ok, detail: result.detail });
       await reload();
     } catch (e) {
-      setError(errorDetail(e));
+      if (saved) {
+        setTestResult({ tracker: tracker.name, ok: false, detail: errorDetail(e) });
+        await reload();
+      } else {
+        setError(errorDetail(e));
+      }
     } finally {
       setTesting(null);
     }
@@ -204,6 +211,7 @@ export function TrackersPage() {
           onSaved={async () => {
             setSettingCredential(null);
             await reload();
+            await runTest(settingCredential, true);
           }}
         />
       )}

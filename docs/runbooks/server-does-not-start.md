@@ -41,6 +41,7 @@ Find your message. Each variable is in `.env`.
 | `FLAKERADAR_OIDC_<NAME>: must` | Another OIDC setting has an invalid value. The message names the setting. | Correct the named variable. `FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS` is a whole number from 1 to 168. Claim names are 1 to 128 characters with no control characters. |
 | `FLAKERADAR_PUBLIC_URL: must be an https origin, or http on localhost, for provider login` | Provider login needs a public origin that can be an OAuth issuer. | Set `FLAKERADAR_PUBLIC_URL` to the public `https://` origin, or `http://` on localhost, with no path. |
 | `is not a FLAKERADAR_* assignment` | A line of `.env` is not `KEY=value`. The message gives the line number. | Correct that line. |
+| `is a removed setting` | An old `FLAKERADAR_GITHUB_*` variable is still present in `.env` or in the environment, also with an empty value. The message names the variable and its replacement. | Rename it to the setting the message names, or remove it and use the Trackers page. See [Upgrading to 0.6](../upgrading-to-0.6.md). |
 | `must be a PostgreSQL URL` or `is not a URL` | `FLAKERADAR_DATABASE_URL` is wrong. | Use `postgresql://user:pass@host:5432/db`. |
 | `connecting to the database` | PostgreSQL is down, or the address or password is wrong. | See [The database is not reachable](#the-database-is-not-reachable). |
 | `this database was not created by FlakeRadar` | The database holds another application's tables. | Point `FLAKERADAR_DATABASE_URL` at an empty database. |

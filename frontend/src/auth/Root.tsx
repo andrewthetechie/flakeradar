@@ -136,9 +136,6 @@ export default function Root() {
   // query included (`/?repo=x&test=9` comes back after login); /login and
   // /setup keep the `?next=` they already carry.
   if (!me || lostSession) {
-    // Any path of the app is a return target, dashboard and its query included
-    // (`/?repo=x&test=9` comes back after login); /login and /setup keep the
-    // `?next=` they already carry.
     const target = isAuthPage(location.path)
       ? returnTargetFrom(location.search)
       : `${location.path}${location.search}`;

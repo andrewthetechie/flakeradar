@@ -4420,6 +4420,9 @@
           "409": {
             "description": "Name exists or credential key is missing"
           },
+          "415": {
+            "description": "Content-Type must be application/json"
+          },
           "422": {
             "description": "A field breaks its rule"
           }
@@ -4616,6 +4619,9 @@
           },
           "409": {
             "description": "Credential key is missing"
+          },
+          "415": {
+            "description": "Content-Type must be application/json"
           },
           "422": {
             "description": "The credential breaks its rule"

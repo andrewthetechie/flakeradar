@@ -8,11 +8,9 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::StatusCode;
-use axum::http::header::{
-    CACHE_CONTROL, CONTENT_TYPE, ORIGIN, RETRY_AFTER, SET_COOKIE, USER_AGENT,
-};
+use axum::http::header::{CACHE_CONTROL, ORIGIN, RETRY_AFTER, SET_COOKIE, USER_AGENT};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,12 +27,12 @@ use flakeradar_db::login::{self, Credentials, SignIn, Ticket};
 use flakeradar_db::{DbError, totp as totp_store, trackers};
 use sea_orm::TransactionTrait as _;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::app::AppState;
 use crate::caller::{client_ip, is_https, origin_matches, session_cookie, session_cookie_name};
 use crate::error::{ApiError, RouteError, RouteResult};
+use crate::extract::SecretJson;
 use crate::login_guard::{Key, Limit, Route, Throttled};
 use crate::refusals::{self, AUTH_REFUSED};
 use crate::totp;
@@ -111,43 +109,6 @@ impl FromRequestParts<AppState> for Client {
             foreign_origin: parts.headers.contains_key(ORIGIN) && !same_origin,
             same_origin,
         }))
-    }
-}
-
-/// A JSON body that holds secrets.
-///
-/// The app's usual extractor quotes a refused value back to the client; this one
-/// never repeats any of the body.
-pub(crate) struct SecretJson<T>(pub T);
-
-impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for SecretJson<T> {
-    type Rejection = ApiError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        // A cross-site form cannot send JSON without a preflight.
-        let json = req
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-        if !json {
-            return Err(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Content-Type must be application/json",
-            ));
-        }
-        let bytes = axum::body::Bytes::from_request(req, state)
-            .await
-            .map_err(|refusal| {
-                ApiError::new(refusal.status(), "The request body cannot be read")
-            })?;
-        serde_json::from_slice(&bytes).map(Self).map_err(|_error| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "The request body must be a JSON object with the documented fields",
-            )
-        })
     }
 }
 

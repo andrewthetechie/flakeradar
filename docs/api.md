@@ -187,6 +187,7 @@ A repo delete clears these rows in one transaction:
 - all its projects, tests, runs, executions and score history.
 - its pipelines, jobs and job executions.
 - its reports in any status, `pending` and `failed` included.
+- its Issue links and remembered closes.
 
 FlakeRadar normalizes the names, so `ACME/App` deletes `acme/app`. An unknown
 repo gives `404`. The response is

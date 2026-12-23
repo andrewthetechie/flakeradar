@@ -17,16 +17,19 @@ It also shows the credential state, last success, and last error.
 
 1. Click `Create Tracker`.
 2. Enter `Name`, choose `GitHub`, `GitLab` or `Forgejo` as the kind, and enter
-   `Address`. For GitHub, use `https://github.com`, a stub server URL, or a
-   GitHub Enterprise Server URL. For GitLab, use `https://gitlab.com` or the
-   server's web address; see [GitLab issues](gitlab-issues.md) for the token
-   scope and expiry. For Forgejo, use the server's web address, such as
+   `Address`. Every User who can read a Repo sees the name in `issue.tracker`.
+   The name is also in `/metrics`. Keep hostnames that you do not share out of
+   names. For GitHub, use `https://github.com`, a stub server URL, or a GitHub
+   Enterprise Server URL. For GitLab, use `https://gitlab.com` or the server's
+   web address; see [GitLab issues](gitlab-issues.md) for the token scope and
+   expiry. For Forgejo, use the server's web address, such as
    `https://codeberg.org`, and include a subpath when the server runs under
    one. See [Forgejo issues](forgejo-issues.md) for its token scope and labels.
 3. Set `Issue label` (`flakeradar`) and `Declined label` (`wontfix`).
 4. Optionally enter `Default Destination`.
 5. Select `Default Tracker` when this Tracker serves Repos that use the default.
-   At most one Tracker is the default. New Trackers start enabled.
+   At most one Tracker is the default. The dialog selects `Default Tracker` for
+   you when no Tracker is the default. New Trackers start enabled.
 6. Save the Tracker. Then set its credential on the row. FlakeRadar seals the
    credential with `FLAKERADAR_ENCRYPTION_KEY`. Without that key, the server
    refuses to save a credential with `409`.
@@ -43,7 +46,9 @@ and remembered closes stay on the Tracker.
 
 Click `Test connection` to call the Tracker and write its health. Filing,
 checking issues, and testing the connection update `last_success_at` or
-`last_error_at` and `last_error`.
+`last_error_at` and `last_error`. Replacing the credential, and a start-up that
+encrypts it again under a new key, clear the last error. The next call writes it
+again when it fails. After you save a credential, the page tests the connection.
 
 A failed call does not expose the credential in the answer, logs, or Audit log.
 A disabled Tracker files nothing, checks nothing, and keeps its links. Enable

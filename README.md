@@ -139,6 +139,7 @@ has the full guide:
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |
 | [GitHub issues](docs/github-issues.md) | Automatic issue filing, the filing gate, and linking issues filed elsewhere. |
+| [Trackers and Repos](docs/trackers.md) | Trackers, credentials, Repo assignment, and Tracker health. |
 | [GitLab issues](docs/gitlab-issues.md) | GitLab Trackers, nested group Destinations, declined labels and issue links. |
 | [Forgejo issues](docs/forgejo-issues.md) | Filing issues on Forgejo or Codeberg, the declined label, and the rule for a 404. |
 | [Notifications](docs/notifications.md) | Slack and webhook messages when a test or job becomes flaky or recovers. |

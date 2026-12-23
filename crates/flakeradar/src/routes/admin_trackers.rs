@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, RouteError, RouteResult};
-use crate::extract::{ApiJson, ApiPath, ApiQuery, FromJsonObject, Validate};
+use crate::extract::{ApiJson, ApiPath, ApiQuery, FromJsonObject, SecretJson, Validate};
 use crate::totp_key::TotpKeys;
 use crate::trackers::credential::{self, TrackerToken};
 use crate::trackers::http::validate_address;
@@ -92,19 +92,7 @@ fn decode_body<T: serde::de::DeserializeOwned>(
     })
 }
 
-impl FromJsonObject for TrackerCreateIn {
-    fn from_object(object: &Map<String, Value>) -> crate::error::ApiResult<Self> {
-        decode_body(object)
-    }
-}
-
 impl FromJsonObject for TrackerPatchIn {
-    fn from_object(object: &Map<String, Value>) -> crate::error::ApiResult<Self> {
-        decode_body(object)
-    }
-}
-
-impl FromJsonObject for TrackerCredentialIn {
     fn from_object(object: &Map<String, Value>) -> crate::error::ApiResult<Self> {
         decode_body(object)
     }
@@ -176,15 +164,10 @@ fn check_credential(value: &str, issues: &mut Vec<ValidationIssue>) {
             "credential",
             format!("credential must be at most {CREDENTIAL_MAX} bytes"),
         ));
-    } else if value.trim() != value {
+    } else if value.bytes().any(|byte| !(0x21..=0x7E).contains(&byte)) {
         issues.push(value_error(
             "credential",
-            "credential must not start or end with whitespace",
-        ));
-    } else if value.chars().any(char::is_control) {
-        issues.push(value_error(
-            "credential",
-            "credential must not contain control characters",
+            "credential must be visible ASCII without spaces",
         ));
     }
 }
@@ -318,11 +301,11 @@ pub async fn get_tracker(
 /// # Errors
 ///
 /// Answers the admin session, 409 or 422.
-#[utoipa::path(post, path = "/api/admin/trackers", tag = "admin", responses((status = 201, body = TrackerOut), (status = 409, description = "Name exists or credential key is missing"), (status = 422, description = "A field breaks its rule")), security(("session" = [])))]
+#[utoipa::path(post, path = "/api/admin/trackers", tag = "admin", responses((status = 201, body = TrackerOut), (status = 409, description = "Name exists or credential key is missing"), (status = 415, description = "Content-Type must be application/json"), (status = 422, description = "A field breaks its rule")), security(("session" = [])))]
 pub async fn create_tracker(
     State(state): State<AppState>,
     auth: Auth,
-    ApiJson(body): ApiJson<TrackerCreateIn>,
+    SecretJson(body): SecretJson<TrackerCreateIn>,
 ) -> RouteResult<(StatusCode, Json<TrackerOut>)> {
     admin(&state, &auth, "tracker.create", None).await?;
     let mut issues = Vec::new();
@@ -507,12 +490,12 @@ pub async fn update_tracker(
 /// # Errors
 ///
 /// Answers the admin session, 404, 409 or 422.
-#[utoipa::path(put, path = "/api/admin/trackers/{id}/credential", tag = "admin", params(("id" = i64, Path, description = "The Tracker's id")), request_body = TrackerCredentialIn, responses((status = 200, body = TrackerOut), (status = 404, description = "Tracker not found"), (status = 409, description = "Credential key is missing"), (status = 422, description = "The credential breaks its rule")), security(("session" = [])))]
+#[utoipa::path(put, path = "/api/admin/trackers/{id}/credential", tag = "admin", params(("id" = i64, Path, description = "The Tracker's id")), request_body = TrackerCredentialIn, responses((status = 200, body = TrackerOut), (status = 404, description = "Tracker not found"), (status = 409, description = "Credential key is missing"), (status = 415, description = "Content-Type must be application/json"), (status = 422, description = "The credential breaks its rule")), security(("session" = [])))]
 pub async fn replace_credential(
     State(state): State<AppState>,
     auth: Auth,
     ApiPath(path): ApiPath<TrackerPath>,
-    ApiJson(body): ApiJson<TrackerCredentialIn>,
+    SecretJson(body): SecretJson<TrackerCredentialIn>,
 ) -> RouteResult<Json<TrackerOut>> {
     let id = tracker_id(path)?;
     admin(&state, &auth, "tracker.credential", Some(&id.to_string())).await?;

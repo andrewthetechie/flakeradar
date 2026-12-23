@@ -891,7 +891,7 @@ pub struct Settings {
     pub trusted_proxy_ranges: Vec<ipnet::IpNet>,
     /// Whether MCP sign-in fetches Client ID Metadata Documents.
     pub oauth_client_metadata: bool,
-    /// The encryption keys, which today seal TOTP secrets, from
+    /// The encryption keys, which seal 2FA secrets and Tracker credentials, from
     /// `FLAKERADAR_ENCRYPTION_KEY`, `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` or
     /// their `_FILE` forms.
     pub totp_keys: TotpKeys,

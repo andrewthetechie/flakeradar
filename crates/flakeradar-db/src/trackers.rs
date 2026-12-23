@@ -759,7 +759,7 @@ pub async fn update_tracker(
         "UPDATE trackers SET name = $2, kind = $3, address = $4, issue_label = $5, \
          declined_label = $6, default_destination = $7, enabled = $8, is_default = $9, \
          credential_key_id = NULL, credential_nonce = NULL, credential_ciphertext = NULL, \
-         updated_at = $10 WHERE id = $1"
+         last_error_at = NULL, last_error = NULL, updated_at = $10 WHERE id = $1"
     } else {
         "UPDATE trackers SET name = $2, kind = $3, address = $4, issue_label = $5, \
          declined_label = $6, default_destination = $7, enabled = $8, is_default = $9, \
@@ -803,7 +803,8 @@ pub async fn replace_tracker_credential(
         .execute_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
             "UPDATE trackers SET credential_key_id = $2, credential_nonce = $3, \
-             credential_ciphertext = $4, updated_at = $5 WHERE id = $1",
+             credential_ciphertext = $4, last_error_at = NULL, last_error = NULL, \
+             updated_at = $5 WHERE id = $1",
             [
                 Value::from(id),
                 Value::from(sealed.key_id.clone()),
