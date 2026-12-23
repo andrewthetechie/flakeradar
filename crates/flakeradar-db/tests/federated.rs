@@ -836,3 +836,38 @@ async fn the_last_local_admin_cannot_be_disabled_deleted_or_demoted_with_a_feder
             .expect("admin check")
     );
 }
+
+#[tokio::test]
+async fn a_federated_login_ends_the_previous_session_secret() {
+    let db = TestDb::new().await.expect("a test database");
+    let user = pending_user(&db, "p").await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let link_id = make_link(&db, user, "link", now).await;
+    let (_session_id, previous) = db_auth::create_session(db.connection(), user, now, None, None)
+        .await
+        .expect("a previous session");
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("new-sub"),
+        Some(link_id),
+        SignInFacts {
+            ip: Some("127.0.0.1"),
+            user_agent: Some("federated-test"),
+            previous_secret: Some(&previous),
+        },
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(
+        matches!(outcome, SignInOutcome::SignedIn { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        db_auth::resolve_session(db.connection(), &previous, now, chrono::Duration::hours(24))
+            .await
+            .expect("session lookup")
+            .is_none(),
+        "the previous session cookie no longer works"
+    );
+}

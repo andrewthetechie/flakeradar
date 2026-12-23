@@ -306,3 +306,19 @@ fn login_secrets_do_not_appear_in_debug_output() {
     assert!(!debug.contains("secret-nonce"), "{debug}");
     assert!(!debug.contains("secret-verifier"), "{debug}");
 }
+
+#[tokio::test]
+async fn creating_a_link_for_a_missing_user_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let result = link::create(
+        db.connection(),
+        999_999,
+        "secret",
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await;
+    assert!(matches!(result, Err(AuthError::NotFound(_))), "{result:?}");
+}
