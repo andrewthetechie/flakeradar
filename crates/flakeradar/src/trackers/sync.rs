@@ -266,6 +266,7 @@ async fn slice_tracker(
             state.done = true;
             break;
         };
+        let mut rearm_issue_id: Option<String> = None;
         let checked = match result {
             Ok(outcomes) => {
                 if outcomes.first().is_some_and(|outcome| {
@@ -321,13 +322,18 @@ async fn slice_tracker(
                     Some(IssueOutcome::Moved {
                         readable: Some(found),
                         ..
-                    }) => issue_links::Check::Moved {
-                        destination: found.destination,
-                        issue_id: found.issue_id,
-                        key: found.key,
-                        url: found.url,
-                        state: found.state,
-                    },
+                    }) => {
+                        if found.close_reason == CloseReason::Completed {
+                            rearm_issue_id = Some(found.issue_id.clone());
+                        }
+                        issue_links::Check::Moved {
+                            destination: found.destination,
+                            issue_id: found.issue_id,
+                            key: found.key,
+                            url: found.url,
+                            state: found.state,
+                        }
+                    }
                     Some(IssueOutcome::Moved { readable: None, .. }) => {
                         tracing::info!(
                             name: "tracker.sync.issue_moved_unreadable",
@@ -439,6 +445,18 @@ async fn slice_tracker(
             }
         };
         record_check(db, target, &row, checked, now).await;
+        if let Some(issue_id) = rearm_issue_id {
+            record_check_for(
+                db,
+                target,
+                row.entity_id,
+                row.tracker_id,
+                &issue_id,
+                issue_links::Check::Rearmed,
+                now,
+            )
+            .await;
+        }
     }
     if state.next >= state.rows.len() {
         state.done = true;
@@ -463,14 +481,35 @@ async fn record_check(
     check: issue_links::Check,
     at: DateTime<Utc>,
 ) {
+    record_check_for(
+        db,
+        target,
+        row.entity_id,
+        row.tracker_id,
+        &row.issue_id,
+        check,
+        at,
+    )
+    .await;
+}
+
+async fn record_check_for(
+    db: &impl sea_orm::ConnectionTrait,
+    target: EntityKind,
+    entity_id: i32,
+    tracker_id: i32,
+    issue_id: &str,
+    check: issue_links::Check,
+    at: DateTime<Utc>,
+) {
     if let Err(error) = issue_links::record_check(
         db,
         issue_links::IssueTarget {
             entity: target,
-            entity_id: row.entity_id,
+            entity_id,
         },
-        row.tracker_id,
-        &row.issue_id,
+        tracker_id,
+        issue_id,
         check,
         at,
     )

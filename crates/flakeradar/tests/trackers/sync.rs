@@ -1946,6 +1946,45 @@ async fn a_renamed_repo_moves_the_link_to_its_new_destination() {
 }
 
 #[tokio::test]
+async fn a_moved_issue_closed_as_completed_is_a_remembered_close_after_one_pass() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    stamp_link(&db, EntityKind::Test, test, stamp().number(12).checked()).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/acme/new/issues/12"),
+        )
+        .mount(&server)
+        .await;
+    let moved_url = format!("{}/acme/new/issues/12", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/new/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "closed",
+            "state_reason": "completed",
+            "repository_url": "https://api.github.com/repos/acme/new",
+            "html_url": moved_url
+        })))
+        .mount(&server)
+        .await;
+    sync(&db, &server).await;
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert_eq!(
+        link.number, None,
+        "the completed close re-arms in the same pass"
+    );
+    assert_eq!(link.last_closed_number, Some(12));
+    assert_eq!(
+        link.url.as_deref(),
+        Some(format!("{}/acme/new/issues/12", server.uri()).as_str()),
+        "the remembered close names the moved URL"
+    );
+}
+
+#[tokio::test]
 async fn a_transfer_to_an_unreadable_place_marks_the_link_moved_and_files_nothing() {
     let db = TestDb::new().await.expect("a test database");
     let test = flaky_test(&db).await;
