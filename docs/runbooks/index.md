@@ -15,6 +15,7 @@ A runbook repairs one failure. Find your symptom in the table.
 | You must protect the data, or get it back. | [Back up and restore the database](backup-restore.md) |
 | An admin lost the password or the authenticator. | [Recover a lost admin password or 2FA](../access.md#recover-a-lost-admin-password-or-2fa) |
 | An upgrade from 0.4 to 0.5 failed. | [If something goes wrong](../upgrading-to-0.5.md#if-something-goes-wrong) |
+| An upgrade from 0.5 to 0.6 failed, or start-up says `is a removed setting`. | [Upgrading to 0.6](../upgrading-to-0.6.md) |
 
 ## Before you start
 

@@ -10,7 +10,7 @@ Every request to FlakeRadar needs a credential. A request comes from a **User** 
 | Upload a Report, link or unlink an issue, retry or delete a failed Report | A User or API token at `write` level or higher, inside its Scope |
 | Quarantine or acknowledge a Test or Job | A User at `write` level or higher, inside its Scope. An API token gets `403` |
 | Read `/metrics` | A User or API token with a Scope of all Repos |
-| Manage Users and API tokens, read the Audit log, delete a Repo or Project | An admin User session only |
+| Manage Users and API tokens, manage Trackers and Repo Tracker assignment, read the Audit log, delete a Repo or Project | An admin User session only |
 | Sign in, provider login, link preview, first-run page, health checks, API description, OAuth discovery | Open |
 | `/mcp/` | A User signed in through [OAuth](mcp.md). An API token gets `401` |
 
@@ -208,7 +208,7 @@ The Users table shows the `Login method`, the last provider login, the provider 
 
 - `read` reads Repo data and the quarantine list inside the Scope.
 - `write` adds uploads, Issue links, Report retry and delete, and quarantine and acknowledge for a User.
-- `admin` adds User and API token management, the Audit log, and Repo and Project delete. An admin always covers all Repos.
+- `admin` adds User and API token management, Tracker management and Repo Tracker assignment, the Audit log, and Repo and Project delete. An admin always covers all Repos.
 
 A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowercases every name in the list. Lists, counts, and searches show only the Repos in the Scope.
 

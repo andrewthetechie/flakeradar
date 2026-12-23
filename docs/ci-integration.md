@@ -392,7 +392,8 @@ The response has these fields:
   above 0 means that some results are missing.
 - `failures` has one entry for each test that failed or errored in a run of
   that attempt. Each entry has the current `tier`, `flakiness_score`,
-  `confirmed_flake_count`, `clean_streak` and `quarantined` of the test, so
+  `confirmed_flake_count`, `clean_streak` and `quarantined` of the test, and
+  `issue`, its Issue link object or `null`, so
   you can apply your own threshold. `new` is `true` while the test was first
   seen fewer than `NEW_TEST_DAYS` days ago, so a recently added test can be
   told apart from an old test that started to flake. `infra_suspect` is `true`
@@ -407,7 +408,8 @@ The response has these fields:
   first 1 KB of the failure message. The list holds at most 500 entries. When
   there are more, `truncated` is `true`, and `total_failures` gives the full
   count.
-- `failed_jobs` lists the failed jobs of that attempt. `outcome` is `explained`
+- `failed_jobs` lists the failed jobs of that attempt. Each entry carries
+  `issue`, the Issue link object of the job or `null`. `outcome` is `explained`
   when a failing test in the same job explains the failure. It is also
   `explained` when the job is a summary job (`summary: true`) and another
   non-summary job in the attempt failed. It is `unexplained` for a failure in

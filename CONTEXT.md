@@ -261,7 +261,7 @@ Whoever made a request: a User or an API token.
 _Avoid_: Actor, principal, client
 
 **Access level**:
-What a Caller may do inside its Scope: read, or write, which includes read. A User can also be an admin, who manages Users and API tokens, reads the Audit log and always has a Scope of all Repos. An API token is never an admin.
+What a Caller may do inside its Scope: read, or write, which includes read. A User can also be an admin, who manages Users, API tokens, Trackers and Repo Tracker assignment, reads the Audit log and always has a Scope of all Repos. An API token is never an admin.
 _Avoid_: Role, permission
 
 **Scope**:

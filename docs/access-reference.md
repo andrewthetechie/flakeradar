@@ -27,7 +27,7 @@ Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/aut
 |---|---|
 | `read` | Read Repo data and the quarantine list inside the Scope. Read `/metrics` when the Scope covers all Repos. |
 | `write` | All `read` actions. Upload Reports, link and unlink issues, retry and delete failed Reports inside the Scope. A User also quarantines and acknowledges Tests and Jobs inside the Scope. |
-| `admin` | All `write` actions. Manage Users and API tokens, read the Audit log, and delete Repos and Projects. An admin always has all Repos. |
+| `admin` | All `write` actions. Manage Users and API tokens, manage Trackers and Repo Tracker assignment, read the Audit log, and delete Repos and Projects. An admin always has all Repos. |
 
 An API token has `read` or `write` access, never `admin`. Quarantine and acknowledge need a User session at `write` level or higher. An API token that tries them gets `403` with `This credential cannot make that decision`.
 
@@ -172,6 +172,7 @@ Common actions:
 - MCP: `mcp.approve`, `mcp.disconnect`, plus `issue.link` and `issue.unlink` with `client_name`.
 - Audit: `audit.export`.
 - Read counts: `read.repos`, `read.tests`, `read.summary`, `read.jobs`, `read.quarantine`, `read.reports`, `read.ci_runs`, `read.metrics`, `read.mcp`.
+- Refused reads and tests: `tracker.read`, `tracker.test`, `repo.read`. The server records each on a refusal only.
 
 A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`. A `user.create` entry records `login_method` as `local` or `federated`. A `user.convert` entry records `from` and `to`. A `link.create` or `link.replace` entry names the User id as target and records `replaced` and `expires_at`. A `link.use` entry records `replaced`. A `link.cancel` entry records `reason` when an account change caused the cancellation.
 
