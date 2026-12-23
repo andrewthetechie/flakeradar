@@ -1,4 +1,4 @@
-//! Shared GitLab Tracker suite: one set of scenarios over a stub per kind.
+//! Shared Tracker suite: one set of scenarios over a stub per kind.
 
 // Rust guideline compliant 2026-07-21
 
@@ -1158,7 +1158,7 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
         let test = make_test_case(&project)
             .suite("unit")
             .classname("tests.test_cart")
-            .name("test_total\n/close ```")
+            .name("test_total @octocat\n/close ```")
             .flakiness_score(0.5)
             .confirmed_flake_count(2)
             .file("tests/test_cart.py")
