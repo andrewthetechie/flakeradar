@@ -30,6 +30,21 @@ nothing but `actions/deploy-pages`, and needs the `github-pages`
 environment. Code from crates and PyPI never runs with the publishing
 permissions.
 
+## Where the look comes from
+
+The site uses the colours, fonts and favicon of the dashboard.
+
+- The build reads the two theme blocks of `frontend/src/styles.css` and the
+  favicon of `frontend/index.html`. To change a colour, change it there. The
+  build stops and names the token if a theme lacks one that the site needs.
+- The fonts are copies in `site/_static/fonts/`. If the dashboard changes its
+  fonts, replace these files and the `@font-face` rules in
+  `site/_static/flakeradar-base.css`.
+- The header is in `site/_templates/page.html`. The API page and the rustdoc
+  entry page get a copy of it from `site/_ext/generate.py`. Change both.
+- The API page styles some Redoc elements by their structure. After a Redoc
+  update, open the API page in both themes.
+
 ## 1. Switch GitHub Pages on
 
 One-time, in the repository settings:

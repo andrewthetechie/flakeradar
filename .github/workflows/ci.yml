@@ -821,6 +821,9 @@ jobs:
               - '.gitignore'
               - 'Cargo.toml'
               - 'frontend/openapi.json'
+              # The site reads its colours and favicon from the dashboard.
+              - 'frontend/src/styles.css'
+              - 'frontend/index.html'
               - 'crates/flakeradar/tests/fixtures/mcp-tools-list.json'
               - 'crates/flakeradar/tests/fixtures/cli/help.txt'
               - 'crates/flakeradar/tests/cli_help.rs'

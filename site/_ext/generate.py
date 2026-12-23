@@ -21,6 +21,10 @@ Runs from the repository root and writes only under ``target/``:
 The pages are MyST; the Sphinx source tree reaches them through the
 ``site/generated`` and ``site/reference/generated`` symlinks.
 
+- ``target/site-theme/`` — the dashboard's colour tokens and favicon, read
+  from ``frontend/src/styles.css`` and ``frontend/index.html``, so the site
+  has no copy of either. Sphinx takes it as a static directory.
+
 Run ``python3 site/_ext/generate.py --check`` in CI to fail when a committed
 input changed without a rebuild, or plain to write the files.
 """
@@ -31,11 +35,34 @@ import os
 import re
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent.parent
 GEN = REPO / "target/site-gen"
 STATIC = REPO / "target/site-static"
+THEME = REPO / "target/site-theme"
+
+STYLES = REPO / "frontend/src/styles.css"
+DASHBOARD_HTML = REPO / "frontend/index.html"
+
+# The colour tokens the site's CSS and the API page use. Both theme blocks of
+# the dashboard stylesheet must define each one.
+NEEDED_TOKENS = (
+    "page",
+    "surface",
+    "surface-2",
+    "line",
+    "baseline",
+    "text",
+    "text-2",
+    "muted",
+    "signal",
+    "link",
+    "status-good",
+    "status-critical",
+    "scrim",
+)
 
 OPENAPI = REPO / "frontend/openapi.json"
 MCP_TOOLS = REPO / "crates/flakeradar/tests/fixtures/mcp-tools-list.json"
@@ -157,51 +184,200 @@ def cli_page(help_text: str, version: str) -> str:
     )
 
 
-def http_api_page() -> str:
-    """The static Redoc page; every resource is a relative, same-site link."""
-    return """<!DOCTYPE html>
-<html lang="en">
-  <head>
+def read_tokens(css: str) -> dict[str, dict[str, str]]:
+    """The ``dark`` and ``light`` custom properties of the dashboard stylesheet.
+
+    Raises ``ValueError`` when a theme block or a token in ``NEEDED_TOKENS`` is
+    missing.
+    """
+    themes = {}
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    for selector, body in re.findall(r"([^{};]+)\{([^{}]*)\}", css):
+        for theme in ("dark", "light"):
+            if f':root[data-theme="{theme}"]' in [p.strip() for p in selector.split(",")]:
+                themes[theme] = {
+                    name: value.strip()
+                    for name, value in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", body)
+                }
+    for theme in ("dark", "light"):
+        if theme not in themes:
+            raise ValueError(
+                f'frontend/src/styles.css has no :root[data-theme="{theme}"] '
+                "block; the documentation site reads its colours from it"
+            )
+        missing = [name for name in NEEDED_TOKENS if name not in themes[theme]]
+        if missing:
+            names = ", ".join(f"--{name}" for name in missing)
+            raise ValueError(
+                f"frontend/src/styles.css: the {theme} theme lacks {names}; "
+                "the documentation site needs it"
+            )
+    return themes
+
+
+def tokens_css(themes: dict[str, dict[str, str]]) -> str:
+    """The site's CSS variables: dark by default, light on request and in print."""
+
+    def block(selector: str, theme: str) -> str:
+        lines = [f"  color-scheme: {theme};"]
+        lines += [f"  --{name}: {value};" for name, value in themes[theme].items()]
+        return "\n".join([f"{selector} {{", *lines, "}"])
+
+    return "\n".join(
+        [
+            "/* Generated from frontend/src/styles.css by site/_ext/generate.py. */",
+            block(":root", "dark"),
+            block(':root[data-theme="light"]', "light"),
+            "@media print {",
+            block(':root, :root[data-theme="dark"]', "light"),
+            "}",
+            "",
+        ]
+    )
+
+
+def favicon_svg(index_html: str) -> str:
+    """The dashboard's favicon, decoded from the data URI in its ``index.html``."""
+    match = re.search(r'rel="icon"\s+href="data:image/svg\+xml,([^"]+)"', index_html)
+    if not match:
+        raise ValueError("frontend/index.html no longer has an inline SVG favicon")
+    return urllib.parse.unquote(match.group(1)) + "\n"
+
+
+# The same mark, theme button and GitHub link as the header the Sphinx pages
+# get from site/_templates/page.html.
+_PAGE_HEADER = """<div class="fr-bar">
+      <div class="fr-header" role="banner">
+        <a class="fr-brand" href="../">
+          <svg width="22" height="22" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.25" opacity="0.45"/>
+            <circle cx="8" cy="8" r="3.75" fill="none" stroke="currentColor" stroke-width="1.25" opacity="0.7"/>
+            <circle cx="8" cy="8" r="1.6" fill="currentColor"/>
+          </svg>
+          <span>FlakeRadar</span>
+        </a>
+        <a class="fr-sub" href="../">documentation</a>
+        <span class="fr-spacer"></span>
+        <button type="button" class="fr-btn fr-icon" data-fr-theme aria-label="Switch theme">
+          <svg class="fr-sun" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1"/></svg>
+          <svg class="fr-moon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7Z"/></svg>
+        </button>
+        <a class="fr-btn" href="https://github.com/andrewthetechie/flakeradar">GitHub</a>
+      </div>
+    </div>"""
+
+
+def _page_head(title: str) -> str:
+    """The head of a hand-written page one directory below the site root."""
+    return f"""<head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FlakeRadar HTTP API</title>
-    <style>
-      body { margin: 0; padding: 0; }
-    </style>
-  </head>
-  <body>
+    <title>{title}</title>
+    <link rel="icon" href="../_static/favicon.svg" />
+    <link rel="stylesheet" href="../_static/flakeradar-tokens.css" />
+    <link rel="stylesheet" href="../_static/flakeradar-base.css" />
+    <script src="../_static/flakeradar-theme.js"></script>
+  </head>"""
+
+
+def http_api_page(themes: dict[str, dict[str, str]]) -> str:
+    """The static Redoc page; every resource is a relative, same-site link."""
+    tokens = json.dumps(themes, sort_keys=True).replace("<", "\\u003c")
+    return f"""<!DOCTYPE html>
+<html lang="en" class="no-js">
+  {_page_head("FlakeRadar HTTP API")}
+  <body class="fr-api">
+    {_PAGE_HEADER}
+    <noscript>
+      <p class="fr-page">This page needs JavaScript.
+        <a href="http-api-endpoints/">Read the endpoint list instead.</a></p>
+    </noscript>
     <div id="redoc-container"></div>
     <script src="../redoc.standalone.js"></script>
     <script>
-      // The spec is the generated copy next to this page; the theme hides the
-      // download button because the site must not request another host.
-      Redoc.init("../openapi.json", { hideDownloadButton: true },
-        document.getElementById("redoc-container"));
+      const TOKENS = {tokens};
+      {_REDOC_INIT}
     </script>
   </body>
 </html>
 """
 
 
+_REDOC_INIT = """// Redoc computes shades from these colours, so it gets the token
+      // values themselves, not CSS variables.
+      const t = TOKENS[document.documentElement.dataset.theme];
+      const sans = '"IBM Plex Sans Variable", system-ui, sans-serif';
+      const mono = '"IBM Plex Mono", ui-monospace, monospace';
+      const answer = (color) =>
+        ({ color: color, backgroundColor: t["surface-2"], tabTextColor: color });
+      const theme = {
+        colors: {
+          primary: { main: t.link },
+          success: { main: t["status-good"] },
+          warning: { main: t.signal },
+          error: { main: t["status-critical"] },
+          gray: { 50: t["surface-2"], 100: t.line },
+          text: { primary: t.text, secondary: t["text-2"] },
+          border: { dark: t.line, light: t.line },
+          responses: {
+            success: answer(t["status-good"]), error: answer(t["status-critical"]),
+            redirect: answer(t.signal), info: answer(t.link)
+          },
+          http: {
+            get: t.link, post: t["status-good"], put: t.signal, patch: t.signal,
+            delete: t["status-critical"], options: t.muted, head: t.muted,
+            basic: t.muted, link: t.link
+          }
+        },
+        schema: {
+          linesColor: t.baseline, typeNameColor: t["text-2"], typeTitleColor: t.muted,
+          requireLabelColor: t["status-critical"], nestedBackground: t.page,
+          arrow: { color: t.muted }
+        },
+        typography: {
+          fontSize: "14px", fontFamily: sans, smoothing: "antialiased",
+          headings: { fontFamily: sans, fontWeight: "600" },
+          code: {
+            fontSize: "13px", fontFamily: mono, color: t.text,
+            backgroundColor: t["surface-2"], wrap: true
+          },
+          links: { color: t.link, visited: t.link, hover: t.link }
+        },
+        sidebar: {
+          backgroundColor: t.page, textColor: t["text-2"], activeTextColor: t.text,
+          groupItems: { textTransform: "none" }, level1Items: { textTransform: "none" },
+          arrow: { color: t.muted }
+        },
+        rightPanel: { backgroundColor: t.surface, textColor: t.text },
+        codeBlock: { backgroundColor: t.page },
+        fab: { backgroundColor: t.surface, color: t.text }
+      };
+      // Redoc takes its theme once, so a theme change reloads the page.
+      document.addEventListener("fr-theme", () => location.reload());
+      // The spec is the generated copy next to this page; the download button
+      // stays hidden because the site must not request another host.
+      Redoc.init("../openapi.json", { hideDownloadButton: true, theme: theme },
+        document.getElementById("redoc-container"));"""
+
+
 def rustdoc_index(crates: list[str]) -> str:
     """The entry page for the copied rustdoc, one link per crate."""
     items = "\n".join(
-        f'    <li><a href="{crate}/index.html"><code>{crate}</code></a></li>'
+        f'      <li><a href="{crate}/index.html"><code>{crate}</code></a></li>'
         for crate in crates
     )
     return f"""<!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FlakeRadar Rust API</title>
-  </head>
+<html lang="en" class="no-js">
+  {_page_head("FlakeRadar Rust API")}
   <body>
-    <h1>FlakeRadar Rust API</h1>
-    <p>Rustdoc for the workspace crates.</p>
-    <ul>
+    {_PAGE_HEADER}
+    <main class="fr-page">
+      <h1>FlakeRadar Rust API</h1>
+      <p>Rustdoc for the workspace crates.</p>
+      <ul class="fr-list">
 {items}
-    </ul>
+      </ul>
+    </main>
   </body>
 </html>
 """
@@ -242,7 +418,14 @@ def generate(check: bool) -> None:
     spec = json.dumps(openapi).replace("<version>", version)
     write(STATIC / "openapi.json", json.dumps(json.loads(spec), indent=2) + "\n", check)
     write(STATIC / "redoc.standalone.js", patched_redoc(), check)
-    write(STATIC / "reference/http-api.html", http_api_page(), check)
+    themes = read_tokens(STYLES.read_text(encoding="utf-8"))
+    write(THEME / "flakeradar-tokens.css", tokens_css(themes), check)
+    write(
+        THEME / "favicon.svg",
+        favicon_svg(DASHBOARD_HTML.read_text(encoding="utf-8")),
+        check,
+    )
+    write(STATIC / "reference/http-api.html", http_api_page(themes), check)
     write(GEN / "rustdoc-index.html", rustdoc_index(CRATES), check)
 
     tools = json.loads(MCP_TOOLS.read_text(encoding="utf-8"))["tools"]
@@ -266,9 +449,13 @@ def main() -> None:
         help="fail when a generated file differs instead of writing it",
     )
     args = parser.parse_args()
-    if not args.check and STATIC.exists():
-        shutil.rmtree(STATIC)
-    generate(args.check)
+    if not args.check:
+        for directory in (STATIC, THEME):
+            shutil.rmtree(directory, ignore_errors=True)
+    try:
+        generate(args.check)
+    except ValueError as error:
+        sys.exit(f"generate.py: {error}")
 
 
 if __name__ == "__main__":

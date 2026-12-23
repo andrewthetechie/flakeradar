@@ -26,7 +26,8 @@ build() {
   python3 site/_ext/generate.py
 
   echo "== building rustdoc =="
-  RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+  # rustdoc keeps its own look; only its default theme matches the site's.
+  RUSTDOCFLAGS="-D warnings --default-theme dark" cargo doc --no-deps --workspace
   mkdir -p "$OUT"
   rm -rf "$OUT/rustdoc"
   cp -R target/doc "$OUT/rustdoc"

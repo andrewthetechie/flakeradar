@@ -39,6 +39,8 @@ extensions = [
     # Our own: sends links that leave the site (ADRs, samples, source files)
     # to GitHub, and fails the build on a link target that does not exist.
     "repo_links",
+    # Our own: syntax colours for both themes, chosen by the header's theme.
+    "highlight",
 ]
 
 # No ```mermaid fence exists in the docs today, so no Mermaid extension is
@@ -76,6 +78,23 @@ _STATIC = Path(
     os.environ.get("FLAKERADAR_SITE_STATIC", _REPO / "target/site-static")
 )
 html_extra_path = [str(_STATIC)]
+
+# The site looks like the dashboard: templates for the header, CSS over Furo,
+# and the fonts the dashboard uses, served from this site. The colour tokens
+# and the favicon come from the dashboard's sources through generate.py.
+_THEME = _REPO / "target/site-theme"
+templates_path = ["_templates"]
+html_static_path = ["_static", str(_THEME)]
+html_favicon = str(_THEME / "favicon.svg")
+html_css_files = ["flakeradar-tokens.css", "flakeradar-base.css", "flakeradar.css"]
+# The header holds the brand and the search box, so the sidebar is the tree.
+html_sidebars = {
+    "**": [
+        "sidebar/scroll-start.html",
+        "sidebar/navigation.html",
+        "sidebar/scroll-end.html",
+    ]
+}
 
 html_title = "FlakeRadar documentation"
 

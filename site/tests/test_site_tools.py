@@ -7,6 +7,7 @@ Run with: python3 -m unittest discover -s site/tests -v
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -96,6 +97,76 @@ class GenerateTests(unittest.TestCase):
         page = generate.rustdoc_index(generate.CRATES)
         for crate in generate.CRATES:
             self.assertIn(f'href="{crate}/index.html"', page)
+
+
+class TokenTests(unittest.TestCase):
+    """The site's colours come from the dashboard stylesheet and nowhere else."""
+
+    def stylesheet(self, dark, light):
+        def body(names):
+            return "".join(f"  --{name}: #{index:06x};\n" for index, name in names)
+
+        return (
+            '@import "tailwindcss";\n'
+            "/* a comment with { braces } */\n"
+            f':root,\n:root[data-theme="dark"] {{\n{body(dark)}}}\n'
+            f':root[data-theme="light"] {{\n{body(light)}}}\n'
+            "@layer base { body { color: red; } }\n"
+        )
+
+    def setUp(self):
+        self.all = list(enumerate(generate.NEEDED_TOKENS))
+
+    def test_both_theme_blocks_are_read(self):
+        themes = generate.read_tokens(self.stylesheet(self.all, self.all[::-1]))
+        self.assertEqual(themes["dark"]["page"], "#000000")
+        self.assertEqual(set(themes["light"]), set(generate.NEEDED_TOKENS))
+
+    def test_a_missing_token_is_named_with_its_theme(self):
+        light = [pair for pair in self.all if pair[1] != "signal"]
+        with self.assertRaisesRegex(ValueError, "light theme lacks --signal"):
+            generate.read_tokens(self.stylesheet(self.all, light))
+
+    def test_a_missing_theme_block_fails(self):
+        with self.assertRaisesRegex(ValueError, 'data-theme="dark"'):
+            generate.read_tokens(":root { --page: #000; }")
+
+    def test_the_dashboard_stylesheet_has_every_token(self):
+        themes = generate.read_tokens(generate.STYLES.read_text(encoding="utf-8"))
+        self.assertNotEqual(themes["dark"]["page"], themes["light"]["page"])
+
+    def test_the_css_is_dark_by_default_and_light_in_print(self):
+        themes = generate.read_tokens(self.stylesheet(self.all, self.all[::-1]))
+        css = generate.tokens_css(themes)
+        self.assertTrue(css.split(":root {")[1].startswith("\n  color-scheme: dark;"))
+        self.assertIn("color-scheme: light;", css.split("@media print")[1])
+
+    def test_the_favicon_is_the_dashboards(self):
+        html = '<link rel="icon" href="data:image/svg+xml,%3Csvg%3E%3C/svg%3E" />'
+        self.assertEqual(generate.favicon_svg(html), "<svg></svg>\n")
+        with self.assertRaisesRegex(ValueError, "favicon"):
+            generate.favicon_svg("<html></html>")
+
+    def test_the_api_page_carries_both_themes(self):
+        themes = generate.read_tokens(generate.STYLES.read_text(encoding="utf-8"))
+        page = generate.http_api_page(themes)
+        self.assertIn(themes["dark"]["page"], page)
+        self.assertIn(themes["light"]["page"], page)
+
+    def test_the_site_has_no_colour_of_its_own(self):
+        for path in sorted((REPO / "site").glob("_*/*")):
+            if path.suffix in {".css", ".js", ".html", ".py"}:
+                with self.subTest(path=path.name):
+                    text = path.read_text(encoding="utf-8")
+                    self.assertNotRegex(text, r"#[0-9a-fA-F]{6}\b|rgba?\(")
+
+    def test_each_font_the_css_names_is_in_the_tree(self):
+        static = REPO / "site/_static"
+        css = (static / "flakeradar-base.css").read_text(encoding="utf-8")
+        named = re.findall(r'url\("([^"]+)"\)', css)
+        self.assertEqual(len(named), 4)
+        for name in named:
+            self.assertTrue((static / name).is_file(), name)
 
 
 class CheckTests(unittest.TestCase):
