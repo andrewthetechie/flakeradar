@@ -627,7 +627,7 @@ pub async fn sign_in_with_wait(
         return commit_refusal(transaction, &actor, facts.ip, SignInRefusal::Disabled, now).await;
     }
 
-    if link.is_none() {
+    let Some(link_id) = link else {
         // Known identity: the row must still name this User.
         let owner = identity_owner(&transaction, &identity.issuer, &identity.subject, true).await?;
         if owner != Some(user_id) {
@@ -710,19 +710,9 @@ pub async fn sign_in_with_wait(
         .await?;
         transaction.commit().await?;
         return Ok(SignInOutcome::SignedIn { user_id, secret });
-    }
+    };
 
     // Link path: claim under lock without stamping, refuse without spending.
-    let Some(link_id) = link else {
-        return commit_refusal(
-            transaction,
-            &actor,
-            facts.ip,
-            SignInRefusal::LinkUnknown,
-            now,
-        )
-        .await;
-    };
     let claim = link::claim(&transaction, link_id, now).await?;
     let link_row = match claim {
         LinkClaim::Claimed(row) if row.user_id == user_id => row,

@@ -1083,8 +1083,13 @@ mod tests {
                 Body::from_stream(stream::iter(chunks))
             }),
         );
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
         });
 
         let settings = OidcSettings {
@@ -1122,8 +1127,49 @@ mod tests {
             .await
             .expect_err("a chunked transport body over the limit is refused");
         assert!(matches!(error, HttpError::TooLarge), "{error:?}");
-        server.abort();
+        let _ = shutdown.send(());
+        server.await.expect("the server stops");
     }
+
+    #[tokio::test]
+    async fn a_body_that_ends_before_its_chunked_terminator_is_a_failed_request() {
+        use super::{HttpError, HttpRequest, HttpTransport};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("the address").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                .await
+                .expect("the first chunk is sent");
+            stream
+                .shutdown()
+                .await
+                .expect("the connection closes early");
+        });
+        let transport = HttpTransport {
+            client: reqwest::Client::new(),
+            limit: 1024,
+        };
+        let mut request = HttpRequest::new(Vec::new());
+        *request.method_mut() = axum::http::Method::GET;
+        *request.uri_mut() = format!("http://127.0.0.1:{port}/")
+            .parse()
+            .expect("the request URI parses");
+        let error = transport
+            .call_inner(request)
+            .await
+            .expect_err("a body without its final chunk is refused");
+        assert!(matches!(error, HttpError::Failed), "{error:?}");
+        server.await.expect("the server task finishes");
+    }
+
     #[tokio::test]
     async fn a_key_refresh_without_a_newer_copy_fetches_and_replaces_the_same_generation() {
         use super::{CachedProvider, OidcClient};
@@ -1148,8 +1194,13 @@ mod tests {
             .expect("a loopback port");
         let port = listener.local_addr().expect("the address").port();
         let app = Router::new().route("/jwks", get(|| async { axum::Json(json!({"keys": []})) }));
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
         });
         let issuer = format!("http://127.0.0.1:{port}");
         let metadata: CoreProviderMetadata = serde_json::from_value(json!({
@@ -1198,7 +1249,99 @@ mod tests {
             .await
             .expect("a missing cache does not skip the fetch");
         assert_eq!(refreshed.generation, 2);
-        server.abort();
+        let _ = shutdown.send(());
+        server.await.expect("the server stops");
+    }
+
+    #[tokio::test]
+    async fn a_key_refresh_keeps_a_newer_cache_set_while_its_fetch_waited() {
+        use super::{CachedProvider, OidcClient};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        use axum::Router;
+        use axum::routing::get;
+        use openidconnect::core::{CoreJsonWebKeySet, CoreProviderMetadata};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("the address").port();
+        let issuer = format!("http://127.0.0.1:{port}");
+        let metadata: CoreProviderMetadata = serde_json::from_value(json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("the metadata parses");
+        let jwks = CoreJsonWebKeySet::new(Vec::new());
+        let fetched_at = chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00")
+            .expect("a fixed instant");
+        let current = CachedProvider {
+            metadata: metadata.clone().set_jwks(jwks.clone()),
+            jwks: jwks.clone(),
+            iss_parameter_supported: false,
+            generation: 1,
+            fetched_at,
+        };
+        let newer = CachedProvider {
+            metadata: metadata.set_jwks(jwks.clone()),
+            jwks,
+            iss_parameter_supported: false,
+            generation: 2,
+            fetched_at,
+        };
+        let settings = OidcSettings {
+            issuer: issuer.clone(),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = Arc::new(
+            OidcClient::new(settings, &PublicUrl::parse("http://localhost:8000"))
+                .expect("the client builds"),
+        );
+        let mut cache = client.cache.lock().await;
+        cache.provider = Some(current.clone());
+        cache.last_jwks_refresh = None;
+        drop(cache);
+        let handler_client = Arc::clone(&client);
+        let app = Router::new().route(
+            "/jwks",
+            get(move || {
+                let client = Arc::clone(&handler_client);
+                let newer = newer.clone();
+                async move {
+                    let mut cache = client.cache.lock().await;
+                    cache.provider = Some(newer);
+                    cache.next_generation = 2;
+                    axum::Json(json!({"keys": []}))
+                }
+            }),
+        );
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        let refreshed = client
+            .refresh_jwks(&current, fetched_at)
+            .await
+            .expect("the newer cached keys are returned");
+        assert_eq!(refreshed.generation, 2);
+        let _ = shutdown.send(());
+        server.await.expect("the server stops");
     }
 
     #[tokio::test]
