@@ -31,7 +31,7 @@ values.
 | `flakeradar_processor_leader` | 1 when a process holds the advisory lock of the report processor. |
 | `flakeradar_tests{tier}` | The number of tests in each tier: `flaky`, `suspect` or `stable`. |
 | `flakeradar_jobs{tier}` | The number of jobs in each tier. |
-| `flakeradar_tracker_failing` | 1 for each enabled failing Tracker, 0 for each enabled healthy Tracker, labeled by Tracker name. Disabled Trackers are omitted. |
+| `flakeradar_tracker_failing` | 1 for each enabled failing Tracker, 0 for each enabled healthy Tracker, labeled by Tracker name. FlakeRadar omits disabled Trackers. |
 | `flakeradar_totp_unreadable_secrets` | How many Users with 2FA enabled have a secret no configured key opens. |
 | `flakeradar_last_report_processed_timestamp_seconds` | The Unix time of the last processed report that FlakeRadar still keeps. |
 
@@ -67,6 +67,12 @@ scrape_configs:
       - targets: ["localhost:8000"]
 ```
 
+`GET /metrics` reports each enabled Tracker as
+`flakeradar_tracker_failing{tracker="<name>"}` with `1` for failing and `0` for
+healthy. FlakeRadar omits disabled Trackers. A Tracker with an unreadable credential
+fails after start-up writes its error. A Tracker that never had a credential
+entered is not failing. See [Trackers and Repos](trackers.md#tracker-health).
+
 An alert for a queue that stops draining:
 
 ```yaml
@@ -75,3 +81,13 @@ An alert for a queue that stops draining:
 ```
 
 When it fires, follow [Reports stay pending](runbooks/queue-stuck.md).
+
+An alert for a failing Tracker:
+
+```yaml
+- alert: FlakeRadarTrackerFailing
+  expr: flakeradar_tracker_failing == 1
+```
+
+When it fires, open `/admin/trackers` to see the error and test the connection.
+See [Trackers and Repos](trackers.md#tracker-health).

@@ -145,7 +145,7 @@ The CLI has no sign-in. Any person with the binary or image, the database URL, a
 
 ## Manage Users in the web UI
 
-Only an admin User session can open `/admin/users`. The admin navigation has tabs `Users`, `API tokens`, `Trackers`, `Repos`, and `Audit log`. A failing enabled Tracker shows admins a banner on every page and sets the `flakeradar_tracker_failing` gauge; the `Trackers` page shows its last success and last error and tests the connection.
+Only an admin User session can open `/admin/users`. The admin navigation has tabs `Users`, `API tokens`, `Trackers`, `Repos`, and `Audit log`. A failing enabled Tracker shows admins a banner on every page and sets the `flakeradar_tracker_failing` gauge. The `Trackers` page shows its last success and last error and tests the connection. See [Trackers and Repos](trackers.md).
 
 ### Create a User
 
