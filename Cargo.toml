@@ -29,6 +29,9 @@ aes-gcm = { version = "0.11", default-features = false }
 altcha = { version = "1.1", default-features = false }
 anyhow = { version = "1", default-features = false }
 argon2 = { version = "0.6", default-features = false }
+# `default-features = false` does not turn `simd-unsafe` off: hyper-util and
+# rmcp take the defaults, and Cargo unifies features. Our code uses only the
+# scalar `general_purpose` engines.
 base64 = { version = "0.23", default-features = false }
 axum = { version = "0.8", default-features = false }
 chrono = { version = "0.4", default-features = false }
