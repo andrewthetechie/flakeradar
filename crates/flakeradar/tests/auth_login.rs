@@ -28,7 +28,7 @@ use flakeradar_core::account::{LoginOut, MeOut};
 use flakeradar_core::auth::{AccessLevel, Caller, UserOut};
 use flakeradar_db::auth::{self as db_auth, NewUser};
 use flakeradar_db::clock::Clock;
-use flakeradar_test_support::{Reply, TestDb, send, settings};
+use flakeradar_test_support::{CapturedLog, Reply, TestDb, send, settings};
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
 use totp_rs::{Builder, Secret};
@@ -2120,4 +2120,68 @@ async fn a_right_password_that_stops_at_the_second_factor_is_recorded() {
     let entry = "audit_events WHERE action = 'login.second_factor_required' \
                  AND outcome = 'ok' AND caller_name = 'ada'";
     assert_eq!(site.count(entry).await, 1);
+}
+
+// Linux refuses the allocation outright unless it always overcommits.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_nobody() {
+    let mode = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").expect("the mode");
+    assert_ne!(mode.trim(), "1", "needs vm.overcommit_memory 0 or 2");
+    // HTTPS, where a counted failure shows as a captcha demand.
+    let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
+    site.user("ada", AccessLevel::Read, false).await;
+    let cookie = site.signed_in("ada").await;
+    let sessions = site.count("sessions").await;
+    let audited = site.count("audit_events").await;
+    let run = |sql: &'static str| async {
+        site.db
+            .connection()
+            .execute_unprepared(sql)
+            .await
+            .expect("the hash is rewritten");
+    };
+    // The stored hash now asks for 4 TiB.
+    run("UPDATE users SET password_hash = replace(password_hash, 'm=19456', 'm=4294967295')").await;
+
+    let log = CapturedLog::install();
+    // More attempts than it takes to be asked for a captcha.
+    for password in [PASSWORD, "not-the-password-9!", PASSWORD, PASSWORD] {
+        let reply = site.login("ada", password).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.json(), json!({"detail": "Internal Server Error"}));
+    }
+    let change = json!({"current_password": PASSWORD, "new_password": NEW_PASSWORD});
+    let reply = site
+        .post("/api/account/password", Some(&cookie), change)
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let direct = db_auth::verify_login(site.db.connection(), "ada", PASSWORD).await;
+    assert!(
+        matches!(direct, Err(db_auth::AuthError::Hashing(_))),
+        "{direct:?}"
+    );
+    assert_eq!(site.count("sessions").await, sessions);
+    assert_eq!(site.count("audit_events").await, audited);
+    // The client is told nothing; the operator is told the cause.
+    let causes = log.lines_holding("a password could not be hashed or checked");
+    assert_eq!(causes.len(), 5, "{causes:?}");
+    assert!(
+        causes.iter().all(|line| line.contains("out of memory")),
+        "{causes:?}"
+    );
+    drop(log);
+
+    run("UPDATE users SET password_hash = replace(password_hash, 'm=4294967295', 'm=19456')").await;
+    let reply = site.login("ada", "not-the-password-9!").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.json(),
+        json!({"detail": "Invalid username or password", "captcha_required": false})
+    );
+
+    // A hash that is unusable for itself stays a plain refusal.
+    run("UPDATE users SET password_hash = replace(password_hash, 'v=19', 'v=18')").await;
+    let direct = db_auth::verify_login(site.db.connection(), "ada", PASSWORD).await;
+    assert!(matches!(direct, Ok(None)), "{direct:?}");
 }

@@ -280,6 +280,17 @@ impl From<AuthError> for RouteError {
             AuthError::Conflict(detail) => {
                 Self::Rejected(ApiError::new(StatusCode::CONFLICT, detail))
             }
+            AuthError::Hashing(cause) => {
+                tracing::error!(
+                    name: "http.password.failed",
+                    error = %cause,
+                    "a password could not be hashed or checked",
+                );
+                Self::Rejected(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal Server Error",
+                ))
+            }
         }
     }
 }
@@ -323,6 +334,7 @@ mod tests {
 
     use axum::http::StatusCode;
     use axum::response::IntoResponse as _;
+    use flakeradar_db::auth::AuthError;
 
     use super::RouteError;
     use crate::gate::GateError;
@@ -340,6 +352,7 @@ mod tests {
         for lost in [
             RouteError::from(HashingError::Task),
             RouteError::from(GateError::Task),
+            RouteError::from(HashingError::Hash(AuthError::Hashing("entropy".to_owned()))),
         ] {
             assert_eq!(
                 lost.into_response().status(),

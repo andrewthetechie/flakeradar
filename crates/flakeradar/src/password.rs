@@ -21,7 +21,7 @@ pub enum HashingError {
     /// The blocking task died.
     #[error("the password task did not finish")]
     Task,
-    /// Argon2 refused.
+    /// Argon2 could not do the work.
     #[error(transparent)]
     Hash(#[from] AuthError),
 }
@@ -61,22 +61,21 @@ impl Passwords {
     ///
     /// # Errors
     ///
-    /// Returns [`HashingError`] when the queue is full or the work does not
-    /// finish.
+    /// Returns [`HashingError`] when the queue is full, the work does not
+    /// finish or Argon2 cannot run. That is no verdict on the password.
     pub async fn verify(
         &self,
         password: String,
         stored: Option<String>,
     ) -> Result<bool, HashingError> {
         let dummy = Arc::clone(&self.dummy);
-        self.blocking(move || {
-            // An empty dummy would return early, so it is only kept on success.
-            let dummy = dummy.get_or_init(|| hash_password(&random_secret()).unwrap_or_default());
-            let known = stored.is_some();
-            let hash = stored.as_deref().unwrap_or(dummy);
-            verify_password(&password, hash).unwrap_or(false) && known
-        })
-        .await
+        Ok(self
+            .blocking(move || {
+                check(&dummy, &password, stored.as_deref(), || {
+                    hash_password(&random_secret())
+                })
+            })
+            .await??)
     }
 
     /// Hashes a new password.
@@ -90,9 +89,90 @@ impl Passwords {
     }
 }
 
+/// Checks `password` against `stored`, or against the dummy without one.
+///
+/// The dummy is made before either check, so while `make` fails a known and an
+/// unknown username fail alike. Only a hash `make` completed is kept, and a
+/// failed attempt is made again on the next call.
+fn check(
+    dummy: &OnceLock<String>,
+    password: &str,
+    stored: Option<&str>,
+    make: impl FnOnce() -> Result<String, AuthError>,
+) -> Result<bool, AuthError> {
+    let dummy = if let Some(made) = dummy.get() {
+        made
+    } else {
+        let fresh = make()?;
+        dummy.get_or_init(|| fresh)
+    };
+    match verify_password(password, stored.unwrap_or(dummy)) {
+        Ok(matches) => Ok(matches && stored.is_some()),
+        // An unusable stored hash opens nothing.
+        Err(AuthError::Invalid(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HashingError, Passwords};
+    use std::sync::OnceLock;
+
+    use flakeradar_db::auth::{AuthError, hash_password, verify_password};
+
+    use super::{HashingError, Passwords, check};
+
+    const PASSWORD: &str = "correct horse battery staple";
+
+    fn refused() -> Result<String, AuthError> {
+        Err(AuthError::Hashing("out of memory".to_owned()))
+    }
+
+    #[test]
+    fn a_dummy_that_cannot_be_made_is_not_kept_and_both_kinds_of_user_fail_alike() {
+        let stored = hash_password(PASSWORD).expect("hashed");
+        let dummy = OnceLock::new();
+        for known in [Some(stored.as_str()), None] {
+            let answer = check(&dummy, PASSWORD, known, refused);
+            assert!(matches!(answer, Err(AuthError::Hashing(_))), "{known:?}");
+            assert_eq!(dummy.get(), None);
+        }
+        let make = || hash_password("the dummy");
+        assert!(!check(&dummy, "the dummy", None, make).expect("made on the retry"));
+        assert!(
+            dummy
+                .get()
+                .is_some_and(|made| made.starts_with("$argon2id$"))
+        );
+        assert!(check(&dummy, PASSWORD, Some(&stored), refused).expect("not made again"));
+    }
+
+    #[test]
+    fn a_stored_hash_that_asks_for_the_wrong_thing_opens_nothing() {
+        let stored = hash_password(PASSWORD).expect("hashed");
+        let other_version = stored.replace("v=19", "v=18");
+        assert!(matches!(
+            verify_password(PASSWORD, &other_version),
+            Err(AuthError::Invalid(_))
+        ));
+        let dummy = OnceLock::from(stored);
+        let answer = check(&dummy, PASSWORD, Some(&other_version), refused);
+        assert!(!answer.expect("a verdict"));
+    }
+
+    // Linux refuses the allocation outright unless it always overcommits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_check_that_runs_out_of_memory_is_no_verdict() {
+        let mode = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").expect("the mode");
+        assert_ne!(mode.trim(), "1", "needs vm.overcommit_memory 0 or 2");
+        let stored = hash_password(PASSWORD).expect("hashed");
+        // The same hash, asking for 4 TiB.
+        let huge = stored.replace("m=19456", "m=4294967295");
+        let dummy = OnceLock::from(stored);
+        let answer = check(&dummy, PASSWORD, Some(&huge), refused);
+        assert!(matches!(answer, Err(AuthError::Hashing(_))), "{answer:?}");
+    }
 
     #[tokio::test]
     async fn work_that_does_not_finish_is_reported_as_lost() {

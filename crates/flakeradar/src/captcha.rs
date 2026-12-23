@@ -17,8 +17,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, FixedOffset};
 use flakeradar_db::auth::random_secret;
-use rand::Rng as _;
-use rand::rngs::OsRng;
+use rand::RngExt as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 
 /// PBKDF2 iterations per guess. With [`COUNTERS`] a browser spends a few
 /// seconds of one core.
@@ -78,13 +79,17 @@ impl Captcha {
     }
 
     /// A new signed challenge, or `None` when the parameters are refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the system generator fails.
     #[must_use]
     pub fn challenge(&self, now: DateTime<FixedOffset>) -> Option<Challenge> {
         let expires = now.timestamp() + LIFETIME_SECONDS;
         create_challenge(CreateChallengeOptions {
             algorithm: "PBKDF2/SHA-256".to_owned(),
             cost: self.cost,
-            counter: Some(OsRng.gen_range(self.counters / 3..self.counters)),
+            counter: Some(UnwrapErr(SysRng).random_range(self.counters / 3..self.counters)),
             data: Some(BTreeMap::from([(EXPIRES.to_owned(), expires.into())])),
             hmac_signature_secret: Some(self.secret.clone()),
             hmac_key_signature_secret: Some(self.key_secret.clone()),
