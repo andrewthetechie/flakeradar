@@ -145,11 +145,13 @@ def cli_page(help_text: str, version: str) -> str:
             "",
             "The one binary serves, checks its own health and administers",
             "Users. Generated from a recorded `--help` snapshot, kept true by a",
-            "Rust test in `crates/flakeradar/tests/contract.rs`.",
+            "Rust test in `crates/flakeradar/tests/cli_help.rs`.",
             "",
             fence,
             help_text.rstrip("\n"),
             "````",
+            "",
+            f"FlakeRadar {version}.",
             "",
         ]
     )

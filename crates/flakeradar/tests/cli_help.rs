@@ -35,7 +35,7 @@ fn recording() -> bool {
 }
 
 /// The help text of one command, with this build's version hidden.
-fn rendered(mut command: clap::Command) -> String {
+fn rendered(command: &mut clap::Command) -> String {
     let mut text = String::new();
     for line in command.render_help().to_string().lines() {
         text.push_str(&line.replace(env!("CARGO_PKG_VERSION"), "<version>"));
@@ -44,24 +44,33 @@ fn rendered(mut command: clap::Command) -> String {
     text
 }
 
-/// The whole help output a reader of the site sees: the top level and each
-/// subcommand, each under its own heading.
-fn all_help() -> String {
-    let mut text = format!("flakeradar --help\n\n{}", rendered(Cli::command()));
-    let mut admin = Cli::command()
-        .find_subcommand("admin")
-        .unwrap_or_else(|| panic!("the CLI has no admin subcommand"))
-        .clone();
-    text.push_str("\nflakeradar admin --help\n\n");
-    text.push_str(&rendered(admin.clone()));
-    for name in ["create", "reset-password"] {
-        let action = admin
-            .find_subcommand_mut(name)
-            .unwrap_or_else(|| panic!("the CLI has no admin {name} action"));
-        let heading = format!("\nflakeradar admin {name} --help\n\n");
-        text.push_str(&heading);
-        text.push_str(&rendered(action.clone()));
+/// Appends the help of `command` and of every subcommand below it to `text`,
+/// each under its own heading. `help` is clap's own subcommand and is left
+/// out, so a subcommand added later is recorded here without a code change.
+fn push_help(command: &clap::Command, path: &[&str], text: &mut String) {
+    let heading = std::iter::once("flakeradar")
+        .chain(path.iter().copied())
+        .chain(std::iter::once("--help"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    text.push('\n');
+    text.push_str(&heading);
+    text.push_str("\n\n");
+    text.push_str(&rendered(&mut command.clone()));
+    for sub in command.get_subcommands() {
+        if sub.get_name() == "help" {
+            continue;
+        }
+        let mut below = path.to_vec();
+        below.push(sub.get_name());
+        push_help(sub, &below, text);
     }
+}
+
+/// The whole help output a reader of the site sees.
+fn all_help() -> String {
+    let mut text = String::new();
+    push_help(&Cli::command(), &[], &mut text);
     text
 }
 
@@ -84,12 +93,23 @@ fn the_cli_help_matches_its_snapshot() {
     );
 }
 
-/// Every subcommand name appears in the snapshot, so a renamed or dropped
-/// subcommand cannot leave stale help on the site.
+/// Every subcommand of the live CLI has its own heading in the snapshot, so
+/// a renamed, moved or dropped subcommand cannot leave stale help on the
+/// site.
 #[test]
 fn the_snapshot_covers_every_subcommand() {
     let text = std::fs::read_to_string(crate_path(SNAPSHOT)).expect("the snapshot is readable");
-    for name in ["serve", "healthcheck", "admin", "create", "reset-password"] {
-        assert!(text.contains(name), "the help names no {name}");
+    for sub in Cli::command().get_subcommands() {
+        let name = sub.get_name();
+        assert!(
+            text.contains(&format!("flakeradar {name} --help")),
+            "the snapshot holds no help for {name}"
+        );
+    }
+    for action in ["create", "reset-password"] {
+        assert!(
+            text.contains(&format!("flakeradar admin {action} --help")),
+            "the snapshot holds no help for admin {action}"
+        );
     }
 }

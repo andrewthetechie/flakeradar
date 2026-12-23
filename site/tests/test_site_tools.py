@@ -81,6 +81,8 @@ class GenerateTests(unittest.TestCase):
         page = generate.cli_page("Usage: flakeradar\n", "0.5.0")
         self.assertIn("````text", page)
         self.assertIn("Usage: flakeradar", page)
+        self.assertIn("crates/flakeradar/tests/cli_help.rs", page)
+        self.assertIn("FlakeRadar 0.5.0.", page)
 
     def test_patched_redoc_removes_the_cdn_logo(self):
         patched = generate.patched_redoc()
