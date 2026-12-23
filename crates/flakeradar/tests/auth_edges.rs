@@ -926,3 +926,57 @@ async fn cli_terminal_prompt_reads_a_password_and_refuses_mismatch() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_token_scope_accepts_a_nested_repo_name() {
+    let db = TestDb::new().await.expect("a test database");
+    let token = seed_token(&db, "nested", AccessLevel::Read, false, &["group/sub/app"]).await;
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_test_case(&project)
+        .name("scoped_nested")
+        .flakiness_score(0.6)
+        .create(&db)
+        .await;
+    make_project()
+        .repo("group/sub/other")
+        .project("backend")
+        .create(&db)
+        .await;
+    let app = app(&db);
+    let headers = [("x-api-key", token.as_str())];
+    let repos = send_json(&app, Method::GET, "/api/repos", &headers, None).await;
+    assert_eq!(repos.status, StatusCode::OK, "{}", repos.text());
+    assert_eq!(
+        repos.json().as_array().map(|items| {
+            items
+                .iter()
+                .map(|item| item["name"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        }),
+        Some(vec!["group/sub/app".to_owned()])
+    );
+    let tests = send_json(
+        &app,
+        Method::GET,
+        "/api/tests?repo=group%2Fsub%2Fapp&project=backend",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(tests.status, StatusCode::OK, "{}", tests.text());
+    assert_eq!(tests.json()["total"], json!(1));
+    let hidden = send_json(
+        &app,
+        Method::GET,
+        "/api/tests?repo=group%2Fsub%2Fother&project=backend",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status, StatusCode::OK, "{}", hidden.text());
+    assert_eq!(hidden.json()["total"], json!(0));
+}

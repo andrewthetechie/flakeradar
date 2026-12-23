@@ -773,6 +773,58 @@ async fn list_projects_answers_the_identity_rule_for_a_bad_repo_name() {
 }
 
 #[tokio::test]
+async fn a_nested_repo_works_across_the_mcp_reads() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("backend")
+        .forge("gitlab", "https://gitlab.com")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("nested_test")
+        .classname("tests.test_nested")
+        .file("tests/test_nested.py")
+        .line(7)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let run = make_run(&project).commit_sha("abc").create(&db).await;
+    make_execution(&test, &run)
+        .status("failed")
+        .message("boom")
+        .create(&db)
+        .await;
+
+    let repos = call(&app, "list_repos", json!({})).await;
+    assert_eq!(names(&repos), ["group/sub/app"]);
+    let projects = call(&app, "list_projects", json!({"repo": "group/sub/app"})).await;
+    assert_eq!(projects, json!([{"name": "backend", "root": ""}]));
+    let listed = call(&app, "top_flaky_tests", json!({"repo": "group/sub/app"})).await;
+    assert_eq!(names(&listed), ["nested_test"]);
+    let searched = call(
+        &app,
+        "search_tests",
+        json!({"repo": "group/sub/app", "query": "nested"}),
+    )
+    .await;
+    assert_eq!(names(&searched), ["nested_test"]);
+    let detail = call(
+        &app,
+        "get_test",
+        json!({"repo": "group/sub/app", "project": "backend", "name": "nested_test"}),
+    )
+    .await;
+    assert_eq!(detail["test"]["repo"], json!("group/sub/app"));
+    assert_eq!(
+        detail["location"]["url"],
+        json!("https://gitlab.com/group/sub/app/-/blob/abc/tests/test_nested.py#L7")
+    );
+}
+
+#[tokio::test]
 async fn top_flaky_tests_lists_worst_first() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = mcp_app(&db).await;

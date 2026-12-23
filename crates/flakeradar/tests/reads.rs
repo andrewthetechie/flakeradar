@@ -1215,6 +1215,61 @@ async fn history_includes_the_location_permalink_and_details() {
 }
 
 #[tokio::test]
+async fn a_nested_repo_is_listed_filtered_searched_and_summarized() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_test_case(&project)
+        .name("test_flaky")
+        .classname("tests.test_nested")
+        .file("tests/test_nested.py")
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let app = app(&db, &[]);
+
+    let repos = get(&app, "/api/repos").await.json();
+    assert_eq!(repos[0]["name"], json!("group/sub/app"));
+    assert_eq!(repos[0]["projects"][0]["name"], json!("backend"));
+
+    let listed = get(
+        &app,
+        "/api/tests?repo=group%2Fsub%2Fapp&project=backend&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(listed["total"], json!(1));
+    assert_eq!(listed["items"][0]["repo"], json!("group/sub/app"));
+    assert_eq!(listed["items"][0]["name"], json!("test_flaky"));
+
+    let raw = get(
+        &app,
+        "/api/tests?repo=group/sub/app&project=backend&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(raw, listed);
+
+    let searched = get(
+        &app,
+        "/api/tests?repo=group%2Fsub%2Fapp&project=backend&q=nested",
+    )
+    .await
+    .json();
+    assert_eq!(searched["total"], json!(1));
+
+    let summary = get(&app, "/api/summary?repo=group%2Fsub%2Fapp")
+        .await
+        .json();
+    assert_eq!(summary["total_tests"], json!(1));
+    assert_eq!(summary["flaky_tests"], json!(1));
+}
+
+#[tokio::test]
 async fn history_limit_and_unknown_test() {
     let db = TestDb::new().await.expect("a test database");
     let test_id = seed_detail(&db, Some("src/app.test.ts"), Some(12), "frontend").await;
