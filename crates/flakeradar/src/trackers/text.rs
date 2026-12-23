@@ -63,7 +63,7 @@ pub fn plain_line(line: &str) -> String {
             }
             '#' | '!' | ':' => {
                 out.push(ch);
-                if chars.peek().is_some_and(|next| next.is_ascii_digit()) {
+                if chars.peek().is_some_and(char::is_ascii_digit) {
                     out.push(BREAK);
                 }
             }
