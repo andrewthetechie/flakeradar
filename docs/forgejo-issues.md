@@ -6,10 +6,11 @@ current.
 
 ## Turn on issue filing
 
-Add a Forgejo Tracker on the Trackers page in the web UI. Set the address to the
-Forgejo server's web address, such as `https://codeberg.org`, or the address of
-a self-hosted server. When the server runs under a subpath, include the subpath
-in the address, such as `https://forgejo.example.com/forgejo`.
+Add a Forgejo Tracker on the [Trackers page](trackers.md) in the web UI. Set
+the address to the Forgejo server's web address, such as `https://codeberg.org`,
+or the address of a self-hosted server. When the server runs under a subpath,
+include the subpath in the address, such as
+`https://forgejo.example.com/forgejo`.
 
 Create a personal access token with the `write:issue` scope on the repositories
 where FlakeRadar files issues. Enter the token as the Tracker's credential. The
@@ -24,6 +25,10 @@ it creates an issue and adds the label again when the answer did not apply it.
 
 Gitea may work with a Forgejo Tracker when its address is set, but it is not
 tested.
+
+To turn off this feature, disable the Tracker or remove its credential on the
+[Trackers page](trackers.md). A failing enabled Tracker shows admins a banner and
+sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 
 ## Declined issues
 
