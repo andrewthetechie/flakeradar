@@ -214,9 +214,15 @@ async fn authenticate(
         return Err(Box::new(unauthorized(Some(&issuer), false)));
     };
     let now = state.clock().now();
-    let found = store::authenticate(state.pool(), &token, &oauth::resource(&issuer), now)
-        .await
-        .map_err(|error| Box::new(internal(&error).into_response()))?;
+    let found = store::authenticate(
+        state.pool(),
+        &token,
+        &oauth::resource(&issuer),
+        now,
+        chrono::Duration::hours(store::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+    )
+    .await
+    .map_err(|error| Box::new(internal(&error).into_response()))?;
     let Some(access) = found.filter(|access| !access.disabled) else {
         // An access token that ran out is how every client learns to renew.
         let expired = store::is_expired_access(state.pool(), &token, now)
@@ -235,6 +241,17 @@ async fn authenticate(
     };
     let mut caller = Caller::user(access.user_id, access.username, level, access.scope);
     caller.client_name = Some(access.client_name);
+    if access.provider_login_stale {
+        refusals::record(
+            state,
+            "read.mcp",
+            "provider_login_required",
+            Some(&caller),
+            client_ip,
+        )
+        .await;
+        return Err(Box::new(unauthorized(Some(&issuer), true)));
+    }
     if access.must_change_password {
         refusals::record(
             state,

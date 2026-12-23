@@ -431,7 +431,13 @@ async fn issue_tokens(
                 resource: &resource,
                 ip,
             };
-            store::refresh(state.pool(), refresh, now).await?
+            store::refresh(
+                state.pool(),
+                refresh,
+                now,
+                chrono::Duration::hours(store::DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS),
+            )
+            .await?
         }
         _ => {
             return Ok(Err(refused(
@@ -445,6 +451,10 @@ async fn issue_tokens(
         Refusal::Scope => refused("invalid_scope", "The grant does not allow that"),
         Refusal::Target => refused("invalid_target", "resource is not this MCP server"),
         Refusal::Throttled(wait) => TokenError::Throttled(wait),
+        Refusal::ProviderLoginStale => refused(
+            "invalid_grant",
+            "Sign in through the identity provider again",
+        ),
     }))
 }
 
