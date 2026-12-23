@@ -153,11 +153,6 @@ pub struct ProjectDeleteOut {
 }
 
 /// One Test as the leaderboard serves it.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "a flat wire DTO: broken, quarantined and new are independent answers, and \
-              the JSON shape is the contract"
-)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct TestOut {
     /// The Test's id.

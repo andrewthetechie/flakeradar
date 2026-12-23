@@ -233,6 +233,10 @@ impl TrackerBuilder {
     }
 
     /// Inserts the Tracker into `db`, or panics naming this builder.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the insert fails, which the module doc explains.
     pub async fn create(self, db: &TestDb) -> flakeradar_db::entities::trackers::Model {
         self.build(db.connection())
             .await

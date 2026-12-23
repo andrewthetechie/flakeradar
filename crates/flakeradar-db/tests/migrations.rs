@@ -531,6 +531,10 @@ async fn an_empty_database_gets_no_tracker() {
 /// Every legacy link and remembered close on Tests and Jobs moves to a default
 /// GitHub Tracker, declined stays declined, and Repos get their forge.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one migration test checks the Tracker, Repo forge, links and closes for Tests and Jobs"
+)]
 async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker() {
     let db = TestDb::empty().await.expect("an empty test database");
     Migrator::up(db.connection(), Some(10))
@@ -640,7 +644,7 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
         .expect("open test link");
     assert_eq!(state_of(open_test), "open");
     assert_eq!(open_test.try_get::<String>("", "key").expect("key"), "11");
-    assert_eq!(open_test.try_get::<bool>("", "filed").expect("filed"), true);
+    assert!(open_test.try_get::<bool>("", "filed").expect("filed"));
     assert!(
         open_test
             .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "checked_at")

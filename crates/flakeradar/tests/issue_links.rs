@@ -82,7 +82,6 @@ async fn delete(app: &TestApp, uri: &str) -> Reply {
     request_with_headers(&app.app, Method::DELETE, uri, &[("X-API-Key", &app.token)]).await
 }
 
-/// The `github_issue_*` columns of one Test, as the database stores them.
 /// A Test whose Repo names the Project, so the derived issue url is `acme/app`.
 async fn one_test(db: &TestDb) -> flakeradar_db::entities::test_cases::Model {
     let project = make_project()
@@ -122,12 +121,14 @@ async fn linking_a_test_issue_stores_the_pair_and_the_url() {
     .await;
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
-    assert_eq!(body["github_issue_number"], json!(12));
-    assert_eq!(
-        body["github_issue_url"],
-        json!("https://github.com/acme/app/issues/12")
-    );
-    assert_eq!(body["github_issue_closed"], json!(false));
+    let issue = json!({
+        "tracker": "GitHub",
+        "tracker_kind": "github",
+        "key": "12",
+        "url": "https://github.com/acme/app/issues/12",
+        "state": "open",
+    });
+    assert_eq!(body["issue"], issue);
 
     // A front-door link is not FlakeRadar's own, so the admin delete never closes
     // it, and a new link is checked first.
@@ -146,8 +147,7 @@ async fn linking_a_test_issue_stores_the_pair_and_the_url() {
     assert!(!noted);
 
     let history = get_as(&app, &format!("/api/tests/{}/history", test.id)).await;
-    assert_eq!(history.json()["test"]["github_issue_number"], json!(12));
-    assert_eq!(history.json()["test"]["github_issue_closed"], json!(false));
+    assert_eq!(history.json()["test"]["issue"], issue);
 }
 
 #[tokio::test]
@@ -165,7 +165,7 @@ async fn the_same_number_twice_keeps_the_check_stamp() {
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now() WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now() WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -178,7 +178,7 @@ async fn the_same_number_twice_keeps_the_check_stamp() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_number"], json!(12));
+    assert_eq!(reply.json()["issue"]["key"], json!("12"));
     let link = link_of(&db, EntityKind::Test, test.id).await;
     let (_, _, checked, _, _) = (
         link.number,
@@ -228,8 +228,8 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now(), github_issue_closed = TRUE \
-             WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now(), state = 'declined' \
+             WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -243,8 +243,8 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
-        reply.json()["github_issue_closed"],
-        json!(true),
+        reply.json()["issue"]["state"],
+        json!("declined"),
         "the answer reports the stored flag"
     );
     let link = link_of(&db, EntityKind::Test, test.id).await;
@@ -293,7 +293,7 @@ async fn a_different_number_without_replace_is_a_conflict() {
     )
     .await;
     assert_eq!(replaced.status, StatusCode::OK);
-    assert_eq!(replaced.json()["github_issue_number"], json!(13));
+    assert_eq!(replaced.json()["issue"]["key"], json!("13"));
     assert_eq!(
         link_of(&db, EntityKind::Test, test.id).await.number,
         Some(13)
@@ -315,8 +315,8 @@ async fn replace_stores_the_new_number_and_resets_everything_that_went_with_the_
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now(), github_issue_closed = TRUE, \
-             github_issue_fixed_noted_at = now(), github_issue_filed = TRUE WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now(), state = 'declined', \
+             fixed_noted_at = now(), filed = TRUE WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -329,7 +329,7 @@ async fn replace_stores_the_new_number_and_resets_everything_that_went_with_the_
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_number"], json!(13));
+    assert_eq!(reply.json()["issue"]["key"], json!("13"));
     let link = link_of(&db, EntityKind::Test, test.id).await;
     let (number, filed, checked, closed, noted) = (
         link.number,
@@ -373,7 +373,7 @@ async fn a_url_must_be_the_issue_in_the_tests_own_repo() {
     assert_eq!(
         refused.json()["detail"],
         json!(
-            "url must be https://github.com/acme/app/issues/15: the issue must be in the Test's own Repo"
+            "url must be https://github.com/acme/app/issues/15: the issue must be in the Test's Destination"
         )
     );
 
@@ -387,7 +387,7 @@ async fn a_url_must_be_the_issue_in_the_tests_own_repo() {
     assert_eq!(
         not_a_url.json()["detail"],
         json!(
-            "url must be https://github.com/acme/app/issues/16: the issue must be in the Test's own Repo"
+            "url must be https://github.com/acme/app/issues/16: the issue must be in the Test's Destination"
         )
     );
     assert_eq!(
@@ -487,8 +487,8 @@ async fn unlinking_clears_both_halves_and_every_flag() {
     db.connection()
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_checked_at = now(), github_issue_fixed_noted_at = now(), \
-             github_issue_filed = TRUE, github_issue_closed = TRUE WHERE id = $1",
+            "UPDATE issue_links SET checked_at = now(), fixed_noted_at = now(), \
+             filed = TRUE, state = 'declined' WHERE test_case_id = $1",
             [test.id.into()],
         ))
         .await
@@ -497,9 +497,7 @@ async fn unlinking_clears_both_halves_and_every_flag() {
     let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
-    assert_eq!(body["github_issue_number"], Value::Null);
-    assert_eq!(body["github_issue_url"], Value::Null);
-    assert_eq!(body["github_issue_closed"], json!(false));
+    assert_eq!(body["issue"], Value::Null);
     let link = link_of(&db, EntityKind::Test, test.id).await;
     let (number, filed, checked, closed, noted) = (
         link.number,
@@ -517,7 +515,7 @@ async fn unlinking_clears_both_halves_and_every_flag() {
     // A Test with no link unlinks just as well, and logs nothing.
     let again = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(again.status, StatusCode::OK);
-    assert_eq!(again.json()["github_issue_number"], Value::Null);
+    assert_eq!(again.json()["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -575,7 +573,7 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
     .await;
     assert_eq!(linked.status, StatusCode::OK);
     assert_eq!(
-        linked.json()["github_issue_url"],
+        linked.json()["issue"]["url"],
         json!("https://github.com/acme/app/issues/20")
     );
 
@@ -598,7 +596,7 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
 
     let unlinked = delete(&app, &format!("/api/jobs/{}/issue", other.id)).await;
     assert_eq!(unlinked.status, StatusCode::OK);
-    assert_eq!(unlinked.json()["github_issue_number"], Value::Null);
+    assert_eq!(unlinked.json()["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -621,7 +619,7 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
     .await;
     assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(listed.json()["total"], json!(1));
-    assert_eq!(listed.json()["items"][0]["github_issue_number"], json!(12));
+    assert_eq!(listed.json()["items"][0]["issue"]["key"], json!("12"));
 
     delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     let after = get_as(
@@ -657,12 +655,16 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     )
     .await;
     assert_eq!(linked.status, StatusCode::OK, "{}", linked.text());
-    assert_eq!(linked.json()["github_issue_number"], json!(42));
     assert_eq!(
-        linked.json()["github_issue_url"],
-        json!("https://github.com/acme/app/issues/42")
+        linked.json()["issue"],
+        json!({
+            "tracker": "GitHub",
+            "tracker_kind": "github",
+            "key": "42",
+            "url": "https://github.com/acme/app/issues/42",
+            "state": "open",
+        })
     );
-    assert_eq!(linked.json()["github_issue_closed"], json!(false));
 
     // The whole answer, not just the three columns: the leaderboard reads the
     // same row after the write, and the two must agree field for field. The
@@ -679,9 +681,7 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
 
     let unlinked = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(unlinked.status, StatusCode::OK, "{}", unlinked.text());
-    assert_eq!(unlinked.json()["github_issue_number"], Value::Null);
-    assert_eq!(unlinked.json()["github_issue_url"], Value::Null);
-    assert_eq!(unlinked.json()["github_issue_closed"], json!(false));
+    assert_eq!(unlinked.json()["issue"], Value::Null);
 
     let page = get_as(&app, "/api/tests?repo=acme/app&include_stable=true").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text());
@@ -693,18 +693,24 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     );
 }
 
-/// Makes every Test row an `UPDATE` touches vanish at the end of that statement:
-/// the delete that commits between a write and the row that write reads back. The
-/// link engines' re-read is then the read that finds nothing.
-async fn vanish_each_updated_test(db: &TestDb) {
+/// Makes the Test vanish after a link write's audit entry lands: the delete that
+/// commits between a write and the row that write reads back. The link engines'
+/// re-read is then the read that finds nothing.
+async fn vanish_after_issue_write(db: &TestDb, test_id: i32) {
     for statement in [
-        "CREATE FUNCTION drop_updated_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN DELETE FROM test_cases WHERE id = NEW.id; RETURN NULL; END; $$",
-        "CREATE TRIGGER drop_updated_test AFTER UPDATE ON test_cases \
-         FOR EACH ROW EXECUTE FUNCTION drop_updated_test()",
+        format!(
+            "CREATE FUNCTION drop_issue_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.action IN ('issue.link', 'issue.unlink') \
+               AND NEW.target = 'test:{test_id}' THEN \
+               DELETE FROM test_cases WHERE id = {test_id}; END IF; \
+             RETURN NULL; END; $$"
+        ),
+        "CREATE TRIGGER drop_issue_test AFTER INSERT ON audit_events \
+         FOR EACH ROW EXECUTE FUNCTION drop_issue_test()"
+            .to_owned(),
     ] {
         db.connection()
-            .execute_unprepared(statement)
+            .execute_unprepared(statement.as_str())
             .await
             .expect("the vanish trigger installs");
     }
@@ -717,7 +723,7 @@ async fn a_link_whose_row_vanishes_before_the_read_back_is_a_404_that_stores_not
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
     let app = test_app(&db);
-    vanish_each_updated_test(&db).await;
+    vanish_after_issue_write(&db, test.id).await;
 
     let reply = put(
         &app,
@@ -744,7 +750,7 @@ async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_stand
     // unlink must leave behind.
     stamp_link(&db, EntityKind::Test, test.id, stamp().number(42)).await;
     let app = test_app(&db);
-    vanish_each_updated_test(&db).await;
+    vanish_after_issue_write(&db, test.id).await;
 
     let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
@@ -857,10 +863,15 @@ async fn linking_a_job_issue_stores_the_number_and_url() {
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
     assert_eq!(body["id"], json!(job.id));
-    assert_eq!(body["github_issue_number"], json!(42));
     assert_eq!(
-        body["github_issue_url"],
-        json!("https://github.com/acme/app/issues/42")
+        body["issue"],
+        json!({
+            "tracker": "GitHub",
+            "tracker_kind": "github",
+            "key": "42",
+            "url": "https://github.com/acme/app/issues/42",
+            "state": "open",
+        })
     );
 
     let link = link_of(&db, EntityKind::Job, job.id).await;
@@ -878,21 +889,20 @@ async fn linking_a_job_issue_stores_the_number_and_url() {
     assert!(!noted);
 
     let history = get_as(&app, &format!("/api/jobs/{}/history", job.id)).await;
-    assert_eq!(history.json()["job"]["github_issue_number"], json!(42));
+    assert_eq!(history.json()["job"]["issue"]["key"], json!("42"));
 }
 
 #[tokio::test]
 async fn a_job_link_conflict_needs_replace() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE jobs SET github_issue_number = 4 WHERE id = $1",
-            [job.id.into()],
-        ))
-        .await
-        .expect("the seeded link writes");
+    stamp_link(
+        &db,
+        EntityKind::Job,
+        job.id,
+        stamp().number_filed_elsewhere(4),
+    )
+    .await;
     let app = test_app(&db);
 
     let conflict = put(
@@ -914,7 +924,7 @@ async fn a_job_link_conflict_needs_replace() {
     )
     .await;
     assert_eq!(replaced.status, StatusCode::OK);
-    assert_eq!(replaced.json()["github_issue_number"], json!(5));
+    assert_eq!(replaced.json()["issue"]["key"], json!("5"));
     assert_eq!(link_of(&db, EntityKind::Job, job.id).await.number, Some(5));
 }
 
@@ -922,14 +932,13 @@ async fn a_job_link_conflict_needs_replace() {
 async fn the_same_job_number_keeps_the_check_stamp() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE jobs SET github_issue_number = 5, github_issue_checked_at = now() WHERE id = $1",
-            [job.id.into()],
-        ))
-        .await
-        .expect("the seeded link writes");
+    stamp_link(
+        &db,
+        EntityKind::Job,
+        job.id,
+        stamp().number_filed_elsewhere(5).checked(),
+    )
+    .await;
     let app = test_app(&db);
     let before = link_of(&db, EntityKind::Job, job.id).await;
     assert!(before.checked(), "a seeded link is already checked");
@@ -941,7 +950,7 @@ async fn the_same_job_number_keeps_the_check_stamp() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_number"], json!(5));
+    assert_eq!(reply.json()["issue"]["key"], json!("5"));
     let after = link_of(&db, EntityKind::Job, job.id).await;
     assert_eq!(after.number, Some(5));
     assert_eq!(
@@ -966,7 +975,7 @@ async fn a_job_url_must_be_the_issue_in_its_own_repo() {
     assert_eq!(
         refused.json()["detail"],
         json!(
-            "url must be https://github.com/acme/app/issues/6: the issue must be in the Job's own Repo"
+            "url must be https://github.com/acme/app/issues/6: the issue must be in the Job's Destination"
         )
     );
     assert_eq!(link_of(&db, EntityKind::Job, job.id).await.number, None);
@@ -984,22 +993,19 @@ async fn a_job_url_must_be_the_issue_in_its_own_repo() {
 async fn unlinking_a_job_clears_both_halves_and_its_provenance() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE jobs SET github_issue_number = 8, github_issue_filed = FALSE, \
-             github_issue_checked_at = now(), github_issue_closed = TRUE WHERE id = $1",
-            [job.id.into()],
-        ))
-        .await
-        .expect("the seeded link writes");
+    stamp_link(
+        &db,
+        EntityKind::Job,
+        job.id,
+        stamp().number_filed_elsewhere(8).checked().closed(),
+    )
+    .await;
     let app = test_app(&db);
 
     let reply = delete(&app, &format!("/api/jobs/{}/issue", job.id)).await;
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
-    assert_eq!(body["github_issue_number"], Value::Null);
-    assert_eq!(body["github_issue_url"], Value::Null);
+    assert_eq!(body["issue"], Value::Null);
     let link = link_of(&db, EntityKind::Job, job.id).await;
     let (number, filed, checked, closed, noted) = (
         link.number,
@@ -1016,7 +1022,7 @@ async fn unlinking_a_job_clears_both_halves_and_its_provenance() {
 
     let again = delete(&app, &format!("/api/jobs/{}/issue", job.id)).await;
     assert_eq!(again.status, StatusCode::OK);
-    assert_eq!(again.json()["github_issue_number"], Value::Null);
+    assert_eq!(again.json()["issue"], Value::Null);
 }
 
 #[tokio::test]
@@ -1115,7 +1121,7 @@ async fn a_link_write_that_fails_midway_is_a_500() {
     for statement in [
         "CREATE FUNCTION refuse_link_write() RETURNS trigger AS $$ BEGIN \
          RAISE EXCEPTION 'the link write is broken'; END; $$ LANGUAGE plpgsql",
-        "CREATE TRIGGER refuse_link_write BEFORE UPDATE ON test_cases \
+        "CREATE TRIGGER refuse_link_write BEFORE INSERT ON issue_links \
          FOR EACH ROW EXECUTE FUNCTION refuse_link_write()",
     ] {
         db.connection()
@@ -1166,6 +1172,10 @@ async fn a_link_body_that_fails_while_it_is_read_is_a_500() {
 /// A stored close survives until a new link clears it, and `reopenable` answers
 /// only the rows that still hold one.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages three Repos and checks both clearing a close and the reopen read"
+)]
 async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
     use std::collections::BTreeMap;
 

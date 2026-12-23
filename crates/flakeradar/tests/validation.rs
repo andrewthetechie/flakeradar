@@ -853,7 +853,7 @@ async fn the_issue_body_reads_its_number_as_documented() {
         )
         .await;
         assert_eq!(reply.status, StatusCode::OK, "{body}: {}", reply.text());
-        assert_eq!(reply.json()["github_issue_number"], json!(5), "{body}");
+        assert_eq!(reply.json()["issue"]["key"], json!("5"), "{body}");
     }
     let bad_url = json!({"number": 5, "url": 5});
     let reply = send_json(

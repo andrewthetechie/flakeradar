@@ -285,10 +285,7 @@ fn target_column(kind: EntityKind) -> &'static str {
 
 /// The value a target binds for its column.
 fn target_value(target: IssueTarget) -> Value {
-    match target.entity {
-        EntityKind::Test => Value::from(target.entity_id),
-        EntityKind::Job => Value::from(target.entity_id),
-    }
+    Value::from(target.entity_id)
 }
 
 /// Reads one live link in a transaction or connection.
@@ -443,9 +440,10 @@ async fn resolved_assignment(
     let Some(assignment) = assignments.remove(repo) else {
         return Err(IssueLinkError::NotFound(format!("Repo {repo} not found")).into());
     };
-    let (tracker, destination) = match (assignment.tracker, assignment.destination) {
-        (Some(tracker), Some(destination)) => (tracker, destination),
-        _ => {
+    let (tracker, destination) =
+        if let (Some(tracker), Some(destination)) = (assignment.tracker, assignment.destination) {
+            (tracker, destination)
+        } else {
             let id = trackers::ensure_default_github_tracker(db, now).await?;
             let tracker = trackers::tracker_row(db, id).await?.ok_or_else(|| {
                 IssueLinkError::NotFound("the default Tracker is missing".to_owned())
@@ -455,8 +453,7 @@ async fn resolved_assignment(
                 .clone()
                 .unwrap_or_else(|| repo.to_owned());
             (tracker, destination)
-        }
-    };
+        };
     if !tracker.kind.is_forge() && destination.is_empty() {
         return Err(IssueLinkError::NotLinkable(
             "the Repo's Destination is required for a plugin Tracker".to_owned(),
@@ -464,6 +461,72 @@ async fn resolved_assignment(
         .into());
     }
     Ok((tracker.id, destination))
+}
+
+/// Writes a link row for `link_issue`: keeps a same-issue row's stamps and
+/// replaces a different row or a remembered close.
+async fn store_link_row(
+    db: &impl ConnectionTrait,
+    issue_target: IssueTarget,
+    current: Option<&StoredLink>,
+    tracker_id: i32,
+    destination: &str,
+    number: i64,
+    link_url: &str,
+) -> Result<(), DbError> {
+    let target = issue_target.entity;
+    let issue_id = number.to_string();
+    let key = issue_id.clone();
+    let same = current.is_some_and(|link| link.issue_id == issue_id);
+    if same {
+        let column = target_column(target);
+        let sql = format!(
+            "UPDATE issue_links SET tracker_id = $2, destination = $3, key = $4, url = $5, \
+             filed = false WHERE {column} = $1 AND issue_id = $6 AND state <> 'closed'"
+        );
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [
+                target_value(issue_target),
+                Value::from(tracker_id),
+                Value::from(destination.to_owned()),
+                Value::from(key),
+                Value::from(link_url.to_owned()),
+                Value::from(issue_id),
+            ],
+        ))
+        .await?;
+        return Ok(());
+    }
+    let (column, other_column, other_value) = match target {
+        EntityKind::Test => ("test_case_id", "job_id", Value::from(None::<i32>)),
+        EntityKind::Job => ("job_id", "test_case_id", Value::from(None::<i32>)),
+    };
+    let sql = format!(
+        "INSERT INTO issue_links ({column}, {other_column}, tracker_id, destination, issue_id, key, url, state, filed, checked_at, fixed_noted_at, closed_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', false, NULL, NULL, NULL) \
+         ON CONFLICT ({column}) WHERE {column} IS NOT NULL DO UPDATE SET \
+         tracker_id = EXCLUDED.tracker_id, destination = EXCLUDED.destination, \
+         issue_id = EXCLUDED.issue_id, key = EXCLUDED.key, url = EXCLUDED.url, \
+         state = 'open', filed = false, checked_at = NULL, fixed_noted_at = NULL, \
+         closed_at = NULL"
+    );
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [
+            target_value(issue_target),
+            other_value,
+            Value::from(tracker_id),
+            Value::from(destination.to_owned()),
+            Value::from(issue_id),
+            Value::from(key),
+            Value::from(link_url.to_owned()),
+        ],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Links `number` to one Test or Job: the one link engine.
@@ -519,62 +582,17 @@ pub async fn link_issue(
         transaction.rollback().await?;
         return Err(error.into());
     }
-    let issue_id = number.to_string();
-    let key = issue_id.clone();
     let link_url = issue_url(&destination, Some(number)).unwrap_or_default();
-    let same = current
-        .as_ref()
-        .is_some_and(|link| link.issue_id == issue_id);
-    if same {
-        let column = target_column(target);
-        let sql = format!(
-            "UPDATE issue_links SET tracker_id = $2, destination = $3, key = $4, url = $5, \
-             filed = false WHERE {column} = $1 AND issue_id = $6 AND state <> 'closed'"
-        );
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(issue_target),
-                    Value::from(tracker_id),
-                    Value::from(destination.clone()),
-                    Value::from(key),
-                    Value::from(link_url),
-                    Value::from(issue_id.clone()),
-                ],
-            ))
-            .await?;
-    } else {
-        let (column, other_column, other_value) = match target {
-            EntityKind::Test => ("test_case_id", "job_id", Value::from(None::<i32>)),
-            EntityKind::Job => ("job_id", "test_case_id", Value::from(None::<i32>)),
-        };
-        let sql = format!(
-            "INSERT INTO issue_links ({column}, {other_column}, tracker_id, destination, issue_id, key, url, state, filed, checked_at, fixed_noted_at, closed_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', false, NULL, NULL, NULL) \
-             ON CONFLICT ({column}) WHERE {column} IS NOT NULL DO UPDATE SET \
-             tracker_id = EXCLUDED.tracker_id, destination = EXCLUDED.destination, \
-             issue_id = EXCLUDED.issue_id, key = EXCLUDED.key, url = EXCLUDED.url, \
-             state = 'open', filed = false, checked_at = NULL, fixed_noted_at = NULL, \
-             closed_at = NULL"
-        );
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(issue_target),
-                    other_value,
-                    Value::from(tracker_id),
-                    Value::from(destination),
-                    Value::from(issue_id.clone()),
-                    Value::from(key),
-                    Value::from(link_url),
-                ],
-            ))
-            .await?;
-    }
+    store_link_row(
+        &transaction,
+        issue_target,
+        current.as_ref(),
+        tracker_id,
+        &destination,
+        number,
+        &link_url,
+    )
+    .await?;
     let audit_target = format!("{}:{target_id}", target.as_str());
     audit::record(
         &transaction,
@@ -760,7 +778,7 @@ pub async fn store_filed_link(
     let (tracker_id, destination) = match (link.tracker_id, link.destination.clone()) {
         (Some(tracker_id), Some(destination)) => (tracker_id, destination),
         (provided_tracker, provided_destination) => {
-            let assignment = trackers::assignments_for_repos(db, &[repo.clone()])
+            let assignment = trackers::assignments_for_repos(db, std::slice::from_ref(&repo))
                 .await?
                 .remove(&repo);
             let assignment_tracker = assignment.as_ref().and_then(|item| item.tracker.as_ref());
@@ -869,89 +887,78 @@ pub async fn record_check(
     at: DateTime<Utc>,
 ) -> Result<bool, DbError> {
     let column = target_column(target.entity);
-    let rows_affected = match &check {
-        Check::Gone => {
-            let sql = format!(
-                "DELETE FROM issue_links WHERE {column} = $1 AND tracker_id = $2 \
-                 AND issue_id = $3 AND state <> 'closed'"
-            );
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(target),
-                    Value::from(tracker_id),
-                    Value::from(issue_id.to_owned()),
-                ],
-            ))
-            .await?
-            .rows_affected()
-        }
+    let sql = check_sql(&check, column);
+    let values = check_values(target, tracker_id, issue_id, &check, at);
+    let done = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            values,
+        ))
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The statement text one answered check runs.
+fn check_sql(check: &Check, column: &str) -> String {
+    match check {
+        Check::Gone => format!(
+            "DELETE FROM issue_links WHERE {column} = $1 AND tracker_id = $2 \
+             AND issue_id = $3 AND state <> 'closed'"
+        ),
+        Check::Kept { .. } => format!(
+            "UPDATE issue_links SET key = $4, url = $5, checked_at = $6 \
+             WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
+        ),
+        Check::Open { .. } | Check::Declined { .. } => format!(
+            "UPDATE issue_links SET state = $7, closed_at = NULL, key = $4, url = $5, \
+             checked_at = $6 \
+             WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
+        ),
+        Check::Rearmed => format!(
+            "UPDATE issue_links SET state = 'closed', closed_at = $4, checked_at = $4, \
+             fixed_noted_at = NULL \
+             WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
+        ),
+        Check::Moved { .. } => format!(
+            "UPDATE issue_links SET destination = $4, issue_id = $5, key = $6, url = $7, \
+             state = $8, closed_at = NULL, checked_at = $9 \
+             WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
+        ),
+    }
+}
+
+/// The bind values one answered check runs, in placeholder order.
+fn check_values(
+    target: IssueTarget,
+    tracker_id: i32,
+    issue_id: &str,
+    check: &Check,
+    at: DateTime<Utc>,
+) -> Vec<Value> {
+    let mut values = vec![
+        target_value(target),
+        Value::from(tracker_id),
+        Value::from(issue_id.to_owned()),
+    ];
+    match check {
+        Check::Gone => {}
         Check::Kept { key, url } => {
-            let sql = format!(
-                "UPDATE issue_links SET key = $4, url = $5, checked_at = $6 \
-                 WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
-            );
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(target),
-                    Value::from(tracker_id),
-                    Value::from(issue_id.to_owned()),
-                    Value::from(key.clone()),
-                    Value::from(url.clone()),
-                    Value::from(at),
-                ],
-            ))
-            .await?
-            .rows_affected()
+            values.push(Value::from(key.clone()));
+            values.push(Value::from(url.clone()));
+            values.push(Value::from(at));
         }
         Check::Open { key, url } | Check::Declined { key, url } => {
             let state = match check {
                 Check::Open { .. } => "open",
                 _ => "declined",
             };
-            let sql = format!(
-                "UPDATE issue_links SET state = $7, closed_at = NULL, key = $4, url = $5, \
-                 checked_at = $6 \
-                 WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
-            );
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(target),
-                    Value::from(tracker_id),
-                    Value::from(issue_id.to_owned()),
-                    Value::from(key.clone()),
-                    Value::from(url.clone()),
-                    Value::from(at),
-                    Value::from(state),
-                ],
-            ))
-            .await?
-            .rows_affected()
+            values.push(Value::from(key.clone()));
+            values.push(Value::from(url.clone()));
+            values.push(Value::from(at));
+            values.push(Value::from(state));
         }
-        Check::Rearmed => {
-            let sql = format!(
-                "UPDATE issue_links SET state = 'closed', closed_at = $4, checked_at = $4, \
-                 fixed_noted_at = NULL \
-                 WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
-            );
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(target),
-                    Value::from(tracker_id),
-                    Value::from(issue_id.to_owned()),
-                    Value::from(at),
-                ],
-            ))
-            .await?
-            .rows_affected()
-        }
+        Check::Rearmed => values.push(Value::from(at)),
         Check::Moved {
             destination,
             issue_id: new_id,
@@ -959,31 +966,15 @@ pub async fn record_check(
             url,
             state,
         } => {
-            let sql = format!(
-                "UPDATE issue_links SET destination = $4, issue_id = $5, key = $6, url = $7, \
-                 state = $8, closed_at = NULL, checked_at = $9 \
-                 WHERE {column} = $1 AND tracker_id = $2 AND issue_id = $3 AND state <> 'closed'"
-            );
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [
-                    target_value(target),
-                    Value::from(tracker_id),
-                    Value::from(issue_id.to_owned()),
-                    Value::from(destination.clone()),
-                    Value::from(new_id.clone()),
-                    Value::from(key.clone()),
-                    Value::from(url.clone()),
-                    Value::from(state.as_str()),
-                    Value::from(at),
-                ],
-            ))
-            .await?
-            .rows_affected()
+            values.push(Value::from(destination.clone()));
+            values.push(Value::from(new_id.clone()));
+            values.push(Value::from(key.clone()));
+            values.push(Value::from(url.clone()));
+            values.push(Value::from(state.as_str()));
+            values.push(Value::from(at));
         }
-    };
-    Ok(rows_affected > 0)
+    }
+    values
 }
 
 /// The largest reopen window `TimeDelta` can represent, in days.

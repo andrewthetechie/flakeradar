@@ -11,11 +11,14 @@ use std::collections::BTreeMap;
 
 use chrono::TimeDelta;
 use flakeradar_core::model::EntityKind;
-use flakeradar_db::issue_links::{ReopenTarget, reopenable};
+use flakeradar_db::issue_links::{
+    IssueTarget, NewFiledLink, ReopenTarget, StoreFiled, reopenable, store_filed_link,
+};
 use flakeradar_db::trackers;
 use flakeradar_test_support::{
-    FIXTURE_INSTANT, TestDb, make_project, make_test_case, stamp, stamp_link,
+    FIXTURE_INSTANT, TestDb, link_of, make_project, make_test_case, stamp, stamp_link,
 };
+use sea_orm::ConnectionTrait as _;
 
 /// A Test in its own Repo, its remembered close `age` before [`FIXTURE_INSTANT`],
 /// and the Repo's current assignment.
@@ -59,7 +62,7 @@ fn targets(pairs: &[(i32, ReopenTarget)]) -> BTreeMap<i32, ReopenTarget> {
 async fn reopenable_answers_a_close_inside_the_window_and_drops_an_older_one() {
     let db = TestDb::new().await.expect("a test database");
     let one = closed_ago(&db, "acme/window", days(5)).await;
-    let map = targets(&[one.clone()]);
+    let map = targets(std::slice::from_ref(&one));
 
     let inside = reopenable(db.connection(), EntityKind::Test, &map, 7, FIXTURE_INSTANT)
         .await
@@ -140,7 +143,7 @@ async fn a_window_or_ids_nobody_asked_about_asks_the_database_nothing_at_all() {
     let off = reopenable(
         db.connection(),
         EntityKind::Test,
-        &targets(&[one.clone()]),
+        &targets(std::slice::from_ref(&one)),
         0,
         FIXTURE_INSTANT,
     )
@@ -184,7 +187,7 @@ async fn reopenable_clamps_an_unrepresentable_window_and_keeps_the_edge_of_anoth
     let answer = reopenable(
         db.connection(),
         EntityKind::Test,
-        &targets(&[widest.clone()]),
+        &targets(std::slice::from_ref(&widest)),
         i64::MAX,
         FIXTURE_INSTANT,
     )
@@ -209,4 +212,136 @@ async fn reopenable_clamps_an_unrepresentable_window_and_keeps_the_edge_of_anoth
         vec![edge.0.min(at_once.0), edge.0.max(at_once.0)],
         "the edge of the window reopens and a moment past it files fresh"
     );
+}
+
+/// One Test in `acme/app`, ready for a filed-link store to target.
+async fn stored_test(db: &TestDb) -> i32 {
+    let project = make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(db)
+        .await;
+    make_test_case(&project)
+        .name("test_total")
+        .classname("tests.test_cart")
+        .create(db)
+        .await
+        .id
+}
+
+#[tokio::test]
+async fn store_filed_link_answers_already_linked_when_a_live_link_is_there() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    stamp_link(
+        &db,
+        EntityKind::Test,
+        test,
+        stamp().number_filed_elsewhere(7),
+    )
+    .await;
+
+    let outcome = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(8),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the store answers");
+    assert_eq!(outcome, StoreFiled::AlreadyLinked);
+    assert_eq!(
+        link_of(&db, EntityKind::Test, test).await.number,
+        Some(7),
+        "a live link is left alone"
+    );
+}
+
+#[tokio::test]
+async fn store_filed_link_answers_entity_gone_when_the_row_is_missing() {
+    let db = TestDb::new().await.expect("a test database");
+    let outcome = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: 999_999,
+        },
+        NewFiledLink::from_number(8),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the store answers");
+    assert_eq!(outcome, StoreFiled::EntityGone);
+}
+
+#[tokio::test]
+async fn store_filed_link_answers_entity_gone_when_the_row_vanishes_before_insert() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    for statement in [
+        format!(
+            "CREATE FUNCTION drop_inserted_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN DELETE FROM test_cases WHERE id = {test}; RETURN NEW; END; $$"
+        ),
+        "CREATE TRIGGER drop_inserted_test BEFORE INSERT ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION drop_inserted_test()"
+            .to_owned(),
+    ] {
+        db.connection()
+            .execute_unprepared(statement.as_str())
+            .await
+            .expect("the vanish trigger installs");
+    }
+
+    let outcome = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(8),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the store answers");
+    assert_eq!(outcome, StoreFiled::EntityGone);
+}
+
+#[tokio::test]
+async fn store_filed_link_answers_tracker_gone_when_the_tracker_vanishes_before_insert() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let tracker_id = trackers::ensure_default_github_tracker(db.connection(), FIXTURE_INSTANT)
+        .await
+        .expect("the default Tracker exists");
+    for statement in [
+        format!(
+            "CREATE FUNCTION drop_inserted_tracker() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN DELETE FROM trackers WHERE id = {tracker_id}; RETURN NEW; END; $$"
+        ),
+        "CREATE TRIGGER drop_inserted_tracker BEFORE INSERT ON issue_links \
+         FOR EACH ROW EXECUTE FUNCTION drop_inserted_tracker()"
+            .to_owned(),
+    ] {
+        db.connection()
+            .execute_unprepared(statement.as_str())
+            .await
+            .expect("the vanish trigger installs");
+    }
+
+    let outcome = store_filed_link(
+        db.connection(),
+        IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        NewFiledLink::from_number(8),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the store answers");
+    assert_eq!(outcome, StoreFiled::TrackerGone);
 }

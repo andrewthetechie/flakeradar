@@ -1264,6 +1264,31 @@ mod tests {
         );
     }
 
+    /// Splits a SQL condition list on the ` AND ` at parenthesis depth zero.
+    fn split_top_level_and(sql: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut depth = 0_i32;
+        let bytes = sql.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b' ' if depth == 0 && sql.get(index..index + 5) == Some(" AND ") => {
+                    parts.push(sql.get(start..index).unwrap_or_default().to_owned());
+                    index += 5;
+                    start = index;
+                    continue;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        parts.push(sql.get(start..).unwrap_or_default().to_owned());
+        parts
+    }
+
     /// The shared filters follow the entity's own in `selected`, and an empty
     /// search is no filter at all.
     #[test]
@@ -1307,15 +1332,10 @@ mod tests {
                 selected.condition(entity(EntityKind::Test), &mut binds, &settings);
             }
             assert!(!joins.is_empty(), "the window brings its join");
-            binds
-                .suffix()
-                .trim_start_matches(" WHERE ")
-                .split(" AND ")
-                .map(str::to_owned)
-                .collect::<Vec<String>>()
+            split_top_level_and(binds.suffix().trim_start_matches(" WHERE "))
         };
         let selected = conditions("checkout");
-        assert_eq!(selected.len(), 5, "{}", selected.join(" | "));
+        assert_eq!(selected.len(), 4, "{}", selected.join(" | "));
         assert!(selected[0].starts_with("t.file ILIKE"), "{}", selected[0]);
         assert!(selected[1].starts_with("(t.name ILIKE"), "{}", selected[1]);
         assert!(

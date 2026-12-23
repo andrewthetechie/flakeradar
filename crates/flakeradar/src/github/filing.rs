@@ -157,6 +157,41 @@ impl Candidate {
 /// candidate read, and the history a body quotes. A history read that fails costs
 /// the body its table, not the filing: the gate already decided this row is worth
 /// an issue.
+/// Reads the candidates of `kind`, logging and answering `None` on a failed read.
+async fn read_candidates(
+    db: &impl ConnectionTrait,
+    kind: EntityKind,
+    ids: &[i32],
+    gate: &FilingGate,
+    window: usize,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Option<Vec<Candidate>> {
+    match kind {
+        EntityKind::Test => match filing::test_candidates(db, ids, gate, window, now).await {
+            Ok(candidates) => Some(candidates.into_iter().map(Candidate::Test).collect()),
+            Err(error) => {
+                tracing::warn!(
+                    name: "github.filing.test_candidates_unreadable",
+                    error = %error,
+                    "GitHub issue filing could not read its Test candidates",
+                );
+                None
+            }
+        },
+        EntityKind::Job => match filing::job_candidates(db, ids, gate, window, now).await {
+            Ok(candidates) => Some(candidates.into_iter().map(Candidate::Job).collect()),
+            Err(error) => {
+                tracing::warn!(
+                    name: "github.filing.job_candidates_unreadable",
+                    error = %error,
+                    "GitHub issue filing could not read its Job candidates",
+                );
+                None
+            }
+        },
+    }
+}
+
 async fn requests(
     db: &(impl ConnectionTrait + TransactionTrait),
     kind: EntityKind,
@@ -167,29 +202,8 @@ async fn requests(
     let gate = filing_gate(settings);
     let window = settings.score_window;
     let now = clock.now();
-    let candidates: Vec<Candidate> = match kind {
-        EntityKind::Test => match filing::test_candidates(db, ids, &gate, window, now).await {
-            Ok(candidates) => candidates.into_iter().map(Candidate::Test).collect(),
-            Err(error) => {
-                tracing::warn!(
-                    name: "github.filing.test_candidates_unreadable",
-                    error = %error,
-                    "GitHub issue filing could not read its Test candidates",
-                );
-                return Vec::new();
-            }
-        },
-        EntityKind::Job => match filing::job_candidates(db, ids, &gate, window, now).await {
-            Ok(candidates) => candidates.into_iter().map(Candidate::Job).collect(),
-            Err(error) => {
-                tracing::warn!(
-                    name: "github.filing.job_candidates_unreadable",
-                    error = %error,
-                    "GitHub issue filing could not read its Job candidates",
-                );
-                return Vec::new();
-            }
-        },
+    let Some(candidates) = read_candidates(db, kind, ids, &gate, window, now).await else {
+        return Vec::new();
     };
     let targets: BTreeMap<i32, issue_links::ReopenTarget> = candidates
         .iter()
@@ -795,7 +809,7 @@ async fn commit_filed_link(
         &savepoint,
         issue_links::IssueTarget {
             entity: request.target,
-            entity_id: i32::try_from(request.entity_id).unwrap_or(i32::MAX),
+            entity_id: request.entity_id,
         },
         issue_links::NewFiledLink {
             tracker_id: Some(request.tracker_id),

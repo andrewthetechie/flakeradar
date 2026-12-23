@@ -630,7 +630,10 @@ async fn a_registered_client_signs_in_calls_renews_and_revokes() {
             json!({"test_id": test_id, "number": 7}),
         )
         .await;
-    assert!(linked.contains("\"github_issue_number\":7"), "{linked}");
+    assert!(
+        linked.contains("\"key\":\"7\"") && linked.contains("\"tracker\":\"GitHub\""),
+        "{linked}"
+    );
     let _ = site.tool(&held.access, "list_repos", json!({})).await;
     for entry in [
         "audit_events WHERE action = 'mcp.approve' AND outcome = 'ok'",

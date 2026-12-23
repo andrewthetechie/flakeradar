@@ -122,24 +122,7 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
             stop,
         } = *self;
         let Ok(number) = row.issue_id.parse::<i32>() else {
-            tracing::warn!(
-                name: "github.sync.issue_id_unusable",
-                destination = %row.destination,
-                target = target.as_str(),
-                entity_id = row.entity_id,
-                "linked issue has no GitHub number; skipping its check",
-            );
-            record_check(
-                db,
-                target,
-                row,
-                issue_links::Check::Kept {
-                    key: row.key.clone(),
-                    url: row.url.clone(),
-                },
-                now,
-            )
-            .await;
+            keep_unusable_number(db, target, row, now).await;
             return ControlFlow::Continue(());
         };
         let Some(call) = until_stopped(
@@ -217,6 +200,33 @@ impl<D: ConnectionTrait> CheckContext<'_, D> {
         record_check(db, target, row, checked, now).await;
         ControlFlow::Continue(())
     }
+}
+
+/// Stamps a link whose stored issue id is not a GitHub number and logs why.
+async fn keep_unusable_number(
+    db: &impl ConnectionTrait,
+    target: EntityKind,
+    row: &issue_links::LinkedIssue,
+    now: DateTime<Utc>,
+) {
+    tracing::warn!(
+        name: "github.sync.issue_id_unusable",
+        destination = %row.destination,
+        target = target.as_str(),
+        entity_id = row.entity_id,
+        "linked issue has no GitHub number; skipping its check",
+    );
+    record_check(
+        db,
+        target,
+        row,
+        issue_links::Check::Kept {
+            key: row.key.clone(),
+            url: row.url.clone(),
+        },
+        now,
+    )
+    .await;
 }
 
 /// What one answered check means for its link, with the line that says why.

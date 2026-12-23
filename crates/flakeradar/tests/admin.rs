@@ -18,10 +18,11 @@ use axum::Router;
 use axum::http::{Method, StatusCode};
 use flakeradar::{app::AppState, app::build_app, github::Api};
 use flakeradar_core::auth::AccessLevel;
+use flakeradar_core::model::EntityKind;
 use flakeradar_test_support::{
     CapturedLog, Reply, TestDb, block_on_db, make_execution, make_job, make_job_execution,
     make_pipeline, make_project, make_report, make_run, make_test_case, request,
-    request_with_headers, settings, sign_in,
+    request_with_headers, settings, sign_in, stamp, stamp_link,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -240,7 +241,7 @@ async fn deleting_a_project_removes_only_its_own_rows() {
             "repo": "acme/app",
             "project": "backend",
             "deleted": {"tests": 2, "executions": 2, "jobs": 0, "reports": 1},
-            "github_issue_numbers": [],
+            "issue_keys": [],
         })
     );
     for (table, id) in [
@@ -324,7 +325,7 @@ async fn deleting_a_repo_removes_everything_in_it() {
         json!({
             "repo": "acme/app",
             "deleted": {"tests": 3, "executions": 2, "jobs": 1, "reports": 2},
-            "github_issue_numbers": [],
+            "issue_keys": [],
         })
     );
     for table in [
@@ -364,7 +365,7 @@ async fn a_project_delete_reports_its_tests_issue_numbers_and_strands_no_job() {
     let app = app_without_github(&db);
 
     let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
-    assert_eq!(reply.json()["github_issue_numbers"], json!([123]));
+    assert_eq!(reply.json()["issue_keys"], json!(["123"]));
     assert_eq!(count(&db, "jobs", Some(job.id)).await, 1);
 }
 
@@ -400,7 +401,7 @@ async fn a_repo_delete_reports_both_scopes_sorted_and_deduplicated() {
 
     let reply = delete(&app, "/api/repos/acme/app").await;
     let body = reply.json();
-    assert_eq!(body["github_issue_numbers"], json!([123, 456]));
+    assert_eq!(body["issue_keys"], json!(["123", "456"]));
     assert_eq!(
         body["deleted"],
         json!({"tests": 3, "executions": 0, "jobs": 1, "reports": 0})
@@ -452,15 +453,14 @@ async fn seed_filed_issues(db: &TestDb) {
         .github_issue_number(456)
         .create(db)
         .await;
-    for (table, id) in [("test_cases", test.id), ("jobs", job.id)] {
-        db.connection()
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                format!("UPDATE {table} SET github_issue_filed = TRUE WHERE id = $1"),
-                [Value::from(id)],
-            ))
-            .await
-            .expect("the provenance writes");
+    for (kind, id) in [(EntityKind::Test, test.id), (EntityKind::Job, job.id)] {
+        stamp_link(
+            db,
+            kind,
+            id,
+            stamp().number(if kind == EntityKind::Test { 123 } else { 456 }),
+        )
+        .await;
     }
 }
 
@@ -479,7 +479,7 @@ async fn a_repo_delete_comments_on_and_closes_every_issue_flakeradar_filed() {
         json!({
             "repo": "acme/app",
             "deleted": {"tests": 1, "executions": 0, "jobs": 1, "reports": 0},
-            "github_issue_numbers": [123, 456],
+            "issue_keys": ["123", "456"],
         })
     );
     // `expect(1)` on every stub is checked when the server drops.
@@ -559,7 +559,7 @@ async fn a_project_delete_closes_only_its_own_tests_issues() {
 
     let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["github_issue_numbers"], json!([123]));
+    assert_eq!(reply.json()["issue_keys"], json!(["123"]));
     let requests = server
         .received_requests()
         .await
@@ -597,23 +597,16 @@ async fn an_issue_a_human_linked_is_reported_but_never_closed() {
         .github_issue_number(123)
         .create(&db)
         .await;
+    stamp_link(&db, EntityKind::Test, filed.id, stamp().number(123)).await;
     make_test_case(&project)
         .name("linked")
         .github_issue_number(124)
         .create(&db)
         .await;
-    db.connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE test_cases SET github_issue_filed = TRUE WHERE id = $1",
-            [Value::from(filed.id)],
-        ))
-        .await
-        .expect("the provenance writes");
     let app = app_with_github(&db, &server.uri());
 
     let reply = delete(&app, "/api/repos/acme/app/projects/backend").await;
-    assert_eq!(reply.json()["github_issue_numbers"], json!([123, 124]));
+    assert_eq!(reply.json()["issue_keys"], json!(["123", "124"]));
     let requests = server
         .received_requests()
         .await

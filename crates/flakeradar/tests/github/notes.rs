@@ -1556,7 +1556,7 @@ async fn an_unlink_after_a_rearm_clears_the_kept_stamp(kind: EntityKind) {
     mount_issue(
         &server,
         "acme/app",
-        i32::try_from(number).expect("a number"),
+        number,
         ResponseTemplate::new(200).set_body_json(json!({"state": "closed"})),
     )
     .await;
