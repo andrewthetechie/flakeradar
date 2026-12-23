@@ -190,6 +190,7 @@ class LayoutTests(unittest.TestCase):
         table += nodes.thead("", row(head))
         table += nodes.tbody("", *[row(cells) for cells in body])
         layout.classify_table(table)
+        self.kind = table["classes"]
         return [entry["classes"] for entry in table.findall(nodes.entry)]
 
     def test_the_prose_column_gets_the_width(self):
@@ -197,15 +198,77 @@ class LayoutTests(unittest.TestCase):
             [("Variable", False), ("Meaning", False)],
             [("PUBLIC_URL", True), ("The public origin of this instance. " * 3, False)],
         )
-        self.assertEqual(classes[2], ["fr-name", "fr-short"])
-        self.assertEqual(classes[3], ["fr-text"])
+        self.assertEqual(classes[2], ["fr-name", "fr-short", "fr-key"])
+        self.assertEqual(classes[3], ["fr-text", "fr-more"])
+        self.assertEqual(self.kind, ["fr-prose"])
 
     def test_long_code_does_not_make_a_text_column(self):
         classes = self.table(
             [("Endpoint", False), ("Purpose", False)],
             [("GET /api/tests?" + "x=&" * 30, True), ("The leaderboard. " * 4, False)],
         )
-        self.assertEqual(classes[2], ["fr-name"])
+        self.assertEqual(classes[2], ["fr-name", "fr-key"])
+
+    def test_a_long_text_cell_makes_a_list_and_labels_the_other_values(self):
+        classes = self.table(
+            [("Variable", False), ("Default", False), ("Meaning", False)],
+            [("PUBLIC_URL", True), ("empty", False), ("A long sentence. " * 30, False)],
+        )
+        self.assertEqual(self.kind, ["fr-prose", "fr-list"])
+        self.assertEqual(classes[4], ["fr-name", "fr-short", "fr-meta", "fr-label"])
+
+    def test_a_method_and_its_path_name_the_row_together(self):
+        classes = self.table(
+            [("Method", False), ("Path", False), ("Summary", False)],
+            [("GET", False), ("/api/health", True), ("Says whether it is up. " * 3, False)],
+        )
+        self.assertIn("fr-key", classes[3])
+        self.assertIn("fr-key", classes[4])
+
+    def test_a_second_column_that_is_not_all_code_is_a_labelled_value(self):
+        table = [("Caller", False), ("Credential", False)]
+        classes = self.table(
+            table,
+            [("API token", False), ("X-API-Key header, or a bearer token", True)],
+            [("User", False), ("Session cookie from a password sign-in", False)],
+        )
+        self.assertNotIn("fr-key", classes[3])
+        self.assertIn("fr-label", classes[3])
+
+    def test_an_empty_value_gets_no_label(self):
+        classes = self.table(
+            [("Path", False), ("Caller", False)],
+            [("/.well-known/oauth-authorization-server", True), ("", False)],
+        )
+        self.assertNotIn("fr-label", classes[3])
+
+    def test_a_list_table_keeps_its_roles_and_gets_labels(self):
+        page = layout.mark_lists(
+            '<table class="docutils fr-prose"><thead><tr><th><p>Name</p></th>'
+            "<th><p>A &amp; B</p></th></tr></thead><tbody><tr><td><p>x</p></td>"
+            '<td class="fr-label"><p>y</p></td></tr></tbody></table>'
+            '<table class="docutils"><tbody><tr><td>z</td></tr></tbody></table>'
+        )
+        listed, plain = page.split("</table>", 1)
+        for role in ('"table"', '"rowgroup"', '"row"', '"columnheader"', '"cell"'):
+            self.assertIn(f"role={role}", listed)
+        self.assertEqual(listed.count("data-label="), 1)
+        self.assertIn('data-label="A &amp; B" class="fr-label"', listed)
+        self.assertNotIn("role=", plain)
+
+    def test_the_list_rules_name_their_table_everywhere(self):
+        css = layout.list_stylesheet()
+        self.assertNotRegex(css, r"(?m)^T[ ,.]")
+        self.assertIn("article table.docutils.fr-list tbody tr", css)
+        self.assertIn("article table.docutils.fr-prose tbody tr", css)
+
+    def test_a_wide_cell_alone_makes_a_phone_list_and_no_column_widths(self):
+        classes = self.table(
+            [("Target", False), ("Runs on", False)],
+            [("x86_64-unknown-linux-musl", True), ("Linux x86-64 (statically linked)", False)],
+        )
+        self.assertEqual(self.kind, ["fr-prose"])
+        self.assertEqual(classes[2:], [["fr-key"], ["fr-meta", "fr-label"]])
 
     def test_a_path_stays_whole_and_a_url_may_break(self):
         table = nodes.table()

@@ -198,11 +198,6 @@ html:root body {
   .article-container {
     padding: 1rem;
   }
-
-  /* Scroll a wide table sideways; do not squeeze its prose into a sliver. */
-  article table.docutils .fr-text {
-    min-width: 16rem;
-  }
 }
 
 .sidebar-overlay,
@@ -407,7 +402,8 @@ article div[class*="highlight-"] .highlight {
   box-sizing: border-box;
 }
 
-article .table-wrapper.container {
+/* Furo pads this box through `[role="main"]`, so the selector names it too. */
+article[role="main"] .table-wrapper.container {
   margin: 1rem 0;
   padding: 0;
   border: 1px solid var(--line);

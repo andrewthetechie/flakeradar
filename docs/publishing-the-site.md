@@ -42,6 +42,9 @@ The site uses the colours, fonts and favicon of the dashboard.
   `site/_static/flakeradar-base.css`.
 - The header is in `site/_templates/page.html`. The API page and the rustdoc
   entry page get a copy of it from `site/_ext/generate.py`. Change both.
+- `site/_ext/layout.py` shows a table as a list when a text cell is long, and
+  on a phone when it has text or wide cells. The thresholds are at the top of
+  the file.
 - The API page styles some Redoc elements by their structure. After a Redoc
   update, open the API page in both themes.
 
