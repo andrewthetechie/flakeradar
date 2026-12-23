@@ -21,8 +21,8 @@ or invalid credential answers `401`. A known Caller that may not act answers
   pages, assets, first-run page and login page are also open. Every other route
   needs a Caller.
 - **Admin actions need an admin User session.** API tokens never pass as an
-  admin. User and token management, the Audit log, and Repo or Project deletion
-  require a signed-in admin User. Quarantine and acknowledge changes need a User
+  admin. User and token management, Tracker management, Repo assignment, the
+  Audit log, and Repo or Project deletion require a signed-in admin User. Quarantine and acknowledge changes need a User
   with write access, not an API token.
 - **Writes with a cookie need a matching Origin.** A browser write that uses the
   session cookie must carry a matching Origin. The Origin must match

@@ -56,13 +56,15 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 ## Encryption key
 
-Today the encryption key protects the authenticator secrets. Without `FLAKERADAR_ENCRYPTION_KEY`, users cannot turn on 2FA. A user who has 2FA on
-is always asked for the second step, also when the key is missing or wrong.
+The encryption key protects the authenticator secrets and the Tracker
+credentials. Without `FLAKERADAR_ENCRYPTION_KEY`, users cannot turn on 2FA and no
+Tracker credential can be saved. A user who has 2FA on is always asked for the
+second step, also when the key is missing or wrong.
 
 To change the key, set the new one as `FLAKERADAR_ENCRYPTION_KEY` and the old one as
 `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret
-again at start-up, so nobody enrolls again. After that start,
-`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is no longer needed.
+and Tracker credential again at start-up, so nobody enrolls again and no credential
+is lost. After that start, `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is no longer needed.
 
 With more than one server, do not remove the old key after a rolling restart. A
 server that still has only the old key can turn on 2FA with it after the other

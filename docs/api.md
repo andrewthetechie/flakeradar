@@ -61,6 +61,12 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 | `POST /api/admin/tokens/{id}/rotate`, `/revoke` | admin User session | Add a new token secret or revoke the token |
 | `GET /api/admin/audit`, `/api/admin/audit/reads` | admin User session | List Audit entries or daily read counts |
 | `GET /api/admin/audit.csv` | admin User session | Download matching Audit entries as CSV |
+| `GET /api/admin/trackers`, `POST /api/admin/trackers` | admin User session | List Trackers with counts or create one |
+| `GET`, `PATCH`, `DELETE /api/admin/trackers/{id}` | admin User session | Read, change, or delete one Tracker |
+| `PUT /api/admin/trackers/{id}/credential` | admin User session | Replace the Tracker credential |
+| `POST /api/admin/trackers/{id}/disable`, `/enable`, `/test` | admin User session | Disable, enable, or test the Tracker connection |
+| `GET /api/admin/repos` | admin User session | List Repo Tracker assignments |
+| `PUT /api/admin/repos/assignment?repo=` | admin User session | Choose a Repo's Tracker and Destination |
 
 ## Ingest
 
@@ -92,7 +98,7 @@ parameter.
 | `POST /api/tests/{id}/quarantine` | `write`, User session | Set or clear quarantine. The body is `{"quarantined": bool, "reason"?: str (max 500), "expires_in_days"?: int (1 to 365)}`. The response is the test, with `quarantine_reason` and `quarantine_expires_at`. Removing the quarantine clears the reason and the expiry. |
 | `POST /api/tests/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the test, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a test that does not exist. |
 | `GET /api/quarantine?repo=&project=` | `read` | The quarantined tests of one repo and project, for the test runner. Each item has `reason` and `expires_at`. See [Quarantine](concepts.md#quarantine). |
-| `PUT /api/tests/{id}/issue?replace=` | `write` | Link an issue filed elsewhere. The body is `{"number": int, "url"?: str}`. The issue must be in the Repo (its Destination, once an admin can set one). The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
+| `PUT /api/tests/{id}/issue?replace=` | `write` | Link an issue filed elsewhere. The body is `{"number": int, "url"?: str}`. The issue must be in the Repo's Destination. The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
 | `DELETE /api/tests/{id}/issue` | `write` | Unlink the issue of a test. |
 
 Each test execution has `attempt` and `failure_category`. `attempt` is 0 for
@@ -144,7 +150,7 @@ the three, because such a run is not the test's cost. `sort=impact` ranks by
 | `GET /api/jobs/summary?repo=` | `read` | Job summary tiles, and `pipelines`: the sorted, distinct pipeline names of the scope. The scope is that repo, or all repos without `repo`. `job_executions_30d` and `job_failures_30d` are the sums of job score history over the last 30 days. |
 | `GET /api/jobs/{id}/history?limit=` | `read` | One job: recent job executions, each marked `passed`, `failed`, `explained` or `skipped`, with the tests that explain them, `score_history` (90 days), `clean_streak` and `trend`. |
 | `POST /api/jobs/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the job, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a job that does not exist. |
-| `PUT /api/jobs/{id}/issue?replace=`, `DELETE /api/jobs/{id}/issue` | `write` | The same as for a test. GitHub pipelines only. |
+| `PUT /api/jobs/{id}/issue?replace=`, `DELETE /api/jobs/{id}/issue` | `write` | The same as for a test, for a Job of any CI provider. |
 
 ## CI runs
 
@@ -190,15 +196,15 @@ point at. It is empty when the deleted rows had no link. FlakeRadar treats the
 two kinds of link differently:
 
 - An issue that FlakeRadar filed would otherwise stay open, with permalinks
-  that now give 404. When the operator configures the GitHub integration, FlakeRadar
-  comments on each of these issues and then closes it, after the delete
-  commits. This is best effort. FlakeRadar logs a GitHub failure, does not
-  report it, and does not change the response.
+  that now give 404. Through each affected Tracker, FlakeRadar comments on the
+  issue and then closes it after the delete commits. This is best effort.
+  FlakeRadar logs a Tracker failure, does not report it, and does not change the
+  response.
 - An issue that a person linked is never changed. FlakeRadar does not comment
   on it or close it. It only lists the issue, so that you can close it.
 
-Without a GitHub token, FlakeRadar makes no GitHub calls. You must then close
-all the issues yourself, also the issues that FlakeRadar filed.
+A disabled Tracker or one without a readable credential makes no call. You must
+then close all the issues yourself, also the issues that FlakeRadar filed.
 
 The admin UI at `/admin/repos` has the delete buttons. The MCP server has no
 delete tool. Deleting data is an admin task.

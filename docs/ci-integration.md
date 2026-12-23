@@ -359,9 +359,10 @@ call only `GET /job`, so it cannot list the jobs of a pipeline. The reporter
 job needs a project access token with the Reporter role and the `read_api`
 scope, as `GITLAB_TOKEN`.
 
-Issue links are for GitHub only
-([ADR 0008](adr/0008-issue-links-from-other-filers.md)). A GitLab job gets a
-flakiness score and job executions, but no issue link and no issue filing.
+Issue links and issue filing work for Jobs of every CI provider through the
+Repo's Tracker ([ADR 0018](adr/0018-trackers-and-the-plugin-contract.md)). A
+GitLab job in a Repo assigned to a GitHub Tracker can link a GitHub issue and
+file one there.
 
 ## Failures of one CI run
 

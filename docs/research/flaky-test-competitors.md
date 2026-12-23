@@ -609,8 +609,8 @@ or a model change.
   commit, a 14-day grace period after merge, `Fixed` after 30 days with no
   flake).
 - **FlakeRadar today:** clean streak, a falling score, and an optional
-  "the fix appears to hold" comment and close (`GITHUB_FIXED_STREAK`,
-  `GITHUB_CLOSE_FIXED`). That covers the after-merge half.
+  "the fix appears to hold" comment and close (`FLAKERADAR_FIXED_STREAK`,
+  `FLAKERADAR_CLOSE_FIXED`). That covers the after-merge half.
 - **Mapping:** a sample workflow that repeats one test N times on a PR and
   uploads each attempt; `ci_run_failures` then shows all-pass or not. No server
   change needed for a first version.

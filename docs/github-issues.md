@@ -48,7 +48,7 @@ failures, or any combination. With the defaults, only the score counts (score
 0.30 or higher).
 
 If you get false positives, increase these minimums. Do not change the tier
-threshold for this. If all three minimums are `0` and a token is set,
+threshold for this. If all three minimums are `0` and the Tracker has a credential,
 FlakeRadar opens an issue for each test that it processes. Keep `MIN_SCORE`
 above 0.
 
@@ -155,10 +155,9 @@ curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
 
 - For a job, use `/api/jobs/{id}/issue`. Get the id from `/api/tests`,
   `/api/jobs` or the MCP tools.
-- The issue must be in the Repo (its Destination, once an admin can set one).
-  On GitHub the Destination is the Repo until then. `url` is optional. If you
-  send it, it must be the URL of that issue in the Destination. Otherwise the
-  request fails with `422`.
+- The issue must be in the Repo's Destination. `url` is optional. If you send
+  it, it must be the URL of that issue in the Destination. Otherwise the request
+  fails with `422`.
 - If the test or job already has a link to a different issue, the request fails
   with `409`. Add `?replace=true` to replace the link. The same number again
   succeeds and keeps the existing link.
