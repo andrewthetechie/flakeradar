@@ -140,7 +140,7 @@ async fn requests(
     ids: &[i32],
     settings: &Settings,
     clock: &SharedClock,
-    body_limits: &BTreeMap<i32, usize>,
+    limits: &BTreeMap<i32, (usize, usize)>,
 ) -> Vec<FileRequest> {
     let gate = filing_gate(settings);
     let window = settings.score_window;
@@ -163,11 +163,19 @@ async fn requests(
     let reopen = reopen_map(db, kind, &targets, settings, clock).await;
     let mut batch = Vec::new();
     for candidate in candidates {
-        let body_max_chars = body_limits
+        let (title_max_chars, body_max_chars) = limits
             .get(&candidate.tracker_id())
             .copied()
-            .unwrap_or(usize::MAX);
-        let (title, body) = candidate_issue(db, &candidate, settings, clock, body_max_chars).await;
+            .unwrap_or((usize::MAX, usize::MAX));
+        let (title, body) = candidate_issue(
+            db,
+            &candidate,
+            settings,
+            clock,
+            title_max_chars,
+            body_max_chars,
+        )
+        .await;
         batch.push(FileRequest {
             reopen: reopen.get(&candidate.id()).cloned(),
             tracker_id: candidate.tracker_id(),
@@ -190,6 +198,7 @@ async fn candidate_issue(
     candidate: &Candidate,
     settings: &Settings,
     clock: &SharedClock,
+    title_max_chars: usize,
     body_max_chars: usize,
 ) -> (String, String) {
     match candidate {
@@ -207,7 +216,10 @@ async fn candidate_issue(
                 }
             };
             (
-                test_title(&c.test.classname, &c.test.name),
+                crate::trackers::text::fit_title(
+                    &test_title(&c.test.classname, &c.test.name),
+                    title_max_chars,
+                ),
                 test_issue_body(
                     &c.test,
                     &recent,
@@ -242,7 +254,10 @@ async fn candidate_issue(
                 }
             };
             (
-                job_title(&c.pipeline, &c.job.name),
+                crate::trackers::text::fit_title(
+                    &job_title(&c.pipeline, &c.job.name),
+                    title_max_chars,
+                ),
                 job_issue_body(
                     &c.job,
                     &c.pipeline,
@@ -335,15 +350,19 @@ pub async fn file_for_clients(
     if ids.is_empty() {
         return BatchReport::default();
     }
-    let body_limits: BTreeMap<i32, usize> = trackers
+    let limits: BTreeMap<i32, (usize, usize)> = trackers
         .iter()
         .filter_map(|loaded| {
-            loaded
-                .ready()
-                .map(|client| (loaded.tracker.id, client.limits().body_max_chars))
+            loaded.ready().map(|client| {
+                let limits = client.limits();
+                (
+                    loaded.tracker.id,
+                    (limits.title_max_chars, limits.body_max_chars),
+                )
+            })
         })
         .collect();
-    let requests = requests(db, kind, ids, settings, clock, &body_limits).await;
+    let requests = requests(db, kind, ids, settings, clock, &limits).await;
     let mut by_tracker: BTreeMap<i32, Vec<FileRequest>> = BTreeMap::new();
     for request in requests {
         by_tracker
@@ -957,6 +976,7 @@ mod tests {
 
         fn limits(&self) -> TrackerLimits {
             TrackerLimits {
+                title_max_chars: 100,
                 body_max_chars: 100,
                 state_batch: 1,
             }

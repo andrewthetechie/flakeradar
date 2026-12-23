@@ -9,7 +9,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
 use reqwest::header::HeaderMap;
@@ -151,12 +151,21 @@ impl Answer {
             .map(Vec::as_slice)
     }
 
-    /// The `Retry-After` wait a 429 asked for, in seconds.
+    /// The `Retry-After` wait a 429 asked for, from seconds or an HTTP-date.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
-        let raw = self.headers.get("retry-after")?.to_str().ok()?;
-        let seconds = raw.trim().parse::<u64>().ok()?;
-        Some(Duration::from_secs(seconds))
+        self.retry_after_at(SystemTime::now())
+    }
+
+    /// The `Retry-After` wait measured against `now`.
+    #[must_use]
+    pub(crate) fn retry_after_at(&self, now: SystemTime) -> Option<Duration> {
+        let raw = self.headers.get("retry-after")?.to_str().ok()?.trim();
+        if let Ok(seconds) = raw.parse::<u64>() {
+            return Some(Duration::from_secs(seconds));
+        }
+        let at = httpdate::parse_http_date(raw).ok()?;
+        Some(at.duration_since(now).unwrap_or(Duration::ZERO))
     }
 
     /// The remaining rate limit, as a log line prints it.
@@ -411,5 +420,51 @@ impl Api {
     pub(super) async fn get_project(&self, destination: &str) -> Result<Answer, TransportError> {
         self.send(Method::GET, &project_path(destination), None)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Answer;
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use std::time::Duration;
+
+    fn answer_with_retry_after(value: &str) -> Answer {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            HeaderValue::from_str(value).expect("a header value"),
+        );
+        Answer::new(429, headers, "")
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_an_http_date_a_past_date_and_garbage() {
+        let now =
+            httpdate::parse_http_date("Wed, 23 Dec 2026 12:00:00 GMT").expect("a fixed instant");
+        assert_eq!(
+            answer_with_retry_after("60").retry_after_at(now),
+            Some(Duration::from_secs(60)),
+            "an integer is seconds from now"
+        );
+        assert_eq!(
+            answer_with_retry_after("Wed, 23 Dec 2026 12:02:00 GMT").retry_after_at(now),
+            Some(Duration::from_secs(120)),
+            "an HTTP-date is the wait until that instant"
+        );
+        assert_eq!(
+            answer_with_retry_after("Wed, 23 Dec 2026 11:59:00 GMT").retry_after_at(now),
+            Some(Duration::ZERO),
+            "a date already past asks for no wait"
+        );
+        assert_eq!(
+            answer_with_retry_after("soon").retry_after_at(now),
+            None,
+            "a value that is neither is unusable"
+        );
+        assert_eq!(
+            Answer::new(429, HeaderMap::new(), "").retry_after_at(now),
+            None
+        );
     }
 }

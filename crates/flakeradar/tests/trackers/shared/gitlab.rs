@@ -38,6 +38,22 @@ fn with_headers(mut response: ResponseTemplate, headers: &[(&str, &str)]) -> Res
     response
 }
 
+/// A GitLab error body in the shape the API sends for `status`.
+fn error_body(status: u16) -> Json {
+    match status {
+        401 => json!({
+            "error": "invalid_token",
+            "error_description": "Token is expired. You can either do re-authorization or token refresh.",
+        }),
+        403 => json!({
+            "error": "insufficient_scope",
+            "error_description": "The request requires higher privileges than provided by the access token.",
+            "scope": "ai_workflows mcp api",
+        }),
+        _ => json!({"message": "refused"}),
+    }
+}
+
 fn issue_json(destination: &str, iid: i32, state: &str, labels: &[&str], url: &str) -> Json {
     json!({
         "id": 10_000 + iid,
@@ -86,7 +102,7 @@ pub(super) async fn mount_create_fails(
     headers: &[(&str, &str)],
 ) {
     let response = with_headers(
-        ResponseTemplate::new(status).set_body_json(json!({"message": "refused"})),
+        ResponseTemplate::new(status).set_body_json(error_body(status)),
         headers,
     );
     mount(
@@ -197,7 +213,7 @@ pub(super) async fn mount_issue_fails(
     headers: &[(&str, &str)],
 ) {
     let response = with_headers(
-        ResponseTemplate::new(status).set_body_json(json!({"message": "refused"})),
+        ResponseTemplate::new(status).set_body_json(error_body(status)),
         headers,
     );
     mount(

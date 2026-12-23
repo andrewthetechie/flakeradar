@@ -32,6 +32,9 @@ const STATE_OPENED: &str = "opened";
 /// The issue state GitLab reports for a closed issue.
 const STATE_CLOSED: &str = "closed";
 
+/// The largest issue title GitLab accepts, in characters.
+pub const TITLE_MAX_CHARS: usize = 255;
+
 /// The GitLab Tracker HTTP response adapter.
 #[derive(Clone)]
 pub struct GitLabTracker {
@@ -77,16 +80,29 @@ impl GitLabTracker {
     }
 }
 
+/// The message one GitLab error object carries.
+fn answer_message(object: &Value) -> String {
+    if let Some(message) = object.get("message") {
+        return message
+            .as_str()
+            .map_or_else(|| message.to_string(), str::to_owned);
+    }
+    if let Some(description) = object.get("error_description").and_then(Value::as_str) {
+        return description.to_owned();
+    }
+    object
+        .get("error")
+        .and_then(Value::as_str)
+        .map_or_else(|| "answer without a message".to_owned(), str::to_owned)
+}
+
 /// Builds a Tracker error from one non-success answer.
 fn failure(answer: &Answer, success: Success) -> TrackerError {
     let verdict = answer.classify(success);
     let status = answer.status();
     let message = match answer.json_object() {
         None => "non-JSON answer".to_owned(),
-        Some(object) => object
-            .get("message")
-            .and_then(Value::as_str)
-            .map_or_else(|| "answer without a message".to_owned(), str::to_owned),
+        Some(object) => answer_message(object),
     };
     let retry_after = if verdict == Verdict::RateLimited {
         answer.retry_after()
@@ -423,6 +439,7 @@ impl Tracker for GitLabTracker {
 
     fn limits(&self) -> TrackerLimits {
         TrackerLimits {
+            title_max_chars: TITLE_MAX_CHARS,
             body_max_chars: BODY_MAX_CHARS,
             state_batch: STATE_BATCH,
         }

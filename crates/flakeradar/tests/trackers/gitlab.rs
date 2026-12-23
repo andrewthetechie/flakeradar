@@ -749,3 +749,53 @@ async fn a_batch_answer_that_is_not_an_array_keeps_every_link() {
         "{outcomes:?}"
     );
 }
+
+#[tokio::test]
+async fn scope_and_expiry_error_shapes_name_their_description() {
+    for (status, body, expected) in [
+        (
+            403,
+            json!({
+                "error": "insufficient_scope",
+                "error_description": "The request requires higher privileges than provided by the access token.",
+                "scope": "ai_workflows mcp api",
+            }),
+            "higher privileges",
+        ),
+        (
+            401,
+            json!({
+                "error": "invalid_token",
+                "error_description": "Token is expired. You can either do re-authorization or token refresh.",
+            }),
+            "Token is expired",
+        ),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let (_tracker, loaded) = client(&db, &server).await;
+        let error = loaded
+            .ready()
+            .expect("ready")
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("refused");
+        assert!(error.detail.contains(expected), "{}", error.detail);
+        assert!(
+            error.detail.contains(&status.to_string()),
+            "{}",
+            error.detail
+        );
+        assert!(!error.detail.contains(TOKEN), "{}", error.detail);
+    }
+}

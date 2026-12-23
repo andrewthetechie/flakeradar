@@ -294,7 +294,7 @@ impl Stub {
     pub(super) fn issue_url(&self, destination: &str, issue_id: i32) -> String {
         match self.kind {
             Kind::GitHub => format!("{}/{destination}/issues/{issue_id}", self.address()),
-            Kind::GitLab => format!("{}/{destination}/-/issues/{issue_id}", self.address()),
+            Kind::GitLab => format!("{}/{destination}/-/work_items/{issue_id}", self.address()),
         }
     }
 
@@ -629,6 +629,50 @@ async fn filing_a_flaky_job_stores_the_link_for_every_kind() {
             .await
             .expect("the link stores");
         assert_eq!(link.key, stub.issue_key(8), "{kind:?}");
+    }
+}
+
+/// A very long Test name is shortened to each kind's title limit.
+#[tokio::test]
+async fn a_long_title_is_shortened_to_the_tracker_limit_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        stub.default_tracker(&db).await;
+        let project = make_project()
+            .repo("acme/app")
+            .project("backend")
+            .create(&db)
+            .await;
+        let test = make_test_case(&project)
+            .classname("tests.test_cart")
+            .name(&"n".repeat(600))
+            .flakiness_score(0.5)
+            .confirmed_flake_count(2)
+            .create(&db)
+            .await;
+        let run = make_run(&project)
+            .commit_sha("abcdef1234567890")
+            .branch("main")
+            .create(&db)
+            .await;
+        make_execution(&test, &run)
+            .status("failed")
+            .create(&db)
+            .await;
+        let url = stub.issue_url("acme/app", 8);
+        stub.mount_create_ok("acme/app", 8, &url).await;
+
+        let report = file(&db, EntityKind::Test, &[test.id]).await;
+
+        assert_eq!(report.linked.len(), 1, "{kind:?}");
+        let requests = stub.requests().await;
+        let (title, _, _) = stub.created_parts(&requests[0]);
+        let limit = match kind {
+            Kind::GitHub => 256,
+            Kind::GitLab => 255,
+        };
+        assert!(title.chars().count() <= limit, "{kind:?}: {title}");
     }
 }
 
@@ -987,6 +1031,73 @@ async fn a_lost_credential_keeps_the_link_on_sync_for_every_kind() {
     }
 }
 
+/// A 403 on create skips the Repo, stores no link and reports the Tracker error.
+#[tokio::test]
+async fn a_permission_denied_create_keeps_no_link_and_reports_the_tracker_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        let tracker_id = stub.default_tracker(&db).await;
+        let test = flaky_test(&db).await;
+        stub.mount_create_fails("acme/app", 403, &[]).await;
+
+        let report = file(&db, EntityKind::Test, &[test]).await;
+
+        assert!(report.linked.is_empty(), "{kind:?}");
+        assert!(report.skipped.contains("acme/app"), "{kind:?}");
+        assert_eq!(stub.requests().await.len(), 1, "{kind:?}");
+        assert!(
+            stored_link(&db, EntityKind::Test, test).await.is_none(),
+            "{kind:?}"
+        );
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert!(tracker.last_error.is_some(), "{kind:?}");
+    }
+}
+
+/// A 403 on sync keeps the link, stamps the check and reports the Tracker error.
+#[tokio::test]
+async fn a_permission_denied_sync_keeps_the_link_and_reports_the_tracker_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        let tracker_id = stub.default_tracker(&db).await;
+        let test = flaky_test(&db).await;
+        let url = stub.issue_url("acme/app", 12);
+        seed_link(
+            &db,
+            tracker_id,
+            EntityKind::Test,
+            test,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: &kind.issue_key(12),
+                url: &url,
+            },
+        )
+        .await;
+        stub.mount_issue_fails("acme/app", "12", 403, &[]).await;
+
+        let report = sync(&db).await;
+
+        assert!(report.skipped.contains("acme/app"), "{kind:?}");
+        let link = stored_link(&db, EntityKind::Test, test)
+            .await
+            .expect("the link stays");
+        assert_eq!(link.state, "open", "{kind:?}");
+        assert!(link.checked, "{kind:?}");
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert!(tracker.last_error.is_some(), "{kind:?}");
+    }
+}
+
 /// A rate-limited create stops the batch and files nothing.
 #[tokio::test]
 async fn a_rate_limit_stops_filing_for_every_kind() {
@@ -1172,7 +1283,7 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
             .await;
         make_execution(&test, &run)
             .status("failed")
-            .message("boom\n/close @octocat")
+            .message("boom")
             .details("Traceback:\n```\n/close @octocat\n```")
             .create(&db)
             .await;

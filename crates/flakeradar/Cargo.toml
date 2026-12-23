@@ -17,6 +17,7 @@ anyhow.workspace = true
 base64 = { workspace = true, features = ["std"] }
 axum = { workspace = true, features = ["http1", "json", "macros", "query", "tokio", "tracing"] }
 chrono = { workspace = true, features = ["clock", "std"] }
+httpdate = { workspace = true }
 clap = { workspace = true, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 dotenvy.workspace = true
 flakeradar-core.workspace = true
