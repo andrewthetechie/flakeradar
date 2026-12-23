@@ -26,14 +26,13 @@ use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
-const SHARED: &str = "audit-actions-token";
 
 fn instant() -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("a fixed instant")
 }
 
 fn app(db: &TestDb) -> Router {
-    app_with(db, &[("FLAKERADAR_API_TOKEN", SHARED)])
+    app_with(db, &[])
 }
 
 fn app_with(db: &TestDb, values: &[(&str, &str)]) -> Router {
@@ -355,7 +354,7 @@ async fn every_write_action_records_an_audit_entry() {
         &app,
         Method::DELETE,
         "/api/repos/acme/removable",
-        &[("x-api-key", SHARED)],
+        &admin_headers,
         None,
     )
     .await;
@@ -369,7 +368,7 @@ async fn every_write_action_records_an_audit_entry() {
         &app,
         Method::DELETE,
         "/api/repos/acme/projectdel/projects/backend",
-        &[("x-api-key", SHARED)],
+        &admin_headers,
         None,
     )
     .await;
@@ -414,7 +413,11 @@ async fn every_write_action_records_an_audit_entry() {
 }
 
 #[tokio::test]
-async fn every_read_area_records_a_read_count_including_anonymous() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture drives every read route and the callers its counts name"
+)]
+async fn every_read_area_records_a_read_count_for_its_caller() {
     let db = TestDb::new().await.expect("a test database");
     let project = make_project()
         .repo("acme/one")
@@ -424,13 +427,8 @@ async fn every_read_area_records_a_read_count_including_anonymous() {
     make_test_case(&project).name("one").create(&db).await;
     make_run(&project).ci_run_id("run-one").create(&db).await;
     let read_token = seed_token(&db, "read", AccessLevel::Read, &["acme/one"]).await;
-    let app = app_with(
-        &db,
-        &[
-            ("FLAKERADAR_API_TOKEN", SHARED),
-            ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
-        ],
-    );
+    let all_token = seed_token(&db, "all", AccessLevel::Read, &[]).await;
+    let app = app(&db);
     let headers = [("x-api-key", read_token.as_str())];
     for uri in [
         "/api/repos",
@@ -453,19 +451,38 @@ async fn every_read_area_records_a_read_count_including_anonymous() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-    // Anonymous metrics records a read with the anonymous Caller and empty name.
-    let reply = send_json(&app, Method::GET, "/metrics", &[], None).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    let agent = mcp_sign_in(&app, &db, "agent", AccessLevel::Read, &["acme/one"]).await;
-    let reply = mcp_call(
+    // Metrics records the all-Repos caller's read.
+    let reply = send_json(
         &app,
-        &agent.access_token,
+        Method::GET,
+        "/metrics",
+        &[("x-api-key", all_token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    // MCP records a read under the signed-in User and client.
+    let mcp_app = flakeradar_test_support::app(&db, &[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)]);
+    let signed = mcp_sign_in(&mcp_app, &db, "agent", AccessLevel::Read, &[]).await;
+    let reply = mcp_call(
+        &mcp_app,
+        &signed.access_token,
         "tools/call",
         Some("list_repos"),
         json!({"name": "list_repos", "arguments": {}}),
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    // API tokens are not accepted on MCP, so that attempt records no read.
+    let reply = mcp_call(
+        &app,
+        &all_token,
+        "tools/call",
+        Some("list_repos"),
+        json!({"name": "list_repos", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 
     let (reads, _) = audit::list_reads(db.connection(), &AuditFilter::default(), 500, 0)
         .await
@@ -487,12 +504,24 @@ async fn every_read_area_records_a_read_count_including_anonymous() {
             "missing read action {action}: {actions:?}"
         );
     }
-    let anonymous = reads
+    let metrics = reads
         .iter()
         .find(|row| row.action == "read.metrics")
         .expect("metrics row");
-    assert_eq!(anonymous.caller_kind.as_str(), "anonymous");
-    assert_eq!(anonymous.caller_name, "");
+    assert_eq!(metrics.caller_kind.as_str(), "api_token");
+    assert_eq!(metrics.caller_name, "all");
+    let mcp = reads
+        .iter()
+        .find(|row| row.action == "read.mcp")
+        .expect("mcp row");
+    assert_eq!(mcp.caller_kind.as_str(), "user");
+    assert_eq!(mcp.caller_name, "agent");
+    assert!(
+        !reads
+            .iter()
+            .any(|row| row.caller_kind.as_str() == "anonymous"),
+        "no read is recorded under the anonymous Caller"
+    );
     let _ = (make_project, &db_url(&db));
 }
 

@@ -131,7 +131,10 @@ pub(super) fn call(server: &McpServer, arguments: Value) -> BoxFuture<'_, ToolRe
         )
         .await?
         else {
-            return Err(ToolFailure::Tool(format!("No test with id {test_id}.")));
+            if args.test_id.is_some() {
+                server.deny_miss("read.mcp", flakeradar_db::audit::Target::Test, test_id);
+            }
+            return Err(ToolFailure::Missing(format!("No test with id {test_id}.")));
         };
         let failure = reads::latest_failure(server.pool(), &id_scope, test_id).await?;
         ToolAnswer::shaped(

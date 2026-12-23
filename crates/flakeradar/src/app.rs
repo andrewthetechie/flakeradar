@@ -7,14 +7,17 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use tokio::sync::Notify;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{self, HeaderValue};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use flakeradar_db::{clock::SharedClock, clock::SystemClock, reads::ReadSettings};
 use sea_orm::DatabaseConnection;
@@ -23,9 +26,12 @@ use crate::assets::{Asset, AssetSource, NoAssets};
 use crate::error::ApiError;
 use crate::gate::Gate;
 use crate::github::Api;
-use crate::middleware::{cors_layer, report_arrival, request_log_layer};
+use crate::middleware::{
+    cors_layer, no_store, report_arrival, request_log_layer, require_authenticated,
+};
 use crate::oauth::{OAuthServices, metadata::MetadataClient};
 use crate::password::Passwords;
+use crate::refusals::RefusalLimit;
 use crate::routes;
 use crate::settings::Settings;
 use crate::signin::SignInServices;
@@ -57,6 +63,18 @@ const PAGE_CACHE: &str = "no-cache";
 /// The path prefixes whose 404 is a JSON error rather than a page.
 const API_PREFIXES: [&str; 3] = ["/api", "/mcp", "/metrics"];
 
+/// The Content-Security-Policy for the application's HTML.
+///
+/// The app loads only its own bundle, CSS and fonts, and calls only its own
+/// `/api`. The inline theme bootstrap in `index.html` is allowed by its SHA-256
+/// hash so no other inline script can run. Inline styles are allowed because
+/// React sets `style` attributes and the ALTCHA widget injects its own style
+/// element; the policy still blocks every external style origin. ALTCHA solves
+/// the challenge in a Worker created from a Blob URL, and the QR code and
+/// recovery-code download use Blob URLs, so `worker-src` and `img-src` allow
+/// `blob:` (and `data:` for older data-URI assets).
+const APP_CSP: &str = "default-src 'self'; script-src 'self' 'sha256-O7DAsV5JABgN2rU5En4mFljOg0YYwo9idEhVhAeLbPc='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
 /// What every handler, middleware and extractor can reach.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -68,6 +86,8 @@ pub struct AppState {
     request_signal: Option<Arc<Notify>>,
     signin: Arc<SignInServices>,
     oauth: Arc<OAuthServices>,
+    refusals: Arc<RefusalLimit>,
+    forwarded_peer_warned: Arc<Mutex<BTreeSet<IpAddr>>>,
 }
 
 impl AppState {
@@ -95,6 +115,8 @@ impl AppState {
             request_signal: None,
             signin: Arc::default(),
             oauth: Arc::default(),
+            refusals: Arc::default(),
+            forwarded_peer_warned: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
 
@@ -155,6 +177,16 @@ impl AppState {
         &self.oauth
     }
 
+    /// The limit on auditing refused credentials.
+    pub(crate) fn refusals(&self) -> &RefusalLimit {
+        &self.refusals
+    }
+
+    /// The refusal limit shared with background denial work.
+    pub(crate) fn shared_refusals(&self) -> Arc<RefusalLimit> {
+        Arc::clone(&self.refusals)
+    }
+
     /// The clock every handler reads the current instant from.
     #[must_use]
     pub fn clock(&self) -> &SharedClock {
@@ -205,6 +237,21 @@ impl AppState {
         self
     }
 
+    /// Claims the untrusted-forwarded-peer warning for `peer` on this start.
+    ///
+    /// Answers false when `peer` was already warned for, when the small bounded
+    /// set is full, or when the lock is poisoned.
+    pub(crate) fn claim_forwarded_peer_warning(&self, peer: IpAddr) -> bool {
+        let Ok(mut warned) = self.forwarded_peer_warned.lock() else {
+            return false;
+        };
+        if warned.contains(&peer) || warned.len() >= crate::middleware::MAX_WARNED_FORWARDED_PEERS {
+            return false;
+        }
+        warned.insert(peer);
+        true
+    }
+
     /// Fires `signal` when a request enters the app, for the one test that must
     /// know a body is being read.
     ///
@@ -237,9 +284,18 @@ pub fn build_app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::password_gate::enforce,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_authenticated,
         ));
     with_common_layers(router, &settings)
-        .layer(axum::middleware::map_response(deny_framing))
+        .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::map_response(no_store))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::warn_untrusted_forwarded_peer,
+        ))
         .with_state(state.clone())
         // Applied to the finished app, so it is the outermost layer and an arrival
         // is reported even for a request the body limit or the CORS policy refuses
@@ -247,20 +303,34 @@ pub fn build_app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(state, report_arrival))
 }
 
-/// Forbids framing every HTML page, so no site can lay one under the pointer and
-/// have a User click a button on it, such as the MCP approval.
-async fn deny_framing(mut response: Response) -> Response {
+/// Applies the browser hardening headers to every response.
+///
+/// Every response carries `X-Content-Type-Options: nosniff` and
+/// `Referrer-Policy: no-referrer`. HTML gets the app's own CSP unless the handler
+/// already set one (the API docs page does), and `X-Frame-Options: DENY`, so no
+/// site can frame a page under the pointer for a click such as the MCP approval.
+async fn security_headers(mut response: Response) -> Response {
     let html = response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/html"));
+    let headers = response.headers_mut();
+    let _ = headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    let _ = headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
     if html {
-        let headers = response.headers_mut();
-        let _ = headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("frame-ancestors 'none'"),
-        );
+        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+            let _ = headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(APP_CSP),
+            );
+        }
         let _ = headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     }
     response
@@ -335,7 +405,7 @@ async fn not_found(
 ///
 /// A missing API route is a JSON error the consumers read, never a page, so
 /// these prefixes never reach the assets.
-fn is_api_path(path: &str) -> bool {
+pub(crate) fn is_api_path(path: &str) -> bool {
     API_PREFIXES.into_iter().any(|prefix| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -386,7 +456,7 @@ const UI_PATHS: [&str; 8] = [
 ];
 
 /// Whether a request path is one of the single-page application's own pages.
-fn is_ui_page(path: &str) -> bool {
+pub(crate) fn is_ui_page(path: &str) -> bool {
     UI_PATHS.contains(&path)
 }
 
@@ -420,6 +490,17 @@ fn lookup(source: &dyn AssetSource, path: &str) -> Option<(Asset, String)> {
         format!("{path}/index.html")
     };
     source.get(&index).map(|asset| (asset, index))
+}
+
+/// Whether the asset source serves `path`, including a directory's `index.html`.
+pub(crate) fn serves_asset(source: &dyn AssetSource, path: &str) -> bool {
+    let Some(relative) = relative_path(path) else {
+        return false;
+    };
+    if !is_inside_root(&relative) {
+        return false;
+    }
+    lookup(source, &relative).is_some()
 }
 
 /// The answer for one asset, honouring `If-None-Match`.
@@ -531,16 +612,57 @@ fn hex_digit(byte: u8) -> Option<u8> {
 }
 
 /// The request path with one trailing slash removed, query string kept.
+///
+/// A target that would leave this origin is refused, so a path such as
+/// `//evil.example/` answers 404 instead of a redirect. Both the raw and the
+/// decoded path are checked, because a browser decodes `%2f` and `%5c` before it
+/// resolves a `Location`.
 fn without_trailing_slash(uri: &Uri) -> Option<String> {
     let path = uri.path();
     if path == "/" {
         return None;
     }
     let trimmed = path.strip_suffix('/')?;
+    let decoded = percent_decode(trimmed)?;
+    if leaves_origin(&decoded) {
+        return None;
+    }
     let mut target = trimmed.to_owned();
     if let Some(query) = uri.query() {
         target.push('?');
         target.push_str(query);
     }
     Some(target)
+}
+
+/// Whether `path` would be read as another origin in a `Location` header.
+fn leaves_origin(path: &str) -> bool {
+    path.starts_with("//") || path.starts_with("/\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use super::AppState;
+
+    #[tokio::test]
+    async fn a_poisoned_warning_set_stays_quiet_instead_of_panicking() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let settings = crate::settings::Settings::from_map(&std::collections::BTreeMap::new())
+            .expect("the defaults are valid");
+        let state = AppState::new(db.connection().clone(), Arc::new(settings))
+            .expect("the app state builds");
+        let warned = Arc::clone(&state.forwarded_peer_warned);
+        let poisoned = std::thread::spawn(move || {
+            let _held = warned.lock().expect("not yet poisoned");
+            std::panic::resume_unwind(Box::new("poison the lock"));
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(!state.claim_forwarded_peer_warning(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
 }

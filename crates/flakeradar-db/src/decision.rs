@@ -253,6 +253,34 @@ impl Decision {
         }
     }
 
+    /// The action name a decision records for `kind`.
+    #[must_use]
+    pub const fn action(&self, kind: EntityKind) -> &'static str {
+        match (self, kind) {
+            (Self::SetQuarantine { .. }, _) => "test.quarantine",
+            (
+                Self::Clear {
+                    kind: DecisionKind::Quarantine,
+                },
+                _,
+            ) => "test.unquarantine",
+            (Self::SetAcknowledge { .. }, EntityKind::Test) => "test.acknowledge",
+            (Self::SetAcknowledge { .. }, EntityKind::Job) => "job.acknowledge",
+            (
+                Self::Clear {
+                    kind: DecisionKind::Acknowledge,
+                },
+                EntityKind::Test,
+            ) => "test.unacknowledge",
+            (
+                Self::Clear {
+                    kind: DecisionKind::Acknowledge,
+                },
+                EntityKind::Job,
+            ) => "job.unacknowledge",
+        }
+    }
+
     /// The values this decision stores, one per column the descriptor states for
     /// its kind and in that order: the four quarantine columns a Test states, or
     /// the acknowledge pair both scored tables state.
@@ -347,10 +375,6 @@ pub enum DecisionOut {
     clippy::too_many_arguments,
     reason = "the write names the Access Scope, Caller, IP, target, decision and read settings"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the transactional write names every check, statement and Audit entry in order"
-)]
 pub async fn set_decision(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -363,29 +387,7 @@ pub async fn set_decision(
 ) -> Result<Option<DecisionOut>, DbError> {
     let table = entity(kind).table;
     let which = decision.kind();
-    let action = match (&decision, kind) {
-        (Decision::SetQuarantine { .. }, _) => "test.quarantine",
-        (
-            Decision::Clear {
-                kind: DecisionKind::Quarantine,
-            },
-            _,
-        ) => "test.unquarantine",
-        (Decision::SetAcknowledge { .. }, EntityKind::Test) => "test.acknowledge",
-        (Decision::SetAcknowledge { .. }, EntityKind::Job) => "job.acknowledge",
-        (
-            Decision::Clear {
-                kind: DecisionKind::Acknowledge,
-            },
-            EntityKind::Test,
-        ) => "test.unacknowledge",
-        (
-            Decision::Clear {
-                kind: DecisionKind::Acknowledge,
-            },
-            EntityKind::Job,
-        ) => "job.unacknowledge",
-    };
+    let action = decision.action(kind);
     let now = settings.clock.now();
     let values = decision.values(now);
     // Both refusals of a pairing the descriptor does not state — no columns at
@@ -407,21 +409,6 @@ pub async fn set_decision(
     let repo: String = get(&row, "repo_name")?;
     if !access.contains(&repo) {
         transaction.rollback().await?;
-        let target = entity_id.to_string();
-        let _ = audit::record(
-            db,
-            AuditRecord {
-                caller,
-                ip,
-                action,
-                repo: Some(&repo),
-                target: Some(&target),
-                outcome: AuditOutcome::Denied,
-                detail: None,
-                at: now,
-            },
-        )
-        .await;
         return Ok(None);
     }
     // One bind holder for the statement: the id first, so the `SET` placeholders
@@ -445,7 +432,7 @@ pub async fn set_decision(
             binds.values().to_vec(),
         ))
         .await?;
-    let target = entity_id.to_string();
+    let target = audit::Target::from(kind).audit_target(entity_id);
     audit::record(
         &transaction,
         AuditRecord {

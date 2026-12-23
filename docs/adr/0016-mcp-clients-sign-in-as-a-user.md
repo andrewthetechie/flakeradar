@@ -26,5 +26,5 @@ which that specification deprecates but clients still use.
 
 - An agent with no person to approve it cannot use the MCP server. It uses the API
   with an API token.
-- MCP sign-in needs the public URL to be set, over HTTPS or on localhost.
+- MCP sign-in needs the public URL to be set, over HTTPS or on a loopback host.
 - Quarantine stays outside the MCP tools, whatever the User may do.

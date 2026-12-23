@@ -1152,7 +1152,10 @@ mod tests {
     use sea_orm::error::{ConnAcquireErr, RuntimeErr};
     use sea_orm::sqlx::error::Error as SqlxError;
 
-    use super::{ProcessError, transient_db_error, transient_sqlstate};
+    use super::{
+        ProcessError, apply_default_branch, transient_db_error, transient_sqlstate,
+        update_job_last_status,
+    };
     use crate::error::DbError;
 
     /// A statement failure, wrapped the way the driver returns one.
@@ -1210,5 +1213,33 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[tokio::test]
+    async fn a_row_that_is_gone_is_left_alone() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let changed = apply_default_branch(db.connection(), 999_999, Some("main"))
+            .await
+            .expect("a Repo that is gone is no error");
+        assert!(!changed);
+
+        let payload = serde_json::from_value(serde_json::json!({
+            "repo": "acme/app", "provider": "ci", "pipeline": "p", "commit_sha": "a",
+            "branch": "main",
+            "jobs": [{"ci_job_id": "1", "name": "gone", "status": "passed"}]
+        }))
+        .expect("a payload");
+        // No Job id is known for the name, so nothing is written.
+        update_job_last_status(
+            &sea_orm::DatabaseConnection::default(),
+            &payload,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            chrono::Utc::now().fixed_offset(),
+        )
+        .await
+        .expect("no statement is needed");
     }
 }

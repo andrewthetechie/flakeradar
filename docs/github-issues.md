@@ -131,7 +131,7 @@ completed when it posts the comment. The next maintenance sync then clears the
 link as usual, and a later flake can open a new issue. See
 [Duplicate issues](#duplicate-issues).
 
-With `PUBLIC_URL` set, the comment also has a link to that test or job in the
+With `FLAKERADAR_PUBLIC_URL` set, the comment has a link to that test or job in the
 dashboard. Leave it empty to post only the sentence.
 
 ## Issues filed elsewhere
@@ -150,7 +150,7 @@ issue that you linked.
 
 ```bash
 curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
-  -H "X-API-Key: $FLAKERADAR_API_TOKEN" -H "Content-Type: application/json" \
+  -H "X-API-Key: $FLAKERADAR_TOKEN" -H "Content-Type: application/json" \
   -d '{"number": 123, "url": "https://github.com/owner/name/issues/123"}'
 ```
 

@@ -1,7 +1,7 @@
 # Configuration
 
 FlakeRadar reads its settings from environment variables. Each variable has the
-prefix `FLAKERADAR_`, for example `FLAKERADAR_API_TOKEN`. FlakeRadar also reads a
+prefix `FLAKERADAR_`, for example `FLAKERADAR_DATABASE_URL`. FlakeRadar also reads a
 `.env` file from the working directory. A variable in the process environment
 overrides the same variable in `.env`. A missing `.env` file is not an error.
 [`.env.example`](../.env.example) lists the common settings with comments.
@@ -18,8 +18,12 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `API_TOKEN` | `changeme` | The token for CI uploads (`X-API-Key`). It does not work for [MCP](mcp.md), where clients sign in as a user. The server does not start with `changeme` unless `FLAKERADAR_ALLOW_INSECURE=1`. Generate a token with `openssl rand -base64 32`. |
-| `ALLOW_INSECURE` | not set | `1` lets the server start with the default token, for a local demo only. FlakeRadar reads it from the process environment only, so a value in `.env` has no effect for the binary. Docker Compose passes `.env` to the container as its environment. |
+| `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. The server reads it as a URL, so the scheme and host are case-insensitive and it drops a default port. A set value that is not an `http://` or `https://` URL, such as `flake.example.com`, stops start-up. Session cookies are `Secure` on an `https` origin and use the `__Host-` name. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. Behind an HTTPS proxy, an unset value leaves cookies without `Secure`, turns off the captcha and makes MCP sign-in answer `404`. Start-up logs a warning when the server listens beyond loopback without an `https` origin. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
+| `TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDR ranges of proxies in front of FlakeRadar. The server reads `X-Forwarded-For` only from a peer in this list. The client address feeds the Audit log `ip` field and the login rate limits. For Docker Compose with the proxy on the host, use the Compose bridge gateway: `172.18.0.1` on a host with only the default Docker network. A missing or wrong value makes every client share one login limit and one Audit log `ip`. The server logs a warning once for each of the first 8 peers that send `X-Forwarded-For` from outside the list. The warning says to add a peer only if it is your own proxy. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
+| `ENCRYPTION_KEY` / `ENCRYPTION_KEY_FILE` | empty | The key that encrypts stored secrets. Today it encrypts the authenticator secrets. It is 32 bytes in base64, from `openssl rand -base64 32`, or a file that holds that key. Without one, Users are not offered two-factor authentication. Setting both the variable and its `_FILE` form stops start-up. |
+| `ENCRYPTION_KEY_PREVIOUS` / `ENCRYPTION_KEY_PREVIOUS_FILE` | empty | The old encryption key during a key change. At start-up, FlakeRadar decrypts each stored secret with this key when the current key did not seal it. It encrypts that secret again under the current key. Setting both the variable and its `_FILE` form stops start-up. See [Two-factor authentication](access-reference.md#two-factor-authentication). |
+| `OAUTH_CLIENT_METADATA` | `true` | Allow an MCP client to identify itself with a Client ID Metadata Document at its `https://` `client_id`. `false` disables the outbound document fetch, and such clients must register dynamically. |
+| `AUDIT_RETENTION_DAYS` | `90` | How many days FlakeRadar keeps Audit log entries and daily read counts. The minimum is `1`. The retention prune deletes older rows. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | The address that the binary binds. The container image sets `FLAKERADAR_HOST=0.0.0.0`. |
 | `DB_COMMAND_TIMEOUT_SECONDS` | `30` | The time that one SQL statement can run before PostgreSQL cancels it. |
@@ -40,14 +44,6 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `GITHUB_REOPEN_DAYS` | `30` | How many days a completed close is remembered: a flake within the window reopens the issue with a comment instead of filing a new one. `0` disables reopening. |
 | `WEBHOOK_URLS` | empty (disabled) | Comma-separated URLs that get [notifications](notifications.md). |
 | `WEBHOOK_FORMAT` | `json` | `json` posts a list of event objects. `slack` posts `{"text": ...}` with one line for each event. |
-| `PUBLIC_URL` | empty | The base URL of this instance. When it is set, fixed-note comments and notifications have links to the test, the job or the dashboard. An `https://` URL makes session cookies `Secure` and prefixed `__Host-`. [MCP sign-in](mcp.md) needs an `https://` URL, or `http://` on `localhost`, with no path. |
-| `OAUTH_CLIENT_METADATA` | `true` | Whether [MCP sign-in](mcp.md) reads a metadata document from the URL that a client sends as `client_id`. With `false`, clients can only register dynamically. Connected clients stay connected. |
-| `TRUSTED_PROXIES` | empty | A comma-separated list of IP addresses or CIDR ranges whose `X-Forwarded-For` header is trusted for the client IP in sessions and the Audit log. Empty trusts no proxy, so the socket peer is the client. |
-| `TOTP_KEY` | empty (2FA not offered) | The key that encrypts two-factor secrets: 32 bytes in base64, for example from `openssl rand -base64 32`. See [Two-factor key](#two-factor-key). |
-| `TOTP_KEY_FILE` | empty | A file that holds `TOTP_KEY`. Setting both stops the start-up. |
-| `TOTP_KEY_PREVIOUS` | empty | The key that a key change moves away from. |
-| `TOTP_KEY_PREVIOUS_FILE` | empty | A file that holds `TOTP_KEY_PREVIOUS`. Setting both stops the start-up. |
-| `AUDIT_RETENTION_DAYS` | 90 | How many days Audit log entries and daily read counts are kept. The existing retention prune deletes older rows. |
 | `WORKER_POLL_SECONDS` | `1.0` | How often the report processor checks an empty queue. |
 | `MAX_REPORT_RETRIES` | `3` | How many times FlakeRadar processes a report again after a transient failure. |
 | `REPORT_RETENTION_DAYS` | `7` | FlakeRadar deletes processed raw reports after this time. |
@@ -59,15 +55,15 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `PRUNE_TIME_BUDGET_SECONDS` | `60` | The time limit of one retention run. The next run continues from where the last run stopped. |
 | `CORS_ORIGINS` | `http://localhost:5173` | The origin of the frontend dev server. |
 
-## Two-factor key
+## Encryption key
 
-Without `TOTP_KEY`, users cannot turn on 2FA. A user who has 2FA on is always
-asked for the second step, also when the key is missing or wrong.
+Today the encryption key protects the authenticator secrets. Without `FLAKERADAR_ENCRYPTION_KEY`, users cannot turn on 2FA. A user who has 2FA on
+is always asked for the second step, also when the key is missing or wrong.
 
-To change the key, set the new one as `TOTP_KEY` and the old one as
-`TOTP_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret again at
-start-up, so nobody enrolls again. After that start you can remove
-`TOTP_KEY_PREVIOUS`.
+To change the key, set the new one as `FLAKERADAR_ENCRYPTION_KEY` and the old one as
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS`, then restart. FlakeRadar encrypts every secret
+again at start-up, so nobody enrolls again. After that start,
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is no longer needed.
 
 With more than one server, do not remove the old key after a rolling restart. A
 server that still has only the old key can turn on 2FA with it after the other
@@ -76,7 +72,7 @@ servers have encrypted the secrets again. Do these steps:
 1. Restart all servers with both keys.
 2. When no server with only the old key runs, restart all servers one more time
    with both keys.
-3. Remove `TOTP_KEY_PREVIOUS`, then restart.
+3. Remove `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS`, then restart.
 
 If FlakeRadar cannot read stored secrets, it logs an error with the number of
 users, shows admins a warning and sets the
@@ -96,8 +92,8 @@ is limited by address too.
 No limit for a username alone blocks anyone, so one client cannot lock another
 out. After 3 failures for a username or an address, a login also needs a
 proof-of-work captcha. The captcha needs HTTPS, so it is used only when
-`PUBLIC_URL` starts with `https://`. On plain HTTP the address limits are the
-only limits, and guesses from many addresses add up.
+`FLAKERADAR_PUBLIC_URL` is an `https` origin. On plain HTTP the address
+limits are the only limits, and guesses from many addresses add up.
 
 After 20 wrong authenticator codes for one user in 24 hours, FlakeRadar checks
 no more codes for that user until the window passes. A recovery code still
@@ -110,8 +106,9 @@ queue is full it answers `503` with `Retry-After`. Captcha challenges have the
 same bound.
 
 The other limits are held in memory in each process and start empty after a
-restart. Behind a reverse proxy, set `TRUSTED_PROXIES`, or all users share one
-address limit.
+restart. Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES` to the proxy
+peer, or all users share one address limit. One client can then make every
+sign-in answer `429` or ask for a captcha.
 
 ## Logs
 

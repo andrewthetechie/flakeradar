@@ -10,7 +10,7 @@
 
 use axum::Json;
 use axum::Router;
-use axum::http::header;
+use axum::http::{HeaderValue, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use flakeradar_core::{
@@ -65,8 +65,9 @@ use flakeradar_core::{
         AuthorizeClientOut, AuthorizeOut, DecisionOut, McpAccess, McpClientListOut, McpClientOut,
     },
 };
-use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
 use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
@@ -86,6 +87,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
 #[derive(Debug, OpenApi)]
 #[openapi(
     info(title = "FlakeRadar", version = env!("CARGO_PKG_VERSION")),
+    modifiers(&SecuritySchemes),
     paths(
         ops::health,
         ops::ready,
@@ -228,11 +230,55 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
 )]
 pub struct ApiDoc;
 
+/// Adds the three credential schemes every operation's security requirement names.
+struct SecuritySchemes;
+
+impl Modify for SecuritySchemes {
+    fn modify(&self, openapi: &mut OpenApiDocument) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "session",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
+                "flakeradar_session",
+                "A User session cookie (__Host- prefixed when PUBLIC_URL is https)",
+            ))),
+        );
+        components.add_security_scheme(
+            "api_token",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                "X-API-Key",
+                "An API token secret",
+            ))),
+        );
+        components.add_security_scheme(
+            "bearer",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("API token or OAuth access token")
+                    .build(),
+            ),
+        );
+    }
+}
+
+/// The Content-Security-Policy for the Redoc API docs page.
+///
+/// Redoc's vendored bundle uses `new Function` for its global-object probe and
+/// injects its styles and a small bootstrap script inline, so the docs page gets
+/// its own policy with `unsafe-eval` and `unsafe-inline` while still loading only
+/// this instance's scripts and styles. The bundle also renders its own logo from
+/// `cdn.redoc.ly`, which `img-src` allows, so the page has no CSP violation while
+/// its OpenAPI content stays local. Its content is the generated OpenAPI
+/// document, not user data.
+const DOCS_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://cdn.redoc.ly; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
 /// The page `/docs` renders the API with.
 ///
 /// `$spec` and `$config` are the two placeholders the renderer fills in: the
-/// document to render and Redoc's own options. Every reference is a path on this
-/// instance, so the browser requests nothing from a CDN.
+/// document to render and Redoc's own options. Every script and stylesheet
+/// reference is a path on this instance; only the Redoc logo image comes from
+/// its fixed CDN host, which [`DOCS_CSP`] permits.
 const REDOC_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -277,12 +323,17 @@ pub fn document() -> OpenApiDocument {
 
 /// The Redoc page.
 pub async fn redoc() -> Response {
-    Html(
+    let mut response = Html(
         Redoc::new("/openapi.json")
             .custom_html(REDOC_HTML)
             .to_html(),
     )
-    .into_response()
+    .into_response();
+    let _ = response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DOCS_CSP),
+    );
+    response
 }
 
 /// The Redoc browser bundle.

@@ -26,6 +26,11 @@ An MCP client signs in as a FlakeRadar user. You copy no token. Give the client
 the `/mcp/` URL. When your browser opens, log in to FlakeRadar and approve the
 client. The client then holds short-lived tokens.
 
+`Approve` and `Deny` stay disabled until the page has had focus for one second.
+The page must also see a pointer move or a key press. When the client can ask
+for write access, `Read only` is selected first. Choose `Full access` to let
+the client write.
+
 `/mcp/` does not accept `FLAKERADAR_API_TOKEN` or the API tokens from the admin
 page. Those tokens are for CI and scripts.
 
@@ -49,7 +54,7 @@ Your account page lists the connected clients, and you can disconnect each one.
 These actions end a sign-in:
 
 - You disconnect the client.
-- The user's password changes or is reset.
+- The user turns on 2FA or changes the password.
 - An admin disables or deletes the user.
 - An admin, or `flakeradar admin reset-password --clear-2fa`, resets the user's
   2FA.
@@ -58,16 +63,18 @@ A client must also sign in again after 30 days without use, or after
 `FLAKERADAR_PUBLIC_URL` changes.
 
 The Audit log records each approval and disconnection. Each entry for a client's
-action names the client. A password change or reset, a disable, a delete and a
-2FA reset record the number of ended sign-ins in `mcp_grants_ended`.
+action names the client. Turning on 2FA, a password change or reset, a disable, a
+delete and a 2FA reset record the number of ended sign-ins in `mcp_grants_ended`.
 
 Ending a session does not disconnect a client. If someone else used your
 session, check the connected clients on your account page too.
 
 The Audit log also records refused token requests (`mcp.token`) and refused
 access tokens (`read.mcp`). An access token that only expired is normal and
-gets no entry. One entry covers an address and a reason for one
-minute. Its `suppressed` field counts the further refusals.
+gets no entry. A `get_test` or `get_job` by id outside the Scope writes one
+`read.mcp` entry with the Repo and target after the tool answers. One entry
+covers an address and a reason for one minute. Its `suppressed` field counts
+the further refusals, including background work that was dropped.
 
 ## Connect an MCP client
 
@@ -146,15 +153,24 @@ these conditions:
 
 - In production, always use HTTPS.
 - To read a client's metadata document, FlakeRadar sends a request to a URL that
-  the client names. It connects only to public addresses, follows no redirect
-  and reads at most 64 KiB. It uses no proxy. If outbound traffic must go through
-  a proxy, these clients cannot use their metadata documents. Set
+  the client names. It reads names through the system's resolver configuration
+  and hosts file. It connects only to public addresses, follows no redirect and
+  reads at most 64 KiB. It uses no proxy. If outbound traffic must go through a
+  proxy, these clients cannot use their metadata documents. Set
   `FLAKERADAR_OAUTH_CLIENT_METADATA=false` to stop these requests.
-- Anyone who can reach the server can register a client. A registration gives no
-  access until a user approves it. FlakeRadar deletes an unused registration
-  after 24 hours, and an approved one 30 days after its last use.
-- FlakeRadar limits registrations for each address and for all addresses
-  together. It keeps at most 1,000 unused registrations. When all of them are
+- Anyone who can reach the server can register a client. A registration needs
+  `Content-Type: application/json` and gives no access until a user approves it.
+  FlakeRadar deletes an unused registration after 24 hours, and an approved one
+  30 days after its last use.
+- FlakeRadar limits registrations. One address can register 10 clients at
+  once, then 1 each minute. One IPv6 /48 can register 20 at once, then 1 each
+  30 seconds. All addresses together can register 100 at once, then 1 each
+  6 seconds.
+- FlakeRadar reads a metadata document from port 443 only. It runs at most 8
+  fetches at once. One user can start 5 fetches at once, then 1 each 10 seconds.
+  The server cancels a lookup that does not answer at the 5-second deadline,
+  so it holds no fetch slot after that.
+- FlakeRadar keeps at most 1,000 unused registrations. When all of them are
   less than one hour old, registration answers `503` with `Retry-After`. Clients
   that use a metadata document do not register, so a flood does not stop them.
 - One sign-in can renew its token 30 times an hour and 200 times a day. Over
@@ -164,8 +180,10 @@ these conditions:
   only refused.
 - The client chooses the name on the approval page. Check the redirect address
   too.
-- Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES`, or all clients share
-  one registration limit.
+- Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES` to the proxy peer.
+  With Docker Compose on the host, use the Compose bridge gateway: `172.18.0.1`
+  on a host with only the default Docker network. Without the right value, all
+  clients share one registration limit and one Audit log `ip`.
 
 ## Tools
 

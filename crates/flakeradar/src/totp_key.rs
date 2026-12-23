@@ -1,7 +1,8 @@
-//! The keys that seal TOTP secrets, read from the environment or a file.
+//! The encryption keys, read from the environment or a file.
 //!
-//! `FLAKERADAR_TOTP_KEY` seals new secrets. `FLAKERADAR_TOTP_KEY_PREVIOUS` is
-//! the key a rotation moves away from. Each also has a `_FILE` form.
+//! Today they seal TOTP secrets. `FLAKERADAR_ENCRYPTION_KEY` seals new secrets.
+//! `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` is the key a rotation moves away from.
+//! Each also has a `_FILE` form.
 
 // Rust guideline compliant 2026-07-21
 
@@ -15,7 +16,7 @@ use sha2::{Digest as _, Sha256};
 /// The bytes an AES-256 key holds.
 const KEY_BYTES: usize = 32;
 
-/// Why a TOTP key setting cannot be used. No variant carries key material.
+/// Why an encryption key setting cannot be used. No variant carries key material.
 #[derive(Debug, thiserror::Error)]
 pub enum TotpKeyError {
     /// A variable and its `_FILE` form are both set.
@@ -103,8 +104,8 @@ impl TotpKeys {
     /// a value that is not a key.
     pub fn from_map(values: &BTreeMap<String, String>) -> Result<Self, TotpKeyError> {
         Ok(Self {
-            current: read(values, "FLAKERADAR_TOTP_KEY")?,
-            previous: read(values, "FLAKERADAR_TOTP_KEY_PREVIOUS")?,
+            current: read(values, "FLAKERADAR_ENCRYPTION_KEY")?,
+            previous: read(values, "FLAKERADAR_ENCRYPTION_KEY_PREVIOUS")?,
         })
     }
 

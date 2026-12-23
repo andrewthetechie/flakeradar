@@ -12,8 +12,10 @@ FlakeRadar is down, and it skips only the tests a person quarantined.
 ### Env
 
 The consumer reads four environment variables. `FLAKERADAR_URL` is the server
-URL, with one trailing `/` removed. `FLAKERADAR_TOKEN` is the API token.
-`FLAKERADAR_REPO` is the repo as `owner/name`; when it is empty, the consumer
+URL, with one trailing `/` removed. `FLAKERADAR_TOKEN` is an API token with
+read access to the Repo. Create one on `/admin/tokens`. The quarantine list
+is a read.
+`FLAKERADAR_REPO` is the Repo as `owner/name`. When it is empty, the consumer
 uses `GITHUB_REPOSITORY`. `FLAKERADAR_PROJECT` is the project name. An empty
 variable counts as unset.
 

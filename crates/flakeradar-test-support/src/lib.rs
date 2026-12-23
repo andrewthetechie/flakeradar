@@ -22,6 +22,7 @@
 )]
 
 mod app;
+mod caller;
 mod clock;
 mod db;
 mod doubles;
@@ -41,7 +42,9 @@ pub use app::{
     request_with_headers, send, settings,
 };
 #[doc(inline)]
-pub use clock::{FixedClock, system_clock};
+pub use caller::{SignedIn, TEST_PASSWORD, sign_in};
+#[doc(inline)]
+pub use clock::{FixedClock, SteppedClock, system_clock};
 #[doc(inline)]
 pub use db::{TestDb, block_on_db};
 #[doc(inline)]

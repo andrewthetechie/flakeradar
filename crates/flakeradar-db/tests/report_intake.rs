@@ -628,7 +628,7 @@ async fn a_duplicate_accept_commits_nothing() {
     let first = accept_junit_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         "acme/app",
         "default",
@@ -642,7 +642,7 @@ async fn a_duplicate_accept_commits_nothing() {
     let second = accept_junit_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         "acme/app",
         "default",
@@ -667,7 +667,7 @@ async fn a_duplicate_accept_commits_nothing() {
     let third = accept_junit_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         "acme/app",
         "default",
@@ -694,7 +694,7 @@ async fn a_failed_accept_leaves_no_repo_or_project() {
     let error = accept_junit_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         "acme/app",
         "default",
@@ -715,7 +715,7 @@ async fn a_pipeline_accept_commits_its_repo_and_report() {
     let accepted = accept_pipeline_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         "acme/app",
         NewPipelineReport {
@@ -820,7 +820,7 @@ async fn a_manual_retry_persists_the_transition() {
     let answer = retry_failed_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         i64::from(stored.id),
         at(),
@@ -859,7 +859,7 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
     let retried = retry_failed_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         i64::from(stored.id),
         at(),
@@ -870,7 +870,7 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
     let dismissed = dismiss_failed_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         i64::from(stored.id),
         at(),
@@ -884,7 +884,7 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
         let retried = retry_failed_report(
             db.connection(),
             &flakeradar_core::auth::Scope::all(),
-            &flakeradar_core::auth::Caller::legacy_token(),
+            &flakeradar_core::auth::Caller::cli(),
             None,
             report_id,
             at(),
@@ -895,7 +895,7 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
         let dismissed = dismiss_failed_report(
             db.connection(),
             &flakeradar_core::auth::Scope::all(),
-            &flakeradar_core::auth::Caller::legacy_token(),
+            &flakeradar_core::auth::Caller::cli(),
             None,
             report_id,
             at(),
@@ -917,7 +917,7 @@ async fn a_dismiss_removes_a_failed_report() {
     let dismissed = dismiss_failed_report(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         i64::from(stored.id),
         at(),

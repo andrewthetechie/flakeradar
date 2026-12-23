@@ -19,7 +19,9 @@ use super::{
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/tokens", tag = "admin", responses((status = 200, body = ApiTokenListOut)))]
+#[utoipa::path(get, path = "/api/admin/tokens", tag = "admin", responses((status = 200, body = ApiTokenListOut)),
+    security(("session" = []))
+)]
 pub async fn list_tokens(
     State(state): State<AppState>,
     auth: Auth,
@@ -34,10 +36,15 @@ pub async fn list_tokens(
 
 /// Creates an API token and returns its secret once.
 ///
+/// A `repos` list without `all_repos` narrows the Scope. A non-empty `repos`
+/// list with `all_repos` true answers 422.
+///
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/tokens", tag = "admin", responses((status = 201, body = ApiTokenCreatedOut)))]
+#[utoipa::path(post, path = "/api/admin/tokens", tag = "admin", responses((status = 201, body = ApiTokenCreatedOut), (status = 422, description = "A field breaks its rule or all_repos and repos contradict")),
+    security(("session" = []))
+)]
 pub async fn create_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -73,7 +80,9 @@ pub async fn create_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(get, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")))]
+#[utoipa::path(get, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")),
+    security(("session" = []))
+)]
 pub async fn get_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -88,10 +97,15 @@ pub async fn get_token(
 
 /// Updates an API token.
 ///
+/// A `repos` list without `all_repos` sets `all_repos` to false. A non-empty
+/// `repos` list with `all_repos` true answers 422.
+///
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(patch, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found")))]
+#[utoipa::path(patch, path = "/api/admin/tokens/{id}", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenOut), (status = 404, description = "Token not found"), (status = 422, description = "A field breaks its rule or all_repos and repos contradict")),
+    security(("session" = []))
+)]
 pub async fn update_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -123,7 +137,9 @@ pub async fn update_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/tokens/{id}/rotate", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenCreatedOut), (status = 404, description = "Token not found")))]
+#[utoipa::path(post, path = "/api/admin/tokens/{id}/rotate", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 200, body = ApiTokenCreatedOut), (status = 404, description = "Token not found")),
+    security(("session" = []))
+)]
 pub async fn rotate_token(
     State(state): State<AppState>,
     auth: Auth,
@@ -159,7 +175,9 @@ pub async fn rotate_token(
 /// # Errors
 ///
 /// Answers the admin session, validation or database refusal.
-#[utoipa::path(post, path = "/api/admin/tokens/{id}/revoke", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 204, description = "Revoked")))]
+#[utoipa::path(post, path = "/api/admin/tokens/{id}/revoke", tag = "admin", params(("id" = i64, Path, description = "The token's id")), responses((status = 204, description = "Revoked")),
+    security(("session" = []))
+)]
 pub async fn revoke_token(
     State(state): State<AppState>,
     auth: Auth,

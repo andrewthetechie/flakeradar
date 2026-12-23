@@ -304,8 +304,8 @@ function TokenFormDialog({
   onSaved: (issued: TokenIssued | undefined) => Promise<void>;
 }) {
   const [name, setName] = useState(token?.name ?? "");
-  const [accessLevel, setAccessLevel] = useState<"read" | "write">(token?.access_level ?? "write");
-  const [allRepos, setAllRepos] = useState(token?.all_repos ?? true);
+  const [accessLevel, setAccessLevel] = useState<"read" | "write">(token?.access_level ?? "read");
+  const [allRepos, setAllRepos] = useState(token?.all_repos ?? false);
   const [repos, setRepos] = useState<string[]>(token?.repos ?? []);
   // Expiry: "never" or a date; on create the date starts one year out, the
   // usual default (the contract's null expires_at means never, so "the server
@@ -323,8 +323,8 @@ function TokenFormDialog({
     const never = token ? token.expires_at == null : false;
     return {
       name: token?.name ?? "",
-      accessLevel: token?.access_level ?? "write",
-      allRepos: token?.all_repos ?? true,
+      accessLevel: token?.access_level ?? "read",
+      allRepos: token?.all_repos ?? false,
       repos: token?.repos ?? [],
       never,
       date: token?.expires_at != null ? token.expires_at.slice(0, 10) : "",
@@ -340,9 +340,10 @@ function TokenFormDialog({
       allRepos !== initial.allRepos ||
       repos.join(",") !== initial.repos.join(",") ||
       expiryDateChanged);
+  const scopeReady = allRepos || repos.length > 0;
   const ready =
     name.trim() !== "" &&
-    (allRepos || repos.length > 0) &&
+    scopeReady &&
     (token == null ? true : changed) &&
     (expiresNever || expiresAt !== "");
 
@@ -419,6 +420,11 @@ function TokenFormDialog({
             allRepos={allRepos}
             onAllReposChange={setAllRepos}
           />
+          {!scopeReady && (
+            <p id="token-scope-reason" className="mt-1 text-[11px] text-critical">
+              Choose all repos or add at least one repo to the scope.
+            </p>
+          )}
         </fieldset>
         <fieldset>
           <legend className="mb-1 text-xs text-text-2">Expires</legend>
@@ -468,6 +474,7 @@ function TokenFormDialog({
             type="button"
             className="btn"
             disabled={!ready || working}
+            aria-describedby={scopeReady ? undefined : "token-scope-reason"}
             onClick={() => void save()}
           >
             {working ? "Saving…" : token == null ? "Create token" : "Save"}

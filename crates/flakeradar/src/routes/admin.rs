@@ -9,10 +9,10 @@
 // Rust guideline compliant 2026-07-21
 
 use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::delete;
-use axum::{Router, middleware};
 use flakeradar_core::{
     dto::ProjectDeleteOut, dto::RepoDeleteOut, identity::normalize_project,
     identity::normalize_repo,
@@ -24,18 +24,15 @@ use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, RouteResult, identity_error};
 use crate::extract::ApiPath;
-use crate::middleware::require_token;
 
 /// The admin delete routes.
-pub fn router(state: AppState) -> Router<AppState> {
-    let token = middleware::from_fn_with_state(state, require_token);
+pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/repos/{owner}/{name}", delete(delete_repo))
         .route(
             "/api/repos/{owner}/{name}/projects/{project}",
             delete(delete_project),
         )
-        .layer(token)
 }
 
 /// The path parameters of the Repo delete.
@@ -70,7 +67,7 @@ pub struct ProjectPath {
     path = "/api/repos/{owner}/{name}",
     tag = "admin",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("owner" = String, Path, description = "The Repo's owner"),
         ("name" = String, Path, description = "The Repo's name")
     ),
@@ -79,6 +76,8 @@ pub struct ProjectPath {
         (status = 404, description = "Repo not found"),
         (status = 503, description = "The delete raced the report processor; retry")
     )
+,
+    security(("session" = []))
 )]
 pub async fn delete_repo(
     State(state): State<AppState>,
@@ -122,7 +121,7 @@ pub async fn delete_repo(
     path = "/api/repos/{owner}/{name}/projects/{project}",
     tag = "admin",
     params(
-        ("x-api-key" = Option<String>, Header, description = "The shared token this instance requires"),
+        ("x-api-key" = Option<String>, Header, description = "An API token secret"),
         ("owner" = String, Path, description = "The Repo's owner"),
         ("name" = String, Path, description = "The Repo's name"),
         ("project" = String, Path, description = "The Project's name")
@@ -132,6 +131,8 @@ pub async fn delete_repo(
         (status = 404, description = "Repo or Project not found"),
         (status = 503, description = "The delete raced the report processor; retry")
     )
+,
+    security(("session" = []))
 )]
 pub async fn delete_project(
     State(state): State<AppState>,
@@ -171,18 +172,14 @@ pub async fn delete_project(
     Ok(Json(deleted.out))
 }
 
-/// Allows an admin User session or the legacy shared token these delete routes
-/// accepted before PR 4 removes it. A new API token is never an admin.
+/// Allows an admin User session only. An API token is never an admin.
 async fn require_delete_admin(
     state: &AppState,
     auth: &Auth,
-    action: &str,
+    action: &'static str,
     repo: &str,
 ) -> Result<(), ApiError> {
-    use flakeradar_core::auth::CallerKind;
-    if auth.caller.is_admin_session()
-        || (auth.caller.kind == CallerKind::ApiToken && auth.caller.id.is_none())
-    {
+    if auth.caller.is_admin_session() {
         return Ok(());
     }
     auth.record_denial(state, action, Some(repo), Some(repo))

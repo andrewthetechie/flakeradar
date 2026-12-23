@@ -14,6 +14,7 @@ use sea_orm::{
 };
 
 use crate::audit::{self, AuditRecord};
+use crate::auth::hash_secret;
 use crate::error::DbError;
 use crate::oauth;
 use crate::sql::{get, one, rows};
@@ -48,6 +49,28 @@ impl std::fmt::Debug for StoredTotp {
             .field("user_id", &self.user_id)
             .field("key_id", &self.key_id)
             .field("confirmed", &self.confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a User's proof of their authenticator confirms.
+///
+/// `keep_secret` is the cookie secret of the session that sent the code; every
+/// other session of the User ends.
+#[derive(Clone, Copy)]
+pub struct Confirmation<'a> {
+    /// The time step of the accepted code, which cannot be used again.
+    pub step: i64,
+    /// The hashes of the recovery codes to store.
+    pub code_hashes: &'a [String],
+    /// The cookie secret of the session that stays signed in.
+    pub keep_secret: &'a str,
+}
+
+impl std::fmt::Debug for Confirmation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Confirmation")
+            .field("step", &self.step)
             .finish_non_exhaustive()
     }
 }
@@ -160,8 +183,9 @@ pub async fn start(
 /// Turns 2FA on for a pending enrollment and stores its recovery code hashes.
 ///
 /// `sealed` must still be the stored ciphertext, so a code proved against one
-/// secret cannot confirm a later one. The `totp.enable` entry commits with the
-/// change. Answers `false` when the pending secret is gone or replaced.
+/// secret cannot confirm a later one. Every session of the User ends except the
+/// one `proof` keeps, and every MCP grant ends. The `totp.enable` entry commits
+/// with the change. Answers `false` when the pending secret is gone or replaced.
 ///
 /// # Errors
 ///
@@ -169,13 +193,16 @@ pub async fn start(
 pub async fn confirm(
     db: &(impl ConnectionTrait + TransactionTrait),
     sealed: &StoredTotp,
-    step: i64,
-    code_hashes: &[String],
+    proof: Confirmation<'_>,
     actor: &Caller,
     ip: Option<&str>,
     now: DateTimeWithTimeZone,
 ) -> Result<bool, DbError> {
     let transaction = db.begin().await?;
+    // Lock the User first, as sign-in, password change and reset do, and end
+    // grants before touching user_totp so every path locks in the same order.
+    crate::login::lock_user(&transaction, sealed.user_id).await?;
+    let ended = oauth::end_grants(&transaction, sealed.user_id, now).await?;
     let changed = exec(
         &transaction,
         "UPDATE user_totp SET confirmed_at = $3, last_step = $4 \
@@ -184,7 +211,7 @@ pub async fn confirm(
             Value::from(sealed.user_id),
             Value::from(sealed.ciphertext.clone()),
             Value::from(now),
-            Value::from(step),
+            Value::from(proof.step),
         ],
     )
     .await?;
@@ -198,7 +225,7 @@ pub async fn confirm(
         vec![Value::from(sealed.user_id)],
     )
     .await?;
-    for hash in code_hashes {
+    for hash in proof.code_hashes {
         let _ = exec(
             &transaction,
             "INSERT INTO recovery_codes (user_id, code_hash) VALUES ($1, $2)",
@@ -206,6 +233,15 @@ pub async fn confirm(
         )
         .await?;
     }
+    let _ = exec(
+        &transaction,
+        "DELETE FROM sessions WHERE user_id = $1 AND secret_hash <> $2",
+        vec![
+            Value::from(sealed.user_id),
+            Value::from(hash_secret(proof.keep_secret)),
+        ],
+    )
+    .await?;
     record(
         &transaction,
         "totp.enable",
@@ -213,14 +249,17 @@ pub async fn confirm(
         actor,
         ip,
         now,
-        None,
+        Some(serde_json::json!({ "mcp_grants_ended": ended })),
     )
     .await?;
     transaction.commit().await?;
     Ok(true)
 }
 
-/// Takes `step` as used, refusing it and every earlier step afterwards.
+/// Takes `step` as used for the currently stored secret.
+///
+/// `ciphertext` must be the secret the code was checked against, so a code for
+/// a replaced secret cannot sign in.
 ///
 /// # Errors
 ///
@@ -229,13 +268,18 @@ pub async fn claim_step(
     db: &impl ConnectionTrait,
     user_id: i64,
     step: i64,
+    ciphertext: &[u8],
 ) -> Result<bool, DbError> {
     let changed = exec(
         db,
         "UPDATE user_totp SET last_step = $2 \
-         WHERE user_id = $1 AND confirmed_at IS NOT NULL \
+         WHERE user_id = $1 AND ciphertext = $3 AND confirmed_at IS NOT NULL \
            AND (last_step IS NULL OR last_step < $2)",
-        vec![Value::from(user_id), Value::from(step)],
+        vec![
+            Value::from(user_id),
+            Value::from(step),
+            Value::from(ciphertext.to_vec()),
+        ],
     )
     .await?;
     Ok(changed == 1)
@@ -367,6 +411,19 @@ async fn record(
     now: DateTimeWithTimeZone,
     detail: Option<serde_json::Value>,
 ) -> Result<(), DbError> {
+    let mut detail = detail.unwrap_or_else(|| serde_json::json!({}));
+    if let Some(user) = one(
+        db,
+        "SELECT username FROM users WHERE id = $1".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    {
+        let name = serde_json::json!(get::<String>(&user, "username")?);
+        if let Some(fields) = detail.as_object_mut() {
+            let _ = fields.insert("name".to_owned(), name);
+        }
+    }
     audit::record(
         db,
         AuditRecord {
@@ -376,7 +433,7 @@ async fn record(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail,
+            detail: Some(detail),
             at: now,
         },
     )
@@ -396,6 +453,7 @@ pub async fn disable(
     now: DateTimeWithTimeZone,
 ) -> Result<(), DbError> {
     let transaction = db.begin().await?;
+    crate::login::lock_user(&transaction, user_id).await?;
     remove(&transaction, user_id).await?;
     record(&transaction, "totp.disable", user_id, actor, ip, now, None).await?;
     transaction.commit().await?;
@@ -445,4 +503,25 @@ pub async fn reset(
     .await?;
     transaction.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Confirmation;
+
+    #[test]
+    fn a_confirmation_never_shows_the_session_secret_or_the_code_hashes() {
+        let hashes = ["recovery-hash".to_owned()];
+        let shown = format!(
+            "{:?}",
+            Confirmation {
+                step: 7,
+                code_hashes: &hashes,
+                keep_secret: "session-secret",
+            }
+        );
+        assert!(shown.contains("step: 7"), "{shown}");
+        assert!(!shown.contains("session-secret"), "{shown}");
+        assert!(!shown.contains("recovery-hash"), "{shown}");
+    }
 }

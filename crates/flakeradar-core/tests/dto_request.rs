@@ -143,13 +143,39 @@ fn a_blank_job_name_is_too_short() {
 #[test]
 fn a_long_url_and_runner_name_are_too_long() {
     let mut body = valid_report();
-    body["jobs"][0]["url"] = json!("u".repeat(2049));
+    body["jobs"][0]["url"] = json!(format!("https://{}", "u".repeat(2049)));
     body["jobs"][0]["runner_name"] = json!("r".repeat(256));
     let issues = validated(&body).expect_err("the report is rejected");
     assert_eq!(issues.len(), 2);
     assert_eq!(issues[0].r#type, "string_too_long");
     assert_eq!(issues[1].r#type, "string_too_long");
     assert_eq!(issues[0].ctx, Some(json!({"max_length": 2048})));
+}
+
+#[test]
+fn a_job_url_that_is_not_http_or_https_is_dropped() {
+    let mut body = valid_report();
+    for value in [
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "ftp://ci.example/job",
+        "//evil.example/job",
+        "not a url",
+        &format!("javascript:{}", "x".repeat(3000)),
+    ] {
+        body["jobs"][0]["url"] = json!(value);
+        let report = validated(&body).expect("the report is kept with the url dropped");
+        assert_eq!(report.jobs[0].url, "", "{value}");
+    }
+    for value in [
+        "http://ci.example/job/1",
+        "https://ci.example/job/2",
+        "HTTPS://ci.example/job/3",
+    ] {
+        body["jobs"][0]["url"] = json!(value);
+        let report = validated(&body).expect("an http url is kept");
+        assert_eq!(report.jobs[0].url, value, "{value}");
+    }
 }
 
 #[test]
@@ -478,4 +504,12 @@ fn an_issue_link_body_keeps_the_url_when_present() {
         body.url.as_deref(),
         Some("https://github.com/o/r/issues/14")
     );
+}
+
+#[test]
+fn a_job_url_that_is_not_a_string_is_an_issue() {
+    let mut body = valid_report();
+    body["jobs"][0]["url"] = json!(5);
+    let issues = validated(&body).expect_err("a url is a string");
+    assert_eq!(issues.len(), 1, "{issues:?}");
 }

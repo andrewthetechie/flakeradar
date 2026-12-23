@@ -44,8 +44,8 @@ const RECOVERY_CHARS: usize = 16;
 const QR_BORDER: i32 = 4;
 
 /// What an operator does when stored secrets cannot be read.
-pub const REPAIR_STEPS: &str = "set FLAKERADAR_TOTP_KEY to the key that sealed them, or set it as \
-    FLAKERADAR_TOTP_KEY_PREVIOUS beside the new key and restart; if the key is lost, reset 2FA for \
+pub const REPAIR_STEPS: &str = "set FLAKERADAR_ENCRYPTION_KEY to the key that sealed them, or set \
+    it as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS beside the new key and restart; if the key is lost, reset 2FA for \
     each User (admin page, or `flakeradar admin reset-password <name> --clear-2fa`)";
 
 /// A fresh random secret.

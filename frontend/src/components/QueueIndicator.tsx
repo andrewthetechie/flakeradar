@@ -72,9 +72,9 @@ export function QueueIndicator({
                 (X-API-Key).
               </div>
               <div className="mt-1 text-muted">
-                Dismiss one with{" "}
+                Dismiss one with a write API token that covers the Repo:{" "}
                 <code className="font-mono text-text-2">
-                  curl -X DELETE -H "X-API-Key: $FLAKERADAR_API_TOKEN"
+                  curl -X DELETE -H "X-API-Key: $FLAKERADAR_TOKEN"
                   $FLAKERADAR_URL/api/reports/&lt;id&gt;
                 </code>
                 .

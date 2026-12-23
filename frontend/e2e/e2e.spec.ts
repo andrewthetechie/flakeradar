@@ -7,7 +7,7 @@
 // replayed on every machine and the scores, streaks and counts are fixed.
 import { expect, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { answerFields, fixtureFields } from "./fixtures";
-import { ORIGIN, signInAsAdmin } from "./install";
+import { ADMIN, ORIGIN, signInAsAdmin } from "./install";
 import { test } from "./sharedFixture";
 
 const REPO = "demo/shop";
@@ -338,6 +338,11 @@ test.describe("e2e: the shipped dashboard on a mock install", () => {
     // The `ui` project mocks these answers from `e2e/fixtures/*.json`. A field
     // this server has and a fixture does not (or the other way round) is a mock
     // that no longer describes the API, so compare the names against the seed.
+    const login = await request.post("/api/auth/login", {
+      headers: { origin: ORIGIN },
+      data: ADMIN,
+    });
+    expect(login.ok(), `admin login answered ${login.status()}`).toBe(true);
     const routes: { fixture: string; probe: string }[] = [
       { fixture: "repos", probe: "/api/repos" },
       { fixture: "summary", probe: `/api/summary?repo=${REPO}` },

@@ -29,6 +29,7 @@ use flakeradar_db::oauth::{self as store, Client as RegisteredClient, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use url::Url;
 
 use crate::app::AppState;
 use crate::caller::{Auth, session_cookie};
@@ -36,6 +37,7 @@ use crate::error::{ApiError, ApiResult, RouteResult};
 use crate::extract::{ApiPath, Validate};
 use crate::login_guard::{Limit, Route};
 use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE, metadata, redirect};
+use crate::refusals;
 use crate::routes::login::{Client, SecretJson, internal};
 
 /// The largest body an OAuth endpoint reads.
@@ -101,7 +103,9 @@ impl FromRequestParts<AppState> for Issuer {
 }
 
 /// Protected Resource Metadata (RFC 9728) of the MCP endpoint.
-#[utoipa::path(get, path = "/.well-known/oauth-protected-resource", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/.well-known/oauth-protected-resource", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")),
+    security(())
+)]
 pub(crate) async fn protected_resource(Issuer(issuer): Issuer) -> Json<Value> {
     Json(json!({
         "resource": oauth::resource(&issuer),
@@ -113,7 +117,9 @@ pub(crate) async fn protected_resource(Issuer(issuer): Issuer) -> Json<Value> {
 }
 
 /// Authorization Server Metadata (RFC 8414).
-#[utoipa::path(get, path = "/.well-known/oauth-authorization-server", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/.well-known/oauth-authorization-server", tag = "oauth", responses((status = 200, body = Object), (status = 404, description = "MCP sign-in is off")),
+    security(())
+)]
 pub(crate) async fn authorization_server(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -179,6 +185,15 @@ fn parameters(encoded: &[u8]) -> Result<BTreeMap<String, String>, String> {
     Ok(found)
 }
 
+/// Whether the request declares the JSON media type.
+fn json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// The parameters of a form-encoded request.
 fn form(headers: &HeaderMap, body: &Bytes) -> Result<BTreeMap<String, String>, String> {
     let encoded = headers
@@ -212,13 +227,19 @@ struct Registration {
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/register", tag = "oauth", request_body = Object, responses((status = 201, body = Object), (status = 400, description = "Unusable metadata"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "Too many registrations"), (status = 503, description = "No room for another registration yet")))]
+#[utoipa::path(post, path = "/oauth/register", tag = "oauth", request_body = Object, responses((status = 201, body = Object), (status = 400, description = "Unusable metadata"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "Too many registrations"), (status = 503, description = "No room for another registration yet")),
+    security(())
+)]
 pub(crate) async fn register(
     _issuer: Issuer,
     State(state): State<AppState>,
     client: Client,
+    headers: HeaderMap,
     body: Bytes,
 ) -> RouteResult<Response> {
+    if !json_content_type(&headers) {
+        return Ok(oauth_error("invalid_request", "Send application/json"));
+    }
     let now = state.clock().now();
     let address = Limit::Address(client.ip.as_deref());
     // The address first, so one that is over its limit costs nobody else.
@@ -432,7 +453,9 @@ async fn issue_tokens(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/token", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, body = Object), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "The grant refreshed too often")))]
+#[utoipa::path(post, path = "/oauth/token", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, body = Object), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off"), (status = 429, description = "The grant refreshed too often")),
+    security(())
+)]
 pub(crate) async fn token(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -464,11 +487,13 @@ pub(crate) async fn token(
     let client_id = form(&headers, &body)
         .ok()
         .and_then(|mut sent| sent.remove("client_id"));
-    let name = match client_id {
-        Some(client_id) => oauth::known_client_name(&state, &client_id).await,
-        None => None,
-    };
-    oauth::record_refusal(&state, "mcp.token", reason, name.as_deref(), ip).await;
+    if let Some(ticket) = refusals::admit(&state, "mcp.token", reason, None, ip) {
+        let name = match client_id {
+            Some(client_id) => oauth::known_client_name(&state, &client_id).await,
+            None => None,
+        };
+        refusals::write(&state, ticket, None, name.as_deref(), None, None, ip).await;
+    }
     Ok(answer)
 }
 
@@ -477,7 +502,9 @@ pub(crate) async fn token(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/oauth/revoke", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, description = "Revoked, or nothing to revoke"), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(post, path = "/oauth/revoke", tag = "oauth", request_body(content = Object, content_type = "application/x-www-form-urlencoded"), responses((status = 200, description = "Revoked, or nothing to revoke"), (status = 400, description = "An RFC 6749 error"), (status = 404, description = "MCP sign-in is off")),
+    security(())
+)]
 pub(crate) async fn revoke(
     _issuer: Issuer,
     State(state): State<AppState>,
@@ -524,9 +551,6 @@ impl FromRequestParts<AppState> for Session {
             .await
             .map_err(IntoResponse::into_response)?;
         let signed_out = || refuse(StatusCode::UNAUTHORIZED, "Authentication required");
-        if !auth.presented {
-            return Err(signed_out());
-        }
         let Some(user_id) = auth
             .caller
             .id
@@ -552,13 +576,19 @@ fn refuse_request(detail: &str) -> Response {
     no_store(ApiError::new(StatusCode::BAD_REQUEST, detail.to_owned()))
 }
 
+/// Whether `client_id` is an `https` URL, whatever the case of its scheme.
+fn is_https_url(client_id: &str) -> bool {
+    Url::parse(client_id).is_ok_and(|url| url.scheme() == "https")
+}
+
 /// Finds the client a `client_id` names.
 async fn find_client(
     state: &AppState,
+    user_id: i64,
     client_id: &str,
 ) -> RouteResult<Result<RegisteredClient, &'static str>> {
     let now = state.clock().now();
-    if !client_id.starts_with("https://") {
+    if !is_https_url(client_id) {
         let found = if client_id.starts_with(CLIENT_ID_PREFIX) {
             store::find_client(state.pool(), client_id, now).await?
         } else {
@@ -571,8 +601,15 @@ async fn find_client(
             "Client metadata documents are turned off on this server",
         ));
     }
-    Ok(state
-        .oauth()
+    let services = state.oauth();
+    if !services.metadata.is_remembered(client_id, now) {
+        let user = user_id.to_string();
+        let limit = Limit::Address(Some(&user));
+        if services.fetches.check(Route::Metadata, limit, now).is_err() {
+            return Ok(Err("Too many clients to look up. Try again shortly."));
+        }
+    }
+    Ok(services
         .metadata
         .client(client_id, now)
         .await
@@ -591,7 +628,9 @@ async fn find_client(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(get, path = "/api/oauth/authorize", tag = "oauth", params(("client_id" = String, Query), ("redirect_uri" = String, Query), ("response_type" = String, Query), ("code_challenge" = String, Query), ("code_challenge_method" = String, Query), ("state" = Option<String>, Query), ("scope" = Option<String>, Query), ("resource" = Option<String>, Query)), responses((status = 200, body = AuthorizeOut), (status = 400, description = "The request is shown, never redirected"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/api/oauth/authorize", tag = "oauth", params(("client_id" = String, Query), ("redirect_uri" = String, Query), ("response_type" = String, Query), ("code_challenge" = String, Query), ("code_challenge_method" = String, Query), ("state" = Option<String>, Query), ("scope" = Option<String>, Query), ("resource" = Option<String>, Query)), responses((status = 200, body = AuthorizeOut), (status = 400, description = "The request is shown, never redirected"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn authorize(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -630,7 +669,7 @@ pub(crate) async fn authorize(
     else {
         return Ok(refuse_request("scope must name mcp:read or mcp:write"));
     };
-    let client = match find_client(&state, client_id).await? {
+    let client = match find_client(&state, session.user_id, client_id).await? {
         Ok(client) => client,
         Err(detail) => return Ok(refuse_request(detail)),
     };
@@ -663,7 +702,7 @@ pub(crate) async fn authorize(
     Ok(no_store(Json(AuthorizeOut {
         request_id,
         client: AuthorizeClientOut {
-            verified_by_metadata: client_id.starts_with("https://"),
+            verified_by_metadata: is_https_url(client_id),
             redirect_host: redirect::display_host(redirect_uri),
             name: client.name,
             id: client.client_id,
@@ -699,7 +738,9 @@ pub(crate) struct DecisionBody {
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(post, path = "/api/oauth/authorize", tag = "oauth", request_body = Object, responses((status = 200, body = DecisionOut), (status = 400, description = "The request is spent, expired or another session's"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(post, path = "/api/oauth/authorize", tag = "oauth", request_body = Object, responses((status = 200, body = DecisionOut), (status = 400, description = "The request is spent, expired or another session's"), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn decide(
     Issuer(issuer): Issuer,
     State(state): State<AppState>,
@@ -743,7 +784,9 @@ pub(crate) async fn decide(
 /// # Errors
 ///
 /// Answers a database failure.
-#[utoipa::path(get, path = "/api/account/mcp-clients", tag = "account", responses((status = 200, body = McpClientListOut), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")))]
+#[utoipa::path(get, path = "/api/account/mcp-clients", tag = "account", responses((status = 200, body = McpClientListOut), (status = 401, description = "No User session"), (status = 404, description = "MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn mcp_clients(
     _issuer: Issuer,
     State(state): State<AppState>,
@@ -780,7 +823,9 @@ impl Validate for GrantPath {
 /// # Errors
 ///
 /// Answers 404 for a client that is not the User's, or a database failure.
-#[utoipa::path(delete, path = "/api/account/mcp-clients/{id}", tag = "account", params(("id" = i64, Path, description = "The client's id")), responses((status = 204, description = "Disconnected"), (status = 401, description = "No User session"), (status = 404, description = "No such client, or MCP sign-in is off")))]
+#[utoipa::path(delete, path = "/api/account/mcp-clients/{id}", tag = "account", params(("id" = i64, Path, description = "The client's id")), responses((status = 204, description = "Disconnected"), (status = 401, description = "No User session"), (status = 404, description = "No such client, or MCP sign-in is off")),
+    security(("session" = []))
+)]
 pub(crate) async fn disconnect(
     _issuer: Issuer,
     State(state): State<AppState>,

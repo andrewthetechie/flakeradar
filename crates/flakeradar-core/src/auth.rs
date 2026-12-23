@@ -19,12 +19,12 @@ use crate::identity::{IdentityError, normalize_repo};
 /// The fewest characters a password may hold.
 pub const PASSWORD_MIN_CHARS: usize = 12;
 
-/// The most characters a password may hold.
+/// The most bytes a password may hold.
 ///
 /// A password is sent to Argon2 on every login and change, so an unbounded
-/// string would let one request spend arbitrary CPU. 1024 characters is far
+/// string would let one request spend arbitrary CPU. 1024 bytes is far
 /// more than a password manager generates while bounding the work.
-pub const PASSWORD_MAX_CHARS: usize = 1024;
+pub const PASSWORD_MAX_BYTES: usize = 1024;
 
 /// What a Caller may do inside its Scope.
 #[derive(
@@ -93,10 +93,9 @@ impl fmt::Display for AccessLevel {
 
 /// The Repos a Caller can see and act on: all of them, or a list of normalized
 /// names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Every Repo, including ones created later.
-    #[default]
     All,
     /// Only the named Repos, each a normalized `owner/name`.
     Repos(BTreeSet<String>),
@@ -112,7 +111,9 @@ impl Scope {
     /// Builds a Scope from the `all_repos` flag and a list of Repo names.
     ///
     /// A list is normalized to lowercase `owner/name`, sorted and deduplicated.
-    /// When `all_repos` is true the list is ignored.
+    /// When `all_repos` is true the list is ignored. A request handler that
+    /// accepts the flag and a list from a client must refuse the contradiction
+    /// before it builds a Scope here.
     ///
     /// # Errors
     ///
@@ -181,7 +182,7 @@ impl Scope {
 pub enum CallerKind {
     /// A User signed in with a session.
     User,
-    /// An API token, including the legacy shared token.
+    /// An API token.
     ApiToken,
     /// The CLI.
     Cli,
@@ -315,20 +316,6 @@ impl Caller {
         }
     }
 
-    /// The legacy shared token, which keeps its old reach until PR 4 removes it.
-    #[must_use]
-    pub fn legacy_token() -> Self {
-        Self {
-            kind: CallerKind::ApiToken,
-            id: None,
-            name: "legacy-api-token".to_owned(),
-            access: AccessLevel::Admin,
-            scope: Scope::All,
-            client_name: None,
-            secret_id: None,
-        }
-    }
-
     /// The Caller of a CLI command.
     #[must_use]
     pub fn cli() -> Self {
@@ -357,23 +344,6 @@ impl Caller {
         }
     }
 
-    /// The unrestricted Caller a request without a credential gets in this PR.
-    ///
-    /// PR 4 deletes this constructor and refuses the request instead. Until then
-    /// this one place is the only anonymous access the server grants.
-    #[must_use]
-    pub fn unauthenticated_unrestricted() -> Self {
-        Self {
-            kind: CallerKind::Anonymous,
-            id: None,
-            name: String::new(),
-            access: AccessLevel::Admin,
-            scope: Scope::All,
-            client_name: None,
-            secret_id: None,
-        }
-    }
-
     /// Whether the Caller may read `repo`.
     #[must_use]
     pub fn can_read(&self, repo: &str) -> bool {
@@ -394,11 +364,10 @@ impl Caller {
 
     /// Whether the Caller may make a human-only write such as a quarantine.
     ///
-    /// New API tokens may not; a User, the legacy shared token and the
-    /// unauthenticated PR 1 Caller keep the behavior they have today.
+    /// Only a User with write access may; an API token never may.
     #[must_use]
     pub fn can_make_human_write(&self) -> bool {
-        !(self.kind == CallerKind::ApiToken && self.id.is_some())
+        self.kind == CallerKind::User && self.access.can_write()
     }
 
     /// Whether the Caller's Scope covers every Repo.
@@ -414,8 +383,8 @@ pub enum PasswordError {
     /// The password is shorter than [`PASSWORD_MIN_CHARS`].
     #[error("password must be at least {PASSWORD_MIN_CHARS} characters long")]
     TooShort,
-    /// The password is longer than [`PASSWORD_MAX_CHARS`].
-    #[error("password must be at most {PASSWORD_MAX_CHARS} characters long")]
+    /// The password is longer than [`PASSWORD_MAX_BYTES`] bytes.
+    #[error("password must be at most {PASSWORD_MAX_BYTES} bytes long")]
     TooLong,
     /// The password has no letter.
     #[error("password must contain a letter")]
@@ -443,7 +412,7 @@ pub fn validate_password(password: &str) -> Result<(), PasswordError> {
     if length < PASSWORD_MIN_CHARS {
         return Err(PasswordError::TooShort);
     }
-    if length > PASSWORD_MAX_CHARS {
+    if password.len() > PASSWORD_MAX_BYTES {
         return Err(PasswordError::TooLong);
     }
     let letter = password.chars().any(char::is_alphabetic);
@@ -729,19 +698,22 @@ mod tests {
     }
 
     #[test]
-    fn the_unrestricted_caller_reports_its_kind_and_scope() {
-        let caller = Caller::unauthenticated_unrestricted();
-        assert_eq!(caller.kind, CallerKind::Anonymous);
-        assert!(caller.covers_all_repos());
-        assert!(caller.can_read("acme/app"));
-        assert!(caller.can_write("acme/app"));
-        assert!(!caller.is_admin_session());
-        assert!(caller.can_make_human_write());
-
+    fn a_caller_carries_its_kind_level_and_scope() {
         let token = Caller::api_token(4, "ci", AccessLevel::Read, Scope::all(), 9);
+        assert_eq!(token.kind, CallerKind::ApiToken);
+        assert!(token.covers_all_repos());
+        assert!(token.can_read("acme/app"));
         assert!(!token.can_write("acme/app"));
+        assert!(!token.is_admin_session());
         assert!(!token.can_make_human_write());
-        assert!(!Caller::legacy_token().is_admin_session());
+
+        let write_token = Caller::api_token(5, "ci", AccessLevel::Write, Scope::all(), 10);
+        assert!(write_token.can_write("acme/app"));
+        assert!(!write_token.can_make_human_write());
+        let write_user = Caller::user(2, "writer", AccessLevel::Write, Scope::all());
+        assert!(write_user.can_make_human_write());
+        let read_user = Caller::user(3, "reader", AccessLevel::Read, Scope::all());
+        assert!(!read_user.can_make_human_write());
     }
 
     #[test]
@@ -772,8 +744,8 @@ mod tests {
         let system = Caller::system();
         assert_eq!(system.kind, CallerKind::System);
         assert!(system.covers_all_repos());
-        assert!(system.can_make_human_write());
-        let user = Caller::user(1, "alice", AccessLevel::Read, Scope::all());
+        assert!(!system.can_make_human_write());
+        let user = Caller::user(1, "alice", AccessLevel::Write, Scope::all());
         assert_eq!(user.kind, CallerKind::User);
         assert!(user.can_make_human_write());
         assert_eq!(AccessLevel::from_wire("nonsense"), None);
@@ -812,6 +784,16 @@ mod tests {
         assert_eq!(
             validate_password(&"a".repeat(1025)),
             Err(PasswordError::TooLong)
+        );
+        assert_eq!(
+            validate_password(&format!("{}1!", "é".repeat(511))),
+            Ok(()),
+            "1024 bytes is the maximum"
+        );
+        assert_eq!(
+            validate_password(&format!("{}1!", "é".repeat(512))),
+            Err(PasswordError::TooLong),
+            "the maximum counts bytes, not characters"
         );
         assert_eq!(TokenStatus::Active.to_string(), "active");
     }

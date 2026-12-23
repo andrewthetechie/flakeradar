@@ -214,4 +214,18 @@ mod tests {
         fill(now().timestamp() - 1);
         assert!(captcha.accept(&encoded(&solved(&captcha)), now()));
     }
+
+    #[test]
+    fn a_solution_is_accepted_once_and_only_while_it_lives() {
+        let captcha = Captcha::with_work(10, 30);
+        assert!(!captcha.accept("not base64!", now()));
+
+        let payload = encoded(&solved(&captcha));
+        assert!(captcha.accept(&payload, now()), "solved and in time");
+        assert!(!captcha.accept(&payload, now()), "spent");
+
+        let late = encoded(&solved(&captcha));
+        let an_hour_on = now() + chrono::Duration::hours(1);
+        assert!(!captcha.accept(&late, an_hour_on), "expired");
+    }
 }

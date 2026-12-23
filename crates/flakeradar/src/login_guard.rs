@@ -75,6 +75,8 @@ pub enum Route {
     Captcha,
     /// Registering an MCP client.
     Register,
+    /// Fetching an MCP client's metadata document.
+    Metadata,
 }
 
 /// What one attempt is spent from.
@@ -171,15 +173,28 @@ fn limiter(burst: u32, refill: Duration, clock: &FakeRelativeClock) -> Limiter {
     RateLimiter::hashmap_with_clock(quota, clock.clone())
 }
 
+/// How many attempts may be made at once, and how long one more takes.
+type Quotas = (u32, Duration);
+
 impl Default for LoginGuard {
     fn default() -> Self {
+        Self::with_quotas(
+            (ADDRESS_BURST, ADDRESS_REFILL),
+            (NETWORK_BURST, NETWORK_REFILL),
+        )
+    }
+}
+
+impl LoginGuard {
+    /// A guard with its own limits for an address and for an IPv6 /48.
+    pub(crate) fn with_quotas(address: Quotas, network: Quotas) -> Self {
         let clock = FakeRelativeClock::default();
         Self {
             hasher: RandomState::new(),
             state: Mutex::new(State {
                 pairs: limiter(PAIR_BURST, PAIR_REFILL, &clock),
-                addresses: limiter(ADDRESS_BURST, ADDRESS_REFILL, &clock),
-                networks: limiter(NETWORK_BURST, NETWORK_REFILL, &clock),
+                addresses: limiter(address.0, address.1, &clock),
+                networks: limiter(network.0, network.1, &clock),
                 clock,
                 epoch: None,
                 failures: HashMap::new(),

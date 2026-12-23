@@ -15,13 +15,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
-    PASSWORD_MAX_CHARS, PasswordError, Scope, TokenStatus, UserOut, validate_password,
+    PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
 use rand::RngCore as _;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ConnectionTrait, DbBackend, Statement, TransactionSession as _, TransactionTrait, Value,
 };
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, AuditRecord};
@@ -65,6 +66,9 @@ pub enum AuthError {
     /// A field breaks its rule.
     #[error("{0}")]
     Invalid(String),
+    /// The request is missing a required field or combination.
+    #[error("{0}")]
+    BadRequest(String),
     /// The named User or token does not exist.
     #[error("{0}")]
     NotFound(String),
@@ -308,6 +312,38 @@ fn scope_of(all_repos: bool, repos: &[String], force_all: bool) -> Result<Scope,
         .map_err(|error| AuthError::Invalid(error.to_string()))
 }
 
+/// Refuses a create or update request whose Scope fields contradict each other.
+fn check_requested_scope(
+    all_repos: bool,
+    repos: &[String],
+    force_all: bool,
+) -> Result<(), AuthError> {
+    if all_repos && !repos.is_empty() {
+        return Err(AuthError::Invalid(
+            "all_repos true and a non-empty repos list contradict each other; \
+             send all_repos true with no repos, or all_repos false with repos"
+                .to_owned(),
+        ));
+    }
+    if force_all && !repos.is_empty() {
+        return Err(AuthError::Invalid(
+            "an admin User always has all Repos; send all_repos true with no repos".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The normalized Scope a create or update request asks for.
+///
+/// A named Repo list with `all_repos` false, or omitted, narrows the Scope.
+/// `all_repos` true with a non-empty list is a contradiction and answers 422.
+/// An admin User always covers every Repo, so a named list for an admin also
+/// answers 422 instead of being ignored.
+fn requested_scope(all_repos: bool, repos: &[String], force_all: bool) -> Result<Scope, AuthError> {
+    check_requested_scope(all_repos, repos, force_all)?;
+    scope_of(all_repos, repos, force_all)
+}
+
 /// Reads the Repo names one owner holds from `table`.
 async fn owner_repos(
     db: &impl ConnectionTrait,
@@ -459,7 +495,7 @@ pub async fn create_user_hashed(
     let key = username_key(&username);
     let access = new.access_level;
     let force_all = access.is_admin();
-    let scope = scope_of(new.all_repos, &new.repos, force_all)?;
+    let scope = requested_scope(new.all_repos, &new.repos, force_all)?;
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
     let transaction = db.begin().await?;
@@ -515,7 +551,13 @@ pub async fn create_user_hashed(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some({
+                let mut facts = user_facts(new.access_level, all_repos, &repos);
+                if let Some(fields) = facts.as_object_mut() {
+                    let _ = fields.insert("name".to_owned(), json!(username));
+                }
+                facts
+            }),
             at: now,
         },
     )
@@ -525,6 +567,22 @@ pub async fn create_user_hashed(
         .ok_or_else(|| AuthError::NotFound("User not found".to_owned()))?;
     transaction.commit().await?;
     Ok(out)
+}
+
+/// What the Audit log says a User may do.
+fn user_facts(access: AccessLevel, all_repos: bool, repos: &[String]) -> serde_json::Value {
+    json!({ "access_level": access.as_str(), "all_repos": all_repos, "repos": repos })
+}
+
+/// The name, rights and expiry of a token, for the Audit log. Never a secret.
+fn token_facts(token: &ApiTokenOut) -> serde_json::Value {
+    json!({
+        "name": token.name,
+        "access_level": token.access_level.as_str(),
+        "all_repos": token.all_repos,
+        "repos": token.repos,
+        "expires_at": token.expires_at,
+    })
 }
 
 /// Lists Users with their total, ordered by id.
@@ -637,11 +695,31 @@ pub async fn update_user(
     if !new_access.is_admin() {
         guard_last_admin(&active_admins, &current)?;
     }
-    let new_all = patch.all_repos.unwrap_or(current.all_repos) || new_access.is_admin();
+    if current.access_level.is_admin()
+        && !new_access.is_admin()
+        && patch.all_repos.is_none()
+        && patch.repos.is_none()
+    {
+        transaction.rollback().await?;
+        return Err(AuthError::BadRequest(
+            "Demoting an admin requires a Scope: send all_repos or repos with the new access_level"
+                .to_owned(),
+        ));
+    }
+    let new_all = match (patch.all_repos, patch.repos.as_ref()) {
+        (Some(all), _) => all,
+        (None, Some(_)) => false,
+        (None, None) => current.all_repos,
+    } || new_access.is_admin();
     let source_repos = match &patch.repos {
         Some(repos) => repos.clone(),
         None => current.repos.clone(),
     };
+    check_requested_scope(
+        patch.all_repos.unwrap_or(false),
+        patch.repos.as_deref().unwrap_or_default(),
+        new_access.is_admin(),
+    )?;
     let scope = scope_of(new_all, &source_repos, new_access.is_admin())?;
     transaction
         .execute_raw(Statement::from_sql_and_values(
@@ -673,7 +751,11 @@ pub async fn update_user(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(json!({
+                "name": current.username,
+                "old": user_facts(current.access_level, current.all_repos, &current.repos),
+                "new": user_facts(new_access, scope.is_all(), &scope.repo_names()),
+            })),
             at: now,
         },
     )
@@ -730,7 +812,7 @@ pub async fn disable_user(
                 repo: None,
                 target: Some(&user_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
+                detail: Some(json!({ "name": current.username, "mcp_grants_ended": ended })),
                 at: now,
             },
         )
@@ -777,7 +859,7 @@ pub async fn enable_user(
                 repo: None,
                 target: Some(&user_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: None,
+                detail: Some(json!({ "name": current.username })),
                 at: now,
             },
         )
@@ -827,7 +909,7 @@ pub async fn delete_user(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
+            detail: Some(json!({ "name": current.username, "mcp_grants_ended": ended })),
             at: now,
         },
     )
@@ -873,7 +955,7 @@ pub async fn set_password_hash(
     now: DateTimeWithTimeZone,
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
-    let Some(_) = load_user(&transaction, user_id).await? else {
+    let Some(current) = load_user(&transaction, user_id).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
@@ -905,7 +987,7 @@ pub async fn set_password_hash(
             repo: None,
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: Some(serde_json::json!({ "mcp_grants_ended": ended })),
+            detail: Some(json!({ "name": current.username, "mcp_grants_ended": ended })),
             at: now,
         },
     )
@@ -952,7 +1034,12 @@ pub async fn verify_login(
     let Some(row) = one(db, sql, vec![Value::from(key)]).await? else {
         // Hash a dummy value at the same cost so an unknown username takes about
         // as long as a wrong password.
-        let _ = hash_password_off_thread(password.chars().take(PASSWORD_MAX_CHARS).collect()).await;
+        let mut end = password.len().min(PASSWORD_MAX_BYTES);
+        while !password.is_char_boundary(end) {
+            end -= 1;
+        }
+        let bounded = password.get(..end).unwrap_or_default().to_owned();
+        let _ = hash_password_off_thread(bounded).await;
         return Ok(None);
     };
     let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
@@ -1195,7 +1282,7 @@ pub async fn create_token(
 ) -> Result<ApiTokenCreatedOut, AuthError> {
     let name = validate_token_name(&new.name)?;
     validate_token_access(new.access_level)?;
-    let scope = scope_of(new.all_repos, &new.repos, false)?;
+    let scope = requested_scope(new.all_repos, &new.repos, false)?;
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
     let secret = generate_token_secret();
@@ -1247,6 +1334,9 @@ pub async fn create_token(
             ],
         ))
         .await?;
+    let token = load_token(&transaction, token_id, now)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     audit::record(
         &transaction,
         AuditRecord {
@@ -1256,14 +1346,11 @@ pub async fn create_token(
             repo: None,
             target: Some(&token_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(token_facts(&token)),
             at: now,
         },
     )
     .await?;
-    let token = load_token(&transaction, token_id, now)
-        .await?
-        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     transaction.commit().await?;
     Ok(ApiTokenCreatedOut { token, secret })
 }
@@ -1355,11 +1442,20 @@ pub async fn update_token(
     };
     let access = patch.access_level.unwrap_or(current.access_level);
     validate_token_access(access)?;
-    let new_all = patch.all_repos.unwrap_or(current.all_repos);
+    let new_all = match (patch.all_repos, patch.repos.as_ref()) {
+        (Some(all), _) => all,
+        (None, Some(_)) => false,
+        (None, None) => current.all_repos,
+    };
     let source_repos = match &patch.repos {
         Some(repos) => repos.clone(),
         None => current.repos.clone(),
     };
+    check_requested_scope(
+        patch.all_repos.unwrap_or(false),
+        patch.repos.as_deref().unwrap_or_default(),
+        false,
+    )?;
     let scope = scope_of(new_all, &source_repos, false)?;
     let expires_bind = match patch.expires_at {
         None => Value::String(None),
@@ -1397,6 +1493,9 @@ pub async fn update_token(
         )
         .await?;
     }
+    let out = load_token(&transaction, token_id, now)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     audit::record(
         &transaction,
         AuditRecord {
@@ -1406,14 +1505,15 @@ pub async fn update_token(
             repo: None,
             target: Some(&token_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(json!({
+                "name": out.name,
+                "old": token_facts(&current),
+                "new": token_facts(&out),
+            })),
             at: now,
         },
     )
     .await?;
-    let out = load_token(&transaction, token_id, now)
-        .await?
-        .ok_or_else(|| AuthError::NotFound("Token not found".to_owned()))?;
     transaction.commit().await?;
     Ok(out)
 }
@@ -1456,8 +1556,8 @@ pub async fn rotate_token(
     transaction
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE api_token_secrets SET valid_until = $2 \
-             WHERE token_id = $1 AND valid_until IS NULL",
+            "UPDATE api_token_secrets SET valid_until = LEAST(valid_until, $2) \
+             WHERE token_id = $1 AND (valid_until IS NULL OR valid_until > $2)",
             vec![Value::from(token_id), Value::from(until)],
         ))
         .await?;
@@ -1483,7 +1583,7 @@ pub async fn rotate_token(
             repo: None,
             target: Some(&token_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail: Some(json!({ "name": current.name, "overlap_seconds": overlap_seconds })),
             at: now,
         },
     )
@@ -1529,7 +1629,7 @@ pub async fn revoke_token(
                 repo: None,
                 target: Some(&token_id.to_string()),
                 outcome: AuditOutcome::Ok,
-                detail: None,
+                detail: Some(json!({ "name": current.name })),
                 at: now,
             },
         )
@@ -1602,14 +1702,38 @@ pub async fn resolve_token(
     }))
 }
 
+/// The token a secret belongs to, whether or not it is still accepted.
+///
+/// Answers the token's id, its name and the secret's id, to name a refused
+/// credential in the Audit log.
+///
+/// # Errors
+///
+/// Returns [`AuthError::Database`] when the query fails.
+pub async fn token_of_secret(
+    db: &impl ConnectionTrait,
+    secret: &str,
+) -> Result<Option<(i64, String, i64)>, AuthError> {
+    let sql = "SELECT t.id AS token_id, t.name AS token_name, s.id AS secret_id \
+                 FROM api_token_secrets s JOIN api_tokens t ON t.id = s.token_id \
+                WHERE s.secret_hash = $1";
+    let row = one(db, sql.to_owned(), vec![Value::from(hash_secret(secret))]).await?;
+    row.map(|row| {
+        Ok((
+            get(&row, "token_id")?,
+            get(&row, "token_name")?,
+            get(&row, "secret_id")?,
+        ))
+    })
+    .transpose()
+}
+
 /// The session cookie name for a public URL.
 #[must_use]
 pub fn session_cookie_name(public_url: &str) -> &'static str {
-    if public_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("https://")
-    {
+    let https = url::Url::parse(public_url.trim())
+        .is_ok_and(|url| url.scheme() == "https" && url.host().is_some());
+    if https {
         SECURE_SESSION_COOKIE
     } else {
         SESSION_COOKIE

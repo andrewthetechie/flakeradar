@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use flakeradar_core::auth::{AuditEventOut, AuditOutcome, AuditReadCountOut, Caller, CallerKind};
+use flakeradar_core::identity::normalize_repo;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 use serde_json::Value as JsonValue;
@@ -15,11 +16,45 @@ use serde_json::Value as JsonValue;
 use crate::error::DbError;
 use crate::sql::{Binds, bigint_array, get, required_one, rows, timestamp};
 
+/// The Caller facts an Audit entry names.
+///
+/// An entry reads these alone, so a path that holds a Caller for a later entry
+/// keeps this and never the Caller's Access or Scope: an entry cannot use them,
+/// and a decision that found such a copy must not find an Access it never had.
+#[derive(Debug, Clone)]
+pub struct AuditCaller {
+    /// What kind of Caller acted.
+    pub kind: CallerKind,
+    /// The User's or token's id, when the Caller is one.
+    pub id: Option<i64>,
+    /// The User's or token's name, or empty for a request that proved nothing.
+    pub name: String,
+    /// The MCP client's name, when the Caller is one.
+    pub client_name: Option<String>,
+    /// The API token secret's id, when the Caller is a token.
+    pub secret_id: Option<i64>,
+}
+
+impl<'a> From<&'a Caller> for AuditCaller {
+    fn from(caller: &'a Caller) -> Self {
+        Self {
+            kind: caller.kind,
+            id: caller.id,
+            name: caller.name.clone(),
+            client_name: caller.client_name.clone(),
+            secret_id: caller.secret_id,
+        }
+    }
+}
+
 /// One audited write's facts, all safe to store in the Audit log.
+///
+/// `C` is the Caller the entry names: the `&Caller` that acted, or an
+/// [`AuditCaller`] a path kept for a later entry.
 #[derive(Debug)]
-pub struct AuditRecord<'a> {
+pub struct AuditRecord<'a, C = &'a Caller> {
     /// The Caller that acted.
-    pub caller: &'a Caller,
+    pub caller: C,
     /// The client's IP address, when known.
     pub ip: Option<&'a str>,
     /// The action name, such as `token.create`.
@@ -41,39 +76,86 @@ pub struct AuditRecord<'a> {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the insert fails.
-pub async fn record(db: &impl ConnectionTrait, entry: AuditRecord<'_>) -> Result<(), DbError> {
+pub async fn record<C>(db: &impl ConnectionTrait, entry: AuditRecord<'_, C>) -> Result<(), DbError>
+where
+    C: Into<AuditCaller>,
+{
+    let _ = record_returning_id(db, entry).await?;
+    Ok(())
+}
+
+/// [`record`], answering the new entry's id.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the insert fails.
+pub async fn record_returning_id<C>(
+    db: &impl ConnectionTrait,
+    entry: AuditRecord<'_, C>,
+) -> Result<i64, DbError>
+where
+    C: Into<AuditCaller>,
+{
+    let AuditRecord {
+        caller,
+        ip,
+        action,
+        repo,
+        target,
+        outcome,
+        detail,
+        at,
+    } = entry;
+    let caller = caller.into();
     let statement = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "INSERT INTO audit_events \
          (at, caller_kind, caller_id, caller_name, client_name, secret_id, action, repo, target, outcome, ip, detail) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
         vec![
-            Value::from(entry.at),
-            Value::from(entry.caller.kind.as_str().to_owned()),
-            entry.caller.id.map_or(Value::BigInt(None), Value::from),
-            Value::from(entry.caller.name.clone()),
-            entry
-                .caller
-                .client_name
-                .clone()
-                .map_or(Value::String(None), Value::from),
-            entry
-                .caller
-                .secret_id
-                .map_or(Value::BigInt(None), Value::from),
-            Value::from(entry.action.to_owned()),
-            entry
-                .repo
-                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
-            entry
-                .target
-                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
-            Value::from(entry.outcome.as_str().to_owned()),
-            entry
-                .ip
-                .map_or(Value::String(None), |s| Value::from(s.to_owned())),
-            Value::Json(entry.detail.map(Box::new)),
+            Value::from(at),
+            Value::from(caller.kind.as_str().to_owned()),
+            caller.id.map_or(Value::BigInt(None), Value::from),
+            Value::from(caller.name),
+            caller.client_name.map_or(Value::String(None), Value::from),
+            caller.secret_id.map_or(Value::BigInt(None), Value::from),
+            Value::from(action.to_owned()),
+            repo.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            target.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::from(outcome.as_str().to_owned()),
+            ip.map_or(Value::String(None), |s| Value::from(s.to_owned())),
+            Value::Json(detail.map(Box::new)),
         ],
+    );
+    let row = db.query_one_raw(statement).await?.ok_or_else(|| {
+        DbError::Database(sea_orm::DbErr::RecordNotFound(
+            "the Audit entry answered no id".to_owned(),
+        ))
+    })?;
+    get(&row, "id")
+}
+
+/// Adds each entry's count to its suppressed total in one statement.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the update fails.
+pub async fn add_suppressed_many(
+    db: &impl ConnectionTrait,
+    counts: &[(i64, i64)],
+) -> Result<(), DbError> {
+    if counts.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<i64> = counts.iter().map(|(entry, _)| *entry).collect();
+    let adds: Vec<i64> = counts.iter().map(|(_, count)| *count).collect();
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE audit_events AS a SET detail = jsonb_set(a.detail, '{suppressed}', \
+                to_jsonb((a.detail->>'suppressed')::bigint + s.add)) \
+           FROM (SELECT unnest($1::bigint[]) AS id, unnest($2::bigint[]) AS add) AS s \
+          WHERE a.id = s.id",
+        vec![bigint_array(&entries), bigint_array(&adds)],
     );
     db.execute_raw(statement).await?;
     Ok(())
@@ -114,7 +196,114 @@ pub async fn record_denied(
     }
 }
 
+/// The stored name of the Repo a read named, when the Caller may see it.
+async fn counted_repo(
+    db: &impl ConnectionTrait,
+    caller: &Caller,
+    named: &str,
+) -> Result<Option<String>, DbError> {
+    let Ok(name) = normalize_repo(named) else {
+        return Ok(None);
+    };
+    if !caller.scope.contains(&name) {
+        return Ok(None);
+    }
+    let found = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT name FROM repos WHERE name = $1",
+            vec![Value::from(name)],
+        ))
+        .await?;
+    found.map(|row| get(&row, "name")).transpose()
+}
+
+/// The kind of row a by-id denial or lookup names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// A Test.
+    Test,
+    /// A Job.
+    Job,
+    /// A Report.
+    Report,
+}
+
+impl Target {
+    /// The Audit `target` value this row is written under.
+    ///
+    /// Tests and Jobs carry their kind prefix, matching successful link entries;
+    /// a Report uses its bare id.
+    #[must_use]
+    pub fn audit_target(self, id: i64) -> String {
+        match self {
+            Self::Test => format!("test:{id}"),
+            Self::Job => format!("job:{id}"),
+            Self::Report => id.to_string(),
+        }
+    }
+}
+
+impl From<flakeradar_core::model::EntityKind> for Target {
+    fn from(kind: flakeradar_core::model::EntityKind) -> Self {
+        match kind {
+            flakeradar_core::model::EntityKind::Test => Self::Test,
+            flakeradar_core::model::EntityKind::Job => Self::Job,
+        }
+    }
+}
+
+/// The Repo a Test, Job or Report belongs to, when it exists.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn target_repo_of(
+    db: &impl ConnectionTrait,
+    target: Target,
+    id: i64,
+) -> Result<Option<String>, DbError> {
+    let sql = match target {
+        Target::Test => {
+            "SELECT r.name FROM test_cases t JOIN projects p ON p.id = t.project_id \
+             JOIN repos r ON r.id = p.repo_id WHERE t.id = $1"
+        }
+        Target::Job => {
+            "SELECT r.name FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id \
+             JOIN repos r ON r.id = p.repo_id WHERE j.id = $1"
+        }
+        Target::Report => {
+            "SELECT r.name FROM reports JOIN repos r ON r.id = reports.repo_id \
+             WHERE reports.id = $1"
+        }
+    };
+    let found = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            vec![Value::from(id)],
+        ))
+        .await?;
+    found.map(|row| get(&row, "name")).transpose()
+}
+
+/// The Repo a Test or a Job belongs to, when it exists.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails.
+pub async fn target_repo(
+    db: &impl ConnectionTrait,
+    job: bool,
+    id: i64,
+) -> Result<Option<String>, DbError> {
+    target_repo_of(db, if job { Target::Job } else { Target::Test }, id).await
+}
+
 /// Adds one to the day's read count for a Caller, Repo and action.
+///
+/// The count goes under the Repo's stored name. A read that names a Repo which is
+/// unknown, or outside the Caller's Scope, is not counted.
 ///
 /// A failed count is logged and never fails the read it counts.
 pub async fn record_read(
@@ -124,7 +313,17 @@ pub async fn record_read(
     action: &str,
     now: DateTimeWithTimeZone,
 ) {
-    let result = upsert_read_count(db, caller, repo, action, now).await;
+    let result = async {
+        let stored = match repo {
+            Some(named) => match counted_repo(db, caller, named).await? {
+                Some(stored) => Some(stored),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        upsert_read_count(db, caller, stored.as_deref(), action, now).await
+    }
+    .await;
     if let Err(error) = result {
         tracing::warn!(
             name: "audit.read_count.failed",

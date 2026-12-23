@@ -380,6 +380,8 @@ export function AuditPage() {
 const COMMON_ACTIONS = [
   "login",
   "login.challenge_failed",
+  "login.second_factor_required",
+  "auth.refused",
   "logout",
   "password.change",
   "totp.enable",

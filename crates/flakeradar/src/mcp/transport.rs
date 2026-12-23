@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use flakeradar_core::auth::{AccessLevel, Caller};
-use flakeradar_db::{audit, oauth as store};
+use flakeradar_db::oauth as store;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
@@ -29,6 +29,7 @@ use crate::app::{AppState, JSON_BODY_LIMIT};
 use crate::caller::{bearer_token, client_ip};
 use crate::mcp::McpServer;
 use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE};
+use crate::refusals;
 use crate::routes::login::internal;
 
 /// The path the Streamable HTTP transport is mounted at.
@@ -40,6 +41,12 @@ const MCP_BARE_PATH: &str = "/mcp";
 /// The shared transport type the router builds once.
 type Transport = Arc<StreamableHttpService<McpServer, NeverSessionManager>>;
 
+/// Whether `path` is the MCP endpoint the transport authenticates itself.
+#[must_use]
+pub(crate) fn owns_path(path: &str) -> bool {
+    path == MCP_BARE_PATH || path == MCP_PATH
+}
+
 tokio::task_local! {
     /// The resolved Caller and client IP for the request the transport serves.
     static CURRENT_CALLER: (Caller, Option<String>);
@@ -47,18 +54,30 @@ tokio::task_local! {
 
 /// The MCP router: the transport at [`MCP_PATH`], and the 307 a client that
 /// drops the trailing slash is sent.
+///
+/// # Panics
+///
+/// Panics only if the transport service is asked to build a server outside the
+/// request scope the MCP handler sets, which the router never does.
+#[expect(
+    clippy::expect_used,
+    reason = "the transport closure only runs inside the task-local Caller scope handle_mcp sets"
+)]
 pub fn router(state: AppState) -> Router<AppState> {
     let pool = state.pool().clone();
     let settings = Arc::new(state.settings().clone());
     let clock = Arc::clone(state.clock());
+    let refusals = state.shared_refusals();
     let service: Transport = Arc::new(StreamableHttpService::new(
         move || {
             let (caller, client_ip) = CURRENT_CALLER
                 .try_with(Clone::clone)
-                .unwrap_or_else(|_| (Caller::unauthenticated_unrestricted(), None));
-            Ok(McpServer::new(pool.clone(), Arc::clone(&settings))
-                .with_clock(Arc::clone(&clock))
-                .with_caller(caller, client_ip))
+                .expect("the MCP transport runs inside the request's Caller scope");
+            Ok(
+                McpServer::new(pool.clone(), Arc::clone(&settings), caller, client_ip)
+                    .with_clock(Arc::clone(&clock))
+                    .with_refusals(Arc::clone(&refusals)),
+            )
         },
         Arc::new(NeverSessionManager::default()),
         server_config(),
@@ -83,10 +102,22 @@ fn server_config() -> StreamableHttpServerConfig {
         .disable_allowed_hosts()
 }
 
-/// Sends `POST /mcp` to `POST /mcp/` with a 307, so a client that drops the
-/// trailing slash still reaches the transport.
-async fn redirect_to_mcp_path() -> Response {
-    axum::response::Redirect::temporary(MCP_PATH).into_response()
+/// Sends an authenticated `POST /mcp` to `POST /mcp/` with a 307.
+///
+/// The redirect is not an anonymous path: a client that dropped the trailing
+/// slash still needs a valid OAuth access token, and the refusal keeps the
+/// protocol's challenge.
+async fn redirect_to_mcp_path(State(state): State<AppState>, request: Request) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    let headers = request.headers().clone();
+    let client_ip = client_ip(peer, &headers, state.settings().trusted_proxy_nets());
+    match authenticate(&state, &headers, client_ip.as_deref()).await {
+        Ok(_) => axum::response::Redirect::temporary(MCP_PATH).into_response(),
+        Err(response) => *response,
+    }
 }
 
 /// Resolves the Caller and runs one MCP request through the shared transport.
@@ -192,7 +223,7 @@ async fn authenticate(
             .await
             .map_err(|error| Box::new(internal(&error).into_response()))?;
         if !expired {
-            oauth::record_refusal(state, "read.mcp", "invalid_token", None, client_ip).await;
+            refusals::record(state, "read.mcp", "invalid_token", None, client_ip).await;
         }
         return Err(Box::new(unauthorized(Some(&issuer), true)));
     };
@@ -205,14 +236,12 @@ async fn authenticate(
     let mut caller = Caller::user(access.user_id, access.username, level, access.scope);
     caller.client_name = Some(access.client_name);
     if access.must_change_password {
-        audit::record_denied(
-            state.pool(),
-            &caller,
-            client_ip,
+        refusals::record(
+            state,
             "read.mcp",
-            None,
-            None,
-            now,
+            "password_change_required",
+            Some(&caller),
+            client_ip,
         )
         .await;
         let refusal = (

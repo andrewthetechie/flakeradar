@@ -30,7 +30,6 @@ use sea_orm::Statement;
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
-const SHARED: &str = "shared-test-token";
 const ORIGIN: &str = "http://localhost:5173";
 
 fn instant() -> DateTime<FixedOffset> {
@@ -38,9 +37,7 @@ fn instant() -> DateTime<FixedOffset> {
 }
 
 fn test_settings(pairs: &[(&str, &str)]) -> flakeradar::settings::Settings {
-    let mut all = pairs.to_vec();
-    all.push(("FLAKERADAR_API_TOKEN", SHARED));
-    settings(&all)
+    settings(pairs)
 }
 
 fn app_at(db: &TestDb, pairs: &[(&str, &str)]) -> Router {
@@ -156,11 +153,24 @@ async fn database_auth_validates_names_and_passwords() {
         &db_auth::hash_password(PASSWORD).expect("hash")
     ));
     let _ = validate_username(" ").expect_err("a blank username is refused");
-    assert!(db_auth::session_cookie_name("https://x.test").starts_with("__Host-"));
-    assert_eq!(
-        db_auth::session_cookie_name("http://x.test"),
-        "flakeradar_session"
-    );
+    for https in [
+        "https://x.test",
+        "HTTPS://X.Test",
+        "https://x.test:443",
+        " HTTPS://X.Test:443 ",
+    ] {
+        assert!(
+            db_auth::session_cookie_name(https).starts_with("__Host-"),
+            "{https}"
+        );
+    }
+    for http in ["http://x.test", "http://x.test:80", "not a url"] {
+        assert_eq!(
+            db_auth::session_cookie_name(http),
+            "flakeradar_session",
+            "{http}"
+        );
+    }
 
     // Invalid names and Repos are refused before a write.
     let invalid_user = NewUser {
@@ -559,12 +569,12 @@ async fn audit_filters_dates_corrupt_rows_and_pruning_work() {
     let db = TestDb::new().await.expect("a test database");
     let (_admin, cookie) = seed_admin(&db).await;
     let app = app_at(&db, &[]);
-    let _ = seed_token(&db, "ci", AccessLevel::Read, &["acme/app"]).await;
+    let ci_token = seed_token(&db, "ci", AccessLevel::Read, &["acme/app"]).await;
     let reply = send_json(
         &app,
         Method::GET,
         "/api/tests",
-        &[("x-api-key", SHARED)],
+        &[("x-api-key", ci_token.as_str())],
         None,
     )
     .await;
@@ -1066,7 +1076,7 @@ async fn a_broken_database_and_bad_credentials_answer_their_errors() {
     .await;
     assert_eq!(
         reply.status,
-        StatusCode::OK,
+        StatusCode::UNAUTHORIZED,
         "an unrelated cookie is no credential"
     );
     let pool = db.connection().clone();
@@ -1165,7 +1175,7 @@ async fn auth_validation_and_admin_guard_edges_are_covered() {
         &UserPatch {
             access_level: Some(AccessLevel::Admin),
             all_repos: Some(false),
-            repos: Some(vec!["acme/app".to_owned()]),
+            repos: None,
         },
         &cli,
         None,
@@ -1256,7 +1266,7 @@ async fn deletes_without_scope_or_audit_fail_cleanly() {
         .create(&db)
         .await;
     let limited = AccessScope::from_repos(["other/repo".to_owned()]).expect("a limited scope");
-    let cli = Caller::legacy_token();
+    let cli = Caller::cli();
     assert!(
         delete_repo(db.connection(), &limited, &cli, None, instant(), "acme/app")
             .await

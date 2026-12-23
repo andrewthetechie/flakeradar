@@ -14,8 +14,9 @@
 )]
 
 use axum::http::{Method, StatusCode};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    Reply, TestDb, app, app_serving, get, request, request_with_headers,
+    Reply, TestDb, app, app_serving, get, request, request_with_headers, sign_in,
 };
 
 use serde_json::json;
@@ -84,8 +85,16 @@ async fn every_ui_path_serves_the_index_page_on_a_full_page_load() {
             "{path}"
         );
     }
-    // Paths the frontend does not own stay the API 404.
-    assert_not_found(&get(&app, "/admin/other").await, "/admin/other");
+    // Paths the frontend does not own stay the API 404 for an authenticated caller.
+    let caller = sign_in(&db, AccessLevel::Read, None);
+    let reply = request_with_headers(
+        &app,
+        Method::GET,
+        "/admin/other",
+        &[("x-api-key", &caller.token)],
+    )
+    .await;
+    assert_not_found(&reply, "/admin/other");
 }
 
 #[tokio::test]
@@ -159,10 +168,15 @@ async fn a_percent_encoded_path_names_the_same_file() {
 async fn an_unknown_path_is_the_api_404_rather_than_the_page() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_serving(&db, FILES);
+    let caller = sign_in(&db, AccessLevel::Read, None);
     // The dashboard keeps its state in the query string, so a path the frontend
     // does not hold is a 404 and never the page: no single-page fallback.
     for path in ["/nowhere", "/assets", "/assets/", "/index.htm"] {
-        let reply = get(&app, path).await;
+        let reply = if path == "/assets/" {
+            get(&app, path).await
+        } else {
+            request_with_headers(&app, Method::GET, path, &[("x-api-key", &caller.token)]).await
+        };
         if path == "/assets/" {
             // A trailing slash keeps the redirect, which lands on the same 404 the
             // path without it gets.
@@ -191,10 +205,13 @@ async fn an_api_path_never_reaches_the_assets() {
         ("metrics/nope", b"page", "\"metrics-1\""),
     ];
     let app = app_serving(&db, files);
+    let caller = sign_in(&db, AccessLevel::Read, None);
     // `/api` itself is a prefix with nothing after it, and is refused like the
     // rest: its own `index.html` is not a page anyone asked for.
     for path in ["/api", "/api/nope", "/mcp/nope", "/metrics/nope"] {
-        assert_not_found(&get(&app, path).await, path);
+        let reply =
+            request_with_headers(&app, Method::GET, path, &[("x-api-key", &caller.token)]).await;
+        assert_not_found(&reply, path);
     }
 }
 
@@ -265,6 +282,7 @@ async fn a_head_request_carries_the_headers_and_no_body() {
 async fn a_path_that_climbs_out_of_the_root_is_refused() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_serving(&db, FILES);
+    let caller = sign_in(&db, AccessLevel::Read, None);
     // Every one of these resolves to `index.html`, or to a file outside the
     // root, if the path is taken at face value. None of them is served.
     for path in [
@@ -284,7 +302,9 @@ async fn a_path_that_climbs_out_of_the_root_is_refused() {
         "/a%00.html",
         "/%ff.html",
     ] {
-        assert_not_found(&get(&app, path).await, path);
+        let reply =
+            request_with_headers(&app, Method::GET, path, &[("x-api-key", &caller.token)]).await;
+        assert_not_found(&reply, path);
     }
 }
 
@@ -301,9 +321,16 @@ async fn a_post_to_a_served_path_is_a_405() {
     assert_eq!(reply.json(), json!({"detail": "Method Not Allowed"}));
     assert_eq!(reply.header("allow").as_deref(), Some("GET, HEAD"));
 
-    // A path the frontend does not hold is the API's 404, exactly as it was
-    // before a frontend was embedded.
-    let reply = request(&app_serving(&db, FILES), Method::POST, "/nowhere").await;
+    // A closed path the frontend does not hold is the API's 404 for an
+    // authenticated caller, exactly as it was before a frontend was embedded.
+    let caller = sign_in(&db, AccessLevel::Read, None);
+    let reply = request_with_headers(
+        &app_serving(&db, FILES),
+        Method::POST,
+        "/nowhere",
+        &[("x-api-key", &caller.token)],
+    )
+    .await;
     assert_not_found(&reply, "POST /nowhere");
 }
 
@@ -360,15 +387,25 @@ async fn the_embedded_frontend_is_in_the_binary() {
 }
 
 #[tokio::test]
-async fn no_html_page_can_be_framed() {
+async fn every_response_is_hardened_and_no_html_page_can_be_framed() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_serving(&db, FILES);
     for path in ["/", "/login", "/oauth/authorize", "/sub/", "/docs"] {
         let reply = get(&app, path).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}");
-        assert_eq!(
-            reply.header("content-security-policy").as_deref(),
-            Some("frame-ancestors 'none'"),
+        let csp = reply
+            .header("content-security-policy")
+            .expect("every HTML page carries a Content-Security-Policy");
+        assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
+        assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("script-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("connect-src 'self'"), "{path}: {csp}");
+        assert!(
+            reply.header("x-content-type-options").as_deref() == Some("nosniff"),
+            "{path}"
+        );
+        assert!(
+            reply.header("referrer-policy").as_deref() == Some("no-referrer"),
             "{path}"
         );
         assert_eq!(
@@ -376,5 +413,40 @@ async fn no_html_page_can_be_framed() {
             Some("DENY"),
             "{path}"
         );
+        if path != "/docs" {
+            assert!(csp.contains("style-src 'self'"), "{path}: {csp}");
+            assert!(csp.contains("worker-src 'self' blob:"), "{path}: {csp}");
+            assert!(csp.contains("img-src 'self' data: blob:"), "{path}: {csp}");
+            assert!(!csp.contains("unsafe-eval"), "{path}: {csp}");
+            assert!(
+                csp.contains("script-src 'self' 'sha256-"),
+                "the app's inline theme bootstrap is hash-allowed: {path}: {csp}"
+            );
+            assert!(
+                !csp.contains("script-src 'self' 'unsafe-inline'"),
+                "{path}: {csp}"
+            );
+        }
     }
+    for path in ["/api/health", "/docs"] {
+        let reply = get(&app, path).await;
+        assert!(
+            reply.header("x-content-type-options").as_deref() == Some("nosniff"),
+            "{path}"
+        );
+        assert!(
+            reply.header("referrer-policy").as_deref() == Some("no-referrer"),
+            "{path}"
+        );
+    }
+    let reply = get(&app, "/api/tests").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(
+        reply.header("referrer-policy").as_deref(),
+        Some("no-referrer")
+    );
 }

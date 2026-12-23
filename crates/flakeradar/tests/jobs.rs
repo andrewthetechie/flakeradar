@@ -11,11 +11,45 @@
 
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use flakeradar_test_support::{
-    TestDb, app, get, make_execution, make_job, make_job_execution, make_job_score, make_pipeline,
+    TestDb, get, make_execution, make_job, make_job_execution, make_job_score, make_pipeline,
     make_project, make_run, make_test_case, post,
 };
 
 use serde_json::{Value, json};
+
+use axum::Router;
+use axum::http::{HeaderValue, header};
+use flakeradar_core::auth::AccessLevel;
+use flakeradar_test_support::sign_in;
+
+/// An app over `db` with a write User caller of every Repo.
+fn app(db: &TestDb, pairs: &[(&str, &str)]) -> Router {
+    let caller = sign_in(db, AccessLevel::Write, None);
+    let raw = flakeradar_test_support::app(db, pairs);
+    raw.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let caller = caller.clone();
+            async move {
+                let headers = request.headers_mut();
+                if !headers.contains_key(header::COOKIE)
+                    && !headers.contains_key(header::AUTHORIZATION)
+                    && !headers.contains_key("x-api-key")
+                {
+                    headers.insert(
+                        header::COOKIE,
+                        HeaderValue::from_str(&caller.cookie).expect("a cookie value"),
+                    );
+                    headers.insert(
+                        header::ORIGIN,
+                        HeaderValue::from_static("http://localhost:5173"),
+                    );
+                    headers.insert(header::HOST, HeaderValue::from_static("localhost:5173"));
+                }
+                next.run(request).await
+            }
+        },
+    ))
+}
 
 /// The UTC day `days` before today.
 fn day(days: i64) -> chrono::NaiveDate {
@@ -33,7 +67,7 @@ fn item_names(page: &Value) -> Vec<String> {
 }
 
 /// One JSON `POST` to `uri`, as the dashboard sends it.
-async fn post_json(app: &axum::Router, uri: &str, body: Value) -> flakeradar_test_support::Reply {
+async fn post_json(app: &Router, uri: &str, body: Value) -> flakeradar_test_support::Reply {
     post(
         app,
         uri,
@@ -1318,4 +1352,40 @@ async fn a_pipeline_name_over_its_length_rule_is_a_422() {
         reply.json()["detail"][0]["loc"],
         json!(["query", "pipeline"])
     );
+}
+
+#[tokio::test]
+async fn stored_non_http_job_urls_are_filtered_when_served() {
+    let db = TestDb::new().await.expect("a test database");
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    let job = make_job(&pipeline).name("test").create(&db).await;
+    make_job_execution(&job)
+        .status("failed")
+        .ci_job_id("J-BAD")
+        .ci_run_id("run-1")
+        .url("javascript:alert(1)")
+        .create(&db)
+        .await;
+    let summary = make_job(&pipeline)
+        .name("alls-green")
+        .summary(true)
+        .create(&db)
+        .await;
+    make_job_execution(&summary)
+        .status("failed")
+        .ci_job_id("J-S")
+        .ci_run_id("run-1")
+        .create(&db)
+        .await;
+
+    let app = app(&db, &[]);
+    let body = get(&app, &format!("/api/jobs/{}/history", job.id))
+        .await
+        .json();
+    assert_eq!(body["executions"][0]["url"], "");
+
+    let body = get(&app, &format!("/api/jobs/{}/history", summary.id))
+        .await
+        .json();
+    assert_eq!(body["executions"][0]["explained_by_jobs"][0]["url"], "");
 }

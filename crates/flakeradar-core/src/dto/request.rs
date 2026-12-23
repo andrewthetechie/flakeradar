@@ -159,7 +159,7 @@ impl JobResultIn {
             read_string(&fields, "ci_job_id", 1, NAME_MAX, &mut issues).unwrap_or_default();
         let name = read_string(&fields, "name", 1, JOB_NAME_MAX, &mut issues).unwrap_or_default();
         let status = read_status(&fields, &mut issues).unwrap_or(JobStatus::Passed);
-        let url = read_defaulted_string(&fields, "url", URL_MAX, &mut issues).unwrap_or_default();
+        let url = read_job_url(&fields, &mut issues);
         let runner_name = read_defaulted_string(&fields, "runner_name", NAME_MAX, &mut issues)
             .unwrap_or_default();
         let runner_labels = read_runner_labels(&fields, &mut issues);
@@ -180,6 +180,29 @@ impl JobResultIn {
             summary,
         })
     }
+}
+
+/// Reads a Job's optional CI url, dropping any value that is not http or https.
+///
+/// A dropped url does not fail the Report: the Job is kept with an empty url.
+fn read_job_url(fields: &lax::Fields<'_>, issues: &mut Vec<ValidationIssue>) -> String {
+    let Some(value) = fields.field("url") else {
+        return String::new();
+    };
+    let Some(text) = lax::recorded(lax::string(value, fields.loc("url")), issues) else {
+        return String::new();
+    };
+    let text = stripped(&text);
+    lax::refuse_nul(&text, fields.loc("url"), issues);
+    let url = crate::helpers::job_url(&text);
+    if !url.is_empty() && url.chars().count() > URL_MAX {
+        issues.push(ValidationIssue::string_too_long(
+            fields.loc("url"),
+            Value::from(url.clone()),
+            URL_MAX,
+        ));
+    }
+    url
 }
 
 /// The required string `field` of `fields` holds, stripped and checked.

@@ -10,11 +10,15 @@
     reason = "a test fails loudly when a fixture or an answer does not behave"
 )]
 
+use std::ops::Deref;
+
+use axum::Router;
 use axum::http::{Method, StatusCode};
+use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::EntityKind;
 use flakeradar_test_support::{
-    Reply, TestDb, app, get, link_of, make_job, make_pipeline, make_project, make_test_case, post,
-    request, request_with_headers, send, settings, stamp, stamp_link, system_clock,
+    Reply, TestDb, link_of, make_job, make_pipeline, make_project, make_test_case,
+    request_with_headers, send, settings, sign_in, stamp, stamp_link, system_clock,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -22,22 +26,50 @@ use sea_orm::DbBackend;
 use sea_orm::Statement;
 use serde_json::{Value, json};
 
-/// The token every write route needs.
-const TOKEN: &str = "test-token";
+/// An app over `db` with a write API token for every Repo.
+struct TestApp {
+    app: Router,
+    token: String,
+}
+
+impl Deref for TestApp {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.app
+    }
+}
+
+/// An app over `db` with a write caller of every Repo.
+fn test_app(db: &TestDb) -> TestApp {
+    let token = sign_in(db, AccessLevel::Write, None).token;
+    TestApp {
+        app: flakeradar_test_support::app(db, &[]),
+        token,
+    }
+}
+
+/// A GET as the app's caller.
+async fn get_as(app: &TestApp, uri: &str) -> Reply {
+    request_with_headers(&app.app, Method::GET, uri, &[("x-api-key", &app.token)]).await
+}
 
 /// A request body header pair.
-fn json_headers() -> [(&'static str, &'static str); 2] {
-    [("X-API-Key", TOKEN), ("Content-Type", "application/json")]
+fn json_headers(app: &TestApp) -> [(&'static str, &str); 2] {
+    [
+        ("X-API-Key", &app.token),
+        ("Content-Type", "application/json"),
+    ]
 }
 
 /// Sends one `PUT` with a JSON body and the token.
-async fn put(app: &axum::Router, uri: &str, body: &Value) -> Reply {
+async fn put(app: &TestApp, uri: &str, body: &Value) -> Reply {
     let mut builder = axum::http::Request::builder().method(Method::PUT).uri(uri);
-    for (name, value) in json_headers() {
+    for (name, value) in json_headers(app) {
         builder = builder.header(name, value);
     }
     send(
-        app,
+        &app.app,
         builder
             .body(axum::body::Body::from(body.to_string()))
             .expect("the fixture request builds"),
@@ -46,8 +78,8 @@ async fn put(app: &axum::Router, uri: &str, body: &Value) -> Reply {
 }
 
 /// Sends one `DELETE` with the token.
-async fn delete(app: &axum::Router, uri: &str) -> Reply {
-    request_with_headers(app, Method::DELETE, uri, &[("X-API-Key", TOKEN)]).await
+async fn delete(app: &TestApp, uri: &str) -> Reply {
+    request_with_headers(&app.app, Method::DELETE, uri, &[("X-API-Key", &app.token)]).await
 }
 
 /// The `github_issue_*` columns of one Test, as the database stores them.
@@ -80,7 +112,7 @@ async fn one_job(db: &TestDb) -> flakeradar_db::entities::jobs::Model {
 async fn linking_a_test_issue_stores_the_pair_and_the_url() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let reply = put(
         &app,
@@ -113,7 +145,7 @@ async fn linking_a_test_issue_stores_the_pair_and_the_url() {
     assert!(!closed);
     assert!(!noted);
 
-    let history = get(&app, &format!("/api/tests/{}/history", test.id)).await;
+    let history = get_as(&app, &format!("/api/tests/{}/history", test.id)).await;
     assert_eq!(history.json()["test"]["github_issue_number"], json!(12));
     assert_eq!(history.json()["test"]["github_issue_closed"], json!(false));
 }
@@ -122,7 +154,7 @@ async fn linking_a_test_issue_stores_the_pair_and_the_url() {
 async fn the_same_number_twice_keeps_the_check_stamp() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     put(
         &app,
@@ -186,7 +218,7 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
     // hard-coded false, or a client is told the filer will speak again.
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
     put(
         &app,
         &format!("/api/tests/{}/issue", test.id),
@@ -230,7 +262,7 @@ async fn re_linking_a_declined_issue_reports_the_stored_closed_flag() {
 async fn a_different_number_without_replace_is_a_conflict() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     put(
         &app,
@@ -272,7 +304,7 @@ async fn a_different_number_without_replace_is_a_conflict() {
 async fn replace_stores_the_new_number_and_resets_everything_that_went_with_the_old_one() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     put(
         &app,
@@ -320,7 +352,7 @@ async fn replace_stores_the_new_number_and_resets_everything_that_went_with_the_
 async fn a_url_must_be_the_issue_in_the_tests_own_repo() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     // The trailing slash, the case and the surrounding whitespace all normalize.
     let accepted = put(
@@ -369,7 +401,7 @@ async fn a_url_must_be_the_issue_in_the_tests_own_repo() {
 async fn a_number_out_of_range_is_the_documented_validation_error() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let too_low = put(
         &app,
@@ -425,13 +457,13 @@ async fn a_number_out_of_range_is_the_documented_validation_error() {
 async fn a_body_that_is_not_json_is_a_model_attributes_error() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let reply = request_with_headers(
         &app,
         Method::PUT,
         &format!("/api/tests/{}/issue", test.id),
-        &json_headers(),
+        &json_headers(&app),
     )
     .await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -444,7 +476,7 @@ async fn a_body_that_is_not_json_is_a_model_attributes_error() {
 async fn unlinking_clears_both_halves_and_every_flag() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     put(
         &app,
@@ -491,7 +523,7 @@ async fn unlinking_clears_both_halves_and_every_flag() {
 #[tokio::test]
 async fn an_unknown_test_or_job_is_a_404_naming_its_kind() {
     let db = TestDb::new().await.expect("a test database");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let missing_test = put(&app, "/api/tests/999/issue", &json!({"number": 12})).await;
     assert_eq!(missing_test.status, StatusCode::NOT_FOUND);
@@ -533,7 +565,7 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
         .github_issue_number(3)
         .create(&db)
         .await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let linked = put(
         &app,
@@ -573,7 +605,7 @@ async fn only_a_github_pipelines_job_can_link_an_issue() {
 async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     put(
         &app,
@@ -582,7 +614,7 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
     )
     .await;
 
-    let listed = get(
+    let listed = get_as(
         &app,
         "/api/tests?repo=acme/app&has_issue=true&include_stable=true",
     )
@@ -592,7 +624,7 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
     assert_eq!(listed.json()["items"][0]["github_issue_number"], json!(12));
 
     delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
-    let after = get(
+    let after = get_as(
         &app,
         "/api/tests?repo=acme/app&has_issue=true&include_stable=true",
     )
@@ -605,7 +637,7 @@ async fn a_linked_test_is_what_the_leaderboard_and_its_filter_list() {
 async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     // The entry for `test_id` in one leaderboard page.
     let stored_row_of = |page: &Value, test_id: i32| -> Value {
@@ -636,7 +668,7 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     // same row after the write, and the two must agree field for field. The
     // factory leaves the score at 0 with no Score history, so `trend` is null
     // on both sides.
-    let page = get(&app, "/api/tests?repo=acme/app&include_stable=true").await;
+    let page = get_as(&app, "/api/tests?repo=acme/app&include_stable=true").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text());
     let page = page.json();
     assert_eq!(
@@ -651,7 +683,7 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     assert_eq!(unlinked.json()["github_issue_url"], Value::Null);
     assert_eq!(unlinked.json()["github_issue_closed"], json!(false));
 
-    let page = get(&app, "/api/tests?repo=acme/app&include_stable=true").await;
+    let page = get_as(&app, "/api/tests?repo=acme/app&include_stable=true").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.text());
     let page = page.json();
     assert_eq!(
@@ -684,7 +716,7 @@ async fn vanish_each_updated_test(db: &TestDb) {
 async fn a_link_whose_row_vanishes_before_the_read_back_is_a_404_that_stores_nothing() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
     vanish_each_updated_test(&db).await;
 
     let reply = put(
@@ -711,7 +743,7 @@ async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_stand
     // Stamped before the trigger, so the staged link is what the rolled-back
     // unlink must leave behind.
     stamp_link(&db, EntityKind::Test, test.id, stamp().number(42)).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
     vanish_each_updated_test(&db).await;
 
     let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
@@ -728,7 +760,7 @@ async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_stand
 async fn the_link_routes_need_the_token() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     for (method, uri) in [
         (Method::PUT, format!("/api/tests/{}/issue", test.id)),
@@ -736,12 +768,9 @@ async fn the_link_routes_need_the_token() {
         (Method::PUT, format!("/api/jobs/{}/issue", test.id)),
         (Method::DELETE, format!("/api/jobs/{}/issue", test.id)),
     ] {
-        let reply = request(&app, method, &uri).await;
+        let reply = flakeradar_test_support::request(&app.app, method, &uri).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{uri}");
-        assert_eq!(
-            reply.json()["detail"],
-            json!("Invalid or missing X-API-Key")
-        );
+        assert_eq!(reply.json()["detail"], json!("Authentication required"));
     }
 
     let wrong = request_with_headers(
@@ -758,7 +787,7 @@ async fn the_link_routes_need_the_token() {
 #[tokio::test]
 async fn a_path_parameter_that_is_not_an_id_is_the_path_validation_error() {
     let db = TestDb::new().await.expect("a test database");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let reply = put(&app, "/api/tests/abc/issue", &json!({"number": 12})).await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -775,7 +804,7 @@ async fn a_path_parameter_that_is_not_an_id_is_the_path_validation_error() {
 async fn replacing_a_link_puts_it_back_at_the_front_of_the_sync_rotation() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     put(
         &app,
@@ -800,9 +829,15 @@ async fn replacing_a_link_puts_it_back_at_the_front_of_the_sync_rotation() {
 #[tokio::test]
 async fn posting_to_a_link_route_is_a_method_error_with_the_allow_header() {
     let db = TestDb::new().await.expect("a test database");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
-    let reply = post(&app, "/api/tests/1/issue", &[], "").await;
+    let reply = flakeradar_test_support::post(
+        &app.app,
+        "/api/tests/1/issue",
+        &[("X-API-Key", &app.token)],
+        "",
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(reply.json()["detail"], json!("Method Not Allowed"));
 }
@@ -811,7 +846,7 @@ async fn posting_to_a_link_route_is_a_method_error_with_the_allow_header() {
 async fn linking_a_job_issue_stores_the_number_and_url() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let reply = put(
         &app,
@@ -842,7 +877,7 @@ async fn linking_a_job_issue_stores_the_number_and_url() {
     assert!(!closed);
     assert!(!noted);
 
-    let history = get(&app, &format!("/api/jobs/{}/history", job.id)).await;
+    let history = get_as(&app, &format!("/api/jobs/{}/history", job.id)).await;
     assert_eq!(history.json()["job"]["github_issue_number"], json!(42));
 }
 
@@ -858,7 +893,7 @@ async fn a_job_link_conflict_needs_replace() {
         ))
         .await
         .expect("the seeded link writes");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let conflict = put(
         &app,
@@ -895,7 +930,7 @@ async fn the_same_job_number_keeps_the_check_stamp() {
         ))
         .await
         .expect("the seeded link writes");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
     let before = link_of(&db, EntityKind::Job, job.id).await;
     assert!(before.checked(), "a seeded link is already checked");
 
@@ -919,7 +954,7 @@ async fn the_same_job_number_keeps_the_check_stamp() {
 async fn a_job_url_must_be_the_issue_in_its_own_repo() {
     let db = TestDb::new().await.expect("a test database");
     let job = one_job(&db).await;
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let refused = put(
         &app,
@@ -958,7 +993,7 @@ async fn unlinking_a_job_clears_both_halves_and_its_provenance() {
         ))
         .await
         .expect("the seeded link writes");
-    let app = app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]);
+    let app = test_app(&db);
 
     let reply = delete(&app, &format!("/api/jobs/{}/issue", job.id)).await;
     assert_eq!(reply.status, StatusCode::OK);
@@ -1001,7 +1036,7 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
     let refused = link_issue(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         EntityKind::Test,
         i64::from(test.id),
@@ -1035,7 +1070,7 @@ async fn the_link_engine_refuses_with_its_status_and_links() {
     let linked = link_issue(
         db.connection(),
         &flakeradar_core::auth::Scope::all(),
-        &flakeradar_core::auth::Caller::legacy_token(),
+        &flakeradar_core::auth::Caller::cli(),
         None,
         EntityKind::Test,
         i64::from(test.id),
@@ -1059,12 +1094,7 @@ async fn a_failed_link_query_answers_the_plain_text_500() {
         .execute_unprepared("DROP TABLE test_cases CASCADE")
         .await
         .expect("the table is dropped");
-    let reply = put(
-        &app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]),
-        "/api/tests/1/issue",
-        &json!({"number": 3}),
-    )
-    .await;
+    let reply = put(&test_app(&db), "/api/tests/1/issue", &json!({"number": 3})).await;
     assert_eq!(reply.status, 500);
     assert_eq!(reply.text(), "Internal Server Error");
     assert_eq!(
@@ -1092,7 +1122,7 @@ async fn a_link_write_that_fails_midway_is_a_500() {
     }
 
     let reply = put(
-        &app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]),
+        &test_app(&db),
         &format!("/api/tests/{}/issue", test.id),
         &json!({"number": 12}),
     )
@@ -1113,14 +1143,15 @@ async fn a_link_body_that_fails_while_it_is_read_is_a_500() {
         Ok(axum::body::Bytes::from_static(b"{\"number\":")),
         Err(std::io::Error::other("the client went away")),
     ]);
+    let app = test_app(&db);
     let request = axum::http::Request::builder()
         .method(Method::PUT)
         .uri("/api/tests/1/issue")
-        .header("X-API-Key", TOKEN)
+        .header("X-API-Key", &app.token)
         .header("Content-Type", "application/json")
         .body(axum::body::Body::from_stream(stream))
         .expect("the fixture request builds");
-    let reply = send(&app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]), request).await;
+    let reply = send(&app.app, request).await;
     assert_eq!(reply.status, 500);
     assert!(
         reply.text().contains("Reading the request body failed"),
@@ -1173,7 +1204,7 @@ async fn a_new_link_clears_a_stored_close_and_reopenable_reads_what_remains() {
         .expect("the filed link stores");
     // A person links a new issue over the stored close.
     let reply = put(
-        &app(&db, &[("FLAKERADAR_API_TOKEN", TOKEN)]),
+        &test_app(&db),
         &format!("/api/tests/{relinked}/issue?replace=true"),
         &json!({"number": 14}),
     )

@@ -1,0 +1,211 @@
+# Users, tokens and Scopes reference
+
+This page defines the Caller kinds, Access levels, Scopes, sessions, login limits, 2FA keys, and Audit entries. [Users, tokens and Scopes](access.md) gives the operator procedures and the action table.
+
+## Caller kinds
+
+One resolver turns each request into a Caller. A Caller carries an identity, an Access level, a Scope, and optional MCP client and token secret fields.
+
+| Caller | Credential | Used by |
+|---|---|---|
+| User | Session cookie from a password sign-in | Browser sessions |
+| API token | `X-API-Key` header, or `Authorization: Bearer` | CI systems, scripts, Prometheus |
+| User through MCP | OAuth access token as `Authorization: Bearer` | `/mcp/` only |
+| CLI | Direct database connection | `flakeradar admin` commands |
+| System | No request | Server tasks, such as a scheduled prune |
+| Anonymous | No credential | Open routes only |
+
+The server checks an API token when a request carries `X-API-Key` or `Authorization: Bearer <secret>`. It ignores other `Authorization` schemes, such as the Basic credential that a proxy adds. An invalid, empty, expired, or revoked credential answers `401`.
+
+The session cookie is `flakeradar_session` over HTTP, and `__Host-flakeradar_session` when `FLAKERADAR_PUBLIC_URL` is an `https` origin. The cookie has `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` on HTTPS. A cookie-authenticated request that changes state must carry an `Origin` header. The header must match the origin of `FLAKERADAR_PUBLIC_URL`, or the scheme and `Host` header when `FLAKERADAR_PUBLIC_URL` is empty. A missing or foreign `Origin` answers `403`.
+
+Open routes are `/api/health`, `/api/health/ready`, `/api/auth/state`, `/api/auth/login`, `/api/auth/login/totp`, `/api/auth/logout`, `/api/auth/captcha`, the static UI pages and assets, `/openapi.json`, `/docs`, and the OAuth discovery documents. The `/setup` page and `/login` page are part of the static UI. The OAuth endpoints answer `404` when `FLAKERADAR_PUBLIC_URL` cannot be an issuer. `/mcp/` refuses every request with `401` in that state.
+
+## Access levels
+
+| Level | May do |
+|---|---|
+| `read` | Read Repo data and the quarantine list inside the Scope. Read `/metrics` when the Scope covers all Repos. |
+| `write` | All `read` actions. Upload Reports, link and unlink issues, retry and delete failed Reports inside the Scope. A User also quarantines and acknowledges Tests and Jobs inside the Scope. |
+| `admin` | All `write` actions. Manage Users and API tokens, read the Audit log, and delete Repos and Projects. An admin always has all Repos. |
+
+An API token has `read` or `write` access, never `admin`. Quarantine and acknowledge need a User session at `write` level or higher. An API token that tries them gets `403` with `This credential cannot make that decision`.
+
+## Scopes
+
+A Scope is `all` or a set of Repo names. `all` includes every Repo, also a Repo created later. A name in a list uses the `owner/name` form. FlakeRadar trims spaces, lowercases each name, and keeps one copy of a duplicate.
+
+A Scope entry may name a Repo that has no data yet. The Repo enters the Scope when its first Report arrives.
+
+A User and an API token both use a Scope. A `repos` list without `all_repos` sets `all_repos` to false on create and on PATCH. `all_repos: true` with a non-empty `repos` list answers `422`. An admin User always has a Scope of all Repos. A request that names Repos for an admin answers `422`.
+
+## Response rules
+
+- A request with no valid credential on a protected route answers `401`.
+- A valid credential below the required Access level answers `403`.
+- A read for a Repo outside the Scope answers `404`, as a missing Repo does. Lists, counts, and searches cover only the Repos in the Scope.
+- A read or write by id of an existing row outside the Scope answers `404`, as a missing id does. The server then hands the denial to a bounded background path. That path runs the in-memory refusal limit and looks up the Repo. It then writes one `denied` entry. The entry names the Caller, address, action, Repo, and target (`test:<id>` or `job:<id>` for those rows). An id that does not exist leaves no entry of its own. A window can spend all its lookups without finding a row. It then writes one entry without a Repo or a target. That entry names the Caller and, on the next flush, the number of requests counted after it. Work the path drops counts as suppressed.
+- An upload for a Repo outside the Scope answers `403` with `This credential does not cover that Repo.`, whether or not the Repo exists.
+- `GET /metrics` needs a Scope of all Repos. A narrower Scope answers `403` with `This endpoint requires a Scope of all Repos`.
+- A path with a final `/` normally redirects to the path without it. When that redirect could leave the origin, the server answers `404`.
+- `/mcp/` accepts only an OAuth access token of a User. It refuses an API token and a session cookie with `401`. It sends a `WWW-Authenticate` header with the resource metadata URL when a valid issuer exists.
+
+## Users and passwords
+
+A username is 1 to 100 characters with no control characters. FlakeRadar trims spaces at either end. Uniqueness ignores case, so `Ada` and `ada` are the same username. There is no email address.
+
+A password has at least 12 characters and at most 1,024 bytes in UTF-8. A character outside ASCII takes two or more bytes. A password needs a letter, a digit, and a special character. A special character is any character that is not alphanumeric and is not a control character. The server hashes passwords with Argon2id. A password never appears in an argument, log line, Debug output, error, or Audit entry.
+
+A User created on `/admin/users`, or given a new password on that page, has `must_change_password` set. Every protected route except `/api/auth/*`, `/api/account/password`, `/api/health`, and `/api/health/ready` answers `403` with `code: "password_change_required"` until the User changes the password. A User created or reset with the CLI has `must_change_password` set to false.
+
+When a User changes the password, the new password must differ from the current one. The server answers `422` otherwise. This rule also applies to the forced change after the first sign-in.
+
+A User id is never reused. A User delete clears the sign-in, sessions, 2FA enrollment, recovery codes, login tickets, and MCP grants. Audit entries remain readable with the User id and the username as it was.
+
+The last active admin rule: the server refuses to delete, disable, or demote an admin when no other active admin exists. It answers `409` with `cannot remove, disable or demote the last active admin`. An active admin is a User at `admin` access level with `disabled_at` empty.
+
+A request that demotes an admin must name the new Scope with `all_repos` or `repos`. The server answers `400` otherwise. A `repos` list alone sets the Scope to those Repos.
+
+## Sessions
+
+A sign-in creates a session with a random secret of 32 bytes in unpadded base64url. The server stores only the SHA-256 hash of the secret. The cookie carries the secret.
+
+A session expires after 7 days without use or 30 days in total. The server updates `last_seen_at` at most once a minute. An expired session answers `401`.
+
+A session ends at once when:
+
+- the User signs out, or clicks `End` on the session at `/account`.
+- the User changes the password. Other sessions end, and the current session stays.
+- the User turns on 2FA. Other sessions and MCP clients end, and the current session stays.
+- an admin sets the password, or the CLI resets the password. All sessions end.
+- an admin resets the User's 2FA, or the CLI resets the password with `--clear-2fa`. All sessions end.
+- an admin disables or deletes the User. All sessions end.
+
+A User who signs in with 2FA first gets a login ticket after the password step. The ticket lives for 5 minutes and accepts 5 attempts. The ticket is spent on a successful code, and the code itself works once.
+
+## Login protection and limits
+
+FlakeRadar applies these rules to the sign-in password, authenticator codes, recovery codes, account routes, and the captcha endpoint. Each route has a separate set of limiters.
+
+| Limit | Window |
+|---|---|
+| One client address | 30 attempts at once, then 1 more every 5 seconds |
+| One IPv6 /48 | 120 attempts at once, then 1 more every 1 second |
+| One username from one address | 10 attempts at once, then 1 more every 30 seconds |
+
+An IPv6 client counts by its /64 for the address limit, and its /48 has the second limit above. A request over a limit answers `429` with `Retry-After`. The limiters live in memory in each process and start empty after a restart.
+
+After 3 failures for a username or for a client address within 15 minutes, the sign-in password needs an ALTCHA proof-of-work challenge. The server serves the challenge at `/api/auth/captcha`. A challenge lives for 5 minutes and accepts one solution. This needs HTTPS: the server asks for a challenge only when `FLAKERADAR_PUBLIC_URL` is an `https` origin. On plain HTTP, the rate limits are the only login limits.
+
+An unknown username, a wrong password, and a disabled User give the same answer, `Invalid username or password`, in about the same time. The server hashes a dummy password for an unknown username.
+
+After 20 wrong authenticator codes for one User in 24 hours, the server checks no authenticator code for that User. It waits until the window passes or an admin or CLI resets 2FA. The sign-in step answers `Too many wrong codes. Use a recovery code.` A recovery code still works. The Audit log records `totp.blocked` with outcome `denied`.
+
+The other sessions, wrong recovery codes, and sign-in steps do not share a limit with the sign-in password.
+
+A `FLAKERADAR_TRUSTED_PROXIES` value controls which client address these limits and the Audit log see. The server reads the `X-Forwarded-For` header only when the TCP peer is an IP address or CIDR in `FLAKERADAR_TRUSTED_PROXIES`. It reads the header from right to left, skips entries in `FLAKERADAR_TRUSTED_PROXIES`, and uses the first other address. When an entry does not parse, the scan stops and the server keeps the peer address. The server does not read the `Forwarded` header.
+
+## Two-factor authentication
+
+2FA is TOTP: SHA-1, 6 digits, 30-second steps, with one step of tolerance on each side. A code for a step works once. The server refuses that step and every earlier step after a successful sign-in.
+
+An enrollment starts with a pending secret. It turns on after the User enters one code from the authenticator app and the server accepts it. The server then stores ten recovery codes as SHA-256 hashes. Each recovery code works once. A recovery code ignores case, spaces, and dashes.
+
+The server encrypts the authenticator secret with AES-256-GCM under a key from `FLAKERADAR_ENCRYPTION_KEY` or `FLAKERADAR_ENCRYPTION_KEY_FILE`. Today this encryption key protects only authenticator secrets. The server stores the random nonce and a key id with the ciphertext. The ciphertext is bound to the User id, so a row moved to another User does not open.
+
+Without a key, the server does not offer 2FA. A User who has 2FA enabled still gets the second step when the key is missing or wrong. 2FA is never skipped because of a configuration error. A wrong or missing key refuses authenticator codes with `Authenticator codes cannot be checked on this server. Use a recovery code.` Recovery codes still work.
+
+`FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` and `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS_FILE` hold the old key during a key change. At start-up, the server decrypts every secret whose key id is not the current key with a configured key. It encrypts that secret again under the current key. The server then starts even when some secrets remain unreadable. It logs `totp.secrets_unreadable` with the count and restore steps, sets the `flakeradar_totp_unreadable_secrets` gauge, and shows admins a banner on every page. The banner names the count of affected Users and the restore steps.
+
+To restore unreadable secrets, set `FLAKERADAR_ENCRYPTION_KEY` back to their key, or set the old key as `FLAKERADAR_ENCRYPTION_KEY_PREVIOUS` beside the new key and restart. If the key is lost, reset 2FA for each affected User on `/admin/users`, or run `flakeradar admin reset-password <name> --clear-2fa`.
+
+## Browser protections
+
+Every response carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Every HTML page carries `X-Frame-Options: DENY` and a `Content-Security-Policy` that forbids framing.
+
+The policy of the web UI allows scripts, styles, fonts, and connections from this instance. It also allows inline styles, plus images and workers from `blob:` and images from `data:`. One inline script, which sets the theme, is allowed by its hash. The API documentation page at `/docs` has a wider policy, because its renderer needs inline scripts and `eval`. That page also loads one logo image from `cdn.redoc.ly`.
+
+A CI job URL is kept and served only when it is an absolute `http` or `https` URL.
+
+## Audit log entries
+
+One entry holds these fields. The CSV export uses the same field names.
+
+| Field | Meaning |
+|---|---|
+| `id` | Entry id |
+| `at` | Time of the action |
+| `caller_kind` | `user`, `api_token`, `cli`, `system`, or `anonymous` |
+| `caller_id` | User id or token id, when there is one |
+| `caller_name` | Username, token name, attempted username for an anonymous sign-in, or internal name |
+| `client_name` | MCP client name, when the request came from an MCP client |
+| `secret_id` | API token secret id, when the request used an API token |
+| `action` | Action name, such as `report.upload` or `test.quarantine` |
+| `repo` | Repo name, when the action names one |
+| `target` | Target id or name, such as `test:42`, `job:7`, or a User id |
+| `outcome` | `ok`, `denied`, or `failed` |
+| `ip` | Client address after the `FLAKERADAR_TRUSTED_PROXIES` rule |
+| `detail` | Extra JSON facts, such as a refusal reason |
+
+No entry holds a password, authenticator code, recovery code, token secret, session cookie, or database URL.
+
+An entry for a change commits in the same transaction as the change. A change whose entry cannot be written rolls back. The server records a refusal best effort, so a failed refusal record does not change the `401` or `403` answer. A read count is also best effort and never fails the read. A refused by-id read or write records its entry after the `404` answer, through the bounded background path.
+
+Common actions:
+
+- Sign-in and account: `login`, `login.second_factor_required`, `login.challenge_failed`, `auth.refused`, `logout`, `password.change`, `password.reset`, `session.end`, `totp.enable`, `totp.disable`, `totp.recovery_used`, `totp.blocked`.
+- Users and tokens: `user.create`, `user.update`, `user.disable`, `user.enable`, `user.delete`, `token.create`, `token.update`, `token.rotate`, `token.revoke`.
+- Repo data: `report.upload`, `report.retry`, `report.delete`, `test.quarantine`, `test.unquarantine`, `test.acknowledge`, `test.unacknowledge`, `job.acknowledge`, `job.unacknowledge`, `issue.link`, `issue.unlink`, `repo.delete`, `project.delete`.
+- MCP: `mcp.approve`, `mcp.disconnect`, plus `issue.link` and `issue.unlink` with `client_name`.
+- Audit: `audit.export`.
+- Read counts: `read.repos`, `read.tests`, `read.summary`, `read.jobs`, `read.quarantine`, `read.reports`, `read.ci_runs`, `read.metrics`, `read.mcp`.
+
+A `user.*` or `token.*` entry names its target in `detail.name`. An update records the old and new `access_level`, `all_repos`, and `repos`. A token update also records the old and new name and `expires_at`. A rotation records `overlap_seconds`.
+
+`login.second_factor_required` has outcome `ok`. It records a correct password that still needs the second factor.
+
+A read count uses the stored Repo name. The server does not count a read that names an unknown Repo or a Repo outside the Scope. An MCP read counts under the Repo that the tool asked for or answered.
+
+### Refused credentials and requests
+
+A refused credential writes an entry with outcome `denied`. On the REST API, the action is `auth.refused`, and `detail.reason` is one of these values:
+
+- `invalid_token`
+- `invalid_session`
+- `foreign_origin`
+- `password_change_required`
+
+A refused action on a resolved Caller uses the action's own name, such as `report.upload` or `issue.link`, with outcome `denied` and `detail.reason` `forbidden`. These refusals share one limit, keyed by Caller, action, and Repo. After 8 Repos for one Caller, action and reason in a window, the Repo leaves the key and the rest share one entry.
+
+A by-id read or write outside the Scope uses the same limit and writes a `denied` entry. The action is `read.tests`, `read.jobs`, `read.reports`, `read.mcp`, or the write action. The entry has the Repo and the target (`test:<id>`, `job:<id>`, or the Report id). Its `detail.reason` is `outside_scope`. The handler answers before the Repo lookup and the entry, so an existing id outside the Scope and a missing id answer alike. A refused MCP write skips the Repo lookup, so its entry has no Repo.
+
+Every entry for a Test or a Job, successful or denied, names it `test:<id>` or `job:<id>`. This applies to by-id reads and writes, issue links, and quarantine and acknowledge decisions. A Report is its bare id.
+
+On `/mcp/`, the actions are `read.mcp` and `mcp.token`. The server does not record a request without a credential or with an expired MCP access token. An entry for a revoked or expired API token names the token.
+
+The server writes one entry for each source, reason, action, Repo, and known Caller in a minute. A source is an IPv4 address or an IPv6 /64. An expired window counts as absent before these rules. After 8 /64 sources in one /48, the other sources in that /48 share one entry. After 8 Repos for one Caller, action and reason, the other Repos share one entry. After 1,024 sources in total, new sources share one entry. A known Caller or token stays named in its key when it shares an entry.
+
+`detail.suppressed` counts the refusals that have no entry of their own. The server adds the count when it writes the next entry of that key, or when an admin lists or exports the Audit log after the entry exists, in one statement. Each process counts alone; an abrupt stop loses counts that are not yet written. Shutdown drains queued denials and writes pending counts before closing the pool. The background path drops work when it is full and keeps the dropped work's count on its key for a later entry.
+
+`FLAKERADAR_AUDIT_RETENTION_DAYS` sets how many days the server keeps entries and daily read counts. The minimum is 1, and the server does not start with 0. The default is 90 days. The retention prune deletes older rows in batches.
+
+## HTTPS, proxies, and MCP
+
+`FLAKERADAR_PUBLIC_URL` is the public origin of the install. It must be an `http://` or `https://` URL, such as `https://flakeradar.example.com`. The server does not start with another set value. The server reads it as a URL: the scheme and host are case-insensitive, and it drops a default port. It changes these behaviors:
+
+- Session cookies are `Secure` and use the `__Host-` name only when the value is an `https` origin.
+- Comment and notification links use the value as their base.
+- MCP sign-in uses the value as the OAuth issuer. It must be an `https://` URL, or `http://` on `localhost`, `127.0.0.1`, or `[::1]`, with no path, query, fragment, or user information. Without a usable value, the OAuth endpoints answer `404` and `/mcp/` refuses every request.
+- After a change of `FLAKERADAR_PUBLIC_URL`, an MCP client must sign in again.
+
+Without `FLAKERADAR_PUBLIC_URL` behind an HTTPS reverse proxy, session cookies lack `Secure` and the `__Host-` name. The captcha stays off, and MCP sign-in answers `404`. Set the variable to the public HTTPS origin. When the server listens on more than loopback without an `https` origin, it logs a warning at start-up.
+
+`FLAKERADAR_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDR ranges. A forwarded address in `X-Forwarded-For` counts only when the peer is in this list. In Docker Compose with the proxy on the host, the server sees the Compose bridge gateway as the peer. On a host with only Docker's default bridge network that gateway is `172.18.0.1`. Read the gateway with `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
+
+When `FLAKERADAR_TRUSTED_PROXIES` is missing or names the wrong peer, the server ignores `X-Forwarded-For` and treats every client as the proxy. All clients then share one login limit and one Audit log `ip`. Repeated failures from one client can then make every sign-in answer `429` or ask for a captcha. A list that names a client address also makes the server trust that client's `X-Forwarded-For`.
+
+The first time `X-Forwarded-For` arrives from a peer outside the list, the server logs a warning for that peer. It warns for at most 8 peers per start. The warning names the peer and the setting. It says to add the peer only if it is your own proxy. A client that connects directly can send the header too. Do not add an address that is not your proxy.
+
+`FLAKERADAR_OAUTH_CLIENT_METADATA` controls whether the server downloads a Client ID Metadata Document for an MCP client whose `client_id` is an `https://` URL. The default is true. With false, the server refuses such a client, and the client must register dynamically instead.
+
+In a typical deployment, FlakeRadar binds to loopback or a Docker network. A reverse proxy ends TLS and `FLAKERADAR_PUBLIC_URL` names the public HTTPS origin. The proxy address is in `FLAKERADAR_TRUSTED_PROXIES`.
