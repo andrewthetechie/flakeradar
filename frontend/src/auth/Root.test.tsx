@@ -173,6 +173,20 @@ describe("the shell", () => {
     await wait(() => expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx"));
   });
 
+  it("a provider refusal keeps its code in the address so a reload shows it again", async () => {
+    at("/login?provider_error=no_group_match");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("None of your groups grants access"),
+    );
+    await wait(() =>
+      expect(window.location.pathname + window.location.search).toBe(
+        "/login?provider_error=no_group_match",
+      ),
+    );
+  });
+
   it("must_change_password shows the gate, not the dashboard", async () => {
     stubAuthFetch([
       [
