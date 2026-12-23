@@ -15,8 +15,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use flakeradar_core::{
     account::{
-        AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut, RecoveryCodesOut,
-        SessionListOut, SessionOut, TotpStartOut,
+        AuthStateOut, AuthWarningOut, LinkPreviewBody, LinkPreviewOut, LoginOut, LoginRefusedOut,
+        MeOut, OidcStartBody, OidcStartOut, ProviderLoginOut, RecoveryCodesOut, SessionListOut,
+        SessionOut, TotpStartOut, UserLinkOut,
     },
     auth::{
         AccessLevel, ApiTokenCreatedOut, ApiTokenListOut, ApiTokenOut, ApiTokenSecretOut,
@@ -69,6 +70,7 @@ use flakeradar_core::{
     dto::TrackerPatchIn,
     dto::TrackerTestOut,
     dto::ValidationIssue,
+    federated::LoginMethod,
     model::JobStatus,
     oauth::{
         AuthorizeClientOut, AuthorizeOut, DecisionOut, McpAccess, McpClientListOut, McpClientOut,
@@ -80,9 +82,11 @@ use utoipa::{Modify, OpenApi};
 use utoipa_redoc::Redoc;
 
 use crate::app::AppState;
+use crate::routes::accounts::CreateUserBody;
 use crate::routes::ops::{self, HealthOut};
 use crate::routes::{
-    account, accounts, admin, admin_repos, admin_trackers, issues, login, oauth, reads, reports,
+    account, accounts, admin, admin_repos, admin_trackers, issues, login, oauth, oidc, reads,
+    reports,
 };
 
 /// Where the browser bundle is served from, under `/docs`.
@@ -144,6 +148,9 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         login::second_step,
         login::captcha,
         login::logout,
+        oidc::link_preview,
+        oidc::start,
+        oidc::callback,
         account::change_password,
         account::totp_start,
         account::totp_confirm,
@@ -169,6 +176,8 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         accounts::admin_users::enable_user,
         accounts::admin_users::reset_password,
         accounts::admin_users::reset_totp,
+        accounts::admin_users::create_user_link,
+        accounts::admin_users::cancel_user_link,
         accounts::admin_tokens::list_tokens,
         accounts::admin_tokens::create_token,
         accounts::admin_tokens::get_token,
@@ -182,9 +191,16 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
     components(schemas(
         AuthStateOut,
         AuthWarningOut,
+        ProviderLoginOut,
         LoginOut,
         LoginRefusedOut,
+        LinkPreviewBody,
+        LinkPreviewOut,
+        OidcStartBody,
+        OidcStartOut,
         MeOut,
+        UserLinkOut,
+        LoginMethod,
         RecoveryCodesOut,
         SessionListOut,
         SessionOut,
@@ -244,6 +260,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         CiRunFailuresOut,
         IssueLinkIn,
         AccessLevel,
+        CreateUserBody,
         UserOut,
         UserListOut,
         ApiTokenSecretOut,

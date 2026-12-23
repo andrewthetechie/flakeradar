@@ -211,6 +211,14 @@ pub enum SettingsError {
         /// What to use instead.
         replacement: &'static str,
     },
+    /// An identity-provider setting is unusable. It never carries a secret.
+    #[error("{variable}: {detail}")]
+    OidcConfig {
+        /// The variable that needs attention.
+        variable: String,
+        /// What is wrong, without any secret value.
+        detail: String,
+    },
     /// The `.env` file exists but cannot be read.
     #[error("reading {path}: {source}")]
     EnvFile {
@@ -513,6 +521,207 @@ impl Raw<'_> {
     }
 }
 
+/// Whether a provider URL is HTTPS or plain HTTP on a loopback host.
+fn provider_url_is_secure(url: &Url) -> bool {
+    if !url.has_host() || url.username() != "" || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host().is_some_and(|host| match host {
+            url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(address) => address.is_loopback(),
+            url::Host::Ipv6(address) => address.is_loopback(),
+        }),
+        _ => false,
+    }
+}
+
+/// Parses and checks the provider issuer URL.
+fn valid_provider_issuer(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let url = Url::parse(trimmed).ok()?;
+    if !provider_url_is_secure(&url)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || trimmed.contains(['\r', '\n', '\t'])
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// A claim name: non-empty, at most 128 characters, no control characters.
+fn valid_claim_name(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()
+        && trimmed.chars().count() <= 128
+        && !trimmed.chars().any(char::is_control))
+    .then(|| trimmed.to_owned())
+}
+
+/// A client id: non-empty with no control characters.
+fn valid_client_id(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && !trimmed.chars().any(char::is_control)).then(|| trimmed.to_owned())
+}
+
+/// Reads the `OIDC_*` variables and validates all-or-nothing configuration.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one parser reads and validates all eight provider variables in order"
+)]
+fn read_oidc(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsError> {
+    let non_empty = |field: &str| raw.text(field).filter(|value| !value.trim().is_empty());
+    let issuer_raw = non_empty("OIDC_ISSUER");
+    let client_id_raw = non_empty("OIDC_CLIENT_ID");
+    let secret_raw = raw
+        .raw("OIDC_CLIENT_SECRET")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
+    let secret_file = non_empty("OIDC_CLIENT_SECRET_FILE");
+    let button_raw = non_empty("OIDC_BUTTON_LABEL");
+    let scopes_raw = non_empty("OIDC_SCOPES");
+    let username_raw = non_empty("OIDC_USERNAME_CLAIM");
+    let groups_raw = non_empty("OIDC_GROUPS_CLAIM");
+    let max_age_raw = non_empty("OIDC_LOGIN_MAX_AGE_HOURS");
+    let any = issuer_raw.is_some()
+        || client_id_raw.is_some()
+        || secret_raw.is_some()
+        || secret_file.is_some()
+        || button_raw.is_some()
+        || scopes_raw.is_some()
+        || username_raw.is_some()
+        || groups_raw.is_some()
+        || max_age_raw.is_some();
+    if !any {
+        return Ok(());
+    }
+    let missing = |variable: &str| SettingsError::OidcConfig {
+        variable: variable.to_owned(),
+        detail: "is required when the identity provider is configured".to_owned(),
+    };
+    let Some(issuer_raw) = issuer_raw else {
+        return Err(missing("FLAKERADAR_OIDC_ISSUER"));
+    };
+    let Some(client_id_raw) = client_id_raw else {
+        return Err(missing("FLAKERADAR_OIDC_CLIENT_ID"));
+    };
+    if secret_raw.is_some() && secret_file.is_some() {
+        return Err(SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_CLIENT_SECRET_FILE".to_owned(),
+            detail:
+                "set FLAKERADAR_OIDC_CLIENT_SECRET or FLAKERADAR_OIDC_CLIENT_SECRET_FILE, not both"
+                    .to_owned(),
+        });
+    }
+    let secret = match (secret_raw, secret_file) {
+        (Some(value), None) => Secret::new(value),
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(path.trim()).map_err(|error| {
+                SettingsError::OidcConfig {
+                    variable: "FLAKERADAR_OIDC_CLIENT_SECRET_FILE".to_owned(),
+                    detail: format!("could not be read: {error}"),
+                }
+            })?;
+            let secret = text.trim_end_matches(['\r', '\n']).to_owned();
+            if secret.trim().is_empty() {
+                return Err(SettingsError::OidcConfig {
+                    variable: "FLAKERADAR_OIDC_CLIENT_SECRET_FILE".to_owned(),
+                    detail: "holds no client secret".to_owned(),
+                });
+            }
+            Secret::new(secret)
+        }
+        _ => return Err(missing("FLAKERADAR_OIDC_CLIENT_SECRET")),
+    };
+    let Some(issuer) = valid_provider_issuer(&issuer_raw) else {
+        return Err(SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_ISSUER".to_owned(),
+            detail: "must be an https URL, or http on localhost, with no query or fragment"
+                .to_owned(),
+        });
+    };
+    let Some(client_id) = valid_client_id(&client_id_raw) else {
+        return Err(SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_CLIENT_ID".to_owned(),
+            detail: "must be a non-empty client id".to_owned(),
+        });
+    };
+    let button_label = button_raw.map_or_else(
+        || "Sign in with your organization".to_owned(),
+        |value| value.trim().to_owned(),
+    );
+    if button_label.chars().any(char::is_control) {
+        return Err(SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_BUTTON_LABEL".to_owned(),
+            detail: "must not hold control characters".to_owned(),
+        });
+    }
+    let mut scopes = Vec::new();
+    if let Some(raw_scopes) = scopes_raw {
+        for scope in raw_scopes.split_whitespace() {
+            if scope.chars().any(char::is_control) {
+                return Err(SettingsError::OidcConfig {
+                    variable: "FLAKERADAR_OIDC_SCOPES".to_owned(),
+                    detail: "must hold scope names with no control characters".to_owned(),
+                });
+            }
+            if scope != "openid" && !scopes.iter().any(|existing| existing == scope) {
+                scopes.push(scope.to_owned());
+            }
+        }
+    }
+    let username_claim = match username_raw {
+        Some(value) => valid_claim_name(&value).ok_or_else(|| SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_USERNAME_CLAIM".to_owned(),
+            detail: "must be a non-empty claim name with no control characters".to_owned(),
+        })?,
+        None => "preferred_username".to_owned(),
+    };
+    let groups_claim = match groups_raw {
+        Some(value) => valid_claim_name(&value).ok_or_else(|| SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_GROUPS_CLAIM".to_owned(),
+            detail: "must be a non-empty claim name with no control characters".to_owned(),
+        })?,
+        None => "groups".to_owned(),
+    };
+    let login_max_age_hours = match max_age_raw {
+        Some(value) => {
+            let text = value.trim();
+            text.parse::<i64>()
+                .map_err(|_error| SettingsError::OidcConfig {
+                    variable: "FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS".to_owned(),
+                    detail: "must be a whole number of hours from 1 to 168".to_owned(),
+                })?
+        }
+        None => 24,
+    };
+    if !(1..=168).contains(&login_max_age_hours) {
+        return Err(SettingsError::OidcConfig {
+            variable: "FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS".to_owned(),
+            detail: "must be from 1 to 168 hours".to_owned(),
+        });
+    }
+    if settings.public_url.issuer().is_none() {
+        return Err(SettingsError::OidcConfig {
+            variable: "FLAKERADAR_PUBLIC_URL".to_owned(),
+            detail: "must be an https origin, or http on localhost, for provider login".to_owned(),
+        });
+    }
+    settings.oidc = Some(OidcSettings {
+        issuer,
+        client_id,
+        client_secret: secret,
+        button_label,
+        scopes,
+        username_claim,
+        groups_claim,
+        login_max_age_hours,
+    });
+    Ok(())
+}
+
 /// Old setting names and what each became.
 ///
 /// Every name stops start-up so a filing gate or token cannot silently stop
@@ -592,6 +801,42 @@ fn read_filing(settings: &mut Settings, raw: &Raw<'_>) -> Result<(), SettingsErr
     Ok(())
 }
 
+/// The configured identity provider, absent when the provider is off.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OidcSettings {
+    /// The provider issuer URL, exact as configured.
+    pub issuer: String,
+    /// The OAuth client id.
+    pub client_id: String,
+    /// The OAuth client secret.
+    pub client_secret: Secret,
+    /// The label of the login button.
+    pub button_label: String,
+    /// Extra scopes beyond `openid`.
+    pub scopes: Vec<String>,
+    /// The claim that carries the username.
+    pub username_claim: String,
+    /// The claim that carries the groups list.
+    pub groups_claim: String,
+    /// The time between provider logins, in hours.
+    pub login_max_age_hours: i64,
+}
+
+impl fmt::Debug for OidcSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcSettings")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"Secret(..)")
+            .field("button_label", &self.button_label)
+            .field("scopes", &self.scopes)
+            .field("username_claim", &self.username_claim)
+            .field("groups_claim", &self.groups_claim)
+            .field("login_max_age_hours", &self.login_max_age_hours)
+            .finish()
+    }
+}
+
 /// Everything the server is configured with.
 ///
 /// Each field is one `FLAKERADAR_*` variable, named after it in upper case. The
@@ -637,6 +882,8 @@ pub struct Settings {
     pub sync_budget_seconds: f64,
     /// The public base URL of this instance, used for deep links. Empty means none.
     pub public_url: PublicUrl,
+    /// The configured identity provider, or `None` when provider login is off.
+    pub oidc: Option<OidcSettings>,
     /// Comma-separated IP addresses or CIDRs whose forwarded client IP headers
     /// are trusted. Empty means no proxy is trusted.
     pub trusted_proxies: String,
@@ -732,6 +979,7 @@ impl Default for Settings {
             reopen_days: defaults::REOPEN_DAYS,
             sync_budget_seconds: defaults::SYNC_BUDGET_SECONDS,
             public_url: PublicUrl::default(),
+            oidc: None,
             trusted_proxies: String::new(),
             trusted_proxy_ranges: Vec::new(),
             oauth_client_metadata: true,
@@ -762,6 +1010,22 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether an identity provider is configured.
+    #[must_use]
+    pub fn provider_configured(&self) -> bool {
+        self.oidc.is_some()
+    }
+
+    /// The longest time between provider logins; 24 hours when the provider is off.
+    #[must_use]
+    pub fn provider_login_max_age(&self) -> chrono::Duration {
+        let hours = self
+            .oidc
+            .as_ref()
+            .map_or(24, |oidc| oidc.login_max_age_hours);
+        chrono::Duration::hours(hours)
+    }
+
     /// The read layer's view of these settings, on `clock`.
     ///
     /// The caller brings the clock: one process reads every instant through
@@ -833,6 +1097,7 @@ impl Settings {
             &mut settings.public_url,
             raw.text("PUBLIC_URL").map(|text| PublicUrl::parse(&text)),
         );
+        read_oidc(&mut settings, &raw)?;
         settings.totp_keys = TotpKeys::from_map(values)?;
         set_if_some(&mut settings.trusted_proxies, raw.text("TRUSTED_PROXIES"));
         set_if_some(

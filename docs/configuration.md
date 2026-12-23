@@ -18,10 +18,18 @@ The table gives each name without the `FLAKERADAR_` prefix.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. The server reads it as a URL, so the scheme and host are case-insensitive and it drops a default port. A set value that is not an `http://` or `https://` URL, such as `flake.example.com`, stops start-up. Session cookies are `Secure` on an `https` origin and use the `__Host-` name. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. Behind an HTTPS proxy, an unset value leaves cookies without `Secure`, turns off the captcha and makes MCP sign-in answer `404`. Start-up logs a warning when the server listens beyond loopback without an `https` origin. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
+| `PUBLIC_URL` | empty | The public origin of this instance, for example `https://flakeradar.example.com`. The server reads it as a URL, so the scheme and host are case-insensitive and it drops a default port. A set value that is not an `http://` or `https://` URL, such as `flake.example.com`, stops start-up. Session cookies are `Secure` on an `https` origin and use the `__Host-` name. Notification and comment links use it. MCP sign-in uses it as the OAuth issuer, so it needs an `https://` URL, or an `http://` URL on `localhost`, `127.0.0.1` or `[::1]`. Identity provider login also needs an `https://` origin, or `http://` on `localhost`, `127.0.0.1` or `[::1]`, with no path. Behind an HTTPS proxy, an unset value leaves cookies without `Secure`, turns off the captcha and makes MCP sign-in answer `404`. Start-up logs a warning when the server listens beyond loopback without an `https` origin. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
 | `TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDR ranges of proxies in front of FlakeRadar. The server reads `X-Forwarded-For` only from a peer in this list. The client address feeds the Audit log `ip` field and the login rate limits. For Docker Compose with the proxy on the host, use the Compose bridge gateway: `172.18.0.1` on a host with only the default Docker network. A missing or wrong value makes every client share one login limit and one Audit log `ip`. The server logs a warning once for each of the first 8 peers that send `X-Forwarded-For` from outside the list. The warning says to add a peer only if it is your own proxy. See [HTTPS, proxies, and MCP](access-reference.md#https-proxies-and-mcp). |
 | `ENCRYPTION_KEY` / `ENCRYPTION_KEY_FILE` | empty | The key that encrypts stored secrets: the authenticator secrets and Tracker credentials. It is 32 bytes in base64, from `openssl rand -base64 32`, or a file that holds that key. Without one, Users are not offered two-factor authentication and no Tracker credential can be saved. Setting both the variable and its `_FILE` form stops start-up. |
 | `ENCRYPTION_KEY_PREVIOUS` / `ENCRYPTION_KEY_PREVIOUS_FILE` | empty | The old encryption key during a key change. At start-up, FlakeRadar decrypts each stored secret with this key when the current key did not seal it. It encrypts that secret again under the current key. Setting both the variable and its `_FILE` form stops start-up. See [Two-factor authentication](access-reference.md#two-factor-authentication). |
+| `OIDC_ISSUER` | empty (disabled) | The OIDC provider issuer URL, for example `https://id.example.com/realms/main`. Must be `https://`, or `http://` on localhost, with no query or fragment; a path is allowed. Required when any `OIDC_*` variable is set. Partial configuration stops start-up naming the missing variable. |
+| `OIDC_CLIENT_ID` | empty | The confidential OIDC client id. |
+| `OIDC_CLIENT_SECRET` / `OIDC_CLIENT_SECRET_FILE` | empty | The OIDC client secret, either as the variable or in a file that holds it. Setting both stops start-up. The file form trims line breaks at the end. Never logged. |
+| `OIDC_BUTTON_LABEL` | `Sign in with your organization` | The provider button label on `/login`. |
+| `OIDC_SCOPES` | empty | Extra space-separated scopes beyond `openid`. Example: `profile email`. |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | The ID-token claim that carries the username. 1 to 128 characters, with no control characters. |
+| `OIDC_GROUPS_CLAIM` | `groups` | The ID-token claim that carries the groups list. 1 to 128 characters, with no control characters. |
+| `OIDC_LOGIN_MAX_AGE_HOURS` | `24` | Hours between provider logins, a whole number from `1` to `168`. Federated sessions and MCP access stop after this age. |
 | `OAUTH_CLIENT_METADATA` | `true` | Allow an MCP client to identify itself with a Client ID Metadata Document at its `https://` `client_id`. `false` disables the outbound document fetch, and such clients must register dynamically. |
 | `AUDIT_RETENTION_DAYS` | `90` | How many days FlakeRadar keeps Audit log entries and daily read counts. The minimum is `1`. The retention prune deletes older rows. |
 | `DATABASE_URL` | `postgresql://flakeradar:flakeradar@localhost:5432/flakeradar` | PostgreSQL only, spelled `postgresql://` or `postgres://`. The URL takes the libpq query parameters, such as `?sslmode=`. Docker Compose builds this URL itself. |
@@ -53,6 +61,16 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `PRUNE_BATCH` | `5000` | How many rows one retention round deletes from each table. |
 | `PRUNE_TIME_BUDGET_SECONDS` | `60` | The time limit of one retention run. The next run continues from where the last run stopped. |
 | `CORS_ORIGINS` | `http://localhost:5173` | The origin of the frontend dev server. |
+
+## Identity provider login
+
+Leave every `OIDC_*` variable empty to keep password login only. When you set any
+`FLAKERADAR_OIDC_*` variable, start-up requires `OIDC_ISSUER`,
+`OIDC_CLIENT_ID`, and one of `OIDC_CLIENT_SECRET` or `OIDC_CLIENT_SECRET_FILE`.
+It also requires a `FLAKERADAR_PUBLIC_URL` that is an `https://` origin or
+`http://` on localhost. An incomplete or invalid value stops start-up and names
+the variable. The message never includes the client secret. See
+[Identity provider login](access.md#identity-provider-login).
 
 ## Encryption key
 
@@ -109,10 +127,11 @@ A server hashes at most 4 passwords at once and holds a short queue. When the
 queue is full it answers `503` with `Retry-After`. Captcha challenges have the
 same bound.
 
-The other limits are held in memory in each process and start empty after a
-restart. Behind a reverse proxy, set `FLAKERADAR_TRUSTED_PROXIES` to the proxy
-peer, or all users share one address limit. One client can then make every
-sign-in answer `429` or ask for a captcha.
+FlakeRadar holds the other limits in memory in each process and starts empty after a
+restart. Link preview, provider login start, and provider login callback each
+have a separate one-address limit. Behind a reverse proxy, set
+`FLAKERADAR_TRUSTED_PROXIES` to the proxy peer, or all users share one address
+limit. One client can then make every sign-in answer `429` or ask for a captcha.
 
 ## Logs
 

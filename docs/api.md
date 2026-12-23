@@ -11,11 +11,11 @@ Every protected request needs a credential. [Who may do what](access.md#who-may-
 lists the open routes and each action by Caller kind. [Users, tokens and Scopes reference](access-reference.md)
 defines the Callers, Access levels, Scopes, and response rules.
 
-- A **User** signs in with a password and receives the session cookie
+- A **User** signs in with a password or through the configured identity provider. The answer sets the session cookie
   `flakeradar_session`, or `__Host-flakeradar_session` when
   `FLAKERADAR_PUBLIC_URL` is an `https` origin. The dashboard UI, `/account`,
   and the admin endpoints need a User session. MCP clients sign in as Users
-  through [OAuth](mcp.md).
+  through [OAuth](mcp.md). See [Identity provider login](access.md#identity-provider-login).
 - Send an **API token** in the `X-API-Key` header, or in `Authorization:
   Bearer`. The Auth column states the minimum Access level. `read` needs a
   Scope that contains the Repo. `write` needs `write` access and a Scope that
@@ -42,20 +42,25 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/auth/state` | open | The signed-in User, setup state, 2FA and captcha availability, and admin warnings |
+| `GET /api/auth/state` | open | The signed-in User, setup state, 2FA and captcha availability, the provider button when configured, and admin warnings |
 | `POST /api/auth/login` | open | Sign in with a username and password. Answers `totp_required` when the User has 2FA |
 | `POST /api/auth/login/totp` | open | Exchange a login ticket and an authenticator code or recovery code for a session |
+| `POST /api/auth/link` | open | Name the User of a single-use link without using it. The body is `{"token": str}`. Answers `404` when the link is unknown, used, or expired, and `429` over the limit |
+| `POST /api/auth/oidc/start` | open | Start a provider login. The body is `{"next"?: str, "link"?: str}`. Answers `{authorize_url}` and sets the browser-binding cookie. Answers `404` when provider login is off or the link is unusable, `502` or `503` when the provider fails, and `429` over the limit |
+| `GET /api/auth/oidc/callback` | open | Complete a provider login and set the session cookie. Refusals redirect to `/login?provider_error=<code>`. Answers `429` over the limit |
 | `GET /api/auth/captcha` | open | An ALTCHA challenge after repeated failures on HTTPS |
 | `POST /api/auth/logout` | User session | End the current session |
-| `POST /api/account/password` | User session | Change the User's password and end other sessions |
-| `POST /api/account/totp/start`, `/confirm`, `/disable` | User session | Start, confirm, or turn off 2FA for the User |
+| `POST /api/account/password` | User session | Change the User's password and end other sessions. A federated User answers `409` |
+| `POST /api/account/totp/start`, `/confirm`, `/disable` | User session | Start, confirm, or turn off 2FA for the User. A federated User answers `409` |
 | `GET /api/account/sessions`, `DELETE /api/account/sessions/{id}` | User session | List or end the User's sessions |
 | `GET /api/account/activity` | User session | The User's sign-ins, sign-outs, and MCP events |
 | `GET /api/account/mcp-clients`, `DELETE /api/account/mcp-clients/{id}` | User session | List or disconnect the User's MCP clients |
-| `GET /api/admin/users`, `POST /api/admin/users` | admin User session | List or create Users |
+| `GET /api/admin/users`, `POST /api/admin/users` | admin User session | List or create Users. A create without `password` makes a federated User waiting for a link |
 | `GET`, `PATCH`, `DELETE /api/admin/users/{id}` | admin User session | Read, update, or delete a User |
 | `POST /api/admin/users/{id}/disable`, `/enable` | admin User session | Disable or enable a User |
-| `POST /api/admin/users/{id}/password`, `/totp/reset` | admin User session | Set a User's password or reset their 2FA |
+| `POST /api/admin/users/{id}/link` | admin User session | Create or replace the User's single-use sign-in link and answer `{url, expires_at}`. Answers `409` when provider login is not configured |
+| `DELETE /api/admin/users/{id}/link` | admin User session | Cancel the User's unused sign-in link. Answers `204`, or `404` when no link is active |
+| `POST /api/admin/users/{id}/password`, `/totp/reset` | admin User session | Set a User's password or reset their 2FA. Setting a password on a federated User converts it to a local User. A 2FA reset for a federated User answers `409` |
 | `GET /api/admin/tokens`, `POST /api/admin/tokens` | admin User session | List or create API tokens |
 | `GET`, `PATCH /api/admin/tokens/{id}` | admin User session | Read or update an API token |
 | `POST /api/admin/tokens/{id}/rotate`, `/revoke` | admin User session | Add a new token secret or revoke the token |
@@ -227,7 +232,7 @@ delete tool. Deleting data is an admin task.
 | `GET /.well-known/oauth-protected-resource` | open | Protected Resource Metadata for `/mcp/`. The `/mcp` suffix form also answers. |
 | `GET /.well-known/oauth-authorization-server` | open | Authorization Server Metadata for the issuer. |
 | `POST /oauth/register` | open | Dynamic Client Registration for a public client. The body is JSON (`Content-Type: application/json`). Rate limited. |
-| `POST /oauth/token` | open | Exchange an authorization code with PKCE, or rotate a refresh token. Form encoded. |
+| `POST /oauth/token` | open | Exchange an authorization code with PKCE, or rotate a refresh token. Form encoded. A refresh for a federated User after the provider-login age answers `400` with `invalid_grant`. The connection works again after that User signs in through the provider |
 | `POST /oauth/revoke` | open | Revoke an OAuth access or refresh token. Form encoded. |
 | `GET /api/oauth/authorize` | User session | Read one authorization request for the approval page. The page shows its `400` detail and never redirects. |
 | `POST /api/oauth/authorize` | User session | Approve or deny the request. The answer carries `{redirect_to}`. |

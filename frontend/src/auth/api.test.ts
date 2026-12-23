@@ -10,6 +10,8 @@ import {
   login,
   loginTotp,
   postAuthorizeDecision,
+  previewLink,
+  startProviderLogin,
   setUnauthorizedHandler,
 } from "./api";
 
@@ -184,6 +186,68 @@ describe("loginTotp", () => {
       recovery_code: "aaaa-bbbb",
     });
     await expect(loginTotp("t1", { code: "1" })).resolves.toEqual({ kind: "ok", user: { id: 1 } });
+  });
+});
+
+describe("provider login and links", () => {
+  it("previewLink posts the secret only in the body and reads each answer", async () => {
+    const calls = stubFetch((url) => {
+      if (url === "/api/auth/link") return jsonResponse(200, { username: "carol" });
+      return jsonResponse(404, {});
+    });
+    await expect(previewLink("secret-1")).resolves.toEqual({ kind: "ok", username: "carol" });
+    expect(calls[0].url).toBe("/api/auth/link");
+    expect(calls[0].url).not.toContain("secret-1");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ token: "secret-1" });
+    stubFetch(() => jsonResponse(404, { detail: "This link is not valid or has expired" }));
+    await expect(previewLink("secret-1")).resolves.toMatchObject({
+      kind: "invalid",
+      detail: "This link is not valid or has expired",
+    });
+    stubFetch(() => new Response("not json", { status: 404 }));
+    await expect(previewLink("secret-1")).resolves.toEqual({
+      kind: "invalid",
+      detail: "/api/auth/link -> 404",
+    });
+    stubFetch(() => jsonResponse(429, {}, { "Retry-After": "7" }));
+    await expect(previewLink("secret-1")).resolves.toEqual({
+      kind: "rate_limited",
+      retryAfterSeconds: 7,
+    });
+  });
+
+  it("startProviderLogin sends the link only when one is given and reads each answer", async () => {
+    const calls = stubFetch(() =>
+      jsonResponse(200, { authorize_url: "https://idp.example/authorize" }),
+    );
+    await expect(startProviderLogin("/account", "secret-1")).resolves.toEqual({
+      kind: "ok",
+      authorizeUrl: "https://idp.example/authorize",
+    });
+    expect(calls[0].url).toBe("/api/auth/oidc/start");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      next: "/account",
+      link: "secret-1",
+    });
+    await startProviderLogin("/account");
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual({ next: "/account" });
+    stubFetch(() => jsonResponse(503, { detail: "The identity provider could not be reached" }));
+    await expect(startProviderLogin("/")).resolves.toEqual({
+      kind: "failed",
+      status: 503,
+      detail: "The identity provider could not be reached",
+    });
+    stubFetch(() => new Response("not json", { status: 502 }));
+    await expect(startProviderLogin("/")).resolves.toEqual({
+      kind: "failed",
+      status: 502,
+      detail: "/api/auth/oidc/start -> 502",
+    });
+    stubFetch(() => jsonResponse(429, {}, { "Retry-After": "3" }));
+    await expect(startProviderLogin("/")).resolves.toEqual({
+      kind: "rate_limited",
+      retryAfterSeconds: 3,
+    });
   });
 });
 

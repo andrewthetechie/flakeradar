@@ -408,6 +408,17 @@
             "description": "Whether this instance can ask for a captcha.",
             "type": "boolean"
           },
+          "provider": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderLoginOut",
+                "description": "The provider login button, or null when provider login is off."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "setup_required": {
             "description": "No User exists yet.",
             "type": "boolean"
@@ -821,6 +832,43 @@
           "broken",
           "quarantined",
           "new"
+        ],
+        "type": "object"
+      },
+      "CreateUserBody": {
+        "additionalProperties": false,
+        "description": "The create User request body.",
+        "properties": {
+          "access_level": {
+            "$ref": "#/components/schemas/AccessLevel",
+            "description": "The Access level."
+          },
+          "all_repos": {
+            "description": "Whether the Scope covers every Repo.",
+            "type": "boolean"
+          },
+          "password": {
+            "description": "The initial password; absent or null creates a federated User.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repos": {
+            "description": "The Repo names in a limited Scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "username": {
+            "description": "The username.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "access_level"
         ],
         "type": "object"
       },
@@ -1666,6 +1714,33 @@
         ],
         "type": "object"
       },
+      "LinkPreviewBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/auth/link`.",
+        "properties": {
+          "token": {
+            "description": "The single-use link secret.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "LinkPreviewOut": {
+        "description": "The User a live link names.",
+        "properties": {
+          "username": {
+            "description": "The User's username.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username"
+        ],
+        "type": "object"
+      },
       "LocSegment": {
         "description": "One segment of a validation error's location.",
         "oneOf": [
@@ -1707,6 +1782,14 @@
           "path"
         ],
         "type": "object"
+      },
+      "LoginMethod": {
+        "description": "How a User signs in to FlakeRadar.",
+        "enum": [
+          "local",
+          "federated"
+        ],
+        "type": "string"
       },
       "LoginOut": {
         "description": "What a sign-in step answers.",
@@ -1849,6 +1932,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "login_method": {
+            "$ref": "#/components/schemas/LoginMethod",
+            "description": "How the User signs in."
+          },
           "must_change_password": {
             "description": "Whether the User must choose a new password before anything else.",
             "type": "boolean"
@@ -1876,7 +1963,42 @@
           "all_repos",
           "repos",
           "must_change_password",
-          "totp_enabled"
+          "totp_enabled",
+          "login_method"
+        ],
+        "type": "object"
+      },
+      "OidcStartBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /api/auth/oidc/start`.",
+        "properties": {
+          "link": {
+            "description": "The single-use link secret, when signing in through a link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next": {
+            "description": "The same-install page to return to after login.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OidcStartOut": {
+        "description": "Where the browser goes to start the provider login.",
+        "properties": {
+          "authorize_url": {
+            "description": "The provider authorization URL.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorize_url"
         ],
         "type": "object"
       },
@@ -1983,6 +2105,19 @@
         "required": [
           "name",
           "root"
+        ],
+        "type": "object"
+      },
+      "ProviderLoginOut": {
+        "description": "The provider login button, when an identity provider is configured.",
+        "properties": {
+          "button_label": {
+            "description": "The label of the provider login button.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "button_label"
         ],
         "type": "object"
       },
@@ -3300,6 +3435,25 @@
         ],
         "type": "string"
       },
+      "UserLinkOut": {
+        "description": "A single-use link an admin created for a User.\n\nThe URL holds the link secret, so `Debug` redacts it.",
+        "properties": {
+          "expires_at": {
+            "description": "When the link expires.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "url": {
+            "description": "The login URL that carries the link secret.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "UserListOut": {
         "description": "A page of Users.",
         "properties": {
@@ -3363,9 +3517,39 @@
               "null"
             ]
           },
+          "last_provider_login_at": {
+            "description": "When the User last signed in through the provider, if ever.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link_expires_at": {
+            "description": "When the User's live single-use link expires, if one exists.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "login_method": {
+            "$ref": "#/components/schemas/LoginMethod",
+            "description": "How the User signs in."
+          },
           "must_change_password": {
             "description": "Whether the User must choose a new password before other routes answer.",
             "type": "boolean"
+          },
+          "provider_groups": {
+            "description": "The provider groups from the last login, or `None` when unknown.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "repos": {
             "description": "The Repo names in the User's Scope.",
@@ -3397,7 +3581,8 @@
           "totp_enabled",
           "second_factor_blocked",
           "created_at",
-          "created_by_name"
+          "created_by_name",
+          "login_method"
         ],
         "type": "object"
       },
@@ -4562,8 +4747,18 @@
         ]
       },
       "post": {
-        "description": "A `repos` list without `all_repos` narrows the Scope. A non-empty `repos`\nlist with `all_repos` true, or for an admin User, answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
+        "description": "A missing or null `password` creates a federated User waiting for its first\nlink. A `repos` list without `all_repos` narrows the Scope. A non-empty\n`repos` list with `all_repos` true, or for an admin User, answers 422.\n\n# Errors\n\nAnswers the admin session, validation or database refusal.",
         "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "201": {
             "content": {
@@ -4793,6 +4988,83 @@
         ]
       }
     },
+    "/api/admin/users/{id}/link": {
+      "delete": {
+        "description": "# Errors\n\nAnswers 404 when the User has no active link, or the admin session,\nvalidation or database refusal.",
+        "operationId": "cancel_user_link",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Link cancelled"
+          },
+          "404": {
+            "description": "No active link"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Cancels a User's unused single-use login link.",
+        "tags": [
+          "admin"
+        ]
+      },
+      "post": {
+        "description": "The answer carries the link URL once; the link secret is never logged.\n\n# Errors\n\nAnswers 409 when provider login is not configured, or the admin session,\nvalidation or database refusal.",
+        "operationId": "create_user_link",
+        "parameters": [
+          {
+            "description": "The User's id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLinkOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found"
+          },
+          "409": {
+            "description": "Provider login is not configured"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Creates or replaces a User's single-use login link.",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/api/admin/users/{id}/password": {
       "post": {
         "description": "# Errors\n\nAnswers the admin session, validation or database refusal.",
@@ -4888,6 +5160,46 @@
         ]
       }
     },
+    "/api/auth/link": {
+      "post": {
+        "description": "# Errors\n\nAnswers a foreign Origin, a database failure, or a uniform 404 for an\nunknown, used or expired link.",
+        "operationId": "link_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkPreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkPreviewOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The link is unknown, used or expired"
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "summary": "Answers the username a live single-use link names without consuming it.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/auth/login": {
       "post": {
         "description": "# Errors\n\nAnswers a foreign Origin, an over-long password or a database failure.",
@@ -4973,6 +5285,111 @@
           {}
         ],
         "summary": "Ends the session the cookie names.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/oidc/callback": {
+      "get": {
+        "description": "# Errors\n\nAnswers a database failure; provider and account refusals redirect to the\nlogin page with a `provider_error` code.",
+        "operationId": "callback",
+        "parameters": [
+          {
+            "description": "The authorization code",
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The one-time state",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The issuer parameter when the provider sends it",
+            "in": "query",
+            "name": "iss",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The provider's error code when it refuses the login",
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Redirects to the return page or /login?provider_error=<code>"
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "summary": "Completes a provider login and starts a FlakeRadar session on success.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/oidc/start": {
+      "post": {
+        "description": "The returned URL holds only state, nonce and the PKCE challenge; a link\nsecret stays in the request body and is stored only as a link id.\n\n# Errors\n\nAnswers a foreign Origin, a bad link, a provider failure or a database\nfailure.",
+        "operationId": "start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OidcStartBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcStartOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Provider login is off or the link is unusable"
+          },
+          "429": {
+            "description": "Too many attempts"
+          },
+          "502": {
+            "description": "The identity provider answered unusably"
+          },
+          "503": {
+            "description": "The identity provider could not be reached"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "summary": "Starts a provider login and returns the authorization URL.",
         "tags": [
           "auth"
         ]

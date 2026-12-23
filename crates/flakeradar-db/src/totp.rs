@@ -16,6 +16,7 @@ use sea_orm::{
 use crate::audit::{self, AuditRecord};
 use crate::auth::hash_secret;
 use crate::error::DbError;
+use crate::link;
 use crate::oauth;
 use crate::sql::{get, one, rows};
 
@@ -242,6 +243,15 @@ pub async fn confirm(
         ],
     )
     .await?;
+    let _ = link::cancel_unused(
+        &transaction,
+        sealed.user_id,
+        actor,
+        ip,
+        now,
+        Some("totp.enable"),
+    )
+    .await?;
     record(
         &transaction,
         "totp.enable",
@@ -455,6 +465,8 @@ pub async fn disable(
     let transaction = db.begin().await?;
     crate::login::lock_user(&transaction, user_id).await?;
     remove(&transaction, user_id).await?;
+    let _ =
+        link::cancel_unused(&transaction, user_id, actor, ip, now, Some("totp.disable")).await?;
     record(&transaction, "totp.disable", user_id, actor, ip, now, None).await?;
     transaction.commit().await?;
     Ok(())
@@ -491,6 +503,7 @@ pub async fn reset(
         vec![Value::from(user_id)],
     )
     .await?;
+    let _ = link::cancel_unused(&transaction, user_id, actor, ip, now, Some("totp.reset")).await?;
     record(
         &transaction,
         "totp.disable",

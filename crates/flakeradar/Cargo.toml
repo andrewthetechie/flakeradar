@@ -28,6 +28,7 @@ hickory-resolver = { workspace = true, features = ["system-config", "tokio"] }
 ipnet = { workspace = true, features = ["std"] }
 memchr = { workspace = true, features = ["std"] }
 mime_guess.workspace = true
+openidconnect.workspace = true
 qrcodegen.workspace = true
 rand = { workspace = true, features = ["sys_rng", "unbiased"] }
 reqwest = { workspace = true, features = ["json", "rustls"] }

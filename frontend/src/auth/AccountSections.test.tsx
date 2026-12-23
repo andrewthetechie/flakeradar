@@ -3,6 +3,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AccountPage } from "./AccountPage";
 import { ActivitySection } from "./ActivitySection";
 import { SessionsSection } from "./SessionsSection";
 import { TotpSection } from "./TotpSection";
@@ -17,6 +18,7 @@ function authInfo(overrides: Partial<AuthInfo> = {}): AuthInfo {
     me: aMe(),
     totpAvailable: true,
     captchaAvailable: true,
+    provider: null,
     warnings: [],
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),
@@ -221,6 +223,39 @@ describe("SessionsSection", () => {
         "No such session.",
       ),
     );
+  });
+});
+
+describe("AccountPage", () => {
+  const ownReads: Array<[string, () => Response]> = [
+    ["/api/account/sessions", () => jsonResponse(200, { items: [] })],
+    ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
+    ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
+  ];
+
+  it("shows the password and 2FA sections for a Local User", async () => {
+    stubAuthFetch([...ownReads]);
+    render(
+      <AuthContext.Provider value={authInfo()}>
+        <AccountPage />
+      </AuthContext.Provider>,
+    );
+    expect(await screen.findByRole("heading", { name: "Password" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Two-factor authentication" })).toBeInTheDocument();
+  });
+
+  it("hides the password, 2FA and recovery-code sections for a Federated User", async () => {
+    stubAuthFetch([...ownReads]);
+    render(
+      <AuthContext.Provider value={authInfo({ me: aMe({ login_method: "federated" }) })}>
+        <AccountPage />
+      </AuthContext.Provider>,
+    );
+    expect(await screen.findByText(/You are a Federated User/)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Password" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Two-factor authentication" })).toBeNull();
+    expect(screen.queryByLabelText("Current password")).toBeNull();
+    expect(screen.getByText("Sessions")).toBeInTheDocument();
   });
 });
 

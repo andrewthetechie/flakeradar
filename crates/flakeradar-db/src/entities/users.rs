@@ -10,8 +10,8 @@ pub struct Model {
     pub username: String,
     #[sea_orm(unique)]
     pub username_key: String,
-    #[sea_orm(column_type = "Text")]
-    pub password_hash: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub password_hash: Option<String>,
     pub must_change_password: bool,
     pub access_level: String,
     pub all_repos: bool,
@@ -19,6 +19,7 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
     pub created_by_name: String,
     pub last_login_at: Option<DateTimeWithTimeZone>,
+    pub last_provider_login_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -33,6 +34,10 @@ pub enum Relation {
     Sessions,
     #[sea_orm(has_many = "super::totp_failures::Entity")]
     TotpFailures,
+    #[sea_orm(has_one = "super::user_identities::Entity")]
+    UserIdentities,
+    #[sea_orm(has_many = "super::user_login_links::Entity")]
+    UserLoginLinks,
     #[sea_orm(has_many = "super::user_repos::Entity")]
     UserRepos,
     #[sea_orm(has_one = "super::user_totp::Entity")]
@@ -66,6 +71,18 @@ impl Related<super::sessions::Entity> for Entity {
 impl Related<super::totp_failures::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::TotpFailures.def()
+    }
+}
+
+impl Related<super::user_identities::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserIdentities.def()
+    }
+}
+
+impl Related<super::user_login_links::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserLoginLinks.def()
     }
 }
 

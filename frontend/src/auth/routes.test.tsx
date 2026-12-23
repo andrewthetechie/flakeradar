@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   isAuthPage,
   isSignedInPath,
+  linkTokenFromHash,
   loginUrlFor,
   navigate,
+  removeLinkFromFragment,
   returnTargetFrom,
   safeReturnTarget,
   useLocation,
@@ -26,6 +28,11 @@ describe("safeReturnTarget", () => {
     expect(safeReturnTarget("https://evil.example/")).toBe("/");
     expect(safeReturnTarget("//evil.example")).toBe("/");
     expect(safeReturnTarget("/\\evil.example")).toBe("/");
+    expect(safeReturnTarget("/..//evil.example")).toBe("/");
+    expect(safeReturnTarget("/.%2e//evil.example")).toBe("/");
+    expect(safeReturnTarget("/%2e%2e//evil.example")).toBe("/");
+    expect(safeReturnTarget("/a/..//evil.example/x")).toBe("/");
+    expect(safeReturnTarget(`/${"a".repeat(2048)}`)).toBe("/");
     // Control characters vanish inside the URL parser and can turn a path
     // into a protocol-relative URL; they are refused before it runs.
     expect(safeReturnTarget("/\t/evil.example")).toBe("/");
@@ -66,6 +73,44 @@ describe("path predicates", () => {
     expect(isAuthPage("/login")).toBe(true);
     expect(isAuthPage("/setup")).toBe(true);
     expect(isAuthPage("/account")).toBe(false);
+  });
+});
+
+describe("link fragment helpers", () => {
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("reads maybe-empty link secrets from fragments with or without a leading hash", () => {
+    expect(linkTokenFromHash("#link=secret")).toBe("secret");
+    expect(linkTokenFromHash("link=plain")).toBe("plain");
+    expect(linkTokenFromHash("#link=")).toBeNull();
+    expect(linkTokenFromHash("#other=1")).toBeNull();
+    expect(linkTokenFromHash("")).toBeNull();
+  });
+
+  it("removes only the link parameter and leaves other address parts alone", () => {
+    window.history.replaceState(null, "", "/login?next=%2Faccount#keep=1");
+    removeLinkFromFragment();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      "/login?next=%2Faccount#keep=1",
+    );
+
+    window.history.replaceState(null, "", "/login#link=secret&keep=1");
+    removeLinkFromFragment();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      "/login#keep=1",
+    );
+
+    window.history.replaceState(null, "", "/login?next=%2Faccount#link=secret");
+    removeLinkFromFragment();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      "/login?next=%2Faccount",
+    );
+
+    window.history.replaceState(null, "", "/login");
+    removeLinkFromFragment();
+    expect(window.location.pathname).toBe("/login");
   });
 });
 

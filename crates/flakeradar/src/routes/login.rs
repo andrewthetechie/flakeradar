@@ -17,7 +17,9 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use flakeradar_core::account::{AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut};
+use flakeradar_core::account::{
+    AuthStateOut, AuthWarningOut, LoginOut, LoginRefusedOut, MeOut, ProviderLoginOut,
+};
 use flakeradar_core::auth::{
     AccessLevel, AuditOutcome, Caller, CallerKind, PASSWORD_MAX_BYTES, Scope,
 };
@@ -182,7 +184,7 @@ pub(crate) fn user_caller(user_id: i64, username: &str) -> Caller {
 }
 
 /// The Caller of an attempt that names no User.
-fn anonymous(name: &str) -> Caller {
+pub(crate) fn anonymous(name: &str) -> Caller {
     Caller {
         kind: CallerKind::Anonymous,
         id: None,
@@ -249,7 +251,7 @@ pub(crate) async fn throttle(
 }
 
 /// The `Set-Cookie` value that stores `secret`, or clears it with `max_age` 0.
-fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
+pub(crate) fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
     let name = session_cookie_name(state.settings());
     let flag = if is_https(state.settings()) {
         "; Secure"
@@ -261,7 +263,7 @@ fn cookie(state: &AppState, secret: &str, max_age: i64) -> String {
 
 /// The signed-in answer with its session cookie.
 async fn signed_in(state: &AppState, user_id: i64, secret: &str) -> RouteResult<Response> {
-    let Some(user) = auth::get_user(state.pool(), user_id).await? else {
+    let Some(user) = auth::get_user(state.pool(), user_id, state.clock().now()).await? else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, BAD_TICKET).into());
     };
     let max_age = SESSION_TOTAL_DAYS * 24 * 60 * 60;
@@ -296,7 +298,7 @@ async fn foreign_origin(state: &AppState, client: &Client) {
 }
 
 /// Refuses a browser request made by another site.
-async fn same_site(state: &AppState, client: &Client) -> Result<(), ApiError> {
+pub(crate) async fn same_site(state: &AppState, client: &Client) -> Result<(), ApiError> {
     if client.foreign_origin {
         foreign_origin(state, client).await;
         return Err(ApiError::new(
@@ -320,7 +322,15 @@ pub(crate) async fn auth_state(
     client: Client,
 ) -> RouteResult<Json<AuthStateOut>> {
     let session = match &client.cookie {
-        Some(secret) => auth::resolve_session(state.pool(), secret, state.clock().now()).await?,
+        Some(secret) => {
+            auth::resolve_session(
+                state.pool(),
+                secret,
+                state.clock().now(),
+                state.settings().provider_login_max_age(),
+            )
+            .await?
+        }
         None => None,
     };
     let keys = &state.settings().totp_keys;
@@ -348,15 +358,28 @@ pub(crate) async fn auth_state(
                     trackers: failing,
                 });
             }
+            if state.settings().provider_configured()
+                && !auth::has_active_local_admin(state.pool()).await?
+            {
+                warnings.push(AuthWarningOut {
+                    code: "no_local_admin".to_owned(),
+                    affected: Some(0),
+                    trackers: Vec::new(),
+                });
+            }
             Some(warnings)
         }
         _ => None,
     };
+    let provider = state.settings().oidc.as_ref().map(|oidc| ProviderLoginOut {
+        button_label: oidc.button_label.clone(),
+    });
     Ok(Json(AuthStateOut {
         setup_required: login::setup_required(state.pool()).await?,
         user: session.map(|session| MeOut::from(session.user)),
         totp_available: keys.current.is_some(),
         captcha_available: is_https(state.settings()),
+        provider,
         warnings,
     }))
 }
@@ -453,7 +476,7 @@ pub(crate) async fn sign_in(
         .await?;
         return Ok(refused("Solve the captcha and try again", true));
     }
-    let stored = found.as_ref().map(|user| user.password_hash.clone());
+    let stored = found.as_ref().and_then(|user| user.password_hash.clone());
     let matches = state
         .signin()
         .passwords
@@ -465,6 +488,9 @@ pub(crate) async fn sign_in(
             count_failure(&state, [address, username]);
             let (reason, outcome) = match &other {
                 None => ("unknown_user", AuditOutcome::Failed),
+                Some(user) if user.password_hash.is_none() => {
+                    ("federated_user", AuditOutcome::Failed)
+                }
                 Some(_) if matches => ("disabled", AuditOutcome::Denied),
                 Some(_) => ("wrong_password", AuditOutcome::Failed),
             };
@@ -549,7 +575,7 @@ fn count_failure(state: &AppState, keys: [Key<'_>; 2]) {
 fn facts<'a>(user: &'a Credentials, client: &'a Client) -> SignIn<'a> {
     SignIn {
         user_id: user.user_id,
-        password_hash: &user.password_hash,
+        password_hash: user.password_hash.as_deref().unwrap_or_default(),
         ip: client.ip.as_deref(),
         user_agent: client.user_agent.as_deref(),
         previous_secret: client.cookie.as_deref(),
@@ -587,7 +613,11 @@ async fn ticket_holder(state: &AppState, ticket: &Ticket) -> RouteResult<Option<
     Ok(login::by_id(state.pool(), ticket.user_id)
         .await?
         .filter(|user| {
-            !user.disabled && auth::hash_secret(&user.password_hash) == ticket.password_digest
+            !user.disabled
+                && user
+                    .password_hash
+                    .as_deref()
+                    .is_some_and(|hash| auth::hash_secret(hash) == ticket.password_digest)
         }))
 }
 

@@ -28,6 +28,7 @@ function renderPage() {
     me: aMe({ username: "ada" }),
     totpAvailable: true,
     captchaAvailable: true,
+    provider: null,
     warnings: [],
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),

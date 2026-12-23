@@ -3,7 +3,7 @@
 // without the shell. App.tsx treats that null as no write access, so a missing
 // provider cannot show write controls. The shell always provides it.
 import { createContext, useContext } from "react";
-import type { AuthState, Me } from "./api";
+import type { AuthState, Me, ProviderLoginOut } from "./api";
 
 /** What the shell hands the pages: the state call's answer, plus the two moves
  *  pages ask for. */
@@ -14,7 +14,9 @@ export interface AuthInfo {
   totpAvailable: boolean;
   /** Whether the server serves ALTCHA challenges. */
   captchaAvailable: boolean;
-  /** Admin-only warnings from the state call (totp_key_unreadable or tracker_failing). */
+  /** The provider login button, or null when provider login is off. */
+  provider: ProviderLoginOut | null;
+  /** Admin-only warnings from the state call. */
   warnings: NonNullable<AuthState["warnings"]>;
   /** Re-reads /api/auth/state: after a login step, a password change, a 2FA
    *  change — anything that moves a field of `me`. */

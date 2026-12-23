@@ -7,9 +7,12 @@ export function formatScore(score: number): string {
   return (Math.floor(score * 100 + 1e-9) / 100).toFixed(2);
 }
 
-/** "Jan 5, 09:07 AM" — the dashboard's one date-and-time spelling. */
-export function formatWhen(iso: string, locale?: string): string {
+/** "Jan 5, 09:07 AM" — the dashboard's one date-and-time spelling. A missing
+ *  or unparseable value becomes "—", never "Invalid Date". */
+export function formatWhen(iso: string | null | undefined, locale?: string): string {
+  if (!iso) return "—";
   const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleString(locale, {
     month: "short",
     day: "numeric",
@@ -19,9 +22,15 @@ export function formatWhen(iso: string, locale?: string): string {
 }
 
 /** `formatWhen` for an expiry, which can be years away: any year but the
- *  current one is named. */
-export function formatExpiry(iso: string, now: number = Date.now(), locale?: string): string {
+ *  current one is named. A missing or unparseable value becomes "—". */
+export function formatExpiry(
+  iso: string | null | undefined,
+  now: number = Date.now(),
+  locale?: string,
+): string {
+  if (!iso) return "—";
   const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleString(locale, {
     year: d.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric",
     month: "short",

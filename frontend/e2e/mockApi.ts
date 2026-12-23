@@ -20,6 +20,7 @@ export const defaultMe = {
   repos: [],
   must_change_password: false,
   totp_enabled: true,
+  login_method: "local",
 };
 
 export const defaultAuthState = {
@@ -27,6 +28,7 @@ export const defaultAuthState = {
   user: defaultMe,
   totp_available: true,
   captcha_available: true,
+  provider: null,
   warnings: [],
 };
 
