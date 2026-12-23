@@ -318,17 +318,26 @@ impl Http {
             }
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-            if redirect && location.is_some() && !write {
-                let target = location
-                    .as_deref()
-                    .and_then(|location| current.join(location).ok())
-                    .ok_or_else(|| {
-                        HttpError::Address("redirect has an invalid Location".to_owned())
-                    })?;
+            if redirect && let Some(location_value) = location.as_deref() {
+                let target = current.join(location_value).ok().ok_or_else(|| {
+                    HttpError::Address("redirect has an invalid Location".to_owned())
+                })?;
                 validate_request_url(&target)?;
                 let target_origin = target.origin().ascii_serialization();
                 let different_origin = target_origin != base_origin;
-                if different_origin && token.is_some_and(|value| !value.is_empty()) {
+                let has_credential = token.is_some_and(|value| !value.is_empty());
+                if write {
+                    return Ok(HttpResponse {
+                        status,
+                        headers,
+                        text: mask(&text, token.unwrap_or("")),
+                        final_url: current.as_str().to_owned(),
+                        location,
+                        cross_origin_redirect: different_origin && has_credential,
+                        redirected: hop > 0,
+                    });
+                }
+                if different_origin && has_credential {
                     return Ok(HttpResponse {
                         status,
                         headers,
