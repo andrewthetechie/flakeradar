@@ -320,6 +320,11 @@ pub fn build_app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_authenticated,
+        ))
+        // Just outside authentication, whose time the span includes.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::trace_request,
         ));
     with_common_layers(router, &settings)
         .layer(axum::middleware::map_response(security_headers))

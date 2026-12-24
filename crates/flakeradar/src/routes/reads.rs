@@ -17,8 +17,8 @@ use flakeradar_core::{
     dto::HistoryOut, dto::Issues, dto::JobHistoryOut, dto::JobOut, dto::JobPage,
     dto::JobSummaryOut, dto::NAME_MAX, dto::PATH_MAX, dto::PIPELINE_MAX, dto::PROJECT_MAX,
     dto::QuarantineIn, dto::QuarantineItem, dto::RepoOut, dto::SummaryOut, dto::TestOut,
-    dto::TestPage, dto::ValidationIssue, identity::DEFAULT_PROJECT, lax, model::EntityKind,
-    types::CiRunId,
+    dto::TestPage, dto::ValidationIssue, identity::DEFAULT_PROJECT, identity::normalize_repo, lax,
+    model::EntityKind, types::CiRunId,
 };
 use flakeradar_db::{
     decision::{self, DecisionOut},
@@ -29,6 +29,7 @@ use flakeradar_db::{
     reads::JobListFilters,
     reads::ListOptions,
     reads::Listing,
+    reads::ListingItems,
     reads::ListingPage,
     reads::ReadSettings,
     reads::Scope,
@@ -51,6 +52,7 @@ use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, query_loc};
 use crate::routes::{JobPath, TestPath};
+use crate::telemetry::spans;
 use flakeradar_db::audit;
 
 /// The dashboard's read routes.
@@ -247,6 +249,29 @@ fn scope_of(
     args::scope(repo, project)
         .map(|scope| scope.with_access(access.clone()))
         .map_err(|refusal| detail_error(refusal.to_string()).into())
+}
+
+/// Names the Repo of the row a decision was stored on.
+fn name_decided(row: &DecisionOut) {
+    match row {
+        DecisionOut::Test(test) => spans::name_repo(&test.repo, Some(&test.project)),
+        DecisionOut::Job(job) => spans::name_repo(&job.repo, None),
+    }
+}
+
+/// Names the Repo a list was asked for, once the list answered a row of it: the
+/// row shows that the Repo exists and that the Caller may read it.
+fn name_listed(asked: Option<&str>, page: &ListingPage) {
+    if asked.is_none() {
+        return;
+    }
+    let repo = match page.items() {
+        ListingItems::Test(items) => items.first().map(|item| item.repo.as_str()),
+        ListingItems::Job(items) => items.first().map(|item| item.repo.as_str()),
+    };
+    if let Some(repo) = repo {
+        spans::name_repo(repo, None);
+    }
 }
 
 /// The query parameters of `GET /api/tests`.
@@ -539,6 +564,7 @@ pub async fn tests(
         filters,
     };
     let page = list(state.pool(), &listing, &read_settings(&state)).await?;
+    name_listed(query.repo.as_deref(), &page);
     audit::record_read(
         state.pool(),
         &auth.caller,
@@ -626,6 +652,7 @@ pub async fn test_history(
     )
     .await?;
     if let Some(history) = history {
+        spans::name_repo(&history.test.repo, Some(&history.test.project));
         audit::record_read(
             state.pool(),
             &auth.caller,
@@ -702,6 +729,7 @@ pub async fn quarantine_test(
     )
     .await?;
     if let Some(test) = stored {
+        name_decided(&test);
         Ok(Json(test))
     } else {
         crate::refusals::deny_miss_on(
@@ -795,6 +823,7 @@ async fn write_acknowledge(
     )
     .await?;
     if let Some(out) = stored {
+        name_decided(&out);
         Ok(Json(out))
     } else {
         crate::refusals::deny_miss_on(
@@ -841,6 +870,12 @@ pub async fn quarantine(
         Some(query.project.as_deref().unwrap_or(DEFAULT_PROJECT)),
     )?;
     let items = quarantine::quarantine_list(state.pool(), &scope).await?;
+    // An empty answer does not show that the Repo exists.
+    if !items.is_empty()
+        && let Ok(repo) = normalize_repo(&query.repo)
+    {
+        spans::name_repo(&repo, None);
+    }
     audit::record_read(
         state.pool(),
         &auth.caller,
@@ -897,6 +932,7 @@ pub async fn jobs(
         filters,
     };
     let page = list(state.pool(), &listing, &read_settings(&state)).await?;
+    name_listed(query.repo.as_deref(), &page);
     audit::record_read(
         state.pool(),
         &auth.caller,
@@ -979,6 +1015,7 @@ pub async fn job_history(
     )
     .await?;
     if let Some(history) = history {
+        spans::name_repo(&history.job.repo, None);
         audit::record_read(
             state.pool(),
             &auth.caller,
@@ -1111,6 +1148,7 @@ pub async fn ci_run(
         FAILURES_LIMIT,
     )
     .await?;
+    spans::name_repo(&out.repo, None);
     audit::record_read(
         state.pool(),
         &auth.caller,

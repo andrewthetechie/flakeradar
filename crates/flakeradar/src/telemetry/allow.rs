@@ -228,10 +228,11 @@ pub fn attribute(signal: Signal, key: &str) -> bool {
         }
 }
 
-/// Whether the data points of `instrument` may carry the label `key`.
+/// The labels the data points of `instrument` may carry. An instrument that is
+/// not listed has none.
 #[must_use]
-pub fn metric_label(instrument: &str, key: &str) -> bool {
-    let labels: &[&str] = match instrument {
+pub fn metric_labels(instrument: &str) -> &'static [&'static str] {
+    match instrument {
         "http.server.request.duration" => &[
             "error.type",
             "http.request.method",
@@ -255,8 +256,13 @@ pub fn metric_label(instrument: &str, key: &str) -> bool {
         "flakeradar.tests" | "flakeradar.jobs" => &["tier"],
         "flakeradar.tracker_failing" => &["tracker"],
         _ => &[],
-    };
-    labels.contains(&key)
+    }
+}
+
+/// Whether the data points of `instrument` may carry the label `key`.
+#[must_use]
+pub fn metric_label(instrument: &str, key: &str) -> bool {
+    metric_labels(instrument).contains(&key)
 }
 
 /// Whether the message of the event `event_name` is exported.
