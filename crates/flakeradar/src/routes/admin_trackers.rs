@@ -193,6 +193,18 @@ fn check_update_labels(
     );
 }
 
+fn check_kind(kind: TrackerKind, issues: &mut Vec<ValidationIssue>) {
+    if !matches!(
+        kind,
+        TrackerKind::GitHub | TrackerKind::GitLab | TrackerKind::Forgejo | TrackerKind::Plugin
+    ) {
+        issues.push(value_error(
+            "kind",
+            "this version supports only the github, gitlab, forgejo and plugin Tracker kinds",
+        ));
+    }
+}
+
 fn check_credential(value: &str, issues: &mut Vec<ValidationIssue>) {
     if value.is_empty() {
         issues.push(value_error("credential", "credential is required"));
@@ -339,11 +351,6 @@ pub async fn get_tracker(
 ///
 /// Answers the admin session, 409 or 422.
 #[utoipa::path(post, path = "/api/admin/trackers", tag = "admin", responses((status = 201, body = TrackerOut), (status = 409, description = "Name exists or credential key is missing"), (status = 415, description = "Content-Type must be application/json"), (status = 422, description = "A field breaks its rule")), security(("session" = [])))]
-#[expect(
-    clippy::expect_used,
-    clippy::missing_panics_doc,
-    reason = "validation and the seal invariant make these failures unreachable"
-)]
 pub async fn create_tracker(
     State(state): State<AppState>,
     auth: Auth,
@@ -352,6 +359,7 @@ pub async fn create_tracker(
     admin(&state, &auth, "tracker.create", None).await?;
     let mut issues = Vec::new();
     check_text("name", &body.name, 1, NAME_MAX, &mut issues);
+    check_kind(body.kind, &mut issues);
     let address = check_address("address", &body.address, &mut issues);
     check_text("issue_label", &body.issue_label, 1, LABEL_MAX, &mut issues);
     check_text(
@@ -381,7 +389,9 @@ pub async fn create_tracker(
         check_credential(credential, &mut issues);
     }
     finish(issues)?;
-    let address = address.expect("a valid address is checked before the issues finish");
+    let Some(address) = address else {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "address is required").into());
+    };
     let key = if body.credential.is_some() {
         Some(require_key(&state)?)
     } else {
@@ -391,11 +401,14 @@ pub async fn create_tracker(
     let tx = state.pool().begin().await?;
     let id = trackers::reserve_tracker_id(&tx).await?;
     let credential = match (&body.credential, key) {
-        (Some(token), Some(key)) => {
-            Some(credential::seal(key, id, &TrackerToken::new(token)).expect(
-                "the credential is at most CREDENTIAL_MAX bytes and seals under a valid key",
-            ))
-        }
+        (Some(token), Some(key)) => Some(
+            credential::seal(key, id, &TrackerToken::new(token)).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the credential could not be sealed",
+                )
+            })?,
+        ),
         _ => None,
     };
     let new = NewTracker {
@@ -447,6 +460,9 @@ pub async fn update_tracker(
     let mut issues = Vec::new();
     if let Some(name) = &body.name {
         check_text("name", name, 1, NAME_MAX, &mut issues);
+    }
+    if let Some(kind) = body.kind {
+        check_kind(kind, &mut issues);
     }
     let address = match &body.address {
         Some(address) => check_address("address", address, &mut issues),
@@ -538,11 +554,6 @@ pub async fn update_tracker(
 ///
 /// Answers the admin session, 404, 409 or 422.
 #[utoipa::path(put, path = "/api/admin/trackers/{id}/credential", tag = "admin", params(("id" = i64, Path, description = "The Tracker's id")), request_body = TrackerCredentialIn, responses((status = 200, body = TrackerOut), (status = 404, description = "Tracker not found"), (status = 409, description = "Credential key is missing"), (status = 415, description = "Content-Type must be application/json"), (status = 422, description = "The credential breaks its rule")), security(("session" = [])))]
-#[expect(
-    clippy::expect_used,
-    clippy::missing_panics_doc,
-    reason = "a credential under CREDENTIAL_MAX seals under a configured key"
-)]
 pub async fn replace_credential(
     State(state): State<AppState>,
     auth: Auth,
@@ -560,8 +571,13 @@ pub async fn replace_credential(
     if trackers::tracker_row(&tx, id).await?.is_none() {
         return Err(RouteError::NotFound("Tracker not found".to_owned()));
     }
-    let sealed = credential::seal(key, id, &TrackerToken::new(&body.credential))
-        .expect("the credential is at most CREDENTIAL_MAX bytes and seals under a valid key");
+    let sealed =
+        credential::seal(key, id, &TrackerToken::new(&body.credential)).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the credential could not be sealed",
+            )
+        })?;
     if !trackers::replace_tracker_credential(&tx, id, &sealed, now).await? {
         return Err(RouteError::NotFound("Tracker not found".to_owned()));
     }

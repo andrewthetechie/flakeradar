@@ -56,10 +56,8 @@ pub fn matches(registered: &str, requested: &str) -> bool {
     let loopback = |url: &Url| url.scheme() == "http" && is_loopback(url);
     loopback(&left)
         && loopback(&right)
-        && {
-            let _ = (left.set_port(None), right.set_port(None));
-            true
-        }
+        && left.set_port(None).is_ok()
+        && right.set_port(None).is_ok()
         && left == right
 }
 

@@ -295,10 +295,6 @@ async fn authenticate(
 
 /// The 401 a missing or unusable token is answered with, naming where to sign
 /// in when this instance has an issuer.
-#[expect(
-    clippy::expect_used,
-    reason = "the challenge is fixed ASCII plus a URL origin, which is a header value"
-)]
 fn unauthorized(issuer: Option<&str>, presented: bool) -> Response {
     let challenge = issuer.map_or_else(
         || "Bearer".to_owned(),
@@ -316,9 +312,10 @@ fn unauthorized(issuer: Option<&str>, presented: bool) -> Response {
     );
     let mut response = StatusCode::UNAUTHORIZED.into_response();
     // The issuer is a serialized URL origin, so it is always a header value.
-    let value = HeaderValue::from_str(&challenge).expect("the challenge is a header value");
-    let _ = response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, value);
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        let _ = response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
     response
 }
