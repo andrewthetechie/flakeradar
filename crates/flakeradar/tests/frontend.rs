@@ -62,21 +62,26 @@ async fn the_root_serves_the_dashboard() {
     assert_eq!(reply.header("etag").as_deref(), Some("\"index-1\""));
 }
 
+/// The pages the dashboard owns, from `UI_PATHS` in its own source, so a page
+/// added there and not to the server fails a test.
+fn dashboard_pages() -> Vec<&'static str> {
+    let source = include_str!("../../../frontend/src/auth/routes.ts");
+    let (_, list) = source
+        .split_once("export const UI_PATHS = [")
+        .expect("the dashboard lists its pages");
+    let (list, _) = list.split_once(']').expect("the list ends");
+    list.split('"').skip(1).step_by(2).collect()
+}
+
 #[tokio::test]
 async fn every_ui_path_serves_the_index_page_on_a_full_page_load() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_serving(&db, FILES);
-    for path in [
-        "/login",
-        "/setup",
-        "/account",
-        "/admin/users",
-        "/admin/tokens",
-        "/admin/audit",
-        "/admin/trackers",
-        "/admin/repos",
-        "/oauth/authorize",
-    ] {
+    let pages = dashboard_pages();
+    assert!(pages.contains(&"/login"), "{pages:?}");
+    assert!(pages.contains(&"/admin/group-mappings"), "{pages:?}");
+    // The one page the dashboard's list leaves out.
+    for path in pages.into_iter().chain(["/oauth/authorize"]) {
         let reply = get(&app, path).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}");
         assert_eq!(reply.body, PAGE, "{path}");
