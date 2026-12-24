@@ -997,3 +997,137 @@ fn a_span_that_nobody_reads_is_not_created() {
     flushed(&test);
     assert_eq!(collector.spans().len(), 1);
 }
+
+#[tokio::test]
+async fn a_log_record_keeps_each_listed_value_in_its_type_and_its_level() {
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("RUST_LOG", "trace")]);
+    tracing::debug!(
+        name: "test.debug",
+        target: "flakeradar::test",
+        dropped = true,
+        attempts = -3_i64,
+        affected = u64::MAX,
+        seconds = 1.5_f64,
+    );
+    tracing::trace!(name: "test.trace", target: "flakeradar::test", attempts = 7_u64);
+    flushed(&test);
+
+    let logs = collector.logs();
+    let record = |name: &str| {
+        logs.iter()
+            .find(|log| log.event_name == name)
+            .expect("the record was exported")
+    };
+    let debug = record("test.debug");
+    assert_eq!(debug.severity, "DEBUG");
+    for (key, value) in [
+        ("dropped", "true"),
+        ("attempts", "-3"),
+        // Past the range of the protocol's integer, so it is sent as text.
+        ("affected", "18446744073709551615"),
+        ("seconds", "1.5"),
+    ] {
+        assert_eq!(debug.attributes[key], value, "{key}");
+    }
+    let trace = record("test.trace");
+    assert_eq!(trace.severity, "TRACE");
+    assert_eq!(trace.attributes["attempts"], "7");
+}
+
+/// A batch that the allow-list empties must not become a request with no span.
+#[tokio::test]
+async fn a_statement_outside_any_work_sends_nothing_at_all() {
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    drop(tracing::info_span!(
+        target: "sea_orm::database::transaction",
+        "sea_orm.query_one",
+    ));
+    flushed(&test);
+    let traces = collector
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/traces")
+        .count();
+    assert_eq!(traces, 0);
+}
+
+/// The dashboard's sink is not built yet, so asking for it must still start the
+/// export, with and without logs, and give handlers nowhere to send.
+#[tokio::test]
+async fn telemetry_asked_for_the_dashboard_starts_with_and_without_logs() {
+    let collector = Collector::start();
+    let url = collector.url();
+    for logs in ["otlp", "none"] {
+        let mut settings = settings(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str()),
+            ("OTEL_LOGS_EXPORTER", logs),
+        ]);
+        settings.telemetry.dashboard = true;
+        let telemetry = Telemetry::start(&settings.telemetry).expect("it starts");
+        assert!(telemetry.browser_sink().is_none());
+        assert!(telemetry.meter().is_some());
+        let db = TestDb::new().await.expect("a test database");
+        let state = AppState::new(db.connection().clone(), Arc::new(settings))
+            .expect("the app state builds")
+            .with_telemetry(telemetry.handle());
+        assert!(state.telemetry().meter.is_some());
+        assert!(state.telemetry().browser.is_none());
+        telemetry.shutdown(SHUTDOWN_LIMIT).await;
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_exports_metrics_serves_and_stops() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let url = collector.url();
+    let settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_PORT", "0"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str()),
+        ("OTEL_TRACES_EXPORTER", "none"),
+        ("OTEL_LOGS_EXPORTER", "none"),
+    ]);
+    let telemetry = Telemetry::start(&settings.telemetry).expect("it starts");
+    assert!(telemetry.meter().is_some());
+    let server = Server::start_with_telemetry(settings, telemetry)
+        .await
+        .expect("the server starts");
+    let base = format!("http://{}", server.local_addr());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    let answer = reqwest::get(format!("{base}/api/tests"))
+        .await
+        .expect("the server answers");
+    assert_eq!(answer.status().as_u16(), 401);
+    stop.send(()).expect("the server is running");
+    serving
+        .await
+        .expect("the task ends")
+        .expect("the server stops");
+}
+
+#[tokio::test]
+async fn a_server_logs_the_settings_that_do_less_than_they_say() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let mut settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_PORT", "0"),
+    ]);
+    settings.telemetry.warnings = vec![
+        TelemetryWarning::Unsupported("OTEL_PROPAGATORS".to_owned()),
+        TelemetryWarning::DashboardWithoutTraces,
+    ];
+    let _server = Server::start_with_telemetry(settings, Telemetry::off())
+        .await
+        .expect("the server starts");
+    let stdout = test.stdout();
+    assert!(stdout.contains("OTEL_PROPAGATORS"), "{stdout}");
+    assert!(stdout.contains("needs trace export"), "{stdout}");
+}

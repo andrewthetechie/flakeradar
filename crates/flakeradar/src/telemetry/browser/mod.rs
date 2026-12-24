@@ -218,3 +218,31 @@ pub fn dashboard(_values: &BTreeMap<String, String>) -> Result<bool, SettingsErr
 pub fn sink(_parts: Option<SinkParts>) -> anyhow::Result<Option<Arc<dyn BrowserSink>>> {
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::{Batch, Known, check, translate};
+    use crate::settings::telemetry::SamplerSetting;
+
+    /// Until the checks and the translation exist, nothing a browser sends may
+    /// reach the export.
+    #[test]
+    fn no_record_passes_and_nothing_is_translated() {
+        let routes = ["/api/tests".to_owned()];
+        let known = Known {
+            routes: &routes,
+            scripts: &|_| true,
+        };
+        assert!(format!("{known:?}").contains("/api/tests"));
+        let batch = Batch {
+            v: 1,
+            records: vec![serde_json::json!({"type": "error"})],
+        };
+        let records = check(batch, &known);
+        assert!(records.is_empty());
+        let (spans, errors) = translate(records, SystemTime::now(), &SamplerSetting::AlwaysOn);
+        assert!(spans.is_empty() && errors.is_empty());
+    }
+}
