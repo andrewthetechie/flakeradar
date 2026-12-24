@@ -123,7 +123,7 @@ function detailOf(url: string, status: number, body: ErrorBody | null): string {
 /** One JSON request of the signed-in API: 2xx answers parsed (204 → undefined),
  *  a 401 calls the unauthorized hook first, any failure throws ApiRequestError. */
 export async function request<T>(
-  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   url: string,
   body?: unknown,
 ): Promise<T | undefined> {

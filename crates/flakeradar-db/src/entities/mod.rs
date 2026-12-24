@@ -6,6 +6,8 @@ pub mod api_tokens;
 pub mod audit_events;
 pub mod audit_read_counts;
 pub mod digest_state;
+pub mod group_mapping_repos;
+pub mod group_mappings;
 pub mod issue_links;
 pub mod job_executions;
 pub mod job_score_history;

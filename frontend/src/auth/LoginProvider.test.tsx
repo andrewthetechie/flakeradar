@@ -171,6 +171,7 @@ describe("single-use link page", () => {
     expect(named.closest("p")).toHaveTextContent(
       "This link connects the User carol to your account at the identity provider. It works once. If this User has a password, the password and two-factor codes stop working.",
     );
+    expect(named.closest("p")).not.toHaveTextContent("Group mapping");
     expect(button).toBeEnabled();
     expect(button).toHaveFocus();
     // The password form is not the main way while a valid link is open.
@@ -257,6 +258,10 @@ describe("provider refusals and notes", () => {
     "identity_in_use",
     "unknown_identity",
     "last_local_admin",
+    "unknown_groups",
+    "no_group_match",
+    "username_missing",
+    "provider_busy",
     "login_expired",
     "invalid_request",
     "provider_failed",
@@ -269,12 +274,25 @@ describe("provider refusals and notes", () => {
     for (const code of codes) {
       const sentence = providerErrorMessage(code);
       expect(sentence, code).toBeTruthy();
-      expect(sentence, code).toMatch(/admin|operator|Start again/);
+      expect(sentence, code).toMatch(/admin|operator|Start again|Try again/);
     }
     expect(providerErrorMessage("login_expired")).toBe(
       "This login started in another tab or browser. Start again.",
     );
+    expect(providerErrorMessage("identity_in_use")).toBe(
+      "This provider identity belongs to another User, or you signed in twice at once. Try again, or ask an admin to check the User and the link.",
+    );
     expect(providerErrorMessage("provider_refused")).toContain("identity provider refused");
+    expect(providerErrorMessage("unknown_groups")).toBe(
+      "The identity provider did not send a groups claim FlakeRadar can use. Ask an operator to check the provider settings, or sign in with your password.",
+    );
+    expect(providerErrorMessage("no_group_match")).toBe(
+      "None of your groups grants access to FlakeRadar. Ask an admin to add your group to the Group mapping.",
+    );
+    expect(providerErrorMessage("username_missing")).toBe(
+      "The identity provider sent no usable username. Ask an operator to check the username claim, or sign in with your password.",
+    );
+    expect(providerErrorMessage("provider_busy")).toBe("Sign-in is busy. Try again in a moment.");
     expect(providerErrorMessage(null)).toBeNull();
     expect(providerErrorMessage("")).toBeNull();
   });

@@ -23,6 +23,7 @@ import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
 import { AuditPage } from "./admin/AuditPage";
+import { GroupMappingsPage } from "./admin/GroupMappingsPage";
 import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
 import { TrackersPage } from "./admin/TrackersPage";
@@ -34,6 +35,7 @@ import { UserMenu } from "./UserMenu";
 import {
   currentReturnTarget,
   isAuthPage,
+  linkTokenFromHash,
   loginUrlFor,
   navigate,
   removeLinkFromFragment,
@@ -79,6 +81,15 @@ export default function Root() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // A link pasted into an open tab changes only the fragment, which loads nothing.
+  useEffect(() => {
+    const reloadForLink = () => {
+      if (linkTokenFromHash(window.location.hash) !== null) window.location.reload();
+    };
+    window.addEventListener("hashchange", reloadForLink);
+    return () => window.removeEventListener("hashchange", reloadForLink);
+  }, []);
 
   // A signed-in visitor who opens a link still loses the secret from the address.
   useLayoutEffect(() => {
@@ -143,7 +154,8 @@ export default function Root() {
       await refresh();
       navigate(target);
     };
-    const url = loginUrlFor(target);
+    const providerError = new URLSearchParams(location.search).get("provider_error");
+    const url = loginUrlFor(target, providerError);
     return (
       <>
         <Rewrite to={url} />
@@ -189,6 +201,8 @@ export default function Root() {
         return <AccountPage />;
       case "/admin/users":
         return <UsersPage />;
+      case "/admin/group-mappings":
+        return <GroupMappingsPage />;
       case "/admin/tokens":
         return <TokensPage />;
       case "/admin/trackers":

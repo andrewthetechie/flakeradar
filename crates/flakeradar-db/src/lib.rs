@@ -34,6 +34,7 @@ mod entity;
 mod error;
 pub mod federated;
 pub mod filing;
+pub mod group_mapping;
 mod identity;
 pub mod issue_links;
 pub mod link;

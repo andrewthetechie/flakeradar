@@ -63,7 +63,8 @@ A solo developer with a 30-second test suite does not need FlakeRadar.
   test or job becomes flaky. You can also link issues that other tools or
   people filed.
 - Users sign in with a password, or through one OIDC identity provider. An
-  admin can send a single-use link to connect a federated User.
+  admin can send a single-use link to connect a federated User, and Group
+  mapping rules set federated access from provider groups.
 - The dashboard has a repo and project picker, a paginated leaderboard of
   flaky and suspect tests and jobs, and a detail panel. Each view has a URL
   that you can share.
@@ -98,7 +99,8 @@ Then open `http://localhost:8000/?repo=demo/shop`.
 [Users, tokens and Scopes](docs/access.md) covers the first admin on a bare
 binary or plain Docker, the scripted bootstrap, Users, 2FA, and the Audit log.
 It also covers identity provider login.
-[Upgrading to 0.6](docs/upgrading-to-0.6.md) covers the Issue link migration;
+[Upgrading to 0.6](docs/upgrading-to-0.6.md) covers the Issue link migration,
+identity provider login and Group mapping;
 [docs/upgrading-to-0.5.md](docs/upgrading-to-0.5.md) covers an older install.
 
 To run the release binary without Docker, or to build from source, see
@@ -134,7 +136,8 @@ has the full guide:
 |---|---|
 | [Deploy FlakeRadar](docs/deployment.md) | Docker Compose, the release binary, building from source, replicas. |
 | [Configuration](docs/configuration.md) | Each `FLAKERADAR_` setting and its default, and logging. |
-| [Users, tokens and Scopes](docs/access.md) | The first admin, Users, 2FA, identity provider login, API tokens, Scopes, and the Audit log. |
+| [Users, tokens and Scopes](docs/access.md) | The first admin, Users, 2FA, identity provider login, Group mapping, API tokens, Scopes, and the Audit log. |
+| [Set up an identity provider](docs/oidc/index.md) | One OIDC provider, the provider guides, Group mapping, and single-use links. |
 | [Monitoring](docs/monitoring.md) | Health checks and Prometheus metrics. |
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |

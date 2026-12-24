@@ -130,7 +130,8 @@ async fn a_second_migration_run_migrates_nothing() {
             "0009_login",
             "0010_oauth",
             "0011_oidc",
-            "0012_trackers"
+            "0012_trackers",
+            "0013_group_mappings"
         ]
     );
 }
@@ -399,7 +400,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        12,
+        13,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -455,7 +456,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations
             .get(10)
-            .expect("a set with twelve entries")
+            .expect("a set with thirteen entries")
             .name(),
         "0011_oidc",
         "the OIDC migration is recorded under its own name"
@@ -463,10 +464,18 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations
             .get(11)
-            .expect("a set with twelve entries")
+            .expect("a set with thirteen entries")
             .name(),
         "0012_trackers",
         "the Trackers migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(12)
+            .expect("a set with thirteen entries")
+            .name(),
+        "0013_group_mappings",
+        "the Group mapping migration is recorded under its own name"
     );
 }
 
@@ -667,7 +676,7 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
         .expect("legacy rows insert");
     run_migrations(db.connection())
         .await
-        .expect("0011 and 0012 apply to the legacy database");
+        .expect("0011, 0012 and 0013 apply to the legacy database");
 
     let tracker = db
         .connection()
@@ -892,7 +901,7 @@ async fn migrations_run_without_the_pool_statement_timeout() {
         .expect("the legacy Repo and the timeout trigger are created");
     run_migrations(db.connection())
         .await
-        .expect("0011 and 0012 apply to the legacy database");
+        .expect("0011, 0012 and 0013 apply to the legacy database");
     let row = db
         .connection()
         .query_one_raw(Statement::from_string(
@@ -909,9 +918,13 @@ async fn migrations_run_without_the_pool_statement_timeout() {
     );
 }
 
-/// A 0.5.0 database at 0010 with rows runs 0011 and 0012 in one start.
+/// A 0.5.0 database at 0010 with rows runs 0011, 0012 and 0013 in one start.
 #[tokio::test]
-async fn a_0_5_database_runs_0011_and_0012_in_one_start() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test checks that the three migrations keep the 0.5 rows and add their own schema"
+)]
+async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
     let db = TestDb::empty().await.expect("an empty test database");
     Migrator::up(db.connection(), Some(10))
         .await
@@ -934,12 +947,17 @@ async fn a_0_5_database_runs_0011_and_0012_in_one_start() {
 
     run_migrations(db.connection())
         .await
-        .expect("0011 and 0012 apply in one start");
+        .expect("0011, 0012 and 0013 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
-    assert_eq!(versions.len(), 12, "{versions:?}");
+    assert_eq!(versions.len(), 13, "{versions:?}");
     assert!(versions.iter().any(|version| version == "0011_oidc"));
     assert!(versions.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        versions
+            .iter()
+            .any(|version| version == "0013_group_mappings")
+    );
     assert!(
         column_exists(db.connection(), "users", "last_provider_login_at").await,
         "0011 applied"
@@ -951,6 +969,14 @@ async fn a_0_5_database_runs_0011_and_0012_in_one_start() {
     assert!(
         !column_exists(db.connection(), "test_cases", "github_issue_number").await,
         "0012 dropped the legacy column"
+    );
+    assert!(
+        column_exists(db.connection(), "group_mappings", "group_name").await,
+        "0013 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "group_mapping_repos", "repo_name").await,
+        "0013 applied"
     );
 
     let user = db
@@ -1016,7 +1042,63 @@ async fn a_0_5_database_runs_0011_and_0012_in_one_start() {
     assert!(link.try_get::<bool>("", "filed").expect("filed"));
 }
 
-/// A failure half way through 0012 rolls back both 0011 and 0012.
+/// A migrator with every migration except `0012_trackers`, which is the set an
+/// install of the previous main had: 0011 and 0013 applied, 0012 missing.
+#[derive(Debug)]
+struct WithoutTrackers;
+
+#[sea_orm_migration::async_trait::async_trait]
+impl MigratorTrait for WithoutTrackers {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        Migrator::migrations()
+            .into_iter()
+            .filter(|migration| migration.name() != "0012_trackers")
+            .collect()
+    }
+}
+
+/// A database with 0011 and 0013 gets 0012 on the next start by `run_migrations`.
+#[tokio::test]
+async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    WithoutTrackers::up(db.connection(), None)
+        .await
+        .expect("every migration except 0012 applies");
+    let before = applied_versions(db.connection()).await;
+    assert_eq!(before.len(), 12, "{before:?}");
+    assert!(before.iter().any(|version| version == "0011_oidc"));
+    assert!(
+        before
+            .iter()
+            .any(|version| version == "0013_group_mappings")
+    );
+    assert!(!before.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        !column_exists(db.connection(), "repos", "forge_kind").await,
+        "0012 has not run yet"
+    );
+
+    run_migrations(db.connection())
+        .await
+        .expect("the runner applies the missing 0012 after 0013");
+    let after = applied_versions(db.connection()).await;
+    assert_eq!(after.len(), 13, "{after:?}");
+    assert!(after.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        column_exists(db.connection(), "repos", "forge_kind").await,
+        "0012 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "trackers", "name").await,
+        "0012 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "group_mappings", "group_name").await,
+        "0013 stayed applied"
+    );
+}
+
+/// A failure half way through 0012 rolls back 0011, 0012 and 0013.
 #[tokio::test]
 async fn a_failed_migration_leaves_the_legacy_schema_and_rows_untouched() {
     let db = TestDb::empty().await.expect("an empty test database");
@@ -1069,8 +1151,17 @@ async fn a_failed_migration_leaves_the_legacy_schema_and_rows_untouched() {
     assert!(!versions.iter().any(|version| version == "0011_oidc"));
     assert!(!versions.iter().any(|version| version == "0012_trackers"));
     assert!(
+        !versions
+            .iter()
+            .any(|version| version == "0013_group_mappings")
+    );
+    assert!(
         !column_exists(db.connection(), "users", "last_provider_login_at").await,
         "the 0011 User column rolled back with 0012's failure"
+    );
+    assert!(
+        !column_exists(db.connection(), "group_mappings", "group_name").await,
+        "the 0013 tables rolled back with 0012's failure"
     );
     let row = db
         .connection()

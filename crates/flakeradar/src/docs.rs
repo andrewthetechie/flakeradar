@@ -15,8 +15,10 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use flakeradar_core::{
     account::{
-        AuthStateOut, AuthWarningOut, LinkPreviewBody, LinkPreviewOut, LoginOut, LoginRefusedOut,
-        MeOut, OidcStartBody, OidcStartOut, ProviderLoginOut, RecoveryCodesOut, SessionListOut,
+        AuthStateOut, AuthWarningOut, GroupMappingListOut, GroupMappingPreviewIn,
+        GroupMappingPreviewOut, GroupMappingRuleIn, GroupMappingRuleOut, GroupMappingSaveOut,
+        GroupMappingUpdateIn, LinkPreviewBody, LinkPreviewOut, LoginOut, LoginRefusedOut, MeOut,
+        OidcStartBody, OidcStartOut, ProviderLoginOut, RecoveryCodesOut, SessionListOut,
         SessionOut, TotpStartOut, UserLinkOut,
     },
     auth::{
@@ -178,6 +180,9 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         accounts::admin_users::reset_totp,
         accounts::admin_users::create_user_link,
         accounts::admin_users::cancel_user_link,
+        accounts::group_mappings::list_group_mappings,
+        accounts::group_mappings::preview_group_mappings,
+        accounts::group_mappings::save_group_mappings,
         accounts::admin_tokens::list_tokens,
         accounts::admin_tokens::create_token,
         accounts::admin_tokens::get_token,
@@ -261,6 +266,13 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         IssueLinkIn,
         AccessLevel,
         CreateUserBody,
+        GroupMappingListOut,
+        GroupMappingPreviewIn,
+        GroupMappingPreviewOut,
+        GroupMappingRuleIn,
+        GroupMappingRuleOut,
+        GroupMappingSaveOut,
+        GroupMappingUpdateIn,
         UserOut,
         UserListOut,
         ApiTokenSecretOut,

@@ -55,6 +55,8 @@ function listThenRefuse(items: unknown[], detail = "Refused.") {
       if ((init?.method ?? "GET") !== "GET") {
         return Promise.resolve(jsonResponse(403, { detail }));
       }
+      if (url === "/api/admin/group-mappings")
+        return Promise.resolve(jsonResponse(200, { rules: [] }));
       return /^\/api\/admin\/(users|tokens)\?/.test(url)
         ? Promise.resolve(jsonResponse(200, { items, total: 120 }))
         : unmatched(url);

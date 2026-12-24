@@ -243,3 +243,95 @@ pub struct SessionListOut {
     /// Newest activity first.
     pub items: Vec<SessionOut>,
 }
+
+/// One Group mapping rule in a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMappingRuleIn {
+    /// The provider group name, matched exactly.
+    pub group: String,
+    /// The Access level the rule grants.
+    pub access_level: AccessLevel,
+    /// Whether the rule covers every Repo.
+    #[serde(default)]
+    pub all_repos: bool,
+    /// The Repo names of a limited Scope.
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+/// One Group mapping rule as returned by the admin API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingRuleOut {
+    /// The provider group name.
+    pub group: String,
+    /// The Access level the rule grants.
+    pub access_level: AccessLevel,
+    /// Whether the rule covers every Repo.
+    pub all_repos: bool,
+    /// The Repo names of a limited Scope.
+    pub repos: Vec<String>,
+}
+
+/// The Group mapping rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingListOut {
+    /// Every rule, ordered by group name.
+    pub rules: Vec<GroupMappingRuleOut>,
+}
+
+/// The body of a preview request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMappingPreviewIn {
+    /// The rules to evaluate the preview for.
+    pub rules: Vec<GroupMappingRuleIn>,
+}
+
+/// The body of a save request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMappingUpdateIn {
+    /// The rules to save.
+    pub rules: Vec<GroupMappingRuleIn>,
+    /// The preview the admin confirmed.
+    pub expected: GroupMappingPreviewOut,
+    /// The rule list the page started from.
+    pub expected_before: Vec<GroupMappingRuleOut>,
+}
+
+/// What saving the Group mapping would do to Users and admins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingPreviewOut {
+    /// Users who gain access or a broader Scope.
+    pub gain: u64,
+    /// Users who lose access completely.
+    pub lose: u64,
+    /// Users who get less or different access.
+    pub change: u64,
+    /// Federated Users whose groups are unknown or not stored yet.
+    pub unknown_groups: u64,
+    /// Active local admins, who can always sign in.
+    pub admins_local: u64,
+    /// Admins who can sign in after the save.
+    pub admins_after: u64,
+    /// Federated admins whose groups are unknown.
+    pub admins_unknown_groups: u64,
+    /// Whether the acting federated admin loses access by this save.
+    pub actor_loses_access: bool,
+}
+
+/// The result of saving the Group mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingSaveOut {
+    /// The saved rules.
+    pub rules: Vec<GroupMappingRuleOut>,
+    /// Users who gained access.
+    pub gain: u64,
+    /// Users who lost access completely.
+    pub lose: u64,
+    /// Users who got less or different access.
+    pub change: u64,
+    /// Federated Users whose groups are unknown or not stored yet.
+    pub unknown_groups: u64,
+}

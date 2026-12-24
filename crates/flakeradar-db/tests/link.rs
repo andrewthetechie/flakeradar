@@ -16,7 +16,8 @@ use flakeradar_db::link::{self, LinkClaim};
 use flakeradar_db::oidc_login::{self, NewLoginRequest};
 use flakeradar_db::totp::{self, Confirmation, StoredTotp};
 use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
-use sea_orm::ConnectionTrait;
+use sea_orm::ConnectionTrait as _;
+use sea_orm::TransactionTrait as _;
 
 async fn pending_user(db: &TestDb) -> i64 {
     db.connection()
@@ -96,6 +97,36 @@ async fn a_link_previews_cancels_and_is_replaced_without_leaking_use() {
             .await
             .expect("cancelled preview"),
         None
+    );
+}
+
+#[tokio::test]
+async fn cancel_waits_for_the_user_row_lock() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = pending_user(&db).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let cli = Caller::cli();
+    link::create(db.connection(), user_id, "locked-secret", &cli, None, now)
+        .await
+        .expect("the link");
+    let blocker = db.connection().begin().await.expect("a transaction");
+    blocker
+        .execute_unprepared(&format!(
+            "SELECT id FROM users WHERE id = {user_id} FOR UPDATE"
+        ))
+        .await
+        .expect("the User row is locked");
+    let pending = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        link::cancel(db.connection(), user_id, &cli, None, now),
+    )
+    .await;
+    assert!(pending.is_err(), "cancel must wait for the User lock");
+    blocker.rollback().await.expect("the blocker rolls back");
+    assert!(
+        link::cancel(db.connection(), user_id, &cli, None, now)
+            .await
+            .expect("cancel after the lock")
     );
 }
 

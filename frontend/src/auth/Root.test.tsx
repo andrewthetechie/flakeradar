@@ -28,6 +28,7 @@ function stubSignedIn(user: Me) {
     ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
     ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/group-mappings", () => jsonResponse(200, { rules: [] })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/trackers", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/repos", () => jsonResponse(200, { items: [], total: 0 })],
@@ -186,12 +187,40 @@ describe("the shell", () => {
     await wait(() => expect(window.location.hash).toBe(""));
   });
 
+  it("a link pasted into an open tab reloads for a link fragment only", async () => {
+    at("/login");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
+    const reload = vi.fn();
+    vi.stubGlobal("location", { hash: "#other=1", reload });
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(reload).not.toHaveBeenCalled();
+    vi.stubGlobal("location", { hash: "#link=abc", reload });
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
   it("an explicit /login?next= keeps its own target", async () => {
     at("/login?next=%2F%3Frepo%3Dx");
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
     render(<Root />);
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     await wait(() => expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx"));
+  });
+
+  it("a provider refusal keeps its code in the address so a reload shows it again", async () => {
+    at("/login?provider_error=no_group_match");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("None of your groups grants access"),
+    );
+    await wait(() =>
+      expect(window.location.pathname + window.location.search).toBe(
+        "/login?provider_error=no_group_match",
+      ),
+    );
   });
 
   it("must_change_password shows the gate, not the dashboard", async () => {
@@ -220,6 +249,12 @@ describe("the shell", () => {
     at("/admin/users");
     window.dispatchEvent(new PopStateEvent("popstate"));
     await wait(() => expect(screen.getByRole("heading", { name: "Users" })).toBeInTheDocument());
+
+    at("/admin/group-mappings");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await wait(() =>
+      expect(screen.getByRole("heading", { name: "Group mapping" })).toBeInTheDocument(),
+    );
   });
 
   it("a non-admin on an admin path sees the dashboard", async () => {

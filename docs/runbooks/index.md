@@ -9,6 +9,7 @@ A runbook repairs one failure. Find your symptom in the table.
 | An upload is refused, or the dashboard shows failed reports. | [Reports are refused or fail](failed-reports.md) |
 | An API token is in a log, a commit or a chat. | [An API token leaked](leaked-token.md) |
 | A sign-in link is in a log, a commit or a chat. | [A sign-in link leaked](leaked-link.md) |
+| The provider button is missing, or a provider sign-in is refused. | [Nobody can sign in through the provider](nobody-can-sign-in-through-the-provider.md) |
 | Authenticator codes are refused, or the server cannot read 2FA secrets. | [The encryption key is lost or changed](encryption-key.md) |
 | A flaky test or job has no GitHub issue. | [GitHub issues are not filed](issues-not-filed.md) |
 | No message arrives in Slack or at your webhook. | [Notifications do not arrive](webhooks-not-delivered.md) |

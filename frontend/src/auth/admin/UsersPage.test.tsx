@@ -43,7 +43,7 @@ function renderPage(me = aMe({ access_level: "admin" }), provider: AuthInfo["pro
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),
   };
-  render(
+  return render(
     <AuthContext.Provider value={info}>
       <UsersPage />
     </AuthContext.Provider>,
@@ -53,9 +53,15 @@ function renderPage(me = aMe({ access_level: "admin" }), provider: AuthInfo["pro
 const rowOf = (username: string) =>
   screen.getAllByRole("row").filter((row) => row.textContent?.includes(username));
 
+/** Stub the Users page's two reads; rules default to none. */
+const stubUsersFetch = (
+  routes: Array<[string, () => Response | Promise<Response>]>,
+  rules: import("../adminApi").GroupMappingRule[] = [],
+) => stubAuthFetch([["/api/admin/group-mappings", () => jsonResponse(200, { rules })], ...routes]);
+
 describe("UsersPage", () => {
   it("lists users with access, scope, status and last login", async () => {
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -90,7 +96,7 @@ describe("UsersPage", () => {
   });
 
   it("shows login method, last provider login and groups, and hides 2FA reset for federated Users", async () => {
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -134,6 +140,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users" && init?.method === "POST") {
           posts.push(JSON.parse(String(init.body)));
           return Promise.resolve(jsonResponse(200, aUser()));
@@ -170,6 +178,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         calls.push(`${init?.method ?? "GET"} ${url}`);
         if (url === "/api/admin/users/2/link" && init?.method === "POST") {
           links++;
@@ -208,6 +218,9 @@ describe("UsersPage", () => {
     expect(confirm).toHaveTextContent(
       "Whoever completes the provider login with it signs in as carol. Send it only to that person.",
     );
+    expect(confirm).toHaveTextContent(
+      "When rules exist, the Group mapping then sets their Access level and Scope.",
+    );
     expect(calls).not.toContain("POST /api/admin/users/2/link");
     await user.click(within(confirm).getByRole("button", { name: "Create link" }));
     const dialog = await screen.findByRole("dialog", { name: "Single-use link for carol" });
@@ -217,6 +230,9 @@ describe("UsersPage", () => {
     expect(dialog).toHaveTextContent("http://localhost:8000/login#link=secret-1");
     expect(dialog).toHaveTextContent(`expires ${formatExpiry("2026-07-29T12:00:00Z")}`);
     expect(dialog).toHaveTextContent("replaces the provider identity of carol");
+    expect(dialog).toHaveTextContent(
+      "When rules exist, the Group mapping then sets their Access level and Scope.",
+    );
     expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -279,6 +295,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/2/link" && init?.method === "POST") {
           linkAttempt++;
           return Promise.resolve(jsonResponse(409, { detail: "Provider login is not configured" }));
@@ -324,6 +342,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/2/link" && init?.method === "POST") {
           linkPosts++;
           return Promise.resolve(
@@ -348,6 +368,9 @@ describe("UsersPage", () => {
     expect(dialog).toHaveTextContent("converts bob to a Federated User");
     expect(dialog).toHaveTextContent("password, 2FA and recovery codes are removed");
     expect(dialog).toHaveTextContent("sessions and MCP connections end");
+    expect(dialog).toHaveTextContent(
+      "When rules exist, the Group mapping then sets their Access level and Scope.",
+    );
     expect(linkPosts).toBe(0);
     await user.click(within(dialog).getByRole("button", { name: "Create link" }));
     const linkDialog = await screen.findByRole("dialog", { name: "Single-use link for bob" });
@@ -355,12 +378,15 @@ describe("UsersPage", () => {
       "Whoever completes the provider login with it signs in as bob. Send it only to that person.",
     );
     expect(linkDialog).toHaveTextContent("http://localhost:8000/login#link=local-1");
+    expect(linkDialog).toHaveTextContent(
+      "When rules exist, the Group mapping then sets their Access level and Scope.",
+    );
     expect(linkPosts).toBe(1);
   });
 
   it("warns when the list shows the target is the last active local admin", async () => {
     const user = userEvent.setup();
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -399,7 +425,7 @@ describe("UsersPage", () => {
 
   it("uses a conditional last active local admin warning when the page is not complete", async () => {
     const user = userEvent.setup();
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -438,7 +464,9 @@ describe("UsersPage", () => {
       created_by: null,
       created_at: null,
     } as unknown as AdminUser;
-    stubAuthFetch([["/api/admin/users", () => jsonResponse(200, { items: [cliAdmin], total: 1 })]]);
+    stubUsersFetch([
+      ["/api/admin/users", () => jsonResponse(200, { items: [cliAdmin], total: 1 })],
+    ]);
     renderPage();
     const row = (await screen.findByText("first-admin")).closest("tr")!;
     expect(row).toHaveTextContent("by —, —");
@@ -447,7 +475,7 @@ describe("UsersPage", () => {
 
   it("warns that a password makes a federated User local", async () => {
     const user = userEvent.setup();
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -474,7 +502,7 @@ describe("UsersPage", () => {
 
   it("starts a new user as read with no Repo and keeps Save disabled until a Scope is chosen", async () => {
     const user = userEvent.setup();
-    stubAuthFetch([["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })]]);
+    stubUsersFetch([["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })]]);
     renderPage();
     await user.click(await screen.findByRole("button", { name: "Create user" }));
     const dialog = screen.getByRole("dialog", { name: "Create user" });
@@ -504,6 +532,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users" && init?.method === "POST") {
           posts.push(JSON.parse(String(init.body)));
           return Promise.resolve(jsonResponse(200, aUser()));
@@ -538,6 +568,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users" && init?.method === "POST") {
           created = JSON.parse(String(init.body));
           return Promise.resolve(jsonResponse(200, aUser()));
@@ -564,6 +596,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/2" && init?.method === "PATCH") {
           patched = JSON.parse(String(init.body));
           return Promise.resolve(jsonResponse(200, aUser()));
@@ -639,6 +673,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (init?.method === "POST") posts.push(url);
         return Promise.resolve(jsonResponse(200, { items: [aUser()], total: 1 }));
       }),
@@ -658,6 +694,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (init?.method === "DELETE") {
           deletes.push(url);
           return Promise.resolve(
@@ -690,6 +728,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/2/password" && init?.method === "POST") {
           sent = JSON.parse(String(init.body));
           return Promise.resolve(new Response(null, { status: 204 }));
@@ -723,6 +763,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (init?.method === "POST") posts.push(url);
         return Promise.resolve(
           jsonResponse(200, { items: [aUser({ totp_enabled: true })], total: 1 }),
@@ -738,7 +780,7 @@ describe("UsersPage", () => {
   });
 
   it("says a user's codes are blocked and offers the 2FA reset", async () => {
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -760,6 +802,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/3" && init?.method === "PATCH") {
           patched = JSON.parse(String(init.body));
           return Promise.resolve(jsonResponse(200, aUser()));
@@ -806,6 +850,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         calls.push(url);
         return Promise.resolve(
           jsonResponse(200, {
@@ -828,14 +874,14 @@ describe("UsersPage", () => {
   });
 
   it("shows a failed list read as the page's error line", async () => {
-    stubAuthFetch([["/api/admin/users", () => jsonResponse(500, { detail: "db down" })]]);
+    stubUsersFetch([["/api/admin/users", () => jsonResponse(500, { detail: "db down" })]]);
     renderPage();
     await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("db down"));
   });
 
   it("does not warn about the last local admin when another active local admin exists", async () => {
     const user = userEvent.setup();
-    stubAuthFetch([
+    stubUsersFetch([
       [
         "/api/admin/users",
         () =>
@@ -874,6 +920,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/2/link") return Promise.reject(new Error("offline"));
         return Promise.resolve(
           jsonResponse(200, {
@@ -909,6 +957,8 @@ describe("UsersPage", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(jsonResponse(200, { rules: [] }));
         if (url === "/api/admin/users/2/link" && init?.method === "POST") {
           listed = false;
           return Promise.resolve(
@@ -944,5 +994,220 @@ describe("UsersPage", () => {
     await user.click(within(dialog).getByRole("button", { name: "Done" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it("shows why the Group mapping rules could not load", async () => {
+    stubAuthFetch([
+      ["/api/admin/group-mappings", () => jsonResponse(500, { detail: "rules down" })],
+      ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
+    ]);
+    renderPage();
+    await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("rules down"));
+  });
+
+  it("makes a federated User's Access level and Scope read-only while rules exist", async () => {
+    const user = userEvent.setup();
+    stubUsersFetch(
+      [
+        [
+          "/api/admin/users",
+          () =>
+            jsonResponse(200, {
+              items: [
+                aUser({
+                  id: 4,
+                  username: "carol",
+                  login_method: "federated",
+                  access_level: "write",
+                  all_repos: false,
+                  repos: ["acme/web"],
+                }),
+                aUser({ id: 2, username: "bob" }),
+              ],
+              total: 2,
+            }),
+        ],
+      ],
+      [
+        {
+          group: "team-a",
+          access_level: "write",
+          all_repos: false,
+          repos: ["acme/web"],
+        },
+      ],
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    expect(await screen.findByText("carol")).toBeInTheDocument();
+    const carolRow = rowOf("carol")[0]!;
+    expect(within(carolRow).getByRole("link", { name: "Set by Group mapping" })).toHaveAttribute(
+      "href",
+      "/admin/group-mappings",
+    );
+    const bobRow = rowOf("bob")[0]!;
+    expect(within(bobRow).queryByRole("link", { name: "Set by Group mapping" })).toBeNull();
+
+    await user.click(within(carolRow).getByRole("button", { name: "Edit" }));
+    const carolDialog = screen.getByRole("dialog", { name: "Edit carol" });
+    expect(within(carolDialog).getByText("write")).toBeInTheDocument();
+    expect(within(carolDialog).getByText("acme/web")).toBeInTheDocument();
+    expect(within(carolDialog).getByRole("link", { name: "Set by Group mapping" })).toHaveAttribute(
+      "href",
+      "/admin/group-mappings",
+    );
+    expect(within(carolDialog).queryByRole("radio", { name: "read" })).toBeNull();
+    expect(within(carolDialog).queryByLabelText(/All repos/)).toBeNull();
+    expect(within(carolDialog).queryByRole("button", { name: "Save" })).toBeNull();
+    await user.click(within(carolDialog).getByRole("button", { name: "Cancel" }));
+
+    await user.click(within(bobRow).getByRole("button", { name: "Edit" }));
+    const bobDialog = screen.getByRole("dialog", { name: "Edit bob" });
+    expect(within(bobDialog).getByRole("radio", { name: "read" })).toBeChecked();
+    expect(within(bobDialog).getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  it("hides Access level and Scope for a new federated User while rules exist and sends the placeholder", async () => {
+    const user = userEvent.setup();
+    const posts: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/admin/group-mappings")
+          return Promise.resolve(
+            jsonResponse(200, {
+              rules: [{ group: "team-a", access_level: "read", all_repos: true, repos: [] }],
+            }),
+          );
+        if (url === "/api/admin/users" && init?.method === "POST") {
+          posts.push(JSON.parse(String(init.body)));
+          return Promise.resolve(jsonResponse(200, aUser()));
+        }
+        return Promise.resolve(jsonResponse(200, { items: [], total: 0 }));
+      }),
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await user.click(await screen.findByRole("button", { name: "Create user" }));
+    const dialog = screen.getByRole("dialog", { name: "Create user" });
+    expect(within(dialog).getByRole("radio", { name: "read" })).toBeChecked();
+    await user.click(within(dialog).getByRole("radio", { name: "Federated User" }));
+    expect(within(dialog).queryByText("Access level")).toBeNull();
+    expect(within(dialog).queryByText("Scope")).toBeNull();
+    expect(within(dialog).getByText(/Group mapping sets a Federated User/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: "Set by Group mapping" })).toHaveAttribute(
+      "href",
+      "/admin/group-mappings",
+    );
+    await user.type(within(dialog).getByLabelText("Username"), "dave");
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(posts[0]).toBeDefined());
+    expect(posts[0]).toEqual({
+      username: "dave",
+      access_level: "read",
+      all_repos: false,
+      repos: [],
+    });
+  });
+
+  it("still shows Access level and Scope for a new local User while rules exist", async () => {
+    const user = userEvent.setup();
+    stubUsersFetch(
+      [["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })]],
+      [{ group: "team-a", access_level: "read", all_repos: true, repos: [] }],
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Create user" }));
+    const dialog = screen.getByRole("dialog", { name: "Create user" });
+    expect(within(dialog).getByText("Access level")).toBeInTheDocument();
+    expect(within(dialog).getByText("Scope")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/All repos/)).toBeInTheDocument();
+  });
+
+  it("warns on delete for a federated User when the provider is configured and rules exist", async () => {
+    const user = userEvent.setup();
+    const warning =
+      "A deleted federated User is created again, with a new User ID, at their next login if the Group mapping allows it. Disable the User instead to keep the User ID.";
+    stubUsersFetch(
+      [
+        [
+          "/api/admin/users",
+          () =>
+            jsonResponse(200, {
+              items: [aUser({ id: 4, username: "carol", login_method: "federated" })],
+              total: 1,
+            }),
+        ],
+      ],
+      [{ group: "team-a", access_level: "read", all_repos: true, repos: [] }],
+    );
+    renderPage(aMe({ access_level: "admin" }), { button_label: "Sign in with Keycloak" });
+    await screen.findByText("carol");
+    await user.click(within(rowOf("carol")[0]!).getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("dialog", { name: "Delete carol" })).toHaveTextContent(warning);
+  });
+
+  it("does not warn on delete for a local User or without rules or a provider", async () => {
+    const user = userEvent.setup();
+    const warning = "A deleted federated User is created again";
+    const rules = [{ group: "team-a", access_level: "read" as const, all_repos: true, repos: [] }];
+    stubUsersFetch(
+      [
+        [
+          "/api/admin/users",
+          () =>
+            jsonResponse(200, {
+              items: [aUser({ id: 2, username: "bob" })],
+              total: 1,
+            }),
+        ],
+      ],
+      rules,
+    );
+    const first = renderPage(aMe({ access_level: "admin" }), {
+      button_label: "Sign in with Keycloak",
+    });
+    await screen.findByText("bob");
+    await user.click(within(rowOf("bob")[0]!).getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("dialog", { name: "Delete bob" })).not.toHaveTextContent(warning);
+    first.unmount();
+
+    stubUsersFetch(
+      [
+        [
+          "/api/admin/users",
+          () =>
+            jsonResponse(200, {
+              items: [aUser({ id: 4, username: "carol", login_method: "federated" })],
+              total: 1,
+            }),
+        ],
+      ],
+      [],
+    );
+    const second = renderPage(aMe({ access_level: "admin" }), {
+      button_label: "Sign in with Keycloak",
+    });
+    await screen.findByText("carol");
+    await user.click(within(rowOf("carol")[0]!).getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("dialog", { name: "Delete carol" })).not.toHaveTextContent(warning);
+    second.unmount();
+
+    stubUsersFetch(
+      [
+        [
+          "/api/admin/users",
+          () =>
+            jsonResponse(200, {
+              items: [aUser({ id: 4, username: "carol", login_method: "federated" })],
+              total: 1,
+            }),
+        ],
+      ],
+      rules,
+    );
+    renderPage(aMe({ access_level: "admin" }), null);
+    await screen.findByText("carol");
+    await user.click(within(rowOf("carol")[0]!).getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("dialog", { name: "Delete carol" })).not.toHaveTextContent(warning);
   });
 });

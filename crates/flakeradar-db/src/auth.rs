@@ -16,7 +16,7 @@ use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
     PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
-use flakeradar_core::federated::LoginMethod;
+use flakeradar_core::federated::{Groups, LoginMethod};
 use rand::Rng as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -29,9 +29,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::audit::{self, AuditRecord};
 use crate::error::DbError;
+use crate::group_mapping::{self, MAPPING_LOCK_KEY};
 use crate::link;
 use crate::oauth;
-use crate::sql::{get, one, optional_timestamp, required_one, rows, timestamp};
+use crate::sql::{get, groups_from_json, one, optional_timestamp, required_one, rows, timestamp};
 
 /// How long a new API token lasts when the request names no expiry.
 pub const DEFAULT_TOKEN_DAYS: i64 = 365;
@@ -443,32 +444,6 @@ async fn replace_repos(
     Ok(())
 }
 
-/// Reads the stored provider groups JSON, where SQL NULL means unknown.
-fn groups_from_json(value: Option<serde_json::Value>) -> Result<Option<Vec<String>>, AuthError> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Array(items)) => {
-            let mut groups = Vec::with_capacity(items.len());
-            for item in items {
-                let Some(text) = item.as_str() else {
-                    return Err(AuthError::Database(DbError::UnusableStoredValue {
-                        column: "groups",
-                        what: "a JSON array of strings",
-                        detail: format!("got {item}"),
-                    }));
-                };
-                groups.push(text.to_owned());
-            }
-            Ok(Some(groups))
-        }
-        Some(other) => Err(AuthError::Database(DbError::UnusableStoredValue {
-            column: "groups",
-            what: "a JSON array of strings",
-            detail: format!("got {other}"),
-        })),
-    }
-}
-
 /// Builds a User response from its row and Repo list.
 fn user_out(
     row: &sea_orm::QueryResult,
@@ -511,7 +486,10 @@ fn user_out(
             LoginMethod::Federated
         },
         last_provider_login_at: optional_timestamp(row, "last_provider_login_at")?,
-        provider_groups: groups_from_json(stored_groups)?,
+        provider_groups: match groups_from_json(stored_groups).map_err(AuthError::Database)? {
+            Groups::Known(groups) => Some(groups),
+            Groups::Unknown => None,
+        },
         link_expires_at: link_expires_at
             .filter(|at| *at > now)
             .map(|at| at.with_timezone(&Utc)),
@@ -687,11 +665,23 @@ pub async fn create_federated_user(
 ) -> Result<UserOut, AuthError> {
     let username = validate_username(&new.username)?;
     let key = username_key(&username);
-    let access = new.access_level;
-    let scope = requested_scope(new.all_repos, &new.repos, access.is_admin())?;
+    let requested = requested_scope(new.all_repos, &new.repos, new.access_level.is_admin())?;
+    let transaction = db.begin().await?;
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock_shared($1)",
+            vec![Value::from(MAPPING_LOCK_KEY)],
+        ))
+        .await?;
+    let rules = group_mapping::list_rules(&transaction).await?;
+    let (access, scope) = if rules.is_empty() {
+        (new.access_level, requested)
+    } else {
+        (AccessLevel::Read, requested_scope(false, &[], false)?)
+    };
     let repos = scope.repo_names();
     let all_repos = scope.is_all();
-    let transaction = db.begin().await?;
     let exists = one(
         &transaction,
         "SELECT 1 AS found FROM users WHERE username_key = $1".to_owned(),
@@ -745,7 +735,7 @@ pub async fn create_federated_user(
             target: Some(&user_id.to_string()),
             outcome: AuditOutcome::Ok,
             detail: Some(json!({
-                "access_level": new.access_level.as_str(),
+                "access_level": access.as_str(),
                 "all_repos": all_repos,
                 "repos": &repos,
                 "name": username,
@@ -898,10 +888,17 @@ fn guard_last_admin(active_admins: &[i64], target: &UserOut, local: bool) -> Res
 /// Updates a User's Access level, all-Repos flag or Repo list, auditing
 /// `user.update` in the same transaction.
 ///
+/// The change takes the shared mapping lock before any row lock, so it cannot
+/// form a lock cycle with a login or a save.
+///
 /// # Errors
 ///
 /// Returns [`AuthError::NotFound`], [`AuthError::Invalid`] or
 /// [`AuthError::Conflict`] for the last active admin.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the lock order, checks and audit read best in one function"
+)]
 pub async fn update_user(
     db: &(impl ConnectionTrait + TransactionTrait),
     user_id: i64,
@@ -911,14 +908,38 @@ pub async fn update_user(
     now: DateTimeWithTimeZone,
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
+    let _ = transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_xact_lock_shared($1)",
+            vec![Value::from(MAPPING_LOCK_KEY)],
+        ))
+        .await?;
+    let rules = group_mapping::list_rules(&transaction).await?;
     let active_admins = lock_active_admins(&transaction).await?;
     let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
+    let Some(locked_local) = one(
+        &transaction,
+        "SELECT password_hash IS NOT NULL AS local FROM users WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?
+    else {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("User not found".to_owned()));
+    };
+    let local: bool = get(&locked_local, "local")?;
+    if !rules.is_empty() && !local {
+        transaction.rollback().await?;
+        return Err(AuthError::Conflict(
+            "This User's access is set by the Group mapping".to_owned(),
+        ));
+    }
     let new_access = patch.access_level.unwrap_or(current.access_level);
     if !new_access.is_admin() {
-        let local = is_local_user(&transaction, user_id).await?;
         guard_last_admin(&active_admins, &current, local)?;
     }
     if current.access_level.is_admin()

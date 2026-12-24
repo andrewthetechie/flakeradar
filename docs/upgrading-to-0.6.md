@@ -1,7 +1,8 @@
 # Upgrading to 0.6
 
 Version 0.6 moves Issue links and remembered closes to Trackers and replaces the
-`github_issue_*` response fields with an `issue` object.
+`github_issue_*` response fields with an `issue` object. It also adds identity
+provider login through one OIDC provider and Group mapping rules.
 
 ## Before you start
 
@@ -95,16 +96,39 @@ Run the Docker Compose commands on this page in the directory that holds
      docker compose up -d --build
    ```
 
-   The server runs the migration in one transaction. If the migration fails,
-   the database keeps the 0.5 schema and rows. The migration creates a default
-   GitHub Tracker only when a legacy Issue link or remembered close exists. An
-   install with neither has no Tracker yet.
+   The server runs migrations `0011_oidc`, `0012_trackers` and
+   `0013_group_mappings` in one transaction. If a migration fails, the database
+   keeps the 0.5 schema and rows. The migration creates a default GitHub Tracker
+   only when a legacy Issue link or remembered close exists. An install with
+   neither has no Tracker yet.
 
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
    Add a GitHub Tracker first when the list is empty (the first Tracker becomes
    the default Tracker).
 
 8. Set the label on that Tracker when the old label was not `flakeradar`.
+
+## Identity provider login and Group mapping
+
+Identity provider login is optional in 0.6. An install that sets no
+`FLAKERADAR_OIDC_*` variable keeps password login only, and the migration keeps
+every local User, password and 2FA secret. To connect a provider after the
+upgrade, follow [Set up an identity provider](oidc/index.md).
+
+Set `FLAKERADAR_PUBLIC_URL` and the `FLAKERADAR_OIDC_*` variables in the
+environment or `.env`, then restart the server. With Docker Compose, change
+`.env` and create the container again. An `export` on the host does not reach
+the container. Register `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` as the
+redirect URI at the provider. A partial or invalid provider configuration stops
+start-up and names the missing or invalid variable.
+
+Keep at least one active local admin. A federated admin does not count for the
+last-admin rule. Without an active local admin, the server logs an error at
+start-up and admins see a banner. Map provider groups to Access levels and
+Scopes on `/admin/group-mappings`; see [Group mapping](access.md#group-mapping).
+Rules apply to Federated Users only, and local Users keep their access. Only the
+provider's administrators may change a mapped group. See
+[Before you start](oidc/index.md#before-you-start).
 
 ## Roll back to 0.5.0
 

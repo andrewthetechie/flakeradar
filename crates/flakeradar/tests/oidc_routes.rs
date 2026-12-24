@@ -22,7 +22,7 @@ use flakeradar_db::link;
 use flakeradar_test_support::{
     MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, Reply, SteppedClock, TestDb, send, settings,
 };
-use sea_orm::ConnectionTrait as _;
+use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -711,9 +711,65 @@ async fn a_state_is_used_once_expires_and_needs_the_bound_browser() {
         Some("/login?provider_error=invalid_request")
     );
     assert!(
-        set_cookies(&missing)
+        !set_cookies(&missing)
             .iter()
-            .any(|value| value.starts_with("flakeradar_oidc=;") && value.contains("Max-Age=0"))
+            .any(|value| value.starts_with("flakeradar_oidc=")),
+        "an invalid request keeps a running login cookie"
+    );
+}
+
+#[tokio::test]
+async fn unrelated_callbacks_keep_a_running_login_cookie() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/", "link": "link-secret"}),
+        None,
+    )
+    .await;
+    let headers = [
+        ("host", "localhost:8000"),
+        ("cookie", started.binding.as_str()),
+    ];
+    for uri in [
+        "/api/auth/oidc/callback",
+        "/api/auth/oidc/callback?code=x&state=wrong",
+    ] {
+        let reply = call(&app, Method::GET, uri, &headers, None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::SEE_OTHER,
+            "{uri}: {}",
+            reply.text()
+        );
+        assert!(
+            !set_cookies(&reply)
+                .iter()
+                .any(|value| value.starts_with("flakeradar_oidc=")),
+            "the running login cookie stays: {uri}"
+        );
+    }
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER, "{}", signed.text());
+    assert_eq!(signed.header("location").as_deref(), Some("/"));
+    assert!(
+        set_cookies(&signed)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session=")),
+        "the login still finishes"
     );
 }
 
@@ -1861,5 +1917,283 @@ async fn an_invalid_provider_client_setting_fails_state_build_with_a_named_error
             .to_string()
             .contains("identity provider client cannot be built"),
         "{error}"
+    );
+}
+
+async fn add_group_rule(db: &TestDb, group: &str, level: &str, all_repos: bool, repos: &[&str]) {
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "INSERT INTO group_mappings \
+                 (group_name, access_level, all_repos, created_at, updated_at) \
+                 VALUES ('{group}', '{level}', {all_repos}, now(), now()) RETURNING id"
+            ),
+        ))
+        .await
+        .expect("the rule inserts")
+        .expect("one id");
+    let id: i64 = row.try_get("", "id").expect("id");
+    for repo in repos {
+        db.connection()
+            .execute_unprepared(&format!(
+                "INSERT INTO group_mapping_repos (mapping_id, repo_name) \
+                 VALUES ({id}, '{repo}')"
+            ))
+            .await
+            .expect("a rule Repo");
+    }
+}
+
+async fn audit_count(db: &TestDb, action: &str, outcome: &str, reason: Option<&str>) -> i64 {
+    let reason_clause =
+        reason.map_or_default(|reason| format!(" AND detail ->> 'reason' = '{reason}'"));
+    let row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT count(*)::bigint AS value FROM audit_events \
+                  WHERE action = '{action}' AND outcome = '{outcome}'{reason_clause}"
+            ),
+        ))
+        .await
+        .expect("audit read")
+        .expect("one row");
+    row.try_get("", "value").expect("count")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test walks the first login and each Group mapping refusal over HTTP"
+)]
+async fn provider_refusals_from_the_group_mapping_redirect_with_their_codes() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    add_group_rule(&db, "team-a", "write", false, &["acme/x"]).await;
+    let _ = clock;
+
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/account"}), None).await;
+    let signed = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(signed.header("location").as_deref(), Some("/account"));
+    assert!(
+        set_cookies(&signed)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session="))
+    );
+    let user_row = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT id, access_level, all_repos, created_by_name \
+               FROM users WHERE username_key = 'alice'"
+                .to_owned(),
+        ))
+        .await
+        .expect("the User is readable")
+        .expect("the first login created the User");
+    let user_id: i64 = user_row.try_get("", "id").expect("id");
+    assert_eq!(
+        user_row
+            .try_get::<String>("", "access_level")
+            .expect("level"),
+        "write"
+    );
+    assert!(
+        !user_row
+            .try_get::<bool>("", "all_repos")
+            .expect("all_repos")
+    );
+    assert_eq!(
+        user_row
+            .try_get::<String>("", "created_by_name")
+            .expect("created by"),
+        "identity provider"
+    );
+    let repo_count: i64 = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT count(*)::bigint AS value FROM user_repos WHERE user_id = {user_id}"),
+        ))
+        .await
+        .expect("repos read")
+        .expect("one row")
+        .try_get("", "value")
+        .expect("count");
+    assert_eq!(repo_count, 1);
+    assert_eq!(audit_count(&db, "user.create", "ok", None).await, 1);
+    assert_eq!(
+        audit_count(&db, "login", "ok", Some("provider")).await,
+        0,
+        "the login detail holds method, not reason"
+    );
+
+    // Rules exist, the provider sends no groups -> unknown_groups.
+    provider.update(|config| {
+        config.groups = None;
+        config.groups_in_id_token = false;
+        config.userinfo_groups = None;
+    });
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/account"}), None).await;
+    let refused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused.header("location").as_deref(),
+        Some("/login?provider_error=unknown_groups")
+    );
+    assert_eq!(
+        audit_count(&db, "login", "failed", Some("unknown_groups")).await,
+        1
+    );
+
+    // Known groups, no rule matches -> no_group_match.
+    provider.update(|config| {
+        config.sub = "subject-2".to_owned();
+        config.groups = Some(vec!["other".to_owned()]);
+        config.groups_in_id_token = true;
+        config.username = Some("bob".to_owned());
+    });
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/account"}), None).await;
+    let refused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused.header("location").as_deref(),
+        Some("/login?provider_error=no_group_match")
+    );
+    assert_eq!(
+        audit_count(&db, "login", "denied", Some("no_group_match")).await,
+        1
+    );
+    let bob = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*)::bigint AS value FROM users WHERE username_key = 'bob'".to_owned(),
+        ))
+        .await
+        .expect("read")
+        .expect("row")
+        .try_get::<i64>("", "value")
+        .expect("count");
+    assert_eq!(bob, 0, "a no-match login creates no User");
+
+    // Known groups match, but the provider sends no usable username.
+    provider.update(|config| {
+        config.sub = "subject-3".to_owned();
+        config.groups = Some(vec!["team-a".to_owned()]);
+        config.username = None;
+        config.username_in_id_token = false;
+        config.userinfo_username = None;
+        config.userinfo_groups = None;
+    });
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/account"}), None).await;
+    let refused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused.header("location").as_deref(),
+        Some("/login?provider_error=username_missing")
+    );
+    assert_eq!(
+        audit_count(&db, "login", "failed", Some("username_missing")).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_busy_mapping_lock_redirects_with_provider_busy_and_spends_the_state() {
+    let provider = MockProvider::start().await;
+    let (db, _clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let started = start(&app, &provider, ORIGIN, json!({"next": "/account"}), None).await;
+    let holder = db.connection().begin().await.expect("a transaction");
+    holder
+        .execute_unprepared("SELECT pg_advisory_xact_lock(726300004)")
+        .await
+        .expect("a save holds the exclusive mapping lock");
+
+    let refused = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    holder.rollback().await.expect("the save releases the lock");
+    assert_eq!(refused.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        refused.header("location").as_deref(),
+        Some("/login?provider_error=provider_busy")
+    );
+    assert!(
+        !set_cookies(&refused)
+            .iter()
+            .any(|value| value.starts_with("flakeradar_session=")),
+        "no session cookie"
+    );
+    assert_eq!(audit_count(&db, "login", "ok", None).await, 0);
+    assert_eq!(audit_count(&db, "login", "failed", None).await, 0);
+    assert_eq!(audit_count(&db, "login", "denied", None).await, 0);
+    let sessions: i64 = db
+        .connection()
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*)::bigint AS value FROM sessions".to_owned(),
+        ))
+        .await
+        .expect("count")
+        .expect("row")
+        .try_get("", "value")
+        .expect("a value");
+    assert_eq!(sessions, 0);
+
+    let again = callback(
+        &app,
+        Some(&provider),
+        &started.state,
+        Some(&started.code),
+        Some(&started.binding),
+        None,
+    )
+    .await;
+    assert_eq!(
+        again.header("location").as_deref(),
+        Some("/login?provider_error=login_expired")
+    );
+    assert_eq!(
+        audit_count(&db, "login", "failed", Some("login_expired")).await,
+        1
     );
 }

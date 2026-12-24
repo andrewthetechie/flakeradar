@@ -522,11 +522,58 @@ pub async fn reset(
 mod tests {
     use chrono::Utc;
     use flakeradar_core::auth::{AccessLevel, Caller};
-    use flakeradar_test_support::TestDb;
-    use sea_orm::ConnectionTrait as _;
+    use flakeradar_test_support::{FIXTURE_INSTANT, TestDb};
+    use sea_orm::{ConnectionTrait as _, Statement};
 
     use super::{Confirmation, record};
     use crate::auth::{NewUser, create_user};
+
+    #[tokio::test]
+    async fn a_non_object_detail_still_records_the_audit_entry() {
+        let db = TestDb::new().await.expect("a test database");
+        let now = FIXTURE_INSTANT.fixed_offset();
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "INSERT INTO users \
+                 (username, username_key, password_hash, access_level, all_repos, \
+                  created_at, created_by_name) \
+                 VALUES ('ada', 'ada', 'placeholder', 'read', true, now(), 'test') \
+                 RETURNING id"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the User inserts")
+            .expect("one id row");
+        let user_id: i64 = row.try_get("", "id").expect("an id");
+        let detail = serde_json::json!(["not", "an", "object"]);
+        record(
+            db.connection(),
+            "totp.disable",
+            user_id,
+            &Caller::cli(),
+            None,
+            now,
+            Some(detail.clone()),
+        )
+        .await
+        .expect("the Audit entry writes");
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                format!(
+                    "SELECT detail FROM audit_events \
+                      WHERE action = 'totp.disable' AND target = '{user_id}'"
+                ),
+            ))
+            .await
+            .expect("the Audit row reads")
+            .expect("one row");
+        let saved: serde_json::Value = row.try_get("", "detail").expect("detail");
+        assert_eq!(saved, detail);
+    }
 
     #[tokio::test]
     async fn a_non_object_audit_detail_keeps_its_shape_without_a_name() {
@@ -563,7 +610,7 @@ mod tests {
         .expect("the audit entry writes");
         let row = db
             .connection()
-            .query_one_raw(sea_orm::Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 sea_orm::DbBackend::Postgres,
                 "SELECT detail::text AS detail FROM audit_events WHERE action = 'totp.test' \
                  ORDER BY id DESC LIMIT 1"
