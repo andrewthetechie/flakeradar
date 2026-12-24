@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flakeradar::settings::Secret;
-use flakeradar::trackers::forgejo::{Answer, Api, ForgejoTracker, TransportError};
+use flakeradar::trackers::forgejo::{Answer, Api, ForgejoTracker, Success, TransportError};
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::policy::Verdict;
 use flakeradar::trackers::{
@@ -19,6 +19,7 @@ use flakeradar::trackers::{
 };
 use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::trackers::TrackerRow;
+use flakeradar_test_support::CapturedLog;
 use reqwest::Method;
 use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path, query_param};
@@ -1926,4 +1927,1151 @@ async fn a_real_forgejo_finds_an_issue_by_key_or_url_and_refuses_pull_requests()
         .expect_err("a pull request is not an issue");
     assert_eq!(error.verdict, Verdict::NotFound);
     assert!(error.detail.contains("pull request"), "{}", error.detail);
+}
+
+#[test]
+fn forgejo_trackers_expose_their_row_api_name_kind_and_limits() {
+    let tracker = tracker_at("http://127.0.0.1:1/forge/", "token");
+    assert_eq!(tracker.row().id, 1);
+    assert_eq!(tracker.row().name, "Forgejo");
+    assert_eq!(tracker.api().base_url(), "http://127.0.0.1:1/forge/api/v1");
+    assert_eq!(tracker.name(), "Forgejo");
+    assert_eq!(tracker.kind(), TrackerKind::Forgejo);
+    assert_eq!(
+        tracker.limits(),
+        TrackerLimits {
+            title_max_chars: 255,
+            body_max_chars: 65_536,
+            state_batch: 1,
+        }
+    );
+}
+
+#[test]
+fn forgejo_answers_classify_and_read_typed_fields() {
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    let classify = |status: u16, success: Success| {
+        Answer::new(status, HeaderMap::new(), "{}").classify(success)
+    };
+    assert_eq!(classify(200, Success::Created), Verdict::Other);
+    assert_eq!(classify(201, Success::Ok), Verdict::Other);
+    assert_eq!(classify(204, Success::Created), Verdict::Other);
+    assert_eq!(classify(200, Success::Ok), Verdict::Accepted);
+    assert_eq!(classify(201, Success::Created), Verdict::Accepted);
+    assert_eq!(classify(204, Success::NoContent), Verdict::Accepted);
+    assert_eq!(classify(500, Success::Ok), Verdict::Other);
+    assert_eq!(classify(429, Success::Ok), Verdict::RateLimited);
+
+    let named = |text: &str| Answer::new(400, HeaderMap::new(), text).repository_full_name();
+    assert_eq!(
+        named(r#"{"repository":{"full_name":42}}"#),
+        None,
+        "a non-string full_name is refused"
+    );
+    assert_eq!(
+        named(r#"{"repository":{"full_name":"   "}}"#),
+        None,
+        "a blank full_name is refused"
+    );
+    assert_eq!(
+        named(r#"{"repository":{"full_name":" acme/app "}}"#).as_deref(),
+        Some("acme/app")
+    );
+
+    let message = |text: &str| Answer::new(400, HeaderMap::new(), text).error_message();
+    assert_eq!(message("not json"), "non-JSON answer");
+    assert_eq!(message(r#"{"message":"bad"}"#), "bad");
+    assert_eq!(message(r#"{"message":"","errors":["first"]}"#), "first");
+    assert_eq!(message(r#"{"errors":[""]}"#), "answer without a message");
+    assert_eq!(message(r#"{"errors":[]}"#), "answer without a message");
+    assert_eq!(
+        message(r#"{"errors":"not a list"}"#),
+        "answer without a message"
+    );
+
+    let number = |text: &str| Answer::new(201, HeaderMap::new(), text).issue_number();
+    assert_eq!(number(r#"{"number":7}"#), Some(7));
+    assert_eq!(number(r#"{"number":"7"}"#), None);
+    assert_eq!(number(r#"{"number":0}"#), None);
+    assert_eq!(number(r#"{"number":2147483648}"#), None);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "retry-after",
+        HeaderValue::from_bytes(b"60\xff").expect("an opaque header value"),
+    );
+    headers.insert(
+        "x-ratelimit-remaining",
+        HeaderValue::from_bytes(b"9\xff").expect("an opaque header value"),
+    );
+    let opaque = Answer::new(429, headers, "{}");
+    assert_eq!(
+        opaque.retry_after(),
+        None,
+        "an unreadable retry time is none"
+    );
+    assert_eq!(opaque.remaining_text(), "unknown");
+}
+
+#[tokio::test]
+async fn a_malformed_forgejo_address_is_an_unreachable_error() {
+    let error = tracker_at("http://[::1", "forgejo_secret_token")
+        .check_connection()
+        .await
+        .expect_err("the malformed base URL is refused before any request");
+    assert_eq!(error.verdict, Verdict::Unreachable);
+    assert_eq!(error.status, None);
+    assert!(
+        error.detail.contains("invalid Forgejo URL"),
+        "{}",
+        error.detail
+    );
+}
+
+#[tokio::test]
+async fn stub_html_url_must_name_the_issue_in_the_tracked_repository() {
+    const TOKEN: &str = "forgejo_secret_token";
+    for (html_url, accepted) in [
+        (Some("{server}/forge/acme/app/issues/7/".to_owned()), true),
+        (Some("{server}/forge".to_owned()), false),
+        (
+            Some("{server}/forge/acme/other/issues/7/".to_owned()),
+            false,
+        ),
+        (Some("{server}/forge/acme/app/issues/8/".to_owned()), false),
+        (Some("{server}/acme/app/issues/7/".to_owned()), false),
+        (
+            Some("{server}/forgery/acme/app/issues/7/".to_owned()),
+            false,
+        ),
+        (Some("{server}/forge/acme/app/pulls/7/".to_owned()), false),
+        (
+            Some("https://elsewhere.example/forge/acme/app/issues/7".to_owned()),
+            false,
+        ),
+        (
+            Some("{server}/forge/acme/app/issues/7/?x=1".to_owned()),
+            false,
+        ),
+        (
+            Some("{server}/forge/acme/app/issues/7/#frag".to_owned()),
+            false,
+        ),
+        (Some(String::new()), false),
+        (Some("javascript:alert(1)".to_owned()), false),
+        (None, false),
+    ] {
+        let server = MockServer::start().await;
+        let base = format!("{}{}", server.uri(), "/forge");
+        let rendered = html_url
+            .as_ref()
+            .map(|url| url.replace("{server}", &server.uri()));
+        mount(
+            &server,
+            "GET",
+            "/forge/api/v1/repos/acme/app/labels",
+            ResponseTemplate::new(200).set_body_json(json!([{"id": 5, "name": "flakeradar"}])),
+        )
+        .await;
+        let mut body = json!({
+            "number": 7,
+            "state": "open",
+            "labels": [{"id": 5, "name": "flakeradar"}]
+        });
+        if let Some(url) = &rendered {
+            body["html_url"] = json!(url);
+        }
+        mount(
+            &server,
+            "POST",
+            "/forge/api/v1/repos/acme/app/issues",
+            ResponseTemplate::new(201).set_body_json(body),
+        )
+        .await;
+        let created = tracker_at(&base, TOKEN)
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect("the issue creates");
+        assert_eq!(created.issue_id, "7", "{html_url:?}");
+        assert_eq!(created.key, "#7", "{html_url:?}");
+        let fallback = format!("{base}/acme/app/issues/7");
+        if accepted {
+            assert_eq!(
+                created.url,
+                rendered.expect("an accepted URL is present"),
+                "a matching html_url is kept"
+            );
+        } else {
+            assert_eq!(
+                created.url, fallback,
+                "hostile html_url {html_url:?} falls back to the web base"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers refused label creation, create refusal, redirect and dropped label"
+)]
+async fn stub_create_issue_refusals_and_a_dropped_label_are_reported() {
+    const TOKEN: &str = "forgejo_secret_token";
+
+    let refused_label = MockServer::start().await;
+    mount(
+        &refused_label,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(200).set_body_json(json!([])),
+    )
+    .await;
+    mount(
+        &refused_label,
+        "POST",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(403).set_body_json(json!({"message": "denied"})),
+    )
+    .await;
+    let error = tracker_at(&refused_label.uri(), TOKEN)
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a refused label creation stops the create");
+    assert_eq!(error.verdict, Verdict::RepoDenied);
+    assert_eq!(error.status, Some(403));
+    assert!(
+        error.detail.contains("Forgejo answered 403: denied"),
+        "{}",
+        error.detail
+    );
+    assert_eq!(
+        requested_calls(&refused_label).await,
+        vec![
+            ("GET".to_owned(), "/api/v1/repos/acme/app/labels".to_owned()),
+            (
+                "POST".to_owned(),
+                "/api/v1/repos/acme/app/labels".to_owned()
+            ),
+        ]
+    );
+
+    let refused_create = MockServer::start().await;
+    mount(
+        &refused_create,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 5, "name": "flakeradar"}])),
+    )
+    .await;
+    mount(
+        &refused_create,
+        "POST",
+        "/api/v1/repos/acme/app/issues",
+        ResponseTemplate::new(403).set_body_json(json!({"message": "denied"})),
+    )
+    .await;
+    let error = tracker_at(&refused_create.uri(), TOKEN)
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a refused issue creation is an error");
+    assert_eq!(error.verdict, Verdict::RepoDenied);
+    assert_eq!(error.status, Some(403));
+    assert!(
+        error.detail.contains("Forgejo answered 403: denied"),
+        "{}",
+        error.detail
+    );
+
+    let redirected = MockServer::start().await;
+    mount(
+        &redirected,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 5, "name": "flakeradar"}])),
+    )
+    .await;
+    mount(
+        &redirected,
+        "POST",
+        "/api/v1/repos/acme/app/issues",
+        ResponseTemplate::new(302)
+            .insert_header("location", "https://elsewhere.example/acme/app/issues/7"),
+    )
+    .await;
+    let error = tracker_at(&redirected.uri(), TOKEN)
+        .create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a cross-origin write redirect is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, Some(302));
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+
+    let dropped = MockServer::start().await;
+    mount(
+        &dropped,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 5, "name": "flakeradar"}])),
+    )
+    .await;
+    mount(
+        &dropped,
+        "POST",
+        "/api/v1/repos/acme/app/issues",
+        ResponseTemplate::new(201).set_body_json(json!({
+            "number": 7,
+            "state": "open",
+            "labels": []
+        })),
+    )
+    .await;
+    mount(
+        &dropped,
+        "POST",
+        "/api/v1/repos/acme/app/issues/7/labels",
+        ResponseTemplate::new(403).set_body_json(json!({"message": "denied"})),
+    )
+    .await;
+    let (result, logged) =
+        CapturedLog::during_call(tracker_at(&dropped.uri(), TOKEN).create_issue(CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        }))
+        .await;
+    let created = result.expect("the issue still creates when its label is refused");
+    assert_eq!(created.issue_id, "7");
+    assert_eq!(created.url, format!("{}/acme/app/issues/7", dropped.uri()));
+    let warnings = logged
+        .lines()
+        .filter(|line| line.contains("Forgejo created the issue without its label"))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{logged}");
+    assert!(warnings[0].contains("acme/app"), "{logged}");
+    assert!(warnings[0].contains("number=7"), "{logged}");
+    assert!(warnings[0].contains("label=flakeradar"), "{logged}");
+    assert!(warnings[0].contains("denied"), "{logged}");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers key and URL parsing, agreement and destination refusal"
+)]
+async fn stub_find_issue_checks_keys_urls_and_destinations() {
+    const TOKEN: &str = "forgejo_secret_token";
+    let server = MockServer::start().await;
+    let good_url = format!("{}/acme/app/issues/7", server.uri());
+    mount(
+        &server,
+        "GET",
+        "/api/v1/repos/acme/app/issues/7",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7,
+            "state": "open",
+            "html_url": good_url
+        })),
+    )
+    .await;
+    let tracker = tracker_at(&server.uri(), TOKEN);
+    let found = tracker
+        .find_issue("acme/app", Some(" 7 "), None)
+        .await
+        .expect("whitespace around a key is ignored");
+    assert_eq!(found.issue_id, "7");
+    assert_eq!(found.key, "#7");
+    assert_eq!(found.url, good_url);
+    let found = tracker
+        .find_issue("acme/app", None, Some(&good_url))
+        .await
+        .expect("the URL finds the issue");
+    assert_eq!(found.issue_id, "7");
+    let found = tracker
+        .find_issue("acme/app", Some("#7"), Some(&good_url))
+        .await
+        .expect("agreeing key and URL are accepted");
+    assert_eq!(found.key, "#7");
+
+    let before = server.received_requests().await.expect("record").len();
+    let mismatch = tracker
+        .find_issue("acme/app", Some("8"), Some(&good_url))
+        .await
+        .expect_err("disagreeing key and URL are refused");
+    assert_eq!(mismatch.verdict, Verdict::NotFound);
+    assert_eq!(
+        mismatch.detail,
+        "the key and url name different Forgejo issues"
+    );
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        before,
+        "a mismatch sends no request"
+    );
+
+    for (key, url, expected) in [
+        (
+            Some("not-a-key"),
+            None,
+            "the issue key is not a Forgejo issue number",
+        ),
+        (
+            Some("0"),
+            None,
+            "the issue key is not a Forgejo issue number",
+        ),
+        (None, None, "a key or a url is required"),
+        (
+            None,
+            Some(String::new()),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some("javascript:alert(1)".to_owned()),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some("https://elsewhere.example/acme/app/issues/7".to_owned()),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/acme/app/issues/7?x=1", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/acme/app/issues/7#frag", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/acme/app/issues/0", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/acme/app/issues/2147483648", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/acme/app/pulls/7", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/acme/7", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+        (
+            None,
+            Some(format!("{}/other/repo/issues/7", server.uri())),
+            "url must be an issue in acme/app",
+        ),
+    ] {
+        let error = tracker
+            .find_issue("acme/app", key, url.as_deref())
+            .await
+            .expect_err("the bad key or URL is refused");
+        assert_eq!(error.verdict, Verdict::NotFound, "{key:?} {url:?}");
+        assert_eq!(error.status, None, "{key:?} {url:?}");
+        assert!(
+            error.detail.contains(expected),
+            "{key:?} {url:?}: {}",
+            error.detail
+        );
+    }
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        before,
+        "a refused key or URL sends no request"
+    );
+
+    let subpath_server = MockServer::start().await;
+    mount(
+        &subpath_server,
+        "GET",
+        "/forge/api/v1/repos/acme/app/issues/7",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7,
+            "state": "open",
+            "html_url": format!("{}/forge/acme/app/issues/7", subpath_server.uri())
+        })),
+    )
+    .await;
+    let subpath = tracker_at(&format!("{}/forge", subpath_server.uri()), TOKEN);
+    let error = subpath
+        .find_issue(
+            "acme/app",
+            None,
+            Some(&format!(
+                "{}/forgery/acme/app/issues/7",
+                subpath_server.uri()
+            )),
+        )
+        .await
+        .expect_err("a path with a base-prefix lookalike is refused");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    let found = subpath
+        .find_issue(
+            "acme/app",
+            None,
+            Some(&format!("{}/forge/acme/app/issues/7", subpath_server.uri())),
+        )
+        .await
+        .expect("a URL under the tracker's base path is accepted");
+    assert_eq!(found.issue_id, "7");
+    let error = subpath
+        .find_issue(
+            "acme/app",
+            None,
+            Some(&format!("{}/forge", subpath_server.uri())),
+        )
+        .await
+        .expect_err("the base path alone is not an issue URL");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    assert!(error.detail.starts_with("url must be an issue in acme/app"));
+
+    let pull = MockServer::start().await;
+    mount(
+        &pull,
+        "GET",
+        "/api/v1/repos/acme/app/issues/9",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "number": 9,
+            "state": "open",
+            "pull_request": {"url": "https://example.test/pulls/9"}
+        })),
+    )
+    .await;
+    let error = tracker_at(&pull.uri(), TOKEN)
+        .find_issue("acme/app", Some("9"), None)
+        .await
+        .expect_err("a pull request is not an issue");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    assert_eq!(error.status, Some(200));
+    assert!(error.detail.contains("pull request"), "{}", error.detail);
+}
+
+async fn moved_to(base_suffix: &str, final_path: &str, location: Option<&str>, want_to: &str) {
+    let server = MockServer::start().await;
+    let base = format!("{}{}", server.uri(), base_suffix);
+    let initial = format!("{base_suffix}/api/v1/repos/acme/app/issues/12");
+    mount(
+        &server,
+        "GET",
+        &initial,
+        ResponseTemplate::new(302).insert_header("location", final_path),
+    )
+    .await;
+    let resolved = location.map(|value| value.replace("{base}", &server.uri()));
+    let mut response = ResponseTemplate::new(404).set_body_json(json!({"message": "missing"}));
+    if let Some(location) = &resolved {
+        response = response.insert_header("location", location.as_str());
+    }
+    mount(&server, "GET", final_path, response).await;
+    let reference = issue_ref("acme/app", "12");
+    let outcomes = tracker_at(&base, TOKEN_MOVED)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("the redirected 404 is an outcome, not an error");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(IssueOutcome::Moved {
+                to,
+                readable: None
+            }) if to == want_to
+        ),
+        "{base_suffix} {final_path} {location:?}: {outcomes:?}"
+    );
+}
+
+const TOKEN_MOVED: &str = "forgejo_secret_token";
+
+#[tokio::test]
+async fn stub_moved_destinations_come_from_location_or_final_url() {
+    moved_to("", "/health", Some("/health"), "acme/app").await;
+    moved_to("/forge", "/health", Some("{base}/not-a-repo"), "acme/app").await;
+    moved_to("/forge", "/forge", None, "acme/app").await;
+    moved_to(
+        "/forge",
+        "/forge/acme/new/issues/12",
+        Some("{base}/forge/api/v1/repos/acme/new/issues/12"),
+        "acme/new",
+    )
+    .await;
+    moved_to(
+        "/forge",
+        "/forge/acme/new/issues/12",
+        Some("{base}/forge/repos/acme/new/issues/12"),
+        "acme/new",
+    )
+    .await;
+    moved_to(
+        "/forge",
+        "/forge/acme/new/issues/12",
+        Some("{base}/forge/acme/new/pulls/12"),
+        "acme/new",
+    )
+    .await;
+    moved_to(
+        "/forge",
+        "/health",
+        Some("/forge/acme/new/issues/12"),
+        "acme/new",
+    )
+    .await;
+    moved_to(
+        "/forge",
+        "/health",
+        Some("{base}/forgery/acme/new/issues/12"),
+        "acme/app",
+    )
+    .await;
+    moved_to("/forge", "/forge/acme/new/issues/12", None, "acme/new").await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table covers issue html_url validation, states and pull-request refusal"
+)]
+async fn stub_read_states_checks_html_urls_states_and_pull_requests() {
+    const TOKEN: &str = "forgejo_secret_token";
+    const STORED: &str = "https://stored.example/acme/app/issues/12";
+    let reference = IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "#12".to_owned(),
+        url: STORED.to_owned(),
+    };
+    for (html_url, kept) in [
+        (Some("{server}/acme/app/issues/12/".to_owned()), true),
+        (Some("{server}/acme/other/issues/12/".to_owned()), false),
+        (Some("{server}/acme/app/issues/13/".to_owned()), false),
+        (
+            Some("https://elsewhere.example/acme/app/issues/12".to_owned()),
+            false,
+        ),
+        (Some("{server}/acme/app/issues/12/?x=1".to_owned()), false),
+        (Some("{server}/acme/app/issues/12/#frag".to_owned()), false),
+        (Some("javascript:alert(1)".to_owned()), false),
+        (Some(String::new()), false),
+        (None, false),
+    ] {
+        let server = MockServer::start().await;
+        let rendered = html_url
+            .as_ref()
+            .map(|url| url.replace("{server}", &server.uri()));
+        let mut body = json!({"number": 12, "state": "open"});
+        if let Some(url) = rendered.as_ref() {
+            body["html_url"] = if url == "42" { json!(42) } else { json!(url) };
+        } else {
+            body["html_url"] = json!(42);
+        }
+        mount(
+            &server,
+            "GET",
+            "/api/v1/repos/acme/app/issues/12",
+            ResponseTemplate::new(200).set_body_json(body),
+        )
+        .await;
+        let outcomes = tracker_at(&server.uri(), TOKEN)
+            .read_states(std::slice::from_ref(&reference))
+            .await
+            .expect("the issue reads");
+        let expected = if kept {
+            rendered.expect("a kept URL is present")
+        } else {
+            STORED.to_owned()
+        };
+        assert!(
+            matches!(
+                outcomes.first(),
+                Some(IssueOutcome::Open(found)) if found.url == expected && found.state == IssueState::Open
+            ),
+            "{html_url:?}: {outcomes:?}"
+        );
+    }
+
+    for (body, expected_reason, expected_state) in [
+        (
+            json!({"number": 12, "state": "closed", "labels": []}),
+            CloseReason::Completed,
+            IssueState::Open,
+        ),
+        (
+            json!({
+                "number": 12,
+                "state": "closed",
+                "labels": [{"id": 7, "name": "wontfix"}]
+            }),
+            CloseReason::Declined,
+            IssueState::Declined,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/api/v1/repos/acme/app/issues/12",
+            ResponseTemplate::new(200).set_body_json(body.clone()),
+        )
+        .await;
+        let outcomes = tracker_at(&server.uri(), TOKEN)
+            .read_states(std::slice::from_ref(&reference))
+            .await
+            .expect("the closed issue reads");
+        assert!(
+            matches!(
+                outcomes.first(),
+                Some(IssueOutcome::Closed { issue, reason })
+                    if *reason == expected_reason && issue.state == expected_state
+            ),
+            "{body}: {outcomes:?}"
+        );
+    }
+
+    let unknown = MockServer::start().await;
+    mount(
+        &unknown,
+        "GET",
+        "/api/v1/repos/acme/app/issues/12",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "draft",
+            "html_url": format!("{}/acme/app/issues/12", unknown.uri())
+        })),
+    )
+    .await;
+    let outcomes = tracker_at(&unknown.uri(), TOKEN)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("an unknown state reads as unchanged");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(IssueOutcome::Unchanged(found))
+                if found.url == format!("{}/acme/app/issues/12", unknown.uri())
+        ),
+        "{outcomes:?}"
+    );
+
+    for pull_request in [json!({"url": "https://example.test/pulls/12"}), Json::Null] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/api/v1/repos/acme/app/issues/12",
+            ResponseTemplate::new(200).set_body_json(json!({
+                "number": 12,
+                "state": "open",
+                "pull_request": pull_request
+            })),
+        )
+        .await;
+        let outcomes = tracker_at(&server.uri(), TOKEN)
+            .read_states(std::slice::from_ref(&reference))
+            .await
+            .expect("the issue reads");
+        if pull_request.is_null() {
+            assert!(
+                matches!(outcomes.first(), Some(IssueOutcome::Open(_))),
+                "a null pull_request is an issue: {outcomes:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    outcomes.first(),
+                    Some(IssueOutcome::NotFound {
+                        destination_readable: true
+                    })
+                ),
+                "a pull request is not an issue: {outcomes:?}"
+            );
+            assert_eq!(
+                requested_calls(&server).await,
+                vec![(
+                    "GET".to_owned(),
+                    "/api/v1/repos/acme/app/issues/12".to_owned()
+                )],
+                "no probe is sent for a pull request"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers cleanup failure statuses, malformed labels and a refused declined label"
+)]
+async fn stub_close_label_cleanup_and_declined_label_failures_are_reported() {
+    const TOKEN: &str = "forgejo_secret_token";
+    let reference = issue_ref("acme/app", "12");
+
+    for (status, verdict, message) in [
+        (200, Verdict::Other, "answer without a message"),
+        (403, Verdict::RepoDenied, "denied"),
+    ] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "PATCH",
+            "/api/v1/repos/acme/app/issues/12",
+            ResponseTemplate::new(201).set_body_json(json!({
+                "number": 12,
+                "state": "closed",
+                "labels": [{"id": 8, "name": "wontfix"}]
+            })),
+        )
+        .await;
+        let response = if status == 403 {
+            ResponseTemplate::new(403).set_body_json(json!({"message": message}))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({}))
+        };
+        mount(
+            &server,
+            "DELETE",
+            "/api/v1/repos/acme/app/issues/12/labels/8",
+            response,
+        )
+        .await;
+        let error = tracker_at(&server.uri(), TOKEN)
+            .close(&reference, CloseReason::Completed)
+            .await
+            .expect_err("a refused label delete fails the close");
+        assert_eq!(error.verdict, verdict, "{status}");
+        assert_eq!(error.status, Some(status), "{status}");
+        assert!(
+            error.detail.contains(&format!("Forgejo answered {status}")),
+            "{status}: {}",
+            error.detail
+        );
+        if status == 403 {
+            assert!(error.detail.contains("denied"), "{}", error.detail);
+        } else {
+            assert!(error.detail.contains(message), "{}", error.detail);
+        }
+    }
+
+    let bad_labels = MockServer::start().await;
+    mount(
+        &bad_labels,
+        "PATCH",
+        "/api/v1/repos/acme/app/issues/12",
+        ResponseTemplate::new(201).set_body_json(json!({
+            "number": 12,
+            "state": "closed",
+            "labels": [
+                null,
+                "not an object",
+                {"id": "8", "name": "wontfix"},
+                {"id": -1, "name": "wontfix"},
+                {"id": 8, "name": "other"}
+            ]
+        })),
+    )
+    .await;
+    tracker_at(&bad_labels.uri(), TOKEN)
+        .close(&reference, CloseReason::Completed)
+        .await
+        .expect("malformed label entries are ignored");
+    assert_eq!(
+        requested_calls(&bad_labels).await,
+        vec![(
+            "PATCH".to_owned(),
+            "/api/v1/repos/acme/app/issues/12".to_owned()
+        )],
+        "no delete is sent for a malformed label entry"
+    );
+
+    let refused_declined = MockServer::start().await;
+    mount(
+        &refused_declined,
+        "GET",
+        "/api/v1/repos/acme/app/labels",
+        ResponseTemplate::new(200).set_body_json(json!([{"id": 8, "name": "wontfix"}])),
+    )
+    .await;
+    mount(
+        &refused_declined,
+        "POST",
+        "/api/v1/repos/acme/app/issues/12/labels",
+        ResponseTemplate::new(403).set_body_json(json!({"message": "denied"})),
+    )
+    .await;
+    let error = tracker_at(&refused_declined.uri(), TOKEN)
+        .close(&reference, CloseReason::Declined)
+        .await
+        .expect_err("a refused declined label stops the close");
+    assert_eq!(error.verdict, Verdict::RepoDenied);
+    assert_eq!(error.status, Some(403));
+    assert_eq!(
+        requested_calls(&refused_declined).await,
+        vec![
+            ("GET".to_owned(), "/api/v1/repos/acme/app/labels".to_owned()),
+            (
+                "POST".to_owned(),
+                "/api/v1/repos/acme/app/issues/12/labels".to_owned()
+            ),
+        ],
+        "the issue is not closed after its label was refused"
+    );
+}
+
+async fn requested_calls(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .expect("the stub records requests")
+        .iter()
+        .map(|request| {
+            (
+                request.method.as_str().to_owned(),
+                request.url.path().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stub_an_unusable_stored_issue_id_is_refused_and_reads_unchanged() {
+    let tracker = tracker_at("http://127.0.0.1:1", "forgejo_secret_token");
+    for id in ["not-a-number", "0", "-1", "2147483648"] {
+        let bad = IssueRef {
+            tracker_id: 1,
+            destination: "acme/app".to_owned(),
+            issue_id: id.to_owned(),
+            key: format!("#{id}"),
+            url: "https://stored.example/acme/app/issues/12".to_owned(),
+        };
+        let error = tracker
+            .comment(&bad, "note")
+            .await
+            .expect_err("a bad comment id is refused");
+        assert_eq!(error.verdict, Verdict::Other, "{id}");
+        assert_eq!(error.status, None, "{id}");
+        assert_eq!(
+            error.detail, "the stored issue id is not a Forgejo issue number",
+            "{id}"
+        );
+        let error = tracker
+            .close(&bad, CloseReason::Completed)
+            .await
+            .expect_err("a bad close id is refused");
+        assert_eq!(error.verdict, Verdict::Other, "{id}");
+        assert_eq!(error.status, None, "{id}");
+        let error = tracker
+            .reopen(&bad)
+            .await
+            .expect_err("a bad reopen id is not found");
+        assert_eq!(error.verdict, Verdict::NotFound, "{id}");
+        assert_eq!(error.status, None, "{id}");
+        let outcomes = tracker
+            .read_states(std::slice::from_ref(&bad))
+            .await
+            .expect("a bad read id is unchanged");
+        assert!(
+            matches!(
+                outcomes.first(),
+                Some(IssueOutcome::Unchanged(found))
+                    if found.issue_id == bad.issue_id
+                        && found.key == bad.key
+                        && found.url == bad.url
+                        && found.destination == bad.destination
+                        && found.state == IssueState::Open
+                        && found.close_reason == CloseReason::NoReason
+            ),
+            "{id}: {outcomes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stub_find_issue_surfaces_a_failed_issue_answer() {
+    for (status, body, verdict, message) in [
+        (
+            403,
+            json!({"message": "denied"}),
+            Verdict::RepoDenied,
+            "Forgejo answered 403: denied",
+        ),
+        (
+            500,
+            json!({"unexpected": true}),
+            Verdict::Other,
+            "Forgejo answered 500: answer without a message",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/api/v1/repos/acme/app/issues/7",
+            ResponseTemplate::new(status).set_body_json(body),
+        )
+        .await;
+        let error = tracker_at(&server.uri(), "forgejo_secret_token")
+            .find_issue("acme/app", Some("7"), None)
+            .await
+            .expect_err("a non-success find answer is an error");
+        assert_eq!(error.verdict, verdict, "{status}");
+        assert_eq!(error.status, Some(status), "{status}");
+        assert_eq!(error.detail, message, "{status}");
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers check, comment, close, reopen, a case-only rename and a missing number"
+)]
+async fn stub_success_paths_and_a_repository_renamed_only_in_case() {
+    const TOKEN: &str = "forgejo_secret_token";
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "GET",
+        "/api/v1/repos/issues/search",
+        ResponseTemplate::new(200).set_body_json(json!([])),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/api/v1/repos/acme/app/issues/12/comments",
+        ResponseTemplate::new(201).set_body_json(json!({"id": 1})),
+    )
+    .await;
+    mount(
+        &server,
+        "PATCH",
+        "/api/v1/repos/acme/app/issues/12",
+        ResponseTemplate::new(201).set_body_json(json!({
+            "number": 12,
+            "state": "closed",
+            "labels": []
+        })),
+    )
+    .await;
+    let tracker = tracker_at(&server.uri(), TOKEN);
+    assert_eq!(
+        tracker
+            .check_connection()
+            .await
+            .expect("a JSON array answer is connected"),
+        "Connected"
+    );
+    let reference = issue_ref("acme/app", "12");
+    tracker
+        .comment(&reference, "note")
+        .await
+        .expect("a comment 201 is accepted");
+    tracker
+        .close(&reference, CloseReason::Completed)
+        .await
+        .expect("a close without the declined label succeeds");
+    tracker
+        .reopen(&reference)
+        .await
+        .expect("a reopen 201 is accepted");
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![
+            ("GET".to_owned(), "/api/v1/repos/issues/search".to_owned()),
+            (
+                "POST".to_owned(),
+                "/api/v1/repos/acme/app/issues/12/comments".to_owned()
+            ),
+            (
+                "PATCH".to_owned(),
+                "/api/v1/repos/acme/app/issues/12".to_owned()
+            ),
+            (
+                "PATCH".to_owned(),
+                "/api/v1/repos/acme/app/issues/12".to_owned()
+            ),
+        ]
+    );
+
+    let same = MockServer::start().await;
+    mount(
+        &same,
+        "GET",
+        "/api/v1/repos/acme/app/issues/12",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "open",
+            "repository": {"full_name": "ACME/APP"},
+            "html_url": format!("{}/acme/app/issues/12", same.uri())
+        })),
+    )
+    .await;
+    let outcomes = tracker_at(&same.uri(), TOKEN)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("a case-only repository name stays in place");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(IssueOutcome::Open(found)) if found.destination == "acme/app"
+        ),
+        "{outcomes:?}"
+    );
+
+    let missing = MockServer::start().await;
+    let good = format!("{}/acme/app/issues/12/", missing.uri());
+    mount(
+        &missing,
+        "GET",
+        "/api/v1/repos/acme/app/issues/12",
+        ResponseTemplate::new(200).set_body_json(json!({
+            "state": "open",
+            "html_url": good
+        })),
+    )
+    .await;
+    let outcomes = tracker_at(&missing.uri(), TOKEN)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("an answer without a number keeps the stored id");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(IssueOutcome::Open(found))
+                if found.issue_id == "12" && found.key == "12" && found.url == good
+        ),
+        "{outcomes:?}"
+    );
 }
