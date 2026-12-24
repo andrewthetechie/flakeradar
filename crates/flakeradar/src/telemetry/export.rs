@@ -3,6 +3,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -399,25 +400,131 @@ fn log_exporter(export: &ExportSettings, signal: &SignalSettings) -> anyhow::Res
         .context("building the log exporter")
 }
 
+/// Admission to one span queue, until the batch leaves the exporter.
+///
+/// The SDK batch queue drops a span silently when its channel is full. This
+/// counter reserves one place for each accepted span until its exported batch
+/// finishes, so a full queue is refused here and counted in
+/// `flakeradar.queue.dropped`; the SDK channel never receives more spans than
+/// its own limit.
+#[derive(Debug)]
+struct SpanQueue {
+    limit: usize,
+    in_system: AtomicUsize,
+    warned: AtomicBool,
+    name: metrics::DroppedQueue,
+}
+
+impl SpanQueue {
+    fn new(limit: usize, name: metrics::DroppedQueue) -> Self {
+        Self {
+            limit,
+            in_system: AtomicUsize::new(0),
+            warned: AtomicBool::new(false),
+            name,
+        }
+    }
+
+    /// Reserves a place for one span, or answers `false` when the queue is full.
+    fn admit(&self) -> bool {
+        self.in_system
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.limit).then_some(current + 1)
+            })
+            .is_ok()
+    }
+
+    /// Releases the places of `count` spans whose batch left the exporter.
+    fn release(&self, count: usize) {
+        self.in_system.fetch_sub(count, Ordering::AcqRel);
+    }
+
+    /// Counts one span dropped because the queue is full.
+    fn drop_span(&self) {
+        metrics::dropped(self.name);
+        if !self.warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                name: "BatchSpanProcessor.SpanDroppingStarted",
+                target: "opentelemetry_sdk",
+                name = "BatchSpanProcessor.SpanDroppingStarted",
+                message = "BatchSpanProcessor dropped a Span due to queue full. No further log will be emitted for further drops until Shutdown.",
+            );
+        }
+    }
+}
+
+/// Holds the queue places of one batch until it leaves the exporter.
+#[derive(Debug)]
+struct AdmissionGuard {
+    queue: Arc<SpanQueue>,
+    count: usize,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.queue.release(self.count);
+    }
+}
+
 /// The last step before the wire: only what the allow-list names is sent.
 #[derive(Debug)]
-struct Listed(SpanExporter);
+struct Listed {
+    exporter: SpanExporter,
+    queue: Arc<SpanQueue>,
+}
 
 impl trace::SpanExporter for Listed {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        let _guard = AdmissionGuard {
+            queue: Arc::clone(&self.queue),
+            count: batch.len(),
+        };
         let listed: Vec<SpanData> = batch.into_iter().filter_map(allow::filter_span).collect();
         if listed.is_empty() {
             return Ok(());
         }
-        self.0.export(listed).await
+        self.exporter.export(listed).await
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
+        self.exporter.shutdown_with_timeout(timeout)
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        self.0.set_resource(resource);
+        self.exporter.set_resource(resource);
+    }
+}
+
+/// One span queue with admission counted before the SDK enqueue.
+#[derive(Debug)]
+struct AdmittedSpans {
+    inner: BatchSpanProcessor,
+    queue: Arc<SpanQueue>,
+}
+
+impl SpanProcessor for AdmittedSpans {
+    fn on_start(&self, span: &mut trace::Span, cx: &Context) {
+        self.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        if self.queue.admit() {
+            self.inner.on_end(span);
+        } else {
+            self.queue.drop_span();
+        }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
     }
 }
 
@@ -425,8 +532,8 @@ impl trace::SpanExporter for Listed {
 /// a request, Report or background span when a collector is slow.
 #[derive(Debug)]
 struct SplitSpans {
-    main: BatchSpanProcessor,
-    statements: BatchSpanProcessor,
+    main: AdmittedSpans,
+    statements: AdmittedSpans,
 }
 
 /// Joins the two results of a processor call into one answer.
@@ -527,18 +634,23 @@ impl ShouldSample for OwnDecision {
 fn span_processor(
     export: &ExportSettings,
     signal: &SignalSettings,
-) -> anyhow::Result<BatchSpanProcessor> {
+    label: metrics::DroppedQueue,
+) -> anyhow::Result<AdmittedSpans> {
     let limits = export.span_batch;
     let batch = trace::BatchConfigBuilder::default()
         .with_max_queue_size(limits.max_queue)
         .with_max_export_batch_size(limits.max_batch)
         .with_scheduled_delay(limits.delay)
         .build();
-    Ok(
-        BatchSpanProcessor::builder(Listed(span_exporter(export, signal)?))
-            .with_batch_config(batch)
-            .build(),
-    )
+    let queue = Arc::new(SpanQueue::new(limits.max_queue, label));
+    let listed = Listed {
+        exporter: span_exporter(export, signal)?,
+        queue: Arc::clone(&queue),
+    };
+    let inner = BatchSpanProcessor::builder(listed)
+        .with_batch_config(batch)
+        .build();
+    Ok(AdmittedSpans { inner, queue })
 }
 
 fn tracer_provider(
@@ -547,8 +659,8 @@ fn tracer_provider(
     resource: Resource,
 ) -> anyhow::Result<SdkTracerProvider> {
     let processor = SplitSpans {
-        main: span_processor(export, signal)?,
-        statements: span_processor(export, signal)?,
+        main: span_processor(export, signal, metrics::DroppedQueue::Spans)?,
+        statements: span_processor(export, signal, metrics::DroppedQueue::StatementSpans)?,
     };
     Ok(SdkTracerProvider::builder()
         .with_resource(resource)

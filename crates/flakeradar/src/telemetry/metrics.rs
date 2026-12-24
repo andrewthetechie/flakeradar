@@ -401,13 +401,17 @@ where
     }
 }
 
-/// A queue in memory that drops work when it is full.
+/// A queue in memory that drops work or spans when it is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DroppedQueue {
     /// Issue filing.
     Filing,
     /// Webhook delivery.
     Webhook,
+    /// The export queue of request, Report, background and outbound spans.
+    Spans,
+    /// The export queue of SeaORM statement spans.
+    StatementSpans,
 }
 
 impl DroppedQueue {
@@ -417,6 +421,8 @@ impl DroppedQueue {
         match self {
             Self::Filing => "filing",
             Self::Webhook => "webhook",
+            Self::Spans => "spans",
+            Self::StatementSpans => "statement_spans",
         }
     }
 }
@@ -834,6 +840,36 @@ mod tests {
             drop(late);
             let done = harness.points();
             assert_eq!(named(&done, "flakeradar.report.queue.wait").len(), 2);
+        });
+    }
+
+    #[test]
+    fn aborted_outcomes_are_allowed_and_background_errors_are_not_metric_labels() {
+        with_layer(|harness| {
+            let report = spans::report(1, "junit", Duration::ZERO, None);
+            report.record("report.outcome", "aborted");
+            drop(report);
+            let background = spans::background(BackgroundTask::Prune, &[]);
+            background.record("error.type", "database");
+            drop(background);
+            let points = harness.points();
+            let report_points: Vec<_> = named(&points, "flakeradar.report.processing.duration");
+            assert_eq!(report_points.len(), 1);
+            assert_eq!(report_points[0].attributes["report.outcome"], "aborted");
+            assert_eq!(
+                report_points[0]
+                    .attributes
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["report.kind", "report.outcome"]
+            );
+            assert!(
+                points
+                    .iter()
+                    .all(|point| !point.attributes.values().any(|value| value == "database"))
+            );
+            assert!(named(&points, "flakeradar.background.duration").is_empty());
         });
     }
 

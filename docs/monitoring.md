@@ -129,7 +129,7 @@ carry:
 | `http.client.request.duration` | Histogram | `s` | Duration of outbound calls. |
 | `flakeradar.report.processing.duration` | Histogram | `s` | Duration of Report processing. |
 | `flakeradar.report.queue.wait` | Histogram | `s` | Time a Report waited in the queue. |
-| `flakeradar.queue.dropped` | Counter | `{item}` | Work dropped because a queue was full. |
+| `flakeradar.queue.dropped` | Counter | `{item}` | Work or spans dropped because a queue was full. |
 
 The metrics are recorded from spans, so the trace sampler does not change them.
 Their labels, and the labels of the gauges over OTLP, are listed in

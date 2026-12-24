@@ -12,18 +12,27 @@
 use std::time::Duration;
 
 use axum::http::Method;
+use flakeradar::settings::Secret;
 use flakeradar::telemetry::export::SHUTDOWN_LIMIT;
 use flakeradar::telemetry::gauges::{self, GAUGES};
 use flakeradar::telemetry::metrics::{self, DroppedQueue};
 use flakeradar::telemetry::spans::{self, BackgroundTask, Peer, TARGET};
 use flakeradar::totp_key::TotpKeys;
+use flakeradar::trackers::Tracker as _;
+use flakeradar::trackers::github::GithubTracker;
+use flakeradar::trackers::http::Http;
+use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
 use flakeradar_core::tracker::TrackerKind;
+use flakeradar_db::processing::ProcessingSettings;
+use flakeradar_db::trackers::TrackerRow;
 use flakeradar_test_support::{
-    Collector, FIXTURE_INSTANT, TestDb, flushed, make_job, make_pipeline, make_project,
-    make_report, make_test_case, make_tracker, telemetry, wait_until,
+    Behavior, Collector, FIXTURE_INSTANT, TestDb, flushed, make_job, make_junit, make_pipeline,
+    make_project, make_report, make_test_case, make_tracker, telemetry, wait_until,
 };
 use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use url::Url;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A tracker's error is set directly so the gauge sees one enabled failing and
 /// one disabled Tracker.
@@ -539,6 +548,178 @@ async fn the_last_export_after_stop_and_pool_close_carries_the_fresh_gauges() {
             last.iter().any(|point| point.name == def.otel_name),
             "the last export misses {}: {last:?}",
             def.otel_name
+        );
+    }
+}
+
+/// A Tracker row for the real outbound GitHub check.
+fn tracker_row(address: &str) -> TrackerRow {
+    TrackerRow {
+        id: 1,
+        name: "Tracker".to_owned(),
+        kind: TrackerKind::GitHub,
+        address: address.trim_end_matches('/').to_owned(),
+        issue_label: "flakeradar".to_owned(),
+        declined_label: "wontfix".to_owned(),
+        default_destination: None,
+        enabled: true,
+        is_default: true,
+        last_success_at: None,
+        last_error_at: None,
+        last_error: None,
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_four_pr2_metrics_arrive_from_real_producers() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t", "passed")]))
+        .create(&db)
+        .await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"login": "octocat", "id": 1})),
+        )
+        .mount(&server)
+        .await;
+    let github = GithubTracker::new(
+        tracker_row(&server.uri()),
+        Secret::new("token"),
+        Http::new().expect("the HTTP client builds"),
+    )
+    .expect("the GitHub Tracker builds");
+    let collector = Collector::start();
+    let test = telemetry(
+        &collector,
+        &[
+            ("OTEL_BSP_SCHEDULE_DELAY", "3600000"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "3600000"),
+        ],
+    );
+
+    DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("one Report is pending");
+    github.check_connection().await.expect("the check answers");
+    flushed(&test);
+
+    let points = collector.metrics();
+    let db_points: Vec<_> = points
+        .iter()
+        .filter(|point| point.name == "db.client.operation.duration")
+        .collect();
+    assert!(
+        db_points.iter().any(|point| {
+            point
+                .attributes
+                .get("db.operation.name")
+                .map(String::as_str)
+                == Some("store run")
+        }),
+        "a real database operation is measured: {db_points:?}"
+    );
+    let processing = points
+        .iter()
+        .rev()
+        .find(|point| point.name == "flakeradar.report.processing.duration")
+        .expect("the processing duration arrives");
+    assert_eq!(
+        processing
+            .attributes
+            .get("report.outcome")
+            .map(String::as_str),
+        Some("processed")
+    );
+    let wait = points
+        .iter()
+        .rev()
+        .find(|point| point.name == "flakeradar.report.queue.wait")
+        .expect("the queue wait arrives");
+    assert!(wait.value >= 0.0);
+    assert_eq!(wait.count, 1);
+    let client = points
+        .iter()
+        .rev()
+        .find(|point| point.name == "http.client.request.duration")
+        .expect("the outbound duration arrives");
+    assert_eq!(
+        client.attributes.get("peer.kind").map(String::as_str),
+        Some("github")
+    );
+    assert_eq!(
+        client
+            .attributes
+            .get("http.response.status_code")
+            .map(String::as_str),
+        Some("200")
+    );
+    assert_eq!(
+        client.attributes.get("url.scheme").map(String::as_str),
+        Some("http")
+    );
+    assert!(!client.attributes.contains_key("error.type"));
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_spans_from_both_queues_count_in_the_dropped_metric() {
+    let traces = Collector::start();
+    traces.set(Behavior::Hang);
+    let metrics_collector = Collector::start();
+    let traces_endpoint = format!("{}/v1/traces", traces.url());
+    let test = telemetry(
+        &metrics_collector,
+        &[
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &traces_endpoint),
+            ("OTEL_LOGS_EXPORTER", "none"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "2"),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "3600000"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "60000"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "3600000"),
+        ],
+    );
+    for _ in 0..20 {
+        let span = spans::server(&Method::GET, Some("/api/tests"));
+        drop(span);
+    }
+    let outer = tracing::info_span!(
+        target: TARGET,
+        "list tests",
+        db.operation.name = "list tests",
+    );
+    outer.in_scope(|| {
+        for _ in 0..20 {
+            let statement =
+                tracing::info_span!(target: "sea_orm::database::x", "sea_orm.query_one");
+            drop(statement);
+        }
+    });
+    drop(outer);
+    let telemetry = test.into_telemetry();
+    telemetry.shutdown(Duration::from_millis(1000)).await;
+
+    let points = metrics_collector.metrics();
+    let dropped: Vec<_> = points
+        .iter()
+        .filter(|point| point.name == "flakeradar.queue.dropped")
+        .collect();
+    for queue in ["spans", "statement_spans"] {
+        let point = dropped
+            .iter()
+            .find(|point| point.attributes.get("queue").map(String::as_str) == Some(queue))
+            .unwrap_or_else(|| panic!("no dropped point for {queue}: {dropped:?}"));
+        assert!(
+            point.value >= 15.0,
+            "{queue} dropped {} spans, expected most of 20: {point:?}",
+            point.value
         );
     }
 }

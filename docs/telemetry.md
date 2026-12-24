@@ -261,12 +261,20 @@ These measurements are sent only over OTLP and are not in
 | `http.client.request.duration` | Histogram | `s` | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port`, `url.scheme` |
 | `flakeradar.report.processing.duration` | Histogram | `s` | `report.kind`, `report.outcome` |
 | `flakeradar.report.queue.wait` | Histogram | `s` | `report.kind` |
-| `flakeradar.queue.dropped` | Counter | `{item}` | `queue` (`filing` or `webhook`) |
+| `flakeradar.queue.dropped` | Counter | `{item}` | `queue` (`filing`, `webhook`, `spans` or `statement_spans`) |
 
+`flakeradar.queue.dropped` counts work dropped by the in-memory filing and
+webhook queues and spans dropped when either span export queue is full: `spans`
+for request, Report, background and outbound spans, and `statement_spans` for
+SeaORM statement spans.
 `http.route` is absent for an unknown path. `url.template` and the Repo or
 Project name are never metric labels. The `server.address` label of an outbound
 call is a host only, never its path. The server's `url.scheme` is `http`, the
 direct connection scheme; an outbound call reports the scheme of its URL.
+
+`report.outcome` is one of `processed`, `failed`, `requeued`, `error` or
+`aborted`. Background spans record `error.type`, but no background duration
+metric exists, so that field is never a metric label.
 
 `error.type` is the status code for a server 5xx response and for a client 4xx
 or 5xx response. A server 4xx response has no `error.type`: the HTTP
