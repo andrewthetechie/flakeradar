@@ -50,6 +50,10 @@ The `PROTOCOL`, `HEADERS`, `TIMEOUT`, `COMPRESSION` and `CERTIFICATE` variables
 also have a form for one signal, such as `OTEL_EXPORTER_OTLP_TRACES_HEADERS`.
 The form for one signal replaces the general one.
 
+One case is different. `OTEL_EXPORTER_OTLP_COMPRESSION=gzip` in the environment
+also compresses a signal that only `.env` sets to `none`. To prevent this, set
+the variable of that signal in the environment too.
+
 Each process adds `service.version`, the FlakeRadar version, and a random
 `service.instance.id`. The instance ID tells replicas apart.
 
