@@ -26,9 +26,10 @@ use crate::trackers::{
 };
 
 pub use client::{
-    CONTRACT_MAX_BODY_CHARS, CONTRACT_MAX_STATE_BATCH, CONTRACT_VERSION, CheckReport, PluginApi,
-    PluginCloseReason, PluginDescription, PluginIssue, PluginState, PluginStateOutcome,
-    PluginStateResult, StateQuery, check_plugin, valid_destination, validate_plugin_url,
+    CONTRACT_MAX_BODY_CHARS, CONTRACT_MAX_STATE_BATCH, CONTRACT_MAX_TITLE_CHARS, CONTRACT_VERSION,
+    CheckReport, PluginApi, PluginCloseReason, PluginDescription, PluginIssue, PluginState,
+    PluginStateOutcome, PluginStateResult, StateQuery, check_plugin, valid_destination,
+    validate_plugin_url,
 };
 
 /// The Tracker adapter over one HTTP plugin.
@@ -60,12 +61,6 @@ impl PluginTracker {
         }
     }
 
-    /// The Tracker row this client serves.
-    #[must_use]
-    pub fn row(&self) -> &TrackerRow {
-        &self.row
-    }
-
     /// Reads the plugin's description once and caches it.
     async fn describe(&self) -> Result<&PluginDescription, TrackerError> {
         self.description
@@ -73,17 +68,21 @@ impl PluginTracker {
             .await
     }
 
-    /// Creates one issue with the plugin's own body limit and `key`.
+    /// Creates one issue with the plugin's title and body limits and `key`.
     async fn send_create(
         &self,
         req: CreateIssue<'_>,
         key: &IdempotencyKey,
     ) -> Result<CreatedIssue, TrackerError> {
-        let description = self.describe().await?;
+        let description = self.describe().await.map_err(|error| TrackerError {
+            status: None,
+            ..error
+        })?;
+        let title: String = req.title.chars().take(CONTRACT_MAX_TITLE_CHARS).collect();
         let body = fit_body(req.body, description.max_body_chars);
         let issue = self
             .api
-            .create_issue(req.destination, req.title, &body, req.label, key)
+            .create_issue(req.destination, &title, &body, req.label, key)
             .await?;
         Ok(CreatedIssue {
             issue_id: issue.id,
@@ -92,15 +91,17 @@ impl PluginTracker {
         })
     }
 
-    /// Comments on one issue with `key`.
+    /// Comments on one issue with the plugin's body limit and `key`.
     async fn send_comment(
         &self,
         issue: &IssueRef,
         body: &str,
         key: &IdempotencyKey,
     ) -> Result<(), TrackerError> {
+        let description = self.describe().await?;
+        let body = fit_body(body, description.max_body_chars);
         self.api
-            .comment(&issue.destination, &issue.issue_id, body, key)
+            .comment(&issue.destination, &issue.issue_id, &body, key)
             .await
     }
 }
@@ -158,6 +159,7 @@ impl Tracker for PluginTracker {
 
     fn limits(&self) -> TrackerLimits {
         TrackerLimits {
+            title_max_chars: CONTRACT_MAX_TITLE_CHARS,
             body_max_chars: CONTRACT_MAX_BODY_CHARS,
             state_batch: CONTRACT_MAX_STATE_BATCH,
         }
@@ -170,6 +172,7 @@ impl Tracker for PluginTracker {
     fn check_connection(&self) -> BoxFuture<'_, Result<String, TrackerError>> {
         Box::pin(async move {
             let description = self.describe().await?;
+            self.api.check_unauthorized().await?;
             Ok(format!(
                 "Connected to {} (contract {})",
                 description.name, description.contract_version

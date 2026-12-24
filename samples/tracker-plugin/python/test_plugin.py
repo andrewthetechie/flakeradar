@@ -116,6 +116,20 @@ class PluginTests(unittest.TestCase):
         missing = {"destination": "QA", "id": "999", "body": "note"}
         self.assert_problem(self.request("POST", "/v1/issues/comment", missing, key="c-3"), 404)
 
+    def test_a_body_over_the_limit_answers_413(self):
+        _, _, _, issue = self.create()
+        too_long = "x" * 60001
+        self.assert_problem(self.create(key="key-large", body=too_long), 413)
+        self.assert_problem(
+            self.request(
+                "POST",
+                "/v1/issues/comment",
+                {"destination": "QA", "id": issue["id"], "body": too_long},
+                key="c-large",
+            ),
+            413,
+        )
+
     def test_find_works_by_key_and_url_within_the_destination(self):
         _, _, _, issue = self.create()
         for body in [

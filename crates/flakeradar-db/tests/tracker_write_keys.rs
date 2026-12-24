@@ -382,6 +382,52 @@ async fn the_table_refuses_a_bad_target_operation_or_key() {
         .expect_err("the duplicate key is refused");
 }
 
+#[tokio::test]
+async fn a_stored_key_that_breaks_its_rule_is_refused_without_logging_the_key() {
+    let db = TestDb::new().await.expect("a test database");
+    let fixture = fixture(&db).await;
+    let _ = key_for(
+        db.connection(),
+        fixture.test,
+        Operation::Create,
+        fixture.tracker,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending key");
+    let tampered = "tampered-secret-key/with-control";
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE tracker_write_keys SET idempotency_key = '{tampered}' WHERE tracker_id = {}",
+            fixture.tracker
+        ))
+        .await
+        .expect("the stored key is tampered");
+    let error = key_for(
+        db.connection(),
+        fixture.test,
+        Operation::Create,
+        fixture.tracker,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("a stored key that breaks its rule is refused");
+    assert!(
+        matches!(error, flakeradar_db::DbError::UnusableStoredValue { .. }),
+        "{error}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("not a URL-safe value of at most 200 characters"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(tampered), "{rendered}");
+}
+
 #[test]
 fn keys_validate_their_wire_shape_and_never_debug_their_text() {
     for bad in ["", "a b", "a/b", "a\nb", &"x".repeat(201)] {

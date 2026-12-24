@@ -29,6 +29,8 @@ FAULTS = (
     "idempotency-duplicate",
     "bad-url",
     "comment-500",
+    "comment-limit-accepted",
+    "comment-limit-400",
     "find-outside-destination",
     "states-mismatch",
     "states-guess",
@@ -118,6 +120,31 @@ class NoAuthHandler(plugin.PluginHandler):
         return True
 
 
+class CommentLimitHandler(plugin.PluginHandler):
+    def _comment(self):
+        fault = getattr(self.server, "fault", "")
+        if fault not in ("comment-limit-accepted", "comment-limit-400"):
+            return super()._comment()
+        data = self._read_json()
+        destination = self._destination(data)
+        issue_id = self._issue_id(data)
+        maximum = self.server.store.describe()["max_body_chars"]
+        body = data.get("body")
+        if not isinstance(body, str):
+            raise plugin.Problem(400, "Bad Request", "body must be a string")
+        if len(body) == 0:
+            raise plugin.Problem(400, "Bad Request", f"body must be 1..{maximum} characters")
+        if len(body) > maximum:
+            if fault == "comment-limit-accepted":
+                self._send_no_content()
+            else:
+                self._send_problem(plugin.Problem(400, "Bad Request", "oversized body answered 400"))
+            return
+        key = plugin._idempotency_key(self.headers)
+        self.server.store.comment(destination, issue_id, body, key)
+        self._send_no_content()
+
+
 class HtmlProblemHandler(plugin.PluginHandler):
     def _send_problem(self, problem):
         if getattr(self.server, "fault", "") == "problem-html" and problem.status == 404:
@@ -137,6 +164,8 @@ def make_fault_server(host, port, token, fault):
         handler = NoAuthHandler
     elif fault == "problem-html":
         handler = HtmlProblemHandler
+    elif fault in ("comment-limit-accepted", "comment-limit-400"):
+        handler = CommentLimitHandler
     server = plugin.make_server(
         host, port, token, store=FaultyStore(fault), handler=handler
     )

@@ -57,6 +57,17 @@ def _require_text(data, field, minimum=1, maximum=255, controls=False):
     return value
 
 
+def _require_body(data, maximum):
+    value = data.get("body")
+    if not isinstance(value, str):
+        raise Problem(400, "Bad Request", "body must be a string")
+    if len(value) < 1:
+        raise Problem(400, "Bad Request", f"body must be 1..{maximum} characters")
+    if len(value) > maximum:
+        raise Problem(413, "Payload Too Large", f"body must be 1..{maximum} characters")
+    return value
+
+
 def _idempotency_key(headers):
     value = headers.get("Idempotency-Key")
     if value is None or not KEY_RE.match(value):
@@ -329,7 +340,7 @@ class PluginHandler(BaseHTTPRequestHandler):
         data = self._read_json()
         destination = self._destination(data)
         title = _require_text(data, "title", 1, 512)
-        body = _require_text(data, "body", 1, self.server.store.describe()["max_body_chars"], controls=True)
+        body = _require_body(data, self.server.store.describe()["max_body_chars"])
         label = _require_text(data, "label", 1, 100)
         key = _idempotency_key(self.headers)
         issue = self.server.store.create_issue(destination, title, body, label, key, self._host())
@@ -339,7 +350,7 @@ class PluginHandler(BaseHTTPRequestHandler):
         data = self._read_json()
         destination = self._destination(data)
         issue_id = self._issue_id(data)
-        body = _require_text(data, "body", 1, self.server.store.describe()["max_body_chars"], controls=True)
+        body = _require_body(data, self.server.store.describe()["max_body_chars"])
         key = _idempotency_key(self.headers)
         self.server.store.comment(destination, issue_id, body, key)
         self._send_no_content()

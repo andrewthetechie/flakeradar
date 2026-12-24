@@ -34,8 +34,9 @@ flakeradar tracker check http://127.0.0.1:8081 --destination QA
 
 Enter or pipe the plugin Bearer token. The check prints the first failed step
 or ends with `PASS`. `Test connection` on `/admin/trackers` calls
-`/v1/describe` and does not create an issue. A Repo with no Destination on a
-plugin Tracker files nothing. The Repo assignment API answers `422` with
+`/v1/describe` and checks that a wrong token answers `401`. It does not create
+an issue. A Repo with no Destination on a plugin Tracker files nothing. The
+Repo assignment API answers `422` with
 `the plugin Tracker needs a Destination for this Repo`.
 
 If no line explains the missing issue, check in this order:

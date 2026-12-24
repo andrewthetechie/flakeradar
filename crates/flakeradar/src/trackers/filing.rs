@@ -1151,6 +1151,7 @@ mod tests {
 
         fn limits(&self) -> TrackerLimits {
             TrackerLimits {
+                title_max_chars: 100,
                 body_max_chars: 100,
                 state_batch: 1,
             }

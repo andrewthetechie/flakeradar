@@ -115,6 +115,21 @@ fn tracker_check_parses_its_url_and_destination() {
 }
 
 #[test]
+fn tracker_check_help_says_where_the_token_comes_from() {
+    let error = Cli::try_parse_from(["flakeradar", "tracker", "check", "--help"])
+        .expect_err("--help prints the usage instead of running the check");
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = error.to_string();
+    for expected in [
+        "hidden prompt",
+        "first line of standard input",
+        "Never from an argument",
+    ] {
+        assert!(help.contains(expected), "{help}");
+    }
+}
+
+#[test]
 fn a_misspelled_subcommand_is_refused() {
     let error = Cli::try_parse_from(["flakeradar", "healthchek"])
         .expect_err("an unknown subcommand is not a command");

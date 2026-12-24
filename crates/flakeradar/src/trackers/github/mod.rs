@@ -20,6 +20,9 @@ use reqwest::Method;
 
 pub use client::{API_BASE, API_VERSION, Answer, Api, Success, TransportError};
 
+/// The largest issue title GitHub accepts, in characters.
+const TITLE_MAX_CHARS: usize = 256;
+
 /// The largest issue body GitHub accepts, in code points.
 const BODY_MAX_CHARS: usize = 65_536;
 
@@ -304,6 +307,7 @@ impl Tracker for GithubTracker {
 
     fn limits(&self) -> TrackerLimits {
         TrackerLimits {
+            title_max_chars: TITLE_MAX_CHARS,
             body_max_chars: BODY_MAX_CHARS,
             state_batch: 1,
         }
@@ -336,12 +340,12 @@ impl Tracker for GithubTracker {
                 .json_object()
                 .and_then(|object| object.get("login"))
                 .and_then(serde_json::Value::as_str)
-                .map(|login| answer.scrubbed(login))
                 .filter(|login| {
                     !login.is_empty()
                         && login.chars().count() <= 100
                         && login.chars().all(|ch| !ch.is_control())
-                });
+                })
+                .map(|login| answer.scrubbed(login));
             Ok(match login {
                 Some(login) => format!("Signed in as {login}"),
                 None => "Connected".to_owned(),

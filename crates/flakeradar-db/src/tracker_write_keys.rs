@@ -11,11 +11,11 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use flakeradar_core::model::EntityKind;
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, Value};
+use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 
 use crate::error::DbError;
 use crate::issue_links::IssueTarget;
-use crate::sql::{get, one};
+use crate::sql::{get, required_one};
 
 const KEY_MAX_CHARS: usize = 200;
 
@@ -123,7 +123,7 @@ pub async fn key_for(
          RETURNING idempotency_key"
     );
     let candidate = IdempotencyKey::generate();
-    let row = one(
+    let row = required_one(
         db,
         sql,
         vec![
@@ -136,18 +136,14 @@ pub async fn key_for(
             Value::from(candidate.expose().to_owned()),
             Value::from(now),
         ],
+        "tracker write key upsert",
     )
-    .await?
-    .ok_or_else(|| {
-        DbError::Database(DbErr::RecordNotFound(
-            "the tracker_write_keys upsert returned no row".to_owned(),
-        ))
-    })?;
+    .await?;
     let key: String = get(&row, "idempotency_key")?;
     IdempotencyKey::from_wire(&key).ok_or_else(|| DbError::UnusableStoredValue {
         column: "tracker_write_keys.idempotency_key",
         what: "an idempotency key",
-        detail: key,
+        detail: "not a URL-safe value of at most 200 characters".to_owned(),
     })
 }
 

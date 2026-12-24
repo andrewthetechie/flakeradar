@@ -3308,6 +3308,7 @@ impl github::Tracker for CreatedRateLimited {
 
     fn limits(&self) -> github::TrackerLimits {
         github::TrackerLimits {
+            title_max_chars: 100,
             body_max_chars: 100,
             state_batch: 1,
         }

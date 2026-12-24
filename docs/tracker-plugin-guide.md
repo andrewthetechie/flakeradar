@@ -48,9 +48,11 @@ in order and stops at the first failure:
 5. `read states`: the created issue is `found`, and an unknown ID is
    `not_found` when the batch limit is at least 2.
 6. `comment`, then `comment idempotency`: both return `204`.
-7. `close completed`, its idempotent repeat, `reopen` and its idempotent repeat.
-8. `close declined`, `close none`, and the matching state reads and reopens.
-9. `find missing issue`: an unknown key must return `404` Problem Details.
+7. `comment body limit`: a comment body over `max_body_chars` must return `413`
+   Problem Details.
+8. `close completed`, its idempotent repeat, `reopen` and its idempotent repeat.
+9. `close declined`, `close none`, and the matching state reads and reopens.
+10. `find missing issue`: an unknown key must return `404` Problem Details.
 
 The check needs `--destination` because it creates an issue. It has no delete
 step, so the created issue stays open. Read the notice it prints before it sends
@@ -64,10 +66,12 @@ any request.
    wrong.
 2. Implement `GET /v1/describe`. Return a short display name, contract version
    `1.0`, `max_state_batch` from 1 to 1000 and `max_body_chars` from 1 to 65536.
-   FlakeRadar caches this answer.
-3. Reject a request body that breaks the schema or a limit. Answer with
-   `application/problem+json` with `type`, `title` and matching `status`. Do not
-   return an HTML error page.
+   FlakeRadar caches this answer for one work batch (one Report), so each plugin
+   Tracker gets one `describe` call per batch.
+3. Reject a request body that breaks the schema or a limit. Answer a `body`
+   over `max_body_chars` with `413`. Answer another broken field with `400` or
+   `422`. Use `application/problem+json` with `type`, `title` and the matching
+   `status`. Do not return an HTML error page.
 4. Map your Destination to the place issues live, such as a Jira project key
    or a Linear team key. Apply the Tracker issue label, or create it in that
    system when it is missing.
@@ -75,7 +79,8 @@ any request.
    Map open, completed, declined and no-reason closed states to the contract.
 6. Keep a durable record for each `(operation, Idempotency-Key)`. Store the
    first accepted 2xx answer before you return it. Return that same answer for
-   a repeated key, even when the new body or title differs. Return `409` with
+   a repeated key, even when the new Destination, body or title differs.
+   FlakeRadar sends a new key when the Destination changes. Return `409` with
    `Retry-After` while the first request is still running. Keep the record
    while the issue or comment exists and for at least 24 hours after the first
    accepted answer. Never log a key.
@@ -89,6 +94,23 @@ limit, error and idempotency rule. The exact schemas are in
 <a href="../../reference/tracker-plugin.html">rendered reference</a>. For
 system-specific details, see
 [Map a plugin to Jira or Linear](tracker-plugin-jira-linear.md).
+
+## What a Jira or Linear plugin author would miss
+
+- Ignore request fields that you do not know. The contract adds fields and
+  operations without a major version, and FlakeRadar ignores unknown response
+  fields.
+- The `url` in `/v1/issues/find` comes from a FlakeRadar API caller. Parse it
+  and compare it. Never send a request to it.
+- A key that you do not know is a new request. A crash can still make a
+  duplicate between the upstream create and your durable record. To close that
+  window, tag the issue with the key when you create it. Use a Jira issue
+  property, a Linear label or a line in the description. Look for the tag
+  before you create.
+- Serve the configured address directly. A write that answers `3xx` fails and
+  FlakeRadar retries it with the same key.
+- Accept request bodies of at least 1 MiB. A 65536-code-point body is up to
+  393 KiB after JSON escaping, and a 1000-item states batch is about 520 KiB.
 
 ## Add the Tracker in FlakeRadar
 
@@ -104,9 +126,9 @@ system-specific details, see
 5. Save the Tracker, then open it and set its credential to the shared Bearer
    token that you configured in the plugin. The Jira or Linear credential stays
    in the plugin and never enters FlakeRadar.
-6. Click `Test connection`. FlakeRadar calls `/v1/describe` and reports
-   `Connected to <name> (contract <version>)`. Without a stored token the
-   test answers `409`.
+6. Click `Test connection`. FlakeRadar calls `/v1/describe` and also checks
+   that a wrong token answers `401`. It reports `Connected to <name>
+   (contract <version>)`. Without a stored token the test answers `409`.
 
 Changing a Tracker address or kind clears its stored credential and its
 pending write keys. Replacing only the credential keeps pending keys.
@@ -115,7 +137,8 @@ pending write keys. Replacing only the credential keeps pending keys.
 
 - Run `flakeradar tracker check <url> --destination <destination>` to find a
   contract failure. The failed step names the missing or wrong answer.
-- Use `Test connection` on the Trackers page for a quick `describe` check.
+- Use `Test connection` on the Trackers page for a quick `describe` check and
+  a wrong-token check.
 - If a Repository's test or job has no issue, check the Tracker assignment,
   the Repo Destination, the Tracker health and the server log. A plugin Tracker
   without a Destination files nothing.

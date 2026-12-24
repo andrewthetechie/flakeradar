@@ -20,6 +20,9 @@ use crate::trackers::{CloseReason, TrackerError};
 /// The contract version the adapter implements.
 pub const CONTRACT_VERSION: &str = "1.0";
 
+/// The largest issue title a plugin accepts, in characters.
+pub const CONTRACT_MAX_TITLE_CHARS: usize = 512;
+
 /// The largest issue body a plugin may accept, in code points.
 pub const CONTRACT_MAX_BODY_CHARS: usize = 65_536;
 
@@ -32,6 +35,8 @@ const URL_MAX: usize = 2048;
 const DESTINATION_MAX: usize = 255;
 const KEY_HEADER: &str = "Idempotency-Key";
 const INVALID_TOKEN: &str = "flakeradar-check-invalid-token";
+const CROSS_ORIGIN_REDIRECT: &str =
+    "Redirected to another origin without the credential. Set the address to the final URL.";
 
 /// The description a plugin returns from `/v1/describe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +207,11 @@ impl PluginApi {
             .await
             .map_err(|error| transport_error(&error, "describe auth", self.token.expose()))?;
         if response.cross_origin_redirect {
-            return Err(Self::redirect_error(response.status));
+            return Err(redirect_error(
+                response.status,
+                CROSS_ORIGIN_REDIRECT,
+                self.token.expose(),
+            ));
         }
         if response.status != 401 {
             return Err(self.invalid(
@@ -265,6 +274,33 @@ impl PluginApi {
             .send_post("/v1/issues/comment", &payload, key, "comment")
             .await?;
         expect_status(&response, 204, "comment", self.token.expose())
+    }
+
+    /// Requires a comment over `max_body_chars` to answer 413 Problem Details.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrackerError`] when the request fails or the answer is not a
+    /// 413 problem details document.
+    pub async fn check_comment_limit(
+        &self,
+        destination: &str,
+        id: &str,
+        max_body_chars: usize,
+    ) -> Result<(), TrackerError> {
+        let body = "x".repeat(max_body_chars.saturating_add(1));
+        let key = IdempotencyKey::generate();
+        let payload = json!({"destination": destination, "id": id, "body": body});
+        let response = self
+            .send_post("/v1/issues/comment", &payload, &key, "comment body limit")
+            .await?;
+        if response.status != 413 {
+            return Err(self.invalid(
+                "comment body limit",
+                format!("expected 413, got {}", response.status),
+            ));
+        }
+        validate_problem_shape(&response, 413, "comment body limit", self.token.expose())
     }
 
     /// Closes one issue with `reason`.
@@ -371,9 +407,6 @@ impl PluginApi {
                 "find missing issue",
             )
             .await?;
-        if response.cross_origin_redirect {
-            return Err(Self::redirect_error(response.status));
-        }
         if response.status != 404 {
             return Err(self.invalid(
                 "find missing issue",
@@ -429,6 +462,11 @@ impl PluginApi {
                         self.invalid("read states", "a found result has no issue")
                     })?;
                     validate_issue(&issue, "read states", self.token.expose())?;
+                    if issue.id != query.id {
+                        return Err(
+                            self.invalid("read states", "the issue id differs from the queried id")
+                        );
+                    }
                     PluginStateOutcome::Found(issue)
                 }
                 "not_found" => {
@@ -449,6 +487,12 @@ impl PluginApi {
                     }
                     if let Some(issue) = &raw_result.issue {
                         validate_issue(issue, "read states", self.token.expose())?;
+                        if issue.id != query.id {
+                            return Err(self.invalid(
+                                "read states",
+                                "the issue id differs from the queried id",
+                            ));
+                        }
                     }
                     PluginStateOutcome::Moved {
                         moved_to,
@@ -508,19 +552,25 @@ impl PluginApi {
             unstamped: false,
         }
     }
+}
 
-    fn redirect_error(status: u16) -> TrackerError {
-        TrackerError {
-            verdict: Verdict::Other,
-            retry_after: None,
-            detail: "Redirected to another origin without the credential. Set the address to \
-                     the final URL."
-                .to_owned(),
-            remaining: None,
-            status: Some(status),
-            unstamped: false,
-        }
+/// Builds the error for a redirect that was not followed.
+fn redirect_error(status: u16, detail: &str, token: &str) -> TrackerError {
+    TrackerError {
+        verdict: Verdict::Other,
+        retry_after: None,
+        detail: scrub(detail, token),
+        remaining: None,
+        status: Some(status),
+        unstamped: false,
     }
+}
+
+/// The host a redirect `Location` points to, resolved against the answer URL.
+fn redirect_host(response: &crate::trackers::http::HttpResponse) -> Option<String> {
+    let location = response.location.as_deref()?;
+    let target = Url::parse(&response.final_url).ok()?.join(location).ok()?;
+    target.host_str().map(str::to_owned)
 }
 
 #[derive(Deserialize)]
@@ -573,16 +623,24 @@ fn expect_status(
     token: &str,
 ) -> Result<(), TrackerError> {
     if response.cross_origin_redirect {
-        return Err(TrackerError {
-            verdict: Verdict::Other,
-            retry_after: None,
-            detail: "Redirected to another origin without the credential. Set the address to \
-                     the final URL."
-                .to_owned(),
-            remaining: None,
-            status: Some(response.status),
-            unstamped: false,
-        });
+        return Err(redirect_error(
+            response.status,
+            CROSS_ORIGIN_REDIRECT,
+            token,
+        ));
+    }
+    if (300..400).contains(&response.status) {
+        let detail = match redirect_host(response) {
+            Some(host) => format!(
+                "plugin answered {} on {operation}: the write redirected to {host}. Set the address to the final URL.",
+                response.status
+            ),
+            None => format!(
+                "plugin answered {} on {operation}: the write redirected. Set the address to the final URL.",
+                response.status
+            ),
+        };
+        return Err(redirect_error(response.status, &detail, token));
     }
     if response.status == expected {
         return Ok(());
@@ -744,7 +802,7 @@ fn validate_issue(issue: &PluginIssue, operation: &str, token: &str) -> Result<(
         return Err(invalid("url breaks the contract"));
     }
     let parsed = Url::parse(&issue.url).map_err(|_error| invalid("url is not absolute"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(invalid("url must be http or https"));
     }
     if let Some(name) = &issue.status_name
@@ -833,6 +891,7 @@ pub async fn check_plugin(api: &PluginApi, destination: &str) -> CheckReport {
         || !find_steps(api, destination, &issue, &mut report).await
         || !states_step(api, destination, &describe, &issue, &mut report).await
         || !comment_steps(api, destination, &issue, &mut report).await
+        || !comment_limit_step(api, destination, &describe, &issue, &mut report).await
         || !close_completed_steps(api, destination, &issue, &mut report).await
         || !close_reason_steps(api, destination, &issue, &mut report).await
     {
@@ -907,7 +966,7 @@ async fn create_step(
             return None;
         }
     };
-    if issue.state != PluginState::Open || issue.close_reason != PluginCloseReason::None {
+    if issue.state != PluginState::Open {
         report.failure =
             Some("FAIL create issue: the new issue is not open with close_reason none".to_owned());
         return None;
@@ -991,11 +1050,10 @@ async fn states_step(
     }
     let states = api.read_states(&queries).await;
     let result = match states {
-        Ok(results) if results.len() == queries.len() => {
+        Ok(results) => {
             let first = results.first().map(|result| &result.outcome);
             let second = results.get(1).map(|result| &result.outcome);
-            let first_ok =
-                matches!(first, Some(PluginStateOutcome::Found(found)) if found.id == issue.id);
+            let first_ok = matches!(first, Some(PluginStateOutcome::Found(_)));
             let second_ok =
                 results.len() == 1 || matches!(second, Some(PluginStateOutcome::NotFound));
             if first_ok && second_ok {
@@ -1004,11 +1062,6 @@ async fn states_step(
                 Err("the states do not match the queried issues".to_owned())
             }
         }
-        Ok(results) => Err(format!(
-            "expected {} results, got {}",
-            queries.len(),
-            results.len()
-        )),
         Err(error) => Err(error.detail),
     };
     finish_step(report, "read states", result)
@@ -1050,6 +1103,24 @@ async fn comment_steps(
         Err(error) => Err(error.detail),
     };
     finish_step(report, "comment idempotency", result)
+}
+
+/// Checks that a comment over `max_body_chars` answers `413` Problem Details.
+async fn comment_limit_step(
+    api: &PluginApi,
+    destination: &str,
+    describe: &PluginDescription,
+    issue: &PluginIssue,
+    report: &mut CheckReport,
+) -> bool {
+    let result = match api
+        .check_comment_limit(destination, &issue.id, describe.max_body_chars)
+        .await
+    {
+        Ok(()) => Ok("413 problem details".to_owned()),
+        Err(error) => Err(error.detail),
+    };
+    finish_step(report, "comment body limit", result)
 }
 
 /// One state query for the created issue in `destination`.

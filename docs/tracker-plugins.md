@@ -44,8 +44,9 @@ strings, never URL path segments.
 | `POST /v1/issues/states` | `{"issues": [{"destination", "id"}]}` | `200` with `{"results": [...]}` in request order. |
 
 `title` is plain text of 1 to 512 printable characters. `body` is Markdown of
-1 to 65536 characters. FlakeRadar shortens an issue body to the plugin's
-`max_body_chars` before it sends it. `label` is 1 to 100 printable characters.
+1 to 65536 characters. FlakeRadar shortens each issue body and each comment to
+the plugin's `max_body_chars` before it sends it. `label` is 1 to 100 printable
+characters.
 A `close` on an already closed issue succeeds and keeps its existing reason. A
 `reopen` on an open issue succeeds.
 
@@ -79,10 +80,11 @@ A plugin that cannot tell answers with an error instead of a guessed state.
 
 - `max_state_batch`: 1 to 1000. FlakeRadar splits a state read into calls of at
   most this many items.
-- `max_body_chars`: 1 to 65536. FlakeRadar shortens issue bodies to this many
-  Unicode code points.
+- `max_body_chars`: 1 to 65536. FlakeRadar shortens issue bodies and comments
+  to this many Unicode code points.
 
-A request over a plugin limit answers `413` or `400`.
+A request body longer than `max_body_chars` answers `413`. A request that breaks
+the schema or another limit answers `400` or `422`.
 
 ## Idempotency
 
@@ -90,9 +92,10 @@ A request over a plugin limit answers `413` or `400`.
 URL-safe characters. The operation and the key value scope the key.
 
 A repeated key returns the first accepted 2xx result with the same status and
-body and performs no second write. This holds even when the title or body is
-different now. While the first request with a key is still running, return
-`409` Conflict with `Retry-After`. A `409` is retryable.
+body and performs no second write. This holds even when the Destination, title
+or body is different now. FlakeRadar sends a new key when the Destination
+changes. While the first request with a key is still running, return `409`
+Conflict with `Retry-After`. A `409` is retryable.
 
 Keep the accepted result while the issue or comment exists and for at least 24
 hours after the first accepted answer. FlakeRadar stores each pending key before

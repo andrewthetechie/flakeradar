@@ -3,7 +3,7 @@
   "info": {
     "title": "FlakeRadar Tracker Plugin API",
     "version": "1.0.0",
-    "description": "The HTTP contract a FlakeRadar plugin Tracker implements. A plugin is a small HTTP service that owns the connection to an issue system; FlakeRadar sends a Bearer token on every request and never receives the Jira or Linear credential.\n\nVersioning: the major version is the `/v1` path prefix. `contract_version` in Describe is `1.0`; additive fields and operations may appear without a major change, and an incompatible change needs `/v2`.\n\nLimits: FlakeRadar gives each call 15 seconds and reads at most 2 MiB of response body. `max_state_batch` is the largest `issues` array a plugin accepts in one states call (1 to 1000). `max_body_chars` is the largest Markdown body in Unicode code points (1 to 65536); FlakeRadar shortens an issue body to that limit. `Retry-After` on a 429 or 409 is a non-negative number of seconds. A 429, a 5xx or an idempotency 409 may be retried; any other error is permanent.\n\nIdempotency: Create issue and Comment require `Idempotency-Key`. A repeated key returns the first accepted (2xx) result with the same status and body and performs no second write, even when the title or body differs now. While the first request with that key is still running, the plugin answers 409 Conflict with `Retry-After`. A plugin must retain that result while the created issue or comment exists and for at least 24 hours after the first accepted answer.\n\nIssue state: `state` is `open` or `closed`; a closed issue has `close_reason` `completed`, `declined` or `none`, and an open issue has `close_reason` `none`. `not_found` in a state result means the issue is gone. A plugin that cannot tell returns an error instead of inventing a state. A moved issue reports its new Destination and the issue there when readable."
+    "description": "The HTTP contract a FlakeRadar plugin Tracker implements. A plugin is a small HTTP service that owns the connection to an issue system; FlakeRadar sends a Bearer token on every request and never receives the Jira or Linear credential.\n\nVersioning: the major version is the `/v1` path prefix. `contract_version` in Describe is `1.0`; additive fields and operations may appear without a major change, and an incompatible change needs `/v2`.\n\nLimits: FlakeRadar gives each call 15 seconds and reads at most 2 MiB of response body. `max_state_batch` is the largest `issues` array a plugin accepts in one states call (1 to 1000). `max_body_chars` is the largest Markdown body in Unicode code points (1 to 65536); FlakeRadar shortens each issue body and each comment to that limit. `Retry-After` on a 429 or 409 is a non-negative number of seconds. A 429, a 5xx or an idempotency 409 may be retried; any other error is permanent.\n\nIdempotency: Create issue and Comment require `Idempotency-Key`. The operation and the key value scope the key. A repeated key returns the first accepted (2xx) result with the same status and body and performs no second write, even when the Destination, title or body differs now. While the first request with that key is still running, the plugin answers 409 Conflict with `Retry-After`. A plugin must retain that result while the created issue or comment exists and for at least 24 hours after the first accepted answer.\n\nIssue state: `state` is `open` or `closed`; a closed issue has `close_reason` `completed`, `declined` or `none`, and an open issue has `close_reason` `none`. `not_found` in a state result means the issue is gone. A plugin that cannot tell returns an error instead of inventing a state. A moved issue reports its new Destination and the issue there when readable."
   },
   "servers": [
     {
@@ -60,7 +60,7 @@
       "post": {
         "operationId": "createIssue",
         "summary": "Create an issue in a Destination",
-        "description": "Creates one issue with a Markdown body and the Tracker's issue label. `title` is plain text and must not contain control characters; `body` is Markdown and is already shortened by FlakeRadar to `max_body_chars`. The plugin applies or creates the issue label in its system. A repeated `Idempotency-Key` returns the first accepted issue and creates no duplicate, even when the title or body differs now. While the first request with that key is still running, the plugin returns 409 with `Retry-After`.",
+        "description": "Creates one issue with a Markdown body and the Tracker's issue label. `title` is plain text and must not contain control characters; `body` is Markdown and is already shortened by FlakeRadar to `max_body_chars`. The plugin applies or creates the issue label in its system. A repeated `Idempotency-Key` returns the first accepted issue and creates no duplicate, even when the Destination, title or body differs now. While the first request with that key is still running, the plugin returns 409 with `Retry-After`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -124,7 +124,7 @@
       "post": {
         "operationId": "commentIssue",
         "summary": "Add a Markdown comment to an issue",
-        "description": "Adds one comment to an issue in a Destination. A repeated `Idempotency-Key` returns 204 and posts no second comment, even when the body differs now. While the first request with that key is still running, the plugin returns 409 with `Retry-After`.",
+        "description": "Adds one comment to an issue in a Destination. A repeated `Idempotency-Key` returns 204 and posts no second comment, even when the Destination or body differs now. While the first request with that key is still running, the plugin returns 409 with `Retry-After`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -155,6 +155,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
@@ -208,6 +211,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
           },
@@ -253,6 +259,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
           },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
@@ -307,6 +316,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
           },
@@ -357,6 +369,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
           "422": {
             "$ref": "#/components/responses/UnprocessableEntity"
           },
@@ -387,7 +402,7 @@
         "name": "Idempotency-Key",
         "in": "header",
         "required": true,
-        "description": "A client-generated key for this operation. FlakeRadar reuses the same key after a lost, retryable or in-progress answer. A repeated key returns the first accepted result with the same status and body and performs no second write, even when the title or body differs now. While the first request with this key is still running, the plugin answers 409 Conflict with Retry-After.",
+        "description": "A client-generated key for this operation, scoped by the operation and the key value. FlakeRadar reuses the same key after a lost, retryable or in-progress answer and sends a new key when the Destination changes. A repeated key returns the first accepted result with the same status and body and performs no second write, even when the Destination, title or body differs now. While the first request with this key is still running, the plugin answers 409 Conflict with Retry-After.",
         "schema": {
           "type": "string",
           "minLength": 1,
@@ -398,6 +413,13 @@
       }
     },
     "headers": {
+      "WWWAuthenticate": {
+        "description": "The Bearer challenge that RFC 6750 requires on a 401 answer.",
+        "schema": {
+          "type": "string"
+        },
+        "example": "Bearer"
+      },
       "RetryAfter": {
         "description": "Seconds to wait before retrying; the plugin's rate-limit window.",
         "schema": {
@@ -420,6 +442,11 @@
       },
       "Unauthorized": {
         "description": "The Bearer token is missing or wrong.",
+        "headers": {
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/WWWAuthenticate"
+          }
+        },
         "content": {
           "application/problem+json": {
             "schema": {
@@ -440,6 +467,16 @@
       },
       "NotFound": {
         "description": "The issue or Destination does not exist, or the issue is outside the Destination.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Gone": {
+        "description": "The issue is gone.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -664,7 +701,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 65536,
-            "description": "The comment in Markdown."
+            "description": "The comment in Markdown, already shortened to max_body_chars."
           }
         }
       },

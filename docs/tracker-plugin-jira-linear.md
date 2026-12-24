@@ -11,9 +11,9 @@ Use Jira REST API v3 with Basic authentication: the account email and an API
 token. Keep that credential in the plugin.
 
 - **Destination:** the Jira project key, such as `QA`.
-- **Stable `id`:** the numeric `fields.id` of the issue. It stays the same when
-  the issue moves project.
-- **`key`:** `fields.key`, such as `QA-42`.
+- **Stable `id`:** the top-level `id` of the issue bean, a numeric string such
+  as `10001`. It stays the same when the issue moves project.
+- **`key`:** the top-level `key`, such as `QA-42`.
 - **`url`:** `{base}/browse/{key}`.
 - **`status_name`:** the status name, such as `In Progress`.
 
@@ -36,20 +36,29 @@ Close an issue through a workflow transition. Read `GET
 - `none`: omit the resolution field, or send it as `null` when the transition
   allows that.
 
-Reopen with a transition to a status in the `new` or `indeterminate` category,
-and clear the resolution. An already closed issue keeps its reason. An already
-open issue stays open.
+Reopen with a transition to a status in the `new` or `indeterminate` category.
+The reopen transition must clear the resolution itself. Use a workflow
+post-function, or a transition screen where the plugin sends `resolution:
+null`. The API cannot clear the resolution in every workflow. An already closed
+issue keeps its reason. An already open issue stays open.
 
 Read states with `GET /rest/api/3/issue/{key}?fields=status,resolution,project`.
-For a batch, use JQL search at `GET /rest/api/3/search/jql` or another batch
-query. A plugin reports an issue as closed when the issue has a resolution or
-its status category is `done`. Report it as `declined` when its resolution matches
-the configured declined resolution. Report other issues as open. Find one
-issue by `id` or `key` within the project. Report `404` for a missing issue or
-one outside the Destination. When the issue exists but the project differs from
-the Destination, report `moved` with the new project key. If an issue lookup
-returns `404`, probe the project readability before you report `not_found`, so
-lost access does not clear a live link.
+For a batch, use `POST /rest/api/3/issue/bulkfetch` with `issueIdsOrKeys` and
+`fields: ["status", "resolution", "project"]`. It accepts up to 1000 issues
+when `fields` names explicit fields. As another batch query,
+`/rest/api/3/search/jql` needs a bounded JQL such as `key in (QA-1, QA-2)` and
+an explicit `fields` list, because it returns only ids by default. The old
+`/rest/api/3/search` answers `410`.
+
+A plugin reports an issue as closed when `fields.status.statusCategory.key` is
+`done`, and as `declined` when its resolution matches the configured declined
+resolution. Never derive closed from the presence of a resolution, because a
+reopen can leave it set. Report other issues as open. Find one issue by `id` or
+`key` within the project. Report `404` for a missing issue or one outside the
+Destination. When the issue exists but the project differs from the Destination,
+report `moved` with the new project key. If an issue lookup returns `404`, probe
+the project readability before you report `not_found`, so lost access does not
+clear a live link.
 
 ## Linear
 
@@ -72,13 +81,17 @@ type is `completed`. For `declined`, use a workflow state whose type is
 or `started`. An already closed issue keeps its reason. An already open issue
 stays open.
 
-Read states with a query such as `issues(filter: {id: {in: [...]}})`. Map `completed`
-to completed, `canceled` to declined, and other workflow state types to open.
-Find an issue with `issue(id:)` by UUID or
-identifier, or parse the `/issue/<identifier>` URL. The issue must be in the
-Destination team. When the issue exists but its team key differs, report
-`moved` with the new team key. Treat archived or missing issues as `not_found`
-only when Linear says the issue is genuinely gone.
+Read states with a query such as
+`issues(filter: {id: {in: [...]}}, includeArchived: true)`. Map `completed` to
+completed. Map `canceled` and `duplicate` to declined unless the plugin
+configures `duplicate` to report `none`. Map `backlog`, `unstarted`, `started`
+and `triage` to open. `issues` hides archived issues unless `includeArchived`
+is true. Linear archives completed issues automatically. Report an archived
+issue by its state type. Find an issue with `issue(id:)` by UUID or identifier,
+or parse the `/issue/<identifier>` URL. The issue must be in the Destination
+team. When the issue exists but its team key differs, report `moved` with the
+new team key. `issue(id:)` can return archived issues in the current schema.
+Report `not_found` only when `issue(id:)` and `issues` both lack the UUID.
 
 ## Rules that apply to both
 

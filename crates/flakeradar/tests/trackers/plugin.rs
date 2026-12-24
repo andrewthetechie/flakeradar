@@ -23,6 +23,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const TOKEN: &str = "plugin_adapter_secret_token";
+const INVALID_TOKEN: &str = "flakeradar-check-invalid-token";
 
 fn keys() -> flakeradar::totp_key::TotpKeys {
     settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]).totp_keys
@@ -45,6 +46,21 @@ async fn mount_describe(server: &MockServer, max_state_batch: usize, max_body_ch
             ResponseTemplate::new(200)
                 .set_body_json(describe_body(max_state_batch, max_body_chars)),
         )
+        .mount(server)
+        .await;
+}
+
+async fn mount_describe_unauthorized(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header(
+            "authorization",
+            format!("Bearer {INVALID_TOKEN}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_raw(
+            problem_body(401, "Unauthorized", "bad token").to_string(),
+            "application/problem+json",
+        ))
         .mount(server)
         .await;
 }
@@ -130,6 +146,7 @@ async fn registry_builds_a_plugin_client_and_caches_its_description() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
     mount_describe(&server, 3, 500).await;
+    mount_describe_unauthorized(&server).await;
     let row = plugin_row(&db, &server, "Jira").await;
     let loaded = registry::load_one(
         db.connection(),
@@ -144,6 +161,7 @@ async fn registry_builds_a_plugin_client_and_caches_its_description() {
     let client = loaded.ready().expect("ready");
     assert_eq!(client.name(), "Jira");
     assert_eq!(client.kind(), TrackerKind::Plugin);
+    assert_eq!(client.limits().title_max_chars, 512);
     assert_eq!(client.limits().body_max_chars, 65_536);
     assert_eq!(client.limits().state_batch, 1000);
     assert!(client.requires_idempotency_key());
@@ -156,16 +174,51 @@ async fn registry_builds_a_plugin_client_and_caches_its_description() {
         "Connected to Jira bridge (contract 1.4)"
     );
     let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 3, "one describe and two bad-token checks");
     assert_eq!(
-        requests.len(),
+        requests
+            .iter()
+            .filter(|request| request_header(request, "authorization")
+                == Some(format!("Bearer {TOKEN}").as_str()))
+            .count(),
         1,
         "describe is cached after its first answer"
     );
     assert_eq!(
-        request_header(&requests[0], "authorization"),
-        Some(format!("Bearer {TOKEN}").as_str())
+        requests
+            .iter()
+            .filter(|request| request_header(request, "authorization")
+                == Some(format!("Bearer {INVALID_TOKEN}").as_str()))
+            .count(),
+        2,
+        "every connection check proves a wrong token is refused"
     );
     assert!(!format!("{loaded:?}").contains(TOKEN));
+}
+
+#[tokio::test]
+async fn check_connection_refuses_a_plugin_that_accepts_any_token() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(describe_body(10, 100)))
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "AcceptsAny").await;
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .check_connection()
+        .await
+        .expect_err("a plugin that accepts any token is refused");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert!(
+        error.detail.contains("expected 401 for a bad Bearer"),
+        "{}",
+        error.detail
+    );
+    assert!(error.detail.contains("got 200"), "{}", error.detail);
 }
 
 #[tokio::test]
@@ -176,6 +229,7 @@ async fn plugin_description_contract_failures_are_reported() {
         json!({"name": "x".repeat(101), "contract_version": "1.0", "max_state_batch": 1, "max_body_chars": 1}),
         json!({"name": "P", "contract_version": "2.0", "max_state_batch": 1, "max_body_chars": 1}),
         json!({"name": "P", "contract_version": "1.x", "max_state_batch": 1, "max_body_chars": 1}),
+        json!({"name": "P", "contract_version": "1.", "max_state_batch": 1, "max_body_chars": 1}),
         json!({"name": "P", "contract_version": "1.0.0", "max_state_batch": 1, "max_body_chars": 1}),
         json!({"name": "P", "contract_version": "1", "max_state_batch": 0, "max_body_chars": 1}),
         json!({"name": "P", "contract_version": "1", "max_state_batch": 1001, "max_body_chars": 1}),
@@ -280,6 +334,149 @@ async fn create_issue_shortens_the_body_and_sends_the_key() {
 }
 
 #[tokio::test]
+async fn create_issue_shortens_the_title_to_the_contract_limit() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    mount_describe(&server, 4, 100).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(issue_json(
+            "100",
+            "QA-1",
+            "https://jira.example/browse/QA-1",
+            "open",
+            "none",
+        )))
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "LongTitle").await;
+    let client = loaded.ready().expect("ready");
+    assert_eq!(client.limits().title_max_chars, 512);
+    let title = "é".repeat(600);
+    client
+        .create_issue(CreateIssue {
+            destination: "QA",
+            title: &title,
+            body: "Body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("create succeeds");
+    let requests = server.received_requests().await.expect("record");
+    let create = requests
+        .iter()
+        .find(|request| request.url.path() == "/v1/issues")
+        .expect("a create request");
+    let body: Json = serde_json::from_slice(&create.body).expect("JSON body");
+    let sent = body["title"].as_str().expect("a title");
+    assert_eq!(sent.chars().count(), 512);
+    assert_eq!(sent, "é".repeat(512));
+}
+
+#[tokio::test]
+async fn comment_shortens_the_body_to_the_plugin_limit() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    mount_describe(&server, 4, 40).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/comment"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "LongComment").await;
+    let client = loaded.ready().expect("ready");
+    let issue = issue_ref("12");
+    let key = IdempotencyKey::from_wire("long-comment-key").expect("a key");
+    let long = "é".repeat(120);
+    client
+        .comment_with_key(&issue, &long, &key)
+        .await
+        .expect("comment succeeds");
+    let requests = server.received_requests().await.expect("record");
+    let comment = requests
+        .iter()
+        .find(|request| request.url.path() == "/v1/issues/comment")
+        .expect("a comment request");
+    let body: Json = serde_json::from_slice(&comment.body).expect("JSON body");
+    let sent = body["body"].as_str().expect("a comment body");
+    assert!(sent.chars().count() <= 40, "{}", sent.chars().count());
+    assert_eq!(sent, "é".repeat(40));
+}
+
+#[tokio::test]
+async fn a_write_redirect_names_the_location_host_and_is_not_followed() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    mount_describe(&server, 4, 100).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "https://redirect.example/final"),
+        )
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "WriteRedirect").await;
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .create_issue(create_req())
+        .await
+        .expect_err("a write redirect is not followed");
+    assert_eq!(error.status, Some(301));
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert!(
+        error.detail.contains("plugin answered 301 on create issue"),
+        "{}",
+        error.detail
+    );
+    assert!(
+        error.detail.contains("redirect.example"),
+        "{}",
+        error.detail
+    );
+    assert!(
+        error.detail.contains("Set the address to the final URL."),
+        "{}",
+        error.detail
+    );
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/issues")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_write_redirect_without_a_location_still_gives_the_hint() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    mount_describe(&server, 4, 100).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(ResponseTemplate::new(302))
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "WriteRedirectNoLocation").await;
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .create_issue(create_req())
+        .await
+        .expect_err("a write redirect is not followed");
+    assert_eq!(error.status, Some(302));
+    assert!(
+        error
+            .detail
+            .contains("the write redirected. Set the address to the final URL."),
+        "{}",
+        error.detail
+    );
+}
+
+#[tokio::test]
 async fn comment_close_and_reopen_send_the_contract_requests() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
@@ -320,21 +517,22 @@ async fn comment_close_and_reopen_send_the_contract_requests() {
     }
     client.reopen(&issue).await.expect("reopen succeeds");
     let requests = server.received_requests().await.expect("record");
-    assert_eq!(requests.len(), 6);
-    let first_comment: Json = serde_json::from_slice(&requests[0].body).expect("JSON");
+    assert_eq!(requests.len(), 7, "one describe and six operations");
+    assert_eq!(requests[0].url.path(), "/v1/describe");
+    let first_comment: Json = serde_json::from_slice(&requests[1].body).expect("JSON");
     assert_eq!(
         first_comment,
         json!({"destination": "QA", "id": "12", "body": "Note body"})
     );
     assert_eq!(
-        request_header(&requests[0], "idempotency-key"),
+        request_header(&requests[1], "idempotency-key"),
         Some("comment-key")
     );
     let plain_key =
-        request_header(&requests[1], "idempotency-key").expect("plain comment sends a key");
+        request_header(&requests[2], "idempotency-key").expect("plain comment sends a key");
     assert_ne!(plain_key, "comment-key");
     assert!(IdempotencyKey::from_wire(plain_key).is_some());
-    for (request, reason) in requests[2..5].iter().zip(["completed", "declined", "none"]) {
+    for (request, reason) in requests[3..6].iter().zip(["completed", "declined", "none"]) {
         let body: Json = serde_json::from_slice(&request.body).expect("JSON");
         assert_eq!(
             body,
@@ -342,9 +540,9 @@ async fn comment_close_and_reopen_send_the_contract_requests() {
         );
         assert_eq!(request.url.path(), "/v1/issues/close");
     }
-    let reopen: Json = serde_json::from_slice(&requests[5].body).expect("JSON");
+    let reopen: Json = serde_json::from_slice(&requests[6].body).expect("JSON");
     assert_eq!(reopen, json!({"destination": "QA", "id": "12"}));
-    assert_eq!(requests[5].url.path(), "/v1/issues/reopen");
+    assert_eq!(requests[6].url.path(), "/v1/issues/reopen");
 }
 
 #[derive(Clone)]
@@ -581,9 +779,9 @@ async fn status_answers_map_to_the_shared_verdicts_and_scrub_the_token() {
         mount_describe(&server, 2, 100).await;
         let mut answer = ResponseTemplate::new(status).set_body_json(json!({
             "type": "about:blank",
-            "title": "Refused",
+            "title": "Refused\nforged",
             "status": status,
-            "detail": format!("bad {TOKEN}")
+            "detail": format!("bad {TOKEN}\nforged\u{1b}[31m")
         }));
         if status == 429 {
             answer = answer.insert_header("retry-after", "60");
@@ -619,7 +817,35 @@ async fn status_answers_map_to_the_shared_verdicts_and_scrub_the_token() {
         );
         assert!(!error.detail.contains(TOKEN), "{}", error.detail);
         assert!(error.detail.contains("***"), "{}", error.detail);
+        assert!(
+            !error.detail.chars().any(char::is_control),
+            "{}",
+            error.detail
+        );
     }
+
+    let server = MockServer::start().await;
+    mount_describe(&server, 2, 100).await;
+    let odd_header = reqwest::header::HeaderValue::from_bytes(&[0xc3, 0xa9])
+        .expect("a non-ASCII header value is accepted by the HTTP types");
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .set_body_json(problem_body(429, "Throttled", "slow down"))
+                .insert_header("retry-after", odd_header),
+        )
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "BadRetryAfter").await;
+    let error = loaded
+        .ready()
+        .expect("ready")
+        .create_issue(create_req())
+        .await
+        .expect_err("a rate limit is an error");
+    assert_eq!(error.verdict, Verdict::RateLimited);
+    assert_eq!(error.retry_after, None);
 }
 
 #[tokio::test]
@@ -646,6 +872,9 @@ async fn transport_redirect_and_malformed_answers_fail_as_documented() {
         Secret::new(TOKEN),
         Http::new().expect("http"),
     );
+    let debug = format!("{dead_client:?}");
+    assert!(debug.contains("PluginTracker"), "{debug}");
+    assert!(!debug.contains(TOKEN), "{debug}");
     let error = dead_client
         .create_issue(create_req())
         .await
@@ -759,6 +988,9 @@ async fn malformed_state_batches_are_refused() {
             {"destination": "QA", "id": "1", "outcome": "not_found", "issue": sample_issue("1")}
         ]}),
         json!({"results": [
+            {"destination": "QA", "id": "1", "outcome": "not_found", "moved_to": "ENG"}
+        ]}),
+        json!({"results": [
             {"destination": "QA", "id": "1", "outcome": "moved", "issue": null}
         ]}),
         json!({"results": [
@@ -766,6 +998,12 @@ async fn malformed_state_batches_are_refused() {
         ]}),
         json!({"results": [
             {"destination": "QA", "id": "1", "outcome": "moved", "moved_to": "ENG", "issue": issue_json("1", "X-1", "https://x.example/1", "open", "declined")}
+        ]}),
+        json!({"results": [
+            {"destination": "QA", "id": "1", "outcome": "found", "issue": sample_issue("2")}
+        ]}),
+        json!({"results": [
+            {"destination": "QA", "id": "1", "outcome": "moved", "moved_to": "ENG", "issue": sample_issue("2")}
         ]}),
     ];
     let responses: Vec<ResponseTemplate> = cases
@@ -842,6 +1080,7 @@ struct RawState {
     requests: Vec<SeenRequest>,
     drop_create: bool,
     drop_comment: bool,
+    fail_describe: bool,
 }
 
 impl RawState {
@@ -854,6 +1093,7 @@ impl RawState {
             requests: Vec::new(),
             drop_create: false,
             drop_comment: false,
+            fail_describe: false,
         }
     }
 }
@@ -898,6 +1138,10 @@ impl RawPlugin {
 
     fn set_drop_comment(&self) {
         self.state.lock().expect("raw state").drop_comment = true;
+    }
+
+    fn fail_next_describe(&self) {
+        self.state.lock().expect("raw state").fail_describe = true;
     }
 
     fn requests_to(&self, path: &str) -> Vec<SeenRequest> {
@@ -1092,6 +1336,29 @@ async fn handle_raw_request(socket: &mut tokio::net::TcpStream, state: &Arc<Mute
     });
     match (method.as_str(), path.as_str()) {
         ("GET", "/v1/describe") => {
+            let fail = {
+                let mut guard = state.lock().expect("raw state");
+                let fail = guard.fail_describe;
+                guard.fail_describe = false;
+                fail
+            };
+            if fail {
+                respond_raw(
+                    socket,
+                    404,
+                    "Not Found",
+                    Some("application/problem+json"),
+                    &json!({
+                        "type": "about:blank",
+                        "title": "Not Found",
+                        "status": 404,
+                        "detail": "describe is unavailable"
+                    })
+                    .to_string(),
+                )
+                .await;
+                return;
+            }
             respond_raw(
                 socket,
                 200,
@@ -1253,6 +1520,78 @@ async fn a_lost_create_answer_reuses_its_key_after_a_restart_and_stores_one_link
     assert_eq!(sent[0].key.as_deref(), Some(keys_after_loss[0].as_str()));
     assert_eq!(sent[1].key, sent[0].key, "the restart reused its key");
     assert_eq!(sent[1].body["destination"], json!("QA"));
+}
+
+#[tokio::test]
+async fn a_describe_refusal_on_the_retry_keeps_the_create_key() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let plugin = RawPlugin::start().await;
+    let tracker_id = plugin_tracker_id(&db, &plugin.base, "DescribeRetry").await;
+    plugin.set_drop_create();
+    let settings = crate::support::gh_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let first = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert!(first.linked.is_empty());
+    let keys = write_key_rows(&db, tracker_id).await;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(plugin.create_count(), 1);
+    assert_eq!(plugin.requests_to("/v1/issues").len(), 1);
+
+    plugin.fail_next_describe();
+    let restarted = loaded_plugins(&db).await;
+    let second = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &restarted,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert!(second.linked.is_empty());
+    assert_eq!(
+        write_key_rows(&db, tracker_id).await,
+        keys,
+        "a describe refusal did not send the keyed create and must keep the key"
+    );
+    assert_eq!(
+        plugin.requests_to("/v1/issues").len(),
+        1,
+        "no create was sent while describe failed"
+    );
+    assert_eq!(plugin.create_count(), 1);
+
+    let third = loaded_plugins(&db).await;
+    let report = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &settings,
+        &third,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(report.linked.into_iter().collect::<Vec<_>>(), vec![test]);
+    assert_eq!(write_key_rows(&db, tracker_id).await, Vec::<String>::new());
+    assert_eq!(plugin.create_count(), 1, "the plugin created one issue");
+    let sent = plugin.requests_to("/v1/issues");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].key.as_deref(), Some(keys[0].as_str()));
+    assert_eq!(sent[1].key, sent[0].key, "the retry reused its key");
 }
 
 struct KeyedQueue {
@@ -1691,6 +2030,13 @@ async fn plugin_api_check_unauthorized_shape_errors() {
         ),
         (
             ResponseTemplate::new(401).set_body_raw(
+                json!({"type": "about:blank", "status": 401}).to_string(),
+                "application/problem+json",
+            ),
+            "it lacks type, title or the matching status",
+        ),
+        (
+            ResponseTemplate::new(401).set_body_raw(
                 json!({"type": "about:blank", "title": "x", "status": 402}).to_string(),
                 "application/problem+json",
             ),
@@ -1739,6 +2085,10 @@ async fn plugin_api_find_and_state_answer_errors() {
     for (template, needle) in [
         (
             ResponseTemplate::new(422).set_body_json(json!({"title": "Only title"})),
+            "Only title",
+        ),
+        (
+            ResponseTemplate::new(422).set_body_json(json!({"title": "Only title", "detail": ""})),
             "Only title",
         ),
         (

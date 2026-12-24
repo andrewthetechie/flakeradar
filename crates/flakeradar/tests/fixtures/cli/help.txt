@@ -97,4 +97,4 @@ Arguments:
 
 Options:
       --destination <DESTINATION>  The Destination the check creates its real issues in
-  -h, --help                       Print help
+  -h, --help                       Print help (see more with '--help')

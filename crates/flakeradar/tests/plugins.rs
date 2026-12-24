@@ -142,6 +142,37 @@ fn the_contract_declares_every_operation_and_its_parameters() {
 }
 
 #[test]
+fn the_contract_declares_gone_and_the_bearer_challenge() {
+    let document = contract();
+    for path in [
+        "/v1/issues/comment",
+        "/v1/issues/close",
+        "/v1/issues/reopen",
+        "/v1/issues/find",
+        "/v1/issues/states",
+    ] {
+        assert_eq!(
+            document["paths"][path]["post"]["responses"]["410"]["$ref"],
+            json!("#/components/responses/Gone"),
+            "{path} declares a missing issue"
+        );
+    }
+    assert_eq!(
+        document["components"]["responses"]["Gone"]["content"]["application/problem+json"]["schema"]
+            ["$ref"],
+        json!("#/components/schemas/Problem")
+    );
+    assert_eq!(
+        document["components"]["responses"]["Unauthorized"]["headers"]["WWW-Authenticate"]["$ref"],
+        json!("#/components/headers/WWWAuthenticate")
+    );
+    assert_eq!(
+        document["components"]["headers"]["WWWAuthenticate"]["schema"]["type"],
+        json!("string")
+    );
+}
+
+#[test]
 fn the_contract_states_the_schema_and_limits() {
     let document = contract();
     let schemas = &document["components"]["schemas"];
@@ -180,5 +211,17 @@ fn the_contract_states_the_schema_and_limits() {
     assert_eq!(
         document["components"]["parameters"]["IdempotencyKey"]["required"],
         json!(true)
+    );
+    assert!(
+        document["info"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("each issue body and each comment")),
+        "the contract says FlakeRadar shortens comments too"
+    );
+    assert!(
+        schemas["CommentRequest"]["properties"]["body"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("max_body_chars")),
+        "the comment body says it is already shortened"
     );
 }

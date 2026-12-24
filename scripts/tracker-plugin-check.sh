@@ -92,6 +92,19 @@ run_good() {
   echo "sample plugin: pass"
 }
 
+run_usage() {
+  local label="$1"
+  shift
+  local output status
+  if output="$("$@" </dev/null 2>&1)"; then status=0; else status=$?; fi
+  if [[ "$status" -ne 2 ]]; then
+    echo "error: $label exited $status, expected 2" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+  echo "usage error $label: exit 2"
+}
+
 run_fault() {
   local fault="$1"
   local expected="$2"
@@ -123,6 +136,16 @@ run_fault() {
 python3 -m unittest discover -s "$ROOT/samples/tracker-plugin/python" -v
 
 run_good
+run_usage "bad address" "$BIN" tracker check 'ftp://127.0.0.1:1' --destination QA
+run_usage "empty destination" "$BIN" tracker check http://127.0.0.1:9 --destination ''
+# The token is read before any request, so nothing needs to listen on port 9.
+if output="$(printf '\n' | "$BIN" tracker check http://127.0.0.1:9 --destination QA 2>&1)"; then status=0; else status=$?; fi
+if [[ "$status" -ne 2 ]]; then
+  echo "error: empty token exited $status, expected 2" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+echo "usage error empty token: exit 2"
 run_fault contract-version 'FAIL describe:'
 run_fault bad-limits 'FAIL describe:'
 run_fault no-auth 'FAIL describe auth:'
@@ -131,6 +154,8 @@ run_fault create-malformed 'FAIL create issue:'
 run_fault idempotency-duplicate 'FAIL create issue idempotency:'
 run_fault bad-url 'FAIL create issue:'
 run_fault comment-500 'FAIL comment:'
+run_fault comment-limit-accepted 'FAIL comment body limit:'
+run_fault comment-limit-400 'FAIL comment body limit:'
 run_fault find-outside-destination 'FAIL find missing issue:'
 run_fault states-mismatch 'FAIL read states:'
 run_fault states-guess 'FAIL read states:'

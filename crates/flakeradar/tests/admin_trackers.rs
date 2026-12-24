@@ -1344,6 +1344,18 @@ async fn a_plugin_tracker_creates_seals_its_token_and_tests_its_contract() {
         })))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header(
+            "authorization",
+            "Bearer flakeradar-check-invalid-token",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_raw(
+            json!({"type": "about:blank", "title": "Unauthorized", "status": 401}).to_string(),
+            "application/problem+json",
+        ))
+        .mount(&server)
+        .await;
     let created = create_tracker(
         &app,
         json!({

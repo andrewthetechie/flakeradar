@@ -112,10 +112,31 @@ fn create_issue(state: &mut Fake, headers: &HeaderMap) -> Response {
         return problem(StatusCode::BAD_REQUEST, "Bad Request", "missing key");
     };
     if let Some(existing) = state.creates.get(key).cloned() {
-        if state.fault == Some("create-idempotency-duplicate") {
-            return json_response(StatusCode::CREATED, &other_view());
-        }
-        return json_response(StatusCode::CREATED, &existing);
+        return match state.fault {
+            Some("create-idempotency-duplicate") => {
+                json_response(StatusCode::CREATED, &other_view())
+            }
+            Some("create-idempotency-error") => problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "repeated create failed",
+            ),
+            Some("create-idempotency-key") => {
+                let mut changed = existing;
+                if let Some(object) = changed.as_object_mut() {
+                    object.insert("key".to_owned(), json!("STUB-OTHER"));
+                }
+                json_response(StatusCode::CREATED, &changed)
+            }
+            Some("create-idempotency-url") => {
+                let mut changed = existing;
+                if let Some(object) = changed.as_object_mut() {
+                    object.insert("url".to_owned(), json!("http://stub.invalid/issues/other"));
+                }
+                json_response(StatusCode::CREATED, &changed)
+            }
+            _ => json_response(StatusCode::CREATED, &existing),
+        };
     }
     let id = state.next_id.to_string();
     state.next_id += 1;
@@ -158,6 +179,28 @@ fn comment_issue(state: &mut Fake, headers: &HeaderMap, body: &Value) -> Respons
     let Some(id) = body.get("id").and_then(Value::as_str) else {
         return problem(StatusCode::BAD_REQUEST, "Bad Request", "missing id");
     };
+    let comment_body = body
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if comment_body.chars().count() > 60_000 {
+        if state.fault == Some("comment-limit-accepted") {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        if state.fault == Some("comment-limit-400") {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Bad Request",
+                "oversized body answered 400",
+            );
+        }
+        return problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Payload Too Large",
+            "body is over max_body_chars",
+        );
+    }
     if state.issue.as_ref().is_some_and(|issue| issue.id == id) {
         if state.comments.contains_key(key) && state.fault == Some("comment-repeat-error") {
             return problem(
@@ -166,12 +209,7 @@ fn comment_issue(state: &mut Fake, headers: &HeaderMap, body: &Value) -> Respons
                 "repeat comment failed",
             );
         }
-        let body = body
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        state.comments.entry(key.to_owned()).or_insert(body);
+        state.comments.entry(key.to_owned()).or_insert(comment_body);
         return StatusCode::NO_CONTENT.into_response();
     }
     problem(StatusCode::NOT_FOUND, "Not Found", "missing issue")
@@ -201,6 +239,20 @@ fn find_issue(state: &Fake, body: &Value) -> Response {
     }
     if state.fault == Some("find-url-wrong") && body.get("url").is_some() {
         return json_response(StatusCode::OK, &other_view());
+    }
+    if state.fault == Some("find-key-error") && body.get("key").is_some() {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "find by key failed",
+        );
+    }
+    if state.fault == Some("find-url-error") && body.get("url").is_some() {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "find by URL failed",
+        );
     }
     if state.fault == Some("find-missing-wrong")
         && body
@@ -258,6 +310,33 @@ fn read_states(state: &Fake, body: &Value) -> Response {
         if let Some(first) = results.first_mut() {
             *first = replacement.take();
         }
+    }
+    if state.fault == Some("states-second-found")
+        && let Some(second) = results.get_mut(1)
+    {
+        let destination = second.get("destination").cloned().unwrap_or(Value::Null);
+        let id = second.get("id").cloned().unwrap_or(Value::Null);
+        let mut issue = other_view();
+        if let Some(object) = issue.as_object_mut() {
+            object.insert("id".to_owned(), id.clone());
+        }
+        *second = json!({
+            "destination": destination,
+            "id": id,
+            "outcome": "found",
+            "issue": issue
+        });
+    }
+    if state.fault == Some("close-state-wrong")
+        && state
+            .issue
+            .as_ref()
+            .is_some_and(|issue| issue.state == "closed")
+        && let Some(first) = results.first_mut()
+    {
+        let destination = first.get("destination").cloned().unwrap_or(Value::Null);
+        let id = first.get("id").cloned().unwrap_or(Value::Null);
+        *first = json!({"destination": destination, "id": id, "outcome": "not_found"});
     }
     if state.fault == Some("states-short") {
         results.clear();
@@ -329,6 +408,13 @@ fn reopen_issue(state: &mut Fake, body: &Value) -> Response {
     if state.fault == Some("reopen-ignored") && issue.state == "closed" {
         return StatusCode::NO_CONTENT.into_response();
     }
+    if state.fault == Some("reopen-error") && issue.state == "closed" {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "reopen failed",
+        );
+    }
     if state.fault == Some("reopen-idempotency-error") && issue.state == "open" {
         return problem(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -394,15 +480,22 @@ async fn handle(
     let path = uri.path();
     let mut state = state.lock().expect("the stub state locks");
     match (method.as_str(), path) {
-        ("GET", "/v1/describe") => json_response(
-            StatusCode::OK,
-            &json!({
-                "name": "Stub plugin",
-                "contract_version": "1.0",
-                "max_state_batch": 2,
-                "max_body_chars": 60000,
-            }),
-        ),
+        ("GET", "/v1/describe") => {
+            let max_state_batch = if fault == Some("describe-single-batch") {
+                1
+            } else {
+                2
+            };
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "name": "Stub plugin",
+                    "contract_version": "1.0",
+                    "max_state_batch": max_state_batch,
+                    "max_body_chars": 60000,
+                }),
+            )
+        }
         ("POST", "/v1/issues") => create_issue(&mut state, &headers),
         ("POST", "/v1/issues/comment") => comment_issue(&mut state, &headers, &body),
         ("POST", "/v1/issues/find") => find_issue(&state, &body),
@@ -452,6 +545,7 @@ async fn the_check_passes_every_step_against_a_contract_plugin() {
         "ok   read states:",
         "ok   comment:",
         "ok   comment idempotency:",
+        "ok   comment body limit:",
         "ok   close completed:",
         "ok   close completed idempotency:",
         "ok   reopen:",
@@ -462,6 +556,23 @@ async fn the_check_passes_every_step_against_a_contract_plugin() {
     ] {
         assert!(joined.contains(expected), "missing {expected}: {joined}");
     }
+    task.abort();
+}
+
+#[tokio::test]
+async fn the_check_skips_the_missing_id_probe_when_the_state_batch_is_one() {
+    let (url, task) = stub_with_fault(TOKEN, Some("describe-single-batch")).await;
+    let report = tracker_check(&url, "QA", TOKEN)
+        .await
+        .expect("the inputs are valid");
+    assert!(report.passed(), "{report:?}");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("ok   read states: 1 results in request order")),
+        "{report:?}"
+    );
     task.abort();
 }
 
@@ -518,19 +629,29 @@ async fn the_check_reports_each_failed_step() {
             "create-idempotency-duplicate",
             "FAIL create issue idempotency:",
         ),
+        ("create-idempotency-error", "FAIL create issue idempotency:"),
+        ("create-idempotency-key", "FAIL create issue idempotency:"),
+        ("create-idempotency-url", "FAIL create issue idempotency:"),
         ("find-key-wrong", "FAIL find by key:"),
         ("find-url-wrong", "FAIL find by URL:"),
+        ("find-key-error", "FAIL find by key:"),
+        ("find-url-error", "FAIL find by URL:"),
         ("states-wrong", "FAIL read states:"),
+        ("states-second-found", "FAIL read states:"),
         ("states-short", "FAIL read states:"),
         ("comment-error", "FAIL comment:"),
         ("comment-repeat-error", "FAIL comment idempotency:"),
+        ("comment-limit-accepted", "FAIL comment body limit:"),
+        ("comment-limit-400", "FAIL comment body limit:"),
         ("close-completed-error", "FAIL close completed:"),
         ("close-completed-ignored", "FAIL close completed:"),
+        ("close-state-wrong", "FAIL close completed:"),
         (
             "close-completed-idempotency-error",
             "FAIL close completed idempotency:",
         ),
         ("reopen-ignored", "FAIL reopen:"),
+        ("reopen-error", "FAIL reopen:"),
         ("reopen-idempotency-error", "FAIL reopen idempotency:"),
         ("close-declined-error", "FAIL close declined:"),
         ("close-declined-ignored", "FAIL close declined:"),

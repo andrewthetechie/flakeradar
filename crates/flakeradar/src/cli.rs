@@ -61,6 +61,9 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum TrackerCommand {
     /// Run the plugin contract check against an address.
+    #[command(
+        long_about = "Run the plugin contract check against an address.\n\nReads the plugin token from a hidden prompt, or from the first line of standard input when stdin is not a terminal. Never from an argument."
+    )]
     Check {
         /// The plugin base URL.
         url: String,
