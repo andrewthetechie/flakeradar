@@ -506,7 +506,7 @@ pub async fn ingest(
         ci_run_attempt,
         pipeline: blank_to_none(query.pipeline),
         default_branch: blank_to_none(query.default_branch),
-        trace_context: crate::telemetry::spans::current_traceparent(),
+        trace_context: spans::current_traceparent(),
     };
     let answer = accept_junit_report(
         state.pool(),
@@ -698,7 +698,7 @@ pub(crate) async fn ingest_pipeline(
         ci_run_attempt: stored_ci_run_attempt(payload.ci_run_attempt),
         pipeline: Some(payload.pipeline.clone()),
         default_branch: payload.default_branch.clone(),
-        trace_context: crate::telemetry::spans::current_traceparent(),
+        trace_context: spans::current_traceparent(),
     };
     let answer = accept_pipeline_report(
         state.pool(),

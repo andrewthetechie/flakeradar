@@ -4,6 +4,8 @@
 
 #![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
     reason = "a test fails loudly when the rule under test is wrong"
 )]
 
@@ -20,14 +22,18 @@ use flakeradar::app::{AppState, build_app};
 use flakeradar::server::Server;
 use flakeradar::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
 use flakeradar::telemetry::spans::TARGET;
+use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
 use flakeradar_core::auth::AccessLevel;
+use flakeradar_db::processing::ProcessingSettings;
 use flakeradar_test_support::{
     Behavior, Collector, MCP_PASSWORD, MCP_PUBLIC_URL, MCP_VERIFIER, MOCK_CLIENT_ID,
     MOCK_CLIENT_SECRET, MemoryAssets, MockProvider, ReceivedSpan, TestDb, TestTelemetry, flushed,
-    get, make_project, make_test_case, make_tracker, mcp_call, mcp_sign_in, post,
-    request_with_headers, send, settings, sign_in, telemetry, wait_until, within,
+    get, make_junit, make_project, make_report, make_test_case, make_tracker, mcp_call,
+    mcp_sign_in, post, request_with_headers, send, settings, sign_in, telemetry, wait_until,
+    within,
 };
 use opentelemetry::KeyValue;
+use sea_orm::ConnectionTrait as _;
 use serde_json::json;
 use totp_rs::{Builder, Secret};
 use wiremock::matchers::method;
@@ -724,12 +730,188 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         assert!(!collector.contains(private), "{private} left the process");
     }
     // Only this server's own spans: no request log span and no library's.
-    for span in collector.spans() {
+    let spans = collector.spans();
+    assert!(
+        spans.iter().any(|span| span.name == "report.process"),
+        "Report processing was traced"
+    );
+    assert!(
+        spans.iter().any(|span| span.name == "webhook"),
+        "Webhook delivery was traced"
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|span| attribute(span, "peer.kind") == Some("webhook")),
+        "The outbound webhook call was traced"
+    );
+    for span in &spans {
+        let ours = [
+            "http.request.method",
+            "db.operation.name",
+            "report.id",
+            "task",
+            "db.system",
+        ]
+        .iter()
+        .any(|key| span.attributes.contains_key(*key));
         assert!(
-            span.attributes.contains_key("http.request.method"),
-            "an unexpected span: {}",
-            span.name
+            ours,
+            "an unexpected span: {} {:?}",
+            span.name, span.attributes
         );
+        assert_ne!(
+            span.name, "request",
+            "the stdout request log span stays out"
+        );
+    }
+}
+
+/// Uploads one passing Report through `app` and answers the Report's id.
+async fn upload_through_app(app: &Router, token: &str) -> i64 {
+    let reply = post(
+        app,
+        "/api/ingest?repo=acme/app&commit_sha=c0ffee&branch=main&ci_run_id=1",
+        &[("x-api-key", token)],
+        PASSED,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    reply
+        .json()
+        .get("report_id")
+        .and_then(serde_json::Value::as_i64)
+        .expect("a Report id")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn report_processing_links_the_upload_across_instances_and_after_a_retry() {
+    let db = TestDb::new().await.expect("a test database");
+    let caller = sign_in(&db, AccessLevel::Write, None);
+    let collector = Collector::start();
+    let first = telemetry(&collector, &[]);
+    let app = traced_app(&db, &first, &[]);
+    upload_through_app(&app, &caller.token).await;
+    flushed(&first);
+    let upload = collector
+        .spans()
+        .into_iter()
+        .find(|span| span.name == "POST /api/ingest")
+        .expect("the upload span");
+    let upload_trace = upload.trace_id.clone();
+
+    // A second process reads the stored trace context from the database.
+    let second = telemetry(&collector, &[]);
+    let outcome = DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("one Report is pending");
+    assert_eq!(
+        outcome.status,
+        flakeradar_core::model::ReportStatus::Processed
+    );
+    flushed(&second);
+    let report = collector
+        .spans()
+        .into_iter()
+        .find(|span| span.name == "report.process")
+        .expect("the processing span");
+    assert_eq!(
+        report.links[0].0, upload_trace,
+        "linked to the upload trace"
+    );
+    assert_eq!(
+        outcome.trace,
+        Some(format!("00-{}-{}-01", report.trace_id, report.span_id))
+    );
+
+    // A manual retry must keep the upload's link and not adopt the retry request.
+    let report_id2 = upload_through_app(&app, &caller.token).await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE reports SET status = 'failed', error = 'retry me' WHERE id = {report_id2}"
+        ))
+        .await
+        .expect("the Report is marked failed");
+    let retried = post(
+        &app,
+        &format!("/api/reports/{report_id2}/retry"),
+        &[("x-api-key", &caller.token)],
+        "",
+    )
+    .await;
+    assert_eq!(retried.status, StatusCode::OK, "{}", retried.text());
+    flushed(&second);
+    let retry_trace = collector
+        .spans()
+        .into_iter()
+        .rev()
+        .find(|span| span.name == "POST /api/reports/{report_id}/retry")
+        .map(|span| span.trace_id)
+        .expect("the retry request span");
+    let outcome = DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("the retried Report is pending");
+    assert_eq!(
+        outcome.status,
+        flakeradar_core::model::ReportStatus::Processed
+    );
+    flushed(&second);
+    let retried_span = collector
+        .spans()
+        .into_iter()
+        .rfind(|span| span.name == "report.process")
+        .expect("the retried processing span");
+    assert_eq!(
+        retried_span.links[0].0, upload_trace,
+        "the retry keeps the upload link"
+    );
+    assert_ne!(
+        retried_span.links[0].0, retry_trace,
+        "the retry request is not the Report's upload"
+    );
+}
+
+#[tokio::test]
+async fn report_processing_succeeds_with_a_broken_collector() {
+    for behavior in [Behavior::Refuse, Behavior::Hang, Behavior::Unavailable] {
+        let db = TestDb::new().await.expect("a test database");
+        let collector = Collector::start();
+        collector.set(behavior);
+        let test = telemetry(
+            &collector,
+            &[
+                ("OTEL_BSP_SCHEDULE_DELAY", "1"),
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "500"),
+            ],
+        );
+        let project = make_project().create(&db).await;
+        make_report(&project, project.repo_id)
+            .body(&make_junit(&[("t", "passed")]))
+            .create(&db)
+            .await;
+        within("the processing", Duration::from_secs(10), async {
+            let outcome = DatabaseProcessor
+                .process_next(db.connection().clone(), ProcessingSettings::default())
+                .await
+                .expect("the claim answers")
+                .expect("one Report is pending");
+            assert_eq!(
+                outcome.status,
+                flakeradar_core::model::ReportStatus::Processed,
+                "{behavior:?}"
+            );
+        })
+        .await;
+        within(
+            "the shutdown",
+            Duration::from_secs(5),
+            test.into_telemetry().shutdown(Duration::from_millis(100)),
+        )
+        .await;
     }
 }
 

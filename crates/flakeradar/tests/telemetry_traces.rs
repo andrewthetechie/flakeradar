@@ -71,9 +71,9 @@ async fn spans_of<T>(work: impl Future<Output = T>) -> (Vec<SpanData>, T) {
         .with_filter(filter_fn(|metadata: &Metadata<'_>| {
             metadata.target() == TARGET
         }));
-    let _guard = tracing::subscriber::set_default(Registry::default().with(layer));
+    let guard = tracing::subscriber::set_default(Registry::default().with(layer));
     let value = work.await;
-    drop(_guard);
+    drop(guard);
     let spans = exported
         .0
         .lock()
@@ -136,6 +136,10 @@ fn assert_no_traceparent(requests: &[wiremock::Request]) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "four Tracker kinds in one server with one shared assertion"
+)]
 async fn every_tracker_kind_records_method_status_host_and_a_fixed_template() {
     let github_server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -271,7 +275,7 @@ async fn oidc_calls_record_their_peer_kind_and_host_but_no_path() {
     )
     .expect("the provider client builds");
     let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
-    let (spans, identity) = spans_of(async {
+    let (spans, identity) = Box::pin(spans_of(async {
         let start = client.start().await.expect("the login starts");
         let code = provider.authorize(&start.authorize_url);
         client
@@ -288,7 +292,7 @@ async fn oidc_calls_record_their_peer_kind_and_host_but_no_path() {
             )
             .await
             .expect("the login finishes")
-    })
+    }))
     .await;
     assert_eq!(identity.subject, "subject-1");
     let host = Url::parse(provider.base())
@@ -454,7 +458,7 @@ async fn a_prune_run_opens_one_background_trace() {
         worker.stop().await;
     })
     .await;
-    let prunes: Vec<_> = spans.iter().filter(|span| span.name == "prune").collect();
-    assert_eq!(prunes.len(), 1, "one prune is one trace");
-    assert_eq!(attribute(prunes[0], "task"), Some("prune"));
+    let prune_spans: Vec<_> = spans.iter().filter(|span| span.name == "prune").collect();
+    assert_eq!(prune_spans.len(), 1, "one prune is one trace");
+    assert_eq!(attribute(prune_spans[0], "task"), Some("prune"));
 }

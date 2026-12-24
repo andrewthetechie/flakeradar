@@ -1048,6 +1048,9 @@ async fn upsert_pipeline_jobs(
     Ok((job_ids, flag_changed))
 }
 
+/// What storing one Report's Job executions changed.
+type InsertedJobExecutions = (Counts, BTreeSet<i32>, BTreeMap<i32, DayCounts>);
+
 /// Inserts the report's Job executions, deduplicated by `(job_id, ci_job_id)`.
 ///
 /// Only brand-new executions count toward scoring and today's history.
@@ -1057,7 +1060,7 @@ async fn insert_pipeline_job_executions(
     payload: &PipelineReportIn,
     job_ids: &BTreeMap<String, i32>,
     now: DateTimeWithTimeZone,
-) -> Result<(Counts, BTreeSet<i32>, BTreeMap<i32, DayCounts>), ProcessError> {
+) -> Result<InsertedJobExecutions, ProcessError> {
     let mut exec_rows: Vec<PipelineExecution> = Vec::with_capacity(payload.jobs.len());
     for job in &payload.jobs {
         let job_id = job_ids.get(&job.name).copied().ok_or_else(|| {

@@ -102,10 +102,12 @@ Run the Docker Compose commands on this page in the directory that holds
    ```
 
    The server runs migrations `0011_oidc`, `0012_trackers`,
-   `0013_group_mappings` and `0014_tracker_write_keys` in one transaction. If a migration fails, the database
+   `0013_group_mappings`, `0014_tracker_write_keys` and
+   `0016_report_trace_context` in one transaction. If a migration fails, the database
    keeps the 0.5 schema and rows. The migration creates a default GitHub Tracker
    only when a legacy Issue link or remembered close exists. An install with
-   neither has no Tracker yet.
+   neither has no Tracker yet. `0016_report_trace_context` adds one nullable
+   column to `reports`; it needs no action and keeps every Report.
 
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
    Add a GitHub Tracker first when the list is empty (the first Tracker becomes

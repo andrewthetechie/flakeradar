@@ -300,24 +300,9 @@ impl Http {
                 spans::outbound(&method, peer, Some(&current), template)
             });
             let outcome = async {
-                let mut request = self.client.request(method.clone(), current.clone());
-                for (name, value) in extra_headers {
-                    let header = HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
-                    let header_value = HeaderValue::from_str(value).map_err(|_error| {
-                        HttpError::Address("bad request header value".to_owned())
-                    })?;
-                    request = request.header(header, header_value);
-                }
-                if let Some(token) = token.filter(|value| !value.is_empty())
-                    && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
-                {
-                    request = request.header(AUTHORIZATION, value);
-                }
-                if let Some(body) = body {
-                    request = request.header(CONTENT_TYPE, "application/json").json(body);
-                }
-                let mut response = match request.send().await {
+                let operation = self.client.request(method.clone(), current.clone());
+                let request = build_request(operation, token, extra_headers, body)?;
+                let response = match request.send().await {
                     Ok(response) => response,
                     Err(error) => {
                         spans::finish_outbound(&span, None);
@@ -333,33 +318,7 @@ impl Http {
                     .get(reqwest::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
-                {
-                    spans::finish_outbound(&span, Some(status));
-                    return Err(HttpError::TooLarge);
-                }
-                let mut bytes = Vec::new();
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(chunk)) => {
-                            if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
-                                spans::finish_outbound(&span, Some(status));
-                                return Err(HttpError::TooLarge);
-                            }
-                            bytes.extend_from_slice(&chunk);
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            spans::finish_outbound(&span, None);
-                            return Err(HttpError::Transport(transport_text(
-                                error,
-                                token.unwrap_or(""),
-                            )));
-                        }
-                    }
-                }
+                let bytes = read_limited_body(response, token.unwrap_or(""), &span).await?;
                 spans::finish_outbound(&span, Some(status));
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
@@ -416,6 +375,64 @@ impl Http {
             }
         }
         Err(HttpError::TooManyRedirects)
+    }
+}
+
+/// Adds the credential, the extra headers and the JSON body to one request.
+fn build_request(
+    mut request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Result<reqwest::RequestBuilder, HttpError> {
+    for (name, value) in extra_headers {
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|_error| HttpError::Address("bad request header value".to_owned()))?;
+        request = request.header(header, header_value);
+    }
+    if let Some(token) = token.filter(|value| !value.is_empty())
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        request = request.header(AUTHORIZATION, value);
+    }
+    if let Some(body) = body {
+        request = request.header(CONTENT_TYPE, "application/json").json(body);
+    }
+    Ok(request)
+}
+
+/// Reads a response body up to [`RESPONSE_LIMIT_BYTES`], recording a failure on `span`.
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    token: &str,
+    span: &tracing::Span,
+) -> Result<Vec<u8>, HttpError> {
+    let status = response.status().as_u16();
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
+    {
+        spans::finish_outbound(span, Some(status));
+        return Err(HttpError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
+                    spans::finish_outbound(span, Some(status));
+                    return Err(HttpError::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(bytes),
+            Err(error) => {
+                spans::finish_outbound(span, None);
+                return Err(HttpError::Transport(transport_text(error, token)));
+            }
+        }
     }
 }
 
@@ -606,19 +623,18 @@ mod tests {
         }
         for path in [
             "/repos/acme/app/issues/12/comments/extra",
-            "/repos/acme/app",
             "/repos/issues/app/issues/12/unknown",
         ] {
             assert_eq!(
                 super::template(Peer::Tracker(TrackerKind::GitHub), path),
-                if path == "/repos/acme/app" {
-                    Some("/repos/{owner}/{repo}")
-                } else {
-                    None
-                },
+                None,
                 "{path}"
             );
         }
+        assert_eq!(
+            super::template(Peer::Tracker(TrackerKind::GitHub), "/repos/acme/app"),
+            Some("/repos/{owner}/{repo}")
+        );
         assert_eq!(
             super::template(Peer::Oidc(OidcCall::Discovery), "/v1/describe"),
             None

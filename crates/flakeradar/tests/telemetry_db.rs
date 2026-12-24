@@ -46,16 +46,19 @@ impl<S: Subscriber> Layer<S> for Seen {
 }
 
 /// Runs one query and answers what stdout and the trace layer saw.
-async fn statement_under_span(db: &TestDb, traced: bool) -> (Vec<&'static str>, Vec<&'static str>) {
+async fn statement_under_span(
+    db: &TestDb,
+    inside_span: bool,
+) -> (Vec<&'static str>, Vec<&'static str>) {
     let stdout = Seen::default();
-    let traces = Seen::default();
+    let trace_layer = Seen::default();
     let subscriber = Registry::default()
         .with(
             stdout
                 .clone()
                 .with_filter(stdout_filter(EnvFilter::new("info"))),
         )
-        .with(traces.clone().with_filter(trace_filter()));
+        .with(trace_layer.clone().with_filter(trace_filter()));
     let dispatch = tracing::Dispatch::new(subscriber);
     let _guard = tracing::dispatcher::set_default(&dispatch);
     let query = async {
@@ -67,14 +70,14 @@ async fn statement_under_span(db: &TestDb, traced: bool) -> (Vec<&'static str>, 
             .await
             .expect("the query answers");
     };
-    if traced {
+    if inside_span {
         query
             .instrument(spans::server(&axum::http::Method::GET, None))
             .await;
     } else {
         query.await;
     }
-    (stdout.take(), traces.take())
+    (stdout.take(), trace_layer.take())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -128,9 +131,9 @@ async fn exported_spans_with<T>(work: impl Future<Output = T>) -> (Vec<SpanData>
             metadata.target() == TARGET
         }));
     let subscriber = Registry::default().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let guard = tracing::subscriber::set_default(subscriber);
     let outcome = work.await;
-    drop(_guard);
+    drop(guard);
     let spans = exported
         .0
         .lock()
@@ -167,7 +170,7 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
     })
     .await;
     assert_eq!(outcome.status, ReportStatus::Processed);
-    assert_eq!(outcome.trace.as_deref().is_some(), true);
+    assert!(outcome.trace.is_some());
     let report_span = spans
         .iter()
         .find(|span| span.name == spans::REPORT)

@@ -146,8 +146,55 @@ only the host of the webhook.
 
 ## Database, processing and background traces
 
-FlakeRadar exports no spans for database queries, report processing, background
-work or outbound calls yet.
+### Database
+
+A database operation is one span with a short fixed name, such as `list
+tests`. Each statement that the operation runs sits under it as a `SeaORM`
+span. The allow-list drops the SQL text and the database's error text, so neither
+leaves the process. A statement has a span only inside another span of
+FlakeRadar; a query with no parent span, such as the standby lock check, is not
+traced.
+
+### Report processing
+
+The processor starts a new trace when it claims a Report. The `report.process`
+span has the Report's id, its kind, the time it waited in the queue and its
+outcome. Its spans follow the steps: parse, store, rescore and finish. Each
+step is a named database operation span, such as `store run`.
+
+The upload's trace context is stored on the Report in the
+`reports.trace_context` column, so a Report links to its upload even when
+another replica processes it. A Report whose upload trace was not sampled has
+no link. A manual retry keeps the link of the original upload and does not
+adopt the retry request. A poll that claims no Report starts no trace.
+
+### Background work
+
+Each run of the retention prune, the issue sync and the weekly digest is one
+trace. Issue filing and webhook delivery run later from queues in memory, so
+each of them starts its own trace and links it to the processing trace that
+queued the work.
+
+### Outbound calls
+
+Each try of an outbound call is one `http.client` span, with the method, the
+status, the host and the port. A transport failure has `error.type` set to
+`transport`; an error status sets it to the status code. FlakeRadar never sends
+`traceparent` to GitHub, a Tracker, a webhook, the Identity provider or a
+metadata server.
+
+The `peer.kind` attribute names the destination: `github`, `gitlab`, `forgejo`,
+`plugin`, `webhook`, `oidc.discovery`, `oidc.jwks`, `oidc.token`,
+`oidc.userinfo` or `oauth.metadata`.
+
+A Tracker call also has `url.template`, which is a fixed path pattern for the
+request. The pattern names no Repo or Project. A path that matches no pattern
+has no template. A webhook span has only the host and no path or template. An
+Identity provider span has the host and no path or query. A fetch of a client
+metadata document has neither a destination nor a path.
+
+The outbound spans of a Tracker retry or a webhook retry are one span for each
+attempt.
 
 ## Metrics
 
