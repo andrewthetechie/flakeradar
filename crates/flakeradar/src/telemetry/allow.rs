@@ -42,6 +42,9 @@ const SHARED: &[&str] = &[
 
 /// The keys only spans carry, in byte order.
 const TRACE_ONLY: &[&str] = &[
+    "browser.dom_ms",
+    "browser.fcp_ms",
+    "browser.ttfb_ms",
     "db.operation",
     "db.operation.name",
     "db.system",
@@ -67,6 +70,9 @@ const LOG_ONLY: &[&str] = &[
     "attempts",
     "checked",
     "closed",
+    "code.column.number",
+    "code.file.path",
+    "code.line.number",
     "dropped",
     "endpoint",
     "entity",

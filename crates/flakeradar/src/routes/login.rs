@@ -335,12 +335,14 @@ pub(crate) async fn auth_state(
     let provider = state.settings().oidc.as_ref().map(|oidc| ProviderLoginOut {
         button_label: oidc.button_label.clone(),
     });
+    let telemetry = session.is_some() && state.settings().telemetry.dashboard;
     Ok(Json(AuthStateOut {
         setup_required: login::setup_required(state.pool()).await?,
         user: session.map(|session| MeOut::from(session.user)),
         totp_available: keys.current.is_some(),
         captcha_available: is_https(state.settings()),
         provider,
+        telemetry,
         warnings,
     }))
 }

@@ -60,6 +60,7 @@ The table gives each name without the `FLAKERADAR_` prefix.
 | `PRUNE_INTERVAL_SECONDS` | `3600` | How often retention runs. |
 | `PRUNE_BATCH` | `5000` | How many rows one retention round deletes from each table. |
 | `PRUNE_TIME_BUDGET_SECONDS` | `60` | The time limit of one retention run. The next run continues from where the last run stopped. |
+| `OTEL_DASHBOARD` | `false` | Turn on [dashboard telemetry](telemetry.md#dashboard-telemetry): the dashboard sends page load, API call and browser error records to this FlakeRadar instance, which checks them and exports them to the collector. It needs trace export (`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and `OTEL_TRACES_EXPORTER` not `none`; without trace export it is off, with a warning. A value that is not a boolean stops start-up. The login page sends nothing. |
 | `CORS_ORIGINS` | `http://localhost:5173` | The origin of the frontend dev server. |
 
 ## Identity provider login

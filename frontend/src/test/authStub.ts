@@ -29,6 +29,7 @@ export function anAuthState(overrides: Partial<AuthState> = {}): AuthState {
     user: aMe(),
     totp_available: true,
     captcha_available: true,
+    telemetry: false,
     warnings: [],
     ...overrides,
   };

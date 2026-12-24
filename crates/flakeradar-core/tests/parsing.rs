@@ -1136,3 +1136,20 @@ fn a_label_this_server_has_no_table_for_is_refused() {
         );
     }
 }
+
+#[test]
+fn an_xml_declaration_that_never_closes_is_an_invalid_report() {
+    // Untrusted input: the external `DOCTYPE` and the reference send the parser
+    // to read the declaration for `standalone`, and it has no end to find.
+    let error = parse_junit_xml(
+        br#"<?xml version="1.0" <!DOCTYPE testsuite SYSTEM "junit.dtd"><testsuite name="s"><testcase classname="a&nope;b" name="t"/></testsuite>"#,
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("Not a valid JUnit XML report: "),
+        "{error}"
+    );
+}

@@ -29,6 +29,7 @@ export const defaultAuthState = {
   totp_available: true,
   captcha_available: true,
   provider: null,
+  telemetry: false,
   warnings: [],
 };
 

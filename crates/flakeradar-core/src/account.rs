@@ -69,6 +69,10 @@ pub struct ProviderLoginOut {
 
 /// What the web UI asks first.
 #[derive(Debug, Clone, Serialize, ToSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the auth state answer mirrors the wire contract field by field"
+)]
 pub struct AuthStateOut {
     /// No User exists yet.
     pub setup_required: bool,
@@ -80,6 +84,8 @@ pub struct AuthStateOut {
     pub captcha_available: bool,
     /// The provider login button, or null when provider login is off.
     pub provider: Option<ProviderLoginOut>,
+    /// Whether the dashboard sends its telemetry records for this User.
+    pub telemetry: bool,
     /// Problems, sent to admins only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<AuthWarningOut>>,

@@ -60,6 +60,8 @@ const KEYCLOAK_CONTAINER = "fr432-keycloak";
 const KEYCLOAK_PORT = Number(process.env.E2E_KEYCLOAK_PORT ?? 18080);
 const KEYCLOAK_ADMIN_PASSWORD = "Keycloak-admin-1!";
 const KEYCLOAK_ISSUER = `http://localhost:${KEYCLOAK_PORT}/realms/flakeradar`;
+const OTLP_PORT = Number(process.env.E2E_OTEL_PORT ?? 14318);
+const OTLP_FILE = join(FRONTEND, "test-results", "e2e-otel.jsonl");
 const KEYCLOAK_REALM = join(FRONTEND, "e2e", "fixtures", "keycloak-realm.json");
 const REPO = "demo/shop";
 /** Set when CI's test-postgres action provides Postgres instead of this script
@@ -345,11 +347,19 @@ export default async function startMockInstall() {
     throw error;
   }
   // What the specs' `flakeradar admin create` runs against.
+  const otlp = spawn(process.execPath, [join(HERE, "otlp-receiver.mjs"), OTLP_FILE, String(OTLP_PORT)], {
+    stdio: "ignore",
+  });
+  await waitFor(async () => {
+    const reply = await fetch(`http://127.0.0.1:${OTLP_PORT}/health`);
+    return reply.status === 204;
+  }, "the OTLP receiver to listen");
   process.env.E2E_BIN = bin;
   process.env.E2E_CLI_DATABASE_URL = databaseUrl();
   process.env.E2E_KEYCLOAK_PORT = String(KEYCLOAK_PORT);
   process.env.E2E_KEYCLOAK_CONTAINER = KEYCLOAK_CONTAINER;
   process.env.E2E_KEYCLOAK_ADMIN_PASSWORD = KEYCLOAK_ADMIN_PASSWORD;
+  process.env.E2E_OTEL_FILE = OTLP_FILE;
 
   const core = spawn(bin, [], {
     cwd: ROOT,
@@ -365,6 +375,10 @@ export default async function startMockInstall() {
       FLAKERADAR_OIDC_CLIENT_SECRET: "flakeradar-keycloak-secret",
       FLAKERADAR_OIDC_BUTTON_LABEL: "Sign in with Keycloak",
       FLAKERADAR_OIDC_SCOPES: "profile",
+      OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${OTLP_PORT}`,
+      FLAKERADAR_OTEL_DASHBOARD: "true",
+      OTEL_BSP_SCHEDULE_DELAY: "200",
+      OTEL_BLRP_SCHEDULE_DELAY: "200",
       // No GitHub token, so no issue filing; no Webhook URL, so no
       // Notifications — this install cannot reach the network.
       RUST_LOG: process.env.E2E_RUST_LOG ?? "warn",
@@ -381,6 +395,7 @@ export default async function startMockInstall() {
 
   const stop = async () => {
     if (core.exitCode === null && core.signalCode === null) core.kill("SIGTERM");
+    if (otlp.exitCode === null && otlp.signalCode === null) otlp.kill("SIGTERM");
     stopContainer(KEYCLOAK_CONTAINER);
     if (DATABASE_URL) return; // CI's service outlives this process either way.
     stopContainer(PG_CONTAINER);

@@ -8,7 +8,7 @@
 // /login with the current path and query as the return target, and login sends
 // them back to exactly that page. The hook lives in auth/api.ts; only the
 // return-target rule lives here.
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import App from "../App";
 import { ThemeToggle } from "../components/ThemeToggle";
 import {
@@ -19,6 +19,7 @@ import {
   type AuthWarning,
   type Me,
 } from "./api";
+import { setTelemetry } from "../telemetry/hook";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
@@ -82,6 +83,44 @@ export default function Root() {
     void refresh();
   }, [refresh]);
 
+  // The telemetry module is loaded only when the server says it is on for a
+  // signed-in User whose session is alive, and its queue dies with the module
+  // when the User changes or signs out. A failed load changes nothing the
+  // dashboard does.
+  const telemetryUser = state?.user?.id ?? null;
+  const telemetryOn = state?.telemetry === true && state.user !== null && !lostSession;
+  const telemetryEpoch = useRef(0);
+  const telemetryRef = useRef<{ stop(): void } | null>(null);
+  const stopTelemetry = useCallback(() => {
+    telemetryEpoch.current += 1;
+    setTelemetry(null);
+    const active = telemetryRef.current;
+    telemetryRef.current = null;
+    active?.stop();
+  }, []);
+  useEffect(() => {
+    if (!telemetryOn) {
+      stopTelemetry();
+      return;
+    }
+    const epoch = ++telemetryEpoch.current;
+    let cancelled = false;
+    void import("../telemetry/index")
+      .then(({ startTelemetry }) => {
+        if (cancelled || epoch !== telemetryEpoch.current) return;
+        const telemetry = startTelemetry({ onStopped: () => setTelemetry(null) });
+        telemetryRef.current = telemetry;
+        setTelemetry(telemetry);
+      })
+      .catch(() => {
+        // Telemetry never changes what the dashboard does.
+      });
+    return () => {
+      cancelled = true;
+      stopTelemetry();
+    };
+  }, [telemetryOn, telemetryUser, stopTelemetry]);
+
   // A link pasted into an open tab changes only the fragment, which loads nothing.
   useEffect(() => {
     const reloadForLink = () => {
@@ -99,6 +138,7 @@ export default function Root() {
   }, [state]);
 
   const signOut = useCallback(async () => {
+    stopTelemetry();
     const federated = state?.user?.login_method === "federated";
     try {
       await logout();
@@ -109,7 +149,7 @@ export default function Root() {
     setLogoutNote(federated);
     await refresh();
     navigate("/login", true);
-  }, [refresh, state?.user?.login_method]);
+  }, [refresh, state?.user?.login_method, stopTelemetry]);
 
   if (state == null) {
     return (

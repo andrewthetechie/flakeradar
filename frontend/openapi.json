@@ -423,6 +423,10 @@
             "description": "No User exists yet.",
             "type": "boolean"
           },
+          "telemetry": {
+            "description": "Whether the dashboard sends its telemetry records for this User.",
+            "type": "boolean"
+          },
           "totp_available": {
             "description": "Whether 2FA can be turned on.",
             "type": "boolean"
@@ -452,7 +456,8 @@
         "required": [
           "setup_required",
           "totp_available",
-          "captcha_available"
+          "captcha_available",
+          "telemetry"
         ],
         "type": "object"
       },
@@ -545,6 +550,29 @@
           "client",
           "requested",
           "can_write"
+        ],
+        "type": "object"
+      },
+      "Batch": {
+        "description": "The body of `POST /api/telemetry/browser`.",
+        "properties": {
+          "records": {
+            "description": "The records, each checked on its own so one bad record costs only itself.",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "v": {
+            "description": "The format's version, which is 1.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "v",
+          "records"
         ],
         "type": "object"
       },
@@ -7282,6 +7310,48 @@
         "summary": "The dashboard's headline counts.",
         "tags": [
           "reads"
+        ]
+      }
+    },
+    "/api/telemetry/browser": {
+      "post": {
+        "description": "# Errors\n\nAnswers 401 without a session, 403 for an API token, 413 for a body over\n[`BODY_LIMIT`], 415 for another content type, 422 for an unusable body, and\n429 over a limit. It never writes an Audit log entry.",
+        "operationId": "browser_intake",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Batch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Accepted, or dropped when dashboard telemetry is off"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "A User session is required"
+          },
+          "413": {
+            "description": "The body exceeds 64 KiB"
+          },
+          "429": {
+            "description": "Too many batches"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Accepts one batch of the dashboard's records.",
+        "tags": [
+          "auth"
         ]
       }
     },

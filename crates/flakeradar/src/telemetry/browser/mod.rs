@@ -6,17 +6,23 @@
 
 // Rust guideline compliant 2026-07-21
 
+mod check;
+mod sink;
+mod translate;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::http::Method;
+use flakeradar_core::dto::lax_bool;
 use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry_otlp::{LogExporter, SpanExporter};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SpanData;
 use serde::Deserialize;
+use serde_json::Value;
 use utoipa::ToSchema;
 
 use super::export::ExportError;
@@ -26,6 +32,9 @@ use crate::settings::telemetry::{BatchSettings, SamplerSetting};
 /// The intake's path, which the request trace leaves out.
 pub const INTAKE_PATH: &str = "/api/telemetry/browser";
 
+/// The variable that turns the dashboard's telemetry on.
+const DASHBOARD_VARIABLE: &str = "FLAKERADAR_OTEL_DASHBOARD";
+
 /// The body of `POST /api/telemetry/browser`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct Batch {
@@ -33,7 +42,7 @@ pub struct Batch {
     pub v: u8,
     /// The records, each checked on its own so one bad record costs only itself.
     #[schema(value_type = Vec<Object>)]
-    pub records: Vec<serde_json::Value>,
+    pub records: Vec<Value>,
 }
 
 /// A route the server knows, or `other`.
@@ -146,21 +155,20 @@ pub struct BrowserError {
     pub column: u32,
 }
 
-/// The records of `batch` that pass their checks. None passes yet.
+/// The records of `batch` that pass their checks.
 #[must_use]
-pub fn check(_batch: Batch, _known: &Known<'_>) -> Vec<Record> {
-    Vec::new()
+pub fn check(batch: Batch, known: &Known<'_>) -> Vec<Record> {
+    check::check(batch, known)
 }
 
 /// The finished spans and the errors that `records` stand for, timed from `now`.
-/// It translates nothing yet.
 #[must_use]
 pub fn translate(
-    _records: Vec<Record>,
-    _now: SystemTime,
-    _sampler: &SamplerSetting,
+    records: Vec<Record>,
+    now: SystemTime,
+    sampler: &SamplerSetting,
 ) -> (Vec<SpanData>, Vec<BrowserError>) {
-    (Vec::new(), Vec::new())
+    translate::translate(records, now, sampler)
 }
 
 /// Where translated records go.
@@ -199,51 +207,28 @@ pub struct SinkParts {
 
 /// Whether the operator turned the dashboard's telemetry on.
 ///
-/// The variable is not read yet, so it is always off.
-///
 /// # Errors
 ///
 /// Returns [`SettingsError`] for a value that is neither true nor false.
-pub fn dashboard(_values: &BTreeMap<String, String>) -> Result<bool, SettingsError> {
-    Ok(false)
+pub fn dashboard(values: &BTreeMap<String, String>) -> Result<bool, SettingsError> {
+    let Some(text) = values.get(DASHBOARD_VARIABLE) else {
+        return Ok(false);
+    };
+    lax_bool::read(&Value::from(text.as_str())).map_err(|_refusal| SettingsError::InvalidValue {
+        variable: DASHBOARD_VARIABLE.to_owned(),
+        value: text.clone(),
+        expected: "a boolean (1/0, true/false, t/f, yes/no, y/n or on/off)",
+    })
 }
 
 /// The sink over `parts`, which is `None` when traces are not exported.
 ///
-/// No sink is built yet, so every input answers `None`.
-///
 /// # Errors
 ///
 /// Returns an error when a processor cannot be started.
-pub fn sink(_parts: Option<SinkParts>) -> anyhow::Result<Option<Arc<dyn BrowserSink>>> {
-    Ok(None)
+pub fn sink(parts: Option<SinkParts>) -> anyhow::Result<Option<Arc<dyn BrowserSink>>> {
+    Ok(parts.map(|parts| Arc::new(sink::DashboardSink::new(parts)) as Arc<dyn BrowserSink>))
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::SystemTime;
-
-    use super::{Batch, Known, check, translate};
-    use crate::settings::telemetry::SamplerSetting;
-
-    /// Until the checks and the translation exist, nothing a browser sends may
-    /// reach the export.
-    #[test]
-    fn no_record_passes_and_nothing_is_translated() {
-        let routes = ["/api/tests".to_owned()];
-        let known = Known {
-            routes: &routes,
-            scripts: &|_| true,
-        };
-        assert!(format!("{known:?}").contains("/api/tests"));
-        let batch = Batch {
-            v: 1,
-            records: vec![serde_json::json!({"type": "error"})],
-        };
-        let records = check(batch, &known);
-        assert!(records.is_empty(), "{records:?}");
-        let (spans, errors) = translate(records, SystemTime::now(), &SamplerSetting::AlwaysOn);
-        assert!(spans.is_empty(), "{spans:?}");
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-}
+mod tests;

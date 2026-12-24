@@ -234,3 +234,11 @@ Other API changes:
 - Repos that existed keep `github.com`. A Repo created after the upgrade whose
   uploads are JUnit only gets no source link until an upload names a Forge, a
   forge Tracker is its default, or its Source forge is set.
+
+## Dashboard telemetry
+
+Dashboard telemetry is optional in 0.6 and off by default. To turn it on, set
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or a traces endpoint) and
+`FLAKERADAR_OTEL_DASHBOARD=true`. Without trace export the dashboard setting has
+no effect and start-up logs a warning. No migration is needed. See
+[Dashboard telemetry](telemetry.md#dashboard-telemetry).

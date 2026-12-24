@@ -5,6 +5,7 @@
 // spelling; fetchTests/fetchJobs below build their filter params from it. The
 // module graph stays acyclic: urlState.ts imports only *types* from this module,
 // so importing its table at runtime here cannot loop back.
+import { routeTemplate, tracedFetch } from "./telemetry/hook";
 import { LIST_FILTERS, type FailureCategory, type WireParam } from "./urlState";
 // Home of the taxonomy is urlState.ts, whose `cause` descriptor reads it at
 // table init. Re-exported so every importer keeps its `from "./api"` import.
@@ -211,7 +212,7 @@ export function witnessUnauthorized(): void {
 }
 
 async function getJson<T>(url: string): Promise<T> {
-  const resp = await fetch(url);
+  const resp = await tracedFetch(routeTemplate(url), url);
   if (!resp.ok) {
     if (resp.status === 401) witnessUnauthorized();
     throw new ApiError(`${url} -> ${resp.status}`, resp.status);
@@ -454,7 +455,8 @@ export async function setQuarantine(
   const body: Record<string, boolean | string | number> = { quarantined };
   if (opts?.reason != null) body.reason = opts.reason;
   if (opts?.expiresInDays != null) body.expires_in_days = opts.expiresInDays;
-  const resp = await fetch(`/api/tests/${id}/quarantine`, {
+  const url = `/api/tests/${id}/quarantine`;
+  const resp = await tracedFetch(routeTemplate(url), url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -477,7 +479,8 @@ export async function setAcknowledge(
   const body: Record<string, boolean | string | number> = { acknowledged };
   if (opts?.reason != null) body.reason = opts.reason;
   if (opts?.days != null) body.days = opts.days;
-  const resp = await fetch(`/api/${kind}/${id}/acknowledge`, {
+  const url = `/api/${kind}/${id}/acknowledge`;
+  const resp = await tracedFetch(routeTemplate(url), url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

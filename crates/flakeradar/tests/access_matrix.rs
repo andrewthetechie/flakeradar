@@ -261,8 +261,10 @@ fn rule(method: &str, path: &str) -> Rule {
         )
         | ("POST", "/oauth/register" | "/oauth/token" | "/oauth/revoke") => Rule::Open,
         _ if path.starts_with("/api/account/") => Rule::OwnAccount,
-        // Only a signed-in User approves a client.
-        ("GET" | "POST", "/api/oauth/authorize") => Rule::OwnAccount,
+        // Only a signed-in User approves a client or sends dashboard telemetry.
+        ("GET" | "POST", "/api/oauth/authorize") | ("POST", "/api/telemetry/browser") => {
+            Rule::OwnAccount
+        }
         ("GET", "/metrics") => Rule::Metrics,
         (
             "GET",

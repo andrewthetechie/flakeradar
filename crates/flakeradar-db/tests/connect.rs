@@ -182,3 +182,17 @@ async fn connect_names_every_connection_flakeradar_over_the_url() {
         .expect("the lock session opens with an application name in its URL");
     assert_eq!(application_name(&session).await, DATABASE_APPLICATION_NAME);
 }
+
+#[tokio::test]
+async fn a_postgres_url_that_cannot_be_parsed_is_refused_without_its_password() {
+    let url = "postgresql://flakeradar:hunter2@[not-a-host/flakeradar";
+    for error in [
+        connect(url, DbSettings::default()).await.expect_err("pool"),
+        connect_session(url, DbSettings::default())
+            .await
+            .expect_err("session"),
+    ] {
+        assert!(matches!(error, DbError::UnusableUrl { .. }), "{error}");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+}
