@@ -355,14 +355,10 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            // A collector thread that already ended has nothing to stop.
-            let _ = stop.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            // Its panic has already been reported by the panic hook.
-            let _ = thread.join();
-        }
+        // A collector thread that already ended has nothing to stop.
+        let _ = self.stop.take().map(|stop| stop.send(()));
+        // Its panic has already been reported by the panic hook.
+        let _ = self.thread.take().map(JoinHandle::join);
     }
 }
 

@@ -540,10 +540,12 @@ mod tests {
     use opentelemetry_http::HttpClient as _;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use opentelemetry_sdk::trace::SpanData;
-    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample as _};
+    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample as _, SpanExporter as _};
     use tracing_subscriber::EnvFilter;
 
-    use super::{ExportError, OwnDecision, SHUTDOWN_LIMIT, Telemetry, sender};
+    use super::{
+        ExportError, Listed, OwnDecision, SHUTDOWN_LIMIT, Telemetry, sender, span_exporter,
+    };
     use crate::settings::Secret;
     use crate::settings::telemetry::{
         BatchSettings, ExportSettings, SamplerSetting, SignalSettings, TelemetrySettings,
@@ -758,6 +760,35 @@ mod tests {
         assert_eq!(
             *calls.0.lock().expect("the calls"),
             ["send", "flush", "shutdown"]
+        );
+    }
+
+    #[test]
+    fn an_empty_span_batch_is_not_sent_to_the_collector() {
+        let collector = flakeradar_test_support::Collector::start();
+        let mut settings = export_settings();
+        let export = settings.export.as_mut().expect("export settings");
+        let endpoint = format!("{}/v1/traces", collector.url());
+        export.traces = Some(SignalSettings {
+            endpoint: endpoint.parse().expect("a URL"),
+            headers: Vec::new(),
+            timeout: Duration::from_secs(10),
+            gzip: false,
+            ca_pem: None,
+        });
+        export.retry = false;
+        let signal = export.traces.as_ref().expect("traces");
+        let listed = Listed(span_exporter(export, signal).expect("the exporter builds"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime
+            .block_on(listed.export(Vec::new()))
+            .expect("an empty batch succeeds");
+        assert!(
+            collector.requests().is_empty(),
+            "an empty batch makes no request"
         );
     }
 }
