@@ -198,13 +198,11 @@ where
         }
         let mut fields = Fields::default();
         attrs.record(&mut fields);
-        let active_attributes = if metadata.name() == spans::HTTP_SERVER {
+        let active_attributes = (metadata.name() == spans::HTTP_SERVER).then(|| {
             let attributes = labels(names::ACTIVE_REQUESTS, &fields, &["http.request.method"]);
             self.instruments.active_requests.add(1, &attributes);
-            Some(attributes)
-        } else {
-            None
-        };
+            attributes
+        });
         let state = SpanState {
             start: Instant::now(),
             fields,
@@ -342,6 +340,10 @@ fn label_value(key: &'static str, scalar: &Scalar) -> Option<KeyValue> {
 }
 
 /// The layer that records durations and requests in progress on `meter`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the planned interface takes the Meter by value; exporters clone it"
+)]
 #[must_use]
 pub fn layer<S>(meter: Meter) -> impl Layer<S>
 where
@@ -482,7 +484,7 @@ mod tests {
                                 );
                             }
                         }
-                        _ => {}
+                        MetricData::ExponentialHistogram(_) => {}
                     },
                     AggregatedMetrics::I64(data) => {
                         if let MetricData::Sum(sum) = data {
@@ -657,17 +659,16 @@ mod tests {
     #[test]
     fn a_database_outbound_and_report_span_record_their_durations() {
         with_layer(|harness| {
-            {
-                let span = tracing::info_span!(
-                    target: TARGET,
-                    "list tests",
-                    db.operation.name = "list tests",
-                    db.system.name = "postgresql",
-                    repo = "acme/secret",
-                    report.id = 7_i64,
-                );
-                span.in_scope(|| {});
-            }
+            let span = tracing::info_span!(
+                target: TARGET,
+                "list tests",
+                db.operation.name = "list tests",
+                db.system.name = "postgresql",
+                repo = "acme/secret",
+                report.id = 7_i64,
+            );
+            span.in_scope(|| {});
+            drop(span);
             let url = Url::parse("https://git.example.com/acme/secret?q=1").expect("a URL");
             let outbound = spans::outbound(
                 &Method::POST,
@@ -680,20 +681,18 @@ mod tests {
             let report = spans::report(7, "junit", Duration::from_secs(30), None);
             report.record("report.outcome", "processed");
             drop(report);
-            {
-                let no_wait =
-                    tracing::info_span!(target: TARGET, spans::REPORT, report.kind = "pipeline");
-                no_wait.in_scope(|| {});
-            }
+            let no_wait =
+                tracing::info_span!(target: TARGET, spans::REPORT, report.kind = "pipeline");
+            no_wait.in_scope(|| {});
+            drop(no_wait);
             drop(spans::background(BackgroundTask::Digest, &[]));
-            {
-                let foreign = tracing::info_span!(
-                    target: "flakeradar::other",
-                    "foreign",
-                    db.operation.name = "ignored",
-                );
-                foreign.record("db.operation.name", "still ignored");
-            }
+            let foreign = tracing::info_span!(
+                target: "flakeradar::other",
+                "foreign",
+                db.operation.name = "ignored",
+            );
+            foreign.record("db.operation.name", "still ignored");
+            drop(foreign);
 
             let points = harness.points();
             let db = named(&points, "db.client.operation.duration");

@@ -4,6 +4,8 @@
 
 #![expect(
     clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
     reason = "a test fails loudly when an exported metric is missing or different"
 )]
 
@@ -173,39 +175,32 @@ async fn spans_and_drops_reach_the_collector_as_metrics_even_with_traces_off() {
             ("OTEL_METRIC_EXPORT_INTERVAL", "3600000"),
         ],
     );
-    {
-        let span = spans::server(&Method::GET, Some("/api/tests"));
-        span.record("repo", "acme/secret");
-        span.record("http.response.status_code", 200_u16);
-        drop(span);
-    }
-    {
-        let span = tracing::info_span!(
-            target: TARGET,
-            "list tests",
-            db.operation.name = "list tests",
-            db.system.name = "postgresql",
-            repo = "acme/secret",
-            report.id = 7_i64,
-        );
-        span.in_scope(|| {});
-    }
+    let span = spans::server(&Method::GET, Some("/api/tests"));
+    span.record("repo", "acme/secret");
+    span.record("http.response.status_code", 200_u16);
+    drop(span);
+    let span = tracing::info_span!(
+        target: TARGET,
+        "list tests",
+        db.operation.name = "list tests",
+        db.system.name = "postgresql",
+        repo = "acme/secret",
+        report.id = 7_i64,
+    );
+    span.in_scope(|| {});
+    drop(span);
     let url = Url::parse("https://github.example.com/acme/secret/path").expect("a URL");
-    {
-        let span = spans::outbound(
-            &Method::POST,
-            Peer::Tracker(TrackerKind::GitHub),
-            Some(&url),
-            Some("/repos/{}/{}"),
-        );
-        spans::finish_outbound(&span, Some(503));
-        drop(span);
-    }
-    {
-        let span = spans::report(7, "junit", Duration::from_secs(42), None);
-        span.record("report.outcome", "processed");
-        drop(span);
-    }
+    let span = spans::outbound(
+        &Method::POST,
+        Peer::Tracker(TrackerKind::GitHub),
+        Some(&url),
+        Some("/repos/{}/{}"),
+    );
+    spans::finish_outbound(&span, Some(503));
+    drop(span);
+    let span = spans::report(7, "junit", Duration::from_secs(42), None);
+    span.record("report.outcome", "processed");
+    drop(span);
     drop(spans::background(BackgroundTask::Digest, &[]));
     metrics::dropped(DroppedQueue::Filing);
     metrics::dropped(DroppedQueue::Webhook);

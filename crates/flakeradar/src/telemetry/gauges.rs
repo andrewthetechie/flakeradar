@@ -302,8 +302,7 @@ fn guard(cell: &Cell) -> MutexGuard<'_, Option<Reading>> {
 
 /// Records the current gauge values on `meter`, reading the cell each export.
 fn install(meter: &Meter, cell: &Cell, interval: Duration) {
-    for index in 0..GAUGES.len() {
-        let def = &GAUGES[index];
+    for def in &GAUGES {
         let cell = Arc::clone(cell);
         let mut builder = meter
             .f64_observable_gauge(def.otel_name)
@@ -355,6 +354,10 @@ async fn refresh(cell: &Cell, pool: &DatabaseConnection, keys: &TotpKeys) {
 }
 
 /// Reads the gauges on `interval` until the task is aborted.
+#[expect(
+    clippy::infinite_loop,
+    reason = "the loop runs until the GaugeTask removes the task's AbortHandle"
+)]
 async fn read_loop(cell: Cell, pool: DatabaseConnection, keys: TotpKeys, interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -636,9 +639,12 @@ mod tests {
         ]
     }
 
+    /// The value and labels of every observed sample.
+    type Observations = Arc<Mutex<Vec<(f64, BTreeMap<String, String>)>>>;
+
     /// A reader matching one observed sample.
     #[derive(Default)]
-    struct Observed(Arc<Mutex<Vec<(f64, BTreeMap<String, String>)>>>);
+    struct Observed(Observations);
 
     impl Observed {
         fn take(&self) -> Vec<(f64, BTreeMap<String, String>)> {
@@ -670,6 +676,15 @@ mod tests {
             samples,
         })))
     }
+
+    /// A gauge whose only label is not on the allow-list.
+    static UNLISTED: GaugeDef = GaugeDef {
+        otel_name: "flakeradar.unlisted",
+        unit: "",
+        prometheus_name: "flakeradar_unlisted",
+        help: "unlisted",
+        label: Some("repo"),
+    };
 
     #[test]
     fn install_exports_every_gauge_with_its_labels() {
@@ -755,13 +770,6 @@ mod tests {
         assert!(observer.take().is_empty(), "an empty cell observes nothing");
 
         // A label the allow-list does not name for the instrument is dropped.
-        static UNLISTED: GaugeDef = GaugeDef {
-            otel_name: "flakeradar.unlisted",
-            unit: "",
-            prometheus_name: "flakeradar_unlisted",
-            help: "unlisted",
-            label: Some("repo"),
-        };
         let cell = reading(vec![Sample {
             def: &UNLISTED,
             label: Some("acme/secret".to_owned()),
