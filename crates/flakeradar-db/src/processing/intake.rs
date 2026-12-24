@@ -1326,7 +1326,7 @@ mod tests {
         .expect("a payload");
         // No Job id is known for the name, so nothing is written.
         update_job_last_status(
-            &sea_orm::DatabaseConnection::default(),
+            &flakeradar_test_support::unavailable_pool().await,
             &payload,
             &std::collections::BTreeMap::new(),
             &std::collections::BTreeSet::new(),

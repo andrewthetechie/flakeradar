@@ -54,7 +54,7 @@ pub use collector::{
     Attributes, Behavior, Collector, ReceivedLog, ReceivedPoint, ReceivedRequest, ReceivedSpan,
 };
 #[doc(inline)]
-pub use db::{TestDb, block_on_db};
+pub use db::{TestDb, block_on_db, unavailable_pool};
 #[doc(inline)]
 pub use doubles::{
     CapturedLog, CountingLock, CountingPruner, FailingLock, FailingOnceProcessor,

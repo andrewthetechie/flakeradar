@@ -18,7 +18,7 @@ use std::process;
 use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flakeradar_db::{DbSettings, MIGRATIONS};
 use sea_orm::{
@@ -280,6 +280,32 @@ where
     })
     .join()
     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+/// A real PostgreSQL pool whose server cannot be reached.
+///
+/// The pool is built lazily against a closed loopback port, so a query fails
+/// with a database error instead of panicking. A test of a database failure
+/// path uses this in place of `DatabaseConnection::default()`, whose
+/// `Disconnected` backend panics in SeaORM's tracing spans.
+///
+/// # Panics
+///
+/// When SeaORM cannot build a lazy pool from the fixed valid URL.
+#[expect(
+    clippy::expect_used,
+    reason = "a lazy pool from a fixed valid URL cannot fail to build"
+)]
+#[must_use]
+pub async fn unavailable_pool() -> DatabaseConnection {
+    let mut options =
+        ConnectOptions::new("postgresql://flakeradar:flakeradar@127.0.0.1:1/flakeradar".to_owned());
+    options.connect_lazy(true);
+    options.max_connections(1);
+    options.acquire_timeout(Duration::from_millis(50));
+    Database::connect(options)
+        .await
+        .expect("a lazy pool builds without connecting")
 }
 
 /// Creates the template database, with the baseline schema migrated into it.

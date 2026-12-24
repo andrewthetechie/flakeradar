@@ -1110,16 +1110,14 @@ fn warn(error: &DbError) {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::{DateTime, Duration, FixedOffset};
-    use flakeradar_core::auth::{AccessLevel, Caller, Scope};
-    use flakeradar_db::audit::Target;
-    use sea_orm::DatabaseConnection;
-
     use super::{
         CAPACITY, DenialJob, End, MAX_LOOKUPS, OTHER_SOURCES, OUTSIDE_SCOPE, PendingDenial,
         REPO_SOURCES, RefusalLimit, Ticket, WRITE_TASKS, deny_miss, flush_on, nobody, shutdown,
         write_on, write_spawned,
     };
+    use chrono::{DateTime, Duration, FixedOffset};
+    use flakeradar_core::auth::{AccessLevel, Caller, Scope};
+    use flakeradar_db::audit::Target;
 
     #[test]
     fn the_subnets_of_one_48_share_an_entry_past_a_few() {
@@ -1432,7 +1430,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_that_fails_keeps_the_counts_and_frees_the_key() {
         let _log = logging();
-        let down = DatabaseConnection::default();
+        let down = flakeradar_test_support::unavailable_pool().await;
         let limit = Arc::new(RefusalLimit::default());
         let admit = || limit.admit("a", "r", None, None, Some("192.0.2.1"), start(), None);
 
@@ -1517,7 +1515,7 @@ mod tests {
             .admit("a", "r", None, None, None, start(), None)
             .expect("due");
         let key = ticket.key.clone();
-        let down = DatabaseConnection::default();
+        let down = flakeradar_test_support::unavailable_pool().await;
         write_spawned(
             down,
             Arc::clone(&limit),
