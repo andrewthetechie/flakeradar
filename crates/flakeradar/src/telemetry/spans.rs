@@ -317,6 +317,10 @@ fn sampled(context: &Context) -> Option<SpanContext> {
     (span.is_valid() && span.is_sampled()).then_some(span)
 }
 
+/// The lengths a `traceparent` can have: 55 bytes in version 00, and a little
+/// more for a later version, which may append fields.
+const TRACEPARENT_LENGTH: std::ops::RangeInclusive<usize> = 55..=64;
+
 /// One `traceparent` value as the carrier the propagator reads.
 struct Traceparent<'a>(&'a str);
 
@@ -345,14 +349,20 @@ fn link_of(traceparent: &str) -> Option<TraceLink> {
 #[derive(Debug, Clone)]
 pub struct RequestTrace {
     span: Span,
-    traceparent: Option<String>,
+    parent: Option<TraceLink>,
 }
 
 impl RequestTrace {
-    /// Holds `span` and the `traceparent` the request sent.
+    /// Holds `span` and what the request's `traceparent` names.
+    ///
+    /// The header is untrusted and kept for the whole request, so only the
+    /// parsed context is held, and a value of an impossible length is not read.
     #[must_use]
-    pub fn new(span: Span, traceparent: Option<String>) -> Self {
-        Self { span, traceparent }
+    pub fn new(span: Span, traceparent: Option<&str>) -> Self {
+        let parent = traceparent
+            .filter(|value| TRACEPARENT_LENGTH.contains(&value.len()))
+            .and_then(link_of);
+        Self { span, parent }
     }
 
     /// The request's span.
@@ -366,7 +376,7 @@ impl RequestTrace {
     pub fn run<F: Future>(&self, caller: Option<&Caller>, next: F) -> Instrumented<F> {
         if let Some(caller) = caller {
             name_caller(&self.span, caller);
-            if let Some(TraceLink(parent)) = self.traceparent.as_deref().and_then(link_of) {
+            if let Some(TraceLink(parent)) = self.parent.clone() {
                 // It fails only when no exporter layer holds the span, and then
                 // there is no trace to join.
                 let _ = self

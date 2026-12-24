@@ -25,9 +25,10 @@ Only `flakeradar serve` exports. The `healthcheck`, `admin` and `tracker`
 commands do not.
 
 FlakeRadar reads these variables from the environment and from `.env`. It reads
-no other `OTEL_` variable, and it logs a warning for each other one that is set.
-An empty value counts as unset. When the export is on, a value that FlakeRadar
-cannot use stops the start, and the error names the variable.
+no other `OTEL_` variable. An empty value counts as unset. When the export is
+on, FlakeRadar logs a warning for each other `OTEL_` variable that is set, and a
+value that it cannot use stops the start. The error names the variable. When the
+export is off, there is no warning.
 
 | Variable | Meaning |
 |---|---|
@@ -43,9 +44,9 @@ cannot use stops the start, and the error names the variable.
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | The standard samplers. The default is `parentbased_always_on`. |
 | `OTEL_SERVICE_NAME` | The default is `flakeradar`. |
 | `OTEL_RESOURCE_ATTRIBUTES` | More attributes of the service, such as `deployment.environment=production`. |
-| `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | The queue of spans. |
-| `OTEL_BLRP_SCHEDULE_DELAY`, `OTEL_BLRP_MAX_QUEUE_SIZE`, `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` | The queue of log records. |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between two metric exports. The default is `60000`. |
+| `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | The queue of spans. A queue holds at most `65536` records. |
+| `OTEL_BLRP_SCHEDULE_DELAY`, `OTEL_BLRP_MAX_QUEUE_SIZE`, `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` | The queue of log records, with the same limit. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between two metric exports, at least `1000`. The default is `60000`. |
 
 The `PROTOCOL`, `HEADERS`, `TIMEOUT`, `COMPRESSION` and `CERTIFICATE` variables
 also have a form for one signal, such as `OTEL_EXPORTER_OTLP_TRACES_HEADERS`.
@@ -98,10 +99,23 @@ OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
+The `traceidratio` samplers decide from the trace ID. A known Caller that sends
+`traceparent` chooses that ID, and so chooses whether that request is kept. This
+rule keeps the two parts of one trace together. Such a Caller can also put many
+requests into one trace.
+
+A request whose handler panics has a span with no status and no error.
+
 ### Logs
 
 The log records follow `RUST_LOG`, as stdout does. `RUST_LOG` does not change
-traces. FlakeRadar exports only its log events. The events of libraries stay on stdout. With a collector that works, the export adds no line to stdout.
+traces. FlakeRadar exports only its log events. The events of libraries stay on
+stdout. With a collector that works, the export adds no line to stdout at the
+`info` level.
+
+At `RUST_LOG=debug` or `trace`, the export library writes the address of the
+collector and its error answers to stdout. Do not put a key in the address. Put
+it in `OTEL_EXPORTER_OTLP_HEADERS`.
 
 Some log records come from the handling of a request with a known Caller. Each
 of them has the trace ID and span ID of that request. Records from
@@ -116,7 +130,9 @@ full, FlakeRadar drops new records and writes one warning to stdout. A
 warning.
 
 FlakeRadar tries a failed export again. A collector that answers `503` or does
-not answer can hold the export of one signal for four times the timeout.
+not answer can hold the export of one signal for four times the timeout. A
+collector that sends `Retry-After` can add up to 30 seconds before each of the
+three retries.
 
 At a stop, FlakeRadar sends the queued records after the report processor
 stops. All signals together have 5 seconds. A stop can then take more than 30
@@ -142,7 +158,10 @@ and each log field that is not on the list.
 | Failure message, Failure details, passwords, tokens and other secrets | No |
 
 A request span names a Repo when the request uploads to it, changes one of its
-Tests or Jobs, or returns data of it. A refused request names no Repo.
+Tests or Jobs, or returns a Test, a Job or a CI run of it. A list names the Repo
+only when the request asks for one Repo and the page is not empty. The summaries,
+the list of Reports and the list of Repos name no Repo. A refused request names
+no Repo.
 
 A log record has the message of the event only when the message is a fixed
 text. It never has the text of an error. A record of background work about a

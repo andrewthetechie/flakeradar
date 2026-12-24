@@ -164,7 +164,10 @@ const DEFAULT_TIMEOUT_MILLIS: u32 = 10_000;
 ///
 /// The SDK allocates the whole queue at start, so a mistyped huge number would
 /// end the process instead of being refused.
-const MAX_QUEUE: usize = 1_000_000;
+const MAX_QUEUE: usize = 65_536;
+
+/// The shortest time between two metric exports, in milliseconds.
+const MIN_METRIC_INTERVAL_MILLIS: u64 = 1_000;
 
 /// The protocol that is spoken.
 const PROTOCOL: &str = "http/protobuf";
@@ -375,6 +378,16 @@ fn batch(otel: &Otel<'_>, prefix: &str, delay_millis: u32) -> Result<BatchSettin
     })
 }
 
+fn metric_interval(otel: &Otel<'_>) -> Result<Duration, SettingsError> {
+    const NAME: &str = "OTEL_METRIC_EXPORT_INTERVAL";
+    let interval = otel.millis(NAME, 60_000)?;
+    if interval < Duration::from_millis(MIN_METRIC_INTERVAL_MILLIS) {
+        let value = otel.get(NAME).unwrap_or_default();
+        return Err(invalid(NAME, value, "at least 1000 milliseconds"));
+    }
+    Ok(interval)
+}
+
 /// The standard variables that are set and not read.
 fn unsupported(otel: &Otel<'_>) -> Vec<TelemetryWarning> {
     let supported = |name: &str| {
@@ -438,7 +451,7 @@ fn export(otel: &Otel<'_>) -> Result<Option<Box<ExportSettings>>, SettingsError>
         sampler: sampler(otel)?,
         span_batch: batch(otel, "OTEL_BSP", 5_000)?,
         log_batch: batch(otel, "OTEL_BLRP", 1_000)?,
-        metric_interval: otel.millis("OTEL_METRIC_EXPORT_INTERVAL", 60_000)?,
+        metric_interval: metric_interval(otel)?,
         retry: true,
     })))
 }

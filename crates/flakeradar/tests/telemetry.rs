@@ -31,6 +31,7 @@ use flakeradar_test_support::{
 use opentelemetry::KeyValue;
 use serde_json::json;
 use totp_rs::{Builder, Secret};
+use tracing_subscriber::EnvFilter;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -505,6 +506,35 @@ async fn an_mcp_call_is_one_span_with_the_tool_and_the_caller() {
     assert!(!collector.contains("m4rk-tool"));
 }
 
+#[tokio::test]
+async fn the_redirect_to_the_mcp_path_names_the_caller_and_joins_its_trace() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let pairs = [("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)];
+    let app = traced_app(&db, &test, &pairs);
+    let client = mcp_sign_in(&app, &db, "ada", AccessLevel::Read, &[]).await;
+    let bearer = format!("Bearer {}", client.access_token);
+    let sent = "0af7651916cd43dd8448eb211c80319c";
+    let traceparent = format!("00-{sent}-b7ad6b7169203331-01");
+
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("traceparent", traceparent.as_str()),
+    ];
+    let reply = post(&app, "/mcp", &headers, "{}".to_owned()).await;
+    assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
+    flushed(&test);
+
+    let spans = requests(&collector);
+    let redirect = spans
+        .iter()
+        .find(|span| attribute(span, "http.route") == Some("/mcp"))
+        .expect("the redirect's span");
+    assert_eq!(attribute(redirect, "caller.kind"), Some("user"));
+    assert_eq!(redirect.trace_id, sent);
+}
+
 /// An upload of one Test on one commit, which passes or fails.
 async fn upload(client: &reqwest::Client, base: &str, token: &str, body: &str, run: &str) -> u16 {
     client
@@ -947,4 +977,23 @@ async fn a_private_authority_compression_and_a_login_header_are_used() {
             "{expected:?} in {headers:?}"
         );
     }
+}
+
+#[test]
+fn a_span_that_nobody_reads_is_not_created() {
+    let off = Telemetry::off().dispatch(EnvFilter::new("info"), std::io::sink);
+    tracing::dispatcher::with_default(&off, || {
+        let ours = tracing::info_span!(target: TARGET, "http.server");
+        let library = tracing::trace_span!(target: "sea_orm::database::x", "query_all_raw");
+        assert!(ours.is_disabled(), "no exporter reads it");
+        assert!(library.is_disabled(), "RUST_LOG hides it");
+    });
+
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("RUST_LOG", "off")]);
+    let ours = tracing::info_span!(target: TARGET, "http.server");
+    assert!(!ours.is_disabled(), "RUST_LOG removes no trace");
+    drop(ours);
+    flushed(&test);
+    assert_eq!(collector.spans().len(), 1);
 }

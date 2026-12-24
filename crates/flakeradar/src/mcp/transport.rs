@@ -113,7 +113,8 @@ fn server_config() -> StreamableHttpServerConfig {
 /// The redirect is not an anonymous path: a client that dropped the trailing
 /// slash still needs a valid OAuth access token, and the refusal keeps the
 /// protocol's challenge.
-async fn redirect_to_mcp_path(State(state): State<AppState>, request: Request) -> Response {
+async fn redirect_to_mcp_path(State(state): State<AppState>, mut request: Request) -> Response {
+    let trace = request.extensions_mut().remove::<RequestTrace>();
     let peer = request
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
@@ -121,7 +122,13 @@ async fn redirect_to_mcp_path(State(state): State<AppState>, request: Request) -
     let headers = request.headers().clone();
     let client_ip = client_ip(peer, &headers, state.settings().trusted_proxy_nets());
     match authenticate(&state, &headers, client_ip.as_deref()).await {
-        Ok(_) => axum::response::Redirect::temporary(MCP_PATH).into_response(),
+        Ok(caller) => {
+            let redirect = axum::response::Redirect::temporary(MCP_PATH).into_response();
+            match trace {
+                Some(trace) => trace.run(Some(&caller), std::future::ready(redirect)).await,
+                None => redirect,
+            }
+        }
         Err(response) => *response,
     }
 }
