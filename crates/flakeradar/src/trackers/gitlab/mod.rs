@@ -859,3 +859,56 @@ impl GitLabTracker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{GitLabTracker, IssueOutcome};
+    use crate::settings::Secret;
+    use crate::trackers::http::Http;
+    use crate::trackers::{CloseReason, FoundIssue, IssueRef};
+    use flakeradar_core::tracker::{IssueState, TrackerKind};
+    use flakeradar_db::trackers::TrackerRow;
+
+    #[tokio::test]
+    async fn read_one_keeps_a_stored_id_that_is_not_an_iid_without_a_request() {
+        let row = TrackerRow {
+            id: 7,
+            name: "GitLab".to_owned(),
+            kind: TrackerKind::GitLab,
+            address: "not a URL".to_owned(),
+            issue_label: "flakeradar".to_owned(),
+            declined_label: "wontfix".to_owned(),
+            default_destination: None,
+            enabled: true,
+            is_default: false,
+            last_success_at: None,
+            last_error_at: None,
+            last_error: None,
+        };
+        let tracker = GitLabTracker::new(
+            row,
+            Secret::new("glpat_secret_token_value"),
+            Http::new().expect("the HTTP client builds"),
+        )
+        .expect("the GitLab Tracker builds");
+        let issue = IssueRef {
+            tracker_id: 7,
+            destination: "acme/app".to_owned(),
+            issue_id: "not-a-number".to_owned(),
+            key: "#12".to_owned(),
+            url: "https://kept.example/issue/12".to_owned(),
+        };
+        let outcome = tracker.read_one(&issue).await.expect("reads");
+        assert_eq!(
+            outcome,
+            IssueOutcome::Unchanged(FoundIssue {
+                issue_id: "not-a-number".to_owned(),
+                key: "#12".to_owned(),
+                url: "https://kept.example/issue/12".to_owned(),
+                destination: "acme/app".to_owned(),
+                state: IssueState::Open,
+                close_reason: CloseReason::NoReason,
+            })
+        );
+    }
+}
