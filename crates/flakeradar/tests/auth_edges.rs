@@ -21,6 +21,7 @@ use flakeradar::app::{AppState, build_app};
 use flakeradar::caller::Auth;
 use flakeradar::error::RouteError;
 use flakeradar_core::auth::{AccessLevel, Caller, Scope as AccessScope};
+use flakeradar_core::tracker::ForgeKind;
 use flakeradar_db::auth::{self as db_auth, AuthError, NewToken, NewUser, UserPatch};
 use flakeradar_db::entities::{
     api_token_repos, api_token_secrets, api_tokens, audit_events, audit_read_counts, sessions,
@@ -28,6 +29,7 @@ use flakeradar_db::entities::{
 };
 use flakeradar_db::issue_links::LinkError;
 use flakeradar_db::reads;
+use flakeradar_db::trackers::RepoForge;
 use flakeradar_db::{DbError, audit};
 use flakeradar_db::{
     NewJunitReport, NewPipelineReport, accept_junit_report, accept_pipeline_report,
@@ -36,8 +38,8 @@ use flakeradar_test_support::{
     FixedClock, Reply, TestDb, ensure_test_default_tracker, make_job, make_job_execution,
     make_pipeline, make_project, make_test_case, send, settings,
 };
-use sea_orm::ConnectionTrait as _;
 use sea_orm::Related;
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
@@ -589,6 +591,7 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         ci_run_attempt: None,
         pipeline: None,
         default_branch: None,
+        upload_forge: None,
     };
     assert!(matches!(
         accept_junit_report(
@@ -604,6 +607,59 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         .await,
         Err(DbError::OutOfScope { .. })
     ));
+    let junit_with_forge = NewJunitReport {
+        project_id: 0,
+        repo_id: 0,
+        body: Vec::new(),
+        commit_sha: "def".to_owned(),
+        branch: "main".to_owned(),
+        ci_run_id: String::new(),
+        root: None,
+        line_base: None,
+        ci_job_id: None,
+        ci_run_attempt: None,
+        pipeline: None,
+        default_branch: None,
+        upload_forge: Some(RepoForge {
+            kind: ForgeKind::GitLab,
+            address: "https://gitlab.example".to_owned(),
+        }),
+    };
+    assert!(matches!(
+        accept_junit_report(
+            db.connection(),
+            &limited,
+            &Caller::cli(),
+            None,
+            "acme/two",
+            "default",
+            junit_with_forge,
+            instant()
+        )
+        .await,
+        Err(DbError::OutOfScope { .. })
+    ));
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT upload_forge_kind, upload_forge_address FROM repos \
+             WHERE name = 'acme/two'"
+                .to_owned(),
+        ))
+        .await
+        .expect("the Repo row reads")
+        .expect("the Repo exists");
+    let kind: Option<String> = row.try_get("", "upload_forge_kind").expect("a kind");
+    let address: Option<String> = row.try_get("", "upload_forge_address").expect("an address");
+    assert_eq!(
+        kind, None,
+        "an out-of-scope upload leaves the upload Forge NULL"
+    );
+    assert_eq!(
+        address, None,
+        "an out-of-scope upload leaves the upload Forge NULL"
+    );
     let pipeline = NewPipelineReport {
         repo_id: 0,
         body: Vec::new(),

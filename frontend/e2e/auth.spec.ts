@@ -843,6 +843,9 @@ test.describe("auth: the admin pages", () => {
       effective_destination: repo,
       forge_kind: null,
       forge_address: null,
+      upload_forge_kind: null,
+      upload_forge_address: null,
+      effective_forge_source: null,
     });
     const mocks = mockApi(page, apiFailures, [
       {

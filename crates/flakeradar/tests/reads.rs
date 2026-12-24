@@ -1503,6 +1503,75 @@ async fn a_location_url_uses_the_repos_tracker_forge_and_its_web_base() {
 }
 
 #[tokio::test]
+async fn a_location_url_uses_the_upload_forge_until_a_manual_or_tracker_forge_wins() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/upload")
+        .project("frontend")
+        .root("frontend")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("uploaded")
+        .classname("src/app.test.ts")
+        .file("src/app.test.ts")
+        .line(12)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let run = make_run(&project).commit_sha("aaa111").create(&db).await;
+    make_execution(&test, &run)
+        .status("failed")
+        .create(&db)
+        .await;
+    let app = app(&db, &[]);
+    assert_eq!(
+        location_url(&app, test.id).await,
+        json!("https://gitlab.example/acme/upload/-/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET forge_kind = 'github', forge_address = 'https://github.com' \
+             WHERE name = 'acme/upload'",
+        )
+        .await
+        .expect("the manual Forge writes");
+    assert_eq!(
+        location_url(&app, test.id).await,
+        json!("https://github.com/acme/upload/blob/aaa111/frontend/src/app.test.ts#L12"),
+        "the manual Source forge wins over the upload Forge"
+    );
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET forge_kind = NULL, forge_address = NULL \
+             WHERE name = 'acme/upload'",
+        )
+        .await
+        .expect("the manual Forge clears");
+    assert_eq!(
+        location_url(&app, test.id).await,
+        json!("https://gitlab.example/acme/upload/-/blob/aaa111/frontend/src/app.test.ts#L12"),
+        "the upload Forge applies again once the manual Source forge is cleared"
+    );
+
+    make_tracker()
+        .name("Codeberg")
+        .kind("forgejo")
+        .address("https://codeberg.org")
+        .is_default(true)
+        .create(&db)
+        .await;
+    assert_eq!(
+        location_url(&app, test.id).await,
+        json!("https://codeberg.org/acme/upload/src/commit/aaa111/frontend/src/app.test.ts#L12"),
+        "a forge Tracker wins over the upload Forge"
+    );
+}
+
+#[tokio::test]
 async fn no_file_means_no_location() {
     let db = TestDb::new().await.expect("a test database");
     let test_id = seed_detail(&db, None, None, "frontend").await;

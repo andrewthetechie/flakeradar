@@ -39,6 +39,17 @@ To turn off this feature, disable the Tracker or remove its credential on the
 [Trackers page](trackers.md). A failing enabled Tracker shows admins a banner and
 sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 
+## Source links
+
+On Forgejo Actions or Gitea Actions, the report action sends `forge_kind=forgejo`
+and `forge_address` from `GITHUB_SERVER_URL`. A Repo with JUnit uploads then gets
+Forgejo source links without a Source forge or a Forgejo Tracker. The action
+detects Forgejo Runner 7 and later from `FORGEJO_ACTIONS`, and Forgejo Runner 6
+or Gitea from `GITEA_ACTIONS`. A runner that names no Forge kind sends no Forge
+metadata, and the upload keeps the Repo's other Forge sources. A raw `curl`
+upload from either runner sends `forge_kind=forgejo` and `forge_address` from
+`GITHUB_SERVER_URL`. See [Source links](github-issues.md#source-links).
+
 ## Declined issues
 
 A maintainer on Forgejo marks an issue as accepted, and therefore declined, by
