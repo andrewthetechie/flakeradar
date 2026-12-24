@@ -18,13 +18,14 @@ use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use flakeradar::app::{AppState, build_app};
 use flakeradar::server::Server;
+use flakeradar::settings::telemetry::TelemetryWarning;
 use flakeradar::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
 use flakeradar::telemetry::spans::TARGET;
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
     Behavior, Collector, MCP_PASSWORD, MCP_PUBLIC_URL, MCP_VERIFIER, MOCK_CLIENT_ID,
-    MOCK_CLIENT_SECRET, MemoryAssets, MockProvider, ReceivedSpan, TestDb, TestTelemetry, flushed,
-    get, make_project, make_test_case, make_tracker, mcp_call, mcp_sign_in, post,
+    MOCK_CLIENT_SECRET, MemoryAssets, MockProvider, ReceivedSpan, Reply, TestDb, TestTelemetry,
+    flushed, get, make_project, make_test_case, make_tracker, mcp_call, mcp_sign_in, post,
     request_with_headers, send, settings, sign_in, telemetry, wait_until, within,
 };
 use opentelemetry::KeyValue;
@@ -50,6 +51,35 @@ async fn a_server_given_telemetry_serves_and_stops() {
         .serve(async {})
         .await
         .expect("it stops at the shutdown signal");
+}
+
+#[tokio::test]
+async fn a_start_names_each_telemetry_setting_that_does_less_than_it_says() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let mut settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_PORT", "0"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url()),
+        ("OTEL_PROPAGATORS", "b3"),
+    ]);
+    // No variable turns the dashboard on yet.
+    settings
+        .telemetry
+        .warnings
+        .push(TelemetryWarning::DashboardWithoutTraces);
+    let server = Server::start_with_telemetry(settings, Telemetry::off())
+        .await
+        .expect("the server starts");
+    server.serve(async {}).await.expect("it stops");
+
+    let stdout = test.stdout();
+    assert!(stdout.contains("OTEL_PROPAGATORS"), "{stdout}");
+    assert!(
+        stdout.contains("dashboard telemetry needs trace export"),
+        "{stdout}"
+    );
 }
 
 /// One exported span, one log record and one measurement.
@@ -184,6 +214,16 @@ fn attribute<'a>(span: &'a ReceivedSpan, key: &str) -> Option<&'a str> {
     span.attributes.get(key).map(String::as_str)
 }
 
+/// The text field `name` of a JSON answer.
+fn text_field(reply: &Reply, name: &str) -> String {
+    reply
+        .json()
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .expect("a text field")
+        .to_owned()
+}
+
 /// Turns 2FA on behind `cookie` and logs in once with a code and once with a
 /// recovery code. Answers every secret the flows used or were given.
 async fn use_second_factor(app: &Router, cookie: &str) -> Vec<String> {
@@ -194,10 +234,7 @@ async fn use_second_factor(app: &Router, cookie: &str) -> Vec<String> {
     ];
     let password = json!({"current_password": MCP_PASSWORD}).to_string();
     let started = post(app, "/api/account/totp/start", &headers, password).await;
-    let secret = started.json()["secret"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no secret: {}", started.text()))
-        .to_owned();
+    let secret = text_field(&started, "secret");
     let generator = Builder::new()
         .with_secret(Secret::try_from_base32(&secret).expect("base32"))
         .build()
@@ -210,21 +247,32 @@ async fn use_second_factor(app: &Router, cookie: &str) -> Vec<String> {
     );
     let confirm = json!({"code": confirming}).to_string();
     let confirmed = post(app, "/api/account/totp/confirm", &headers, confirm).await;
-    let recovery: Vec<String> = serde_json::from_value(confirmed.json()["recovery_codes"].clone())
-        .unwrap_or_else(|_| panic!("no recovery codes: {}", confirmed.text()));
+    let recovery: Vec<String> = confirmed
+        .json()
+        .get("recovery_codes")
+        .and_then(|codes| serde_json::from_value(codes.clone()).ok())
+        .expect("the recovery codes");
+    let first_recovery = recovery.first().expect("a recovery code");
 
     let mut secrets = vec![secret, confirming, logging_in.clone()];
-    let second_steps = [("code", &logging_in), ("recovery_code", &recovery[0])];
+    let second_steps = [("code", &logging_in), ("recovery_code", first_recovery)];
     for (field, value) in second_steps {
         let login = json!({"username": "m4rk-username", "password": MCP_PASSWORD}).to_string();
         let first = post(app, "/api/auth/login", &headers[..2], login).await;
-        let ticket = first.json()["ticket"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no ticket: {}", first.text()))
-            .to_owned();
-        let mut body = json!({"ticket": ticket});
-        body[field] = json!(value);
-        let second = post(app, "/api/auth/login/totp", &headers[..2], body.to_string()).await;
+        let ticket = text_field(&first, "ticket");
+        let body: serde_json::Map<String, serde_json::Value> = [
+            ("ticket".to_owned(), json!(ticket)),
+            (field.to_owned(), json!(value)),
+        ]
+        .into_iter()
+        .collect();
+        let second = post(
+            app,
+            "/api/auth/login/totp",
+            &headers[..2],
+            json!(body).to_string(),
+        )
+        .await;
         assert_eq!(second.status, StatusCode::OK, "{}", second.text());
         let session = second.header("set-cookie").expect("a session cookie");
         let session = session.split(['=', ';']).nth(1).expect("its value");
