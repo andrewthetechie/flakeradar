@@ -14,7 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
-    PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
+    PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
 use flakeradar_core::federated::{Groups, LoginMethod};
 use rand::Rng as _;
@@ -234,7 +234,12 @@ pub fn verify_password(password: &str, encoded: &str) -> Result<bool, AuthError>
     let parsed = PasswordHash::new(encoded).map_err(|error| {
         AuthError::Invalid(format!("stored password hash is unreadable: {error}"))
     })?;
-    match Argon2::default().verify_password(password.as_bytes(), &parsed) {
+    verdict(Argon2::default().verify_password(password.as_bytes(), &parsed))
+}
+
+/// Turns Argon2's answer into a password verdict or a failure.
+fn verdict(result: Result<(), Error>) -> Result<bool, AuthError> {
+    match result {
         Ok(()) => Ok(true),
         Err(Error::PasswordInvalid) => Ok(false),
         // What the stored hash asks for is wrong, not the server.
@@ -259,13 +264,6 @@ async fn hash_password_off_thread(password: String) -> Result<String, AuthError>
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|error| AuthError::Hashing(format!("hashing did not finish: {error}")))?
-}
-
-/// Verifies a password on a blocking thread so Argon2 never stalls the runtime.
-async fn verify_password_off_thread(password: String, encoded: String) -> Result<bool, AuthError> {
-    tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
-        .await
-        .map_err(|error| AuthError::Hashing(format!("verification did not finish: {error}")))?
 }
 
 /// The lowercase hexadecimal SHA-256 digest of `secret`.
@@ -541,8 +539,10 @@ async fn load_user_by_key(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::Invalid`] for a bad name, password, level or Repo,
-/// [`AuthError::Conflict`] for a duplicate username, and the database error.
+/// Returns [`AuthError::Invalid`] for a bad name, level or Repo,
+/// [`AuthError::Password`] for a bad password, [`AuthError::Conflict`] for a
+/// duplicate username, [`AuthError::Hashing`] when the password cannot be
+/// hashed, and the database error.
 pub async fn create_user(
     db: &(impl ConnectionTrait + TransactionTrait),
     new: &NewUser,
@@ -560,7 +560,9 @@ pub async fn create_user(
 ///
 /// # Errors
 ///
-/// As [`create_user`].
+/// Returns [`AuthError::Invalid`] for a bad name, level or Repo,
+/// [`AuthError::Password`] for a bad password, [`AuthError::Conflict`] for a
+/// duplicate username, and the database error.
 pub async fn create_user_hashed(
     db: &(impl ConnectionTrait + TransactionTrait),
     new: &NewUser,
@@ -1212,7 +1214,9 @@ async fn remove_federated_login_state(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::NotFound`], [`AuthError::Password`] or the database error.
+/// Returns [`AuthError::NotFound`] when the User does not exist,
+/// [`AuthError::Password`] for a bad password, [`AuthError::Hashing`] when the
+/// password cannot be hashed, or the database error.
 pub async fn set_password(
     db: &(impl ConnectionTrait + TransactionTrait),
     user_id: i64,
@@ -1327,7 +1331,9 @@ pub async fn set_password_hash(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::Database`] when the update fails.
+/// Returns [`AuthError::Password`] for a bad password, [`AuthError::Hashing`]
+/// when the password cannot be hashed, and [`AuthError::Database`] when the
+/// update fails.
 pub async fn mark_password_changed(
     db: &impl ConnectionTrait,
     user_id: i64,
@@ -1342,51 +1348,6 @@ pub async fn mark_password_changed(
     ))
     .await?;
     Ok(())
-}
-
-/// Verifies a username and password for a login attempt.
-///
-/// The answer is the User when both match and the User is not disabled.
-///
-/// # Errors
-///
-/// Returns [`AuthError::Database`] when a query fails, and
-/// [`AuthError::Hashing`] when the password work could not run.
-pub async fn verify_login(
-    db: &impl ConnectionTrait,
-    username: &str,
-    password: &str,
-    now: DateTimeWithTimeZone,
-) -> Result<Option<UserOut>, AuthError> {
-    let key = username_key(username);
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username_key = $1");
-    let Some(row) = one(db, sql, vec![Value::from(key)]).await? else {
-        // Hash a dummy value at the same cost so an unknown username takes about
-        // as long as a wrong password.
-        let mut end = password.len().min(PASSWORD_MAX_BYTES);
-        while !password.is_char_boundary(end) {
-            end -= 1;
-        }
-        let bounded = password.get(..end).unwrap_or_default().to_owned();
-        let _ = hash_password_off_thread(bounded).await?;
-        return Ok(None);
-    };
-    let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
-    let hash: Option<String> = get(&row, "password_hash")?;
-    let matches = match hash {
-        Some(hash) => match verify_password_off_thread(password.to_owned(), hash).await {
-            // An unusable stored hash opens nothing.
-            Err(AuthError::Invalid(_)) => false,
-            checked => checked?,
-        },
-        None => false,
-    };
-    if !matches || disabled {
-        return Ok(None);
-    }
-    let user_id: i64 = get(&row, "id")?;
-    let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
-    Ok(Some(user_out(&row, repos, now)?))
 }
 
 /// The Scope of a User response.
@@ -2086,20 +2047,30 @@ pub fn default_token_expiry(now: DateTimeWithTimeZone) -> DateTime<Utc> {
     (now + Duration::days(DEFAULT_TOKEN_DAYS)).with_timezone(&Utc)
 }
 
-/// A direct password hash check, for tests and future login routes.
-#[must_use]
-pub fn password_matches(password: &str, hash: &str) -> bool {
-    verify_password(password, hash).unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
+    use argon2::password_hash::Error;
+
     use super::{
         AuthError, hash_secret, is_local_user, token_hint, user_scope, username_key,
-        validate_username,
+        validate_username, verdict,
     };
     use flakeradar_core::auth::{AccessLevel, UserOut};
     use flakeradar_test_support::TestDb;
+
+    #[test]
+    fn a_password_verdict_keeps_errors_apart_from_a_wrong_password() {
+        assert!(verdict(Ok(())).expect("a match"));
+        assert!(!verdict(Err(Error::PasswordInvalid)).expect("a wrong password"));
+        assert!(
+            matches!(verdict(Err(Error::OutOfMemory)), Err(AuthError::Hashing(_))),
+            "out of memory is no verdict"
+        );
+        assert!(
+            matches!(verdict(Err(Error::Version)), Err(AuthError::Invalid(_))),
+            "an unusable stored hash is invalid"
+        );
+    }
 
     #[test]
     fn a_token_hint_is_the_last_four_characters() {

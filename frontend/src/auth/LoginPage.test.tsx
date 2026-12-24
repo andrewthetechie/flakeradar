@@ -1,7 +1,7 @@
 // The login page's step machine: password first, the captcha when asked, the
 // code or recovery code under the ticket, the 429 wait counted down, and focus
 // moving with the step.
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // The widget's real module registers a custom element and touches browser
@@ -222,7 +222,9 @@ describe("totp step", () => {
     await fillPassword(user);
     await user.click(screen.getByRole("button", { name: "Sign in" }));
     await screen.findByRole("heading", { name: "Two-factor authentication" });
-    expect(screen.getByLabelText("Authenticator code")).toHaveFocus();
+    // The code box takes focus in an effect that lands after the step renders;
+    // waitFor is what proves the move, not the timing.
+    await waitFor(() => expect(screen.getByLabelText("Authenticator code")).toHaveFocus());
     await user.type(screen.getByLabelText("Authenticator code"), "123456");
     await user.click(screen.getByRole("button", { name: "Verify" }));
     expect(calls[1].body).toEqual({ ticket: "ticket-1", code: "123456" });

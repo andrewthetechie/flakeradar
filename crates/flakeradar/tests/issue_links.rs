@@ -23,12 +23,13 @@ use flakeradar_db::trackers::{self, NewTracker, RepoAssignmentChoice};
 use flakeradar_test_support::{
     CapturedLog, Reply, TestDb, ensure_test_default_tracker, link_of, make_job, make_pipeline,
     make_project, make_test_case, make_tracker, request_with_headers, send, settings, sign_in,
-    stamp, stamp_link, system_clock,
+    stamp, stamp_link, system_clock, wait_until,
 };
 
 use sea_orm::ConnectionTrait as _;
 use sea_orm::DbBackend;
 use sea_orm::Statement;
+use sea_orm::Value as DbValue;
 use serde_json::{Value, json};
 
 /// An app over `db` with a write API token for every Repo.
@@ -706,15 +707,53 @@ async fn a_linked_and_an_unlinked_test_are_answered_as_they_are_stored() {
     );
 }
 
-/// Makes the Test vanish after a link write's audit entry lands: the delete that
-/// commits between a write and the row that write reads back. The link engines'
-/// re-read is then the read that finds nothing.
+/// Waits until the background refusal write records the denied entry for `action`.
+async fn wait_for_denied_audit(db: &TestDb, action: &'static str, test_id: i32) {
+    let sql = "SELECT count(*) AS total FROM audit_events \
+               WHERE action = $1 AND outcome = 'denied' AND target = $2";
+    wait_until("the refused write's audit entry lands", || async move {
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                [
+                    DbValue::from(action.to_owned()),
+                    DbValue::from(format!("test:{test_id}")),
+                ],
+            ))
+            .await
+            .expect("the audit count runs")
+            .expect("one row");
+        row.try_get::<i64>("", "total").expect("a total") == 1
+    })
+    .await;
+}
+
+/// Whether the Test's own row is present.
+async fn test_row_exists(db: &TestDb, id: i32) -> bool {
+    db.connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id FROM test_cases WHERE id = $1",
+            [DbValue::from(id)],
+        ))
+        .await
+        .expect("the Test row reads")
+        .is_some()
+}
+
+/// Makes the Test vanish after a link write's own audit entry lands: the delete
+/// that commits between a write and the row that write reads back. Only the
+/// success entry matches: a refused write's denied entry is written later on
+/// another connection, and its delete would commit. The link engines' re-read
+/// is then the read that finds nothing.
 async fn vanish_after_issue_write(db: &TestDb, test_id: i32) {
     for statement in [
         format!(
             "CREATE FUNCTION drop_issue_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN IF NEW.action IN ('issue.link', 'issue.unlink') \
-               AND NEW.target = 'test:{test_id}' THEN \
+               AND NEW.outcome = 'ok' AND NEW.target = 'test:{test_id}' THEN \
                DELETE FROM test_cases WHERE id = {test_id}; END IF; \
              RETURN NULL; END; $$"
         ),
@@ -746,12 +785,17 @@ async fn a_link_whose_row_vanishes_before_the_read_back_is_a_404_that_stores_not
     .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
     assert_eq!(reply.json()["detail"], json!("Test not found"));
+    wait_for_denied_audit(&db, "issue.link", test.id).await;
     // The re-read found no row, so the engine rolled its transaction back: the row
     // the trigger deleted is back, and it holds no link.
     assert_eq!(
         link_of(&db, EntityKind::Test, test.id).await.number,
         None,
-        "the rolled-back link stores no number, and the Test is still there to say so"
+        "the rolled-back link stores no number"
+    );
+    assert!(
+        test_row_exists(&db, test.id).await,
+        "the Test is still there to say so"
     );
 }
 
@@ -768,6 +812,7 @@ async fn an_unlink_whose_row_vanishes_before_the_read_back_leaves_the_link_stand
     let reply = delete(&app, &format!("/api/tests/{}/issue", test.id)).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
     assert_eq!(reply.json()["detail"], json!("Test not found"));
+    wait_for_denied_audit(&db, "issue.unlink", test.id).await;
     assert_eq!(
         link_of(&db, EntityKind::Test, test.id).await.number,
         Some(42),
