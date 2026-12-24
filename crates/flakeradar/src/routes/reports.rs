@@ -42,6 +42,7 @@ use crate::caller::Auth;
 use crate::error::{ApiError, ApiResult, RouteError, RouteResult, identity_error};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, off_thread, query_loc};
 use crate::multipart::{MalformedHeaders, REPORT_FIELD, file_field};
+use crate::telemetry::spans;
 
 /// The largest Report body accepted, in bytes.
 ///
@@ -472,6 +473,7 @@ pub async fn ingest(
     let root = normalize_root(query.root.as_deref()).map_err(|error| identity_error(&error))?;
     auth.require_write_for(&state, "report.upload", None, &repo_name)
         .await?;
+    spans::name_repo(&repo_name, Some(&project_name));
     let content = report_body(request).await?;
     if content.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Empty report body").into());
@@ -675,6 +677,7 @@ pub(crate) async fn ingest_pipeline(
     let repo_name = normalize_repo(&payload.repo).map_err(|error| identity_error(&error))?;
     auth.require_write_for(&state, "report.upload", None, &repo_name)
         .await?;
+    spans::name_repo(&repo_name, None);
     let now = state.clock().now();
     // The stored body is the whole Report as canonical JSON, which is CPU work
     // proportional to a body that can be 20 MiB: it runs off the async worker, and
@@ -815,6 +818,7 @@ pub async fn get_report(
     let stored = stored_report(state.pool(), &auth.caller.scope, path.report_id).await?;
     if let Some(stored) = stored {
         let out = stored.into_out()?;
+        spans::name_repo(&out.repo, out.project.as_deref());
         audit::record_read(
             state.pool(),
             &auth.caller,
@@ -884,7 +888,11 @@ pub async fn retry_report(
     )
     .await?
     {
-        RetryAnswer::Retried(stored) => Ok(Json(stored.into_out()?)),
+        RetryAnswer::Retried(stored) => {
+            let out = stored.into_out()?;
+            spans::name_repo(&out.repo, out.project.as_deref());
+            Ok(Json(out))
+        }
         RetryAnswer::NotFailed => {
             Err(ApiError::new(StatusCode::CONFLICT, "Only failed reports can be retried").into())
         }

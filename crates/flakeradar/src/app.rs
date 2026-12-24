@@ -320,6 +320,11 @@ pub fn build_app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_authenticated,
+        ))
+        // Just outside authentication, whose time the span includes.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::trace_request,
         ));
     with_common_layers(router, &settings)
         .layer(axum::middleware::map_response(security_headers))
@@ -614,7 +619,7 @@ fn content_type(name: &str) -> String {
 /// a request for `/assets/index%2Dabc.js` names the same file as the plain form.
 /// An escape that is not two hexadecimal digits, and a byte sequence that is not
 /// UTF-8, leave the path unreadable, which is the 404 below.
-fn percent_decode(raw: &str) -> Option<String> {
+pub(crate) fn percent_decode(raw: &str) -> Option<String> {
     let input = raw.as_bytes();
     let mut decoded = Vec::with_capacity(input.len());
     let mut index = 0;

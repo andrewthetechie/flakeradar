@@ -1,0 +1,36 @@
+# A minimal OpenTelemetry Collector for FlakeRadar. It receives all three
+# signals over OTLP/HTTP and prints them. Replace the `debug` exporter with the
+# exporter of your monitoring system.
+#
+#   docker run --rm -p 127.0.0.1:4318:4318 \
+#     -v "$PWD/samples/otel/collector.yaml:/etc/otelcol/config.yaml:ro" \
+#     otel/opentelemetry-collector:0.167.0
+#
+# Then start FlakeRadar with OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]

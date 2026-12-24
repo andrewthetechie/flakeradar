@@ -223,6 +223,15 @@ pub enum SettingsError {
         /// What is wrong, without any secret value.
         detail: String,
     },
+    /// A telemetry setting is unusable. It never carries the value, which may
+    /// hold a secret.
+    #[error("{variable}: {detail}")]
+    Telemetry {
+        /// The variable that needs attention.
+        variable: String,
+        /// What is wrong, without the value.
+        detail: &'static str,
+    },
     /// The `.env` file exists but cannot be read.
     #[error("reading {path}: {source}")]
     EnvFile {

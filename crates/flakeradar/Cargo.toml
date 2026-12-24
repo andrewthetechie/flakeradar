@@ -16,7 +16,7 @@ altcha.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64 = { workspace = true, features = ["std"] }
-axum = { workspace = true, features = ["http1", "json", "macros", "query", "tokio", "tracing"] }
+axum = { workspace = true, features = ["http1", "json", "macros", "matched-path", "query", "tokio", "tracing"] }
 bytes.workspace = true
 chrono = { workspace = true, features = ["clock", "std"] }
 httpdate = { workspace = true }
@@ -43,7 +43,9 @@ opentelemetry-otlp = { workspace = true, features = [
     "reqwest-blocking-client",
     "trace",
 ] }
-opentelemetry_sdk = { workspace = true, features = ["internal-logs", "logs", "metrics", "trace"] }
+# `spec_unstable_metrics_views` lets a view name the labels an instrument keeps,
+# which is how the allow-list reaches metrics.
+opentelemetry_sdk = { workspace = true, features = ["internal-logs", "logs", "metrics", "spec_unstable_metrics_views", "trace"] }
 qrcodegen.workspace = true
 rand = { workspace = true, features = ["sys_rng", "unbiased"] }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }

@@ -23,7 +23,11 @@ use flakeradar::{
     },
     server::Server,
     settings::Settings,
-    telemetry::init_tracing,
+    telemetry::{
+        env_filter,
+        export::{self, Telemetry},
+        init_tracing,
+    },
 };
 
 /// The allocator musl builds run with.
@@ -39,9 +43,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // process can run, so the coverage policy excludes them.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn main() -> ExitCode {
-    init_tracing();
     let cli = Cli::parse();
-    let outcome = match cli.action() {
+    let action = cli.action();
+    // `serve` installs its own subscriber, which needs the settings first.
+    if !matches!(action, Command::Serve) {
+        init_tracing();
+    }
+    let outcome = match action {
         Command::Tracker { command } => return tracker(command),
         Command::Serve => serve(),
         Command::Healthcheck => health_check(),
@@ -62,12 +70,29 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the settings and serves until interrupted.
+/// Reads the settings, starts the export and serves until interrupted.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn serve() -> anyhow::Result<()> {
-    let settings = Settings::from_env().context("reading the settings")?;
+    // What the settings warn about is printed before the subscriber that
+    // depends on them exists.
+    let early = Telemetry::off().dispatch(env_filter(), std::io::stdout);
+    let started = tracing::dispatcher::with_default(&early, || {
+        let settings = Settings::from_env().context("reading the settings")?;
+        let telemetry =
+            Telemetry::start(&settings.telemetry).context("starting the telemetry export")?;
+        anyhow::Ok((settings, telemetry))
+    });
+    let (settings, telemetry) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            // So that `main` can log the failure.
+            init_tracing();
+            return Err(error);
+        }
+    };
+    export::install(&telemetry);
     runtime()?.block_on(async move {
-        let server = Server::start(settings).await?;
+        let server = Server::start_with_telemetry(settings, telemetry).await?;
         server.serve(shutdown_signal()).await
     })
 }

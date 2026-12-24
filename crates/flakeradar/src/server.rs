@@ -21,6 +21,7 @@ use crate::app::{AppState, build_app};
 use crate::digest::DigestWorker;
 use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
+use crate::settings::telemetry::TelemetryWarning;
 use crate::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
 use crate::telemetry::gauges::{self, GaugeTask};
 use crate::tracker_worker::TrackerWorker;
@@ -148,6 +149,28 @@ async fn warn_startup(pool: &DatabaseConnection, settings: &Settings) -> anyhow:
     Ok(())
 }
 
+const UNSUPPORTED_VARIABLE_WARNING: &str =
+    "this OpenTelemetry variable is not supported and has no effect";
+const DASHBOARD_WITHOUT_TRACES_WARNING: &str =
+    "dashboard telemetry needs trace export, so it is off";
+
+/// Logs the telemetry settings that do less than they say.
+fn warn_telemetry(warnings: &[TelemetryWarning]) {
+    for warning in warnings {
+        match warning {
+            TelemetryWarning::Unsupported(variable) => tracing::warn!(
+                name: "settings.telemetry_unsupported",
+                variables = %variable,
+                message = UNSUPPORTED_VARIABLE_WARNING,
+            ),
+            TelemetryWarning::DashboardWithoutTraces => tracing::warn!(
+                name: "settings.telemetry_dashboard_off",
+                message = DASHBOARD_WITHOUT_TRACES_WARNING,
+            ),
+        }
+    }
+}
+
 /// How long the graceful drain waits for in-flight requests before it is abandoned.
 ///
 /// `axum::serve`'s graceful shutdown waits for open requests indefinitely, so a
@@ -241,6 +264,7 @@ impl Server {
             .await
             .context("checking the stored Tracker credentials")?;
         warn_startup(&pool, &settings).await?;
+        warn_telemetry(&settings.telemetry.warnings);
         let mut state = AppState::new(pool.clone(), Arc::new(settings.clone()))?
             .with_assets(crate::assets::embedded())
             .with_telemetry(telemetry.handle());
