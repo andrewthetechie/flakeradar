@@ -124,6 +124,10 @@ impl Shared {
         if outcome.status != ReportStatus::Processed {
             return true;
         }
+        if stop.is_cancelled() {
+            self.push(outcome);
+            return false;
+        }
         let Some(loaded) = self.load().await else {
             tracing::warn!(
                 name: "tracker.registry_requeued",
@@ -132,6 +136,10 @@ impl Shared {
             self.push(outcome);
             return false;
         };
+        if stop.is_cancelled() {
+            self.push(outcome);
+            return false;
+        }
         if !loaded
             .iter()
             .any(|tracker| tracker.tracker.enabled && tracker.ready().is_some())
