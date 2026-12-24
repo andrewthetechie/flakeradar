@@ -158,15 +158,142 @@ struct PendingDenial {
     at: DateTime<FixedOffset>,
 }
 
-#[derive(Debug, Default)]
+/// A value that knows when its entry opened.
+trait Opened {
+    fn opened(&self) -> DateTime<FixedOffset>;
+}
+
+impl Opened for Window {
+    fn opened(&self) -> DateTime<FixedOffset> {
+        self.opened
+    }
+}
+
+impl Opened for RepoWindow {
+    fn opened(&self) -> DateTime<FixedOffset> {
+        self.opened
+    }
+}
+
+/// A `BTreeMap` that owns its capacity, entry lifetime and eviction order.
+///
+/// Inserting into a full map removes the preferred key when one is named,
+/// otherwise the first key in map order. Expiring removes every entry that
+/// reached the map's lifetime at the given instant.
+#[derive(Debug)]
+struct BoundedMap<K, V> {
+    entries: BTreeMap<K, V>,
+    capacity: usize,
+    lifetime: Option<Duration>,
+}
+
+impl<K: Ord + Clone, V> BoundedMap<K, V> {
+    fn new(capacity: usize, lifetime: Option<Duration>) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            capacity,
+            lifetime,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.entries.remove(key)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter()
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.values_mut()
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values()
+    }
+
+    /// Makes room for one entry, answering the evicted one when the map was
+    /// full.
+    fn make_room(&mut self, preferred: impl Fn(&K) -> bool) -> Option<(K, V)> {
+        if self.entries.len() < self.capacity {
+            return None;
+        }
+        let victim = self
+            .entries
+            .keys()
+            .find(|key| preferred(key))
+            .or_else(|| self.entries.keys().next())
+            .cloned()?;
+        self.entries.remove_entry(&victim)
+    }
+
+    /// Inserts one entry, evicting the first or preferred key when full.
+    fn insert(&mut self, key: K, value: V, preferred: impl Fn(&K) -> bool) -> Option<(K, V)> {
+        let evicted = self.make_room(preferred);
+        let _ = self.entries.insert(key, value);
+        evicted
+    }
+
+    /// Removes and answers every entry that reached the map's lifetime at
+    /// `now`.
+    fn expire(&mut self, now: DateTime<FixedOffset>) -> Vec<(K, V)>
+    where
+        V: Opened,
+    {
+        let Some(lifetime) = self.lifetime else {
+            return Vec::new();
+        };
+        self.entries
+            .extract_if(.., |_, value| now - value.opened() >= lifetime)
+            .collect()
+    }
+}
+
+impl<K: Ord, V> std::ops::Index<&K> for BoundedMap<K, V> {
+    type Output = V;
+
+    fn index(&self, index: &K) -> &V {
+        std::ops::Index::index(&self.entries, index)
+    }
+}
+
+#[derive(Debug)]
 struct State {
-    windows: BTreeMap<Key, Window>,
+    windows: BoundedMap<Key, Window>,
     /// Counts of windows that are gone, by the entry they belong to.
     settled: BTreeMap<i64, i64>,
     /// Counts of entry-less windows that expired, by the key they belong to.
-    carried: BTreeMap<Key, i64>,
+    carried: BoundedMap<Key, i64>,
     /// Repo names each Caller, action and reason has named this window.
-    repos: BTreeMap<RepoKey, RepoWindow>,
+    repos: BoundedMap<RepoKey, RepoWindow>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            windows: BoundedMap::new(CAPACITY, Some(WINDOW)),
+            settled: BTreeMap::new(),
+            carried: BoundedMap::new(CAPACITY, None),
+            repos: BoundedMap::new(CAPACITY, Some(WINDOW)),
+        }
+    }
 }
 
 impl State {
@@ -182,7 +309,7 @@ impl State {
     /// Drops a window, carrying or settling its counts.
     fn drop_window(
         settled: &mut BTreeMap<i64, i64>,
-        carried: &mut BTreeMap<Key, i64>,
+        carried: &mut BoundedMap<Key, i64>,
         key: Key,
         window: &mut Window,
     ) {
@@ -193,47 +320,19 @@ impl State {
         if window.suppressed == 0 {
             return;
         }
-        if carried.len() >= CAPACITY {
-            let _ = carried.pop_first();
-        }
-        *carried.entry(key).or_default() += window.suppressed;
+        let _ = carried.make_room(|_| false);
+        let count = carried.get(&key).copied().unwrap_or(0) + window.suppressed;
+        let _ = carried.insert(key, count, |_| false);
         window.suppressed = 0;
     }
 
     /// Drops every window that has ended, keeping its count.
     fn evict(&mut self, now: DateTime<FixedOffset>) {
-        let Self {
-            windows,
-            settled,
-            carried,
-            repos,
-        } = self;
-        windows.retain(|key, window| {
-            let live = now - window.opened < WINDOW;
-            if !live {
-                Self::drop_window(settled, carried, key.clone(), window);
-            }
-            live
-        });
-        repos.retain(|_, window| now - window.opened < WINDOW);
-    }
-
-    /// Drops one window of a full table: an anonymous one when there is one, so
-    /// that a known Caller keeps its name instead of merging with another.
-    fn make_room(&mut self) {
-        let anonymous = self
-            .windows
-            .keys()
-            .find(|key| key.caller.is_none())
-            .cloned();
-        let dropped = match anonymous {
-            Some(key) => self.windows.remove_entry(&key),
-            None => self.windows.pop_first(),
-        };
-        // The table is full, so there was a window to drop.
-        let _: Option<()> = dropped.map(|(key, mut window)| {
+        let expired = self.windows.expire(now);
+        for (key, mut window) in expired {
             Self::drop_window(&mut self.settled, &mut self.carried, key, &mut window);
-        });
+        }
+        let _ = self.repos.expire(now);
     }
 
     /// Whether `repo` stays in its key, recording it for the window.
@@ -257,12 +356,11 @@ impl State {
             }
             return false;
         }
-        if self.repos.len() >= CAPACITY {
-            let _ = self.repos.pop_first();
-        }
         let mut names = BTreeSet::new();
         let _ = names.insert(repo.to_owned());
-        let _ = self.repos.insert(key, RepoWindow { opened: now, names });
+        let _ = self
+            .repos
+            .insert(key, RepoWindow { opened: now, names }, |_| false);
         true
     }
 }
@@ -378,12 +476,12 @@ impl RefusalLimit {
         }
         if !state.windows.contains_key(&key) && state.windows.len() >= CAPACITY {
             OTHER_SOURCES.clone_into(&mut key.source);
-            if !state.windows.contains_key(&key) {
-                state.make_room();
-            }
         }
         let State {
-            windows, carried, ..
+            windows,
+            settled,
+            carried,
+            ..
         } = &mut *state;
         if let Some(window) = windows.get_mut(&key) {
             if window.entry.is_none() && !window.in_flight && window.lookups < MAX_LOOKUPS {
@@ -411,21 +509,25 @@ impl RefusalLimit {
             }
             None
         } else {
+            let window = Window {
+                opened: now,
+                entry: None,
+                suppressed: 0,
+                // The shared entry of a network is not one of its own entries.
+                network: network.clone().filter(|network| *network != key.source),
+                in_flight: true,
+                running: pending.map(|pending| (pending.target, pending.id)),
+                pending: VecDeque::new(),
+                lookups: 1,
+            };
+            let evicted = windows.insert(key.clone(), window, |other| other.caller.is_none());
+            if let Some((old_key, mut old_window)) = evicted {
+                State::drop_window(settled, carried, old_key, &mut old_window);
+            }
             let carried_count = carried.remove(&key).unwrap_or(0);
-            let _ = windows.insert(
-                key.clone(),
-                Window {
-                    opened: now,
-                    entry: None,
-                    suppressed: carried_count,
-                    // The shared entry of a network is not one of its own entries.
-                    network: network.filter(|network| *network != key.source),
-                    in_flight: true,
-                    running: pending.map(|pending| (pending.target, pending.id)),
-                    pending: VecDeque::new(),
-                    lookups: 1,
-                },
-            );
+            if let Some(window) = windows.get_mut(&key) {
+                window.suppressed = carried_count;
+            }
             Some(Ticket {
                 key,
                 opened: now,
@@ -1477,5 +1579,86 @@ mod tests {
         shutdown(db.connection(), &limit, std::time::Duration::from_secs(30)).await;
         assert!(limit.take_worker().is_none());
         assert!(limit.take_counts(true).is_empty(), "nothing is left behind");
+    }
+
+    #[derive(Debug)]
+    struct Dated(DateTime<FixedOffset>);
+
+    impl super::Opened for Dated {
+        fn opened(&self) -> DateTime<FixedOffset> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_full_bounded_map_evicts_its_first_key() {
+        let mut map = super::BoundedMap::new(2, Some(super::WINDOW));
+        let at = start();
+        assert!(
+            map.insert(1_u8, Dated(at), |_| false).is_none(),
+            "room for the first"
+        );
+        assert!(
+            map.insert(2_u8, Dated(at), |_| false).is_none(),
+            "room for the second"
+        );
+        let (evicted, _) = map
+            .insert(3_u8, Dated(at), |_| false)
+            .expect("the first key leaves");
+        assert_eq!(evicted, 1);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn a_bounded_map_expires_an_entry_at_its_lifetime_limit() {
+        let mut map = super::BoundedMap::new(2, Some(super::WINDOW));
+        let at = start();
+        let _ = map.insert(1_u8, Dated(at), |_| false);
+        assert!(
+            map.expire(at + super::WINDOW - Duration::milliseconds(1))
+                .is_empty(),
+            "one millisecond before the limit is live"
+        );
+        let expired = map.expire(at + super::WINDOW);
+        assert_eq!(expired.len(), 1, "the limit itself is expired");
+        assert_eq!(expired[0].0, 1);
+        assert_eq!(map.len(), 0);
+
+        let mut permanent = super::BoundedMap::new(1, None);
+        let _ = permanent.insert(1_u8, Dated(at), |_| false);
+        assert!(
+            permanent.expire(at + Duration::days(1)).is_empty(),
+            "a map without a lifetime expires nothing"
+        );
+        assert_eq!(permanent.len(), 1);
+    }
+
+    #[test]
+    fn a_bounded_map_evicts_its_preferred_key_then_in_key_order() {
+        let mut map = super::BoundedMap::new(3, Some(super::WINDOW));
+        let at = start();
+        for key in [2_u8, 1, 3] {
+            assert!(map.insert(key, Dated(at), |_| false).is_none());
+        }
+        let (evicted, _) = map
+            .insert(4_u8, Dated(at), |key| *key == 3)
+            .expect("the preferred key leaves");
+        assert_eq!(evicted, 3);
+        assert_eq!(
+            map.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        let (evicted, _) = map
+            .insert(5_u8, Dated(at), |_| false)
+            .expect("the first key leaves");
+        assert_eq!(evicted, 1, "BTreeMap key order");
+        assert_eq!(
+            map.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![2, 4, 5]
+        );
     }
 }
