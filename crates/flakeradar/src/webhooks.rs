@@ -107,6 +107,7 @@ impl WebhookShared {
         let batch = WebhookBatch { changes, link };
         if self.queue.push(batch).is_some() {
             tracing::warn!(name: "webhook.queue.dropped", dropped = self.queue.dropped(), "Webhook queue full; dropped the oldest batch");
+            crate::telemetry::metrics::dropped(crate::telemetry::metrics::DroppedQueue::Webhook);
         }
     }
 

@@ -160,6 +160,9 @@ pub fn server(method: &Method, route: Option<&str>) -> Span {
         otel.status_code = field::Empty,
         http.request.method = method,
         http.route = field::Empty,
+        // FlakeRadar listens on plain HTTP behind a TLS proxy and never trusts
+        // a forwarded scheme header, so the direct request is always HTTP.
+        url.scheme = "http",
         http.response.status_code = field::Empty,
         error.type = field::Empty,
         mcp.tool.name = field::Empty,
@@ -192,12 +195,14 @@ pub fn outbound(method: &Method, peer: Peer, url: Option<&Url>, template: Option
         peer.kind = peer.as_str(),
         server.address = field::Empty,
         server.port = field::Empty,
+        url.scheme = field::Empty,
         url.template = field::Empty,
     );
     if peer == Peer::OauthMetadata {
         return span;
     }
     if let Some(url) = url {
+        span.record("url.scheme", url.scheme());
         if let Some(host) = url.host_str() {
             span.record("server.address", host);
         }

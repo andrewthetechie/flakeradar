@@ -857,3 +857,57 @@ async fn demoting_an_admin_without_a_scope_answers_400_with_a_clear_message() {
     assert_eq!(reply.json()["all_repos"], false);
     assert_eq!(reply.json()["repos"], json!(["acme/app"]));
 }
+
+#[tokio::test]
+async fn a_cookie_write_with_no_usable_origin_or_session_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let admin = seed_user(&db, "root", AccessLevel::Admin, true, &[]).await;
+    let admin_cookie = cookie(&db, admin.id).await;
+    let (cookie_name, _) = admin_cookie.split_once('=').expect("a name and a value");
+    let empty_cookie = format!("{cookie_name}=");
+    let app = app_at(&db);
+    let body = json!({"username": "made", "password": PASSWORD, "access_level": "read", "all_repos": true, "repos": []});
+
+    // A sandboxed or privacy-stripped page sends `null`; neither it nor a blank
+    // Origin names this server, whatever the Host says.
+    for origin in ["null", ""] {
+        let headers = [
+            ("cookie", admin_cookie.as_str()),
+            ("origin", origin),
+            ("host", "localhost:5173"),
+        ];
+        let reply = send_json(
+            &app,
+            Method::POST,
+            "/api/admin/users",
+            &headers,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "origin={origin:?}");
+    }
+
+    // A session cookie with no value is no credential.
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/admin/users",
+        &[("cookie", empty_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+
+    let users = send_json(
+        &app,
+        Method::GET,
+        "/api/admin/users",
+        &[("cookie", admin_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert!(
+        !users.text().contains("made"),
+        "no refused write made a User"
+    );
+}
