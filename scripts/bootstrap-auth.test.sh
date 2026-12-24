@@ -9,6 +9,7 @@
 #   - the script creates the admin password file with mode 0600 or reuses it
 #   - no password or token secret appears in stderr, argv or a request URL
 #   - login carries a matching Origin and a mismatched Origin gets 403
+#   - a throttled probe and a throttled sign-in get clear messages
 #   - a forced password change updates the password file and re-logs in
 #   - a normal CLI response with must_change_password false signs in once
 #   - container mode uses a command prefix that ends in /flakeradar
@@ -53,9 +54,40 @@ python3 - "$port" "$work" <<'PY' &
 import json
 import os
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, work = int(sys.argv[1]), sys.argv[2]
+expected_origin = f"http://127.0.0.1:{port}"
+# Like the real server on an HTTPS install: 3 failures for one username or one
+# client address within 15 minutes make the next password attempt need a captcha.
+CAPTCHA_AFTER = 3
+FAILURE_MEMORY = 15 * 60
+failures = {}
+
+def note(kind, line):
+    with open(f"{work}/{kind}.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+def audit(line):
+    note("audit", line)
+
+def record_failure(user):
+    now = time.monotonic()
+    for key in [("address", "127.0.0.1"), ("username", user)]:
+        entries = [t for t in failures.get(key, []) if now - t < FAILURE_MEMORY]
+        entries.append(now)
+        failures[key] = entries
+
+def clear_username_failures(user):
+    failures.pop(("username", user), None)
+
+def needs_captcha(user):
+    now = time.monotonic()
+    for key in [("address", "127.0.0.1"), ("username", user)]:
+        if len([t for t in failures.get(key, []) if now - t < FAILURE_MEMORY]) >= CAPTCHA_AFTER:
+            return True
+    return False
 
 def write_json(h, code, body):
     h.send_response(code)
@@ -90,6 +122,21 @@ class Handler(BaseHTTPRequestHandler):
         with open(f"{work}/requests.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
+    def mode(self):
+        path = f"{work}/stub-mode"
+        if not os.path.exists(path):
+            return ""
+        return open(path, encoding="utf-8").read().strip()
+
+    def refuse_foreign_origin(self):
+        # same_site: an absent Origin passes; a foreign one is refused before
+        # credentials, counts or writes.
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != expected_origin:
+            write_json(self, 403, {"detail": "The Origin does not match this instance"})
+            return True
+        return False
+
     def do_GET(self):
         self.note(f"GET {self.path} Origin={self.headers.get('Origin')}")
         if self.path == "/api/health/ready":
@@ -102,15 +149,66 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         username = body.get("username", "")
         self.note(f"POST {self.path} Origin={self.headers.get('Origin')} user={username}")
-        if not self.headers.get("Origin") == f"http://127.0.0.1:{port}":
-            write_json(self, 403, {"detail": "cookie writes need a matching Origin"})
+        if self.path == "/__test__/reset":
+            failures.clear()
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path == "/api/auth/login/totp":
+            if self.refuse_foreign_origin():
+                return
+            if self.mode() == "probe-429":
+                write_json(self, 429, {"detail": "Too many attempts; try again later."})
+                return
+            if self.mode() == "proxy-403":
+                self.send_response(403)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>Forbidden</body></html>")
+                return
+            if self.mode() == "proxy-401":
+                write_json(self, 401, {"detail": "Authentication required"})
+                return
+            has_code = body.get("code") is not None
+            has_recovery = body.get("recovery_code") is not None
+            if has_code == has_recovery:
+                write_json(self, 422, {"detail": "Send either code or recovery_code"})
+                return
+            record_failure("")
+            audit("failed-login user=challenge")
+            write_json(self, 401, {"detail": "Sign in again", "captcha_required": needs_captcha("")})
             return
         if self.path == "/api/auth/login":
+            if self.refuse_foreign_origin():
+                return
+            if self.mode() == "sign-in-429":
+                write_json(self, 429, {"detail": "Too many attempts; try again later."})
+                return
+            if self.mode() == "proxy-401":
+                write_json(self, 401, {"detail": "Authentication required"})
+                return
+            if needs_captcha(username) and not body.get("captcha"):
+                audit(f"captcha-required user={username}")
+                write_json(self, 401, {"detail": "Solve the captcha and try again", "captcha_required": True})
+                return
+            if os.path.exists(password_path(username, "disabled")) or os.path.exists(password_path(username, "federated")):
+                record_failure(username)
+                audit(f"failed-login user={username}")
+                write_json(self, 401, {"detail": "Invalid username or password", "captcha_required": needs_captcha(username)})
+                return
             expected = expected_password(username)
             if expected is None or body.get("password") != expected:
-                write_json(self, 401, {"detail": "Invalid username or password"})
+                record_failure(username)
+                audit(f"failed-login user={username}")
+                write_json(self, 401, {"detail": "Invalid username or password", "captcha_required": needs_captcha(username)})
+                return
+            clear_username_failures(username)
+            if os.path.exists(password_path(username, "totp")):
+                audit(f"totp-required user={username}")
+                write_json(self, 200, {"status": "totp_required", "ticket": "ticket-" + username})
                 return
             force = os.path.exists(password_path(username, "force-change")) and not os.path.exists(password_path(username, "current-password"))
+            audit(f"login-ok user={username}")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             # Path=/ is what the real session cookie carries (the contract's
@@ -128,6 +226,10 @@ class Handler(BaseHTTPRequestHandler):
                 },
             }).encode())
         elif self.path == "/api/account/password":
+            # Cookie writes need a matching Origin, also when it is absent.
+            if self.headers.get("Origin") != expected_origin:
+                write_json(self, 403, {"detail": "A cookie-authenticated write needs a matching Origin"})
+                return
             user = session_user(self.headers.get("Cookie"))
             expected = expected_password(user) if user else None
             if expected is None or body.get("current_password") != expected:
@@ -140,6 +242,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
         elif self.path == "/api/admin/tokens":
+            if self.headers.get("Origin") != expected_origin:
+                write_json(self, 403, {"detail": "A cookie-authenticated write needs a matching Origin"})
+                return
             if "flakeradar_session=" not in (self.headers.get("Cookie") or ""):
                 write_json(self, 401, {"detail": "no valid credential"})
                 return
@@ -157,6 +262,11 @@ PY
 server_pid=$!
 sleep 0.5
 
+reset_stub() {
+  curl -sS --max-time 5 -X POST "$base_url/__test__/reset" \
+    -H "Content-Type: application/json" --data '{}' -o /dev/null
+}
+
 # --- The fake binary: `admin create` records its stdin, and a bare invocation serves --
 fakebin="$work/flakeradar"
 cat >"$fakebin" <<EOF
@@ -165,7 +275,13 @@ printf '%s\\n' "\$*" >>"$work/argv.log"
 if [ "\${1:-}" = "admin" ]; then
   last=""
   for arg in "\$@"; do last="\$arg"; done
-  cat > "$work/cli-password-\$last"
+  password="\$(cat)"
+  if [ -e "$work/user-\$last" ]; then
+    printf "creating User '%s': a User named '%s' already exists\\n" "\$last" "\$last"
+    exit 1
+  fi
+  : > "$work/user-\$last"
+  printf '%s\\n' "\$password" > "$work/cli-password-\$last"
 else
   sleep 300
 fi
@@ -188,7 +304,14 @@ shift
 if [ "\${1:-}" != "admin" ] || [ "\${2:-}" != "create" ]; then
   exit 1
 fi
-cat > "$work/cli-password-\${3:-unknown}"
+last="\${3:-unknown}"
+password="\$(cat)"
+if [ -e "$work/user-\$last" ]; then
+  printf "creating User '%s': a User named '%s' already exists\\n" "\$last" "\$last"
+  exit 1
+fi
+: > "$work/user-\$last"
+printf '%s\\n' "\$password" > "$work/cli-password-\$last"
 EOF
 chmod +x "$fakecontainer"
 
@@ -275,6 +398,8 @@ if grep -q "POST /api/auth/login Origin=http://127.0.0.1:$port user=force-admin"
 else
   fail "login did not carry the matching Origin"
 fi
+# One sign-in after the create, which asks for the change, and one on the new
+# password: two sign-in requests for the forced-change run.
 check "login ran twice for the forced change" "2" \
   "$(grep -c 'POST /api/auth/login.*user=force-admin' "$work/requests.log")"
 
@@ -316,6 +441,7 @@ if cmp -s "$work/cli-password-container-admin" "$existing_file"; then
 else
   fail "the existing password did not reach the CLI"
 fi
+# The create first, then one sign-in: no probe attempt.
 check "container mode signs in once with no forced change" "1" \
   "$(grep -c 'POST /api/auth/login.*user=container-admin' "$work/requests.log")"
 check "only the forced case changed a password" "1" \
@@ -384,6 +510,356 @@ check "the explicit file token name" "first" "$(printf '%s' "$body3" | jq -r .na
 check "the explicit file token access" "write" "$(printf '%s' "$body3" | jq -r .access_level)"
 check "a never-expiring token sends null" "null" "$(printf '%s' "$body3" | jq -c .expires_at)"
 
+# --- 3a. A mismatched Origin is refused before anything is created ----------
+# The stub (like the real server) expects the origin http://127.0.0.1:PORT,
+# while --base-url says localhost. Readiness ignores the Origin, so the script
+# must discover the mismatch with its origin probe before it writes a password
+# file or creates the User.
+origin_file="$work/origin-admin-password.txt"
+token_requests_before="$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+out_origin="$("$script" --base-url "http://localhost:$port" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "origin-admin" --token-name "origin-probe" --access read --all-repos \
+  --admin-password-file "$origin_file" 2>"$work/err-origin.log")"
+code_origin=$?
+if [ "$code_origin" -ne 0 ]; then
+  pass "a mismatched Origin exits non-zero"
+else
+  fail "a mismatched Origin succeeded"
+fi
+if [ -z "$out_origin" ]; then
+  pass "a mismatched Origin prints no token"
+else
+  fail "a mismatched Origin printed a token"
+fi
+if grep -qF "The Origin does not match this instance" "$work/err-origin.log"; then
+  pass "a mismatched Origin is refused clearly"
+else
+  fail "a mismatched Origin is not refused clearly"
+fi
+if grep -qF "Set --base-url to match FLAKERADAR_PUBLIC_URL" "$work/err-origin.log"; then
+  pass "the Origin refusal tells the user to match FLAKERADAR_PUBLIC_URL"
+else
+  fail "the Origin refusal does not tell the user to match FLAKERADAR_PUBLIC_URL"
+fi
+if grep -qF "unset FLAKERADAR_PUBLIC_URL" "$work/err-origin.log"; then
+  fail "the Origin refusal suggests unsetting FLAKERADAR_PUBLIC_URL"
+else
+  pass "the Origin refusal does not suggest unsetting FLAKERADAR_PUBLIC_URL"
+fi
+if grep -qF "without it the server accepts only http://HOST" "$work/err-origin.log"; then
+  pass "the Origin refusal explains why an https install needs FLAKERADAR_PUBLIC_URL"
+else
+  fail "the Origin refusal does not explain why an https install needs FLAKERADAR_PUBLIC_URL"
+fi
+if [ ! -e "$origin_file" ]; then
+  pass "a mismatched Origin creates no password file"
+else
+  fail "a mismatched Origin created a password file"
+fi
+check "a mismatched Origin creates no admin" "0" \
+  "$(grep -c 'admin create origin-admin' "$work/argv.log" || true)"
+check "a mismatched Origin mints no token" "$token_requests_before" \
+  "$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+
+# --- 3b. A rerun signs in and skips admin create ---------------------------
+rerun_file="$work/rerun-admin-password.txt"
+printf '%s\n' 'Rerun-Pass-1!' > "$rerun_file"
+chmod 600 "$rerun_file"
+failed_before="$(grep -c '^failed-login ' "$work/audit.log" 2>/dev/null || true)"
+captcha_before="$(grep -c '^captcha-required ' "$work/audit.log" 2>/dev/null || true)"
+out5="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "rerun-admin" --token-name "rerun-one" --access read --all-repos \
+  --admin-password-file "$rerun_file" 2>"$work/err-rerun1.log")"
+code5=$?
+check "the first rerun-admin run exits 0" "0" "$code5"
+check "the first rerun-admin run mints the secret" "flkr_test_secret_0123456789abcdef" "$out5"
+check "the first rerun-admin run created the User once" "1" \
+  "$(grep -c 'admin create rerun-admin' "$work/argv.log")"
+
+for run in two three; do
+  out_run="$("$script" --base-url "$base_url" --binary "$fakebin" \
+    --database-url "postgresql://localhost/fr-test" \
+    --admin-user "rerun-admin" --token-name "rerun-$run" --access read --all-repos \
+    --admin-password-file "$rerun_file" 2>"$work/err-rerun-$run.log")"
+  run_code=$?
+  check "the $run run exits 0" "0" "$run_code"
+  check "the $run run mints the secret" "flkr_test_secret_0123456789abcdef" "$out_run"
+done
+check "a rerun does not create the User again" "3" \
+  "$(grep -c 'admin create rerun-admin' "$work/argv.log")"
+if grep -qF "User 'rerun-admin' already exists" "$work/err-rerun-two.log" &&
+  grep -qF "the password in '$rerun_file' signs in as 'rerun-admin'; no change made" "$work/err-rerun-two.log"; then
+  pass "a rerun says the User exists and the password signs in"
+else
+  fail "a rerun did not say the User exists and the password signs in"
+fi
+body6="$(cat "$work/token-body.json")"
+check "a rerun mints the requested token" "rerun-three" "$(printf '%s' "$body6" | jq -r .name)"
+check "three runs in a row write no failed-login Audit entry" "$failed_before" \
+  "$(grep -c '^failed-login ' "$work/audit.log" 2>/dev/null || true)"
+check "three runs in a row ask for no captcha" "$captcha_before" \
+  "$(grep -c '^captcha-required ' "$work/audit.log" 2>/dev/null || true)"
+if grep -q "captcha" "$work/err-rerun1.log" "$work/err-rerun-two.log" "$work/err-rerun-three.log"; then
+  fail "a run in a row mentions a captcha"
+else
+  pass "no run in a row mentions a captcha"
+fi
+
+# An existing User with another password is refused clearly, without a change.
+wrong_pass_file="$work/rerun-wrong-password.txt"
+printf '%s\n' 'Wrong-Pass-1!' > "$wrong_pass_file"
+chmod 600 "$wrong_pass_file"
+cp "$wrong_pass_file" "$work/wrong-before.txt"
+out7="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "rerun-admin" --token-name "rerun-wrong" --access read --all-repos \
+  --admin-password-file "$wrong_pass_file" 2>"$work/err-rerun-wrong.log")"
+code7=$?
+if [ "$code7" -ne 0 ]; then
+  pass "an existing User with another password exits non-zero"
+else
+  fail "an existing User with another password succeeded"
+fi
+if [ -z "$out7" ]; then
+  pass "the refused rerun prints no token"
+else
+  fail "the refused rerun printed a token"
+fi
+if grep -qF "User 'rerun-admin' already exists, but the password in '$wrong_pass_file' does not sign in" "$work/err-rerun-wrong.log"; then
+  pass "the refused rerun names the User and password file"
+else
+  fail "the refused rerun does not give a clear refusal"
+fi
+if grep -qF "admin reset-password rerun-admin" "$work/err-rerun-wrong.log"; then
+  pass "the refusal names the way to set the password"
+else
+  fail "the refusal does not name the reset command"
+fi
+if grep -qF "disabled" "$work/err-rerun-wrong.log" &&
+  grep -qF "Federated User" "$work/err-rerun-wrong.log"; then
+  pass "the refusal names a disabled or Federated User as possibilities"
+else
+  fail "the refusal does not name a disabled or Federated User"
+fi
+check "the wrong-password attempt tried admin create once" "4" \
+  "$(grep -c 'admin create rerun-admin' "$work/argv.log")"
+if cmp -s "$work/cli-password-rerun-admin" "$rerun_file"; then
+  pass "the refused rerun did not overwrite the existing User password"
+else
+  fail "the refused rerun overwrote the existing User password"
+fi
+if cmp -s "$wrong_pass_file" "$work/wrong-before.txt"; then
+  pass "the refused rerun leaves the password file unchanged"
+else
+  fail "the refused rerun changed the password file"
+fi
+
+# --- 3c. The Origin probe and error messages ---------------------------------
+# A proxy's HTML 403 is not an Origin mismatch on this instance, and a proxy's
+# 401 is not proof that the Origin matches: neither may create a password file
+# or a User.
+for proxy_mode in proxy-403 proxy-401; do
+  printf '%s\n' "$proxy_mode" > "$work/stub-mode"
+  proxy_file="$work/$proxy_mode-password.txt"
+  proxy_user="$proxy_mode-admin"
+  "$script" --base-url "$base_url" --binary "$fakebin" \
+    --database-url "postgresql://localhost/fr-test" \
+    --admin-user "$proxy_user" --token-name "proxy" --access read --all-repos \
+    --admin-password-file "$proxy_file" >/dev/null 2>"$work/err-$proxy_mode.log"
+  proxy_code=$?
+  if [ "$proxy_code" -ne 0 ]; then
+    pass "a $proxy_mode probe answer fails the script"
+  else
+    fail "a $proxy_mode probe answer succeeded"
+  fi
+  if grep -qF "Could not confirm the Origin" "$work/err-$proxy_mode.log"; then
+    pass "a $proxy_mode probe answer is reported as an unconfirmed Origin"
+  else
+    fail "a $proxy_mode probe answer is not reported as an unconfirmed Origin"
+  fi
+  if grep -qF "FLAKERADAR_PUBLIC_URL" "$work/err-$proxy_mode.log"; then
+    fail "a $proxy_mode probe answer is blamed on FLAKERADAR_PUBLIC_URL"
+  else
+    pass "a $proxy_mode probe answer does not blame FLAKERADAR_PUBLIC_URL"
+  fi
+  if [ ! -e "$proxy_file" ]; then
+    pass "a $proxy_mode probe answer creates no password file"
+  else
+    fail "a $proxy_mode probe answer created a password file"
+  fi
+  check "a $proxy_mode probe answer creates no admin" "0" \
+    "$(grep -c "admin create $proxy_user" "$work/argv.log" || true)"
+done
+rm -f "$work/stub-mode"
+
+# The second step refuses the probe before tickets, counts or Audit entries.
+if grep -q 'POST /api/auth/login/totp Origin=' "$work/requests.log"; then
+  pass "the Origin probe used the second-step route"
+else
+  fail "the Origin probe did not use the second-step route"
+fi
+if grep -q 'POST /api/auth/login.*user=origin-probe' "$work/requests.log"; then
+  fail "the script still probes the password login route"
+else
+  pass "the script never probes the password login route"
+fi
+
+# --- 3d. A second factor, a disabled User and a Federated User ---------------
+reset_stub
+totp_file="$work/totp-password.txt"
+printf '%s\n' 'Totp-Pass-1!' > "$totp_file"
+chmod 600 "$totp_file"
+"$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "totp-admin" --token-name "totp-one" --access read --all-repos \
+  --admin-password-file "$totp_file" >/dev/null 2>"$work/err-totp1.log"
+check "the totp-admin setup exits 0" "0" "$?"
+touch "$work/totp-totp-admin"
+out_totp="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "totp-admin" --token-name "totp-two" --access read --all-repos \
+  --admin-password-file "$totp_file" 2>"$work/err-totp2.log")"
+totp_code=$?
+if [ "$totp_code" -ne 0 ] && [ -z "$out_totp" ]; then
+  pass "a second factor stops the script without a token"
+else
+  fail "a second factor did not stop the script without a token"
+fi
+if grep -qF "second factor" "$work/err-totp2.log" &&
+  grep -qF -- "--clear-2fa" "$work/err-totp2.log"; then
+  pass "a second factor gets a clear message with the way to clear it"
+else
+  fail "a second factor does not get a clear message"
+fi
+rm -f "$work/totp-totp-admin"
+
+for kind in disabled federated; do
+  reset_stub
+  kind_file="$work/$kind-password.txt"
+  printf '%s\n' 'Kind-Pass-1!' > "$kind_file"
+  chmod 600 "$kind_file"
+  "$script" --base-url "$base_url" --binary "$fakebin" \
+    --database-url "postgresql://localhost/fr-test" \
+    --admin-user "$kind-admin" --token-name "$kind-one" --access read --all-repos \
+    --admin-password-file "$kind_file" >/dev/null 2>"$work/err-${kind}1.log"
+  check "the $kind-admin setup exits 0" "0" "$?"
+  touch "$work/$kind-$kind-admin"
+  cp "$kind_file" "$work/$kind-before.txt"
+  out_kind="$("$script" --base-url "$base_url" --binary "$fakebin" \
+    --database-url "postgresql://localhost/fr-test" \
+    --admin-user "$kind-admin" --token-name "$kind-two" --access read --all-repos \
+    --admin-password-file "$kind_file" 2>"$work/err-${kind}2.log")"
+  kind_code=$?
+  if [ "$kind_code" -ne 0 ] && [ -z "$out_kind" ]; then
+    pass "a $kind User stops the script without a token"
+  else
+    fail "a $kind User did not stop the script without a token"
+  fi
+  if grep -qF "disabled" "$work/err-${kind}2.log" &&
+    grep -qF "Federated User" "$work/err-${kind}2.log" &&
+    grep -qF "reset-password $kind-admin" "$work/err-${kind}2.log"; then
+    pass "a $kind User gets a clear message that names both possible kinds"
+  else
+    fail "a $kind User does not get a clear message"
+  fi
+  if cmp -s "$kind_file" "$work/$kind-before.txt"; then
+    pass "a $kind User leaves the password file unchanged"
+  else
+    fail "a $kind User changed the password file"
+  fi
+done
+
+# --- 3e. A captcha_required refusal is named clearly -------------------------
+reset_stub
+captcha_file="$work/captcha-password.txt"
+printf '%s\n' 'Captcha-Pass-1!' > "$captcha_file"
+chmod 600 "$captcha_file"
+"$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "captcha-admin" --token-name "captcha-one" --access read --all-repos \
+  --admin-password-file "$captcha_file" >/dev/null 2>"$work/err-captcha1.log"
+check "the captcha-admin setup exits 0" "0" "$?"
+for _ in 1 2 3; do
+  curl -sS --max-time 5 -X POST "$base_url/api/auth/login" \
+    -H "Origin: $base_url" -H "Content-Type: application/json" \
+    --data '{"username":"captcha-trigger","password":"wrong-password"}' \
+    -o /dev/null
+done
+out_captcha="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "captcha-admin" --token-name "captcha-two" --access read --all-repos \
+  --admin-password-file "$captcha_file" 2>"$work/err-captcha2.log")"
+captcha_code=$?
+if [ "$captcha_code" -ne 0 ] && [ -z "$out_captcha" ]; then
+  pass "a captcha_required login stops the script without a token"
+else
+  fail "a captcha_required login did not stop the script without a token"
+fi
+if grep -qF "captcha_required" "$work/err-captcha2.log" &&
+  grep -qF "Wait 15 minutes" "$work/err-captcha2.log"; then
+  pass "a captcha_required login gets a clear message"
+else
+  fail "a captcha_required login does not get a clear message"
+fi
+
+# --- 3f. A throttled probe and sign-in are named clearly ---------------------
+reset_stub
+printf '%s\n' "probe-429" > "$work/stub-mode"
+probe_429_file="$work/probe-429-password.txt"
+probe_429_out="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "probe-429-admin" --token-name "probe-429" --access read --all-repos \
+  --admin-password-file "$probe_429_file" 2>"$work/err-probe-429.log")"
+probe_429_code=$?
+if [ "$probe_429_code" -ne 0 ] && [ -z "$probe_429_out" ]; then
+  pass "a throttled probe stops the script without a token"
+else
+  fail "a throttled probe did not stop the script without a token"
+fi
+if grep -qF "Origin probe at $base_url/api/auth/login/totp is throttled (HTTP 429:" "$work/err-probe-429.log" &&
+  grep -qF "Wait, then run the script again" "$work/err-probe-429.log" &&
+  grep -qF "Nothing was created" "$work/err-probe-429.log"; then
+  pass "a throttled probe gets a clear message"
+else
+  fail "a throttled probe does not get a clear message"
+fi
+if [ ! -e "$probe_429_file" ]; then
+  pass "a throttled probe creates no password file"
+else
+  fail "a throttled probe created a password file"
+fi
+check "a throttled probe creates no admin" "0" \
+  "$(grep -c 'admin create probe-429-admin' "$work/argv.log" || true)"
+rm -f "$work/stub-mode"
+
+token_requests_before="$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+printf '%s\n' "sign-in-429" > "$work/stub-mode"
+sign_in_429_file="$work/sign-in-429-password.txt"
+sign_in_429_out="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "sign-in-429-admin" --token-name "sign-in-429" --access read --all-repos \
+  --admin-password-file "$sign_in_429_file" 2>"$work/err-sign-in-429.log")"
+sign_in_429_code=$?
+if [ "$sign_in_429_code" -ne 0 ] && [ -z "$sign_in_429_out" ]; then
+  pass "a throttled sign-in stops the script without a token"
+else
+  fail "a throttled sign-in did not stop the script without a token"
+fi
+if grep -qF "the sign-in is throttled (HTTP 429:" "$work/err-sign-in-429.log" &&
+  grep -qF "Wait, then run the script again" "$work/err-sign-in-429.log" &&
+  grep -qF "No token was created" "$work/err-sign-in-429.log"; then
+  pass "a throttled sign-in gets a clear message"
+else
+  fail "a throttled sign-in does not get a clear message"
+fi
+check "a throttled sign-in mints no token" "$token_requests_before" \
+  "$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+check "a throttled sign-in still created the admin once" "1" \
+  "$(grep -c 'admin create sign-in-429-admin' "$work/argv.log" || true)"
+rm -f "$work/stub-mode"
+
 # Options without a default fail before the server is touched.
 for case_args in \
   "--all-repos:--access read|write is required" \
@@ -431,6 +907,22 @@ refused="$(printf '{"username":"x","password":"y"}' |
     -H "Origin: http://evil.example" -H "Content-Type: application/json" --data @- \
     -o /dev/null -w '%{http_code}')"
 check "the stub refuses a mismatched Origin with 403" "403" "$refused"
+
+reset_stub
+no_origin_code="$(printf '{"username":"x","password":"y"}' |
+  curl -sS --max-time 5 -X POST "$base_url/api/auth/login" \
+    -H "Content-Type: application/json" --data @- \
+    -o "$work/no-origin.json" -w '%{http_code}')"
+check "the stub lets a login with no Origin pass same_site" "401" "$no_origin_code"
+check "the 401 body carries captcha_required" "false" \
+  "$(jq -r '.captcha_required' "$work/no-origin.json")"
+probe_no_origin="$(printf '{"ticket":"x"}' |
+  curl -sS --max-time 5 -X POST "$base_url/api/auth/login/totp" \
+    -H "Content-Type: application/json" --data @- \
+    -o "$work/probe-no-origin.json" -w '%{http_code}')"
+check "the stub lets the second-step probe pass same_site with no Origin" "422" "$probe_no_origin"
+check "the second-step probe answers the code detail" "Send either code or recovery_code" \
+  "$(jq -r '.detail' "$work/probe-no-origin.json")"
 
 if [ "$failures" -ne 0 ]; then
   printf 'bootstrap-auth test: %s assertion(s) failed\n' "$failures" >&2

@@ -25,6 +25,15 @@ Then read the processor's log lines:
 docker compose logs --since 15m flakeradar | grep -E 'worker|ERROR'
 ```
 
+A database session whose application name is not `flakeradar` can hold the
+processor lock. After 60 seconds, the log holds one warning with the message `a
+database session that is not FlakeRadar holds the Report processor lock`. The
+log holds one `the Report processor lock outage ended` message when the outage
+ends. Another FlakeRadar replica holding the lock is a working leader and does
+not log the warning. A 0.5 server sets no application name, so a 0.6 standby
+names a 0.5 leader in this warning. Stop every 0.5 server before you start 0.6.
+See [Upgrading to 0.6](../upgrading-to-0.6.md).
+
 ## Steps
 
 1. If the answer is `"database":false`, repair the database first. See
@@ -37,11 +46,11 @@ docker compose logs --since 15m flakeradar | grep -E 'worker|ERROR'
    docker compose restart flakeradar
    ```
 
-3. If reports stay pending, find the database session that holds the processor
-   lock:
+3. If reports stay pending, or the log names a session that is not FlakeRadar,
+   find the database session that holds the processor lock:
 
    ```bash
-   docker compose exec db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -c "SELECT a.pid, a.client_addr, a.backend_start, a.state FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = '\''advisory'\'' AND l.objid = 726300002 AND l.granted;"'
+   docker compose exec db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -c "SELECT a.pid, a.client_addr, a.backend_start, a.state FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = '\''advisory'\'' AND l.objid = 726300002 AND l.objsubid = 1 AND l.granted;"'
    ```
 
 4. Compare `backend_start`, which is in UTC, with the time of your restart. A

@@ -255,7 +255,7 @@ delete tool. Deleting data is an admin task.
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /api/health` | open | Liveness probe. |
-| `GET /api/health/ready` | open | Readiness. `200` with `{database, processor_leader, pending_reports, oldest_pending_age_seconds}` when `SELECT 1` succeeds. `503` with `{"database": false}` when the database is not available. A missing report processor leader shows in the body, not as `503`. |
+| `GET /api/health/ready` | open | Readiness. `200` with `{database, processor_leader, pending_reports, oldest_pending_age_seconds}` when `SELECT 1` succeeds. `503` with `{"database": false}` when the database is not available. `processor_leader` is `true` when any database session holds the report processor lock, including a session that is not FlakeRadar. A missing report processor leader shows in the body, not as `503`. |
 | `GET /metrics` | `read`, Scope all Repos | Prometheus gauges for the report queue, processor leadership, test and job tiers, and the last processed report. See [Monitoring](monitoring.md). |
 
 ## OAuth (MCP sign-in)

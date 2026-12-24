@@ -224,7 +224,7 @@ fn render(snapshot: &Snapshot) -> String {
             "flakeradar_oldest_pending_report_age_seconds {}",
             render_seconds(snapshot.facts.oldest)
         ),
-        "# HELP flakeradar_processor_leader 1 when a process holds the Report processor advisory lock."
+        "# HELP flakeradar_processor_leader 1 when any database session holds the Report processor advisory lock."
             .to_owned(),
         "# TYPE flakeradar_processor_leader gauge".to_owned(),
         format!(
@@ -342,6 +342,9 @@ mod tests {
         let body = render(&snapshot);
         assert!(body.contains("flakeradar_oldest_pending_report_age_seconds 0.0"));
         assert!(body.contains("flakeradar_processor_leader 0"));
+        assert!(body.contains(
+            "# HELP flakeradar_processor_leader 1 when any database session holds the Report processor advisory lock."
+        ));
         assert!(body.contains("flakeradar_reports{status=\"pending\"} 0"));
         assert!(body.contains("flakeradar_tests{tier=\"stable\"} 0"));
         // A zero would mean the epoch, so the sample is absent until a Report is

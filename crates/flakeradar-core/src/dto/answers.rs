@@ -89,7 +89,10 @@ pub struct ReportSummaryOut {
 pub struct ReadinessOut {
     /// Whether the database answers.
     pub database: bool,
-    /// Whether this process holds the processor lock.
+    /// Whether any database session holds the processor lock.
+    ///
+    /// `true` does not prove a FlakeRadar process holds it: another session can
+    /// take the advisory lock and leave Reports pending.
     pub processor_leader: bool,
     /// Reports waiting to be processed.
     pub pending_reports: i64,
