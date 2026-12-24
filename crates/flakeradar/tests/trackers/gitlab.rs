@@ -1988,3 +1988,183 @@ async fn check_connection_only_names_a_safe_username() {
         assert!(!detail.contains(TOKEN), "{detail}");
     }
 }
+
+#[tokio::test]
+async fn a_batch_list_error_maps_each_status_and_keeps_the_status() {
+    let cases = [
+        (401, Verdict::Unauthorized, None),
+        (403, Verdict::RepoDenied, None),
+        (429, Verdict::RateLimited, Some(30)),
+        (500, Verdict::Other, None),
+    ];
+    for (status, verdict, retry_after) in cases {
+        let server = MockServer::start().await;
+        let mut answer = ResponseTemplate::new(status).set_body_json(json!({
+            "message": format!("status {status}")
+        }));
+        if status == 429 {
+            answer = answer.insert_header("retry-after", "30");
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let issues = [
+            issue_ref("acme/app", "12", "#12", ""),
+            issue_ref("acme/app", "13", "#13", ""),
+        ];
+        let error = direct_tracker(&server.uri())
+            .read_states(&issues)
+            .await
+            .expect_err("a failed list is a Tracker error");
+        assert_eq!(error.verdict, verdict, "{status}");
+        assert_eq!(error.status, Some(status));
+        assert_eq!(
+            error.retry_after,
+            retry_after.map(std::time::Duration::from_secs),
+            "{status}"
+        );
+        assert!(!error.unstamped, "{status}");
+        assert!(
+            error
+                .detail
+                .starts_with(&format!("GitLab answered {status}:")),
+            "{status}: {}",
+            error.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_batch_missing_issue_whose_readability_probe_fails_stays_unstamped() {
+    let cases = [
+        (429, Verdict::RateLimited, Some(15)),
+        (500, Verdict::Other, None),
+    ];
+    for (status, verdict, retry_after) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let mut probe = ResponseTemplate::new(status).set_body_json(json!({
+            "message": format!("status {status}")
+        }));
+        if status == 429 {
+            probe = probe.insert_header("retry-after", "15");
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp"))
+            .respond_with(probe)
+            .mount(&server)
+            .await;
+        let issues = [
+            issue_ref("acme/app", "12", "#12", ""),
+            issue_ref("acme/app", "13", "#13", ""),
+        ];
+        let error = direct_tracker(&server.uri())
+            .read_states(&issues)
+            .await
+            .expect_err("a failed readability probe is a Tracker error");
+        assert_eq!(error.verdict, verdict, "{status}");
+        assert_eq!(error.status, Some(status));
+        assert_eq!(
+            error.retry_after,
+            retry_after.map(std::time::Duration::from_secs)
+        );
+        assert!(error.unstamped, "{status}");
+        assert!(
+            error
+                .detail
+                .starts_with(&format!("GitLab answered {status}:")),
+            "{status}: {}",
+            error.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_batch_query_pins_all_states_and_the_documented_page_size() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"issues_access_level": "enabled"})),
+        )
+        .mount(&server)
+        .await;
+    let issues: Vec<IssueRef> = (1..=100)
+        .map(|iid| issue_ref("acme/app", &iid.to_string(), &format!("#{iid}"), ""))
+        .collect();
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("the batch reads");
+    assert_eq!(outcomes.len(), 100);
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        IssueOutcome::NotFound {
+            destination_readable: true
+        }
+    )));
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 2, "one list call and one readability probe");
+    let query = requests[0].url.query().expect("a query string");
+    let parts: Vec<&str> = query.split('&').collect();
+    assert!(parts.contains(&"per_page=100"), "{query}");
+    assert!(parts.contains(&"state=all"), "{query}");
+    assert_eq!(
+        parts.iter().filter(|part| part.starts_with("iids")).count(),
+        100,
+        "one page carries all 100 iids"
+    );
+}
+
+#[tokio::test]
+async fn a_state_read_larger_than_the_batch_limit_splits_into_ordered_list_calls() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"issues_access_level": "enabled"})),
+        )
+        .mount(&server)
+        .await;
+    let issues: Vec<IssueRef> = (1..=102)
+        .map(|iid| issue_ref("acme/app", &iid.to_string(), &format!("#{iid}"), ""))
+        .collect();
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("both batches read");
+    assert_eq!(outcomes.len(), 102);
+    let requests = server.received_requests().await.expect("record");
+    let lists: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/api/v4/projects/acme%2Fapp/issues")
+        .collect();
+    assert_eq!(lists.len(), 2, "the limit splits the read into two calls");
+    for (request, expected) in lists.iter().zip([100_usize, 2]) {
+        let query = request.url.query().expect("a query string");
+        assert_eq!(
+            query
+                .split('&')
+                .filter(|part| part.starts_with("iids"))
+                .count(),
+            expected,
+            "{query}"
+        );
+    }
+}

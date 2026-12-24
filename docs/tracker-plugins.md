@@ -87,6 +87,9 @@ Only a `not_found` result re-arms a link. An error answer to `POST
 - `max_body_chars`: 1 to 65536. FlakeRadar shortens issue bodies and comments
   to this many Unicode code points.
 
+An issue-state sync pass sends the due links in calls of up to `max_state_batch`
+items.
+
 A request body longer than `max_body_chars` answers `413`. A request that breaks
 the schema or another limit answers `400` or `422`.
 
