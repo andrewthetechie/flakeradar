@@ -2326,3 +2326,115 @@ async fn a_broken_registry_during_a_slice_drain_requeues_and_files_later() {
     );
     LeaderTask::stop(&worker).await.expect("the task stops");
 }
+
+#[tokio::test]
+async fn a_stop_while_the_registry_loads_requeues_the_outcome_for_the_next_term() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let _linked = linked_test(&db, 12).await;
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    mount_open_issue(&server, 12).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 77})))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    // The start-up sync records the Tracker's success only after its last write,
+    // so that stamp proves no sync statement is still about to touch the table.
+    wait_until(
+        "the start-up sync records the Tracker's success",
+        || async {
+            let row = db
+                .connection()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT last_success_at IS NOT NULL AS done FROM trackers WHERE id = $1",
+                    [tracker.into()],
+                ))
+                .await
+                .expect("the Tracker reads")
+                .expect("the Tracker exists");
+            row.try_get::<bool>("", "done").expect("a flag")
+        },
+    )
+    .await;
+
+    // A second connection locks the trackers table, so the registry read that
+    // files the queued outcome has to wait until this transaction ends.
+    let blocker = db
+        .connection()
+        .begin()
+        .await
+        .expect("a blocking transaction");
+    blocker
+        .execute_unprepared("LOCK TABLE trackers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the trackers table locks");
+    LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
+    wait_until("the registry read waits on the lock", || async {
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*)::bigint AS waiting FROM pg_locks \
+                 WHERE NOT granted AND relation = 'trackers'::regclass"
+                    .to_owned(),
+            ))
+            .await
+            .expect("pg_locks reads")
+            .expect("one row");
+        let waiting: i64 = row.try_get("", "waiting").expect("a count");
+        waiting >= 1
+    })
+    .await;
+
+    // Poll the stop once: it cancels the run and then waits for the loop, which
+    // is still blocked on the lock. So the cancellation lands while the registry
+    // load is waiting, and the lock is released only after it has.
+    let mut stopping = LeaderTask::stop(&worker);
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first.is_pending(),
+        "the stop waits for the loop that is blocked on the locked registry read"
+    );
+    blocker.rollback().await.expect("the lock is released");
+    stopping.await.expect("the task stops");
+
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![("GET".to_owned(), "/repos/acme/app/issues/12".to_owned())],
+        "the stopped term sent no filing request"
+    );
+    assert_eq!(
+        queued(worker.queue()),
+        1,
+        "the outcome whose registry load crossed the stop stays queued"
+    );
+    assert_eq!(stored_number(&db, test).await, None);
+
+    // The same worker, re-elected: the outcome left at the stop files once.
+    LeaderTask::start(&worker).await;
+    until_finished(worker.queue(), 1).await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+    assert_eq!(stored_number(&db, test).await, Some(77));
+    assert_eq!(
+        requested_calls(&server)
+            .await
+            .iter()
+            .filter(|(method, _)| method == "POST")
+            .count(),
+        1,
+        "the outcome files exactly once"
+    );
+}
