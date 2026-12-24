@@ -4,10 +4,11 @@
 
 // Rust guideline compliant 2026-07-21
 
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::HeaderValue;
+use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::http::{HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use flakeradar_core::auth::Caller;
 use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::{
@@ -18,6 +19,8 @@ use tracing::{Level, Span};
 
 use crate::app::AppState;
 use crate::settings::Settings;
+use crate::telemetry::browser::INTAKE_PATH;
+use crate::telemetry::spans::{self, RequestTrace};
 
 /// The request header a CI system presents an API token in.
 ///
@@ -40,10 +43,15 @@ pub async fn require_authenticated(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if crate::open::is_open(&state, request.method(), path) || crate::mcp::owns_path(path) {
+    if crate::mcp::owns_path(path) {
         return next.run(request).await;
     }
+    let open = crate::open::is_open(&state, request.method(), path);
     let (mut parts, body) = request.into_parts();
+    let trace = parts.extensions.remove::<RequestTrace>();
+    if open {
+        return traced(trace, None, next.run(Request::from_parts(parts, body))).await;
+    }
     let peer = parts
         .extensions
         .get::<ConnectInfo<std::net::SocketAddr>>()
@@ -53,8 +61,79 @@ pub async fn require_authenticated(
             Ok(auth) => auth,
             Err(error) => return error.into_response(),
         };
+    let caller = auth.caller.clone();
     parts.extensions.insert(auth);
-    next.run(Request::from_parts(parts, body)).await
+    traced(
+        trace,
+        Some(&caller),
+        next.run(Request::from_parts(parts, body)),
+    )
+    .await
+}
+
+/// Runs `next` in the request's span, when the request has one.
+async fn traced<F: Future>(
+    trace: Option<RequestTrace>,
+    caller: Option<&Caller>,
+    next: F,
+) -> F::Output {
+    match trace {
+        Some(trace) => trace.run(caller, next).await,
+        None => next.await,
+    }
+}
+
+/// The paths that answer probes and scrapes, which hide real requests in a
+/// trace list.
+const UNTRACED_PATHS: [&str; 4] = ["/api/health", "/api/health/ready", "/metrics", INTAKE_PATH];
+
+/// Whether a request for `path`, which matched `route`, gets a span.
+///
+/// Health checks, the scrape, the dashboard's intake and the frontend's files
+/// get none.
+fn is_traced(state: &AppState, route: Option<&str>, path: &str) -> bool {
+    let path = path
+        .strip_suffix('/')
+        .filter(|trimmed| !trimmed.is_empty())
+        .unwrap_or(path);
+    if UNTRACED_PATHS.contains(&path) || path == "/docs/redoc.standalone.js" {
+        return false;
+    }
+    // What no route matched is a file of the frontend or an unknown path.
+    route.is_some()
+        || crate::app::is_api_path(path)
+        || !crate::open::is_open(state, &Method::GET, path)
+}
+
+/// Makes the request's span and records how it was answered.
+///
+/// The span is not entered here: [`require_authenticated`], or the MCP
+/// transport, enters it once the Caller is known, so it can still join the
+/// client's trace. It reads `traceparent` and never `baggage`.
+pub(crate) async fn trace_request(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    if !is_traced(&state, route, request.uri().path()) {
+        return next.run(request).await;
+    }
+    let span = spans::server(request.method(), route);
+    let traceparent = request
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    request
+        .extensions_mut()
+        .insert(RequestTrace::new(span.clone(), traceparent));
+    let response = next.run(request).await;
+    spans::finish_server(&span, response.status().as_u16());
+    response
 }
 
 /// The most untrusted peers one start logs a warning for.

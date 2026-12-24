@@ -51,11 +51,13 @@ use rmcp::model::{
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
+use tracing::{Instrument as _, Span};
 
 use crate::BoxFuture;
 use crate::args;
 use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
+use crate::telemetry::spans;
 use crate::trackers::http::Http;
 
 mod prompts;
@@ -285,6 +287,9 @@ impl ToolAnswer {
 /// The MCP server over one connection pool.
 #[derive(Debug, Clone)]
 pub struct McpServer {
+    /// The span of the request this server answers. The transport runs a tool
+    /// on a task of its own, where no span is current.
+    request: Span,
     /// The pool every tool's queries borrow from.
     pool: DatabaseConnection,
     /// The configuration the tools read: the Flake threshold and the history window.
@@ -312,6 +317,7 @@ impl McpServer {
         client_ip: Option<String>,
     ) -> Self {
         Self {
+            request: Span::current(),
             pool,
             settings,
             http,
@@ -420,6 +426,11 @@ impl McpServer {
             && write_action.is_none()
         {
             // The Repo of the one thing answered, else the one asked for.
+            // Only an answered row proves the access check passed; the Repo
+            // the client asked for may be one it cannot read.
+            if let Some(repo) = answer.repo() {
+                spans::name_repo(repo, None);
+            }
             let repo = answer.repo().map(str::to_owned).or(asked);
             flakeradar_db::audit::record_read(
                 self.pool(),
@@ -510,7 +521,14 @@ impl ServerHandler for McpServer {
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let name = request.name.to_string();
-        let outcome = self.call(&name, request.arguments).await;
+        // A name no tool has is the client's own text, so it is not recorded.
+        if tools::named(&name).is_some() {
+            self.request.record("mcp.tool.name", name.as_str());
+        }
+        let outcome = self
+            .call(&name, request.arguments)
+            .instrument(self.request.clone())
+            .await;
         Ok(match outcome {
             Ok(value) => CallToolResponse::Complete(success(value)),
             Err(ToolFailure::Tool(message) | ToolFailure::Missing(message)) => {

@@ -173,6 +173,17 @@ npm run dev            # http://localhost:5173
 [CONTRIBUTING.md](../CONTRIBUTING.md) has the test gate, the migration recipe
 and the crate layout.
 
+## Stop the server
+
+At a stop, FlakeRadar finishes the current requests for up to 25 seconds. It
+then stops the report processor. With the
+[OpenTelemetry export](telemetry.md) on, it then sends the queued records for
+up to 5 seconds. Give the process 40 seconds before you end it by force:
+
+- Docker Compose: `stop_grace_period: 40s`, which `docker-compose.yml` sets.
+- Kubernetes: `terminationGracePeriodSeconds: 40`.
+- systemd: `TimeoutStopSec=40`.
+
 ## More than one replica
 
 You can run more than one replica against one database. Only the process that

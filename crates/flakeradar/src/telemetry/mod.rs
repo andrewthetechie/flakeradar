@@ -20,6 +20,7 @@ pub mod browser;
 pub mod export;
 pub mod gauges;
 pub mod layers;
+mod logs;
 pub mod metrics;
 pub mod spans;
 
@@ -31,9 +32,14 @@ pub mod spans;
 // Process-wide state a test cannot install twice or observe from another thread.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let stdout = fmt::layer().with_filter(layers::stdout_filter(filter));
+    let stdout = fmt::layer().with_filter(layers::stdout_filter(env_filter()));
     let _ = Registry::default().with(stdout).try_init();
+}
+
+/// The filter `RUST_LOG` asks for, or `info`.
+#[must_use]
+pub fn env_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
 /// What request handlers reach of the running export.

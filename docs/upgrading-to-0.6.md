@@ -136,6 +136,16 @@ Rules apply to Federated Users only, and local Users keep their access. Only the
 provider's administrators may change a mapped group. See
 [Before you start](oidc/index.md#before-you-start).
 
+## OpenTelemetry export and the stop time
+
+0.6 can export traces and logs to an OpenTelemetry collector. The export is off
+until you set `OTEL_EXPORTER_OTLP_ENDPOINT`. If your environment already sets
+that variable for other services, FlakeRadar starts to export. Set
+`OTEL_SDK_DISABLED=true` to keep it off. See [OpenTelemetry](telemetry.md).
+
+Give the server 40 seconds to stop. See
+[Stop the server](deployment.md#stop-the-server).
+
 ## Roll back to 0.5.0
 
 A 0.5.0 server does not start against a database that 0.6 migrated:

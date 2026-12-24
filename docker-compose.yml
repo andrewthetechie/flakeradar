@@ -35,6 +35,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     env_file: .env
+    # The time to finish requests and to send queued telemetry.
+    stop_grace_period: 40s
     environment:
       # Built here, so it overrides any FLAKERADAR_DATABASE_URL in `.env`; set
       # POSTGRES_DB there to choose the database.
