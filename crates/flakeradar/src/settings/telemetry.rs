@@ -521,7 +521,7 @@ mod tests {
         }
         dashboard_needs_traces(&mut settings);
         assert!(settings.dashboard);
-        assert!(settings.warnings.is_empty());
+        assert!(settings.warnings.is_empty(), "{:?}", settings.warnings);
     }
 
     #[test]

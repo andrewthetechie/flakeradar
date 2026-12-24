@@ -241,7 +241,7 @@ mod tests {
             records: vec![serde_json::json!({"type": "error"})],
         };
         let records = check(batch, &known);
-        assert!(records.is_empty());
+        assert!(records.is_empty(), "{records:?}");
         let (spans, errors) = translate(records, SystemTime::now(), &SamplerSetting::AlwaysOn);
         assert!(spans.is_empty() && errors.is_empty());
     }
