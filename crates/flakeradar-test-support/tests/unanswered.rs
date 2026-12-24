@@ -54,3 +54,17 @@ async fn a_request_whose_body_never_fully_arrives_is_read_to_its_end() {
     endpoint.arrived().await;
     assert_eq!(endpoint.requests(), 1, "the request it read is counted");
 }
+
+#[tokio::test]
+async fn a_whole_request_is_counted_while_its_connection_stays_open() {
+    // A client that waits for an answer never closes first, so the reader stops
+    // at the announced length, not at the end of the connection.
+    let endpoint = Unanswered::start().await;
+    let address = endpoint.base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).expect("a connection to the endpoint");
+    stream
+        .write_all(b"POST /hook HTTP/1.1\r\ncontent-length: 5\r\n\r\nwhole")
+        .expect("the bytes reach the endpoint");
+    endpoint.arrived().await;
+    assert_eq!(endpoint.requests(), 1, "the request it read is counted");
+}

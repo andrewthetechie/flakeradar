@@ -373,3 +373,32 @@ fn a_timestamp_that_names_no_instant_is_refused_with_a_detail() {
         "Input should be a valid datetime or date, invalid date"
     );
 }
+
+#[test]
+fn an_epoch_past_the_seconds_range_is_read_as_milliseconds() {
+    // `Date.now()` gives milliseconds, and a numeric string is the same number.
+    let new_year = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .single()
+        .expect("a fixed instant");
+    for value in [json!(1_767_225_600_000_i64), json!("1767225600")] {
+        assert_eq!(
+            lax::timestamp(&value, at()).expect("the value is an instant"),
+            new_year,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_number_outside_the_years_a_datetime_holds_says_which_side_it_fell_on() {
+    for (value, expected) in [
+        (json!(253_402_300_800_000_i64), "after 9999"),
+        (json!(-70_000_000_000_000_i64), "before 0"),
+        (json!(-1e300), "before 0"),
+    ] {
+        let issue = lax::timestamp(&value, at()).expect_err("no datetime holds it");
+        assert_eq!(issue.r#type, "datetime_parsing", "{value}");
+        assert!(issue.msg.contains(expected), "{value}: {}", issue.msg);
+    }
+}

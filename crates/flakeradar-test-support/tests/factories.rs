@@ -82,6 +82,40 @@ async fn a_project_builder_stores_the_repo_project_and_root_it_was_given() {
 }
 
 #[tokio::test]
+async fn a_project_builder_sets_each_forge_of_its_repo_on_its_own() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let linked = make_project()
+        .repo("acme/linked")
+        .forge("github", "https://github.com")
+        .build(db.connection())
+        .await
+        .expect("a Project");
+    let uploaded = make_project()
+        .repo("acme/uploaded")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .build(db.connection())
+        .await
+        .expect("a Project");
+    for (project, forge, upload_forge) in [
+        (linked, Some("github"), None),
+        (uploaded, None, Some("gitlab")),
+    ] {
+        let repo = flakeradar_db::entities::repos::Entity::find_by_id(project.repo_id)
+            .one(db.connection())
+            .await
+            .expect("the Repo is readable")
+            .expect("the Repo exists");
+        assert_eq!(repo.forge_kind.as_deref(), forge, "{}", repo.name);
+        assert_eq!(
+            repo.upload_forge_kind.as_deref(),
+            upload_forge,
+            "{}",
+            repo.name
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_test_has_the_documented_defaults_and_a_fingerprint_from_its_identity() {
     let db = TestDb::new().await.expect("a migrated test database");
     let project = make_project()
