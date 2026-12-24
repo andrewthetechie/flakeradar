@@ -144,12 +144,34 @@ const STANDBY_WAIT: Duration = Duration::from_secs(5);
 pub const FOREIGN_LOCK_WARNING_AFTER: Duration = Duration::from_secs(60);
 
 /// What the worker has seen of a processor lock held by another session.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct LockWatch {
     /// The monotonic second this worker first saw the lock held by another session.
     held_since: Option<f64>,
     /// Whether the foreign-holder warning for this outage was logged.
     warned: bool,
+}
+
+/// What a holder lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockProbe {
+    /// The query failed.
+    Failed,
+    /// No session holds the lock, or a FlakeRadar replica holds it.
+    NotForeign,
+    /// A session whose application name is not FlakeRadar holds the lock.
+    Foreign(String),
+}
+
+/// What one lookup does to the lock watch and the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchAction {
+    /// Nothing changes and nothing is logged.
+    Nothing,
+    /// Log the one warning for this foreign outage.
+    Warn(String),
+    /// Log the one end of a warned outage.
+    Ended,
 }
 
 /// The longest wait between the retries of one Report.
@@ -497,8 +519,9 @@ impl ReportWorker {
     /// The first time the lock is seen taken, the wait starts. Once the threshold
     /// passes the holder is read from `pg_stat_activity`: another FlakeRadar
     /// replica is a working leader and resets the wait, while any other session
-    /// is named in one warning. A failed holder lookup resets the wait so a
-    /// database error neither warns falsely nor stops the standby loop.
+    /// is named in one warning. A failed holder lookup before the warning resets
+    /// the wait; after the warning it keeps the warning, so a lookup error never
+    /// repeats the warning or hides the end of the outage.
     async fn watch_held_lock(&self) {
         let now = self.monotonic.now();
         {
@@ -519,38 +542,30 @@ impl ReportWorker {
                 Some(_) => {}
             }
         }
-        let Ok(holder) = processor_lock_holder(&self.pool, WORKER_LOCK_KEY).await else {
-            *self
-                .lock_watch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = LockWatch::default();
-            return;
-        };
-        let Some(application_name) =
-            holder.filter(|name| name.as_str() != DATABASE_APPLICATION_NAME)
-        else {
-            self.end_lock_watch();
-            return;
-        };
-        let warn = {
+        let probe = classify_holder(processor_lock_holder(&self.pool, WORKER_LOCK_KEY).await);
+        let action = {
             let mut watch = self
                 .lock_watch
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if watch.warned {
-                false
-            } else {
-                watch.warned = true;
-                true
-            }
+            apply_lock_probe(&mut watch, probe)
         };
-        if warn {
-            tracing::warn!(
-                name: "worker.processor.foreign_lock",
-                application_name = ?application_name,
-                seconds = FOREIGN_LOCK_WARNING_AFTER.as_secs(),
-                "a database session that is not FlakeRadar holds the Report processor lock; Reports wait pending",
-            );
+        match action {
+            WatchAction::Nothing => {}
+            WatchAction::Warn(application_name) => {
+                tracing::warn!(
+                    name: "worker.processor.foreign_lock",
+                    application_name = ?application_name,
+                    seconds = FOREIGN_LOCK_WARNING_AFTER.as_secs(),
+                    "a database session that is not FlakeRadar holds the Report processor lock",
+                );
+            }
+            WatchAction::Ended => {
+                tracing::info!(
+                    name: "worker.processor.foreign_lock_ended",
+                    "the Report processor lock outage ended",
+                );
+            }
         }
     }
 
@@ -561,9 +576,7 @@ impl ReportWorker {
                 .lock_watch
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let warned = watch.warned;
-            *watch = LockWatch::default();
-            warned
+            reset_lock_watch(&mut watch)
         };
         if warned {
             tracing::info!(
@@ -615,5 +628,132 @@ impl ReportWorker {
         self.last_prune
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Classifies what the holder lookup answered.
+fn classify_holder(result: Result<Option<String>, DbError>) -> LockProbe {
+    match result {
+        Ok(Some(name)) if name != DATABASE_APPLICATION_NAME => LockProbe::Foreign(name),
+        Ok(_) => LockProbe::NotForeign,
+        Err(_) => LockProbe::Failed,
+    }
+}
+
+/// Applies one holder probe to the watch and says what to log.
+fn apply_lock_probe(watch: &mut LockWatch, probe: LockProbe) -> WatchAction {
+    match probe {
+        LockProbe::Failed => {
+            if !watch.warned {
+                *watch = LockWatch::default();
+            }
+            WatchAction::Nothing
+        }
+        LockProbe::NotForeign => {
+            if reset_lock_watch(watch) {
+                WatchAction::Ended
+            } else {
+                WatchAction::Nothing
+            }
+        }
+        LockProbe::Foreign(name) => {
+            if watch.warned {
+                WatchAction::Nothing
+            } else {
+                watch.warned = true;
+                WatchAction::Warn(name)
+            }
+        }
+    }
+}
+
+/// Clears the watch, answering whether it had warned about a foreign holder.
+fn reset_lock_watch(watch: &mut LockWatch) -> bool {
+    let warned = watch.warned;
+    *watch = LockWatch::default();
+    warned
+}
+
+#[cfg(test)]
+mod tests {
+    //! The lock watch's transitions need no database.
+
+    use flakeradar_db::DbError;
+
+    use super::{LockProbe, LockWatch, WatchAction, apply_lock_probe, classify_holder};
+
+    #[test]
+    fn a_foreign_holder_warns_once_and_a_free_or_flakeradar_lock_ends_the_watch() {
+        let mut watch = LockWatch::default();
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Warn("dba".to_owned())
+        );
+        assert!(watch.warned);
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Nothing
+        );
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::NotForeign),
+            WatchAction::Ended
+        );
+        assert_eq!(watch, LockWatch::default());
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::NotForeign),
+            WatchAction::Nothing
+        );
+    }
+
+    #[test]
+    fn a_failed_lookup_resets_only_before_the_warning() {
+        let mut watch = LockWatch {
+            held_since: Some(0.0),
+            warned: false,
+        };
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Failed),
+            WatchAction::Nothing
+        );
+        assert_eq!(watch, LockWatch::default());
+
+        watch.held_since = Some(61.0);
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Warn("dba".to_owned())
+        );
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Failed),
+            WatchAction::Nothing
+        );
+        assert!(watch.warned, "a failed lookup keeps the warning");
+        assert_eq!(watch.held_since, Some(61.0));
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Nothing
+        );
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::NotForeign),
+            WatchAction::Ended
+        );
+    }
+
+    #[test]
+    fn a_holder_answer_is_classified_for_every_shape() {
+        assert_eq!(classify_holder(Ok(None)), LockProbe::NotForeign);
+        assert_eq!(
+            classify_holder(Ok(Some("flakeradar".to_owned()))),
+            LockProbe::NotForeign
+        );
+        assert_eq!(
+            classify_holder(Ok(Some("dba-console".to_owned()))),
+            LockProbe::Foreign("dba-console".to_owned())
+        );
+        assert_eq!(
+            classify_holder(Err(DbError::Database(sea_orm::DbErr::Custom(
+                "the lookup failed".to_owned()
+            )))),
+            LockProbe::Failed
+        );
     }
 }

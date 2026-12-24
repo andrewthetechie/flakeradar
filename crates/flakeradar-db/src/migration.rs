@@ -144,8 +144,9 @@ impl MigrationTrait for SqlMigration {
 ///
 /// # Errors
 ///
-/// Returns [`DbError::ForeignDatabase`] when the database holds such tables, and
-/// [`DbError::Database`] when the server rejects the migration.
+/// Returns [`DbError::ForeignDatabase`] when the database holds such tables,
+/// [`DbError::NewerDatabase`] when it holds a migration this version does not
+/// know, and [`DbError::Database`] when the server rejects the migration.
 pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbError> {
     let transaction = db.begin().await?;
     transaction

@@ -929,6 +929,37 @@ async fn hold_processor_lock(db: &TestDb, application_name: &str) -> DatabaseCon
     session
 }
 
+/// Holds the processor key as a two-integer advisory lock, a different lock.
+async fn hold_two_integer_processor_lock(
+    db: &TestDb,
+    application_name: &str,
+) -> DatabaseConnection {
+    let session = flakeradar_db::connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder's session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [application_name.into()],
+        ))
+        .await
+        .expect("the session takes an application name")
+        .expect("set_config answers a row");
+    let key: i32 = WORKER_LOCK_KEY
+        .try_into()
+        .expect("the processor key fits an i32");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock(0, $1)",
+            [key.into()],
+        ))
+        .await
+        .expect("the holder takes the two-integer lock");
+    session
+}
+
 /// Releases the processor lock and closes the session that held it.
 async fn release_processor_lock(session: DatabaseConnection) {
     session
@@ -980,6 +1011,38 @@ async fn the_processor_lock_holder_query_reads_the_application_name() {
             .expect("the holder read runs"),
         None
     );
+}
+
+#[tokio::test]
+async fn a_two_integer_lock_on_the_processor_key_is_not_the_processor_lock() {
+    let db = TestDb::new().await.expect("a test database");
+    let two = hold_two_integer_processor_lock(&db, "two-int-holder").await;
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        None,
+        "a two-integer lock on the same key is not the processor lock"
+    );
+    assert!(
+        !flakeradar_db::queue_facts(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the queue read runs")
+            .leader,
+        "the readiness query ignores the two-integer lock too"
+    );
+    let real = hold_processor_lock(&db, "reporting-tool").await;
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        Some("reporting-tool".to_owned()),
+        "the one-key holder is the processor lock"
+    );
+    release_processor_lock(real).await;
+    two.close()
+        .await
+        .expect("the two-integer lock session closes");
 }
 
 #[tokio::test]

@@ -25,7 +25,8 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// The Report worker reads the application name of the session that holds the
 /// processor lock from `pg_stat_activity`, so it can tell another FlakeRadar
-/// replica from an unrelated session that also took the lock.
+/// replica from an unrelated session that also took the lock. The name overrides
+/// any `application_name` in the connection URL or in `PGAPPNAME`.
 pub const DATABASE_APPLICATION_NAME: &str = "flakeradar";
 
 /// Seconds a statement may run before PostgreSQL cancels it.

@@ -19,14 +19,16 @@ use crate::tier;
 // One roundtrip for the queue facts.
 //
 // A one-argument session advisory lock (the form the Report processor holds)
-// appears in pg_locks as classid = 0, objid = key, which is distinct from the
-// transaction-scoped migration lock on another key. The probe is scoped to the
+// appears in pg_locks as classid = 0, objid = key, objsubid = 1. A two-integer
+// advisory lock with the same classid and objid has objsubid = 2 and is a
+// different lock that does not block the processor. The probe is scoped to the
 // current database because pg_locks is a cluster-wide view: the same key in
 // another database of the cluster belongs to that environment's leader.
 const QUEUE_SQL: &str = "
     SELECT
       EXISTS(SELECT 1 FROM pg_locks
              WHERE locktype = 'advisory' AND classid = 0 AND objid::bigint = $1
+               AND objsubid = 1
                AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) AS leader,
       (SELECT count(*) FROM reports WHERE status = 'pending') AS pending,
       (SELECT coalesce(extract(epoch FROM (now() - min(created_at))), 0)::double precision
@@ -42,6 +44,7 @@ const LOCK_HOLDER_SQL: &str = "
       FROM pg_locks l
       JOIN pg_stat_activity a ON a.pid = l.pid
      WHERE l.locktype = 'advisory' AND l.classid = 0 AND l.objid::bigint = $1
+       AND l.objsubid = 1
        AND l.granted
        AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
      LIMIT 1
