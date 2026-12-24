@@ -738,12 +738,16 @@ async fn a_long_title_is_shortened_to_the_tracker_limit_for_every_kind() {
 
         assert_eq!(report.linked.len(), 1, "{kind:?}");
         let requests = stub.requests().await;
-        let (title, _, _) = stub.created_parts(&requests[0]);
+        let create = requests
+            .iter()
+            .find(|request| stub.request_kind(request) == RequestKind::Create)
+            .expect("a create request");
+        let (title, _, _) = stub.created_parts(create);
         let limit = match kind {
             Kind::GitHub => 256,
-            Kind::GitLab => 255,
+            Kind::GitLab | Kind::Forgejo => 255,
         };
-        assert!(title.chars().count() <= limit, "{kind:?}: {title}");
+        assert_eq!(title.chars().count(), limit, "{kind:?}: {title}");
     }
 }
 
@@ -976,7 +980,15 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         assert_eq!(link.state, "moved", "{kind:?}");
         let filed = file(&db, EntityKind::Test, &[test]).await;
         assert!(filed.linked.is_empty(), "{kind:?}");
-        assert_eq!(stub.requests().await.len(), 2, "{kind:?}: no new request");
+        let expected_requests = match kind {
+            Kind::GitLab => 1,
+            Kind::GitHub | Kind::Forgejo => 2,
+        };
+        assert_eq!(
+            stub.requests().await.len(),
+            expected_requests,
+            "{kind:?}: no new request"
+        );
     }
 }
 

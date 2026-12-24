@@ -29,6 +29,12 @@ pub use client::{API_PATH, Answer, Api, Success, TransportError};
 /// normally far shorter.
 const BODY_MAX_CHARS: usize = 65_536;
 
+/// The largest issue title Forgejo accepts, in characters.
+///
+/// Forgejo's `CreateIssueForm` binds the title with `MaxSize(255)`, so a longer
+/// title is refused.
+const TITLE_MAX_CHARS: usize = 255;
+
 /// The Forgejo Tracker adapter over the REST API v1.
 #[derive(Clone)]
 pub struct ForgejoTracker {
@@ -525,6 +531,7 @@ impl Tracker for ForgejoTracker {
 
     fn limits(&self) -> TrackerLimits {
         TrackerLimits {
+            title_max_chars: TITLE_MAX_CHARS,
             body_max_chars: BODY_MAX_CHARS,
             state_batch: 1,
         }

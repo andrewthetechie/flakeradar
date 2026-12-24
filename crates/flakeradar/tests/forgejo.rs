@@ -182,6 +182,7 @@ async fn a_real_forgejo_check_connection_uses_an_issue_scoped_token() {
     assert_eq!(
         tracker.limits(),
         TrackerLimits {
+            title_max_chars: 255,
             body_max_chars: 65_536,
             state_batch: 1,
         }
