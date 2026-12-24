@@ -582,6 +582,33 @@ async fn metrics_reports_a_failed_query_with_an_empty_body() {
 }
 
 #[tokio::test]
+async fn metrics_omits_only_the_totp_gauge_when_its_read_fails() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let caller = sign_in(&db, AccessLevel::Read, None);
+    db.connection()
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TABLE user_totp".to_owned(),
+        ))
+        .await
+        .expect("the 2FA table is dropped");
+    let reply = request_with_headers(
+        &app_for(&db),
+        axum::http::Method::GET,
+        "/metrics",
+        &[("x-api-key", &caller.token)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+    assert!(
+        !body.contains("flakeradar_totp_unreadable_secrets"),
+        "{body}"
+    );
+    assert!(body.contains("flakeradar_processor_leader 0"), "{body}");
+}
+
+#[tokio::test]
 async fn metrics_without_a_caller_is_401_and_a_closed_database_is_500() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = app_for(&db);

@@ -115,12 +115,14 @@ async fn every_gauge_arrives_over_otlp_with_the_value_of_metrics() {
     drop(task);
 
     let points = collector.metrics();
+    let mut trackers: Vec<_> = points
+        .iter()
+        .filter(|point| point.name == "flakeradar.tracker_failing")
+        .map(|point| point.attributes.get("tracker").map(String::as_str))
+        .collect();
+    trackers.sort_unstable();
     assert_eq!(
-        points
-            .iter()
-            .filter(|point| point.name == "flakeradar.tracker_failing")
-            .map(|point| point.attributes.get("tracker").map(String::as_str))
-            .collect::<Vec<_>>(),
+        trackers,
         [Some("Failing"), Some("Healthy")],
         "disabled Trackers are omitted and only enabled ones are labeled"
     );

@@ -100,12 +100,6 @@ impl Visit for Fields {
             .insert(field.name().to_owned(), Scalar::Text(value.to_string()));
     }
 
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        let _ = self
-            .0
-            .insert(field.name().to_owned(), Scalar::Text(value.to_string()));
-    }
-
     fn record_str(&mut self, field: &Field, value: &str) {
         let _ = self
             .0
@@ -178,7 +172,7 @@ impl Instruments {
 struct SpanState {
     start: Instant,
     fields: Fields,
-    active_attributes: Option<Vec<KeyValue>>,
+    active_attributes: Vec<KeyValue>,
 }
 
 /// The layer that records durations and requests in progress on its meter.
@@ -198,11 +192,13 @@ where
         }
         let mut fields = Fields::default();
         attrs.record(&mut fields);
-        let active_attributes = (metadata.name() == spans::HTTP_SERVER).then(|| {
+        let active_attributes = if metadata.name() == spans::HTTP_SERVER {
             let attributes = labels(names::ACTIVE_REQUESTS, &fields, &["http.request.method"]);
             self.instruments.active_requests.add(1, &attributes);
             attributes
-        });
+        } else {
+            Vec::new()
+        };
         let state = SpanState {
             start: Instant::now(),
             fields,
@@ -220,9 +216,8 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        let Some(span) = ctx.span(id) else {
-            return;
-        };
+        #[expect(clippy::expect_used, reason = "the registry holds every open span")]
+        let span = ctx.span(id).expect("an open span is in the registry");
         let mut extensions = span.extensions_mut();
         if let Some(state) = extensions.get_mut::<SpanState>() {
             state.fields.capture(values);
@@ -241,9 +236,8 @@ where
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-        let Some(span) = ctx.span(&id) else {
-            return;
-        };
+        #[expect(clippy::expect_used, reason = "the registry holds the span it closes")]
+        let span = ctx.span(&id).expect("a closing span is in the registry");
         let name = span.metadata().name();
         let Some(state) = span.extensions_mut().remove::<SpanState>() else {
             return;
@@ -264,9 +258,9 @@ where
                 self.instruments
                     .request_duration
                     .record(duration, &attributes);
-                if let Some(active) = state.active_attributes {
-                    self.instruments.active_requests.add(-1, &active);
-                }
+                self.instruments
+                    .active_requests
+                    .add(-1, &state.active_attributes);
             }
             spans::OUTBOUND => {
                 let attributes = labels(
@@ -378,12 +372,7 @@ impl DroppedQueue {
 ///
 /// The event is on [`TARGET`], so stdout does not print it and the layer counts it.
 pub fn dropped(queue: DroppedQueue) {
-    tracing::info!(
-        name: DROPPED_EVENT,
-        target: TARGET,
-        queue = queue.as_str(),
-        "a queue dropped work"
-    );
+    tracing::info!(name: DROPPED_EVENT, target: TARGET, queue = queue.as_str(), "a queue dropped work");
 }
 
 #[cfg(test)]
@@ -399,7 +388,9 @@ mod tests {
     use opentelemetry_sdk::error::OTelSdkResult;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
     use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
-    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+    use opentelemetry_sdk::metrics::{
+        Aggregation, Instrument, PeriodicReader, SdkMeterProvider, Stream, Temporality,
+    };
     use tracing_subscriber::Registry;
     use tracing_subscriber::layer::SubscriberExt as _;
     use url::Url;
@@ -556,10 +547,26 @@ mod tests {
     /// Runs `work` with the metrics layer and a capturing reader.
     fn with_layer(work: impl FnOnce(&Harness)) {
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let reader = PeriodicReader::builder(Capture(Arc::clone(&captured)))
+        let exporter = Capture(Arc::clone(&captured));
+        exporter.force_flush().expect("the stub exporter flushes");
+        let reader = PeriodicReader::builder(exporter)
             .with_interval(Duration::from_secs(3600))
             .build();
-        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader)
+            .with_view(|instrument: &Instrument| {
+                (instrument.name() == "test.exponential").then(|| {
+                    Stream::builder()
+                        .with_aggregation(Aggregation::Base2ExponentialHistogram {
+                            max_size: 4,
+                            max_scale: 2,
+                            record_min_max: false,
+                        })
+                        .build()
+                        .expect("the exponential view builds")
+                })
+            })
+            .build();
         let layer = super::layer(provider.meter("test"));
         let subscriber = Registry::default().with(layer);
         tracing::subscriber::with_default(subscriber, || {
@@ -736,6 +743,15 @@ mod tests {
             super::dropped(DroppedQueue::Webhook);
             tracing::info!(name: "other", target: "flakeradar::other", "ignored");
             tracing::info!(name: "other.event", target: TARGET, "ignored");
+            let extra = harness.provider.meter("extra");
+            extra.i64_gauge("test.i64_gauge").build().record(1, &[]);
+            extra.u64_gauge("test.u64_gauge").build().record(1, &[]);
+            extra.f64_gauge("test.f64_gauge").build().record(1.0, &[]);
+            extra.f64_counter("test.f64_counter").build().add(1.0, &[]);
+            extra
+                .f64_histogram("test.exponential")
+                .build()
+                .record(1.0, &[]);
             let points = harness.points();
             let dropped = named(&points, "flakeradar.queue.dropped");
             assert_eq!(dropped.len(), 2);

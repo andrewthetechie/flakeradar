@@ -403,6 +403,7 @@ mod tests {
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
     use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
     use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+    use sea_orm::ConnectionTrait as _;
 
     use super::{
         Cell, GAUGES, GaugeDef, GaugeTask, Reading, Sample, guard, install, observe, read_loop,
@@ -599,7 +600,9 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let captured = Arc::new(Mutex::new(Vec::new()));
-            let reader = PeriodicReader::builder(Capture(Arc::clone(&captured)))
+            let exporter = Capture(Arc::clone(&captured));
+            exporter.force_flush().expect("the stub exporter flushes");
+            let reader = PeriodicReader::builder(exporter)
                 .with_interval(Duration::from_secs(3600))
                 .build();
             let provider = SdkMeterProvider::builder().with_reader(reader).build();
@@ -692,6 +695,9 @@ mod tests {
         let meter = harness.provider.meter("test");
         let cell = reading(all_samples());
         install(&meter, &cell, Duration::from_secs(60));
+        let extra = harness.provider.meter("extra");
+        extra.i64_gauge("test.i64_gauge").build().record(1, &[]);
+        extra.f64_counter("test.f64_counter").build().add(1.0, &[]);
         let points = harness.export();
         assert_eq!(points.len(), 14, "{points:?}");
         let find = |name: &str, label: Option<(&str, &str)>| {
@@ -703,7 +709,7 @@ mod tests {
                             point.attributes.get(key).map(String::as_str) == Some(value)
                         })
                 })
-                .unwrap_or_else(|| panic!("{name} {label:?} in {points:?}"))
+                .expect("the gauge point")
         };
         let reports = find("flakeradar.reports", Some(("status", "pending")));
         assert_eq!(reports.unit, "{report}");
@@ -809,6 +815,25 @@ mod tests {
             .expect("the pool closes");
         refresh(&cell, db.connection(), &TotpKeys::default()).await;
         assert!(guard(&cell).is_none(), "a failed read leaves no old values");
+    }
+
+    #[tokio::test]
+    async fn a_failed_totp_read_omits_only_that_gauge() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        db.connection()
+            .execute_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "DROP TABLE user_totp".to_owned(),
+            ))
+            .await
+            .expect("the 2FA table is dropped");
+        let samples = super::read(db.connection(), &TotpKeys::default())
+            .await
+            .expect("the other gauges still read");
+        assert!(!samples.iter().any(|sample| sample.def == &GAUGES[7]));
+        assert!(samples.iter().any(|sample| sample.def == &GAUGES[0]));
     }
 
     #[tokio::test]
