@@ -387,10 +387,7 @@ fn record(cell: &Cell, failing: &mut bool, result: Result<Vec<Sample>, DbError>)
             samples,
         });
         if std::mem::take(failing) {
-            tracing::info!(
-                name: READ_RECOVERED_EVENT,
-                "the gauge read works again"
-            );
+            tracing::info!(name: READ_RECOVERED_EVENT, "the gauge read works again");
         }
     } else {
         *guard(cell) = None;
@@ -1005,6 +1002,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_the_value_stops_its_task() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        drop(GaugeTask {
+            handle: Some(task),
+            stop: None,
+        });
+        flakeradar_test_support::wait_until("the dropped GaugeTask aborts its task", || async {
+            abort.is_finished()
+        })
+        .await;
+        drop(GaugeTask::default());
+    }
+
+    #[tokio::test]
     async fn a_registered_task_is_stopped_and_a_default_task_stops_cleanly() {
         let mut empty = GaugeTask::default();
         empty.stop(Duration::from_millis(10)).await;
@@ -1024,20 +1036,5 @@ mod tests {
         assert!(task.is_running());
         task.stop(Duration::from_secs(1)).await;
         assert!(!task.is_running());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::GaugeTask;
-
-    #[tokio::test]
-    async fn dropping_the_value_stops_its_task() {
-        let task = tokio::spawn(std::future::pending::<()>());
-        drop(GaugeTask(Some(task.abort_handle())));
-        let ended = task.await.expect_err("the task was stopped");
-        assert!(ended.is_cancelled());
-        // One that holds no task has nothing to stop.
-        drop(GaugeTask::default());
     }
 }

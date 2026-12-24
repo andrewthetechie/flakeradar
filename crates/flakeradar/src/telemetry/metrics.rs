@@ -726,14 +726,8 @@ mod tests {
     #[test]
     fn a_database_outbound_and_report_span_record_their_durations() {
         with_layer(|harness| {
-            let span = tracing::info_span!(
-                target: TARGET,
-                "list tests",
-                db.operation.name = "list tests",
-                db.system.name = "postgresql",
-                repo = "acme/secret",
-                report.id = 7_i64,
-            );
+            #[rustfmt::skip]
+            let span = tracing::info_span!(target: TARGET, "list tests", db.operation.name = "list tests", db.system.name = "postgresql", repo = "acme/secret", report.id = 7_i64);
             span.in_scope(|| {});
             drop(span);
             let url = Url::parse("https://git.example.com/acme/secret?q=1").expect("a URL");
@@ -753,11 +747,8 @@ mod tests {
             no_wait.in_scope(|| {});
             drop(no_wait);
             drop(spans::background(BackgroundTask::Digest, &[]));
-            let foreign = tracing::info_span!(
-                target: "flakeradar::other",
-                "foreign",
-                db.operation.name = "ignored",
-            );
+            #[rustfmt::skip]
+            let foreign = tracing::info_span!(target: "flakeradar::other", "foreign", db.operation.name = "ignored");
             foreign.record("db.operation.name", "still ignored");
             drop(foreign);
 
@@ -819,12 +810,8 @@ mod tests {
                 "a later record on the same try adds no second sample"
             );
 
-            let late = tracing::info_span!(
-                target: TARGET,
-                spans::REPORT,
-                report.kind = "pipeline",
-                report.queue_wait_seconds = tracing::field::Empty,
-            );
+            #[rustfmt::skip]
+            let late = tracing::info_span!(target: TARGET, spans::REPORT, report.kind = "pipeline", report.queue_wait_seconds = tracing::field::Empty);
             late.record("report.queue_wait_seconds", 12.0_f64);
             late.record("report.queue_wait_seconds", 13.0_f64);
             let mid = harness.points();
