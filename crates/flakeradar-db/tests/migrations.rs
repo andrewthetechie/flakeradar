@@ -1048,7 +1048,7 @@ async fn migrations_run_without_the_pool_statement_timeout() {
     );
 }
 
-/// A 0.5.0 database at 0010 with rows runs 0011 through 0015 in one start.
+/// A 0.5.0 database at 0010 with rows runs 0011 through 0016 in one start.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
