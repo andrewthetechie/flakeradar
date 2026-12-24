@@ -22,8 +22,8 @@ use flakeradar::telemetry::browser::{self, Batch, Known, Record, Script};
 use flakeradar::telemetry::export::SHUTDOWN_LIMIT;
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    Collector, FixedClock, MemoryAssets, TestDb, TestTelemetry, flushed, post, request, sign_in,
-    telemetry,
+    Behavior, Collector, FixedClock, MemoryAssets, TestDb, TestTelemetry, flushed, post, request,
+    sign_in, telemetry,
 };
 use opentelemetry::KeyValue;
 use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
@@ -313,6 +313,16 @@ async fn the_intake_refuses_what_it_must_and_answers_204_when_off() {
     .await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 
+    // Every record fails a check: 204 and nothing goes to the sink.
+    let reply = post(
+        &unsunk_app,
+        "/api/telemetry/browser",
+        &headers(&caller.cookie, &caller.token),
+        json_body(&json!({"v":1,"records":[{"type":"unknown","age_ms":1}]})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+
     // Without a session.
     let reply = post(
         &off,
@@ -464,4 +474,90 @@ async fn the_auth_state_names_dashboard_telemetry_only_for_a_signed_in_user() {
     .await;
     assert_eq!(signed_in.json()["telemetry"], Value::Bool(true));
     test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}
+
+#[tokio::test]
+async fn a_broken_collector_makes_the_dashboard_sink_flush_fail_for_spans_and_logs() {
+    let collector = Collector::start();
+    collector.set(Behavior::Refuse);
+    let pairs = [
+        ("FLAKERADAR_OTEL_DASHBOARD", "true"),
+        ("OTEL_BSP_SCHEDULE_DELAY", "3600000"),
+        ("OTEL_BLRP_SCHEDULE_DELAY", "3600000"),
+    ];
+    let routes = vec!["/api/tests".to_owned()];
+    let scripts = |_: &str| true;
+    let known = Known {
+        routes: &routes,
+        scripts: &scripts,
+    };
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let flush = |test: &TestTelemetry| {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| test.telemetry().flush())
+                .join()
+                .expect("the flush does not panic")
+        })
+    };
+
+    // A dashboard span cannot reach the collector.
+    let spans_test = telemetry(&collector, &pairs);
+    let records = browser::check(
+        Batch {
+            v: 1,
+            records: vec![json!({
+                "type":"api","age_ms":1,"trace_id":"0123456789abcdef0123456789abcdef",
+                "span_id":"0123456789abcdef","method":"GET","route":"/api/tests",
+                "status":200,"duration_ms":1
+            })],
+        },
+        &known,
+    );
+    let sampler = spans_test
+        .settings()
+        .telemetry
+        .export
+        .as_ref()
+        .expect("an export")
+        .sampler;
+    let (spans, errors) = browser::translate(records, now, &sampler);
+    assert!(!spans.is_empty());
+    let sink = spans_test
+        .telemetry()
+        .browser_sink()
+        .expect("dashboard telemetry is on");
+    sink.send(spans, errors);
+    assert!(flush(&spans_test).is_err());
+    spans_test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+
+    // A dashboard error alone cannot reach the collector either.
+    let logs_test = telemetry(&collector, &pairs);
+    let records = browser::check(
+        Batch {
+            v: 1,
+            records: vec![json!({
+                "type":"error","age_ms":1,"error_type":"Error",
+                "script":"/assets/index-abc.js","line":1,"column":1
+            })],
+        },
+        &known,
+    );
+    let sampler = logs_test
+        .settings()
+        .telemetry
+        .export
+        .as_ref()
+        .expect("an export")
+        .sampler;
+    let (spans, errors) = browser::translate(records, now, &sampler);
+    assert!(spans.is_empty());
+    assert_eq!(errors.len(), 1);
+    let sink = logs_test
+        .telemetry()
+        .browser_sink()
+        .expect("dashboard telemetry is on");
+    sink.send(spans, errors);
+    assert!(flush(&logs_test).is_err());
+    logs_test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
 }
