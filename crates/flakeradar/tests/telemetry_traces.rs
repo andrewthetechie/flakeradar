@@ -50,6 +50,8 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TOKEN: &str = "secret-token-marker-123";
+const SYNC_TOKEN: &str = "m4rk-sync-token";
+const FILING_TOKEN: &str = "m4rk-filing-token";
 
 /// Keeps what the export layer hands to the wire.
 #[derive(Debug, Clone, Default)]
@@ -552,7 +554,6 @@ async fn a_digest_run_opens_one_background_trace() {
 async fn an_issue_sync_pass_opens_one_background_trace() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
-    const SYNC_TOKEN: &str = "m4rk-sync-token";
     make_tracker()
         .address(&server.uri())
         .credential(SYNC_TOKEN)
@@ -631,7 +632,6 @@ async fn an_issue_sync_pass_opens_one_background_trace() {
 async fn a_filing_trace_links_to_processing_and_hides_private_values() {
     let db = TestDb::new().await.expect("a test database");
     let server = MockServer::start().await;
-    const FILING_TOKEN: &str = "m4rk-filing-token";
     make_tracker()
         .address(&server.uri())
         .credential(FILING_TOKEN)
