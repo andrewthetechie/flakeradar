@@ -344,13 +344,13 @@ async fn link_plugin_with_client(
     .await?)
 }
 
-/// Records a credential refusal and maps one link failure.
+/// Records one Tracker failure unless the issue itself is missing.
 async fn tracker_link_error(
     call: &LinkCall<'_>,
     context: &LinkContext,
     error: crate::trackers::TrackerError,
 ) -> LinkServiceError {
-    if matches!(error.verdict, Verdict::Unauthorized | Verdict::RepoDenied) {
+    if !matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
         let now = call.reads.clock.now().with_timezone(&Utc);
         let _ = flakeradar_db::trackers::mark_tracker_error(
             call.db,
@@ -431,7 +431,19 @@ async fn link_with_client(
     }
     let found = match result {
         Ok(found) => found,
-        Err(error) => return Err(tracker_link_error(call, context, error).await),
+        Err(error) => {
+            if !matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
+                let now = call.reads.clock.now().with_timezone(&Utc);
+                let _ = flakeradar_db::trackers::mark_tracker_error(
+                    call.db,
+                    context.tracker.id,
+                    now,
+                    &error.detail,
+                )
+                .await;
+            }
+            return Err(tracker_failure(error));
+        }
     };
     if !destination.eq_ignore_ascii_case(&context.destination)
         && !destination.eq_ignore_ascii_case(&context.repo)

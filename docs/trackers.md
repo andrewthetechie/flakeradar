@@ -13,6 +13,8 @@ Open `/admin/trackers` as an admin User. The page lists each Tracker's enabled
 state, default state, labels, live Issue link count, and assigned Repo count.
 It also shows the credential state, last success, and last error.
 
+![The Trackers page with GitHub, GitLab and Forgejo Trackers](images/trackers.png)
+
 ### Add a Tracker
 
 1. Click `Create Tracker`.
@@ -84,6 +86,8 @@ entered is not failing.
 Open `/admin/repos` as an admin User. The page lists every Repo with its
 Tracker choice and Destination override. It shows the effective Tracker and
 Destination.
+
+![The Repos page with GitHub, GitLab and Forgejo assignments](images/repos.png)
 
 Each Repo uses the default Tracker, a named Tracker, or no Tracker. A Repo with
 no Tracker files no issues. A new Repo uses the default Tracker when one exists.

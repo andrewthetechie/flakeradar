@@ -155,15 +155,18 @@ fn destination_from_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-/// An absolute http(s) URL on the same origin as `web_base`.
-fn same_origin_url(raw: &str, web_base: &str) -> Option<String> {
+/// An absolute http(s) URL on the same origin as `web_base`, naming `number` in `destination`.
+fn same_origin_url(raw: &str, destination: &str, number: i32, web_base: &str) -> Option<String> {
     let url = job_url(raw);
     if url.is_empty() {
         return None;
     }
     let parsed = url::Url::parse(&url).ok()?;
     let base = url::Url::parse(web_base).ok()?;
-    (parsed.origin() == base.origin()).then_some(url)
+    if parsed.origin() != base.origin() {
+        return None;
+    }
+    (parse_url(&url, destination, web_base).ok() == Some(number)).then_some(url)
 }
 
 /// One issue answer mapped to the found issue, for `destination`.
@@ -171,12 +174,16 @@ fn found_issue(issue: &IssueRef, answer: &Answer, destination: &str, web_base: &
     let number = answer.issue_number();
     let key = number.map_or_else(|| issue.key.clone(), |number| number.to_string());
     let issue_id = number.map_or_else(|| issue.issue_id.clone(), |number| number.to_string());
-    let html_url = answer
-        .json_object()
-        .and_then(|object| object.get("html_url"))
-        .and_then(serde_json::Value::as_str)
-        .map(|raw| answer.scrubbed(raw))
-        .and_then(|raw| same_origin_url(&raw, web_base));
+    let html_url = number
+        .or_else(|| issue.issue_id.parse::<i32>().ok())
+        .and_then(|number| {
+            let raw = answer
+                .json_object()
+                .and_then(|object| object.get("html_url"))
+                .and_then(serde_json::Value::as_str)
+                .map(|raw| answer.scrubbed(raw))?;
+            same_origin_url(&raw, destination, number, web_base)
+        });
     let url = html_url.unwrap_or_else(|| issue.url.clone());
     let (state, close_reason) = match answer.issue_state().as_deref() {
         Some("closed") => match answer.state_reason().as_deref() {
@@ -368,6 +375,9 @@ impl Tracker for GithubTracker {
                 .create_issue(req.destination, req.title, req.body, req.label)
                 .await
                 .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(redirected_away(&answer));
+            }
             let verdict = answer.classify(Success::Created);
             if verdict != Verdict::Accepted {
                 return Err(failure(&answer, Success::Created));
@@ -387,7 +397,7 @@ impl Tracker for GithubTracker {
                 .and_then(|object| object.get("html_url"))
                 .and_then(serde_json::Value::as_str)
                 .map(|raw| answer.scrubbed(raw))
-                .and_then(|raw| same_origin_url(&raw, &self.web_base))
+                .and_then(|raw| same_origin_url(&raw, req.destination, number, &self.web_base))
                 .unwrap_or_else(|| {
                     format!(
                         "{}/{}/issues/{number}",
@@ -514,12 +524,7 @@ impl Tracker for GithubTracker {
                     return Err(redirected_away(&answer));
                 }
                 let verdict = answer.classify(Success::Fetched);
-                if answer.redirected()
-                    && matches!(
-                        verdict,
-                        Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound
-                    )
-                {
+                if answer.redirected() && verdict == Verdict::NotFound {
                     outcomes.push(IssueOutcome::Moved {
                         to: redirect_destination(&answer, issue),
                         readable: None,

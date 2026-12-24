@@ -7,16 +7,56 @@
     reason = "a fixture or assertion failure is the test failing loudly"
 )]
 
+use flakeradar::settings::Secret;
+use flakeradar::trackers::gitlab::{Api, GitLabTracker};
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::registry;
-use flakeradar::trackers::{CloseReason, CreateIssue, IssueOutcome, IssueRef};
-use flakeradar_core::tracker::TrackerKind;
+use flakeradar::trackers::{
+    CloseReason, CreateIssue, FoundIssue, IssueOutcome, IssueRef, Tracker, Verdict,
+};
+use flakeradar_core::tracker::{IssueState, TrackerKind};
+use flakeradar_db::trackers::TrackerRow;
 use flakeradar_test_support::{TEST_KEY, TestDb, make_tracker, settings};
 use serde_json::{Value as Json, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "glpat_secret_token_value";
+
+type WebUrlBuilder = fn(&str) -> Option<Json>;
+
+fn direct_tracker(address: &str) -> GitLabTracker {
+    let row = TrackerRow {
+        id: 7,
+        name: "GitLab".to_owned(),
+        kind: TrackerKind::GitLab,
+        address: address.to_owned(),
+        issue_label: "flakeradar".to_owned(),
+        declined_label: "wontfix".to_owned(),
+        default_destination: None,
+        enabled: true,
+        is_default: false,
+        last_success_at: None,
+        last_error_at: None,
+        last_error: None,
+    };
+    GitLabTracker::new(
+        row,
+        Secret::new(TOKEN),
+        Http::new().expect("the HTTP client builds"),
+    )
+    .expect("the GitLab Tracker builds")
+}
+
+fn issue_ref(destination: &str, issue_id: &str, key: &str, url: &str) -> IssueRef {
+    IssueRef {
+        tracker_id: 7,
+        destination: destination.to_owned(),
+        issue_id: issue_id.to_owned(),
+        key: key.to_owned(),
+        url: url.to_owned(),
+    }
+}
 
 fn keys() -> flakeradar::totp_key::TotpKeys {
     settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]).totp_keys
@@ -294,7 +334,7 @@ async fn a_429_carries_retry_after_and_remaining_and_scrubs_the_token() {
         })
         .await
         .expect_err("a 429 is refused");
-    assert_eq!(error.verdict, flakeradar::trackers::Verdict::RateLimited);
+    assert_eq!(error.verdict, Verdict::RateLimited);
     assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(60)));
     assert_eq!(error.remaining.as_deref(), Some("0"));
     assert!(error.detail.contains("429"), "{}", error.detail);
@@ -588,7 +628,7 @@ async fn find_issue_reads_by_key_or_work_item_url() {
         )
         .await
         .expect_err("outside destination refused");
-    assert_eq!(outside.verdict, flakeradar::trackers::Verdict::NotFound);
+    assert_eq!(outside.verdict, Verdict::NotFound);
     assert_eq!(
         server.received_requests().await.expect("record").len(),
         before
@@ -622,7 +662,7 @@ async fn a_cross_origin_redirect_on_a_read_is_a_tracker_error_not_a_move() {
         .read_states(std::slice::from_ref(&issue))
         .await
         .expect_err("a cross-origin redirect is a Tracker error");
-    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(error.verdict, Verdict::Other);
     assert_eq!(
         error.detail,
         "Redirected to another origin without the credential. Set the address to the final URL."
@@ -707,7 +747,7 @@ async fn a_cross_origin_redirect_on_create_is_a_tracker_error() {
         })
         .await
         .expect_err("a cross-origin redirect is refused");
-    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(error.verdict, Verdict::Other);
     assert_eq!(
         error.detail,
         "Redirected to another origin without the credential. Set the address to the final URL."
@@ -797,5 +837,1154 @@ async fn scope_and_expiry_error_shapes_name_their_description() {
             error.detail
         );
         assert!(!error.detail.contains(TOKEN), "{}", error.detail);
+    }
+}
+
+#[test]
+fn tracker_identity_debug_and_api_accessors_omit_the_token() {
+    let tracker = direct_tracker("https://gitlab.example.com/gitlab");
+    assert_eq!(tracker.name(), "GitLab");
+    assert_eq!(tracker.kind(), TrackerKind::GitLab);
+    assert_eq!(tracker.row().id, 7);
+    assert_eq!(tracker.row().name, "GitLab");
+    assert_eq!(
+        tracker.api().base_url(),
+        "https://gitlab.example.com/gitlab/api/v4"
+    );
+    let limits = tracker.limits();
+    assert_eq!(limits.title_max_chars, 255);
+    assert_eq!(limits.body_max_chars, 1_048_576);
+    assert_eq!(limits.state_batch, 100);
+    let debug = format!("{tracker:?}");
+    assert!(debug.contains("GitLabTracker"), "{debug}");
+    assert!(
+        debug.contains("https://gitlab.example.com/gitlab/api/v4"),
+        "{debug}"
+    );
+    assert!(!debug.contains(TOKEN), "{debug}");
+}
+
+#[test]
+fn api_builders_expose_the_base_and_contextualize_a_build_failure() {
+    let api =
+        Api::new(Secret::new(TOKEN), "https://gitlab.example.com/gitlab/").expect("the API builds");
+    assert_eq!(api.base_url(), "https://gitlab.example.com/gitlab/api/v4");
+    let debug = format!("{api:?}");
+    assert!(
+        debug.contains("https://gitlab.example.com/gitlab/api/v4"),
+        "{debug}"
+    );
+    assert!(!debug.contains(TOKEN), "{debug}");
+    assert_eq!(
+        Api::production(Secret::new(TOKEN))
+            .expect("production builds")
+            .base_url(),
+        "https://gitlab.com/api/v4"
+    );
+    let error = Api::with_client_build(Secret::new(TOKEN), "https://gitlab.example.com", || {
+        Err(anyhow::anyhow!("TLS backend failed"))
+    })
+    .expect_err("a failed build is an error");
+    assert_eq!(
+        format!("{error:#}"),
+        "building the GitLab HTTP client: TLS backend failed"
+    );
+    let built = Api::with_client_build(Secret::new(TOKEN), "https://gitlab.example.com", || {
+        Ok(reqwest::Client::new())
+    })
+    .expect("the injected client builds");
+    assert_eq!(built.base_url(), "https://gitlab.example.com/api/v4");
+}
+
+#[tokio::test]
+async fn an_invalid_gitlab_url_is_unreachable_without_exposing_the_token() {
+    let tracker = direct_tracker("not a URL");
+    let error = tracker
+        .check_connection()
+        .await
+        .expect_err("an invalid URL never reaches GitLab");
+    assert_eq!(error.verdict, Verdict::Unreachable);
+    assert_eq!(error.status, None);
+    assert_eq!(error.detail, "invalid GitLab URL: not a URL");
+    assert_eq!(error.retry_after, None);
+    assert_eq!(error.remaining, None);
+    assert!(!error.unstamped);
+    assert!(!error.detail.contains(TOKEN));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table asserts every failure verdict, status, retry and text shape"
+)]
+async fn a_failed_create_reports_the_verdict_status_retry_and_text() {
+    let cases = [
+        (
+            429,
+            vec![("retry-after", "60"), ("ratelimit-remaining", "0")],
+            format!(r#"{{"message":"slow down {TOKEN}"}}"#),
+            Verdict::RateLimited,
+            Some(60),
+            Some("0"),
+            vec!["429", "slow down ***"],
+        ),
+        (
+            401,
+            vec![],
+            r#"{"error":"invalid_token","error_description":"Token is expired."}"#.to_owned(),
+            Verdict::Unauthorized,
+            None,
+            None,
+            vec!["401", "Token is expired."],
+        ),
+        (
+            403,
+            vec![],
+            r#"{"error_description":"higher privileges needed"}"#.to_owned(),
+            Verdict::RepoDenied,
+            None,
+            None,
+            vec!["403", "higher privileges needed"],
+        ),
+        (
+            404,
+            vec![],
+            r#"{"error":"project not found"}"#.to_owned(),
+            Verdict::NotFound,
+            None,
+            None,
+            vec!["404", "project not found"],
+        ),
+        (
+            410,
+            vec![],
+            "{}".to_owned(),
+            Verdict::Gone,
+            None,
+            None,
+            vec!["410", "answer without a message"],
+        ),
+        (
+            500,
+            vec![],
+            format!("upstream exploded {TOKEN}"),
+            Verdict::Other,
+            None,
+            None,
+            vec!["500", "non-JSON answer"],
+        ),
+        (
+            503,
+            vec![("retry-after", "60"), ("ratelimit-remaining", "9")],
+            r#"{"message":42}"#.to_owned(),
+            Verdict::Other,
+            None,
+            None,
+            vec!["503", "42"],
+        ),
+        (
+            200,
+            vec![],
+            r#"{"message":"unexpected success"}"#.to_owned(),
+            Verdict::Other,
+            None,
+            None,
+            vec!["200", "unexpected success"],
+        ),
+        (
+            429,
+            vec![],
+            "{}".to_owned(),
+            Verdict::RateLimited,
+            None,
+            Some("unknown"),
+            vec!["429", "answer without a message"],
+        ),
+    ];
+    for (status, headers, body, verdict, retry, remaining, parts) in cases {
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(status).set_body_string(body.clone());
+        for (name, value) in headers {
+            response = response.insert_header(name, value);
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let error = direct_tracker(&server.uri())
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("the answer is refused");
+        assert_eq!(error.verdict, verdict, "{status} {body}");
+        assert_eq!(error.status, Some(status), "{status} {body}");
+        assert_eq!(
+            error.retry_after,
+            retry.map(std::time::Duration::from_secs),
+            "{status} {body}"
+        );
+        assert_eq!(error.remaining.as_deref(), remaining, "{status} {body}");
+        assert!(!error.unstamped, "{status} {body}");
+        assert!(!error.detail.contains(TOKEN), "{status} {body}");
+        assert!(
+            !error.detail.contains("upstream exploded"),
+            "{status} {body}"
+        );
+        for part in parts {
+            assert!(
+                error.detail.contains(part),
+                "{status} {body}: {} lacks {part}",
+                error.detail
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_201_create_without_a_usable_iid_is_an_error() {
+    let bodies = [
+        "[]".to_owned(),
+        "created".to_owned(),
+        r#"{"web_url":"https://gitlab.example/acme/app/-/issues/7"}"#.to_owned(),
+        r#"{"iid":0}"#.to_owned(),
+        r#"{"iid":-1}"#.to_owned(),
+        r#"{"iid":2147483648}"#.to_owned(),
+        r#"{"iid":"12"}"#.to_owned(),
+        r#"{"iid":null}"#.to_owned(),
+    ];
+    for body in bodies {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_string(body.clone()))
+            .mount(&server)
+            .await;
+        let error = direct_tracker(&server.uri())
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("no iid is refused");
+        assert_eq!(error.verdict, Verdict::Other, "{body}");
+        assert_eq!(error.status, Some(201), "{body}");
+        assert_eq!(
+            error.detail, "GitLab issue creation returned 201 with no issue iid",
+            "{body}"
+        );
+        assert_eq!(error.retry_after, None, "{body}");
+        assert_eq!(error.remaining, None, "{body}");
+        assert!(!error.unstamped, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn create_issue_trusts_only_a_web_url_for_its_own_project_and_iid() {
+    let cases: Vec<(&str, WebUrlBuilder, bool)> = vec![
+        (
+            "dash issues path",
+            |base| Some(json!(format!("{base}/acme/app/-/issues/7"))),
+            true,
+        ),
+        (
+            "issue path",
+            |base| Some(json!(format!("{base}/acme/app/issues/7"))),
+            true,
+        ),
+        (
+            "work item path",
+            |base| Some(json!(format!("{base}/acme/app/-/work_items/7"))),
+            true,
+        ),
+        ("missing url", |_| None, false),
+        ("blank url", |_| Some(json!("   ")), false),
+        ("non-string url", |_| Some(json!(7)), false),
+        (
+            "another host",
+            |_| Some(json!("https://elsewhere.example/acme/app/-/issues/7")),
+            false,
+        ),
+        (
+            "another scheme",
+            |base| {
+                Some(json!(
+                    base.replacen("http://", "https://", 1) + "/acme/app/-/issues/7"
+                ))
+            },
+            false,
+        ),
+        (
+            "another project",
+            |base| Some(json!(format!("{base}/other/app/-/issues/7"))),
+            false,
+        ),
+        (
+            "a project nested under the destination",
+            |base| Some(json!(format!("{base}/acme/app/other/-/issues/7"))),
+            false,
+        ),
+        (
+            "another issue number",
+            |base| Some(json!(format!("{base}/acme/app/-/issues/8"))),
+            false,
+        ),
+        (
+            "a query string",
+            |base| Some(json!(format!("{base}/acme/app/-/issues/7?x=1"))),
+            false,
+        ),
+        (
+            "a fragment",
+            |base| Some(json!(format!("{base}/acme/app/-/issues/7#note"))),
+            false,
+        ),
+        (
+            "another path kind",
+            |base| Some(json!(format!("{base}/acme/app/-/merge_requests/7"))),
+            false,
+        ),
+    ];
+    for (label, make_url, trusted) in cases {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let mut body = json!({
+            "iid": 7,
+            "state": "opened",
+            "references": {"short": "#7"},
+        });
+        if let Some(url) = make_url(&base) {
+            body["web_url"] = url;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(body))
+            .mount(&server)
+            .await;
+        let created = direct_tracker(&base)
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect("creates");
+        assert_eq!(created.issue_id, "7", "{label}");
+        let expected = if trusted {
+            make_url(&base)
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .expect("a trusted url")
+        } else {
+            format!("{base}/acme/app/-/issues/7")
+        };
+        assert_eq!(created.url, expected, "{label}");
+        assert_eq!(created.key, "#7", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn create_issue_displays_only_a_matching_short_reference() {
+    let cases = [
+        (Some(json!({"short": "#7"})), "#7"),
+        (Some(json!({"short": "7"})), "#7"),
+        (Some(json!({"short": "#8"})), "#7"),
+        (Some(json!({"short": 42})), "#7"),
+        (Some(json!({"short": "#007"})), "#007"),
+        (Some(json!({})), "#7"),
+        (Some(json!({"short": "#7-extra"})), "#7"),
+        (None, "#7"),
+    ];
+    for (references, expected_key) in cases {
+        let server = MockServer::start().await;
+        let mut body = json!({"iid": 7, "state": "opened"});
+        if let Some(references) = references {
+            body["references"] = references;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(body))
+            .mount(&server)
+            .await;
+        let created = direct_tracker(&server.uri())
+            .create_issue(CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect("creates");
+        assert_eq!(created.key, expected_key);
+        assert_eq!(created.issue_id, "7");
+    }
+}
+
+#[tokio::test]
+async fn comment_reports_a_bad_id_and_both_created_and_refused_answers() {
+    let server = MockServer::start().await;
+    let issue = issue_ref("acme/app", "not-a-number", "#12", "");
+    let error = direct_tracker(&server.uri())
+        .comment(&issue, "hello")
+        .await
+        .expect_err("a bad stored id is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, None);
+    assert_eq!(
+        error.detail,
+        "the stored issue id is not a GitLab issue iid"
+    );
+    assert!(server.received_requests().await.expect("record").is_empty());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12/notes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 1})))
+        .mount(&server)
+        .await;
+    let issue = issue_ref("acme/app", "12", "#12", "");
+    direct_tracker(&server.uri())
+        .comment(&issue, "hello")
+        .await
+        .expect("the note creates");
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(create_payload(&requests[0]), json!({"body": "hello"}));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12/notes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": "refused"})))
+        .mount(&server)
+        .await;
+    let error = direct_tracker(&server.uri())
+        .comment(&issue, "hello")
+        .await
+        .expect_err("a non-201 note is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, Some(200));
+    assert_eq!(error.detail, "GitLab answered 200: refused");
+}
+
+#[tokio::test]
+async fn close_reports_a_bad_id_and_both_fetched_and_refused_answers() {
+    let server = MockServer::start().await;
+    let issue = issue_ref("acme/app", "not-a-number", "#12", "");
+    let error = direct_tracker(&server.uri())
+        .close(&issue, CloseReason::Completed)
+        .await
+        .expect_err("a bad stored id is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, None);
+    assert_eq!(
+        error.detail,
+        "the stored issue id is not a GitLab issue iid"
+    );
+    assert!(server.received_requests().await.expect("record").is_empty());
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"iid": 12})))
+        .mount(&server)
+        .await;
+    let issue = issue_ref("acme/app", "12", "#12", "");
+    direct_tracker(&server.uri())
+        .close(&issue, CloseReason::Completed)
+        .await
+        .expect("closes");
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        create_payload(&requests[0]),
+        json!({"state_event": "close", "remove_labels": "wontfix"})
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "forbidden"})))
+        .mount(&server)
+        .await;
+    let error = direct_tracker(&server.uri())
+        .close(&issue, CloseReason::Completed)
+        .await
+        .expect_err("a 403 close is refused");
+    assert_eq!(error.verdict, Verdict::RepoDenied);
+    assert_eq!(error.status, Some(403));
+    assert_eq!(error.detail, "GitLab answered 403: forbidden");
+}
+
+#[tokio::test]
+async fn reopen_reports_a_bad_id_and_both_fetched_and_refused_answers() {
+    let server = MockServer::start().await;
+    let issue = issue_ref("acme/app", "not-a-number", "#12", "");
+    let error = direct_tracker(&server.uri())
+        .reopen(&issue)
+        .await
+        .expect_err("a bad stored id is refused");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    assert_eq!(error.status, None);
+    assert_eq!(
+        error.detail,
+        "the stored issue id is not a GitLab issue iid"
+    );
+    assert!(server.received_requests().await.expect("record").is_empty());
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"iid": 12})))
+        .mount(&server)
+        .await;
+    let issue = issue_ref("acme/app", "12", "#12", "");
+    direct_tracker(&server.uri())
+        .reopen(&issue)
+        .await
+        .expect("reopens");
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        create_payload(&requests[0]),
+        json!({"state_event": "reopen"})
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+        .mount(&server)
+        .await;
+    let error = direct_tracker(&server.uri())
+        .reopen(&issue)
+        .await
+        .expect_err("a 404 reopen is refused");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    assert_eq!(error.status, Some(404));
+    assert_eq!(error.detail, "GitLab answered 404: missing");
+}
+
+#[tokio::test]
+async fn find_issue_rejects_unusable_keys_and_urls_before_any_request() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let url_cases = [
+        String::new(),
+        "   ".to_owned(),
+        "not a url".to_owned(),
+        "ftp://elsewhere.example/acme/app/-/issues/12".to_owned(),
+        "https://other.example/acme/app/-/issues/12".to_owned(),
+        format!("{base}/acme/app/-/issues/12?x=1"),
+        format!("{base}/acme/app/-/issues/12#note"),
+        format!("{base}/other/app/-/issues/12"),
+        format!("{base}/acme/app/-/merge_requests/12"),
+        format!("{base}/acme/app/-/issues/12/notes"),
+        format!("{base}/acme/app/-/issues/abc"),
+        format!("{base}/acme/app/-/issues/0"),
+        format!("{base}/acme/app/-/issues/2147483648"),
+    ];
+    let tracker = direct_tracker(&base);
+    for key in ["abc", "0", "-1", "2147483648", "#2147483648", "", "12abc"] {
+        let error = tracker
+            .find_issue("acme/app", Some(key), None)
+            .await
+            .expect_err("an unusable key is refused");
+        assert_eq!(error.verdict, Verdict::NotFound, "{key}");
+        assert_eq!(error.detail, "the issue key is not a GitLab issue iid");
+        assert_eq!(error.status, None);
+        assert_eq!(error.retry_after, None);
+        assert_eq!(error.remaining, None);
+    }
+    for url in url_cases {
+        let error = tracker
+            .find_issue("acme/app", None, Some(&url))
+            .await
+            .expect_err("an unusable url is refused");
+        assert_eq!(error.verdict, Verdict::NotFound, "{url}");
+        assert_eq!(
+            error.detail,
+            "url must be an issue in acme/app: the issue must be on the Repo's Tracker"
+        );
+        assert_eq!(error.status, None);
+        assert_eq!(error.retry_after, None);
+        assert_eq!(error.remaining, None);
+    }
+    let error = tracker
+        .find_issue("acme/app", None, None)
+        .await
+        .expect_err("neither key nor url is refused");
+    assert_eq!(error.detail, "a key or a url is required");
+    let error = tracker
+        .find_issue(
+            "acme/app",
+            Some("#12"),
+            Some(&format!("{base}/acme/app/-/issues/13")),
+        )
+        .await
+        .expect_err("a disagreement is refused");
+    assert_eq!(error.detail, "the key and url name different GitLab issues");
+    assert_eq!(error.verdict, Verdict::NotFound);
+    assert_eq!(error.status, None);
+    assert!(server.received_requests().await.expect("record").is_empty());
+}
+
+#[tokio::test]
+async fn find_issue_accepts_keys_urls_and_agreeing_pairs() {
+    let base_forms = [
+        (Some("12"), None),
+        (Some("#12"), None),
+        (None, Some("/-/issues/12")),
+        (None, Some("/-/work_items/12")),
+        (Some("#12"), Some("/-/issues/12")),
+        (Some("12"), Some("/-/work_items/12")),
+    ];
+    for (key, url_suffix) in base_forms {
+        let server = MockServer::start().await;
+        let url = format!("{}/acme/app/-/issues/12", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(
+                12,
+                "closed",
+                &["WONTFIX"],
+                None,
+                &url,
+            )))
+            .mount(&server)
+            .await;
+        let url = url_suffix.map(|suffix| format!("{}/acme/app{suffix}", server.uri()));
+        let found = direct_tracker(&server.uri())
+            .find_issue("acme/app", key, url.as_deref())
+            .await
+            .expect("finds");
+        assert_eq!(found.issue_id, "12");
+        assert_eq!(found.key, "#12");
+        assert_eq!(found.url, format!("{}/acme/app/-/issues/12", server.uri()));
+        assert_eq!(found.destination, "acme/app");
+        assert_eq!(found.state, IssueState::Declined);
+        assert_eq!(found.close_reason, CloseReason::Declined);
+        let requests = server.received_requests().await.expect("record");
+        assert_eq!(requests.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn find_issue_on_a_self_managed_path_uses_that_web_base() {
+    let server = MockServer::start().await;
+    let base = format!("{}/gitlab", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/gitlab/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(
+            12,
+            "opened",
+            &[],
+            None,
+            &format!("{base}/acme/app/issues/12"),
+        )))
+        .mount(&server)
+        .await;
+    let tracker = direct_tracker(&base);
+    let url = format!("{base}/acme/app/-/issues/12");
+    let found = tracker
+        .find_issue("acme/app", None, Some(&url))
+        .await
+        .expect("finds");
+    assert_eq!(found.url, format!("{base}/acme/app/issues/12"));
+    assert_eq!(
+        server.received_requests().await.expect("record")[0]
+            .url
+            .path(),
+        "/gitlab/api/v4/projects/acme%2Fapp/issues/12"
+    );
+    let outside = tracker
+        .find_issue(
+            "acme/app",
+            None,
+            Some(&format!("{}/acme/app/-/issues/12", server.uri())),
+        )
+        .await
+        .expect_err("a URL without the self-managed path is refused");
+    assert_eq!(
+        outside.detail,
+        "url must be an issue in acme/app: the issue must be on the Repo's Tracker"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table asserts every malformed issue answer and redirect"
+)]
+async fn find_issue_refuses_unusable_answers_and_reports_errors() {
+    let other = MockServer::start().await;
+    let cases = [
+        (
+            200,
+            "[]".to_owned(),
+            Verdict::Other,
+            Some(200),
+            "GitLab issue answer has no JSON object",
+            None,
+        ),
+        (
+            200,
+            r#"{"state":"opened"}"#.to_owned(),
+            Verdict::Other,
+            Some(200),
+            "GitLab issue answer carries no usable iid",
+            None,
+        ),
+        (
+            200,
+            r#"{"iid":0,"state":"opened"}"#.to_owned(),
+            Verdict::Other,
+            Some(200),
+            "GitLab issue answer carries no usable iid",
+            None,
+        ),
+        (
+            200,
+            r#"{"iid":"12","state":"opened"}"#.to_owned(),
+            Verdict::Other,
+            Some(200),
+            "GitLab issue answer carries no usable iid",
+            None,
+        ),
+        (
+            200,
+            r#"{"iid":12,"state":"closed","moved_to_id":9}"#.to_owned(),
+            Verdict::Gone,
+            Some(200),
+            "the issue moved to another GitLab project",
+            None,
+        ),
+        (
+            404,
+            r#"{"message":"missing"}"#.to_owned(),
+            Verdict::NotFound,
+            Some(404),
+            "GitLab answered 404: missing",
+            None,
+        ),
+        (
+            429,
+            r#"{"message":"slow"}"#.to_owned(),
+            Verdict::RateLimited,
+            Some(429),
+            "GitLab answered 429: slow",
+            Some(30),
+        ),
+    ];
+    for (status, body, verdict, expected_status, detail, retry) in cases {
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(status).set_body_string(body.clone());
+        if retry.is_some() {
+            response = response.insert_header("retry-after", "30");
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let error = direct_tracker(&server.uri())
+            .find_issue("acme/app", Some("#12"), None)
+            .await
+            .expect_err("the answer is refused");
+        assert_eq!(error.verdict, verdict, "{body}");
+        assert_eq!(error.status, expected_status, "{body}");
+        assert_eq!(error.detail, detail, "{body}");
+        assert_eq!(
+            error.retry_after,
+            retry.map(std::time::Duration::from_secs),
+            "{body}"
+        );
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{}/other/app/issues/12", other.uri()).as_str(),
+        ))
+        .mount(&server)
+        .await;
+    let error = direct_tracker(&server.uri())
+        .find_issue("acme/app", Some("#12"), None)
+        .await
+        .expect_err("a cross-origin redirect is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, Some(302));
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+}
+
+#[tokio::test]
+async fn read_states_single_issue_keeps_links_for_unusable_answers() {
+    let server = MockServer::start().await;
+    let tracker = direct_tracker(&server.uri());
+    let original = issue_ref("acme/app", "12", "#12", "https://kept.example/issue/12");
+    let outcome = tracker
+        .read_states(std::slice::from_ref(&IssueRef {
+            issue_id: "not-a-number".to_owned(),
+            ..original.clone()
+        }))
+        .await
+        .expect("reads");
+    assert_eq!(outcome.len(), 1);
+    assert!(server.received_requests().await.expect("record").is_empty());
+    match outcome.first() {
+        Some(IssueOutcome::Unchanged(found)) => {
+            assert_eq!(found.issue_id, "not-a-number");
+            assert_eq!(found.key, "#12");
+            assert_eq!(found.url, original.url);
+        }
+        other => panic!("expected unchanged, got {other:?}"),
+    }
+
+    let bodies = [
+        ("not json", None),
+        ("[]", None),
+        (r#"{"state":"opened"}"#, None),
+        (
+            r##"{"iid":12,"state":"opened","references":{"short":"#12"}}"##,
+            Some(IssueOutcome::Open(FoundIssue {
+                issue_id: "12".to_owned(),
+                key: "#12".to_owned(),
+                url: original.url.clone(),
+                destination: "acme/app".to_owned(),
+                state: IssueState::Open,
+                close_reason: CloseReason::NoReason,
+            })),
+        ),
+        (
+            r##"{"iid":12,"state":"reopened","references":{"short":"#12"}}"##,
+            Some(IssueOutcome::Unchanged(FoundIssue {
+                issue_id: "12".to_owned(),
+                key: "#12".to_owned(),
+                url: original.url.clone(),
+                destination: "acme/app".to_owned(),
+                state: IssueState::Open,
+                close_reason: CloseReason::NoReason,
+            })),
+        ),
+        (
+            r#"{"iid":12,"state":"opened","web_url":"https://elsewhere.example/acme/app/-/issues/12"}"#,
+            Some(IssueOutcome::Open(FoundIssue {
+                issue_id: "12".to_owned(),
+                key: "#12".to_owned(),
+                url: original.url.clone(),
+                destination: "acme/app".to_owned(),
+                state: IssueState::Open,
+                close_reason: CloseReason::NoReason,
+            })),
+        ),
+    ];
+    for (body, expected) in bodies {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let outcomes = direct_tracker(&server.uri())
+            .read_states(std::slice::from_ref(&original))
+            .await
+            .expect("reads");
+        match expected {
+            Some(expected) => assert_eq!(outcomes.first(), Some(&expected), "{body}"),
+            None => match outcomes.first() {
+                Some(IssueOutcome::Unchanged(found)) => {
+                    assert_eq!(found.issue_id, "12", "{body}");
+                    assert_eq!(found.key, "#12", "{body}");
+                    assert_eq!(found.url, original.url, "{body}");
+                }
+                other => panic!("expected unchanged for {body}, got {other:?}"),
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_states_batch_maps_found_missing_and_malformed_entries() {
+    let server = MockServer::start().await;
+    let url = format!("{}/acme/app/-/issues/12", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            issue_json(12, "opened", &[], None, &url),
+            {"iid": "bad"},
+            {"iid": 0},
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"issues_access_level": "enabled"})),
+        )
+        .mount(&server)
+        .await;
+    let issues = [
+        issue_ref("acme/app", "12", "#12", &url),
+        issue_ref("acme/app", "13", "#13", &url),
+    ];
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("reads");
+    assert_eq!(outcomes.len(), 2);
+    assert!(matches!(
+        outcomes.first(),
+        Some(IssueOutcome::Open(found)) if found.issue_id == "12"
+    ));
+    assert!(matches!(
+        outcomes.get(1),
+        Some(IssueOutcome::NotFound {
+            destination_readable: true
+        })
+    ));
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url.path(), "/api/v4/projects/acme%2Fapp/issues");
+    assert_eq!(requests[1].url.path(), "/api/v4/projects/acme%2Fapp");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("reads");
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        IssueOutcome::NotFound {
+            destination_readable: true
+        }
+    )));
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            issue_json(12, "opened", &[], None, &url),
+            issue_json(13, "closed", &["wontfix"], None, &url),
+        ])))
+        .mount(&server)
+        .await;
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("reads");
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| !matches!(outcome, IssueOutcome::Unchanged(_)))
+    );
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        1,
+        "a complete batch makes no readability check"
+    );
+}
+
+#[tokio::test]
+async fn read_states_batch_reports_not_found_redirect_and_error_answers() {
+    let other = MockServer::start().await;
+    let issues = [
+        issue_ref("acme/app", "12", "#12", ""),
+        issue_ref("acme/app", "13", "#13", ""),
+    ];
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues_enabled": false})))
+        .mount(&server)
+        .await;
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("reads");
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        IssueOutcome::NotFound {
+            destination_readable: false
+        }
+    )));
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{}/acme/app/issues", other.uri()).as_str(),
+        ))
+        .mount(&server)
+        .await;
+    let error = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect_err("a cross-origin batch redirect is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, Some(302));
+    assert_eq!(
+        error.detail,
+        "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "broken"})))
+        .mount(&server)
+        .await;
+    let error = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect_err("a 500 list is refused");
+    assert_eq!(error.verdict, Verdict::Other);
+    assert_eq!(error.status, Some(500));
+    assert_eq!(error.detail, "GitLab answered 500: broken");
+}
+
+#[tokio::test]
+async fn a_missing_issue_checks_whether_the_project_still_reads_issues() {
+    let cases = [
+        (
+            200,
+            r#"{"issues_access_level":"enabled"}"#,
+            Some(true),
+            None,
+        ),
+        (200, r#"{"issues_enabled":true}"#, Some(true), None),
+        (200, "{}", Some(true), None),
+        (200, "[]", Some(true), None),
+        (
+            200,
+            r#"{"issues_access_level":"disabled"}"#,
+            Some(false),
+            None,
+        ),
+        (200, r#"{"issues_enabled":false}"#, Some(false), None),
+        (401, r#"{"message":"no"}"#, Some(false), None),
+        (403, r#"{"message":"denied"}"#, Some(false), None),
+        (404, r#"{"message":"missing"}"#, Some(false), None),
+        (500, "not json", None, Some((Verdict::Other, 500, None))),
+        (
+            429,
+            r#"{"message":"slow"}"#,
+            None,
+            Some((Verdict::RateLimited, 429, Some(15))),
+        ),
+    ];
+    for (status, body, readable, error_case) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+            .mount(&server)
+            .await;
+        let mut project = ResponseTemplate::new(status).set_body_string(body);
+        if status == 429 {
+            project = project.insert_header("retry-after", "15");
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/acme%2Fapp"))
+            .respond_with(project)
+            .mount(&server)
+            .await;
+        let issue = issue_ref("acme/app", "12", "#12", "");
+        let result = direct_tracker(&server.uri())
+            .read_states(std::slice::from_ref(&issue))
+            .await;
+        if let Some((verdict, expected_status, retry)) = error_case {
+            let error = result.expect_err("the project check fails");
+            assert_eq!(error.verdict, verdict, "{status} {body}");
+            assert_eq!(error.status, Some(expected_status), "{status} {body}");
+            assert_eq!(
+                error.retry_after,
+                retry.map(std::time::Duration::from_secs),
+                "{status} {body}"
+            );
+            assert!(error.unstamped, "{status} {body}");
+            assert!(
+                error
+                    .detail
+                    .starts_with(&format!("GitLab answered {expected_status}:")),
+                "{status} {body}: {}",
+                error.detail
+            );
+        } else {
+            let outcomes = result.expect("reads");
+            assert!(
+                matches!(
+                    outcomes.first(),
+                    Some(IssueOutcome::NotFound {
+                        destination_readable
+                    }) if *destination_readable == readable.unwrap_or(false)
+                ),
+                "{status} {body}: {outcomes:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_connection_only_names_a_safe_username() {
+    let long = "a".repeat(101);
+    let hundred = "a".repeat(100);
+    let cases = [
+        (json!({"username": "root"}), "Signed in as root".to_owned()),
+        (
+            json!({"username": hundred}),
+            format!("Signed in as {}", "a".repeat(100)),
+        ),
+        (json!({"username": long}), "Connected".to_owned()),
+        (json!({"username": ""}), "Connected".to_owned()),
+        (json!({"username": "bad\u{7}name"}), "Connected".to_owned()),
+        (json!({"username": 42}), "Connected".to_owned()),
+        (json!({"id": 1}), "Connected".to_owned()),
+        (json!([]), "Connected".to_owned()),
+        (
+            json!({"username": format!("user-{TOKEN}")}),
+            "Signed in as user-***".to_owned(),
+        ),
+    ];
+    for (body, expected) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let detail = direct_tracker(&server.uri())
+            .check_connection()
+            .await
+            .expect("the answer is accepted");
+        assert_eq!(detail, expected);
+        assert!(!detail.contains(TOKEN), "{detail}");
     }
 }

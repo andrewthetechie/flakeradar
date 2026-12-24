@@ -1,4 +1,4 @@
-//! The Issue link routes: link and unlink a GitHub issue on a Test or a Job.
+//! The Issue link routes: link and unlink an issue on a Test or a Job.
 //!
 //! The Issue link routes and their lifecycle: the response shapes, the rules
 //! that refuse a request, and the state the pair leaves behind.
@@ -11,9 +11,11 @@
 )]
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::http::{Method, StatusCode};
+use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::TrackerKind;
@@ -2451,4 +2453,389 @@ async fn a_credential_refusal_on_find_answers_503_and_records_the_tracker_error(
         .expect("a default Tracker");
     assert!(tracker.last_error.is_some(), "{tracker:?}");
     assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+}
+
+#[tokio::test]
+async fn a_cross_origin_link_check_answers_503_and_records_the_tracker_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "https://elsewhere.example/other/app/issues/12"),
+        )
+        .mount(&server)
+        .await;
+    credential_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "12"}),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    let tracker = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker");
+    assert!(
+        tracker
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Redirected to another origin")),
+        "{tracker:?}"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+}
+
+/// What one refused link request answers, and that it stored nothing.
+async fn assert_refused(app: &TestApp, db: &TestDb, test_id: i32, body: &Value, needle: &str) {
+    let reply = put(app, &format!("/api/tests/{test_id}/issue"), body).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{body}: {}",
+        reply.text()
+    );
+    assert!(reply.text().contains(needle), "{body}: {}", reply.text());
+    assert_eq!(
+        link_of(db, EntityKind::Test, test_id).await.number,
+        None,
+        "{body} stored a link"
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_key_or_url_is_refused_without_a_credential() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let app = test_app(&db);
+    let url = "https://github.com/acme/app/issues/12";
+    for (body, needle) in [
+        (json!({"key": "abc"}), "the issue key must name"),
+        (json!({"key": "#0"}), "the issue key must name"),
+        (json!({"key": "2147483648"}), "the issue key must name"),
+        (
+            json!({"key": "13", "url": url}),
+            "the key and url name different issues",
+        ),
+        (json!({"key": "12", "url": "/"}), "url must be"),
+        (json!({"url": ""}), "a key or a url is required"),
+        (
+            json!({"url": "https://github.com/acme/app/issues/new"}),
+            "a key or a url is required",
+        ),
+    ] {
+        assert_refused(&app, &db, test.id, &body, needle).await;
+    }
+}
+
+/// Makes `acme/app` file into `acme/triage` on the default Tracker.
+async fn triage_destination(db: &TestDb) {
+    trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: true,
+            tracker_id: None,
+            destination: Some("acme/triage".to_owned()),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo destination changes");
+}
+
+#[tokio::test]
+async fn a_url_in_the_repo_itself_is_stored_beside_another_destination() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    triage_destination(&db).await;
+    let url = "https://github.com/acme/app/issues/12";
+    let reply = put(
+        &test_app(&db),
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"url": url}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["url"], json!(url));
+}
+
+#[tokio::test]
+async fn a_credentialled_link_refuses_wrong_input_before_asking_the_tracker() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = wiremock::MockServer::start().await;
+    credential_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    for (body, needle) in [
+        (json!({"url": ""}), "a key or a url is required"),
+        (
+            json!({"url": format!("{}/acme/app/issues/new", server.uri())}),
+            "a key or a url is required",
+        ),
+    ] {
+        assert_refused(&app, &db, test.id, &body, needle).await;
+    }
+    assert!(
+        server.received_requests().await.expect("record").is_empty(),
+        "a refused request reaches no Tracker"
+    );
+}
+
+#[tokio::test]
+async fn a_number_outside_the_issue_range_is_refused_by_the_link_service() {
+    use flakeradar::trackers::http::Http;
+    use flakeradar::trackers::links::{LinkInput, LinkServiceError, link_issue};
+    use flakeradar_core::auth::{Caller, Scope};
+    use flakeradar_db::reads::ReadSettings;
+
+    // The MCP tool hands its number to the service unchecked.
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = wiremock::MockServer::start().await;
+    let http = Http::new().expect("the HTTP client builds");
+    let settings = settings(&[(
+        "FLAKERADAR_ENCRYPTION_KEY",
+        flakeradar_test_support::TEST_KEY,
+    )]);
+    let range = "number must be between 1 and 2147483647";
+    for credentialled in [false, true] {
+        if credentialled {
+            credential_tracker(&db, &server.uri()).await;
+        }
+        for (number, needle) in [
+            (Some(0), range),
+            (Some(-3), range),
+            (Some(2_147_483_648), "number"),
+            (None, "a key or a url is required"),
+        ] {
+            let error = link_issue(
+                db.connection(),
+                &settings,
+                &http,
+                &Scope::all(),
+                &Caller::cli(),
+                None,
+                EntityKind::Test,
+                i64::from(test.id),
+                LinkInput {
+                    number,
+                    ..LinkInput::default()
+                },
+                false,
+                &ReadSettings::default(),
+            )
+            .await
+            .expect_err("the input is refused");
+            assert!(
+                matches!(error, LinkServiceError::Link(_)),
+                "{number:?}: {error:?}"
+            );
+            assert!(error.to_string().contains(needle), "{number:?}: {error}");
+        }
+    }
+    assert!(
+        server.received_requests().await.expect("record").is_empty(),
+        "a refused request reaches no Tracker"
+    );
+}
+
+#[tokio::test]
+async fn a_credentialled_link_takes_the_legacy_number() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    let url = format!("{}/acme/app/issues/12", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"number": 12, "state": "open", "html_url": url})),
+        )
+        .mount(&server)
+        .await;
+    credential_tracker(&db, &server.uri()).await;
+    let reply = put(
+        &credential_app(&db),
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["url"], json!(url));
+}
+
+#[tokio::test]
+async fn an_issue_missing_from_the_destination_is_looked_up_in_the_repo() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // (found in the Repo, the request names a url, status, requests sent)
+    for (in_repo, by_url, status, requests) in [
+        (true, false, StatusCode::OK, 2),
+        (false, false, StatusCode::UNPROCESSABLE_ENTITY, 2),
+        (true, true, StatusCode::UNPROCESSABLE_ENTITY, 1),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let test = one_test(&db).await;
+        triage_destination(&db).await;
+        let server = MockServer::start().await;
+        let url = format!("{}/acme/app/issues/12", server.uri());
+        if in_repo {
+            Mock::given(method("GET"))
+                .and(path("/repos/acme/app/issues/12"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"number": 12, "state": "open", "html_url": url})),
+                )
+                .mount(&server)
+                .await;
+        }
+        credential_tracker(&db, &server.uri()).await;
+        let body = if by_url {
+            json!({"url": format!("{}/acme/triage/issues/12", server.uri())})
+        } else {
+            json!({"key": "12"})
+        };
+        let reply = put(
+            &credential_app(&db),
+            &format!("/api/tests/{}/issue", test.id),
+            &body,
+        )
+        .await;
+        assert_eq!(reply.status, status, "{body}: {}", reply.text());
+        assert_eq!(
+            server.received_requests().await.expect("record").len(),
+            requests,
+            "{body}"
+        );
+        if status == StatusCode::OK {
+            assert_eq!(reply.json()["issue"]["url"], json!(url));
+        } else {
+            assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+        }
+    }
+}
+
+/// An app over `db` whose connections read `shadow.trackers` for `trackers`.
+///
+/// The view picks by the statement's text, so one read sees another row than the
+/// reads before it, as when an admin changes the Tracker during the request.
+async fn shadowed_app(db: &TestDb, view: &str) -> TestApp {
+    for statement in ["CREATE SCHEMA shadow", view] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let pool = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let config = Arc::new(settings(&[(
+        "FLAKERADAR_ENCRYPTION_KEY",
+        flakeradar_test_support::TEST_KEY,
+    )]));
+    TestApp {
+        app: build_app(AppState::new(pool, config).expect("app state")),
+        token: sign_in(db, AccessLevel::Write, None).token,
+    }
+}
+
+#[tokio::test]
+async fn a_tracker_that_changes_under_the_link_request_stores_nothing() {
+    // The first view hides the row from the client load, the second disables it,
+    // the third fails the credential read.
+    for (view, status, needle) in [
+        (
+            "CREATE VIEW shadow.trackers AS SELECT * FROM public.trackers \
+             WHERE current_query() NOT LIKE '%FROM trackers WHERE id = $1'",
+            StatusCode::NOT_FOUND,
+            "Tracker not found",
+        ),
+        (
+            "CREATE VIEW shadow.trackers AS SELECT id, name, kind, address, issue_label, \
+             declined_label, default_destination, \
+             (enabled AND current_query() NOT LIKE '%FROM trackers WHERE id = $1') AS enabled, \
+             is_default, credential_key_id, credential_nonce, credential_ciphertext, \
+             last_success_at, last_error_at, last_error, created_at, updated_at \
+             FROM public.trackers",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the Repo's Tracker is disabled",
+        ),
+        (
+            "CREATE VIEW shadow.trackers AS SELECT * FROM public.trackers WHERE CASE \
+             WHEN current_query() LIKE 'SELECT credential_key_id%' \
+             THEN current_query()::integer > 0 ELSE true END",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+        ),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let test = one_test(&db).await;
+        credential_tracker(&db, "http://127.0.0.1:9").await;
+        let app = shadowed_app(&db, view).await;
+        let reply = put(
+            &app,
+            &format!("/api/tests/{}/issue", test.id),
+            &json!({"key": "12"}),
+        )
+        .await;
+        assert_eq!(reply.status, status, "{needle}: {}", reply.text());
+        assert!(reply.text().contains(needle), "{}", reply.text());
+        assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+    }
+}
+
+#[tokio::test]
+async fn a_tracker_without_a_usable_client_answers_why() {
+    for (change, status, needle) in [
+        (
+            "UPDATE trackers SET credential_ciphertext = decode('00', 'hex')",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cannot be decrypted",
+        ),
+        (
+            "UPDATE trackers SET kind = 'plugin', default_destination = 'QA'",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not supported yet",
+        ),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let test = one_test(&db).await;
+        credential_tracker(&db, "http://127.0.0.1:9").await;
+        db.connection()
+            .execute_unprepared(change)
+            .await
+            .expect("the Tracker changes");
+        let reply = put(
+            &credential_app(&db),
+            &format!("/api/tests/{}/issue", test.id),
+            &json!({"key": "12"}),
+        )
+        .await;
+        assert_eq!(reply.status, status, "{change}: {}", reply.text());
+        assert!(reply.text().contains(needle), "{}", reply.text());
+        assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+    }
 }

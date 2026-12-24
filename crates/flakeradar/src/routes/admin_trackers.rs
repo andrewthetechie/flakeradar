@@ -176,6 +176,23 @@ fn check_labels(
     }
 }
 
+fn check_update_labels(
+    body: &TrackerPatchIn,
+    stored: Option<&TrackerRow>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    check_labels(
+        body.kind.or_else(|| stored.map(|row| row.kind)),
+        body.issue_label
+            .as_deref()
+            .or_else(|| stored.map(|row| row.issue_label.as_str())),
+        body.declined_label
+            .as_deref()
+            .or_else(|| stored.map(|row| row.declined_label.as_str())),
+        issues,
+    );
+}
+
 fn check_kind(kind: TrackerKind, issues: &mut Vec<ValidationIssue>) {
     if !matches!(
         kind,
@@ -457,19 +474,12 @@ pub async fn update_tracker(
     if let Some(label) = &body.declined_label {
         check_text("declined_label", label, 1, LABEL_MAX, &mut issues);
     }
-    let existing_kind = if body.kind.is_none() {
-        trackers::tracker_row(state.pool(), id)
-            .await?
-            .map(|row| row.kind)
+    let stored = if body.kind.is_none() || body.kind == Some(TrackerKind::GitLab) {
+        trackers::tracker_row(state.pool(), id).await?
     } else {
         None
     };
-    check_labels(
-        body.kind.or(existing_kind),
-        body.issue_label.as_deref(),
-        body.declined_label.as_deref(),
-        &mut issues,
-    );
+    check_update_labels(&body, stored.as_ref(), &mut issues);
     if let Some(Some(destination)) = &body.default_destination {
         check_text(
             "default_destination",

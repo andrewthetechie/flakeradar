@@ -311,10 +311,9 @@ pub fn test_issue_body(
     ));
     let failing = newest_failure(recent);
     if let Some(link) = source_link(test, repo, root, failing.as_ref(), source_forge) {
-        body.bullet(format!(
-            "**Permalink (last failing commit):** {}",
-            safe_inline(&link)
-        ));
+        // `source_link` builds the URL from validated parts. It does not pass
+        // through `safe_inline`, whose reference break would split `host:port`.
+        body.bullet(format!("**Permalink (last failing commit):** <{link}>"));
     }
     body.filing_gate(
         test.flakiness_score,

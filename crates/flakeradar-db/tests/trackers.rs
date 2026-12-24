@@ -1171,3 +1171,85 @@ async fn a_default_plugin_tracker_uses_its_destination_and_refuses_without_one()
     assert_eq!(tracker.id, plugin.id);
     assert_eq!(destination, "QA");
 }
+
+#[tokio::test]
+async fn an_insert_the_database_drops_is_not_reported_as_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    for statement in [
+        "CREATE FUNCTION skip_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RETURN NULL; END; $$",
+        "CREATE TRIGGER skip_insert BEFORE INSERT ON trackers \
+         FOR EACH ROW EXECUTE FUNCTION skip_insert()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the trigger installs");
+    }
+    let error = insert_result(&db, &github("Docs", false, None)).await;
+    assert!(matches!(error, TrackerError::NotFound(_)), "{error}");
+}
+
+#[tokio::test]
+async fn an_assignment_whose_repo_vanishes_before_the_read_back_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project().repo("acme/app").create(&db).await;
+    for statement in [
+        "CREATE SCHEMA shadow",
+        "CREATE VIEW shadow.repos AS SELECT * FROM public.repos \
+         WHERE current_query() NOT LIKE '%LEFT JOIN trackers%'",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let shadow = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let error = trackers::assign_repo(
+        &shadow,
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: None,
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("the Repo is gone");
+    assert!(
+        matches!(&error, TrackerError::NotFound(detail) if detail == "Repo acme/app not found"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn source_forges_report_a_stored_forge_kind_this_version_does_not_know() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project().repo("acme/drift").create(&db).await;
+    for statement in [
+        "ALTER TABLE repos DROP CONSTRAINT ck_repos_forge_kind",
+        "UPDATE repos SET forge_kind = 'bitbucket', forge_address = 'bitbucket.example'",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the drifted Forge writes");
+    }
+    let error = trackers::source_forges_for_repos(db.connection(), &["acme/drift".to_owned()])
+        .await
+        .expect_err("the unknown kind is reported");
+    assert!(
+        matches!(
+            &error,
+            DbError::UnusableStoredValue { column, detail, .. }
+                if *column == "repos.forge_kind" && detail == "bitbucket"
+        ),
+        "{error}"
+    );
+}

@@ -13,8 +13,10 @@ use crate::support::unstopped;
 use flakeradar::settings::Secret;
 use flakeradar::totp_key::TotpKeys;
 use flakeradar::trackers::Api;
+use flakeradar::trackers::Tracker as _;
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::registry::{self, TrackerState};
+use flakeradar_core::tracker::TrackerKind;
 use flakeradar_test_support::{
     CapturedLog, TEST_KEY, TestDb, make_project, make_test_case, make_tracker, settings,
     system_clock,
@@ -72,6 +74,14 @@ async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() 
         .credential(TOKEN)
         .create(&db)
         .await;
+    let plugin_row = make_tracker()
+        .name("Plugin")
+        .kind("plugin")
+        .address("https://plugins.example")
+        .is_default(false)
+        .credential(TOKEN)
+        .create(&db)
+        .await;
     flakeradar_db::trackers::set_tracker_enabled(
         db.connection(),
         off_row.id,
@@ -95,7 +105,12 @@ async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() 
     assert_eq!(state(none_row.id), Some(TrackerState::NoCredential));
     assert_eq!(state(empty_row.id), Some(TrackerState::NoCredential));
     assert_eq!(state(off_row.id), Some(TrackerState::Disabled));
-    for id in [none_row.id, empty_row.id, off_row.id] {
+    assert_eq!(
+        state(plugin_row.id),
+        Some(TrackerState::UnsupportedKind),
+        "a Plugin Tracker has no adapter in this version"
+    );
+    for id in [none_row.id, empty_row.id, off_row.id, plugin_row.id] {
         assert!(
             loaded
                 .iter()
@@ -1064,6 +1079,800 @@ async fn a_destination_with_dot_parts_never_reaches_a_tracker_and_parts_are_enco
     assert_eq!(requests[0].url.path(), "/repos/acme/a%23b%3Fc%25d/issues");
     assert!(requests[0].url.query().is_none());
     assert!(requests[0].url.fragment().is_none());
+}
+
+fn github_tracker_at(address: &str, token: &str) -> flakeradar::trackers::GithubTracker {
+    let row = flakeradar_db::trackers::TrackerRow {
+        id: 1,
+        name: "GitHub".to_owned(),
+        kind: TrackerKind::GitHub,
+        address: address.trim_end_matches('/').to_owned(),
+        issue_label: "flakeradar".to_owned(),
+        declined_label: "wontfix".to_owned(),
+        default_destination: None,
+        enabled: true,
+        is_default: true,
+        last_success_at: None,
+        last_error_at: None,
+        last_error: None,
+    };
+    flakeradar::trackers::GithubTracker::new(
+        row,
+        Secret::new(token),
+        Http::new().expect("the HTTP client builds"),
+    )
+    .expect("the GitHub tracker builds")
+}
+
+#[test]
+fn github_api_production_base_and_configured_follow_the_token() {
+    let production = Api::production(Secret::new(TOKEN)).expect("the production API builds");
+    assert_eq!(production.base_url(), "https://api.github.com");
+    assert!(production.configured());
+    let anonymous = Api::new(Secret::new(""), "https://ghe.example/api/v3/").expect("builds");
+    assert_eq!(anonymous.base_url(), "https://ghe.example/api/v3");
+    assert!(!anonymous.configured());
+    assert!(!format!("{anonymous:?}").contains(TOKEN));
+}
+
+#[tokio::test]
+async fn github_tracker_exposes_its_row_api_kind_limits_and_malformed_address_error() {
+    let server = MockServer::start().await;
+    let tracker = github_tracker_at(&server.uri(), TOKEN);
+    assert_eq!(tracker.row().id, 1);
+    assert_eq!(tracker.row().name, "GitHub");
+    assert_eq!(tracker.api().base_url(), server.uri());
+    assert!(tracker.api().configured());
+    assert_eq!(tracker.name(), "GitHub");
+    assert_eq!(tracker.kind(), TrackerKind::GitHub);
+    assert_eq!(
+        tracker.limits(),
+        flakeradar::trackers::TrackerLimits {
+            title_max_chars: 256,
+            body_max_chars: 65_536,
+            state_batch: 1,
+        }
+    );
+
+    let bad = github_tracker_at("http://[::1", TOKEN);
+    let error = bad
+        .check_connection()
+        .await
+        .expect_err("a malformed base URL is an unreachable error");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Unreachable);
+    assert_eq!(error.status, None);
+    assert!(
+        error.detail.contains("invalid GitHub URL"),
+        "{}",
+        error.detail
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers every key and URL shape find_issue refuses or accepts"
+)]
+async fn github_find_issue_checks_keys_urls_and_agreement() {
+    let server = MockServer::start().await;
+    let good_url = format!("{}/octocat/Hello-World/issues/1347", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World/issues/1347"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 1347,
+            "state": "open",
+            "html_url": good_url
+        })))
+        .mount(&server)
+        .await;
+    let client = github_tracker_at(&server.uri(), TOKEN);
+    let found = client
+        .find_issue("octocat/Hello-World", Some("  #1347 "), None)
+        .await
+        .expect("whitespace and a hash are accepted in a key");
+    assert_eq!(found.issue_id, "1347");
+    assert_eq!(found.key, "1347");
+    assert_eq!(found.url, good_url);
+    let found = client
+        .find_issue("octocat/Hello-World", None, Some(&good_url))
+        .await
+        .expect("the URL finds the issue");
+    assert_eq!(found.issue_id, "1347");
+    let found = client
+        .find_issue("octocat/Hello-World", Some("1347"), Some(&good_url))
+        .await
+        .expect("agreeing key and URL are accepted");
+    assert_eq!(found.key, "1347");
+    let uppercase = format!("{}/OCTOCAT/HELLO-WORLD/issues/1347", server.uri());
+    let found = client
+        .find_issue("octocat/Hello-World", None, Some(&uppercase))
+        .await
+        .expect("the destination comparison ignores case");
+    assert_eq!(found.issue_id, "1347");
+
+    let before = server.received_requests().await.expect("record").len();
+    let mismatch = client
+        .find_issue(
+            "octocat/Hello-World",
+            Some("1347"),
+            Some(&format!("{}/octocat/Hello-World/issues/1348", server.uri())),
+        )
+        .await
+        .expect_err("disagreeing key and URL are refused");
+    assert_eq!(mismatch.verdict, flakeradar::trackers::Verdict::NotFound);
+    assert_eq!(
+        mismatch.detail,
+        "the key and url name different GitHub issues"
+    );
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        before,
+        "a mismatch sends no request"
+    );
+
+    for (key, url, expected) in [
+        (
+            Some("not-a-key"),
+            None,
+            "the issue key is not a GitHub issue number",
+        ),
+        (
+            Some("0"),
+            None,
+            "the issue key is not a GitHub issue number",
+        ),
+        (
+            Some("#-1"),
+            None,
+            "the issue key is not a GitHub issue number",
+        ),
+        (None, None, "a key or a url is required"),
+        (
+            None,
+            Some(String::new()),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some("javascript:alert(1)".to_owned()),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some("https://elsewhere.example/octocat/Hello-World/issues/1347".to_owned()),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!(
+                "{}/octocat/Hello-World/issues/1347?x=1",
+                server.uri()
+            )),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!(
+                "{}/octocat/Hello-World/issues/1347#frag",
+                server.uri()
+            )),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!("{}/octocat/Hello-World/issues/0", server.uri())),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!(
+                "{}/octocat/Hello-World/issues/2147483648",
+                server.uri()
+            )),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!("{}/octocat/Hello-World/pulls/1347", server.uri())),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!("{}/octocat/issues/1347", server.uri())),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!("{}/other/repo/issues/1347", server.uri())),
+            "url must be an issue in octocat/Hello-World",
+        ),
+        (
+            None,
+            Some(format!(
+                "{}/octocat/Hello-World/issues/not-a-number",
+                server.uri()
+            )),
+            "url must be an issue in octocat/Hello-World",
+        ),
+    ] {
+        let error = client
+            .find_issue("octocat/Hello-World", key, url.as_deref())
+            .await
+            .expect_err("the bad key or URL is refused");
+        assert_eq!(
+            error.verdict,
+            flakeradar::trackers::Verdict::NotFound,
+            "{key:?} {url:?}"
+        );
+        assert_eq!(error.status, None, "{key:?} {url:?}");
+        assert!(
+            error.detail.contains(expected),
+            "{key:?} {url:?}: {}",
+            error.detail
+        );
+    }
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        before,
+        "a refused key or URL sends no request"
+    );
+}
+
+#[tokio::test]
+async fn a_cross_origin_redirect_refuses_github_reads_finds_and_creates() {
+    let server = MockServer::start().await;
+    for route in ["/repos/acme/app/issues/12", "/repos/acme/app/issues"] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
+            )
+            .mount(&server)
+            .await;
+    }
+    let client = github_tracker_at(&server.uri(), TOKEN);
+    let reference = flakeradar::trackers::IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "12".to_owned(),
+        url: String::new(),
+    };
+    let expected =
+        "Redirected to another origin without the credential. Set the address to the final URL.";
+    let error = client
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect_err("a cross-origin read redirect is refused");
+    assert_eq!(error.detail, expected);
+    assert_eq!(error.status, Some(302));
+    let error = client
+        .find_issue("acme/app", Some("12"), None)
+        .await
+        .expect_err("a cross-origin find redirect is refused");
+    assert_eq!(error.detail, expected);
+
+    let writes = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
+        )
+        .mount(&writes)
+        .await;
+    let error = github_tracker_at(&writes.uri(), TOKEN)
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a cross-origin write redirect is refused");
+    assert_eq!(error.detail, expected);
+    assert_eq!(error.status, Some(302));
+    assert_eq!(
+        writes.received_requests().await.expect("record").len(),
+        1,
+        "a write redirect is never followed"
+    );
+
+    let same_origin = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "/repos/acme/app/issues/1")
+                .set_body_json(json!({"message": "moved"})),
+        )
+        .mount(&same_origin)
+        .await;
+    let error = github_tracker_at(&same_origin.uri(), TOKEN)
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/app",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect_err("a same-origin write redirect is a failure, not a create");
+    assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+    assert_eq!(error.status, Some(302));
+    assert!(
+        error.detail.contains("GitHub answered 302: moved"),
+        "{}",
+        error.detail
+    );
+    assert_eq!(
+        same_origin.received_requests().await.expect("record").len(),
+        1,
+        "the write is not followed to /issues/1"
+    );
+}
+
+#[tokio::test]
+async fn github_create_issue_checks_html_url_and_missing_numbers() {
+    for (html_url, accepted) in [
+        (Some("{server}/acme/app/issues/7/".to_owned()), true),
+        (Some("{server}/acme/other/issues/7/".to_owned()), false),
+        (Some("{server}/acme/app/issues/8/".to_owned()), false),
+        (Some("{server}/prefix/acme/app/issues/7/".to_owned()), false),
+        (
+            Some("https://elsewhere.example/acme/app/issues/7".to_owned()),
+            false,
+        ),
+        (Some("{server}/acme/app/issues/7/?x=1".to_owned()), false),
+        (Some("{server}/acme/app/issues/7/#frag".to_owned()), false),
+        (Some(String::new()), false),
+        (Some("javascript:alert(1)".to_owned()), false),
+        (Some("42".to_owned()), false),
+        (None, false),
+    ] {
+        let server = MockServer::start().await;
+        let rendered = html_url
+            .as_ref()
+            .map(|url| url.replace("{server}", &server.uri()));
+        let mut body = json!({"number": 7, "state": "open"});
+        if let Some(url) = &rendered {
+            body["html_url"] = if url == "42" { json!(42) } else { json!(url) };
+        }
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(body))
+            .mount(&server)
+            .await;
+        let created = github_tracker_at(&server.uri(), TOKEN)
+            .create_issue(flakeradar::trackers::CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect("the issue creates");
+        assert_eq!(created.issue_id, "7", "{html_url:?}");
+        assert_eq!(created.key, "7", "{html_url:?}");
+        let fallback = format!("{}/acme/app/issues/7", server.uri());
+        if accepted {
+            assert_eq!(
+                created.url,
+                rendered.expect("an accepted URL is present"),
+                "a matching html_url is kept"
+            );
+        } else {
+            assert_eq!(
+                created.url, fallback,
+                "hostile html_url {html_url:?} falls back to the web base"
+            );
+        }
+    }
+
+    for body in [
+        "{}".to_owned(),
+        "{\"number\":\"7\"}".to_owned(),
+        "{\"number\":0}".to_owned(),
+        "<html>bad</html>".to_owned(),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_string(body))
+            .mount(&server)
+            .await;
+        let error = github_tracker_at(&server.uri(), TOKEN)
+            .create_issue(flakeradar::trackers::CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("a 201 without an issue number is refused");
+        assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+        assert_eq!(error.status, Some(201));
+        assert_eq!(
+            error.detail,
+            "GitHub issue creation returned 201 with no issue number"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table covers read-state html_url validation, close reasons and unknown states"
+)]
+async fn github_read_states_checks_html_urls_and_states() {
+    const STORED: &str = "https://stored.example/acme/app/issues/12";
+    let reference = flakeradar::trackers::IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "12".to_owned(),
+        url: STORED.to_owned(),
+    };
+    for (html_url, kept) in [
+        (Some("{server}/acme/app/issues/12/".to_owned()), true),
+        (Some("{server}/acme/other/issues/12/".to_owned()), false),
+        (Some("{server}/acme/app/issues/13/".to_owned()), false),
+        (
+            Some("{server}/prefix/acme/app/issues/12/".to_owned()),
+            false,
+        ),
+        (
+            Some("https://elsewhere.example/acme/app/issues/12".to_owned()),
+            false,
+        ),
+        (Some("{server}/acme/app/issues/12/?x=1".to_owned()), false),
+        (Some("{server}/acme/app/issues/12/#frag".to_owned()), false),
+        (Some(String::new()), false),
+        (Some("javascript:alert(1)".to_owned()), false),
+        (None, false),
+    ] {
+        let server = MockServer::start().await;
+        let rendered = html_url
+            .as_ref()
+            .map(|url| url.replace("{server}", &server.uri()));
+        let mut body = json!({"number": 12, "state": "open"});
+        if let Some(url) = &rendered {
+            body["html_url"] = json!(url);
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/12"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let outcomes = github_tracker_at(&server.uri(), TOKEN)
+            .read_states(std::slice::from_ref(&reference))
+            .await
+            .expect("the issue reads");
+        let expected = if kept {
+            rendered.expect("a kept URL is present")
+        } else {
+            STORED.to_owned()
+        };
+        assert!(
+            matches!(
+                outcomes.first(),
+                Some(flakeradar::trackers::IssueOutcome::Open(found))
+                    if found.url == expected
+                        && found.state == flakeradar_core::tracker::IssueState::Open
+            ),
+            "{html_url:?}: {outcomes:?}"
+        );
+    }
+
+    let non_string = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 12,
+            "state": "open",
+            "html_url": 42
+        })))
+        .mount(&non_string)
+        .await;
+    let outcomes = github_tracker_at(&non_string.uri(), TOKEN)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("a typed-wrong html_url falls back to the stored URL");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(flakeradar::trackers::IssueOutcome::Open(found)) if found.url == STORED
+        ),
+        "{outcomes:?}"
+    );
+
+    for (body, expected) in [
+        (json!({"number": 12, "state": "open"}), "open"),
+        (json!({"number": 12, "state": "closed"}), "completed"),
+        (
+            json!({"number": 12, "state": "closed", "state_reason": "completed"}),
+            "completed",
+        ),
+        (
+            json!({"number": 12, "state": "closed", "state_reason": "not_planned"}),
+            "declined",
+        ),
+        (
+            json!({"number": 12, "state": "closed", "state_reason": "other"}),
+            "completed",
+        ),
+        (json!({"number": 12, "state": "draft"}), "unchanged"),
+        (json!({"number": 12}), "unchanged"),
+        (json!({"number": 12, "state": 42}), "unchanged"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/issues/12"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+        let outcomes = github_tracker_at(&server.uri(), TOKEN)
+            .read_states(std::slice::from_ref(&reference))
+            .await
+            .expect("the issue reads");
+        let matched = match (expected, outcomes.first()) {
+            ("open", Some(flakeradar::trackers::IssueOutcome::Open(found))) => {
+                found.state == flakeradar_core::tracker::IssueState::Open && found.url == STORED
+            }
+            (
+                "completed",
+                Some(flakeradar::trackers::IssueOutcome::Closed {
+                    issue,
+                    reason: flakeradar::trackers::CloseReason::Completed,
+                }),
+            ) => issue.state == flakeradar_core::tracker::IssueState::Open && issue.url == STORED,
+            (
+                "declined",
+                Some(flakeradar::trackers::IssueOutcome::Closed {
+                    issue,
+                    reason: flakeradar::trackers::CloseReason::Declined,
+                }),
+            ) => issue.state == flakeradar_core::tracker::IssueState::Declined,
+            ("unchanged", Some(flakeradar::trackers::IssueOutcome::Unchanged(found))) => {
+                found.url == STORED
+            }
+            _ => false,
+        };
+        assert!(matched, "{body}: {outcomes:?}");
+    }
+}
+
+async fn github_moved_to(final_path: &str, location: Option<&str>, want_to: &str) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", final_path))
+        .mount(&server)
+        .await;
+    let resolved = location.map(|value| value.replace("{base}", &server.uri()));
+    let mut response = ResponseTemplate::new(404).set_body_json(json!({"message": "missing"}));
+    if let Some(location) = &resolved {
+        response = response.insert_header("location", location.as_str());
+    }
+    Mock::given(method("GET"))
+        .and(path(final_path))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    let reference = flakeradar::trackers::IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "12".to_owned(),
+        url: String::new(),
+    };
+    let outcomes = github_tracker_at(&server.uri(), TOKEN)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("the redirected 404 is an outcome");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(flakeradar::trackers::IssueOutcome::Moved {
+                to,
+                readable: None
+            }) if to == want_to
+        ),
+        "{final_path} {location:?}: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn github_moved_destinations_come_from_location_or_final_url() {
+    github_moved_to("/health", Some("{base}/not-repos"), "acme/app").await;
+    github_moved_to(
+        "/health",
+        Some("{base}/repos/acme/new/issues/12"),
+        "acme/new",
+    )
+    .await;
+    github_moved_to("/health", Some("{base}/repos//new/issues/12"), "acme/app").await;
+    github_moved_to("/health", Some("{base}/repos/acme//issues/12"), "acme/app").await;
+    github_moved_to(
+        "/health",
+        Some("{base}/repos/acme/new/other?x=1"),
+        "acme/new",
+    )
+    .await;
+    github_moved_to("/repos/acme/new/issues/12", None, "acme/new").await;
+    github_moved_to(
+        "/repos/acme/new/issues/12",
+        Some("{base}/repos/acme/third/issues/12"),
+        "acme/third",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn http_client_exposes_the_shared_manual_redirect_client() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redirect"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/final"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/final"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("arrived"))
+        .mount(&server)
+        .await;
+    let http = Http::new().expect("the HTTP client builds");
+    let response = http
+        .client()
+        .get(format!("{}/redirect", server.uri()))
+        .send()
+        .await
+        .expect("the client answers");
+    assert_eq!(response.status().as_u16(), 302);
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the shared client never follows a redirect"
+    );
+    let user_agent = requests[0]
+        .headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .expect("the shared client has its user agent");
+    assert!(user_agent.starts_with("flakeradar/"), "{user_agent}");
+}
+
+#[tokio::test]
+async fn http_send_ends_at_the_shared_timeout() {
+    let endpoint = flakeradar_test_support::Unanswered::start().await;
+    let http = Http::new().expect("the HTTP client builds");
+    let url = format!("{}/never", endpoint.base);
+    let call = tokio::spawn(async move {
+        http.send(reqwest::Method::GET, &url, Some(TOKEN), &[], None)
+            .await
+    });
+    endpoint.arrived().await;
+    tokio::time::pause();
+    assert!(
+        !call.is_finished(),
+        "the held answer keeps the call open until the deadline"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(16)).await;
+    let error = call
+        .await
+        .expect("the call task joins")
+        .expect_err("the deadline ends the call");
+    assert!(
+        matches!(
+            &error,
+            flakeradar::trackers::http::HttpError::Transport(detail)
+                if detail.contains("timed out")
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn github_find_issue_surfaces_a_failed_issue_answer() {
+    for (status, body, verdict, message) in [
+        (
+            403,
+            r#"{"message":"denied"}"#.to_owned(),
+            flakeradar::trackers::Verdict::RepoDenied,
+            "GitHub answered 403: denied",
+        ),
+        (
+            500,
+            "<html>bad</html>".to_owned(),
+            flakeradar::trackers::Verdict::Other,
+            "GitHub answered 500: non-JSON answer",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/octocat/Hello-World/issues/77"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+        let error = github_tracker_at(&server.uri(), TOKEN)
+            .find_issue("octocat/Hello-World", Some("77"), None)
+            .await
+            .expect_err("a non-success find answer is an error");
+        assert_eq!(error.verdict, verdict, "{status}");
+        assert_eq!(error.status, Some(status), "{status}");
+        assert_eq!(error.detail, message, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn github_destination_with_an_empty_segment_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    let client = github_tracker_at(&server.uri(), TOKEN);
+    for destination in [
+        "",
+        "/acme/app",
+        "acme//app",
+        "acme/app/",
+        "../..",
+        "acme/./app",
+    ] {
+        let error = client
+            .create_issue(flakeradar::trackers::CreateIssue {
+                destination,
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("a malformed destination is refused");
+        assert!(
+            error.detail.contains("not a valid Repo path"),
+            "{destination:?}: {}",
+            error.detail
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("a record")
+            .is_empty(),
+        "no request carries the credential to a refused destination"
+    );
+}
+
+#[tokio::test]
+async fn github_read_states_without_a_number_keeps_the_stored_key() {
+    let server = MockServer::start().await;
+    let good = format!("{}/acme/app/issues/12/", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": "open",
+            "html_url": good
+        })))
+        .mount(&server)
+        .await;
+    let reference = flakeradar::trackers::IssueRef {
+        tracker_id: 1,
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "12".to_owned(),
+        url: "https://stored.example/acme/app/issues/12".to_owned(),
+    };
+    let outcomes = github_tracker_at(&server.uri(), TOKEN)
+        .read_states(std::slice::from_ref(&reference))
+        .await
+        .expect("an answer without a number keeps the stored id");
+    assert!(
+        matches!(
+            outcomes.first(),
+            Some(flakeradar::trackers::IssueOutcome::Open(found))
+                if found.issue_id == "12" && found.key == "12" && found.url == good
+        ),
+        "{outcomes:?}"
+    );
 }
 
 #[tokio::test]

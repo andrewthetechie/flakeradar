@@ -53,7 +53,6 @@ pub fn safe_line(line: &str) -> String {
 pub fn plain_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
-    let mut previous = None;
     while let Some(ch) = chars.next() {
         match ch {
             '\r' | '\n' | '\t' => out.push(' '),
@@ -62,22 +61,14 @@ pub fn plain_line(line: &str) -> String {
                 out.push('@');
                 out.push(BREAK);
             }
-            '#' | '!' => {
+            '#' | '!' | ':' => {
                 out.push(ch);
                 if chars.peek().is_some_and(char::is_ascii_digit) {
                     out.push(BREAK);
                 }
             }
-            ':' => {
-                out.push(ch);
-                let in_word = previous.is_some_and(char::is_alphanumeric);
-                if !in_word && chars.peek().is_some_and(char::is_ascii_digit) {
-                    out.push(BREAK);
-                }
-            }
             value => out.push(value),
         }
-        previous = Some(ch);
     }
     out
 }
@@ -113,9 +104,7 @@ pub fn safe_inline(text: &str) -> String {
             }
             _ => out.push(ch),
         }
-        let reference =
-            matches!(ch, '#' | '!') || (ch == ':' && !previous.is_some_and(char::is_alphanumeric));
-        if reference && next.is_some_and(|value| value.is_ascii_digit()) {
+        if matches!(ch, '#' | '!' | ':') && next.is_some_and(|value| value.is_ascii_digit()) {
             out.push(BREAK);
         }
     }
@@ -262,10 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn a_url_port_keeps_no_reference_break() {
+    fn a_url_port_in_text_keeps_its_characters_with_the_reference_break() {
         let url = "http://127.0.0.1:36201/acme/app/blob/abc/tests/test.py#L12";
-        assert_eq!(safe_inline(url), url);
-        assert_eq!(plain_line(url), url);
+        assert_eq!(safe_inline(url).replace('\u{200b}', ""), url);
+        assert!(safe_inline(url).contains(":\u{200b}36201"));
+        assert_eq!(plain_line(url).replace('\u{200b}', ""), url);
+        assert!(plain_line(url).contains(":\u{200b}36201"));
         assert_eq!(safe_inline("see :6"), "see :\u{200b}6");
         assert_eq!(plain_line("see :6"), "see :\u{200b}6");
     }

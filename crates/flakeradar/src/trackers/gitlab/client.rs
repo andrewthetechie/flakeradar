@@ -425,7 +425,9 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
-    use super::Answer;
+    use super::{Answer, Success};
+    use crate::settings::Secret;
+    use crate::trackers::policy::Verdict;
     use reqwest::header::{HeaderMap, HeaderValue};
     use std::time::Duration;
 
@@ -466,5 +468,63 @@ mod tests {
             Answer::new(429, HeaderMap::new(), "").retry_after_at(now),
             None
         );
+    }
+
+    #[test]
+    fn classify_maps_every_status_and_success_pair() {
+        for (status, success, expected) in [
+            (200, Success::Fetched, Verdict::Accepted),
+            (201, Success::Created, Verdict::Accepted),
+            (200, Success::Created, Verdict::Other),
+            (201, Success::Fetched, Verdict::Other),
+            (204, Success::Fetched, Verdict::Other),
+            (429, Success::Fetched, Verdict::RateLimited),
+            (429, Success::Created, Verdict::RateLimited),
+            (401, Success::Fetched, Verdict::Unauthorized),
+            (403, Success::Fetched, Verdict::RepoDenied),
+            (404, Success::Fetched, Verdict::NotFound),
+            (410, Success::Fetched, Verdict::Gone),
+            (500, Success::Fetched, Verdict::Other),
+            (301, Success::Fetched, Verdict::Other),
+        ] {
+            let answer = Answer::new(status, HeaderMap::new(), "");
+            assert_eq!(answer.classify(success), expected, "{status} {success:?}");
+        }
+    }
+
+    #[test]
+    fn answer_accessors_and_debug_report_redirect_state_without_the_token() {
+        let mut answer = Answer::new(302, HeaderMap::new(), "");
+        answer.token = Secret::new("secret-token");
+        answer.location = Some("https://elsewhere.example/final".to_owned());
+        answer.final_url = Some("https://gitlab.example/final".to_owned());
+        answer.cross_origin_redirect = true;
+        answer.redirected = true;
+        assert_eq!(answer.status(), 302);
+        assert_eq!(answer.location(), Some("https://elsewhere.example/final"));
+        assert_eq!(answer.final_url(), Some("https://gitlab.example/final"));
+        assert!(answer.cross_origin_redirect());
+        assert!(answer.redirected());
+        let debug = format!("{answer:?}");
+        assert!(debug.contains("302"), "{debug}");
+        assert!(debug.contains("cross_origin_redirect: true"), "{debug}");
+        assert!(debug.contains("redirected: true"), "{debug}");
+        assert!(!debug.contains("secret-token"), "{debug}");
+
+        let plain = Answer::new(200, HeaderMap::new(), "not json");
+        assert_eq!(plain.location(), None);
+        assert_eq!(plain.final_url(), None);
+        assert!(!plain.cross_origin_redirect());
+        assert!(!plain.redirected());
+        assert!(plain.json_object().is_none());
+        assert!(plain.json_array().is_none());
+
+        let array = Answer::new(200, HeaderMap::new(), "[1,2]");
+        assert!(array.json_object().is_none());
+        assert_eq!(array.json_array().map(<[serde_json::Value]>::len), Some(2));
+
+        let object = Answer::new(200, HeaderMap::new(), "{\"a\":1}");
+        assert!(object.json_object().is_some());
+        assert!(object.json_array().is_none());
     }
 }

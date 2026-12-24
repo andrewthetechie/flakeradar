@@ -4,17 +4,20 @@
 
 #![expect(
     clippy::expect_used,
+    clippy::panic,
     reason = "a test fails loudly when a query misbehaves"
 )]
 
 use std::collections::BTreeMap;
 
 use chrono::TimeDelta;
+use flakeradar_core::auth::Caller;
 use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::entities::repos;
 use flakeradar_db::issue_links::{
-    Check, IssueTarget, NewFiledLink, ReopenTarget, StoreFiled, link_of as active_link,
+    Check, IssueLinkError, IssueTarget, LinkError, LinkIssue, LinkedOut, NewFiledLink,
+    ReopenTarget, StoreFiled, link_context, link_issue, link_issue_found, link_of as active_link,
     record_check, reopenable, store_filed_link,
 };
 use flakeradar_db::reads::{ReadSettings, Scope, get_test};
@@ -972,5 +975,230 @@ async fn a_candidate_read_reports_a_resolution_database_error() {
     assert!(
         matches!(error, flakeradar_db::DbError::Database(_)),
         "{error}"
+    );
+}
+
+/// Links through the engine as the CLI, in `access`.
+async fn link_number(
+    db: &TestDb,
+    access: &flakeradar_core::auth::Scope,
+    test: i32,
+    number: i64,
+    url: Option<&str>,
+    replace: bool,
+) -> Result<LinkedOut, LinkError> {
+    link_issue(
+        db.connection(),
+        access,
+        &Caller::cli(),
+        None,
+        EntityKind::Test,
+        i64::from(test),
+        number,
+        url,
+        replace,
+        &ReadSettings::default(),
+    )
+    .await
+}
+
+/// The refusal a link answered.
+fn refusal(result: Result<LinkedOut, LinkError>) -> IssueLinkError {
+    match result.expect_err("the link is refused") {
+        LinkError::Refused(refused) => refused,
+        LinkError::Database(error) => panic!("a database failure: {error}"),
+    }
+}
+
+/// Runs each statement, failing the test on the first that does not.
+async fn run(db: &TestDb, statements: &[&str]) {
+    for statement in statements {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the statement runs");
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_link_refuses_a_url_that_is_not_its_issue_and_an_unseen_repo() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let all = flakeradar_core::auth::Scope::all();
+
+    for url in [
+        "https://github.com/acme/app/issues/13",
+        "https://github.com/other/app/issues/12",
+        "https://evil.example/acme/app/issues/12",
+        "https://github.com/acme/app/-/work_items/12",
+    ] {
+        let refused = refusal(link_number(&db, &all, test, 12, Some(url), false).await);
+        assert!(
+            matches!(&refused, IssueLinkError::NotLinkable(detail)
+                if detail.starts_with("url must be https://github.com/acme/app/issues/12")),
+            "{url}: {refused:?}"
+        );
+    }
+
+    let other = flakeradar_core::auth::Scope::from_parts(false, ["other/repo".to_owned()])
+        .expect("a Repo list");
+    let refused = refusal(link_number(&db, &other, test, 12, None, false).await);
+    assert!(
+        matches!(refused, IssueLinkError::NotFound(_)),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_gitlab_conflict_names_the_stored_key_once() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let all = flakeradar_core::auth::Scope::all();
+    run(
+        &db,
+        &["UPDATE trackers SET kind = 'gitlab', address = 'https://gitlab.com'"],
+    )
+    .await;
+    let url = "https://gitlab.com/acme/app/-/work_items/12";
+    link_number(&db, &all, test, 12, Some(url), false)
+        .await
+        .expect("a work item url names the issue");
+    let refused = refusal(link_number(&db, &all, test, 13, None, false).await);
+    assert!(
+        matches!(&refused, IssueLinkError::Conflict(detail)
+            if detail == "Test already links issue #12; pass replace=true to replace it"),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_found_issue_that_is_incomplete_or_elsewhere_is_not_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    let whole = LinkIssue {
+        destination: "acme/app".to_owned(),
+        issue_id: "12".to_owned(),
+        key: "12".to_owned(),
+        url: "https://github.com/acme/app/issues/12".to_owned(),
+    };
+    let broken: [fn(&mut LinkIssue); 5] = [
+        |link| link.destination = " ".to_owned(),
+        |link| link.destination = "other/repo".to_owned(),
+        |link| link.issue_id = " ".to_owned(),
+        |link| link.key = String::new(),
+        |link| link.url = String::new(),
+    ];
+    for spoil in broken {
+        let mut link = whole.clone();
+        spoil(&mut link);
+        let result = link_issue_found(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &Caller::cli(),
+            None,
+            EntityKind::Test,
+            i64::from(test),
+            link.clone(),
+            false,
+            &ReadSettings::default(),
+        )
+        .await;
+        let refused = refusal(result);
+        assert!(
+            matches!(&refused, IssueLinkError::NotLinkable(detail)
+                if detail.starts_with("the issue must be in the Repo itself")),
+            "{link:?}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        active_link(
+            db.connection(),
+            IssueTarget {
+                entity: EntityKind::Test,
+                entity_id: test
+            }
+        )
+        .await
+        .expect("the read answers"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_numeric_link_reports_why_the_repo_cannot_take_it() {
+    let all = flakeradar_core::auth::Scope::all();
+    for (change, expected) in [
+        (
+            "UPDATE trackers SET enabled = false",
+            "the Repo's Tracker is disabled",
+        ),
+        (
+            "UPDATE repos SET use_default_tracker = false, tracker_id = NULL",
+            "the Repo uses no Tracker",
+        ),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let test = stored_test(&db).await;
+        run(&db, &[change]).await;
+        let refused = refusal(link_number(&db, &all, test, 12, None, false).await);
+        assert_eq!(refused.detail(), expected);
+    }
+
+    // A stored value nothing can read is a failure, not a refusal.
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    run(
+        &db,
+        &[
+            "ALTER TABLE trackers DROP CONSTRAINT ck_trackers_kind",
+            "UPDATE trackers SET kind = 'jira'",
+        ],
+    )
+    .await;
+    let written = link_number(&db, &all, test, 12, None, false).await;
+    let read = link_context(
+        db.connection(),
+        &all,
+        EntityKind::Test,
+        i64::from(test),
+        FIXTURE_INSTANT,
+    )
+    .await;
+    for error in [written.err(), read.err()] {
+        assert!(matches!(error, Some(LinkError::Database(_))), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_repo_that_vanishes_during_the_link_context_read_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = stored_test(&db).await;
+    run(
+        &db,
+        &[
+            "CREATE SCHEMA shadow",
+            "CREATE VIEW shadow.repos AS SELECT * FROM public.repos \
+             WHERE current_query() NOT LIKE '%LEFT JOIN trackers%'",
+        ],
+    )
+    .await;
+    let shadow = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let error = link_context(
+        &shadow,
+        &flakeradar_core::auth::Scope::all(),
+        EntityKind::Test,
+        i64::from(test),
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("the Repo is gone");
+    assert!(
+        matches!(&error, LinkError::Refused(IssueLinkError::NotFound(_))),
+        "{error:?}"
     );
 }

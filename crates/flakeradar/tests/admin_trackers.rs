@@ -1817,6 +1817,44 @@ async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
 }
 
 #[tokio::test]
+async fn changing_a_github_tracker_to_gitlab_refuses_stored_labels_with_a_comma() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitHub comma",
+            "kind": "github",
+            "address": "https://github.com",
+            "issue_label": "won't fix, ever"
+        }),
+    )
+    .await;
+    let id = json_id(&created);
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "gitlab"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    assert!(reply.text().contains("commas"), "{}", reply.text());
+    let stored = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.id == id)
+        .expect("the Tracker exists");
+    assert_eq!(stored.kind, flakeradar_core::tracker::TrackerKind::GitHub);
+}
+
+#[tokio::test]
 async fn an_admin_creates_a_gitlab_tracker_with_its_web_address() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
@@ -1880,5 +1918,205 @@ async fn an_admin_cannot_save_a_gitlab_label_with_a_comma() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "{}",
         reply.text()
+    );
+}
+
+/// The same app over connections that read `shadow.trackers` for `trackers`.
+async fn shadowed(db: &TestDb, base: &AdminApp, condition: &str) -> AdminApp {
+    for statement in [
+        "CREATE SCHEMA shadow".to_owned(),
+        "CREATE SEQUENCE shadow.locks".to_owned(),
+        format!("CREATE VIEW shadow.trackers AS SELECT * FROM public.trackers WHERE {condition}"),
+    ] {
+        db.connection()
+            .execute_unprepared(&statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let pool = Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let config = Arc::new(settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]));
+    AdminApp {
+        app: build_app(AppState::new(pool, config).expect("app state")),
+        cookie: base.cookie.clone(),
+    }
+}
+
+#[tokio::test]
+async fn an_update_whose_tracker_vanishes_between_statements_is_not_found() {
+    // The row vanishes from the counts, then from the second locked read.
+    for condition in [
+        "current_query() NOT LIKE '%AS has_credential%FROM trackers WHERE id = $1'",
+        "CASE WHEN current_query() LIKE '%FOR UPDATE' \
+         THEN nextval('shadow.locks') < 2 ELSE true END",
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let base = app(&db);
+        let tracker = create_tracker(
+            &base,
+            json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+        )
+        .await;
+        let id = json_id(&tracker);
+        let shadow = shadowed(&db, &base, condition).await;
+        let reply = send_json(
+            &shadow,
+            Method::PATCH,
+            &format!("/api/admin/trackers/{id}"),
+            Some(json!({"name": "Renamed"})),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+        let stored = trackers::tracker_row(db.connection(), id)
+            .await
+            .expect("the Tracker reads")
+            .expect("the Tracker stays");
+        assert_eq!(stored.name, "Docs");
+        assert!(
+            !audit_actions(&db)
+                .await
+                .iter()
+                .any(|action| action == "tracker.update"),
+            "the refused update writes no Audit entry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_patch_with_an_unknown_or_wrongly_typed_field_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = json_id(&tracker);
+    for (body, needle) in [
+        (json!({"nmae": "Typo"}), "unknown field `nmae`"),
+        (json!({"enabled": "no"}), "expected a boolean"),
+    ] {
+        let reply = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/admin/trackers/{id}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.text()
+        );
+        assert!(reply.text().contains(needle), "{}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn a_missing_or_plugin_tracker_and_a_failed_insert_answer_their_status() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    for action in ["enable", "disable"] {
+        let reply = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/admin/trackers/999999/{action}"),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    }
+
+    let plugin = flakeradar_test_support::make_tracker()
+        .name("Triage")
+        .kind("plugin")
+        .default_destination("QA")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let reply = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{}/test", plugin.id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    assert!(
+        reply.text().contains("not supported yet"),
+        "{}",
+        reply.text()
+    );
+
+    db.connection()
+        .execute_unprepared(
+            "ALTER TABLE trackers ADD CONSTRAINT ck_no_more CHECK (name <> 'Refused')",
+        )
+        .await
+        .expect("the constraint installs");
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/trackers",
+        Some(json!({"name": "Refused", "kind": "github", "address": "https://github.com"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reply.text()
+    );
+    assert!(!reply.text().contains("ck_no_more"), "{}", reply.text());
+}
+
+#[tokio::test]
+async fn a_delete_whose_counts_vanish_and_a_gitlab_patch_of_no_tracker_are_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let base = app(&db);
+    let tracker = create_tracker(
+        &base,
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = json_id(&tracker);
+    let missing = send_json(
+        &base,
+        Method::PATCH,
+        "/api/admin/trackers/999999",
+        Some(json!({"kind": "gitlab"})),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
+    let shadow = shadowed(
+        &db,
+        &base,
+        "current_query() NOT LIKE '%AS has_credential%FROM trackers WHERE id = $1'",
+    )
+    .await;
+    let reply = send_json(
+        &shadow,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert!(
+        trackers::tracker_row(db.connection(), id)
+            .await
+            .expect("the Tracker reads")
+            .is_some(),
+        "the refused delete leaves the Tracker"
     );
 }

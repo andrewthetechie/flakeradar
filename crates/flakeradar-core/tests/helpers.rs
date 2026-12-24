@@ -241,6 +241,41 @@ fn source_link_refuses_a_base_that_is_not_a_plain_web_address() {
 }
 
 #[test]
+fn source_link_refuses_password_only_userinfo_and_bad_commit_shas() {
+    let location = |commit_sha: &'static str| LocationRef {
+        repo: "acme/app",
+        commit_sha,
+        project_root: "",
+        file: "src/a.ts",
+        line: None,
+    };
+    assert_eq!(
+        source_link(
+            ForgeKind::GitLab,
+            "https://:pass@gitlab.example",
+            &location("abc")
+        ),
+        None,
+        "a password without a username is userinfo"
+    );
+    for commit_sha in ["", ".", "..", "a/b"] {
+        assert_eq!(
+            source_link(
+                ForgeKind::GitHub,
+                "https://github.com",
+                &location(commit_sha)
+            ),
+            None,
+            "commit SHA {commit_sha:?} must be refused"
+        );
+    }
+    assert!(
+        source_link(ForgeKind::GitHub, "https://github.com", &location("abc")).is_some(),
+        "a plain commit SHA still builds a link"
+    );
+}
+
+#[test]
 fn body_digest_is_sha256_hex() {
     assert_eq!(
         body_digest(b"abc"),

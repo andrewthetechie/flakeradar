@@ -32,6 +32,7 @@ docker compose logs --since 24h flakeradar | grep -E 'Tracker|tracker\.'
 | `Tracker issue filing could not store its write key` | The database refused the pending key write. | Inspect the database connection. |
 | `status=404` on a sync check and a Tracker problem | The token cannot read the Destination. | Restore access; links are kept. |
 | `Tracker issue creation skipped for this Repo` with `Forgejo answered 404` (a Forgejo Tracker) | Issues are off in the repository, or the account of the token cannot see it. | Turn issues on in the repository, or give the account of the token access to it. |
+| `tracker.forgejo.label_missing` (a Forgejo Tracker) | Forgejo created the issue without its label. The issue link is correct. | Add the label on the issue in Forgejo. |
 
 For a plugin Tracker, run the contract check against its address. It creates
 real issues in the named Destination and says so before it sends a request:
