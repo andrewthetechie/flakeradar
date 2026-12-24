@@ -723,3 +723,35 @@ async fn dropped_spans_from_both_queues_count_in_the_dropped_metric() {
         );
     }
 }
+
+#[tokio::test]
+async fn metrics_alone_are_exported_when_traces_and_logs_are_off() {
+    let collector = Collector::start();
+    let test = telemetry(
+        &collector,
+        &[
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("OTEL_LOGS_EXPORTER", "none"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "3600000"),
+        ],
+    );
+    metrics::dropped(DroppedQueue::Filing);
+    drop(spans::background(BackgroundTask::Digest, &[]));
+    flushed(&test);
+
+    let dropped = collector
+        .metrics()
+        .into_iter()
+        .filter(|point| point.name == "flakeradar.queue.dropped")
+        .count();
+    assert_eq!(dropped, 1, "the event is still counted");
+    assert!(collector.spans().is_empty(), "traces are off");
+    assert!(
+        collector
+            .requests()
+            .iter()
+            .all(|request| request.path == "/v1/metrics"),
+        "nothing but metrics is sent"
+    );
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}

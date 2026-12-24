@@ -2247,3 +2247,82 @@ async fn a_sync_holds_no_row_lock_across_its_get() {
     release_tx.send(()).expect("the stub is released");
     LeaderTask::stop(&worker).await.expect("the task stops");
 }
+
+#[tokio::test]
+async fn an_outcome_of_a_report_that_failed_files_nothing() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+
+    LeaderTask::start(&worker).await;
+    let failed = ProcessOutcome {
+        status: ReportStatus::Failed,
+        ..processed(&[test])
+    };
+    LeaderTask::enqueue(&worker, &failed).expect("the queue takes the outcome");
+    until_finished(worker.queue(), 1).await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+
+    assert_eq!(stored_number(&db, test).await, None);
+    assert_eq!(recorded(&server).await, 0, "GitHub is never asked");
+}
+
+#[tokio::test]
+async fn a_broken_registry_during_a_slice_drain_requeues_and_files_later() {
+    let db = TestDb::new().await.expect("a test database");
+    let _linked = linked_test(&db, 12).await;
+    let test = flaky_test(&db).await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(GatedAnswer::state(arrived, release_rx, "open"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 77})))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let log = CapturedLog::install();
+    LeaderTask::start(&worker).await;
+    arrived_rx.await.expect("the sync GET is in flight");
+    LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers RENAME TO trackers_hidden")
+        .await
+        .expect("the table is hidden");
+    release_tx.send(()).expect("the sync GET is released");
+    wait_until("the drain requeues the outcome", || async {
+        !log.lines_holding("Tracker filing requeued").is_empty()
+    })
+    .await;
+    assert_eq!(stored_number(&db, test).await, None);
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers_hidden RENAME TO trackers")
+        .await
+        .expect("the table is restored");
+
+    until_finished(worker.queue(), 1).await;
+    assert_eq!(
+        stored_number(&db, test).await,
+        Some(77),
+        "the requeued outcome is filed, not dropped"
+    );
+    LeaderTask::stop(&worker).await.expect("the task stops");
+}
