@@ -292,122 +292,199 @@ impl Http {
     ) -> Result<HttpResponse, HttpError> {
         let initial = request_url(url)?;
         let base_origin = initial.origin().ascii_serialization();
-        let mut current = initial.clone();
+        let mut current = initial;
         let write = !matches!(method, Method::GET | Method::HEAD);
         for hop in 0..=MAX_REDIRECTS {
-            let span = self.peer.map_or_else(tracing::Span::none, |peer| {
-                let template = template(peer, current.path());
-                spans::outbound(&method, peer, Some(&current), template)
-            });
-            let guard = spans::OutboundGuard::new(&span);
-            let outcome = async {
-                let operation = self.client.request(method.clone(), current.clone());
-                let request = match build_request(operation, token, extra_headers, body) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        guard.finish(None);
-                        return Err(error);
-                    }
-                };
-                let response = match request.send().await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        guard.finish(None);
-                        return Err(HttpError::Transport(transport_text(
-                            error,
-                            token.unwrap_or(""),
-                        )));
-                    }
-                };
-                let status = response.status().as_u16();
-                let headers = response.headers().clone();
-                let location = headers
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                let bytes = match read_limited_body(response, token.unwrap_or("")).await {
-                    Ok(bytes) => bytes,
-                    Err(BodyFailure::TooLarge) => {
-                        guard.fail(Some(status), "too_large");
-                        return Err(HttpError::TooLarge);
-                    }
-                    Err(BodyFailure::Transport(message)) => {
-                        guard.fail(Some(status), "transport");
-                        return Err(HttpError::Transport(message));
-                    }
-                };
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-                if redirect && let Some(location_value) = location.as_deref() {
-                    let target = match current.join(location_value).ok() {
-                        Some(target) => target,
-                        None => {
-                            guard.fail(Some(status), "transport");
-                            return Err(HttpError::Address(
-                                "redirect has an invalid Location".to_owned(),
-                            ));
-                        }
-                    };
-                    if let Err(error) = validate_request_url(&target) {
-                        guard.fail(Some(status), "transport");
-                        return Err(error);
-                    }
-                    let target_origin = target.origin().ascii_serialization();
-                    let different_origin = target_origin != base_origin;
-                    let has_credential = token.is_some_and(|value| !value.is_empty());
-                    if write {
-                        guard.finish(Some(status));
-                        return Ok(Hop::Final(HttpResponse {
-                            status,
-                            headers,
-                            text: mask(&text, token.unwrap_or("")),
-                            final_url: current.as_str().to_owned(),
-                            location,
-                            cross_origin_redirect: different_origin && has_credential,
-                            redirected: hop > 0,
-                        }));
-                    }
-                    if different_origin && has_credential {
-                        guard.finish(Some(status));
-                        return Ok(Hop::Final(HttpResponse {
-                            status,
-                            headers,
-                            text: mask(&text, token.unwrap_or("")),
-                            final_url: current.as_str().to_owned(),
-                            location,
-                            cross_origin_redirect: true,
-                            redirected: hop > 0,
-                        }));
-                    }
-                    if hop == MAX_REDIRECTS {
-                        guard.fail(Some(status), "transport");
-                        return Err(HttpError::TooManyRedirects);
-                    }
-                    guard.finish(Some(status));
-                    return Ok(Hop::Follow(target));
-                }
-                guard.finish(Some(status));
-                Ok(Hop::Final(HttpResponse {
-                    status,
-                    headers,
-                    text: mask(&text, token.unwrap_or("")),
-                    final_url: current.as_str().to_owned(),
-                    location,
-                    cross_origin_redirect: false,
-                    redirected: hop > 0,
-                }))
-            }
-            .instrument(span.clone())
-            .await?;
-            match outcome {
+            match self
+                .send_hop(
+                    &method,
+                    &current,
+                    token,
+                    extra_headers,
+                    body,
+                    &base_origin,
+                    write,
+                    hop,
+                )
+                .await?
+            {
                 Hop::Final(response) => return Ok(response),
                 Hop::Follow(target) => current = target,
             }
         }
         Err(HttpError::TooManyRedirects)
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one hop carries the request policy, the current address and the hop number"
+    )]
+    async fn send_hop(
+        &self,
+        method: &Method,
+        current: &Url,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+        base_origin: &str,
+        write: bool,
+        hop: usize,
+    ) -> Result<Hop, HttpError> {
+        let span = self.peer.map_or_else(tracing::Span::none, |peer| {
+            let template = template(peer, current.path());
+            spans::outbound(method, peer, Some(current), template)
+        });
+        let guard = spans::OutboundGuard::new(&span);
+        async {
+            let operation = self.client.request(method.clone(), current.clone());
+            let request = match build_request(operation, token, extra_headers, body) {
+                Ok(request) => request,
+                Err(error) => {
+                    guard.finish(None);
+                    return Err(error);
+                }
+            };
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    guard.finish(None);
+                    return Err(HttpError::Transport(transport_text(
+                        error,
+                        token.unwrap_or(""),
+                    )));
+                }
+            };
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let location = headers
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = match read_limited_body(response, token.unwrap_or("")).await {
+                Ok(bytes) => bytes,
+                Err(BodyFailure::TooLarge) => {
+                    guard.fail(Some(status), "too_large");
+                    return Err(HttpError::TooLarge);
+                }
+                Err(BodyFailure::Transport(message)) => {
+                    guard.fail(Some(status), "transport");
+                    return Err(HttpError::Transport(message));
+                }
+            };
+            let text = mask(&String::from_utf8_lossy(&bytes), token.unwrap_or(""));
+            after_response(
+                &guard,
+                status,
+                headers,
+                text,
+                location,
+                current,
+                base_origin,
+                write,
+                token,
+                hop,
+            )
+        }
+        .instrument(span)
+        .await
+    }
 }
 
+/// Handles one answered hop: a final answer, a follow, or a redirect refusal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one hop carries the request policy, the guard and the current address"
+)]
+fn after_response(
+    guard: &spans::OutboundGuard,
+    status: u16,
+    headers: HeaderMap,
+    text: String,
+    location: Option<String>,
+    current: &Url,
+    base_origin: &str,
+    write: bool,
+    token: Option<&str>,
+    hop: usize,
+) -> Result<Hop, HttpError> {
+    let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+    if redirect && let Some(location_value) = location.as_deref() {
+        let Some(target) = current.join(location_value).ok() else {
+            guard.fail(Some(status), "transport");
+            return Err(HttpError::Address(
+                "redirect has an invalid Location".to_owned(),
+            ));
+        };
+        if let Err(error) = validate_request_url(&target) {
+            guard.fail(Some(status), "transport");
+            return Err(error);
+        }
+        let target_origin = target.origin().ascii_serialization();
+        let different_origin = target_origin != base_origin;
+        let has_credential = token.is_some_and(|value| !value.is_empty());
+        if write {
+            guard.finish(Some(status));
+            return Ok(final_hop(
+                status,
+                headers,
+                text,
+                location,
+                current,
+                different_origin && has_credential,
+                hop > 0,
+            ));
+        }
+        if different_origin && has_credential {
+            guard.finish(Some(status));
+            return Ok(final_hop(
+                status,
+                headers,
+                text,
+                location,
+                current,
+                true,
+                hop > 0,
+            ));
+        }
+        if hop == MAX_REDIRECTS {
+            guard.fail(Some(status), "transport");
+            return Err(HttpError::TooManyRedirects);
+        }
+        guard.finish(Some(status));
+        return Ok(Hop::Follow(target));
+    }
+    guard.finish(Some(status));
+    Ok(final_hop(
+        status,
+        headers,
+        text,
+        location,
+        current,
+        false,
+        hop > 0,
+    ))
+}
+
+/// One final outbound answer as a `Hop`.
+fn final_hop(
+    status: u16,
+    headers: HeaderMap,
+    text: String,
+    location: Option<String>,
+    current: &Url,
+    cross_origin_redirect: bool,
+    redirected: bool,
+) -> Hop {
+    Hop::Final(HttpResponse {
+        status,
+        headers,
+        text,
+        final_url: current.as_str().to_owned(),
+        location,
+        cross_origin_redirect,
+        redirected,
+    })
+}
 /// Adds the credential, the extra headers and the JSON body to one request.
 fn build_request(
     mut request: reqwest::RequestBuilder,

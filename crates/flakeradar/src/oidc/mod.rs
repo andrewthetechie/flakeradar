@@ -272,12 +272,9 @@ impl HttpTransport {
             for (name, value) in &headers {
                 builder = builder.header(name, value);
             }
-            let answer = match builder.body(body) {
-                Ok(answer) => answer,
-                Err(_) => {
-                    guard.fail(Some(status.as_u16()), "transport");
-                    return Err(HttpError::Response);
-                }
+            let Ok(answer) = builder.body(body) else {
+                guard.fail(Some(status.as_u16()), "transport");
+                return Err(HttpError::Response);
             };
             guard.finish(Some(status.as_u16()));
             Ok(answer)

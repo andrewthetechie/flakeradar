@@ -138,6 +138,7 @@ fn no_report_span(_report: &reports::Model, _queue_wait: Duration) -> Processing
 async fn report_scope(
     db: &impl ConnectionTrait,
     report: &reports::Model,
+    span: &tracing::Span,
 ) -> Result<Option<(String, Option<String>)>, DbError> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
@@ -153,7 +154,13 @@ async fn report_scope(
     let Some(row) = row else {
         return Ok(None);
     };
-    Ok(Some((get(&row, "repo")?, get(&row, "project")?)))
+    let repo: String = get(&row, "repo")?;
+    let project: Option<String> = get(&row, "project")?;
+    span.record("repo", repo.as_str());
+    if let Some(project) = project.as_deref() {
+        span.record("project", project);
+    }
+    Ok(Some((repo, project)))
 }
 
 impl fmt::Debug for ProcessingSettings {
@@ -413,20 +420,13 @@ pub async fn process_next(
     let scope = if trace.span.is_disabled() {
         None
     } else {
-        let found = match report_scope(&transaction, report).await {
+        match report_scope(&transaction, report, &trace.span).await {
             Ok(found) => found,
             Err(error) => {
                 outcome_guard.record("error");
                 return Err(error);
             }
-        };
-        if let Some((repo, project)) = &found {
-            trace.span.record("repo", repo.as_str());
-            if let Some(project) = project {
-                trace.span.record("project", project.as_str());
-            }
         }
-        found
     };
     let answer: Result<ProcessOutcome, DbError> = async {
         let savepoint = transaction.begin().await?;

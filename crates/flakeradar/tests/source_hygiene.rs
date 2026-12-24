@@ -535,7 +535,7 @@ const DB_OPERATION_TARGET: &str = "flakeradar_otel";
 /// `fields(db.operation.name = "<the same literal>")`.
 fn instrument_offences(text: &str) -> Vec<String> {
     let mut offences = Vec::new();
-    let mut lines = text.lines().enumerate().peekable();
+    let mut lines = text.lines().enumerate();
     while let Some((index, line)) = lines.next() {
         let trimmed = line.trim_start();
         let body = trimmed
@@ -574,8 +574,8 @@ fn instrument_offences(text: &str) -> Vec<String> {
             .and_then(|part| part.strip_prefix("fields(db.operation.name = \""))
             .and_then(|field| field.strip_suffix("\")"));
         let exact = parts.len() == 4
-            && parts[0] == format!("target = \"{DB_OPERATION_TARGET}\"")
-            && parts[2] == "skip_all"
+            && parts.first().copied() == Some(&format!("target = \"{DB_OPERATION_TARGET}\""))
+            && parts.get(2).copied() == Some("skip_all")
             && name.is_some()
             && field.is_some()
             && name == field;
