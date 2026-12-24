@@ -420,7 +420,10 @@ async fn metrics_body_matches_its_snapshot() {
         })
         .collect();
     assert_eq!(
-        normalized.iter().filter(|line| line.as_str() == format!("{OLDEST} <age>")).count(),
+        normalized
+            .iter()
+            .filter(|line| line.as_str() == format!("{OLDEST} <age>"))
+            .count(),
         1,
         "one oldest-pending sample is normalized"
     );
