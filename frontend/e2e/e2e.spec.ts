@@ -10,11 +10,15 @@
 // stopped-provider test needs an empty discovery cache and must run first.
 import { expect, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { answerFields, fixtureFields } from "./fixtures";
+import { join } from "node:path";
 import { ADMIN, ORIGIN, signInAsAdmin } from "./install";
+import { readSpans } from "./otlp";
 import { test } from "./sharedFixture";
 
 const REPO = "demo/shop";
 const DASH = `/?repo=${REPO}`;
+const OTEL_FILE =
+  process.env.E2E_OTEL_FILE ?? join(process.cwd(), "test-results", "e2e-otel.jsonl");
 
 /** The Tests leaderboard's data rows: each has the Quarantine button, the header row does not. */
 const testRows = (page: Page): Locator =>
@@ -375,5 +379,59 @@ test.describe("e2e: the shipped dashboard on a mock install", () => {
         `${fixture}.json has drifted from ${probe}`,
       ).toEqual(fixtureFields(fixture));
     }
+  });
+
+  test("an API call and its server span share a trace id", async ({ page }) => {
+    const traced: string[] = [];
+    page.on("request", (request) => {
+      const parent = request.headers()["traceparent"];
+      if (parent && /^\/api\/tests/.test(new URL(request.url()).pathname)) traced.push(parent);
+    });
+    await page.goto(DASH);
+    await expect(
+      page.getByRole("row").filter({ hasText: "test_payment_gateway_timeout" }),
+    ).toBeVisible();
+    // The telemetry module is loaded with `import()`, so search again until one
+    // of the dashboard's calls carries the header it adds.
+    let attempt = 0;
+    await expect
+      .poll(
+        async () => {
+          attempt++;
+          await page.getByLabel("Search").fill(`checkout-${attempt}`);
+          return traced.length;
+        },
+        { timeout: 15_000 },
+      )
+      .toBeGreaterThan(0);
+    // The page hiding sends the queued batch; the server exports its own spans.
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect
+      .poll(
+        () => {
+          const spans = readSpans(OTEL_FILE);
+          const clients = spans.filter(
+            (span) =>
+              span.serviceName === "flakeradar-dashboard" && span.name.startsWith("GET /api/tests"),
+          );
+          return clients.some((client) =>
+            spans.some(
+              (server) =>
+                server.serviceName === "flakeradar" &&
+                server.traceId === client.traceId &&
+                server.parentSpanId === client.spanId &&
+                server.name.startsWith("GET /api/tests"),
+            ),
+          );
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(true);
   });
 });

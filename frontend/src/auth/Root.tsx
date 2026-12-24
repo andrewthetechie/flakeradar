@@ -19,6 +19,7 @@ import {
   type AuthWarning,
   type Me,
 } from "./api";
+import { setTelemetry } from "../telemetry/hook";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
@@ -81,6 +82,34 @@ export default function Root() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // The telemetry module is loaded only when the server says it is on for a
+  // signed-in User, so the login page sends nothing. A failed load changes
+  // nothing the dashboard does.
+  const telemetryOn = state?.telemetry === true && state.user !== null;
+  useEffect(() => {
+    if (!telemetryOn) {
+      setTelemetry(null);
+      return;
+    }
+    let cancelled = false;
+    let active: { stop(): void } | null = null;
+    void import("../telemetry/index")
+      .then(({ startTelemetry }) => {
+        if (cancelled) return;
+        const telemetry = startTelemetry();
+        active = telemetry;
+        setTelemetry(telemetry);
+      })
+      .catch(() => {
+        // Telemetry never changes what the dashboard does.
+      });
+    return () => {
+      cancelled = true;
+      setTelemetry(null);
+      active?.stop();
+    };
+  }, [telemetryOn]);
 
   // A link pasted into an open tab changes only the fragment, which loads nothing.
   useEffect(() => {

@@ -19,6 +19,7 @@ pub mod oidc;
 pub mod ops;
 pub mod reads;
 pub mod reports;
+pub mod telemetry;
 
 use axum::Router;
 use axum::routing::get;
@@ -56,6 +57,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .merge(login::router())
         .merge(oauth::router())
         .merge(oidc::router())
+        .merge(telemetry::router())
         .merge(mcp::router(state));
     docs::router(router)
 }

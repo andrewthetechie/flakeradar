@@ -88,8 +88,9 @@ use crate::routes::accounts::CreateUserBody;
 use crate::routes::ops::{self, HealthOut};
 use crate::routes::{
     account, accounts, admin, admin_repos, admin_trackers, issues, login, oauth, oidc, reads,
-    reports,
+    reports, telemetry,
 };
+use crate::telemetry::browser::Batch;
 
 /// Where the browser bundle is served from, under `/docs`.
 pub const REDOC_SCRIPT_PATH: &str = "/docs/redoc.standalone.js";
@@ -150,6 +151,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
         login::second_step,
         login::captcha,
         login::logout,
+        telemetry::browser_intake,
         oidc::link_preview,
         oidc::start,
         oidc::callback,
@@ -196,6 +198,7 @@ pub const REDOC_SCRIPT: &[u8] = include_bytes!("../assets/redoc.standalone.js");
     components(schemas(
         AuthStateOut,
         AuthWarningOut,
+        Batch,
         ProviderLoginOut,
         LoginOut,
         LoginRefusedOut,

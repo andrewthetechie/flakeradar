@@ -47,6 +47,7 @@ const VARIABLES: &[&str] = &[
     "OIDC_LOGIN_MAX_AGE_HOURS",
     "OIDC_SCOPES",
     "OIDC_USERNAME_CLAIM",
+    "OTEL_DASHBOARD",
     "PORT",
     "PRUNE_BATCH",
     "PRUNE_INTERVAL_SECONDS",
@@ -232,6 +233,7 @@ fn every_setting_can_be_set_from_its_variable() {
         ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "12"),
         ("FLAKERADAR_OIDC_SCOPES", "profile email"),
         ("FLAKERADAR_OIDC_USERNAME_CLAIM", "preferred_username"),
+        ("FLAKERADAR_OTEL_DASHBOARD", "true"),
         ("FLAKERADAR_AUDIT_RETENTION_DAYS", "30"),
         ("FLAKERADAR_FLAKE_THRESHOLD", "0.5"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "0.1"),
@@ -324,6 +326,10 @@ fn every_setting_can_be_set_from_its_variable() {
     assert_eq!(settings.prune_time_budget_seconds, 8.0);
     assert_eq!(settings.host, "0.0.0.0");
     assert_eq!(settings.port, 9000);
+    assert!(
+        !settings.telemetry.dashboard,
+        "no endpoint, so the dashboard is off"
+    );
 }
 
 /// The names in [`VARIABLES`] that one of the two configuration documents
@@ -538,6 +544,10 @@ fn a_number_ignores_surrounding_space() {
     assert_eq!(settings.score_window, 7);
     assert_eq!(settings.score_decay, 0.5);
     assert_eq!(settings.port, 9000);
+    assert!(
+        !settings.telemetry.dashboard,
+        "no endpoint, so the dashboard is off"
+    );
 }
 
 #[test]

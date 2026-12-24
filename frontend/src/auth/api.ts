@@ -47,6 +47,8 @@ export interface AuthState {
   captcha_available: boolean;
   /** The provider login button, or null when provider login is off. */
   provider?: ProviderLoginOut | null;
+  /** Whether the dashboard sends its telemetry records for this User. */
+  telemetry?: boolean;
   /** Admins only; absent otherwise. */
   warnings?: AuthWarning[];
 }
@@ -87,6 +89,7 @@ import {
   witnessUnauthorized,
 } from "../api";
 export const setUnauthorizedHandler = setSharedUnauthorizedHandler;
+import { routeTemplate, tracedFetch } from "../telemetry/hook";
 
 async function parseBody(resp: Response): Promise<ErrorBody | null> {
   try {
@@ -127,7 +130,7 @@ export async function request<T>(
   url: string,
   body?: unknown,
 ): Promise<T | undefined> {
-  const resp = await fetch(url, {
+  const resp = await tracedFetch(routeTemplate(url), url, {
     method,
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -163,7 +166,7 @@ function retryAfterSeconds(resp: Response): number {
 }
 
 async function postLoginJson(url: string, body: unknown): Promise<LoginOutcome> {
-  const resp = await fetch(url, {
+  const resp = await tracedFetch(routeTemplate(url), url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -217,7 +220,8 @@ export type LinkPreviewOutcome =
 /** POST /api/auth/link {token} — names the User a live link belongs to without
  *  consuming it. The secret travels only in the body, never in a URL. */
 export async function previewLink(token: string): Promise<LinkPreviewOutcome> {
-  const resp = await fetch("/api/auth/link", {
+  const url = "/api/auth/link";
+  const resp = await tracedFetch(routeTemplate(url), url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
@@ -247,7 +251,8 @@ export async function startProviderLogin(
 ): Promise<ProviderStartOutcome> {
   const body: { next: string; link?: string } = { next };
   if (link !== null) body.link = link;
-  const resp = await fetch("/api/auth/oidc/start", {
+  const url = "/api/auth/oidc/start";
+  const resp = await tracedFetch(routeTemplate(url), url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -369,7 +374,8 @@ export type AuthorizeAnswer =
   | { kind: "unavailable" };
 
 export async function fetchAuthorize(query: string): Promise<AuthorizeAnswer> {
-  const resp = await fetch(`/api/oauth/authorize${query ? `?${query}` : ""}`);
+  const url = `/api/oauth/authorize${query ? `?${query}` : ""}`;
+  const resp = await tracedFetch(routeTemplate(url), url);
   if (resp.ok) {
     // The wire carries no discriminator: a 200 IS the ok shape.
     const data = (await resp.json()) as Omit<Extract<AuthorizeAnswer, { kind: "ok" }>, "kind">;
