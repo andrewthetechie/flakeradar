@@ -24,6 +24,25 @@ use super::spans::{self, TARGET};
 /// The name of the event [`dropped`] writes.
 pub const DROPPED_EVENT: &str = "telemetry.queue.dropped";
 
+/// The bucket boundaries the OpenTelemetry HTTP conventions advise for server
+/// and client request durations, in seconds.
+const HTTP_BOUNDARIES: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
+
+/// The bucket boundaries the OpenTelemetry database conventions advise for
+/// operation durations, in seconds.
+const DB_BOUNDARIES: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Report processing and queue wait have no standard instrument: a Report
+/// takes a fraction of a second to a few minutes to process, and a backlog can
+/// keep it queued for up to an hour, so the buckets run from 0.1 s to 3600 s.
+const REPORT_BOUNDARIES: &[f64] = &[
+    0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+];
+
 /// The metric names defined here, shared by the layer and its tests.
 mod names {
     pub(super) const REQUEST_DURATION: &str = "http.server.request.duration";
@@ -132,6 +151,7 @@ impl Instruments {
                 .f64_histogram(names::REQUEST_DURATION)
                 .with_description("Duration of HTTP server requests.")
                 .with_unit("s")
+                .with_boundaries(HTTP_BOUNDARIES.to_vec())
                 .build(),
             active_requests: meter
                 .i64_up_down_counter(names::ACTIVE_REQUESTS)
@@ -142,21 +162,25 @@ impl Instruments {
                 .f64_histogram(names::DB_DURATION)
                 .with_description("Duration of database client operations.")
                 .with_unit("s")
+                .with_boundaries(DB_BOUNDARIES.to_vec())
                 .build(),
             client_duration: meter
                 .f64_histogram(names::CLIENT_DURATION)
                 .with_description("Duration of HTTP client requests.")
                 .with_unit("s")
+                .with_boundaries(HTTP_BOUNDARIES.to_vec())
                 .build(),
             report_duration: meter
                 .f64_histogram(names::REPORT_DURATION)
                 .with_description("Duration of Report processing.")
                 .with_unit("s")
+                .with_boundaries(REPORT_BOUNDARIES.to_vec())
                 .build(),
             queue_wait: meter
                 .f64_histogram(names::QUEUE_WAIT)
                 .with_description("Time a Report waited in the queue.")
                 .with_unit("s")
+                .with_boundaries(REPORT_BOUNDARIES.to_vec())
                 .build(),
             dropped: meter
                 .u64_counter(names::DROPPED)
@@ -173,6 +197,7 @@ struct SpanState {
     start: Instant,
     fields: Fields,
     active_attributes: Vec<KeyValue>,
+    queue_wait_recorded: bool,
 }
 
 /// The layer that records durations and requests in progress on its meter.
@@ -199,11 +224,15 @@ where
         } else {
             Vec::new()
         };
-        let state = SpanState {
+        let mut state = SpanState {
             start: Instant::now(),
             fields,
             active_attributes,
+            queue_wait_recorded: false,
         };
+        if metadata.name() == spans::REPORT {
+            record_queue_wait(&self.instruments, &mut state);
+        }
         // The registry holds every span it announces to a layer.
         #[expect(
             clippy::expect_used,
@@ -218,9 +247,18 @@ where
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         #[expect(clippy::expect_used, reason = "the registry holds every open span")]
         let span = ctx.span(id).expect("an open span is in the registry");
+        // A library statement span passes the metrics filter under a traced
+        // span, but it carries no measurement of its own and has no state.
+        if span.metadata().target() != TARGET {
+            return;
+        }
+        let is_report = span.metadata().name() == spans::REPORT;
         let mut extensions = span.extensions_mut();
         if let Some(state) = extensions.get_mut::<SpanState>() {
             state.fields.capture(values);
+            if is_report {
+                record_queue_wait(&self.instruments, state);
+            }
         }
     }
 
@@ -249,10 +287,11 @@ where
                     names::REQUEST_DURATION,
                     &state.fields,
                     &[
-                        "http.request.method",
-                        "http.route",
-                        "http.response.status_code",
                         "error.type",
+                        "http.request.method",
+                        "http.response.status_code",
+                        "http.route",
+                        "url.scheme",
                     ],
                 );
                 self.instruments
@@ -273,6 +312,7 @@ where
                         "peer.kind",
                         "server.address",
                         "server.port",
+                        "url.scheme",
                     ],
                 );
                 self.instruments
@@ -288,16 +328,6 @@ where
                 self.instruments
                     .report_duration
                     .record(duration, &attributes);
-                if let Some(wait) = state
-                    .fields
-                    .0
-                    .get("report.queue_wait_seconds")
-                    .and_then(Scalar::as_f64)
-                {
-                    let wait_attributes =
-                        labels(names::QUEUE_WAIT, &state.fields, &["report.kind"]);
-                    self.instruments.queue_wait.record(wait, &wait_attributes);
-                }
             }
             _ if state.fields.0.contains_key("db.operation.name") => {
                 let attributes = labels(
@@ -310,6 +340,29 @@ where
             _ => {}
         }
     }
+}
+
+/// Records the queue wait of `state` once, when the span carries its value.
+///
+/// A processing span sets the wait at creation, so it is reported when the
+/// Report starts rather than when processing ends; a span that records it later
+/// reports it when the field arrives. One span is one try, so each try gives
+/// one sample.
+fn record_queue_wait(instruments: &Instruments, state: &mut SpanState) {
+    if state.queue_wait_recorded {
+        return;
+    }
+    let Some(wait) = state
+        .fields
+        .0
+        .get("report.queue_wait_seconds")
+        .and_then(Scalar::as_f64)
+    else {
+        return;
+    };
+    let attributes = labels(names::QUEUE_WAIT, &state.fields, &["report.kind"]);
+    instruments.queue_wait.record(wait, &attributes);
+    state.queue_wait_recorded = true;
 }
 
 /// The allowed label values `fields` holds for `instrument`, in `keys` order.
@@ -640,6 +693,7 @@ mod tests {
             assert_eq!(duration[0].attributes["http.request.method"], "GET");
             assert_eq!(duration[0].attributes["http.route"], "/api/tests");
             assert_eq!(duration[0].attributes["http.response.status_code"], "200");
+            assert_eq!(duration[0].attributes["url.scheme"], "http");
             for private in ["repo", "report.id", "url.template"] {
                 assert!(!duration[0].attributes.contains_key(private));
             }
@@ -717,6 +771,7 @@ mod tests {
             assert_eq!(client[0].attributes["peer.kind"], "github");
             assert_eq!(client[0].attributes["server.address"], "git.example.com");
             assert_eq!(client[0].attributes["server.port"], "443");
+            assert_eq!(client[0].attributes["url.scheme"], "https");
             assert!(!client[0].attributes.contains_key("url.template"));
 
             let report = named(&points, "flakeradar.report.processing.duration");
@@ -733,6 +788,52 @@ mod tests {
             assert_eq!(wait[0].count, 1);
             assert_eq!(wait[0].attributes["report.kind"], "junit");
             assert!(!wait[0].attributes.contains_key("report.queue_wait_seconds"));
+        });
+    }
+
+    #[test]
+    fn a_queue_wait_is_recorded_once_at_the_span_start_or_when_it_is_recorded() {
+        with_layer(|harness| {
+            let created = spans::report(1, "junit", Duration::from_secs(30), None);
+            let open = harness.points();
+            let wait = named(&open, "flakeradar.report.queue.wait");
+            assert_eq!(
+                wait.len(),
+                1,
+                "recorded at creation, before the span closes"
+            );
+            assert_eq!(wait[0].value, 30.0);
+            assert_eq!(wait[0].attributes["report.kind"], "junit");
+            created.record("report.queue_wait_seconds", 5.0_f64);
+            drop(created);
+            let after = harness.points();
+            assert_eq!(
+                named(&after, "flakeradar.report.queue.wait").len(),
+                1,
+                "a later record on the same try adds no second sample"
+            );
+
+            let late = tracing::info_span!(
+                target: TARGET,
+                spans::REPORT,
+                report.kind = "pipeline",
+                report.queue_wait_seconds = tracing::field::Empty,
+            );
+            late.record("report.queue_wait_seconds", 12.0_f64);
+            late.record("report.queue_wait_seconds", 13.0_f64);
+            let mid = harness.points();
+            let waits: Vec<_> = named(&mid, "flakeradar.report.queue.wait");
+            assert_eq!(waits.len(), 2, "one sample for each try");
+            let late_wait = waits
+                .iter()
+                .find(|point| {
+                    point.attributes.get("report.kind").map(String::as_str) == Some("pipeline")
+                })
+                .expect("the late try's sample");
+            assert_eq!(late_wait.value, 12.0);
+            drop(late);
+            let done = harness.points();
+            assert_eq!(named(&done, "flakeradar.report.queue.wait").len(), 2);
         });
     }
 

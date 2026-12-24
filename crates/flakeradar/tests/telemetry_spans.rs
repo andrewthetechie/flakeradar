@@ -167,6 +167,7 @@ fn a_request_span_names_the_repo_and_the_caller_but_never_the_callers_name() {
     assert_eq!(fields["project"], "backend");
     assert_eq!(fields["caller.kind"], "user");
     assert_eq!(fields["caller.id"], "7");
+    assert_eq!(fields["url.scheme"], "http");
     assert!(!fields.contains_key("http.route"));
     assert!(!format!("{fields:?}{exported:?}").contains("a-username"));
     assert_eq!(exported[0].name, "PATCH");
@@ -187,10 +188,51 @@ fn an_outbound_span_keeps_the_host_and_template_and_never_the_path() {
     let fields = seen.span(spans::OUTBOUND);
     assert_eq!(fields["server.address"], "git.example.com");
     assert_eq!(fields["server.port"], "443");
+    assert_eq!(fields["url.scheme"], "https");
     assert_eq!(fields["url.template"], "/repos/{}/{}");
     assert_eq!(fields["peer.kind"], "forgejo");
     assert_eq!(fields["error.type"], "503");
     assert!(!format!("{fields:?}").contains("secret-repo"));
+}
+
+#[test]
+fn a_client_error_marks_only_the_client_side() {
+    let (seen, _) = traced(Sampler::AlwaysOn, || {
+        let server = spans::server(&Method::GET, Some("/api/tests"));
+        spans::finish_server(&server, 404);
+        drop(server);
+        let url = Url::parse("https://git.example.com/api").expect("a URL");
+        let client = spans::outbound(&Method::GET, Peer::Webhook, Some(&url), None);
+        spans::finish_outbound(&client, Some(404));
+        drop(client);
+        let failed = spans::server(&Method::GET, Some("/api/tests"));
+        spans::finish_server(&failed, 503);
+        drop(failed);
+    });
+    let servers: Vec<_> = seen
+        .spans
+        .lock()
+        .expect("the spans")
+        .iter()
+        .filter(|(name, _)| name == spans::HTTP_SERVER)
+        .map(|(_, fields)| fields.clone())
+        .collect();
+    let not_found = servers
+        .iter()
+        .find(|fields| fields.get("http.response.status_code").map(String::as_str) == Some("404"))
+        .expect("the 404 server span");
+    assert!(!not_found.contains_key("error.type"), "{not_found:?}");
+    assert!(!not_found.contains_key("otel.status_code"), "{not_found:?}");
+    let unavailable = servers
+        .iter()
+        .find(|fields| fields.get("http.response.status_code").map(String::as_str) == Some("503"))
+        .expect("the 503 server span");
+    assert_eq!(unavailable["error.type"], "503");
+    let fields = seen.span(spans::OUTBOUND);
+    assert_eq!(fields["http.response.status_code"], "404");
+    assert_eq!(fields["error.type"], "404");
+    assert_eq!(fields["otel.status_code"], "ERROR");
+    assert_eq!(fields["url.scheme"], "https");
 }
 
 #[test]

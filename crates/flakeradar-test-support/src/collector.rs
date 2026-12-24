@@ -135,6 +135,10 @@ pub struct ReceivedPoint {
     pub value: f64,
     /// How many measurements a histogram point holds; 0 for the others.
     pub count: u64,
+    /// The histogram's explicit bucket boundaries; empty for other kinds.
+    pub explicit_bounds: Vec<f64>,
+    /// The histogram's bucket counts; empty for other kinds.
+    pub bucket_counts: Vec<u64>,
     /// The resource's attributes.
     pub resource: Attributes,
 }
@@ -312,45 +316,71 @@ impl Collector {
     /// Every exported data point of gauges, sums and histograms.
     #[must_use]
     pub fn metrics(&self) -> Vec<ReceivedPoint> {
-        let mut found = Vec::new();
-        for request in self.decoded::<ExportMetricsServiceRequest>("/v1/metrics") {
-            for resource_metrics in request.resource_metrics {
-                let resource =
-                    attributes(&resource_metrics.resource.unwrap_or_default().attributes);
-                let metrics = resource_metrics.scope_metrics.into_iter();
-                for one in metrics.flat_map(|scoped| scoped.metrics) {
-                    let point =
-                        |attributes_of: &[KeyValue], value: f64, count: u64| ReceivedPoint {
-                            name: one.name.clone(),
-                            unit: one.unit.clone(),
-                            attributes: attributes(attributes_of),
-                            value,
-                            count,
-                            resource: resource.clone(),
-                        };
-                    let number =
-                        |data: &NumberDataPoint| point(&data.attributes, number_of(data), 0);
-                    match &one.data {
-                        Some(metric::Data::Gauge(gauge)) => {
-                            found.extend(gauge.data_points.iter().map(number));
-                        }
-                        Some(metric::Data::Sum(sum)) => {
-                            found.extend(sum.data_points.iter().map(number));
-                        }
-                        Some(metric::Data::Histogram(histogram)) => {
-                            found.extend(histogram.data_points.iter().map(|data| {
-                                point(&data.attributes, data.sum.unwrap_or_default(), data.count)
-                            }));
-                        }
-                        // The server makes no other kind, and a test that
-                        // waits for its points then finds none.
-                        _ => {}
-                    }
+        self.metric_exports().into_iter().flatten().collect()
+    }
+
+    /// The data points of each metric export request, in the order sent.
+    ///
+    /// One entry is one `/v1/metrics` request, so a test can assert what the
+    /// last export carried rather than what any export carried.
+    #[must_use]
+    pub fn metric_exports(&self) -> Vec<Vec<ReceivedPoint>> {
+        self.decoded::<ExportMetricsServiceRequest>("/v1/metrics")
+            .into_iter()
+            .map(points_of)
+            .collect()
+    }
+}
+
+/// Every data point in one metric export request.
+fn points_of(request: ExportMetricsServiceRequest) -> Vec<ReceivedPoint> {
+    let mut found = Vec::new();
+    for resource_metrics in request.resource_metrics {
+        let resource = attributes(&resource_metrics.resource.unwrap_or_default().attributes);
+        let metrics = resource_metrics.scope_metrics.into_iter();
+        for one in metrics.flat_map(|scoped| scoped.metrics) {
+            let point = |attributes_of: &[KeyValue],
+                         value: f64,
+                         count: u64,
+                         explicit_bounds: Vec<f64>,
+                         bucket_counts: Vec<u64>| ReceivedPoint {
+                name: one.name.clone(),
+                unit: one.unit.clone(),
+                attributes: attributes(attributes_of),
+                value,
+                count,
+                explicit_bounds,
+                bucket_counts,
+                resource: resource.clone(),
+            };
+            let number = |data: &NumberDataPoint| {
+                point(&data.attributes, number_of(data), 0, Vec::new(), Vec::new())
+            };
+            match &one.data {
+                Some(metric::Data::Gauge(gauge)) => {
+                    found.extend(gauge.data_points.iter().map(number));
                 }
+                Some(metric::Data::Sum(sum)) => {
+                    found.extend(sum.data_points.iter().map(number));
+                }
+                Some(metric::Data::Histogram(histogram)) => {
+                    found.extend(histogram.data_points.iter().map(|data| {
+                        point(
+                            &data.attributes,
+                            data.sum.unwrap_or_default(),
+                            data.count,
+                            data.explicit_bounds.clone(),
+                            data.bucket_counts.clone(),
+                        )
+                    }));
+                }
+                // The server makes no other kind, and a test that
+                // waits for its points then finds none.
+                _ => {}
             }
         }
-        found
     }
+    found
 }
 
 impl Drop for Collector {
