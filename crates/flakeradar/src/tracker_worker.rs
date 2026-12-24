@@ -89,6 +89,7 @@ impl Shared {
                 dropped = self.queue.dropped(),
                 "Tracker queue full; dropped the oldest outcome"
             );
+            crate::telemetry::metrics::dropped(crate::telemetry::metrics::DroppedQueue::Filing);
         }
     }
 

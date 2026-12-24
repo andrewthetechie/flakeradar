@@ -99,6 +99,7 @@ impl WebhookShared {
                 dropped = self.queue.dropped(),
                 "Webhook queue full; dropped the oldest batch"
             );
+            crate::telemetry::metrics::dropped(crate::telemetry::metrics::DroppedQueue::Webhook);
         }
     }
 
