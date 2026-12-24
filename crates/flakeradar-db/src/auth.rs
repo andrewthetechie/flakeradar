@@ -234,7 +234,12 @@ pub fn verify_password(password: &str, encoded: &str) -> Result<bool, AuthError>
     let parsed = PasswordHash::new(encoded).map_err(|error| {
         AuthError::Invalid(format!("stored password hash is unreadable: {error}"))
     })?;
-    match Argon2::default().verify_password(password.as_bytes(), &parsed) {
+    verdict(Argon2::default().verify_password(password.as_bytes(), &parsed))
+}
+
+/// Turns Argon2's answer into a password verdict or a failure.
+fn verdict(result: Result<(), Error>) -> Result<bool, AuthError> {
+    match result {
         Ok(()) => Ok(true),
         Err(Error::PasswordInvalid) => Ok(false),
         // What the stored hash asks for is wrong, not the server.
@@ -2036,12 +2041,28 @@ pub fn default_token_expiry(now: DateTimeWithTimeZone) -> DateTime<Utc> {
 
 #[cfg(test)]
 mod tests {
+    use argon2::password_hash::Error;
+
     use super::{
         AuthError, hash_secret, is_local_user, token_hint, user_scope, username_key,
-        validate_username,
+        validate_username, verdict,
     };
     use flakeradar_core::auth::{AccessLevel, UserOut};
     use flakeradar_test_support::TestDb;
+
+    #[test]
+    fn a_password_verdict_keeps_errors_apart_from_a_wrong_password() {
+        assert!(verdict(Ok(())).expect("a match"));
+        assert!(!verdict(Err(Error::PasswordInvalid)).expect("a wrong password"));
+        assert!(
+            matches!(verdict(Err(Error::OutOfMemory)), Err(AuthError::Hashing(_))),
+            "out of memory is no verdict"
+        );
+        assert!(
+            matches!(verdict(Err(Error::Version)), Err(AuthError::Invalid(_))),
+            "an unusable stored hash is invalid"
+        );
+    }
 
     #[test]
     fn a_token_hint_is_the_last_four_characters() {

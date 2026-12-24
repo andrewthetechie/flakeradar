@@ -7,8 +7,10 @@
     reason = "a test fails loudly when a fixture or an answer is not what it should be"
 )]
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use altcha::{Challenge, Payload, SolveChallengeOptions, solve_challenge};
@@ -40,6 +42,54 @@ const HOST: &str = "localhost:5173";
 const SECURE_ORIGIN: &str = "https://flake.example.com";
 const KEY_A: &str = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
 const KEY_B: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+
+/// When set, an allocation larger than [`FAIL_LARGE_ALLOCATIONS_AT`] fails.
+static FAIL_LARGE_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+
+/// The allocation size the out-of-memory test refuses while its guard is held.
+const FAIL_LARGE_ALLOCATIONS_AT: usize = 1024 * 1024 * 1024;
+
+/// The system allocator with a switch that fails an oversized allocation.
+struct TestAllocator;
+
+// SAFETY: every call forwards to the system allocator with the layout it was
+// given, after the test's size check.
+unsafe impl GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_LARGE_ALLOCATIONS.load(Ordering::SeqCst)
+            && layout.size() > FAIL_LARGE_ALLOCATIONS_AT
+        {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller upholds `GlobalAlloc`'s contract for `layout`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System.alloc` or `System.alloc_zeroed` with
+        // this `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: TestAllocator = TestAllocator;
+
+/// Makes the test allocator refuse a 4 TiB allocation until dropped.
+struct FailLargeAllocations;
+
+impl FailLargeAllocations {
+    fn start() -> Self {
+        FAIL_LARGE_ALLOCATIONS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for FailLargeAllocations {
+    fn drop(&mut self) {
+        FAIL_LARGE_ALLOCATIONS.store(false, Ordering::SeqCst);
+    }
+}
 
 /// A clock a test moves.
 #[derive(Debug, Clone)]
@@ -2123,12 +2173,10 @@ async fn a_right_password_that_stops_at_the_second_factor_is_recorded() {
     assert_eq!(site.count(entry).await, 1);
 }
 
-// Linux refuses the allocation outright unless it always overcommits.
-#[cfg(target_os = "linux")]
+// The test allocator refuses the 4 TiB hash, so the test does not depend on
+// the host's memory size or overcommit policy.
 #[tokio::test]
 async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_nobody() {
-    let mode = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").expect("the mode");
-    assert_ne!(mode.trim(), "1", "needs vm.overcommit_memory 0 or 2");
     // HTTPS, where a counted failure shows as a captcha demand.
     let site = site(&[("FLAKERADAR_PUBLIC_URL", SECURE_ORIGIN)]).await;
     site.user("ada", AccessLevel::Read, false).await;
@@ -2145,6 +2193,7 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
     // The stored hash now asks for 4 TiB.
     run("UPDATE users SET password_hash = replace(password_hash, 'm=19456', 'm=4294967295')").await;
 
+    let large = FailLargeAllocations::start();
     let log = CapturedLog::install();
     // More attempts than it takes to be asked for a captcha.
     for password in [PASSWORD, "not-the-password-9!", PASSWORD, PASSWORD] {
@@ -2167,6 +2216,7 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
         "{causes:?}"
     );
     drop(log);
+    drop(large);
 
     run("UPDATE users SET password_hash = replace(password_hash, 'm=4294967295', 'm=19456')").await;
     let reply = site.login("ada", "not-the-password-9!").await;
