@@ -45,10 +45,14 @@ date when the ingest API gets a new parameter.
 | `fail-on-error` | no (`false`) | `true` fails the step when the server does not accept a file after the upload retries. By default, reporting does not fail the build. |
 
 The action calculates `repo`, `commit_sha`, `branch`, `ci_run_id`,
-`ci_run_attempt`, `ci_job_id` (`job.check_run_id`), `pipeline`,
-`default_branch`, `forge_kind` (`github`) and `forge_address`
-(`GITHUB_SERVER_URL`) from the runner environment. It uploads each matched file
-with the same retry flags as the [raw call](#other-ci-systems). It writes the ids of
+`ci_run_attempt`, `ci_job_id` (`job.check_run_id`), `pipeline` and
+`default_branch` from the runner environment. It also sends `forge_address`
+from `GITHUB_SERVER_URL` and names the Forge from the runner. On GitHub Actions,
+including GitHub Enterprise Server, it sends `forge_kind=github`. On Forgejo
+Actions or Gitea Actions, where `FORGEJO_ACTIONS` or `GITEA_ACTIONS` is `true`,
+it sends `forge_kind=forgejo`. A runner that names no Forge kind gets neither
+parameter. The action uploads each matched file with the same retry flags as
+the [raw call](#other-ci-systems). It writes the ids of
 the accepted reports to its `report_ids` output, in upload order. It needs only
 bash, `curl` and `jq`, which are on GitHub-hosted runners.
 [`samples/github-actions-snippet.yml`](../samples/github-actions-snippet.yml)
@@ -137,8 +141,8 @@ Actions syntax. On another system, get the values of `repo`, `commit_sha`,
 | `pipeline` | no | The workflow file path, for example `.github/workflows/ci.yml`. The snippet gets it from `GITHUB_WORKFLOW_REF`. |
 | `default_branch` | no | The default branch of the repo. Flips on other branches do not count. |
 | `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so source links point at the test. |
-| `forge_kind` | no | The Forge kind for source links: `github`, `gitlab` or `forgejo`. Send it with `forge_address`. |
-| `forge_address` | no | The Forge web base URL, such as `https://github.com`. Send it with `forge_kind`. The newest upload that names a Forge wins for the Repo. See [Source links](github-issues.md#source-links). |
+| `forge_kind` | no | The Forge kind for source links: `github`, `gitlab` or `forgejo`. Send it with `forge_address`. On Forgejo Actions or Gitea Actions, send `forgejo`. |
+| `forge_address` | no | The Forge web base URL, such as `https://github.com`. Send it with `forge_kind`. On Forgejo Actions or Gitea Actions, send `GITHUB_SERVER_URL`. The newest upload that names a Forge wins for the Repo. See [Source links](github-issues.md#source-links). |
 
 When the server has stored the report, it answers
 `202 {"report_id": 7, "status": "pending"}`. `GET /api/reports/7` shows when
