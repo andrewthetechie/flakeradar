@@ -21,6 +21,7 @@ sea-orm = { workspace = true, features = [
   "macros",
   "runtime-tokio-rustls",
   "sqlx-postgres",
+  "tracing-spans",
   "with-chrono",
   "with-json",
 ] }

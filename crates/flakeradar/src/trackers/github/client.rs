@@ -15,12 +15,14 @@ use std::fmt;
 
 use anyhow::Context as _;
 use flakeradar_core::dto::MAX_ISSUE_NUMBER;
+use flakeradar_core::tracker::TrackerKind;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::settings::Secret;
+use crate::telemetry::spans::Peer;
 use crate::trackers::http::{Http, HttpError};
 use crate::trackers::policy::Verdict;
 
@@ -340,7 +342,7 @@ impl Api {
     #[must_use]
     pub(crate) fn from_http(token: Secret, base: &str, http: Http) -> Self {
         Self {
-            http,
+            http: http.for_peer(Peer::Tracker(TrackerKind::GitHub)),
             base: base.trim_end_matches('/').to_owned(),
             token,
         }

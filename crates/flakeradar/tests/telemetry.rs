@@ -20,17 +20,22 @@ use flakeradar::app::{AppState, build_app};
 use flakeradar::server::Server;
 use flakeradar::settings::telemetry::TelemetryWarning;
 use flakeradar::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
-use flakeradar::telemetry::spans::TARGET;
+use flakeradar::telemetry::spans::{self, TARGET};
+use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
 use flakeradar_core::auth::AccessLevel;
+use flakeradar_db::processing::ProcessingSettings;
 use flakeradar_test_support::{
     Behavior, Collector, MCP_PASSWORD, MCP_PUBLIC_URL, MCP_VERIFIER, MOCK_CLIENT_ID,
     MOCK_CLIENT_SECRET, MemoryAssets, MockProvider, ReceivedSpan, Reply, TestDb, TestTelemetry,
-    flushed, get, make_project, make_test_case, make_tracker, mcp_call, mcp_sign_in, post,
-    request_with_headers, send, settings, sign_in, telemetry, wait_until, within,
+    flushed, get, make_junit, make_project, make_report, make_test_case, make_tracker, mcp_call,
+    mcp_sign_in, post, request_with_headers, send, settings, sign_in, telemetry, wait_until,
+    within,
 };
 use opentelemetry::KeyValue;
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement, Value};
 use serde_json::json;
 use totp_rs::{Builder, Secret};
+use tracing::Instrument as _;
 use tracing_subscriber::EnvFilter;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -835,13 +840,207 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
     }
     // Only this server's own spans and the dashboard's: no request log span
     // and no library's.
-    for span in collector.spans() {
+    let spans = collector.spans();
+    assert!(
+        spans.iter().any(|span| span.name == "report.process"),
+        "Report processing was traced"
+    );
+    assert!(
+        spans.iter().any(|span| span.name == "webhook"),
+        "Webhook delivery was traced"
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|span| attribute(span, "peer.kind") == Some("webhook")),
+        "The outbound webhook call was traced"
+    );
+    for span in &spans {
+        let ours = [
+            "http.request.method",
+            "db.operation.name",
+            "report.id",
+            "task",
+            "db.system",
+        ]
+        .iter()
+        .any(|key| span.attributes.contains_key(*key))
+            || span.resource["service.name"] == "flakeradar-dashboard";
         assert!(
-            span.attributes.contains_key("http.request.method")
-                || span.resource["service.name"] == "flakeradar-dashboard",
-            "an unexpected span: {}",
-            span.name
+            ours,
+            "an unexpected span: {} {:?}",
+            span.name, span.attributes
         );
+        assert_ne!(
+            span.name, "request",
+            "the stdout request log span stays out"
+        );
+    }
+}
+
+/// Uploads one passing Report through `app` and answers the Report's id.
+async fn upload_through_app(app: &Router, token: &str, run: &str) -> i64 {
+    let reply = post(
+        app,
+        &format!("/api/ingest?repo=acme/app&commit_sha=c0ffee&branch=main&ci_run_id={run}"),
+        &[("x-api-key", token)],
+        PASSED,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    assert_eq!(
+        reply.json().get("duplicate"),
+        Some(&json!(false)),
+        "the upload is a new Report, not a duplicate"
+    );
+    reply
+        .json()
+        .get("report_id")
+        .and_then(serde_json::Value::as_i64)
+        .expect("a Report id")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn report_processing_links_the_upload_across_instances_and_after_a_retry() {
+    let db = TestDb::new().await.expect("a test database");
+    let caller = sign_in(&db, AccessLevel::Write, None);
+    let collector = Collector::start();
+    let first = telemetry(&collector, &[]);
+    let app = traced_app(&db, &first, &[]);
+    let first_report = upload_through_app(&app, &caller.token, "1").await;
+    flushed(&first);
+    let upload = collector
+        .spans()
+        .into_iter()
+        .find(|span| span.name == "POST /api/ingest")
+        .expect("the upload span");
+    let upload_trace = upload.trace_id.clone();
+
+    // A second process reads the stored trace context from the database.
+    let second = telemetry(&collector, &[]);
+    let outcome = DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("one Report is pending");
+    assert_eq!(
+        outcome.status,
+        flakeradar_core::model::ReportStatus::Processed
+    );
+    flushed(&second);
+    let report = collector
+        .spans()
+        .into_iter()
+        .find(|span| span.name == "report.process")
+        .expect("the processing span");
+    assert_eq!(
+        report.links[0].0, upload_trace,
+        "linked to the upload trace"
+    );
+    assert_ne!(
+        upload.resource["service.instance.id"], report.resource["service.instance.id"],
+        "the two instances are told apart"
+    );
+    assert_eq!(
+        outcome.trace,
+        Some(format!("00-{}-{}-01", report.trace_id, report.span_id))
+    );
+
+    // A manual retry must keep the upload's link and not adopt the retry request.
+    let report_id2 = upload_through_app(&app, &caller.token, "2").await;
+    assert_ne!(report_id2, first_report, "the retry is a new Report");
+    flushed(&second);
+    let second_upload_trace = collector
+        .spans()
+        .into_iter()
+        .rev()
+        .find(|span| span.name == "POST /api/ingest")
+        .map(|span| span.trace_id)
+        .expect("the second upload span");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE reports SET status = 'failed', error = 'retry me' WHERE id = {report_id2}"
+        ))
+        .await
+        .expect("the Report is marked failed");
+    let retried = post(
+        &app,
+        &format!("/api/reports/{report_id2}/retry"),
+        &[("x-api-key", &caller.token)],
+        "",
+    )
+    .await;
+    assert_eq!(retried.status, StatusCode::OK, "{}", retried.text());
+    flushed(&second);
+    let retry_trace = collector
+        .spans()
+        .into_iter()
+        .rev()
+        .find(|span| span.name == "POST /api/reports/{report_id}/retry")
+        .map(|span| span.trace_id)
+        .expect("the retry request span");
+    let outcome = DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("the retried Report is pending");
+    assert_eq!(
+        outcome.status,
+        flakeradar_core::model::ReportStatus::Processed
+    );
+    flushed(&second);
+    let retried_span = collector
+        .spans()
+        .into_iter()
+        .rfind(|span| span.name == "report.process")
+        .expect("the retried processing span");
+    assert_eq!(
+        retried_span.links[0].0, second_upload_trace,
+        "the retry keeps the upload link"
+    );
+    assert_ne!(
+        retried_span.links[0].0, retry_trace,
+        "the retry request is not the Report's upload"
+    );
+}
+
+#[tokio::test]
+async fn report_processing_succeeds_with_a_broken_collector() {
+    for behavior in [Behavior::Refuse, Behavior::Hang, Behavior::Unavailable] {
+        let db = TestDb::new().await.expect("a test database");
+        let collector = Collector::start();
+        collector.set(behavior);
+        let test = telemetry(
+            &collector,
+            &[
+                ("OTEL_BSP_SCHEDULE_DELAY", "1"),
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "500"),
+            ],
+        );
+        let project = make_project().create(&db).await;
+        make_report(&project, project.repo_id)
+            .body(&make_junit(&[("t", "passed")]))
+            .create(&db)
+            .await;
+        within("the processing", Duration::from_secs(10), async {
+            let outcome = DatabaseProcessor
+                .process_next(db.connection().clone(), ProcessingSettings::default())
+                .await
+                .expect("the claim answers")
+                .expect("one Report is pending");
+            assert_eq!(
+                outcome.status,
+                flakeradar_core::model::ReportStatus::Processed,
+                "{behavior:?}"
+            );
+        })
+        .await;
+        within(
+            "the shutdown",
+            Duration::from_secs(5),
+            test.into_telemetry().shutdown(Duration::from_millis(100)),
+        )
+        .await;
     }
 }
 
@@ -865,11 +1064,68 @@ async fn a_statement_span_leaves_without_its_sql_or_its_error_text() {
     flushed(&test);
 
     let spans = collector.spans();
-    let names: Vec<&str> = spans.iter().map(|span| span.name.as_str()).collect();
-    assert_eq!(names, ["sea_orm.query_one", "list tests"]);
-    assert_eq!(attribute(&spans[0], "db.system"), Some("postgresql"));
-    assert_eq!(spans[0].status_message, "");
+    assert_eq!(spans.len(), 2, "the statement and its operation");
+    let statement = spans
+        .iter()
+        .find(|span| span.name == "sea_orm.query_one")
+        .expect("the statement span");
+    assert!(
+        spans.iter().any(|span| span.name == "list tests"),
+        "the operation span"
+    );
+    assert_eq!(attribute(statement, "db.system"), Some("postgresql"));
+    assert_eq!(statement.status_message, "");
     assert!(!collector.contains("m4rk"));
+}
+
+/// A real failing statement has its parent and leaks neither SQL nor DB error text.
+#[tokio::test(flavor = "current_thread")]
+async fn a_real_statement_span_keeps_its_parent_and_hides_sql_and_error_text() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let parent = tracing::info_span!(target: TARGET, "list tests");
+    let answer: Result<_, sea_orm::DbErr> = async {
+        db.connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT CAST($1 AS integer)",
+                [Value::from("m4rk-db-error-value")],
+            ))
+            .await
+    }
+    .instrument(parent)
+    .await;
+    assert!(answer.is_err(), "the value is not an integer");
+    flushed(&test);
+
+    let spans = collector.spans();
+    let parent = spans
+        .iter()
+        .find(|span| span.name == "list tests")
+        .expect("the operation span");
+    let statement = spans
+        .iter()
+        .find(|span| span.name.starts_with("sea_orm."))
+        .expect("the real statement span");
+    assert_eq!(
+        statement.parent_span_id, parent.span_id,
+        "the statement sits under its operation"
+    );
+    assert_eq!(
+        statement.status_message, "",
+        "the error description is cleared"
+    );
+    assert_eq!(
+        statement.attributes.get("db.statement"),
+        None,
+        "SQL text is not exported"
+    );
+    assert!(!collector.contains("m4rk-db-error-value"));
+    assert!(!collector.contains("CAST"));
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
 }
 
 /// A request, an upload and its processing, as stdout shows them.
@@ -971,7 +1227,7 @@ async fn a_broken_collector_slows_nothing_and_shutdown_keeps_its_limit() {
         .await;
         if behavior == Behavior::Hang {
             let drops = test.stdout().matches("SpanDroppingStarted").count();
-            assert_eq!(drops, 1, "one warning: {}", test.stdout());
+            assert_eq!(drops, 2, "one warning per span queue: {}", test.stdout());
         }
         within(
             "the shutdown",
@@ -980,6 +1236,80 @@ async fn a_broken_collector_slows_nothing_and_shutdown_keeps_its_limit() {
         )
         .await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn statement_spans_cannot_push_out_the_report_root_when_the_queue_is_tiny() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    collector.set(Behavior::Hang);
+    let test = telemetry(
+        &collector,
+        &[
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "2"),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "1"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "150"),
+        ],
+    );
+    let root = spans::report(1, "junit", Duration::ZERO, None);
+    async {
+        for _ in 0..40 {
+            db.connection()
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT 1".to_owned(),
+                ))
+                .await
+                .expect("the query answers");
+        }
+    }
+    .instrument(root)
+    .await;
+    wait_until("report.process arrives", || async {
+        collector
+            .spans()
+            .iter()
+            .any(|span| span.name == spans::REPORT)
+    })
+    .await;
+    within(
+        "the shutdown",
+        Duration::from_secs(5),
+        test.into_telemetry().shutdown(Duration::from_millis(100)),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn flush_sends_spans_from_both_queues() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("OTEL_BSP_SCHEDULE_DELAY", "3600000")]);
+    let root = spans::report(1, "junit", Duration::ZERO, None);
+    async {
+        db.connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT 1".to_owned(),
+            ))
+            .await
+            .expect("the query answers");
+    }
+    .instrument(root)
+    .await;
+    flushed(&test);
+    let names: Vec<String> = collector
+        .spans()
+        .into_iter()
+        .map(|span| span.name)
+        .collect();
+    assert!(names.iter().any(|name| name == spans::REPORT), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.starts_with("sea_orm.")),
+        "{names:?}"
+    );
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
 }
 
 #[tokio::test]

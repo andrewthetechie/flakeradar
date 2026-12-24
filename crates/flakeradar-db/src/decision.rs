@@ -375,6 +375,7 @@ pub enum DecisionOut {
     clippy::too_many_arguments,
     reason = "the write names the Access Scope, Caller, IP, target, decision and read settings"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "set decision", skip_all, fields(db.operation.name = "set decision"))]
 pub async fn set_decision(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -471,6 +472,7 @@ pub async fn set_decision(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "clear expired decisions", skip_all, fields(db.operation.name = "clear expired decisions"))]
 pub async fn clear_expired(
     db: &impl ConnectionTrait,
     which: DecisionKind,

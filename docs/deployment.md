@@ -176,9 +176,10 @@ and the crate layout.
 ## Stop the server
 
 At a stop, FlakeRadar finishes the current requests for up to 25 seconds. It
-then stops the report processor. With the
-[OpenTelemetry export](telemetry.md) on, it then sends the queued records for
-up to 5 seconds. Give the process 40 seconds before you end it by force:
+then stops the report processor and the gauge reader and closes the database
+pool. With the [OpenTelemetry export](telemetry.md) on, it sends the queued
+records for up to 5 seconds. Give the process 40 seconds before you end it by
+force:
 
 - Docker Compose: `stop_grace_period: 40s`, which `docker-compose.yml` sets.
 - Kubernetes: `terminationGracePeriodSeconds: 40`.

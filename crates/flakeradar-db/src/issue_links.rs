@@ -347,6 +347,7 @@ async fn active_link(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "issue link of", skip_all, fields(db.operation.name = "issue link of"))]
 pub async fn link_of(
     db: &impl ConnectionTrait,
     target: IssueTarget,
@@ -485,6 +486,7 @@ async fn store_link_row(
 ///
 /// Returns [`LinkError::Refused`] for an unknown target or assignment refusal,
 /// and [`LinkError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "issue link context", skip_all, fields(db.operation.name = "issue link context"))]
 pub async fn link_context(
     db: &impl ConnectionTrait,
     access: &AccessScope,
@@ -758,6 +760,7 @@ async fn link_issue_inner(
     clippy::too_many_arguments,
     reason = "the write names the Access Scope, Caller, IP, target, issue and read settings"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "link issue", skip_all, fields(db.operation.name = "link issue"))]
 pub async fn link_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -797,6 +800,7 @@ pub async fn link_issue(
     clippy::too_many_arguments,
     reason = "the write names the Access Scope, Caller, IP, target, found issue and read settings"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "link found issue", skip_all, fields(db.operation.name = "link found issue"))]
 pub async fn link_issue_found(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -828,6 +832,7 @@ pub async fn link_issue_found(
 ///
 /// Returns [`LinkError::Refused`] for an unknown Test or Job and
 /// [`LinkError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "unlink issue", skip_all, fields(db.operation.name = "unlink issue"))]
 pub async fn unlink_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -891,6 +896,7 @@ pub async fn unlink_issue(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "linked for check", skip_all, fields(db.operation.name = "linked for check"))]
 pub async fn linked_for_check(
     db: &impl ConnectionTrait,
     target: EntityKind,
@@ -967,6 +973,7 @@ fn fk_violation(error: &DbErr) -> Option<String> {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] for a failure other than those three outcomes.
+#[tracing::instrument(target = "flakeradar_otel", name = "store filed link", skip_all, fields(db.operation.name = "store filed link"))]
 pub async fn store_filed_link(
     db: &impl ConnectionTrait,
     target: IssueTarget,
@@ -1070,6 +1077,7 @@ pub async fn store_filed_link(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "record issue check", skip_all, fields(db.operation.name = "record issue check"))]
 pub async fn record_check(
     db: &impl ConnectionTrait,
     target: IssueTarget,
@@ -1182,6 +1190,7 @@ const MAX_REOPEN_DAYS: i64 = 100_000;
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the read fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "reopenable links", skip_all, fields(db.operation.name = "reopenable links"))]
 pub async fn reopenable(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -1234,6 +1243,7 @@ pub async fn reopenable(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "clear fixed notes", skip_all, fields(db.operation.name = "clear fixed notes"))]
 pub async fn clear_fixed_notes(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -1299,6 +1309,7 @@ pub struct NoteRowState {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "stamp fixed note", skip_all, fields(db.operation.name = "stamp fixed note"))]
 pub async fn stamp_fixed_note(
     db: &impl ConnectionTrait,
     target: EntityKind,

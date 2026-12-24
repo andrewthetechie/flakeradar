@@ -3,6 +3,7 @@
 // Rust guideline compliant 2026-07-21
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -19,12 +20,12 @@ use opentelemetry_otlp::{
     WithExportConfig, WithHttpConfig,
 };
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::{self, BatchLogProcessor, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{Instrument, PeriodicReader, SdkMeterProvider, Stream};
 use opentelemetry_sdk::trace::{
     self, BatchSpanProcessor, IdGenerator as _, RandomIdGenerator, Sampler, SamplingResult,
-    SdkTracerProvider, ShouldSample, SpanData,
+    SdkTracerProvider, ShouldSample, SpanData, SpanProcessor,
 };
 use tracing::{Dispatch, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
@@ -399,25 +400,197 @@ fn log_exporter(export: &ExportSettings, signal: &SignalSettings) -> anyhow::Res
         .context("building the log exporter")
 }
 
+/// Admission to one span queue, until the batch leaves the exporter.
+///
+/// The SDK batch queue drops a span silently when its channel is full. This
+/// counter reserves one place for each accepted span until its exported batch
+/// finishes, so a full queue is refused here and counted in
+/// `flakeradar.queue.dropped`; the SDK channel never receives more spans than
+/// its own limit.
+#[derive(Debug)]
+struct SpanQueue {
+    limit: usize,
+    in_system: AtomicUsize,
+    warned: AtomicBool,
+    name: metrics::DroppedQueue,
+}
+
+impl SpanQueue {
+    fn new(limit: usize, name: metrics::DroppedQueue) -> Self {
+        Self {
+            limit,
+            in_system: AtomicUsize::new(0),
+            warned: AtomicBool::new(false),
+            name,
+        }
+    }
+
+    /// Reserves a place for one span, or answers `false` when the queue is full.
+    fn admit(&self) -> bool {
+        self.in_system
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.limit).then_some(current + 1)
+            })
+            .is_ok()
+    }
+
+    /// Releases the places of `count` spans whose batch left the exporter.
+    fn release(&self, count: usize) {
+        self.in_system.fetch_sub(count, Ordering::AcqRel);
+    }
+
+    /// Counts one span dropped because the queue is full.
+    fn drop_span(&self) {
+        metrics::dropped(self.name);
+        if !self.warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                name: "BatchSpanProcessor.SpanDroppingStarted",
+                target: "opentelemetry_sdk",
+                name = "BatchSpanProcessor.SpanDroppingStarted",
+                message = "BatchSpanProcessor dropped a Span due to queue full. No further log will be emitted for further drops until Shutdown.",
+            );
+        }
+    }
+}
+
+/// Holds the queue places of one batch until it leaves the exporter.
+#[derive(Debug)]
+struct AdmissionGuard {
+    queue: Arc<SpanQueue>,
+    count: usize,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.queue.release(self.count);
+    }
+}
+
 /// The last step before the wire: only what the allow-list names is sent.
 #[derive(Debug)]
-struct Listed(SpanExporter);
+struct Listed {
+    exporter: SpanExporter,
+    queue: Arc<SpanQueue>,
+}
 
 impl trace::SpanExporter for Listed {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        let _guard = AdmissionGuard {
+            queue: Arc::clone(&self.queue),
+            count: batch.len(),
+        };
         let listed: Vec<SpanData> = batch.into_iter().filter_map(allow::filter_span).collect();
         if listed.is_empty() {
             return Ok(());
         }
-        self.0.export(listed).await
+        self.exporter.export(listed).await
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
+        self.exporter.shutdown_with_timeout(timeout)
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        self.0.set_resource(resource);
+        self.exporter.set_resource(resource);
+    }
+}
+
+/// One span queue with admission counted before the SDK enqueue.
+#[derive(Debug)]
+struct AdmittedSpans {
+    inner: BatchSpanProcessor,
+    queue: Arc<SpanQueue>,
+}
+
+impl SpanProcessor for AdmittedSpans {
+    fn on_start(&self, span: &mut trace::Span, cx: &Context) {
+        self.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        if self.queue.admit() {
+            self.inner.on_end(span);
+        } else {
+            self.queue.drop_span();
+        }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+/// The two span queues: SeaORM statements in their own, so they cannot push out
+/// a request, Report or background span when a collector is slow.
+#[derive(Debug)]
+struct SplitSpans {
+    main: AdmittedSpans,
+    statements: AdmittedSpans,
+}
+
+/// Joins the two results of a processor call into one answer.
+fn combine(first: OTelSdkResult, second: OTelSdkResult) -> OTelSdkResult {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (first, second) => Err(OTelSdkError::InternalFailure(format!(
+            "a span processor failed: {first:?}, {second:?}"
+        ))),
+    }
+}
+
+/// Turns a joined worker result into its answer without panicking.
+fn joined(result: Result<OTelSdkResult, Box<dyn std::any::Any + Send>>) -> OTelSdkResult {
+    match result {
+        Ok(answer) => answer,
+        Err(_) => Err(OTelSdkError::InternalFailure(
+            "a span processor panicked".to_owned(),
+        )),
+    }
+}
+
+impl SpanProcessor for SplitSpans {
+    fn on_start(&self, span: &mut trace::Span, cx: &Context) {
+        self.main.on_start(span, cx);
+        self.statements.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        if span.name.starts_with("sea_orm.") {
+            self.statements.on_end(span);
+        } else {
+            self.main.on_end(span);
+        }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.main.force_flush());
+            let second = scope.spawn(|| self.statements.force_flush());
+            (joined(first.join()), joined(second.join()))
+        });
+        combine(first, second)
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.main.shutdown_with_timeout(timeout));
+            let second = scope.spawn(|| self.statements.shutdown_with_timeout(timeout));
+            (joined(first.join()), joined(second.join()))
+        });
+        combine(first, second)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.main.set_resource(resource);
+        self.statements.set_resource(resource);
     }
 }
 
@@ -457,20 +630,38 @@ impl ShouldSample for OwnDecision {
     }
 }
 
-fn tracer_provider(
+/// One batch processor of `export`, with its own exporter and queue.
+fn span_processor(
     export: &ExportSettings,
     signal: &SignalSettings,
-    resource: Resource,
-) -> anyhow::Result<SdkTracerProvider> {
+    label: metrics::DroppedQueue,
+) -> anyhow::Result<AdmittedSpans> {
     let limits = export.span_batch;
     let batch = trace::BatchConfigBuilder::default()
         .with_max_queue_size(limits.max_queue)
         .with_max_export_batch_size(limits.max_batch)
         .with_scheduled_delay(limits.delay)
         .build();
-    let processor = BatchSpanProcessor::builder(Listed(span_exporter(export, signal)?))
+    let queue = Arc::new(SpanQueue::new(limits.max_queue, label));
+    let listed = Listed {
+        exporter: span_exporter(export, signal)?,
+        queue: Arc::clone(&queue),
+    };
+    let inner = BatchSpanProcessor::builder(listed)
         .with_batch_config(batch)
         .build();
+    Ok(AdmittedSpans { inner, queue })
+}
+
+fn tracer_provider(
+    export: &ExportSettings,
+    signal: &SignalSettings,
+    resource: Resource,
+) -> anyhow::Result<SdkTracerProvider> {
+    let processor = SplitSpans {
+        main: span_processor(export, signal, metrics::DroppedQueue::Spans)?,
+        statements: span_processor(export, signal, metrics::DroppedQueue::StatementSpans)?,
+    };
     Ok(SdkTracerProvider::builder()
         .with_resource(resource)
         .with_sampler(OwnDecision::from(export.sampler))
@@ -573,13 +764,14 @@ mod tests {
 
     /// What one line at each of two levels writes through `telemetry`.
     fn stdout_of(telemetry: &Telemetry) -> String {
-        let sink = Sink::default();
+        let mut sink = Sink::default();
         let writer = sink.clone();
         let dispatch = telemetry.dispatch(EnvFilter::new("info"), move || writer.clone());
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::info!(name: "test.shown", "shown line");
             tracing::debug!(name: "test.hidden", "hidden line");
         });
+        std::io::Write::flush(&mut sink).expect("the test sink flushes");
         let bytes = sink.0.lock().expect("the sink").clone();
         String::from_utf8(bytes).expect("UTF-8")
     }
@@ -704,6 +896,21 @@ mod tests {
         assert!(!names.contains(&"x-from-the-environment"), "{names:?}");
     }
 
+    #[test]
+    fn a_panicked_processor_thread_becomes_an_internal_failure() {
+        let panicked = std::thread::spawn(|| -> opentelemetry_sdk::error::OTelSdkResult {
+            panic!("the test span processor panicked");
+        })
+        .join();
+        let error = super::joined(panicked).expect_err("the panic is an SDK failure");
+        match error {
+            opentelemetry_sdk::error::OTelSdkError::InternalFailure(reason) => {
+                assert_eq!(reason, "a span processor panicked");
+            }
+            other => panic!("unexpected SDK error: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn telemetry_with_nothing_built_only_writes_stdout_by_the_filter() {
         for settings in [TelemetrySettings::default(), export_settings()] {
@@ -778,7 +985,13 @@ mod tests {
         });
         export.retry = false;
         let signal = export.traces.as_ref().expect("traces");
-        let listed = Listed(span_exporter(export, signal).expect("the exporter builds"));
+        let listed = Listed {
+            exporter: span_exporter(export, signal).expect("the exporter builds"),
+            queue: Arc::new(super::SpanQueue::new(
+                8,
+                super::metrics::DroppedQueue::Spans,
+            )),
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

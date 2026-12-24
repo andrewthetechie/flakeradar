@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::Duration;
 
 use flakeradar_core::{
     defaults,
@@ -30,6 +31,7 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, Set, Statement, TransactionSession, TransactionTrait, Value,
 };
 use serde_json::{Value as JsonValue, json};
+use tracing::Instrument as _;
 
 use super::history::DayCounts;
 use super::rescore::{self, rescore};
@@ -78,6 +80,36 @@ pub struct ProcessingSettings {
     pub infra_min_tests: i64,
     /// Where "now" and "today" come from.
     pub clock: SharedClock,
+    /// The span that covers the work of one claimed Report.
+    pub report_span: fn(&reports::Model, Duration) -> ProcessingTrace,
+}
+
+/// The span of one claimed Report and its trace context.
+///
+/// The database layer cannot call OpenTelemetry, so the binary supplies the
+/// traceparent its export layer assigns to the span.
+pub struct ProcessingTrace {
+    /// The span that covers the work of the claimed Report.
+    pub span: tracing::Span,
+    /// The span's `traceparent`, when its trace is sampled.
+    pub traceparent: Option<String>,
+}
+
+impl Default for ProcessingTrace {
+    fn default() -> Self {
+        Self {
+            span: tracing::Span::none(),
+            traceparent: None,
+        }
+    }
+}
+
+impl fmt::Debug for ProcessingTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessingTrace")
+            .field("sampled", &self.traceparent.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ProcessingSettings {
@@ -92,8 +124,43 @@ impl Default for ProcessingSettings {
             infra_fail_share: defaults::INFRA_FAIL_SHARE,
             infra_min_tests: defaults::INFRA_MIN_TESTS,
             clock: std::sync::Arc::new(SystemClock),
+            report_span: no_report_span,
         }
     }
+}
+
+/// The span a test without telemetry gets: none at all.
+fn no_report_span(_report: &reports::Model, _queue_wait: Duration) -> ProcessingTrace {
+    ProcessingTrace::default()
+}
+
+/// The Repo and Project names of a claimed Report, read only for a live span.
+async fn report_scope(
+    db: &impl ConnectionTrait,
+    report: &reports::Model,
+    span: &tracing::Span,
+) -> Result<Option<(String, Option<String>)>, DbError> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT r.name AS repo, p.name AS project FROM repos r \
+             LEFT JOIN projects p ON p.id = $2 WHERE r.id = $1",
+            [
+                Value::from(report.repo_id),
+                report.project_id.map_or(Value::Int(None), Value::from),
+            ],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let repo: String = get(&row, "repo")?;
+    let project: Option<String> = get(&row, "project")?;
+    span.record("repo", repo.as_str());
+    if let Some(project) = project.as_deref() {
+        span.record("project", project);
+    }
+    Ok(Some((repo, project)))
 }
 
 impl fmt::Debug for ProcessingSettings {
@@ -132,6 +199,12 @@ pub struct ProcessOutcome {
     pub tier_changes: Vec<TierChange>,
     /// The retries already spent on this Report after a requeue.
     pub retry_count: i32,
+    /// The processing trace's `traceparent`, when its trace is sampled.
+    pub trace: Option<String>,
+    /// The Repo's name, read only when the processing span is enabled.
+    pub repo: Option<String>,
+    /// The Project's name, read only when the processing trace is enabled.
+    pub project: Option<String>,
 }
 
 /// A processing failure: whether a retry could succeed, and the text to store.
@@ -294,6 +367,27 @@ impl Counts {
     }
 }
 
+/// Records `report.outcome = aborted` if processing ends before an outcome.
+struct OutcomeGuard<'a> {
+    span: &'a tracing::Span,
+    recorded: bool,
+}
+
+impl OutcomeGuard<'_> {
+    fn record(&mut self, outcome: &'static str) {
+        self.span.record("report.outcome", outcome);
+        self.recorded = true;
+    }
+}
+
+impl Drop for OutcomeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.span.record("report.outcome", "aborted");
+        }
+    }
+}
+
 /// Claim and process the oldest pending Report; `None` when the queue is empty.
 ///
 /// The work runs in a SAVEPOINT: on any error it is rolled back and, in the same
@@ -314,51 +408,106 @@ pub async fn process_next(
         transaction.rollback().await?;
         return Ok(None);
     };
-    let savepoint = transaction.begin().await?;
-    match process_report(&savepoint, report, settings).await {
-        Ok(outcome) => {
-            savepoint.commit().await?;
-            transaction.commit().await?;
-            Ok(Some(outcome))
+    let queue_wait = (settings.clock.now() - report.created_at)
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let trace = (settings.report_span)(report, queue_wait);
+    let processing_span = trace.span.clone();
+    let mut outcome_guard = OutcomeGuard {
+        span: &processing_span,
+        recorded: false,
+    };
+    let scope = if trace.span.is_disabled() {
+        None
+    } else {
+        match report_scope(&transaction, report, &trace.span).await {
+            Ok(found) => found,
+            Err(error) => {
+                outcome_guard.record("error");
+                return Err(error);
+            }
         }
-        Err(error) => {
-            savepoint.rollback().await?;
-            let message: String = error.message.chars().take(ERROR_MAX).collect();
-            if error.transient
-                && i64::from(report.retry_count) < i64::from(settings.max_report_retries)
-            {
-                requeue_report(report, Some(&message));
-                let retry_count = report.retry_count;
+    };
+    let answer: Result<ProcessOutcome, DbError> = async {
+        let savepoint = transaction.begin().await?;
+        match process_report(&savepoint, report, settings).await {
+            Ok(outcome) => {
+                savepoint.commit().await?;
+                transaction.commit().await?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                let message: String = error.message.chars().take(ERROR_MAX).collect();
+                if error.transient
+                    && i64::from(report.retry_count) < i64::from(settings.max_report_retries)
+                {
+                    requeue_report(report, Some(&message));
+                    let retry_count = report.retry_count;
+                    write_report(report, &transaction).await?;
+                    transaction.commit().await?;
+                    return Ok(ProcessOutcome {
+                        report_id: report.id,
+                        status: ReportStatus::Pending,
+                        run_id: None,
+                        counts: None,
+                        touched_test_ids: Vec::new(),
+                        error: Some(message),
+                        touched_job_ids: Vec::new(),
+                        tier_changes: Vec::new(),
+                        retry_count,
+                        trace: None,
+                        repo: None,
+                        project: None,
+                    });
+                }
+                let now = settings.clock.now();
+                fail_report(report, now, &message);
                 write_report(report, &transaction).await?;
                 transaction.commit().await?;
-                return Ok(Some(ProcessOutcome {
+                Ok(ProcessOutcome {
                     report_id: report.id,
-                    status: ReportStatus::Pending,
+                    status: ReportStatus::Failed,
                     run_id: None,
                     counts: None,
                     touched_test_ids: Vec::new(),
                     error: Some(message),
                     touched_job_ids: Vec::new(),
                     tier_changes: Vec::new(),
-                    retry_count,
-                }));
+                    retry_count: report.retry_count,
+                    trace: None,
+                    repo: None,
+                    project: None,
+                })
             }
-            let now = settings.clock.now();
-            fail_report(report, now, &message);
-            write_report(report, &transaction).await?;
-            transaction.commit().await?;
-            Ok(Some(ProcessOutcome {
-                report_id: report.id,
-                status: ReportStatus::Failed,
-                run_id: None,
-                counts: None,
-                touched_test_ids: Vec::new(),
-                error: Some(message),
-                touched_job_ids: Vec::new(),
-                tier_changes: Vec::new(),
-                retry_count: report.retry_count,
-            }))
         }
+    }
+    .instrument(processing_span.clone())
+    .await;
+    let outcome_word = match &answer {
+        Ok(outcome) => outcome_word(outcome),
+        Err(_) => "error",
+    };
+    outcome_guard.record(outcome_word);
+    let outcome = answer?;
+    let (repo, project) = match scope {
+        Some((repo, project)) => (Some(repo), project),
+        None => (None, None),
+    };
+    Ok(Some(ProcessOutcome {
+        trace: trace.traceparent,
+        repo,
+        project,
+        ..outcome
+    }))
+}
+
+/// The `report.outcome` word of one processing outcome.
+const fn outcome_word(outcome: &ProcessOutcome) -> &'static str {
+    match outcome.status {
+        ReportStatus::Processed => "processed",
+        ReportStatus::Failed => "failed",
+        ReportStatus::Pending => "requeued",
     }
 }
 
@@ -450,6 +599,7 @@ async fn process_junit_report(
 ///
 /// A Default-branch change rescored the whole Repo, so its Tier changes stay
 /// silent wherever they came from (ADR 0009).
+#[tracing::instrument(target = "flakeradar_otel", name = "finish report", skip_all, fields(db.operation.name = "finish report"))]
 async fn finish_report(
     db: &impl ConnectionTrait,
     report: &mut reports::Model,
@@ -480,6 +630,9 @@ async fn finish_report(
             tier_changes
         },
         retry_count: report.retry_count,
+        trace: None,
+        repo: None,
+        project: None,
     })
 }
 
@@ -487,16 +640,22 @@ async fn finish_report(
 ///
 /// The body moves to the blocking thread, because the parser owns the bytes it
 /// reads and the row keeps its own copy for the status write.
+#[tracing::instrument(target = "flakeradar_otel", name = "parse report", skip_all, fields(db.operation.name = "parse report"))]
 async fn parse_report(report: &reports::Model) -> Result<ClassifiedReport, ProcessError> {
     let (body, line_base) = stored_junit_body(report);
     let body = body.to_vec();
-    let parsed = tokio::task::spawn_blocking(move || classify_report(&body, i64::from(line_base)))
-        .await
-        .map_err(|error| ProcessError::permanent(format!("RuntimeError: {error}")))?;
+    let span = tracing::Span::current();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        classify_report(&body, i64::from(line_base))
+    })
+    .await
+    .map_err(|error| ProcessError::permanent(format!("RuntimeError: {error}")))?;
     Ok(parsed?)
 }
 
 /// Writes the Project root the Report named, when it differs from the stored one.
+#[tracing::instrument(target = "flakeradar_otel", name = "write project root", skip_all, fields(db.operation.name = "write project root"))]
 async fn write_project_root(
     db: &impl ConnectionTrait,
     report: &reports::Model,
@@ -516,6 +675,7 @@ async fn write_project_root(
 }
 
 /// Stores the Run this Report becomes, and answers its id.
+#[tracing::instrument(target = "flakeradar_otel", name = "store run", skip_all, fields(db.operation.name = "store run"))]
 async fn store_run(
     db: &impl ConnectionTrait,
     report: &reports::Model,
@@ -539,6 +699,7 @@ async fn store_run(
 }
 
 /// Upserts the Report's Tests, then builds its Executions off the async thread.
+#[tracing::instrument(target = "flakeradar_otel", name = "build executions", skip_all, fields(db.operation.name = "build executions"))]
 async fn build_executions(
     db: &impl ConnectionTrait,
     parsed: ClassifiedReport,
@@ -547,7 +708,9 @@ async fn build_executions(
     now: DateTimeWithTimeZone,
 ) -> Result<BuiltExecutions, ProcessError> {
     let ids = upsert_test_cases(db, project_id, &parsed, now).await?;
+    let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || -> Result<BuiltExecutions, ProcessError> {
+        let _entered = span.enter();
         let plan = execution::build_executions(&parsed, &ids, run_id, now)?;
         Ok(write_plan(plan, &parsed))
     })
@@ -556,6 +719,7 @@ async fn build_executions(
 }
 
 /// Stores this Report's Executions and the Tests' newest status.
+#[tracing::instrument(target = "flakeradar_otel", name = "store executions", skip_all, fields(db.operation.name = "store executions"))]
 async fn store_executions(
     db: &impl ConnectionTrait,
     executions: Vec<test_executions::ActiveModel>,
@@ -582,6 +746,7 @@ async fn store_executions(
 /// streaks off a bad runner. The Executions stay stored, counted and
 /// listed. A Run under the floor is never judged, because a small suite that fails
 /// entirely most likely has a broken Test.
+#[tracing::instrument(target = "flakeradar_otel", name = "mark infra suspect", skip_all, fields(db.operation.name = "mark infra suspect"))]
 async fn mark_infra_suspect(
     db: &impl ConnectionTrait,
     run_id: i32,
@@ -712,6 +877,7 @@ struct LatestTest {
 }
 
 /// Inserts unseen Tests; returns `{fingerprint: test_case_id}` for all of them.
+#[tracing::instrument(target = "flakeradar_otel", name = "upsert tests", skip_all, fields(db.operation.name = "upsert tests"))]
 async fn upsert_test_cases(
     db: &impl ConnectionTrait,
     project_id: i32,
@@ -774,6 +940,7 @@ async fn upsert_test_cases(
 }
 
 /// The bulk update of Tests' last status and Location.
+#[tracing::instrument(target = "flakeradar_otel", name = "update latest tests", skip_all, fields(db.operation.name = "update latest tests"))]
 async fn update_latest_tests(
     db: &impl ConnectionTrait,
     latest: &[LatestTest],
@@ -816,6 +983,7 @@ async fn update_latest_tests(
 /// Stores a reported Default branch on the Repo; `true` when it changed.
 ///
 /// A Report that names none never clears a known one.
+#[tracing::instrument(target = "flakeradar_otel", name = "apply default branch", skip_all, fields(db.operation.name = "apply default branch"))]
 async fn apply_default_branch(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -878,6 +1046,7 @@ async fn process_pipeline_report(
 
 /// Upserts the report's Pipeline and Jobs, returning every Job id by name and
 /// the Jobs whose `summary` flag this report changed.
+#[tracing::instrument(target = "flakeradar_otel", name = "store pipeline jobs", skip_all, fields(db.operation.name = "store pipeline jobs"))]
 async fn upsert_pipeline_jobs(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -966,15 +1135,19 @@ async fn upsert_pipeline_jobs(
     Ok((job_ids, flag_changed))
 }
 
+/// What storing one Report's Job executions changed.
+type InsertedJobExecutions = (Counts, BTreeSet<i32>, BTreeMap<i32, DayCounts>);
+
 /// Inserts the report's Job executions, deduplicated by `(job_id, ci_job_id)`.
 ///
 /// Only brand-new executions count toward scoring and today's history.
+#[tracing::instrument(target = "flakeradar_otel", name = "store job executions", skip_all, fields(db.operation.name = "store job executions"))]
 async fn insert_pipeline_job_executions(
     db: &impl ConnectionTrait,
     payload: &PipelineReportIn,
     job_ids: &BTreeMap<String, i32>,
     now: DateTimeWithTimeZone,
-) -> Result<(Counts, BTreeSet<i32>, BTreeMap<i32, DayCounts>), ProcessError> {
+) -> Result<InsertedJobExecutions, ProcessError> {
     let mut exec_rows: Vec<PipelineExecution> = Vec::with_capacity(payload.jobs.len());
     for job in &payload.jobs {
         let job_id = job_ids.get(&job.name).copied().ok_or_else(|| {
@@ -1080,6 +1253,7 @@ fn insert_job_executions_sql(
 }
 
 /// Writes every Job's last status from the executions this report inserted.
+#[tracing::instrument(target = "flakeradar_otel", name = "update job last status", skip_all, fields(db.operation.name = "update job last status"))]
 async fn update_job_last_status(
     db: &impl ConnectionTrait,
     payload: &PipelineReportIn,
@@ -1233,7 +1407,7 @@ mod tests {
         .expect("a payload");
         // No Job id is known for the name, so nothing is written.
         update_job_last_status(
-            &sea_orm::DatabaseConnection::default(),
+            &flakeradar_test_support::unavailable_pool().await,
             &payload,
             &std::collections::BTreeMap::new(),
             &std::collections::BTreeSet::new(),

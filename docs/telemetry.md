@@ -4,10 +4,11 @@ FlakeRadar can send data to an OpenTelemetry collector that you run. It uses
 OTLP, the OpenTelemetry protocol, over HTTP. Without an endpoint, FlakeRadar
 sends nothing and opens no connection.
 
-Repo and Project names are part of the data. The Scopes of FlakeRadar do not
-apply in your monitoring system. Anyone who can read the data there can read
-those names. Read [What leaves the server](#what-leaves-the-server) before you
-turn the export on.
+Repo and Project names are part of the data. So is a Tracker name, as the
+label of one metric. The Scopes of FlakeRadar do not apply in your monitoring
+system. Anyone who can read the data there can read those names. Read
+[What leaves the server](#what-leaves-the-server) before you turn the export
+on.
 
 ## Traces of requests, and logs
 
@@ -73,7 +74,10 @@ file says how to run it.
 Each API and MCP request is one span, named by its method and route, such as
 `GET /api/tests/{test_id}/history`. An unknown path has only the method. A
 method that is not a standard one has the name `HTTP`. The time includes
-authentication.
+authentication. The span leaves out `url.path`: a path can name a Repo before
+the access check. It reports `url.scheme` as `http`, the scheme of the direct
+connection: FlakeRadar serves plain HTTP behind its proxy and never trusts
+`Forwarded` or `X-Forwarded-Proto`.
 
 These requests have no span:
 
@@ -146,6 +150,7 @@ and each log field that is not on the list.
 | Repo and Project name | Yes, after the access check |
 | Caller kind and number | Yes |
 | Report, Test, Job and CI run numbers | Yes |
+| Tracker name | Yes, only as the `tracker` label of `flakeradar.tracker_failing` |
 | Raw path, query string, headers, request and response bodies | No |
 | Username, token name, client IP address | No |
 | Test name, branch, search text | No |
@@ -165,13 +170,167 @@ only the host of the webhook.
 
 ## Database, processing and background traces
 
-FlakeRadar exports no spans for database queries, report processing, background
-work or outbound calls yet.
+### Database
+
+A database operation is one span with a short fixed name, such as `list
+tests`. Each statement that the operation runs sits under it as a `SeaORM`
+span. FlakeRadar does not copy the statement text into its spans, and the
+allow-list drops the database's error text, so neither leaves the process. A
+statement has a span only inside another span of FlakeRadar; a query with no
+parent span, such as the standby lock check, is not traced.
+
+Statement spans have their own export queue, with the same size as the span
+queue. When a collector is slow, statement spans can be dropped, but they never
+push out a request, processing, background or outbound span. A Report of 40,000
+Cases makes about 400 to 500 spans, most of them statement spans. For large
+Reports, raise `OTEL_BSP_MAX_QUEUE_SIZE` (at most `65536`) and keep a share of
+the traces with a sampler.
+
+### Report processing
+
+The processor starts a new trace when it claims a Report. The `report.process`
+span has the Report's id, its kind, its Repo and Project, the time it waited in
+the queue and its outcome: `processed`, `failed`, `requeued`, `error` or
+`aborted` when the processor stopped or panicked before an outcome. Its spans
+follow the steps: parse, store, rescore and finish. Each step is a named
+database operation span, such as `store run`. The query that claims the Report
+runs outside the trace, so an idle poll starts none.
+
+The upload's trace context is stored on the Report in the
+`reports.trace_context` column, so a Report links to its upload even when
+another replica processes it. A Report whose upload trace was not sampled has
+no link. A manual retry keeps the link of the original upload and does not
+adopt the retry request. A poll that claims no Report starts no trace.
+
+### Background work
+
+Each run of the retention prune, the issue sync and the weekly digest is one
+trace. Issue filing and webhook delivery run later from queues in memory, so
+each of them starts its own trace and links it to the processing trace that
+queued the work. A processed Report with no ready Tracker opens no filing trace.
+A filing or webhook span names the Repo and Project when every piece of its work
+belongs to one. A failed background root records `error.type`: the status code
+of a refused delivery, `transport` when no answer arrived, or `database` when a
+query failed.
+
+### Outbound calls
+
+Each try of an outbound call is one `http.client` span, with the method, the
+status, the host and the port. An error status sets `error.type` to the status
+code. A transport failure, a timeout, a cancellation, an invalid redirect or a
+local request failure sets it to `transport`; a response over the size limit
+sets it to `too_large`. FlakeRadar never sends `traceparent` to GitHub, a
+Tracker, a webhook, the Identity provider or a metadata server.
+
+The `peer.kind` attribute names the destination: `github`, `gitlab`, `forgejo`,
+`plugin`, `webhook`, `oidc.discovery`, `oidc.jwks`, `oidc.token`,
+`oidc.userinfo` or `oauth.metadata`.
+
+A Tracker call also has `url.template`, which is a fixed path pattern for the
+request. The pattern names no Repo or Project. A path that matches no pattern
+has no template. A webhook span has only the host and no path or template. An
+Identity provider span has the host and no path or query. A fetch of a client
+metadata document has neither a destination nor a path.
+
+The outbound spans of a Tracker retry or a webhook retry are one span for each
+attempt.
 
 ## Metrics
 
-FlakeRadar records no metrics for OTLP yet. Use
-[`/metrics`](monitoring.md#metrics) for metrics.
+Set the same endpoint to export traces, logs and metrics. Set only
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` to export metrics alone, and set
+`OTEL_METRICS_EXPORTER=none` to turn metrics off while the other signals keep
+exporting. `OTEL_METRIC_EXPORT_INTERVAL` sets the time between two metric
+exports, in milliseconds; the default is 60000.
+
+FlakeRadar measures durations and counts from its spans. It does not record
+these measurements when metric export is off. The trace sampler does not
+change a metric: a span dropped from the trace still records its duration and
+count.
+
+### Measurements
+
+These measurements are sent only over OTLP and are not in
+[`/metrics`](monitoring.md#metrics).
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `http.server.request.duration` | Histogram | `s` | `http.request.method`, `http.route`, `http.response.status_code`, `error.type`, `url.scheme` |
+| `http.server.active_requests` | Up-down counter | `{request}` | `http.request.method` |
+| `db.client.operation.duration` | Histogram | `s` | `db.operation.name`, `db.system.name`, `error.type` |
+| `http.client.request.duration` | Histogram | `s` | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port`, `url.scheme` |
+| `flakeradar.report.processing.duration` | Histogram | `s` | `report.kind`, `report.outcome` |
+| `flakeradar.report.queue.wait` | Histogram | `s` | `report.kind` |
+| `flakeradar.queue.dropped` | Counter | `{item}` | `queue` (`filing`, `webhook`, `spans` or `statement_spans`) |
+
+`flakeradar.queue.dropped` counts work dropped by the in-memory filing and
+webhook queues and spans dropped when either span export queue is full: `spans`
+for request, Report, background and outbound spans, and `statement_spans` for
+SeaORM statement spans.
+`http.route` is absent for an unknown path. `url.template` and the Repo or
+Project name are never metric labels. The `server.address` label of an outbound
+call is a host only, never its path. The server's `url.scheme` is `http`, the
+direct connection scheme; an outbound call reports the scheme of its URL.
+
+`report.outcome` is one of `processed`, `failed`, `requeued`, `error` or
+`aborted`. Background spans record `error.type`, but no background duration
+metric exists, so that field is never a metric label.
+
+`error.type` is the status code for a server 5xx response and for a client 4xx
+or 5xx response. A server 4xx response has no `error.type`: the HTTP
+conventions leave the span status of a server 4xx unset, so it is not an error
+there. A cancelled request or one whose handler panics records its duration
+with no `http.response.status_code` and no `error.type`.
+
+The histograms use these bucket boundaries, in seconds:
+
+- `http.server.request.duration` and `http.client.request.duration`: 0.005,
+  0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10.
+- `db.client.operation.duration`: 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
+  0.25, 0.5, 1, 2.5, 5, 10.
+- `flakeradar.report.processing.duration` and `flakeradar.report.queue.wait`:
+  0.1, 0.5, 1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600.
+
+The HTTP and database lists are the ones the OpenTelemetry semantic
+conventions advise. The Report lists run from a fraction of a second to one
+hour: processing takes seconds to minutes, and a queue backlog can hold a
+Report for up to an hour.
+
+### Operational gauges
+
+The eight gauges of `/metrics` use one definition for both outputs. The OTLP
+name is the OpenTelemetry style name; the standard translation to Prometheus
+gives the `/metrics` name. FlakeRadar reads the gauges once at start-up and
+then once each export interval on each replica.
+
+| OTLP name | `/metrics` name | Unit | Label |
+|---|---|---|---|
+| `flakeradar.reports` | `flakeradar_reports` | `{report}` | `status` |
+| `flakeradar.oldest_pending_report_age` | `flakeradar_oldest_pending_report_age_seconds` | `s` | none |
+| `flakeradar.processor_leader` | `flakeradar_processor_leader` | none | none |
+| `flakeradar.tests` | `flakeradar_tests` | `{test}` | `tier` |
+| `flakeradar.jobs` | `flakeradar_jobs` | `{job}` | `tier` |
+| `flakeradar.tracker_failing` | `flakeradar_tracker_failing` | none | `tracker` |
+| `flakeradar.last_report_processed_timestamp` | `flakeradar_last_report_processed_timestamp_seconds` | `s` | none |
+| `flakeradar.totp_unreadable_secrets` | `flakeradar_totp_unreadable_secrets` | `{user}` | none |
+
+If a database read fails, that export leaves the gauges out and never repeats
+an old value. A reading older than two export intervals is not sent. As with
+`/metrics`, a failed read of the unreadable 2FA secret count omits only that
+gauge. The first failed read logs one warning and the first successful read
+after it logs one info; the database error text is never logged.
+
+At a stop, the gauge reader is stopped within the 5-second shutdown limit before
+the database pool closes, and the last export sends the last fresh reading even
+when a read is waiting on a vanished database.
+
+`flakeradar.tracker_failing` keeps the Tracker name as its `tracker` label, as
+`/metrics` does. A Tracker name is often a host name, and it reaches your
+monitoring system. No other metric carries a Tracker name, Repo name, Project
+name, id or URL template.
+
+Prometheus can receive these metrics over OTLP itself. See
+[Metrics](monitoring.md#metrics).
 
 ## Dashboard telemetry
 

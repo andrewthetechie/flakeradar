@@ -59,6 +59,7 @@ const SELECT_USERS_FOR_UPDATE: &str = "SELECT u.id, u.username, u.access_level, 
 ///
 /// Returns [`DbError::UnusableStoredValue`] for a stored Access level this
 /// version does not know, or [`DbError::Database`] when a query fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "list group mappings", skip_all, fields(db.operation.name = "list group mappings"))]
 pub async fn list_rules(db: &impl ConnectionTrait) -> Result<Vec<MappingRule>, DbError> {
     let mut rules: Vec<MappingRule> = Vec::new();
     for row in rows(
@@ -102,6 +103,7 @@ pub async fn list_rules(db: &impl ConnectionTrait) -> Result<Vec<MappingRule>, D
 ///
 /// Returns [`DbError::UnusableStoredValue`] for an unusable stored value or the
 /// database error when a query fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "preview group mappings", skip_all, fields(db.operation.name = "preview group mappings"))]
 pub async fn preview_rules(
     db: &impl ConnectionTrait,
     rules: &[MappingRule],
@@ -137,6 +139,7 @@ pub async fn preview_rules(
     clippy::too_many_lines,
     reason = "the lock order, checks and set-based apply read best in one transaction"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "replace group mappings", skip_all, fields(db.operation.name = "replace group mappings"))]
 pub async fn replace_rules(
     db: &(impl ConnectionTrait + TransactionTrait),
     rules: &[MappingRule],
@@ -609,6 +612,7 @@ fn access_facts(access: &MappedAccess) -> JsonValue {
     clippy::too_many_arguments,
     reason = "the entry names the row, its old and new access, the actor and the request"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "record access update", skip_all, fields(db.operation.name = "record access update"))]
 pub(crate) async fn record_access_update(
     db: &impl ConnectionTrait,
     user_id: i64,
@@ -703,6 +707,7 @@ pub fn no_access_placeholder() -> MappedAccess {
     clippy::too_many_arguments,
     reason = "the write updates the row, its Repos and one Audit entry"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "apply mapped access", skip_all, fields(db.operation.name = "apply mapped access"))]
 pub(crate) async fn apply_mapped_access(
     db: &impl ConnectionTrait,
     user_id: i64,
@@ -749,6 +754,7 @@ pub(crate) async fn apply_mapped_access(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "apply no access", skip_all, fields(db.operation.name = "apply no access"))]
 pub(crate) async fn apply_no_access(
     db: &impl ConnectionTrait,
     user_id: i64,

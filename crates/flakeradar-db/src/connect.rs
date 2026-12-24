@@ -170,6 +170,9 @@ fn apply_shared(mut options: ConnectOptions, settings: DbSettings) -> ConnectOpt
     options.statement_timeout(settings.command_timeout());
     options.acquire_timeout(ACQUIRE_TIMEOUT);
     options.sqlx_logging_level(log::LevelFilter::Debug);
+    // The export never carries SQL, so do not copy the text into every
+    // statement span only for the allow-list to remove it.
+    options.record_stmt_in_spans(false);
     options.set_application_name(DATABASE_APPLICATION_NAME);
     options
 }
@@ -242,6 +245,10 @@ mod tests {
             options.get_sqlx_logging_level(),
             log::LevelFilter::Debug,
             "statement logging sits at debug so the default log stays readable"
+        );
+        assert!(
+            !options.get_record_stmt_in_spans(),
+            "statement text stays out of spans"
         );
     }
 

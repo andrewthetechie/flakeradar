@@ -401,7 +401,7 @@ impl Server {
     /// and closing the pool afterwards are best effort: the process is on its
     /// way out, and a failure there changes nothing a caller could act on.
     pub async fn serve(
-        self,
+        mut self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         // The drain bound must run from the shutdown signal and not from the
@@ -461,6 +461,10 @@ impl Server {
         };
         refusals::shutdown(&self.pool, &self.refusals, REFUSAL_SHUTDOWN_TIMEOUT).await;
         self.worker.stop().await;
+        // Stop the gauge reader before the pool closes: a read in flight holds a
+        // connection that `close` waits for, and stopping it now leaves its last
+        // fresh reading for the final export below.
+        self.gauges.stop(SHUTDOWN_LIMIT).await;
         if let Err(error) = self.pool.close().await {
             tracing::warn!(
                 name: "server.pool_close_failed",
@@ -487,8 +491,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{digest_task, is_loopback_host, warn_startup, webhook_task};
+    use super::{Server, digest_task, is_loopback_host, warn_startup, webhook_task};
     use crate::settings::Settings;
+    use crate::telemetry::export::Telemetry;
 
     /// Settings built from `pairs`.
     fn settings(pairs: &[(&str, &str)]) -> Settings {
@@ -520,14 +525,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_lifespan_builds_a_digest_worker_only_when_a_schedule_and_urls_are_set() {
+    #[tokio::test]
+    async fn the_lifespan_builds_a_digest_worker_only_when_a_schedule_and_urls_are_set() {
         // The process clock the lifespan hands the task; a unit test never reads
         // the instant it answers, and the worker only stores the handle.
         let clock: flakeradar_db::clock::SharedClock = Arc::new(flakeradar_db::clock::SystemClock);
-        // A disconnected handle: building the task stores the pool and opens
+        // An unreachable pool: building the task stores the pool and opens
         // nothing, so gating needs no database.
-        let pool = sea_orm::DatabaseConnection::default();
+        let pool = flakeradar_test_support::unavailable_pool().await;
 
         assert!(
             digest_task(
@@ -578,6 +583,21 @@ mod tests {
         for host in ["0.0.0.0", "::", "flake.example.com"] {
             assert!(!is_loopback_host(host), "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn starting_with_metrics_off_spawns_no_gauge_task() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let settings = settings(&[
+            ("FLAKERADAR_DATABASE_URL", db.url()),
+            ("FLAKERADAR_PORT", "0"),
+        ]);
+        let server = Server::start_with_telemetry(settings, Telemetry::off())
+            .await
+            .expect("the server starts");
+        assert!(!server.gauges.is_running());
     }
 
     #[tokio::test]

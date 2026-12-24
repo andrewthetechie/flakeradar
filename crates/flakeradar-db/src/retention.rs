@@ -194,6 +194,7 @@ fn batch_limit(batch: i64) -> u64 {
 ///
 /// Returns [`DbError::Database`] when a statement fails; the caller's
 /// transaction is then rolled back and nothing in this round is kept.
+#[tracing::instrument(target = "flakeradar_otel", name = "prune", skip_all, fields(db.operation.name = "prune"))]
 pub async fn prune(
     db: &impl ConnectionTrait,
     now: DateTimeWithTimeZone,
@@ -300,6 +301,7 @@ pub async fn prune(
 }
 
 /// Deletes one batch of processed Reports older than `cutoff`.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete processed reports", skip_all, fields(db.operation.name = "delete processed reports"))]
 async fn delete_processed_reports(
     db: &impl ConnectionTrait,
     cutoff: DateTimeWithTimeZone,
@@ -327,6 +329,7 @@ async fn delete_processed_reports(
 ///
 /// A failed Report carries the moment it failed; the fallback covers a row that
 /// failed before it was processed.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete failed reports", skip_all, fields(db.operation.name = "delete failed reports"))]
 async fn delete_failed_reports(
     db: &impl ConnectionTrait,
     cutoff: DateTimeWithTimeZone,
@@ -377,6 +380,7 @@ const JOB_EXECUTIONS: Executions = Executions {
 ///
 /// The owners are read before the delete, because a deleted row no longer names
 /// one; they are what the round rescores.
+#[tracing::instrument(target = "flakeradar_otel", name = "expire executions", skip_all, fields(db.operation.name = "expire executions"))]
 async fn expire_executions(
     db: &impl ConnectionTrait,
     executions: &Executions,
@@ -413,6 +417,7 @@ async fn expire_executions(
 }
 
 /// Deletes one batch of Runs old enough to expire and left with no Execution.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete empty runs", skip_all, fields(db.operation.name = "delete empty runs"))]
 async fn delete_empty_runs(
     db: &impl ConnectionTrait,
     cutoff: DateTimeWithTimeZone,
@@ -472,6 +477,7 @@ const JOB_HISTORY: History = History {
 };
 
 /// Deletes one batch of Score history rows by their (owner, day) key.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete history", skip_all, fields(db.operation.name = "delete history"))]
 async fn delete_history(
     db: &impl ConnectionTrait,
     history: &History,
@@ -499,6 +505,7 @@ async fn delete_history(
 /// A Test with no Executions left scores 0 and leaves the leaderboard, and one
 /// with Executions left is scored on what remains. Losing old Executions is not
 /// news, so the Notifications this would send are counted and dropped (ADR 0009).
+#[tracing::instrument(target = "flakeradar_otel", name = "drop silent tier changes", skip_all, fields(db.operation.name = "drop silent tier changes"))]
 async fn drop_silent_tier_changes(
     db: &impl ConnectionTrait,
     stale_tests: &[i32],
@@ -536,6 +543,7 @@ async fn drop_silent_tier_changes(
 ///
 /// Returns [`DbError::Database`] when a statement fails, after rolling that
 /// round back.
+#[tracing::instrument(target = "flakeradar_otel", name = "run prune", skip_all, fields(db.operation.name = "run prune"))]
 pub async fn run_prune(
     db: &DatabaseConnection,
     retention: &RetentionSettings,

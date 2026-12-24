@@ -150,6 +150,7 @@ pub struct RecentExecution {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "recent executions", skip_all, fields(db.operation.name = "recent executions"))]
 pub async fn recent_executions(
     db: &impl ConnectionTrait,
     test_id: i32,
@@ -180,6 +181,7 @@ pub async fn recent_executions(
 /// The window is the overall one, with no Default-branch arm, so older
 /// Default-branch failures that the newest `window` Executions no longer reach do
 /// not count.
+#[tracing::instrument(target = "flakeradar_otel", name = "window failures", skip_all, fields(db.operation.name = "window failures"))]
 async fn window_failures(
     db: &impl ConnectionTrait,
     test_ids: &[i32],
@@ -278,6 +280,7 @@ fn gate_clauses(
 }
 
 /// Resolves one Repo's Tracker and Destination, caching the answer for the batch.
+#[tracing::instrument(target = "flakeradar_otel", name = "resolved for repo", skip_all, fields(db.operation.name = "resolved for repo"))]
 async fn resolved_for_repo(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -305,6 +308,7 @@ async fn resolved_for_repo(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "filing test candidates", skip_all, fields(db.operation.name = "filing test candidates"))]
 pub async fn test_candidates(
     db: &impl ConnectionTrait,
     test_ids: &[i32],
@@ -367,6 +371,7 @@ pub async fn test_candidates(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "filing job candidates", skip_all, fields(db.operation.name = "filing job candidates"))]
 pub async fn job_candidates(
     db: &impl ConnectionTrait,
     job_ids: &[i32],
@@ -489,6 +494,7 @@ fn note_statement(kind: EntityKind) -> String {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "filing note candidates", skip_all, fields(db.operation.name = "filing note candidates"))]
 pub async fn note_candidates(
     db: &impl ConnectionTrait,
     kind: EntityKind,

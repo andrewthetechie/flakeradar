@@ -5,10 +5,14 @@
 
 use std::time::Duration;
 
+use flakeradar_core::tracker::TrackerKind;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
 use serde_json::Value;
+use tracing::Instrument as _;
 use url::Url;
+
+use crate::telemetry::spans::{self, Peer};
 
 /// The total deadline for one Tracker call, including redirects.
 ///
@@ -207,6 +211,7 @@ pub enum HttpError {
 #[derive(Debug, Clone)]
 pub struct Http {
     client: Client,
+    peer: Option<Peer>,
 }
 
 impl Http {
@@ -218,7 +223,15 @@ impl Http {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
             client: build_client()?,
+            peer: None,
         })
+    }
+
+    /// Tags this client with the Tracker kind its outbound spans name.
+    #[must_use]
+    pub(crate) fn for_peer(mut self, peer: Peer) -> Self {
+        self.peer = Some(peer);
+        self
     }
 
     /// Builds an HTTP wrapper over a caller-provided client builder.
@@ -229,7 +242,10 @@ impl Http {
     pub fn with_client_build(
         build: impl FnOnce() -> anyhow::Result<Client>,
     ) -> anyhow::Result<Self> {
-        Ok(Self { client: build()? })
+        Ok(Self {
+            client: build()?,
+            peer: None,
+        })
     }
 
     /// The underlying client, for a caller that needs only its configuration.
@@ -276,101 +292,343 @@ impl Http {
     ) -> Result<HttpResponse, HttpError> {
         let initial = request_url(url)?;
         let base_origin = initial.origin().ascii_serialization();
-        let mut current = initial.clone();
+        let mut current = initial;
         let write = !matches!(method, Method::GET | Method::HEAD);
         for hop in 0..=MAX_REDIRECTS {
-            let mut request = self.client.request(method.clone(), current.clone());
-            for (name, value) in extra_headers {
-                let header = HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
-                let header_value = HeaderValue::from_str(value)
-                    .map_err(|_error| HttpError::Address("bad request header value".to_owned()))?;
-                request = request.header(header, header_value);
-            }
-            if let Some(token) = token.filter(|value| !value.is_empty())
-                && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+            match self
+                .send_hop(
+                    &method,
+                    &current,
+                    token,
+                    extra_headers,
+                    body,
+                    &base_origin,
+                    write,
+                    hop,
+                )
+                .await?
             {
-                request = request.header(AUTHORIZATION, value);
+                Hop::Final(response) => return Ok(response),
+                Hop::Follow(target) => current = target,
             }
-            if let Some(body) = body {
-                request = request.header(CONTENT_TYPE, "application/json").json(body);
-            }
-            let mut response = request.send().await.map_err(|error| {
-                HttpError::Transport(transport_text(error, token.unwrap_or("")))
-            })?;
+        }
+        Err(HttpError::TooManyRedirects)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one hop carries the request policy, the current address and the hop number"
+    )]
+    async fn send_hop(
+        &self,
+        method: &Method,
+        current: &Url,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&Value>,
+        base_origin: &str,
+        write: bool,
+        hop: usize,
+    ) -> Result<Hop, HttpError> {
+        let span = self.peer.map_or_else(tracing::Span::none, |peer| {
+            let template = template(peer, current.path());
+            spans::outbound(method, peer, Some(current), template)
+        });
+        let guard = spans::OutboundGuard::new(&span);
+        async {
+            let operation = self.client.request(method.clone(), current.clone());
+            let request = match build_request(operation, token, extra_headers, body) {
+                Ok(request) => request,
+                Err(error) => {
+                    guard.finish(None);
+                    return Err(error);
+                }
+            };
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    guard.finish(None);
+                    return Err(HttpError::Transport(transport_text(
+                        error,
+                        token.unwrap_or(""),
+                    )));
+                }
+            };
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             let location = headers
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            if response
-                .content_length()
-                .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
-            {
-                return Err(HttpError::TooLarge);
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| HttpError::Transport(transport_text(error, token.unwrap_or(""))))?
-            {
-                if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
+            let bytes = match read_limited_body(response, token.unwrap_or("")).await {
+                Ok(bytes) => bytes,
+                Err(BodyFailure::TooLarge) => {
+                    guard.fail(Some(status), "too_large");
                     return Err(HttpError::TooLarge);
+                }
+                Err(BodyFailure::Transport(message)) => {
+                    guard.fail(Some(status), "transport");
+                    return Err(HttpError::Transport(message));
+                }
+            };
+            let text = mask(&String::from_utf8_lossy(&bytes), token.unwrap_or(""));
+            after_response(
+                &guard,
+                status,
+                headers,
+                text,
+                location,
+                current,
+                base_origin,
+                write,
+                token,
+                hop,
+            )
+        }
+        .instrument(span)
+        .await
+    }
+}
+
+/// Handles one answered hop: a final answer, a follow, or a redirect refusal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one hop carries the request policy, the guard and the current address"
+)]
+fn after_response(
+    guard: &spans::OutboundGuard,
+    status: u16,
+    headers: HeaderMap,
+    text: String,
+    location: Option<String>,
+    current: &Url,
+    base_origin: &str,
+    write: bool,
+    token: Option<&str>,
+    hop: usize,
+) -> Result<Hop, HttpError> {
+    let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+    if redirect && let Some(location_value) = location.as_deref() {
+        let Some(target) = current.join(location_value).ok() else {
+            guard.fail(Some(status), "transport");
+            return Err(HttpError::Address(
+                "redirect has an invalid Location".to_owned(),
+            ));
+        };
+        if let Err(error) = validate_request_url(&target) {
+            guard.fail(Some(status), "transport");
+            return Err(error);
+        }
+        let target_origin = target.origin().ascii_serialization();
+        let different_origin = target_origin != base_origin;
+        let has_credential = token.is_some_and(|value| !value.is_empty());
+        if write {
+            guard.finish(Some(status));
+            return Ok(final_hop(
+                status,
+                headers,
+                text,
+                location,
+                current,
+                different_origin && has_credential,
+                hop > 0,
+            ));
+        }
+        if different_origin && has_credential {
+            guard.finish(Some(status));
+            return Ok(final_hop(
+                status,
+                headers,
+                text,
+                location,
+                current,
+                true,
+                hop > 0,
+            ));
+        }
+        if hop == MAX_REDIRECTS {
+            guard.fail(Some(status), "transport");
+            return Err(HttpError::TooManyRedirects);
+        }
+        guard.finish(Some(status));
+        return Ok(Hop::Follow(target));
+    }
+    guard.finish(Some(status));
+    Ok(final_hop(
+        status,
+        headers,
+        text,
+        location,
+        current,
+        false,
+        hop > 0,
+    ))
+}
+
+/// One final outbound answer as a `Hop`.
+fn final_hop(
+    status: u16,
+    headers: HeaderMap,
+    text: String,
+    location: Option<String>,
+    current: &Url,
+    cross_origin_redirect: bool,
+    redirected: bool,
+) -> Hop {
+    Hop::Final(HttpResponse {
+        status,
+        headers,
+        text,
+        final_url: current.as_str().to_owned(),
+        location,
+        cross_origin_redirect,
+        redirected,
+    })
+}
+/// Adds the credential, the extra headers and the JSON body to one request.
+fn build_request(
+    mut request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Result<reqwest::RequestBuilder, HttpError> {
+    for (name, value) in extra_headers {
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|_error| HttpError::Address("bad request header value".to_owned()))?;
+        request = request.header(header, header_value);
+    }
+    if let Some(token) = token.filter(|value| !value.is_empty())
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        request = request.header(AUTHORIZATION, value);
+    }
+    if let Some(body) = body {
+        request = request.header(CONTENT_TYPE, "application/json").json(body);
+    }
+    Ok(request)
+}
+
+/// Why a bounded body read stopped.
+enum BodyFailure {
+    /// The response body passed [`RESPONSE_LIMIT_BYTES`].
+    TooLarge,
+    /// The connection failed while reading the body.
+    Transport(String),
+}
+
+/// Reads a response body up to [`RESPONSE_LIMIT_BYTES`].
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    token: &str,
+) -> Result<Vec<u8>, BodyFailure> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
+    {
+        return Err(BodyFailure::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
+                    return Err(BodyFailure::TooLarge);
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-            if redirect && let Some(location_value) = location.as_deref() {
-                let target = current.join(location_value).ok().ok_or_else(|| {
-                    HttpError::Address("redirect has an invalid Location".to_owned())
-                })?;
-                validate_request_url(&target)?;
-                let target_origin = target.origin().ascii_serialization();
-                let different_origin = target_origin != base_origin;
-                let has_credential = token.is_some_and(|value| !value.is_empty());
-                if write {
-                    return Ok(HttpResponse {
-                        status,
-                        headers,
-                        text: mask(&text, token.unwrap_or("")),
-                        final_url: current.as_str().to_owned(),
-                        location,
-                        cross_origin_redirect: different_origin && has_credential,
-                        redirected: hop > 0,
-                    });
-                }
-                if different_origin && has_credential {
-                    return Ok(HttpResponse {
-                        status,
-                        headers,
-                        text: mask(&text, token.unwrap_or("")),
-                        final_url: current.as_str().to_owned(),
-                        location,
-                        cross_origin_redirect: true,
-                        redirected: hop > 0,
-                    });
-                }
-                if hop == MAX_REDIRECTS {
-                    return Err(HttpError::TooManyRedirects);
-                }
-                current = target;
-                continue;
-            }
-            return Ok(HttpResponse {
-                status,
-                headers,
-                text: mask(&text, token.unwrap_or("")),
-                final_url: current.as_str().to_owned(),
-                location,
-                cross_origin_redirect: false,
-                redirected: hop > 0,
-            });
+            Ok(None) => return Ok(bytes),
+            Err(error) => return Err(BodyFailure::Transport(transport_text(error, token))),
         }
-        Err(HttpError::TooManyRedirects)
     }
+}
+
+/// What one hop of a request does next.
+enum Hop {
+    /// The final answer, or a redirect this policy does not follow.
+    Final(HttpResponse),
+    /// The same-origin address a read follows to.
+    Follow(Url),
+}
+
+/// The fixed templates of GitHub's paths, none carrying a Repo name.
+const GITHUB_TEMPLATES: &[&str] = &[
+    "/user",
+    "/repos/{owner}/{repo}",
+    "/repos/{owner}/{repo}/issues",
+    "/repos/{owner}/{repo}/issues/{number}",
+    "/repos/{owner}/{repo}/issues/{number}/comments",
+];
+
+/// The fixed templates of GitLab's paths, none carrying a project name.
+const GITLAB_TEMPLATES: &[&str] = &[
+    "/api/v4/user",
+    "/api/v4/projects/{project}",
+    "/api/v4/projects/{project}/issues",
+    "/api/v4/projects/{project}/issues/{iid}",
+    "/api/v4/projects/{project}/issues/{iid}/notes",
+];
+
+/// The fixed templates of Forgejo's paths, none carrying a Repo name.
+const FORGEJO_TEMPLATES: &[&str] = &[
+    "/api/v1/repos/issues/search",
+    "/api/v1/repos/{owner}/{repo}/issues/pinned",
+    "/api/v1/repos/{owner}/{repo}/labels",
+    "/api/v1/repos/{owner}/{repo}/issues",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}/labels",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}/labels/{label}",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}/comments",
+];
+
+/// The fixed templates of the plugin contract's paths.
+const PLUGIN_TEMPLATES: &[&str] = &[
+    "/v1/describe",
+    "/v1/issues",
+    "/v1/issues/comment",
+    "/v1/issues/close",
+    "/v1/issues/reopen",
+    "/v1/issues/find",
+    "/v1/issues/states",
+];
+
+/// The fixed path template one Tracker call matches, or `None`.
+///
+/// The template matches a suffix of whole segments, so a Tracker address with
+/// a path prefix still gets its template. The longest match wins, so a Repo
+/// named like a path part cannot select a shorter template. A Repo or project
+/// name is a wildcard segment, and no part of the real path is ever recorded.
+fn template(peer: Peer, path: &str) -> Option<&'static str> {
+    let templates: &[&str] = match peer {
+        Peer::Tracker(TrackerKind::GitHub) => GITHUB_TEMPLATES,
+        Peer::Tracker(TrackerKind::GitLab) => GITLAB_TEMPLATES,
+        Peer::Tracker(TrackerKind::Forgejo) => FORGEJO_TEMPLATES,
+        Peer::Tracker(TrackerKind::Plugin) => PLUGIN_TEMPLATES,
+        _ => return None,
+    };
+    templates
+        .iter()
+        .copied()
+        .filter(|pattern| matches_template(pattern, path))
+        .max_by_key(|pattern| pattern.matches('/').count())
+}
+
+/// Whether whole segments at the end of `path` match `template`.
+fn matches_template(template: &str, path: &str) -> bool {
+    let expected: Vec<&str> = template.trim_start_matches('/').split('/').collect();
+    let actual: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if actual.len() < expected.len() {
+        return false;
+    }
+    let start = actual.len() - expected.len();
+    actual.iter().skip(start).zip(expected).all(|(got, want)| {
+        if want.starts_with('{') {
+            !got.is_empty()
+        } else {
+            *got == want
+        }
+    })
 }
 
 /// The scrubbed text of a transport failure, naming a timeout plainly.
@@ -426,6 +684,126 @@ mod tests {
     use super::{ERROR_TEXT_MAX, Http, RESPONSE_LIMIT_BYTES, validate_address};
 
     const TOKEN: &str = "ghs_super_secret_token_value_1234567890";
+
+    #[test]
+    fn a_template_matches_the_whole_path_of_each_tracker_kind() {
+        use flakeradar_core::tracker::TrackerKind;
+
+        use crate::telemetry::spans::{OidcCall, Peer};
+
+        let cases = [
+            (
+                TrackerKind::GitHub,
+                "/repos/acme/issues/issues",
+                "/repos/{owner}/{repo}/issues",
+            ),
+            (
+                TrackerKind::GitHub,
+                "/repos/acme/projects/issues/12/comments",
+                "/repos/{owner}/{repo}/issues/{number}/comments",
+            ),
+            (
+                TrackerKind::GitLab,
+                "/api/v4/projects/acme%2Fapp/issues/7/notes",
+                "/api/v4/projects/{project}/issues/{iid}/notes",
+            ),
+            (
+                TrackerKind::Forgejo,
+                "/api/v1/repos/acme/issues/issues/3/labels/4",
+                "/api/v1/repos/{owner}/{repo}/issues/{number}/labels/{label}",
+            ),
+            (
+                TrackerKind::Plugin,
+                "/v1/issues/comment",
+                "/v1/issues/comment",
+            ),
+        ];
+        for (kind, path, expected) in cases {
+            assert_eq!(
+                super::template(Peer::Tracker(kind), path),
+                Some(expected),
+                "{kind:?} {path}"
+            );
+            let template = super::template(Peer::Tracker(kind), path).expect("a template");
+            assert!(!template.contains("acme"), "{template}");
+            assert!(!template.starts_with("/repos/acme"), "{template}");
+        }
+        for path in [
+            "/repos/acme/app/issues/12/comments/extra",
+            "/repos/issues/app/issues/12/unknown",
+        ] {
+            assert_eq!(
+                super::template(Peer::Tracker(TrackerKind::GitHub), path),
+                None,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            super::template(Peer::Tracker(TrackerKind::GitHub), "/repos/acme/app"),
+            Some("/repos/{owner}/{repo}")
+        );
+        assert_eq!(
+            super::template(Peer::Oidc(OidcCall::Discovery), "/v1/describe"),
+            None
+        );
+        assert_eq!(
+            super::template(Peer::Tracker(TrackerKind::Plugin), "/v1/describe"),
+            Some("/v1/describe")
+        );
+        assert!(!super::matches_template("/a/{}/{}", "/a//b"));
+        assert!(!super::matches_template("/a/{}", "/a/b/c"));
+    }
+
+    #[test]
+    fn a_prefixed_base_matches_a_template_and_a_repo_named_like_a_part_stays_out() {
+        use flakeradar_core::tracker::TrackerKind;
+
+        use crate::telemetry::spans::Peer;
+
+        let cases = [
+            (
+                TrackerKind::GitHub,
+                "/api/v3/repos/acme/app/issues",
+                "/repos/{owner}/{repo}/issues",
+            ),
+            (
+                TrackerKind::GitLab,
+                "/gitlab/api/v4/projects/acme%2Fapp/issues/7",
+                "/api/v4/projects/{project}/issues/{iid}",
+            ),
+            (
+                TrackerKind::Forgejo,
+                "/forgejo/api/v1/repos/issues/search",
+                "/api/v1/repos/issues/search",
+            ),
+            (
+                TrackerKind::Plugin,
+                "/flakeradar/v1/describe",
+                "/v1/describe",
+            ),
+        ];
+        for (kind, path, expected) in cases {
+            assert_eq!(
+                super::template(Peer::Tracker(kind), path),
+                Some(expected),
+                "{kind:?} {path}"
+            );
+        }
+        for path in [
+            "/repos/repos/app/issues",
+            "/api/v3/repos/repos/app/issues",
+            "/repos/acme/issues/issues",
+            "/repos/issues/app/issues/12/comments",
+        ] {
+            let template = super::template(Peer::Tracker(TrackerKind::GitHub), path)
+                .expect("the path names a known endpoint");
+            assert!(
+                template.starts_with("/repos/{owner}/{repo}/"),
+                "{path}: {template}"
+            );
+            assert!(!template.contains("acme"), "{template}");
+        }
+    }
 
     #[test]
     fn addresses_accept_private_and_subpaths_but_refuse_bad_urls() {
@@ -629,6 +1007,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one stub server covers the redirect and request-refusal cases"
+    )]
     async fn redirect_edge_cases_and_bad_headers_are_reported() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -639,6 +1021,13 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/badloc"))
             .respond_with(ResponseTemplate::new(302).insert_header("location", "http://[::1"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bad-target"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", "ftp://example.com/next"),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -669,6 +1058,20 @@ mod tests {
             .await
             .expect_err("an invalid Location is refused");
         assert!(matches!(bad, super::HttpError::Address(_)), "{bad}");
+        let refused_target = http
+            .send(
+                Method::GET,
+                &format!("{}/bad-target", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("a redirect to a non-http target is refused");
+        assert!(
+            matches!(refused_target, super::HttpError::Address(_)),
+            "{refused_target}"
+        );
         let looped = http
             .send(
                 Method::GET,
@@ -711,6 +1114,41 @@ mod tests {
             matches!(bad_value, super::HttpError::Address(_)),
             "{bad_value}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracker_request_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("the address");
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("a connection");
+            std::future::pending::<()>().await;
+        });
+        let http = Http::with_client_build(|| Ok(reqwest::Client::builder().build()?))
+            .expect("the client builds");
+        let began = tokio::time::Instant::now();
+        let error = http
+            .send(
+                Method::GET,
+                &format!("http://{address}/slow"),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("the deadline is enforced");
+        assert!(
+            matches!(&error, super::HttpError::Transport(message) if message == "the request timed out"),
+            "{error:?}"
+        );
+        assert_eq!(
+            began.elapsed(),
+            std::time::Duration::from_secs(super::TIMEOUT_SECONDS)
+        );
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
