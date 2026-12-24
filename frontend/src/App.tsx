@@ -240,7 +240,7 @@ export default function App() {
           <section className="rounded-xl border border-line bg-surface px-4 py-10 text-center text-text-2">
             No CI run selected. Open one from a Test or Job execution, or add{" "}
             <code className="font-mono text-text">
-              ?view=ci-run&amp;repo=owner/name&amp;ci_run=12345678
+              ?view=ci-run&amp;repo=group/subgroup/name&amp;ci_run=12345678
             </code>{" "}
             to the URL.
           </section>

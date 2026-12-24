@@ -185,7 +185,9 @@ async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
     let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
     assert_eq!(
         body["title"],
-        json!("[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@example.com")
+        json!(
+            "[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@\u{200b}example.com"
+        )
     );
 }
 
@@ -3308,6 +3310,7 @@ impl github::Tracker for CreatedRateLimited {
 
     fn limits(&self) -> github::TrackerLimits {
         github::TrackerLimits {
+            title_max_chars: 100,
             body_max_chars: 100,
             state_batch: 1,
         }
@@ -3361,6 +3364,24 @@ impl github::Tracker for CreatedRateLimited {
         _issues: &'a [github::IssueRef],
     ) -> flakeradar::BoxFuture<'a, Result<Vec<github::IssueOutcome>, github::TrackerError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn find_issue<'a>(
+        &'a self,
+        _destination: &'a str,
+        _key: Option<&'a str>,
+        _url: Option<&'a str>,
+    ) -> flakeradar::BoxFuture<'a, Result<github::FoundIssue, github::TrackerError>> {
+        Box::pin(async {
+            Err(github::TrackerError {
+                verdict: github::Verdict::Other,
+                retry_after: None,
+                detail: "not used".to_owned(),
+                remaining: None,
+                status: None,
+                unstamped: false,
+            })
+        })
     }
 }
 

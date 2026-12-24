@@ -174,16 +174,42 @@ pub struct TrackerRow {
 
 impl TrackerRow {
     /// The web address issue URLs use, without a trailing slash.
+    ///
+    /// A Tracker address is the web base, and the REST base is derived from it.
+    /// One trailing `/api/v3`, `/api/v4` or `/api/v1` is removed from an
+    /// address that includes it, including under a subpath.
     #[must_use]
     pub fn web_base(&self) -> String {
-        let address = self.address.trim_end_matches('/');
-        if address.eq_ignore_ascii_case("https://github.com") {
-            return "https://github.com".to_owned();
+        web_base_from_address(&self.address)
+    }
+}
+
+/// The web base of a Tracker address, without a trailing slash or REST suffix.
+fn web_base_from_address(address: &str) -> String {
+    let address = address.trim_end_matches('/');
+    if address.eq_ignore_ascii_case("https://github.com") {
+        return "https://github.com".to_owned();
+    }
+    for suffix in ["/api/v3", "/api/v4", "/api/v1"] {
+        if let Some(base) = address.strip_suffix(suffix) {
+            return base.to_owned();
         }
+    }
+    address.to_owned()
+}
+
+/// The exact bare Forge address migration 0012 wrote for existing Repos.
+const LEGACY_GITHUB_FORGE: &str = "github.com";
+
+/// Canonicalizes the legacy bare `github.com` Forge address.
+///
+/// Other bare hosts stay as they are stored, so the canonicalization never
+/// guesses a scheme for a value that the migration did not write.
+fn canonical_forge_address(address: String) -> String {
+    if address == LEGACY_GITHUB_FORGE {
+        "https://github.com".to_owned()
+    } else {
         address
-            .strip_suffix("/api/v3")
-            .unwrap_or(address)
-            .to_owned()
     }
 }
 
@@ -192,8 +218,17 @@ impl TrackerRow {
 pub struct RepoForge {
     /// The Forge kind.
     pub kind: ForgeKind,
-    /// The Forge address, such as `github.com`.
+    /// The Forge web address, such as `https://github.com`.
     pub address: String,
+}
+
+/// The Forge a Repo's source links use, with its web base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSourceForge {
+    /// The Forge kind.
+    pub kind: ForgeKind,
+    /// The Forge web base, without a trailing slash.
+    pub base: String,
 }
 
 /// A Repo's Tracker, Destination override, default choice and Forge.
@@ -898,7 +933,10 @@ fn assignment_from_row(row: &sea_orm::QueryResult) -> Result<RepoAssignment, DbE
                 what: "a Forge kind",
                 detail: kind,
             })?;
-            Some(RepoForge { kind, address })
+            Some(RepoForge {
+                kind,
+                address: canonical_forge_address(address),
+            })
         }
         _ => None,
     };
@@ -1021,6 +1059,148 @@ pub async fn assign_repo(
     assignments
         .remove(repo)
         .ok_or_else(|| TrackerError::NotFound(format!("Repo {repo} not found")))
+}
+
+/// Writes one Repo's manual Forge, or clears it when `forge` is `None`.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::NotFound`] for a missing Repo and
+/// [`TrackerError::Database`] when the statement fails.
+pub async fn set_repo_forge(
+    db: &impl ConnectionTrait,
+    repo: &str,
+    forge: Option<&RepoForge>,
+) -> Result<(), TrackerError> {
+    let (kind, address) = match forge {
+        Some(forge) => (
+            Some(forge.kind.as_str().to_owned()),
+            Some(forge.address.clone()),
+        ),
+        None => (None, None),
+    };
+    let done = db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE repos SET forge_kind = $2, forge_address = $3 WHERE name = $1",
+            [
+                Value::from(repo.to_owned()),
+                kind.map_or(Value::String(None), Value::from),
+                address.map_or(Value::String(None), Value::from),
+            ],
+        ))
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(TrackerError::NotFound(format!("Repo {repo} not found")));
+    }
+    Ok(())
+}
+
+/// The Forge each requested Repo's source links use, keyed by Repo name.
+///
+/// The first known Forge wins: the manual Forge on the Repo, then the Repo's
+/// effective Tracker when its kind is a Forge (disabled or not), then
+/// `https://github.com` when a Pipeline of the Repo uses the `github` provider.
+/// A plugin Tracker is not a Forge. Repos with no known Forge are omitted.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails, or
+/// [`DbError::UnusableStoredValue`] for a stored Forge or Tracker kind this
+/// version does not know.
+pub async fn source_forges_for_repos(
+    db: &impl ConnectionTrait,
+    repos: &[String],
+) -> Result<BTreeMap<String, RepoSourceForge>, DbError> {
+    let mut forges = BTreeMap::new();
+    if repos.is_empty() {
+        return Ok(forges);
+    }
+    let sql = "SELECT r.name AS repo_name, r.forge_kind, r.forge_address, \
+        tr.kind AS tracker_kind, tr.address AS tracker_address, \
+        EXISTS (SELECT 1 FROM pipelines p WHERE p.repo_id = r.id AND p.provider = 'github') \
+            AS has_github_pipeline \
+        FROM repos r \
+        LEFT JOIN trackers manual ON manual.id = r.tracker_id \
+        LEFT JOIN trackers def ON def.is_default \
+        LEFT JOIN trackers tr ON tr.id = CASE WHEN r.use_default_tracker THEN def.id \
+            ELSE manual.id END \
+        WHERE r.name = ANY($1::TEXT[])";
+    for row in rows(db, sql, vec![text_array(repos)]).await? {
+        let repo: String = get(&row, "repo_name")?;
+        let manual_kind: Option<String> = get(&row, "forge_kind")?;
+        let manual_address: Option<String> = get(&row, "forge_address")?;
+        let tracker_kind: Option<String> = get(&row, "tracker_kind")?;
+        let tracker_address: Option<String> = get(&row, "tracker_address")?;
+        let has_github_pipeline: bool = get(&row, "has_github_pipeline")?;
+
+        let forge = if let (Some(kind), Some(address)) = (manual_kind, manual_address) {
+            let kind = ForgeKind::from_wire(&kind).ok_or_else(|| DbError::UnusableStoredValue {
+                column: "repos.forge_kind",
+                what: "a Forge kind",
+                detail: kind,
+            })?;
+            Some(RepoSourceForge {
+                kind,
+                base: canonical_forge_address(address),
+            })
+        } else {
+            let from_tracker = match tracker_kind {
+                Some(kind) => {
+                    let kind = TrackerKind::from_wire(&kind).ok_or_else(|| {
+                        DbError::UnusableStoredValue {
+                            column: "trackers.kind",
+                            what: "a Tracker kind",
+                            detail: kind,
+                        }
+                    })?;
+                    forge_kind_of(kind).and_then(|kind| {
+                        tracker_address.map(|address| RepoSourceForge {
+                            kind,
+                            base: web_base_from_address(&address),
+                        })
+                    })
+                }
+                None => None,
+            };
+            from_tracker.or_else(|| {
+                has_github_pipeline.then(|| RepoSourceForge {
+                    kind: ForgeKind::GitHub,
+                    base: "https://github.com".to_owned(),
+                })
+            })
+        };
+        if let Some(forge) = forge {
+            let _ = forges.insert(repo, forge);
+        }
+    }
+    Ok(forges)
+}
+
+/// The Forge one Repo's source links use, when one is known.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails, or
+/// [`DbError::UnusableStoredValue`] for a stored Forge or Tracker kind this
+/// version does not know.
+pub async fn source_forge_for_repo(
+    db: &impl ConnectionTrait,
+    repo: &str,
+) -> Result<Option<RepoSourceForge>, DbError> {
+    Ok(source_forges_for_repos(db, &[repo.to_owned()])
+        .await?
+        .remove(repo))
+}
+
+/// Maps a Tracker kind to its Forge kind, or `None` for a plugin.
+fn forge_kind_of(kind: TrackerKind) -> Option<ForgeKind> {
+    match kind {
+        TrackerKind::GitHub => Some(ForgeKind::GitHub),
+        TrackerKind::GitLab => Some(ForgeKind::GitLab),
+        TrackerKind::Forgejo => Some(ForgeKind::Forgejo),
+        TrackerKind::Plugin => None,
+    }
 }
 
 /// Records a Tracker's last accepted batch.

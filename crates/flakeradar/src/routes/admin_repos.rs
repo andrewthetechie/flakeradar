@@ -9,10 +9,12 @@ use flakeradar_core::auth::AuditOutcome;
 use flakeradar_core::dto::{
     LocSegment, RepoAssignmentIn, RepoAssignmentListOut, RepoAssignmentOut, ValidationIssue,
 };
-use flakeradar_core::identity::normalize_repo;
+use flakeradar_core::identity::{has_dot_part, normalize_repo};
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
-use flakeradar_db::trackers::{self, RepoAssignment, RepoAssignmentChoice};
+use flakeradar_db::trackers::{
+    self, RepoAssignment, RepoAssignmentChoice, RepoForge, RepoSourceForge,
+};
 use sea_orm::TransactionTrait as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -21,6 +23,7 @@ use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, RouteError, RouteResult, identity_error};
 use crate::extract::{ApiJson, ApiQuery, FromJsonObject, Validate};
+use crate::trackers::http::validate_address;
 
 const DESTINATION_MAX: usize = 255;
 
@@ -51,11 +54,11 @@ impl FromJsonObject for RepoAssignmentIn {
     }
 }
 
-/// The `repo=owner/name` query parameter.
+/// The `repo` query parameter, a Repo name of two or more parts.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoQuery {
     /// The Repo's name.
-    repo: String,
+    pub repo: String,
 }
 
 impl Validate for RepoQuery {
@@ -66,6 +69,75 @@ impl Validate for RepoQuery {
     }
 }
 
+fn check_destination(destination: &str, issues: &mut Vec<ValidationIssue>) {
+    let count = destination.chars().count();
+    if count == 0 || count > DESTINATION_MAX {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: format!("destination must be 1 to {DESTINATION_MAX} characters"),
+            input: None,
+            ctx: None,
+        });
+    } else if destination.chars().any(char::is_control) {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: "destination must be printable text".to_owned(),
+            input: None,
+            ctx: None,
+        });
+    } else if has_dot_part(destination) || destination.split('/').any(str::is_empty) {
+        issues.push(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: body_loc("destination"),
+            msg: "destination must not contain a '.', '..' or empty path part".to_owned(),
+            input: None,
+            ctx: None,
+        });
+    }
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "None keeps the Forge, Some(None) clears it and Some(Some(forge)) sets it"
+)]
+fn check_forge(
+    body: &RepoAssignmentIn,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<Option<RepoForge>> {
+    match (&body.forge_kind, &body.forge_address) {
+        (None, None) => None,
+        (Some(None), Some(None)) => Some(None),
+        (Some(Some(kind)), Some(Some(address))) => match validate_address(address) {
+            Ok(address) => Some(Some(RepoForge {
+                kind: *kind,
+                address,
+            })),
+            Err(error) => {
+                issues.push(ValidationIssue {
+                    r#type: "value_error".to_owned(),
+                    loc: body_loc("forge_address"),
+                    msg: error.to_string(),
+                    input: None,
+                    ctx: None,
+                });
+                None
+            }
+        },
+        _ => {
+            issues.push(ValidationIssue {
+                r#type: "value_error".to_owned(),
+                loc: body_loc("forge_kind"),
+                msg: "forge_kind and forge_address must be set or cleared together".to_owned(),
+                input: None,
+                ctx: None,
+            });
+            None
+        }
+    }
+}
+
 fn body_loc(field: &str) -> Vec<LocSegment> {
     vec![
         LocSegment::Field("body".to_owned()),
@@ -73,7 +145,10 @@ fn body_loc(field: &str) -> Vec<LocSegment> {
     ]
 }
 
-fn assignment_out(assignment: RepoAssignment) -> RepoAssignmentOut {
+fn assignment_out(
+    assignment: RepoAssignment,
+    effective_forge: Option<RepoSourceForge>,
+) -> RepoAssignmentOut {
     let (tracker_id, tracker_name) = match (&assignment.tracker, assignment.uses_default) {
         (Some(tracker), false) => (Some(tracker.id), Some(tracker.name.clone())),
         _ => (None, None),
@@ -91,6 +166,10 @@ fn assignment_out(assignment: RepoAssignment) -> RepoAssignmentOut {
         Some(forge) => (Some(forge.kind), Some(forge.address)),
         None => (None, None),
     };
+    let (effective_forge_kind, effective_forge_address) = match effective_forge {
+        Some(forge) => (Some(forge.kind), Some(forge.base)),
+        None => (None, None),
+    };
     RepoAssignmentOut {
         repo: assignment.repo,
         use_default_tracker: assignment.uses_default,
@@ -103,6 +182,8 @@ fn assignment_out(assignment: RepoAssignment) -> RepoAssignmentOut {
         effective_destination,
         forge_kind,
         forge_address,
+        effective_forge_kind,
+        effective_forge_address,
     }
 }
 
@@ -128,10 +209,18 @@ pub async fn list_repo_assignments(
     auth: Auth,
 ) -> RouteResult<Json<RepoAssignmentListOut>> {
     admin(&state, &auth, "repo.read", None).await?;
-    let items: Vec<RepoAssignmentOut> = trackers::repo_assignments_all(state.pool())
-        .await?
+    let assignments = trackers::repo_assignments_all(state.pool()).await?;
+    let names: Vec<String> = assignments
+        .iter()
+        .map(|assignment| assignment.repo.clone())
+        .collect();
+    let mut forges = trackers::source_forges_for_repos(state.pool(), &names).await?;
+    let items: Vec<RepoAssignmentOut> = assignments
         .into_iter()
-        .map(assignment_out)
+        .map(|assignment| {
+            let forge = forges.remove(&assignment.repo);
+            assignment_out(assignment, forge)
+        })
         .collect();
     let total = i64::try_from(items.len()).unwrap_or(i64::MAX);
     Ok(Json(RepoAssignmentListOut { items, total }))
@@ -142,7 +231,7 @@ pub async fn list_repo_assignments(
 /// # Errors
 ///
 /// Answers the admin session, 404, 422 or a database refusal.
-#[utoipa::path(put, path = "/api/admin/repos/assignment", tag = "admin", params(("repo" = String, Query, description = "The Repo's owner/name")), request_body = RepoAssignmentIn, responses((status = 200, body = RepoAssignmentOut), (status = 404, description = "Repo or Tracker not found"), (status = 422, description = "A field or combination breaks its rule")), security(("session" = [])))]
+#[utoipa::path(put, path = "/api/admin/repos/assignment", tag = "admin", params(("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name")), request_body = RepoAssignmentIn, responses((status = 200, body = RepoAssignmentOut), (status = 404, description = "Repo or Tracker not found"), (status = 422, description = "A field or combination breaks its rule")), security(("session" = [])))]
 pub async fn assign_repo(
     State(state): State<AppState>,
     auth: Auth,
@@ -162,25 +251,9 @@ pub async fn assign_repo(
         });
     }
     if let Some(destination) = &body.destination {
-        let count = destination.chars().count();
-        if count == 0 || count > DESTINATION_MAX {
-            issues.push(ValidationIssue {
-                r#type: "value_error".to_owned(),
-                loc: body_loc("destination"),
-                msg: format!("destination must be 1 to {DESTINATION_MAX} characters"),
-                input: None,
-                ctx: None,
-            });
-        } else if destination.chars().any(char::is_control) {
-            issues.push(ValidationIssue {
-                r#type: "value_error".to_owned(),
-                loc: body_loc("destination"),
-                msg: "destination must be printable text".to_owned(),
-                input: None,
-                ctx: None,
-            });
-        }
+        check_destination(destination, &mut issues);
     }
+    let forge_choice = check_forge(&body, &mut issues);
     if issues.is_empty()
         && let Some(tracker_id) = body.tracker_id
         && let Some(tracker) = trackers::tracker_row(state.pool(), tracker_id).await?
@@ -205,8 +278,23 @@ pub async fn assign_repo(
         tracker_id: body.tracker_id,
         destination: body.destination.clone(),
     };
+    let forge_audit = match &forge_choice {
+        None => json!({"change": "unchanged"}),
+        Some(None) => json!({"change": "cleared"}),
+        Some(Some(forge)) => json!({
+            "change": "set",
+            "kind": forge.kind,
+            "address": forge.address,
+        }),
+    };
     let tx = state.pool().begin().await?;
-    let assignment = trackers::assign_repo(&tx, &repo, &choice, now).await?;
+    let mut assignment = trackers::assign_repo(&tx, &repo, &choice, now).await?;
+    if let Some(forge_change) = forge_choice {
+        trackers::set_repo_forge(&tx, &repo, forge_change.as_ref()).await?;
+        assignment.forge = forge_change;
+    }
+    let mut forges = trackers::source_forges_for_repos(&tx, std::slice::from_ref(&repo)).await?;
+    let effective_forge = forges.remove(&repo);
     let target = repo.clone();
     audit::record(
         &tx,
@@ -220,12 +308,13 @@ pub async fn assign_repo(
             detail: Some(json!({
                 "use_default_tracker": choice.use_default_tracker,
                 "tracker_id": choice.tracker_id,
-                "destination": choice.destination
+                "destination": choice.destination,
+                "forge": forge_audit,
             })),
             at: state.clock().now(),
         },
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(assignment_out(assignment)))
+    Ok(Json(assignment_out(assignment, effective_forge)))
 }

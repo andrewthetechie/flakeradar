@@ -69,7 +69,7 @@ pub struct JobResultIn {
 /// This is the bound this API publishes: a longer value is refused with the 422
 /// `string_too_long` naming the field. Raising it would accept a Report no consumer
 /// has ever sent and store a name in a `text` column that the published contract
-/// says is too long; lowering it would refuse an `owner/repo` or a matrix Job name
+/// says is too long; lowering it would refuse a Repo path or a matrix Job name
 /// a CI provider really reports.
 pub const NAME_MAX: usize = 255;
 
@@ -354,7 +354,7 @@ pub const ATTEMPT_MAX: i64 = i32::MAX as i64;
 /// One attempt of one Pipeline run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PipelineReportIn {
-    /// The Repo's `owner/name`, normalized on the way in.
+    /// The Repo's `owner/name` or `group/subgroup/name`, normalized on the way in.
     pub repo: String,
     /// The CI provider's label, such as `github`.
     pub provider: String,
@@ -798,18 +798,25 @@ const ACKNOWLEDGE_REASON_MAX: usize = 500;
 /// longer would be a way to stop looking at a Test, so it is refused with a 422.
 const ACKNOWLEDGE_DAYS_MAX: i64 = 30;
 
-/// The largest GitHub issue number a link route accepts.
+/// The largest forge issue number a link route accepts.
 ///
 /// The retired `github_issue_number` column was a PostgreSQL `INTEGER`, so the
 /// link routes keep the same bound.
 pub const MAX_ISSUE_NUMBER: i64 = 2_147_483_647;
 
-/// A human's Issue link decision.
+/// The longest issue key an Issue link body may carry.
+const ISSUE_KEY_MAX: usize = 255;
+
+/// A human's Issue link decision: a key or a URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IssueLinkIn {
-    /// The GitHub issue number.
+    /// The issue number, the legacy spelling of the key.
+    #[serde(default)]
     pub number: i64,
-    /// The issue's url, when the caller has one.
+    /// The issue's display key, such as `12` or `#12`.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// The issue's URL, when the caller has one.
     #[serde(default)]
     pub url: Option<String>,
 }
@@ -828,7 +835,8 @@ impl IssueLinkIn {
         let mut issues = Vec::new();
 
         let mut number = 0;
-        if let Some(value) = fields.required("number", &mut issues) {
+        let number_present = fields.field("number").is_some();
+        if let Some(value) = fields.field("number") {
             match lax::recorded(lax::integer(value, fields.loc("number")), &mut issues) {
                 Some(value_number) if value_number < 1 => issues.push(
                     ValidationIssue::greater_than_equal(fields.loc("number"), value.clone(), 1),
@@ -845,6 +853,38 @@ impl IssueLinkIn {
                 None => {}
             }
         }
+        let key = if let Some(text) = fields
+            .field("key")
+            .filter(|value| !value.is_null())
+            .and_then(|value| lax::recorded(lax::string(value, fields.loc("key")), &mut issues))
+        {
+            lax::refuse_nul(&text, fields.loc("key"), &mut issues);
+            let trimmed = strip_wire_whitespace(&text);
+            if trimmed.is_empty() {
+                issues.push(ValidationIssue::string_too_short(
+                    fields.loc("key"),
+                    Value::from(text.clone()),
+                    1,
+                ));
+            } else if text.chars().count() > ISSUE_KEY_MAX {
+                issues.push(ValidationIssue::string_too_long(
+                    fields.loc("key"),
+                    Value::from(text.clone()),
+                    ISSUE_KEY_MAX,
+                ));
+            } else if text.chars().any(char::is_control) {
+                issues.push(ValidationIssue {
+                    r#type: "value_error".to_owned(),
+                    loc: fields.loc("key"),
+                    msg: "key must be printable text".to_owned(),
+                    input: None,
+                    ctx: None,
+                });
+            }
+            Some(text)
+        } else {
+            None
+        };
         let url = if let Some(text) = fields
             .field("url")
             .filter(|value| !value.is_null())
@@ -862,8 +902,11 @@ impl IssueLinkIn {
         } else {
             None
         };
+        if !number_present && key.is_none() && url.is_none() {
+            issues.push(ValidationIssue::missing(fields.loc("number")));
+        }
 
-        issues.finish().map(|()| Self { number, url })
+        issues.finish().map(|()| Self { number, key, url })
     }
 }
 

@@ -2,20 +2,25 @@
 
 FlakeRadar can open a GitHub issue when a test or job becomes flaky. It can
 also link issues that other tools or people filed, and it keeps each link
-current.
+current. For GitLab, read [GitLab issues](gitlab-issues.md); for Forgejo,
+read [Forgejo issues](forgejo-issues.md).
 
 ## Turn on issue filing
 
 Add a GitHub Tracker on the [Trackers page](trackers.md) in the web UI and enter a fine-grained
 PAT with Issues:write on your repos. The credential is stored encrypted with
 `FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Set the Tracker's issue
-label there too. A new Tracker uses `flakeradar`.
+label there too. A new Tracker uses `flakeradar`. A Destination on a Tracker or
+on a Repo assignment may not contain a `.`, `..` or empty path part.
+
+GitHub Enterprise may work through a custom Tracker address, but it is not
+tested.
 
 When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
 
 - the repo, project, file and line.
-- a permalink to the test at its last failing commit.
+- a source link to the test at its last failing commit, when the Repo's Forge is known.
 - the score and the threshold that applied.
 - the proven flake count.
 - the suite and classname.
@@ -32,7 +37,31 @@ To turn off this feature, disable the Tracker or remove its credential on the
 sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 
 If an issue that you expect is missing, follow
-[GitHub issues are not filed](runbooks/issues-not-filed.md).
+[Issues are not filed](runbooks/issues-not-filed.md).
+
+## Source links
+
+A Test's issue body and its history carry a link to the file and line at the
+last failing commit. The link uses the first known Forge:
+
+1. The Source forge set on the Repo.
+2. The Repo's Tracker, when its kind is GitHub, GitLab or Forgejo. A disabled
+   Tracker still counts.
+3. `https://github.com`, when a Pipeline report of the Repo names the `github`
+   provider. A JUnit upload alone names no Forge.
+4. Otherwise there is no link.
+
+Set or clear the Source forge on `/admin/repos`: select `Edit assignment` and
+choose `Source forge`. Choose `Automatic` to let the Repo's Tracker and
+Pipelines decide, or choose GitHub, GitLab or Forgejo and enter its web
+address. Every Repo that existed before this release starts with GitHub set,
+so choose `Automatic` to let the Tracker decide. Repo names and their paths in
+links are lowercase. A GitHub or Forgejo Repo with more than two path parts
+gets no link. File names are URL-encoded in the link.
+
+A Repo with only JUnit uploads and no forge Tracker has no source link until
+you set its Source forge. `/admin/repos` shows `No known Forge, so no source
+links.` for it.
 
 ## Filing gate
 
@@ -154,14 +183,19 @@ issue that you linked.
 ```bash
 curl -X PUT "https://flakeradar.example.com/api/tests/$TEST_ID/issue" \
   -H "X-API-Key: $FLAKERADAR_TOKEN" -H "Content-Type: application/json" \
-  -d '{"number": 123, "url": "https://github.com/owner/name/issues/123"}'
+  -d '{"key": "#123"}'
 ```
+
+Send `url` instead of `key` when the caller has the issue URL. When the Tracker
+has a credential, FlakeRadar reads the issue before storing the link; if the
+Tracker cannot answer, the route answers `503` and stores nothing. A forge
+Tracker without a credential accepts links and builds the URL.
 
 - For a job, use `/api/jobs/{id}/issue`. Get the id from `/api/tests`,
   `/api/jobs` or the MCP tools.
-- The issue must be in the Repo's Destination. `url` is optional. If you send
-  it, it must be the URL of that issue in the Destination. Otherwise the request
-  fails with `422`.
+- The issue must be in the Repo itself or in its Destination. `url` is optional.
+  If you send it, it must be the URL of that issue in the Repo or Destination.
+  Otherwise the request fails with `422`.
 - If the test or job already has a link to a different issue, the request fails
   with `409`. Add `?replace=true` to replace the link. The same number again
   succeeds and keeps the existing link.

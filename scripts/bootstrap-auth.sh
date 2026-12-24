@@ -43,7 +43,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'USAGE'
 usage: scripts/bootstrap-auth.sh --base-url URL (--binary PATH | --container-cmd CMD)
-                    --access read|write (--all-repos | --repo OWNER/NAME...)
+                    --access read|write (--all-repos | --repo PATH...)
                     [--database-url URL] [--admin-user NAME] [--token-name NAME]
                     [--token-expires DAYS|never]
                     [--admin-password-file FILE]
@@ -66,7 +66,8 @@ usage: scripts/bootstrap-auth.sh --base-url URL (--binary PATH | --container-cmd
   --access LEVEL        The API token's access level: read or write. Required.
   --all-repos           The token covers every Repo. Give this or at least one
                         --repo, not both.
-  --repo OWNER/NAME     Scope the token to one Repo. The option is repeatable.
+  --repo PATH           Scope the token to one Repo, e.g. owner/name or
+                        group/subgroup/name. The option is repeatable.
                         Give this or --all-repos, not both.
   --token-expires DAYS|never
                         Days until the token expires, or never (default: 365).
@@ -155,7 +156,7 @@ case "$access" in
   "") fail "--access read|write is required" ;;
   *) fail "--access must be read or write" ;;
 esac
-[ "$scope_named" = true ] || fail "--all-repos or --repo OWNER/NAME is required"
+[ "$scope_named" = true ] || fail "--all-repos or --repo PATH is required"
 if [ "$all_repos" = true ] && [ -n "$repos" ]; then
   fail "give either --all-repos or --repo, not both"
 fi

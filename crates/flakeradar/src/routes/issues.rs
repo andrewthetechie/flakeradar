@@ -6,9 +6,11 @@
 
 // Rust guideline compliant 2026-07-21
 
+use crate::trackers::links::{LinkInput, LinkServiceError};
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::put;
 use flakeradar_core::dto::lax_bool;
 use flakeradar_core::{dto::IssueLinkIn, dto::JobOut, dto::TestOut, model::EntityKind};
@@ -107,22 +109,29 @@ async fn write_link(
     let target = format!("{}:{id}", kind.as_str());
     auth.require_write_level_for(state, "issue.link", None, Some(&target))
         .await?;
-    let out = match issue_links::link_issue(
+    let input = LinkInput {
+        number: (body.number > 0 || (body.key.is_none() && body.url.is_none()))
+            .then_some(body.number),
+        key: body.key.as_deref(),
+        url: body.url.as_deref(),
+    };
+    let out = match crate::trackers::links::link_issue(
         state.pool(),
+        state.settings(),
+        state.http(),
         &auth.caller.scope,
         &auth.caller,
         auth.client_ip.as_deref(),
         kind,
         id,
-        body.number,
-        body.url.as_deref(),
+        input,
         replace.unwrap_or(false),
         &state.reads(),
     )
     .await
     {
         Ok(out) => out,
-        Err(LinkError::Refused(IssueLinkError::NotFound(detail))) => {
+        Err(LinkServiceError::Link(LinkError::Refused(IssueLinkError::NotFound(detail)))) => {
             crate::refusals::deny_miss_on(
                 state,
                 &auth.caller,
@@ -133,7 +142,12 @@ async fn write_link(
             );
             return Err(crate::error::RouteError::NotFound(detail));
         }
-        Err(error) => return Err(error.into()),
+        Err(LinkServiceError::Link(error)) => return Err(error.into()),
+        Err(LinkServiceError::Unavailable(detail)) => {
+            return Err(
+                crate::error::ApiError::new(StatusCode::SERVICE_UNAVAILABLE, detail).into(),
+            );
+        }
     };
     Ok(Json(out))
 }

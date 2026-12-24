@@ -14,7 +14,7 @@ inputs:
     description: "An API token with read access (the failures endpoint is a read), sent as X-API-Key. Mint one on /admin/tokens, or with scripts/bootstrap-auth.sh --access read --all-repos (see docs/access.md#scripted-bootstrap)."
     required: true
   repo:
-    description: "owner/name of the repository. Defaults to the run's repository (GITHUB_REPOSITORY)."
+    description: "Path of the repository, such as owner/name or group/subgroup/name. Defaults to the run's repository (GITHUB_REPOSITORY)."
     required: false
     default: ""
   ci_run_id:

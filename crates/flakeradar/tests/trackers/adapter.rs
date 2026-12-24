@@ -921,3 +921,147 @@ async fn login_validation_and_close_reasons_and_unusable_issue_ids_answer() {
         .collect();
     assert_eq!(reasons, vec!["completed", "not_planned", "none"]);
 }
+
+#[tokio::test]
+async fn find_issue_reads_by_key_or_url_and_refuses_outside_the_destination() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let body = json!({
+        "number": 1347,
+        "state": "open",
+        "html_url": format!("{}/octocat/Hello-World/issues/1347", server.uri())
+    });
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/Hello-World/issues/1347"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let by_key = client
+        .find_issue("octocat/Hello-World", Some("#1347"), None)
+        .await
+        .expect("the issue is found by key");
+    assert_eq!(by_key.issue_id, "1347");
+    assert_eq!(by_key.key, "1347");
+    assert_eq!(
+        by_key.url,
+        format!("{}/octocat/Hello-World/issues/1347", server.uri())
+    );
+    let by_url = client
+        .find_issue(
+            "octocat/Hello-World",
+            None,
+            Some(&format!("{}/octocat/Hello-World/issues/1347", server.uri())),
+        )
+        .await
+        .expect("the issue is found by url");
+    assert_eq!(by_url.issue_id, "1347");
+    let before = server.received_requests().await.expect("record").len();
+    let outside = client
+        .find_issue(
+            "octocat/Hello-World",
+            Some("1347"),
+            Some(&format!("{}/other/repo/issues/1347", server.uri())),
+        )
+        .await
+        .expect_err("a url outside the destination is refused");
+    assert_eq!(outside.verdict, flakeradar::trackers::Verdict::NotFound);
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        before,
+        "a refused url sends no request"
+    );
+}
+
+#[tokio::test]
+async fn a_destination_with_dot_parts_never_reaches_a_tracker_and_parts_are_encoded() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+
+    for destination in ["../..", "owner/../repo", "owner/./repo"] {
+        let refused = client
+            .create_issue(flakeradar::trackers::CreateIssue {
+                destination,
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("a dot part is refused before any request");
+        assert!(
+            refused.detail.contains("not a valid Repo path"),
+            "{destination}: {}",
+            refused.detail
+        );
+    }
+    let stored = flakeradar::trackers::IssueRef {
+        tracker_id: tracker.id,
+        destination: "owner/../repo".to_owned(),
+        issue_id: "8".to_owned(),
+        key: "8".to_owned(),
+        url: "https://github.com/owner/repo/issues/8".to_owned(),
+    };
+    assert!(
+        client
+            .read_states(std::slice::from_ref(&stored))
+            .await
+            .is_err(),
+        "a stored Destination with a dot part is refused before any request"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("a record")
+            .is_empty(),
+        "no request carried the credential to the refused destinations"
+    );
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
+        .mount(&server)
+        .await;
+    client
+        .create_issue(flakeradar::trackers::CreateIssue {
+            destination: "acme/a#b?c%d",
+            title: "title",
+            body: "body",
+            label: "flakeradar",
+        })
+        .await
+        .expect("the encoded destination creates an issue");
+    let requests = server.received_requests().await.expect("a record");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/repos/acme/a%23b%3Fc%25d/issues");
+    assert!(requests[0].url.query().is_none());
+    assert!(requests[0].url.fragment().is_none());
+}

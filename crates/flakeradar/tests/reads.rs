@@ -18,9 +18,10 @@ use axum::Router;
 use axum::http::{HeaderValue, header};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, Utc};
 use flakeradar_core::auth::AccessLevel;
+use flakeradar_db::trackers::{self, RepoAssignmentChoice};
 use flakeradar_test_support::{
     FixedClock, Reply, SignedIn, TestDb, get, make_execution, make_project, make_run,
-    make_test_case, make_test_score, request_with_headers, send, settings, sign_in,
+    make_test_case, make_test_score, make_tracker, request_with_headers, send, settings, sign_in,
 };
 
 use sea_orm::ConnectionTrait as _;
@@ -1135,6 +1136,7 @@ async fn seed_detail(db: &TestDb, file: Option<&str>, line: Option<i32>, root: &
         .repo("andrewthetechie/writers-app")
         .project("frontend")
         .root(root)
+        .forge("github", "https://github.com")
         .create(db)
         .await;
     let mut builder = make_test_case(&project)
@@ -1214,6 +1216,61 @@ async fn history_includes_the_location_permalink_and_details() {
 }
 
 #[tokio::test]
+async fn a_nested_repo_is_listed_filtered_searched_and_summarized() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_test_case(&project)
+        .name("test_flaky")
+        .classname("tests.test_nested")
+        .file("tests/test_nested.py")
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let app = app(&db, &[]);
+
+    let repos = get(&app, "/api/repos").await.json();
+    assert_eq!(repos[0]["name"], json!("group/sub/app"));
+    assert_eq!(repos[0]["projects"][0]["name"], json!("backend"));
+
+    let listed = get(
+        &app,
+        "/api/tests?repo=group%2Fsub%2Fapp&project=backend&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(listed["total"], json!(1));
+    assert_eq!(listed["items"][0]["repo"], json!("group/sub/app"));
+    assert_eq!(listed["items"][0]["name"], json!("test_flaky"));
+
+    let raw = get(
+        &app,
+        "/api/tests?repo=group/sub/app&project=backend&include_stable=true",
+    )
+    .await
+    .json();
+    assert_eq!(raw, listed);
+
+    let searched = get(
+        &app,
+        "/api/tests?repo=group%2Fsub%2Fapp&project=backend&q=nested",
+    )
+    .await
+    .json();
+    assert_eq!(searched["total"], json!(1));
+
+    let summary = get(&app, "/api/summary?repo=group%2Fsub%2Fapp")
+        .await
+        .json();
+    assert_eq!(summary["total_tests"], json!(1));
+    assert_eq!(summary["flaky_tests"], json!(1));
+}
+
+#[tokio::test]
 async fn history_limit_and_unknown_test() {
     let db = TestDb::new().await.expect("a test database");
     let test_id = seed_detail(&db, Some("src/app.test.ts"), Some(12), "frontend").await;
@@ -1244,6 +1301,205 @@ async fn a_location_anchors_only_a_positive_line() {
         body["location"]["url"],
         "https://github.com/andrewthetechie/writers-app/blob/aaa111/src/app.test.ts"
     );
+}
+
+async fn location_url(app: &Router, test_id: i32) -> Value {
+    get(app, &format!("/api/tests/{test_id}/history"))
+        .await
+        .json()
+        .get("location")
+        .and_then(|location| location.get("url"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test walks every source Forge format and the unknown-Forge case"
+)]
+async fn a_location_url_follows_the_source_forge_and_is_null_when_none_is_known() {
+    let db = TestDb::new().await.expect("a test database");
+    let nested = make_project()
+        .repo("group/sub/app")
+        .project("frontend")
+        .root("frontend")
+        .create(&db)
+        .await;
+    let nested_test = make_test_case(&nested)
+        .name("nested")
+        .classname("src/app.test.ts")
+        .file("src/app.test.ts")
+        .line(12)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let nested_run = make_run(&nested).commit_sha("aaa111").create(&db).await;
+    make_execution(&nested_test, &nested_run)
+        .status("failed")
+        .create(&db)
+        .await;
+    let flat = make_project()
+        .repo("acme/app")
+        .project("frontend")
+        .root("frontend")
+        .create(&db)
+        .await;
+    let flat_test = make_test_case(&flat)
+        .name("flat")
+        .classname("src/app.test.ts")
+        .file("src/app.test.ts")
+        .line(12)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let flat_run = make_run(&flat).commit_sha("aaa111").create(&db).await;
+    make_execution(&flat_test, &flat_run)
+        .status("failed")
+        .create(&db)
+        .await;
+    let app = app(&db, &[]);
+    let set_forge = |repo: &str, kind: Option<&str>, address: Option<&str>| {
+        let sql = match (kind, address) {
+            (Some(kind), Some(address)) => format!(
+                "UPDATE repos SET forge_kind = '{kind}', forge_address = '{address}' \
+                 WHERE name = '{repo}'"
+            ),
+            _ => format!(
+                "UPDATE repos SET forge_kind = NULL, forge_address = NULL \
+                 WHERE name = '{repo}'"
+            ),
+        };
+        let connection = db.connection().clone();
+        async move {
+            connection
+                .execute_unprepared(&sql)
+                .await
+                .expect("the Forge writes");
+        }
+    };
+
+    set_forge("group/sub/app", Some("gitlab"), Some("https://gitlab.com")).await;
+    assert_eq!(
+        location_url(&app, nested_test.id).await,
+        json!("https://gitlab.com/group/sub/app/-/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+    set_forge("group/sub/app", Some("github"), Some("https://github.com")).await;
+    assert_eq!(
+        location_url(&app, nested_test.id).await,
+        Value::Null,
+        "GitHub has no nested Repos"
+    );
+    set_forge(
+        "group/sub/app",
+        Some("forgejo"),
+        Some("https://codeberg.org"),
+    )
+    .await;
+    assert_eq!(
+        location_url(&app, nested_test.id).await,
+        Value::Null,
+        "Forgejo has no nested Repos"
+    );
+
+    set_forge("acme/app", Some("github"), Some("https://github.com")).await;
+    assert_eq!(
+        location_url(&app, flat_test.id).await,
+        json!("https://github.com/acme/app/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+    set_forge("acme/app", Some("forgejo"), Some("https://codeberg.org")).await;
+    assert_eq!(
+        location_url(&app, flat_test.id).await,
+        json!("https://codeberg.org/acme/app/src/commit/aaa111/frontend/src/app.test.ts#L12")
+    );
+    set_forge(
+        "acme/app",
+        Some("gitlab"),
+        Some("https://gitlab.example/gitlab"),
+    )
+    .await;
+    assert_eq!(
+        location_url(&app, flat_test.id).await,
+        json!("https://gitlab.example/gitlab/acme/app/-/blob/aaa111/frontend/src/app.test.ts#L12")
+    );
+
+    set_forge("acme/app", None, None).await;
+    assert_eq!(location_url(&app, flat_test.id).await, Value::Null);
+}
+
+#[tokio::test]
+async fn a_location_url_uses_the_repos_tracker_forge_and_its_web_base() {
+    let db = TestDb::new().await.expect("a test database");
+    let _forgejo = make_tracker()
+        .name("Forgejo")
+        .kind("forgejo")
+        .address("https://codeberg.org/api/v1")
+        .create(&db)
+        .await;
+    let gitlab = make_tracker()
+        .name("GitLab")
+        .kind("gitlab")
+        .address("https://gitlab.example/api/v4")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let cases = [
+        (
+            "acme/app",
+            "flat-forgejo",
+            None,
+            json!("https://codeberg.org/acme/app/src/commit/aaa111/frontend/src/app.test.ts#L12"),
+        ),
+        (
+            "group/sub/app",
+            "nested-gitlab",
+            Some(gitlab.id),
+            json!(
+                "https://gitlab.example/group/sub/app/-/blob/aaa111/frontend/src/app.test.ts#L12"
+            ),
+        ),
+        ("group/sub/forge", "nested-forgejo", None, Value::Null),
+    ];
+    let app = app(&db, &[]);
+    for (repo, name, tracker_id, expected) in cases {
+        let project = make_project()
+            .repo(repo)
+            .project("frontend")
+            .root("frontend")
+            .create(&db)
+            .await;
+        if let Some(tracker_id) = tracker_id {
+            trackers::assign_repo(
+                db.connection(),
+                repo,
+                &RepoAssignmentChoice {
+                    use_default_tracker: false,
+                    tracker_id: Some(tracker_id),
+                    destination: None,
+                },
+                flakeradar_test_support::FIXTURE_INSTANT,
+            )
+            .await
+            .expect("the Repo assignment stores");
+        }
+        let test = make_test_case(&project)
+            .name(name)
+            .classname("src/app.test.ts")
+            .file("src/app.test.ts")
+            .line(12)
+            .flakiness_score(0.6)
+            .confirmed_flake_count(1)
+            .create(&db)
+            .await;
+        let run = make_run(&project).commit_sha("aaa111").create(&db).await;
+        make_execution(&test, &run)
+            .status("failed")
+            .create(&db)
+            .await;
+        assert_eq!(location_url(&app, test.id).await, expected, "{repo}");
+    }
 }
 
 #[tokio::test]
@@ -1977,7 +2233,7 @@ async fn the_quarantine_list_rejects_unusable_names() {
         bad_repo.json()["detail"]
             .as_str()
             .expect("a detail")
-            .contains("repo must look like 'owner/name'")
+            .contains("repo must look like 'owner/name' or 'group/subgroup/name', got")
     );
     let bad_project = request_with_headers(
         &app,

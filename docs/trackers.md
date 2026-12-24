@@ -4,7 +4,7 @@ A **Tracker** is one connection to a system that holds issues. Each Tracker has
 an address, encrypted credential, labels, health, and optional default
 Destination. Each Repo uses one Tracker and one Destination.
 
-This version supports only the GitHub Tracker kind. GitLab, Forgejo, and plugin
+This version supports the GitHub, GitLab and Forgejo Tracker kinds. Plugin
 Trackers come in later releases for issue #435.
 
 ## Trackers
@@ -16,10 +16,15 @@ It also shows the credential state, last success, and last error.
 ### Add a Tracker
 
 1. Click `Create Tracker`.
-2. Enter `Name`, choose `GitHub` as the kind, and enter `Address`. Every User
-   who can read a Repo sees the name in `issue.tracker`. The name is also in
-   `/metrics`. Keep hostnames that you do not share out of names. Use
-   `https://github.com`, a stub server URL, or a GitHub Enterprise Server URL.
+2. Enter `Name`, choose `GitHub`, `GitLab` or `Forgejo` as the kind, and enter
+   `Address`. Every User who can read a Repo sees the name in `issue.tracker`.
+   The name is also in `/metrics`. Keep hostnames that you do not share out of
+   names. For GitHub, use `https://github.com`, a stub server URL, or a GitHub
+   Enterprise Server URL. For GitLab, use `https://gitlab.com` or the server's
+   web address; see [GitLab issues](gitlab-issues.md) for the token scope and
+   expiry. For Forgejo, use the server's web address, such as
+   `https://codeberg.org`, and include a subpath when the server runs under
+   one. See [Forgejo issues](forgejo-issues.md) for its token scope and labels.
 3. Set `Issue label` (`flakeradar`) and `Declined label` (`wontfix`).
 4. Optionally enter `Default Destination`.
 5. Select `Default Tracker` when this Tracker serves Repos that use the default.

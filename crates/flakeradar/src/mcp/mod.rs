@@ -56,6 +56,7 @@ use crate::BoxFuture;
 use crate::args;
 use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
+use crate::trackers::http::Http;
 
 mod prompts;
 mod tools;
@@ -113,12 +114,16 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A snapshot in `tests/contract.rs` holds the whole `initialize` answer, so a
 /// change here shows up in review as a change to that file.
 pub const INSTRUCTIONS: &str = "FlakeRadar tracks flaky tests from CI JUnit reports.
-Vocabulary: a Repo is 'owner/name'; a Project is a test suite inside a Repo
+Vocabulary: a Repo is a path of two or more parts such as 'owner/name' or
+'group/subgroup/name'; a Project is a test suite inside a Repo
 (e.g. frontend, backend, e2e; 'default' when a repo has one suite).
-Tier: 'flaky' (it reached the Flake threshold and its score has not yet fallen below the lower Recover threshold), 'suspect' (score above 0, not flaky), 'stable' (score 0, not flaky).
+Tier: 'flaky' (it reached the Flake threshold and its score has not yet fallen below \
+the lower Recover threshold), 'suspect' (score above 0, not flaky), 'stable' (score 0, \
+not flaky).
 A 'proven flake' is a commit where the same test both passed and failed.
 Start with list_repos, then top_flaky_tests(repo, project). Use get_test for
-Location (file/line/GitHub permalink at the last failing commit) and the
+Location (file/line/source permalink on the Repo's Forge, when known, at the last \
+failing commit) and the
 failure traceback.
 Each test has a failure_category: the LIKELY cause of its recent failures
 (network, environment, timing, assertion or other), from rules over the
@@ -147,11 +152,14 @@ latest attempt (or ci_run_attempt=N) with each test's current tier and score,
 and its failed jobs marked explained or unexplained. While reports.pending is
 above 0 the results are not complete yet.
 Two tools write. When you (or another tool) filed an issue for a flaky
-test or job, call link_issue(number, test_id=... or job_id=...): FlakeRadar
-then shows the issue, files no duplicate, and clears the link when the issue
-closes. The issue must be in the Repo (its Destination, when an admin set
-one). Check the test's or job's issue first: link_issue refuses to replace a
-different issue unless replace=true. unlink_issue removes a wrong link. Nothing
+test or job, call link_issue with its key (#12) or url and test_id=... or
+job_id=...: FlakeRadar then shows the issue, files no duplicate, and clears the
+link when the issue closes. The issue must be on the Repo's Tracker, in the
+Repo itself or in its Destination. When the Tracker has a credential,
+FlakeRadar reads the issue before storing the link; when the Tracker cannot
+answer, the call fails and stores nothing. Check the test's or job's issue
+first: link_issue refuses to replace a different issue unless replace=true.
+unlink_issue removes a wrong link. Nothing
 else writes, and quarantine stays a human decision.
 Read get_settings before you explain a tier, a broken flag, a new flag or why
 no issue was filed: it answers the thresholds and windows this instance scores
@@ -281,6 +289,8 @@ pub struct McpServer {
     pool: DatabaseConnection,
     /// The configuration the tools read: the Flake threshold and the history window.
     settings: Arc<Settings>,
+    /// The shared Tracker HTTP client every outward call goes through.
+    http: Http,
     /// Where a tool that needs the current instant reads it.
     clock: SharedClock,
     /// The Caller the request resolved to, whose Scope every tool enforces.
@@ -297,12 +307,14 @@ impl McpServer {
     pub fn new(
         pool: DatabaseConnection,
         settings: Arc<Settings>,
+        http: Http,
         caller: Caller,
         client_ip: Option<String>,
     ) -> Self {
         Self {
             pool,
             settings,
+            http,
             clock: Arc::new(SystemClock),
             caller,
             client_ip,
@@ -365,6 +377,11 @@ impl McpServer {
     /// not the ones scoped to one read.
     pub(crate) fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The shared Tracker HTTP client every outward call goes through.
+    pub(crate) fn http(&self) -> &Http {
+        &self.http
     }
 
     /// Runs one tool by name over its arguments.

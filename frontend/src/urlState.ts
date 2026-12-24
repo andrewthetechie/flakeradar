@@ -1,10 +1,10 @@
 // The dashboard's view lives in the URL query string so any view can be
 // bookmarked or pasted into an issue / agent prompt.
-//   ?repo=owner/name&project=backend&test=42&view=jobs&job=3&page=2&sort=proven&stable=1
-//   ?repo=owner/name&view=ci-run&ci_run=12345678&attempt=2
-//   ?repo=owner/name&quarantined=1&issue=linked
-//   ?repo=owner/name&view=jobs&pipeline=.github/workflows/nightly.yml&issue=none
-//   ?repo=owner/name&new=7
+//   ?repo=group/subgroup/name&project=backend&test=42&view=jobs&job=3&page=2&sort=proven&stable=1
+//   ?repo=group/subgroup/name&view=ci-run&ci_run=12345678&attempt=2
+//   ?repo=group/subgroup/name&quarantined=1&issue=linked
+//   ?repo=group/subgroup/name&view=jobs&pipeline=.github/workflows/nightly.yml&issue=none
+//   ?repo=group/subgroup/name&new=7
 import { useCallback, useEffect, useRef, useState } from "react";
 // Type-only: `api.ts` imports LIST_FILTERS from here at runtime, so this module
 // must not import a runtime value back from it (a cycle whose table init would

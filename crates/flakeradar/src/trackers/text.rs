@@ -43,21 +43,43 @@ pub fn safe_line(line: &str) -> String {
     out
 }
 
-/// Neutralizes one plain-text line: controls become spaces, nothing else changes.
+/// Neutralizes one plain-text line: controls become spaces and mentions break.
 ///
-/// Titles are rendered as plain text and notify nobody, so they keep `@` and a
-/// leading `/` without a zero-width break.
+/// Titles are plain text on GitHub, but GitLab parses `@name` in titles and
+/// notifies, so `@` gets the break. A leading `/` stays without one, because a
+/// title starts with FlakeRadar's own prefix and GitLab reads no quick action
+/// there.
 #[must_use]
 pub fn plain_line(line: &str) -> String {
-    line.chars()
-        .map(|ch| {
-            if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
-                ' '
-            } else {
-                ch
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut previous = None;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            value if value.is_control() => out.push(' '),
+            '@' => {
+                out.push('@');
+                out.push(BREAK);
             }
-        })
-        .collect()
+            '#' | '!' => {
+                out.push(ch);
+                if chars.peek().is_some_and(char::is_ascii_digit) {
+                    out.push(BREAK);
+                }
+            }
+            ':' => {
+                out.push(ch);
+                let in_word = previous.is_some_and(char::is_alphanumeric);
+                if !in_word && chars.peek().is_some_and(char::is_ascii_digit) {
+                    out.push(BREAK);
+                }
+            }
+            value => out.push(value),
+        }
+        previous = Some(ch);
+    }
+    out
 }
 
 /// Escapes report text used inside a line of Markdown.
@@ -90,6 +112,11 @@ pub fn safe_inline(text: &str) -> String {
                 }
             }
             _ => out.push(ch),
+        }
+        let reference =
+            matches!(ch, '#' | '!') || (ch == ':' && !previous.is_some_and(char::is_alphanumeric));
+        if reference && next.is_some_and(|value| value.is_ascii_digit()) {
+            out.push(BREAK);
         }
     }
     out
@@ -130,6 +157,15 @@ pub fn code_block(text: &str) -> String {
         .join("\n");
     let fence = "`".repeat(longest_backtick_run(&body).saturating_add(1).max(3));
     format!("{fence}\n{body}\n{fence}")
+}
+
+/// Shortens `title` to `max_chars` on a character boundary.
+#[must_use]
+pub fn fit_title(title: &str, max_chars: usize) -> String {
+    if title.chars().count() <= max_chars {
+        return title.to_owned();
+    }
+    title.chars().take(max_chars).collect()
 }
 
 /// Shortens `body` to `max_chars`, keeping any code fence balanced.
@@ -182,7 +218,7 @@ pub fn fit_body(body: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{code_block, fit_body, plain_line, safe_code, safe_inline, safe_line};
+    use super::{code_block, fit_body, fit_title, plain_line, safe_code, safe_inline, safe_line};
 
     /// A test or message value that tries Markdown, mentions and quick actions.
     const HOSTILE: &str = "a*b_c`[x](y)<b>&@team\n/close";
@@ -203,12 +239,35 @@ mod tests {
     }
 
     #[test]
-    fn plain_lines_keep_at_signs_without_a_break() {
+    fn plain_lines_break_mentions() {
         assert_eq!(
             plain_line("test_x[user@example.com]\n/close"),
-            "test_x[user@example.com] /close"
+            "test_x[user@\u{200b}example.com] /close"
         );
-        assert!(!plain_line("@pytest.fixture").contains('\u{200b}'));
+        assert!(plain_line("@pytest.fixture").contains("@\u{200b}pytest.fixture"));
+        assert_eq!(plain_line("a@b"), "a@\u{200b}b");
+    }
+
+    #[test]
+    fn references_get_a_break_between_the_sigil_and_a_digit() {
+        let safe = safe_inline("see #123 and !45 and :6 but #abc stays");
+        assert!(!safe.contains("#123"), "{safe}");
+        assert!(!safe.contains("!45"), "{safe}");
+        assert!(!safe.contains(":6"), "{safe}");
+        assert!(safe.contains("#abc"), "{safe}");
+        assert!(plain_line("#123 !45 :6").contains("#\u{200b}123"));
+        assert!(plain_line("#123 !45 :6").contains("!\u{200b}45"));
+        assert!(plain_line("#123 !45 :6").contains(":\u{200b}6"));
+        assert_eq!(plain_line("#abc !x :y"), "#abc !x :y");
+    }
+
+    #[test]
+    fn a_url_port_keeps_no_reference_break() {
+        let url = "http://127.0.0.1:36201/acme/app/blob/abc/tests/test.py#L12";
+        assert_eq!(safe_inline(url), url);
+        assert_eq!(plain_line(url), url);
+        assert_eq!(safe_inline("see :6"), "see :\u{200b}6");
+        assert_eq!(plain_line("see :6"), "see :\u{200b}6");
     }
 
     #[test]
@@ -246,6 +305,13 @@ mod tests {
             .count();
         assert_eq!(fences, 2, "open fence is closed: {fitted}");
         assert!(safe_code(&fitted).contains("Heading"), "{fitted}");
+    }
+
+    #[test]
+    fn fit_title_shortens_on_a_character_boundary() {
+        assert_eq!(fit_title("short", 10), "short");
+        assert_eq!(fit_title("éééé", 2), "éé");
+        assert_eq!(fit_title("abcd", 0), "");
     }
 
     #[test]

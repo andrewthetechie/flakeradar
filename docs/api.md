@@ -73,7 +73,7 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 | `PUT /api/admin/trackers/{id}/credential` | admin User session | Replace the Tracker credential |
 | `POST /api/admin/trackers/{id}/disable`, `/enable`, `/test` | admin User session | Disable, enable, or test the Tracker connection |
 | `GET /api/admin/repos` | admin User session | List Repo Tracker assignments |
-| `PUT /api/admin/repos/assignment?repo=` | admin User session | Choose a Repo's Tracker and Destination |
+| `PUT /api/admin/repos/assignment?repo=` | admin User session | Choose a Repo's Tracker, Destination and Source forge. See [Repo assignment](#repo-assignment). |
 
 ## Ingest
 
@@ -103,12 +103,12 @@ For refused or failed reports, see the
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /api/tests?repo=&project=&include_stable=&sort=&page=&page_size=&file=&category=&q=&quarantined=&acknowledged=&has_issue=&new_within_days=&new=` | `read` | The paginated leaderboard. See [Leaderboard filters](#leaderboard-filters). |
-| `GET /api/tests/{id}/history?limit=` | `read` | One Test: its location, permalink, last failing commit, executions with failure details, jobs from its runs, `score_history` (90 days), `clean_streak` and `trend`. |
+| `GET /api/tests/{id}/history?limit=` | `read` | One Test: its location, source permalink on the Repo's Forge when known, last failing commit, executions with failure details, jobs from its runs, `score_history` (90 days), `clean_streak` and `trend`. |
 | `GET /api/summary?repo=&project=` | `read` | Dashboard tiles for tests. `executions_30d` and `failures_30d` are the sums of score history over the last 30 days. `total_runs` counts each CI run ingested. `category_counts` gives the number of flaky and suspect tests for each likely cause. |
 | `POST /api/tests/{id}/quarantine` | `write`, User session | Set or clear quarantine. The body is `{"quarantined": bool, "reason"?: str (max 500), "expires_in_days"?: int (1 to 365)}`. The response is the test, with `quarantine_reason` and `quarantine_expires_at`. Removing the quarantine clears the reason and the expiry. |
 | `POST /api/tests/{id}/acknowledge` | `write`, User session | Set or clear an acknowledgement. The body is `{"acknowledged": bool, "reason"?: str (max 500), "days"?: int (1 to 30)}`. When `acknowledged` is `true`, the request must include `days`. When it is `false`, the server ignores `reason` and `days`. The response is the test, with `acknowledged_until` and `acknowledge_reason`. `acknowledged` `false` clears both. `404` for a test that does not exist. |
 | `GET /api/quarantine?repo=&project=` | `read` | The quarantined tests of one repo and project, for the test runner. Each item has `reason` and `expires_at`. See [Quarantine](concepts.md#quarantine). |
-| `PUT /api/tests/{id}/issue?replace=` | `write` | Link an issue filed elsewhere. The body is `{"number": int, "url"?: str}`. The issue must be in the Repo's Destination. The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
+| `PUT /api/tests/{id}/issue?replace=` | `write` | Link an issue filed elsewhere. The body is `{"key"?: str, "url"?: str, "number"?: int}`: pass a key (such as `#12`) or a URL, or the legacy numeric `number`. The issue must be on the Repo's Tracker, in the Repo itself or in its Destination. A credentialled Tracker reads the issue before storing the link; when it cannot answer the route answers `503` and stores nothing. The request answers `409` when a different issue has a link and `replace` is not `true`. See [Issues filed elsewhere](github-issues.md#issues-filed-elsewhere). |
 | `DELETE /api/tests/{id}/issue` | `write` | Unlink the issue of a test. |
 
 Each test execution has `attempt` and `failure_category`. `attempt` is 0 for
@@ -173,8 +173,27 @@ the three, because such a run is not the test's cost. `sort=impact` ranks by
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /api/repos` | `read` | Repos with their projects. |
-| `DELETE /api/repos/{owner}/{name}` | admin User session | Delete a repo and all its data. See [Delete a repo or a project](#delete-a-repo-or-a-project). |
-| `DELETE /api/repos/{owner}/{name}/projects/{project}` | admin User session | Delete one project of a repo and its data. |
+| `DELETE /api/repos?repo=` | admin User session | Delete a repo and all its data. See [Delete a repo or a project](#delete-a-repo-or-a-project). |
+| `DELETE /api/repos/projects/{project}?repo=` | admin User session | Delete one project of a repo and its data. |
+
+### Repo assignment
+
+`GET /api/admin/repos` lists each Repo's choice, effective Tracker and
+Destination, and manual and effective Source forge. `PUT
+/api/admin/repos/assignment?repo=` takes a body with `use_default_tracker`,
+`tracker_id`, `destination`, `forge_kind` and `forge_address`.
+
+Every PUT replaces `use_default_tracker`, `tracker_id` and `destination`; send
+the current choice as well as any change. `destination` may not contain a `.`,
+`..` or empty path part. A Tracker's `default_destination` follows the same
+rule. The Forge pair is `github`, `gitlab` or `forgejo` with an
+absolute `http://` or `https://` web address, without a username, password,
+query or fragment. Send both Forge fields to set them, both as `null` to clear
+them, or omit both to keep them. Any other combination answers `422` with
+`forge_kind and forge_address must be set or cleared together`. The response
+carries the stored `forge_kind` and `forge_address`, and the
+`effective_forge_kind` and `effective_forge_address` that
+[Source links](github-issues.md#source-links) use.
 
 ### Delete a repo or a project
 
@@ -191,8 +210,11 @@ A repo delete clears these rows in one transaction:
 - its reports in any status, `pending` and `failed` included.
 - its Issue links and remembered closes.
 
-FlakeRadar normalizes the names, so `ACME/App` deletes `acme/app`. An unknown
-repo gives `404`. The response is
+Both delete routes take the Repo name in the required `repo` query parameter,
+percent-encoded when it has more than one part, such as
+`group%2Fsub%2Fapp`. A nested Repo name works raw or encoded. Missing or
+invalid `repo` answers `422`. FlakeRadar normalizes the name, so `ACME/App`
+deletes `acme/app`. An unknown repo gives `404`. The response is
 `{repo, deleted: {tests, executions, jobs, reports}, issue_keys}`.
 
 A project delete clears the tests, runs, executions, score history and
@@ -206,7 +228,7 @@ gives `404`. The response is
 point at. It is empty when the deleted rows had no link. FlakeRadar treats the
 two kinds of link differently:
 
-- An issue that FlakeRadar filed would otherwise stay open, with permalinks
+- An issue that FlakeRadar filed would otherwise stay open, with source links
   that now give 404. Through each affected Tracker, FlakeRadar comments on the
   issue and then closes it after the delete commits. This is best effort.
   FlakeRadar logs a Tracker failure, does not report it, and does not change the
