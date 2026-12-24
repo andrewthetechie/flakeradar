@@ -76,7 +76,9 @@ A plugin that cannot tell answers with an error instead of a guessed state.
 
 Only a `not_found` result re-arms a link. An error answer to `POST
 /v1/issues/states` or to `GET /v1/describe` keeps every link, also a `404` or a
-`410`. The Tracker shows the error.
+`410`. The Tracker shows the error. FlakeRadar trusts a `not_found` result
+without a second proof, so a plugin that answers `not_found` for every item
+re-arms up to `max_state_batch` links in one call.
 
 ## Limits
 
@@ -88,7 +90,7 @@ Only a `not_found` result re-arms a link. An error answer to `POST
   to this many Unicode code points.
 
 An issue-state sync pass sends the due links in calls of up to `max_state_batch`
-items.
+items, one `POST /v1/issues/states` request per call.
 
 A request body longer than `max_body_chars` answers `413`. A request that breaks
 the schema or another limit answers `400` or `422`.

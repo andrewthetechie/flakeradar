@@ -4,7 +4,7 @@
 
 pub(crate) mod client;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use flakeradar_core::dto::MAX_ISSUE_NUMBER;
 use flakeradar_core::helpers::job_url;
@@ -18,8 +18,8 @@ use crate::settings::Secret;
 use crate::trackers::http::Http;
 use crate::trackers::policy::Verdict;
 use crate::trackers::{
-    CloseReason, CreateIssue, CreatedIssue, FoundIssue, IssueOutcome, IssueRef, Tracker,
-    TrackerError, TrackerLimits,
+    CloseReason, CreateIssue, CreatedIssue, FoundIssue, IssueOutcome, IssueRef, StateReadBudget,
+    StateReadPlan, Tracker, TrackerError, TrackerLimits,
 };
 
 pub use client::{
@@ -314,11 +314,8 @@ fn outcome_of(
     }
 }
 
-/// Whether a project answer says issues can be read there.
-fn project_issues_readable(object: Option<&Value>) -> bool {
-    let Some(object) = object else {
-        return true;
-    };
+/// Whether a project object says issues can be read there.
+fn project_issues_readable(object: &Value) -> bool {
     if let Some(level) = object.get("issues_access_level").and_then(Value::as_str) {
         return !level.eq_ignore_ascii_case("disabled");
     }
@@ -326,6 +323,35 @@ fn project_issues_readable(object: Option<&Value>) -> bool {
         return enabled;
     }
     true
+}
+
+/// Whether a project object names the requested project by id or path.
+fn project_identity_matches(object: &Value, destination: &str) -> bool {
+    let destination = destination.trim_matches('/');
+    if let Ok(id) = destination.parse::<i64>()
+        && object.get("id").and_then(Value::as_i64) == Some(id)
+    {
+        return true;
+    }
+    object
+        .get("path_with_namespace")
+        .and_then(Value::as_str)
+        .is_some_and(|path| path.trim_matches('/').eq_ignore_ascii_case(destination))
+}
+
+/// Whether a failed read belongs to the whole Tracker rather than one Destination.
+fn token_wide(error: &TrackerError) -> bool {
+    matches!(
+        error.verdict,
+        Verdict::Unauthorized | Verdict::RateLimited | Verdict::Unreachable
+    ) || error
+        .status
+        .is_some_and(|status| (300..400).contains(&status))
+}
+
+/// Whether the slice budget is spent, when a budget was handed in.
+fn budget_spent(budget: Option<&StateReadBudget<'_>>) -> bool {
+    budget.is_some_and(StateReadBudget::spent)
 }
 
 /// Parses a GitLab issue key such as `12` or `#12`.
@@ -618,11 +644,31 @@ impl Tracker for GitLabTracker {
         })
     }
 
+    fn state_read_plan(&self) -> BoxFuture<'_, Result<StateReadPlan, TrackerError>> {
+        Box::pin(async {
+            Ok(StateReadPlan {
+                batch_limit: STATE_BATCH,
+                one_destination: true,
+            })
+        })
+    }
+
     fn read_states<'a>(
         &'a self,
         issues: &'a [IssueRef],
     ) -> BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>> {
+        self.read_states_within(issues, None)
+    }
+
+    fn read_states_within<'a>(
+        &'a self,
+        issues: &'a [IssueRef],
+        budget: Option<&'a StateReadBudget<'a>>,
+    ) -> BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>> {
         Box::pin(async move {
+            if let [issue] = issues {
+                return self.read_one(issue).await.map(|outcome| vec![outcome]);
+            }
             let mut outcomes: BTreeMap<usize, IssueOutcome> = BTreeMap::new();
             let mut base = 0_usize;
             for chunk in issues.chunks(STATE_BATCH) {
@@ -646,28 +692,28 @@ impl Tracker for GitLabTracker {
                     if valid.is_empty() {
                         continue;
                     }
-                    if valid.len() == 1
-                        && let Some((index, issue, _iid)) = valid.first()
-                    {
-                        let outcome = self.read_one(issue).await?;
-                        outcomes.insert(*index, outcome);
+                    if let [(index, issue, _iid)] = valid.as_slice() {
+                        match self.read_one(issue).await {
+                            Ok(outcome) => {
+                                outcomes.insert(*index, outcome);
+                            }
+                            Err(error) if token_wide(&error) => return Err(error),
+                            Err(error) => {
+                                outcomes.insert(*index, IssueOutcome::Failed(error));
+                            }
+                        }
                         continue;
                     }
                     let refs: Vec<&IssueRef> = valid.iter().map(|(_, issue, _)| *issue).collect();
-                    let batch = self.read_batch(&destination, &refs).await?;
+                    let iids: Vec<i32> = valid.iter().map(|(_, _, iid)| *iid).collect();
+                    let batch = self.read_batch(&destination, &refs, &iids, budget).await?;
                     for ((index, _, _), outcome) in valid.into_iter().zip(batch) {
                         outcomes.insert(index, outcome);
                     }
                 }
                 base += chunk.len();
             }
-            let mut ordered = Vec::with_capacity(issues.len());
-            for index in 0..issues.len() {
-                if let Some(outcome) = outcomes.remove(&index) {
-                    ordered.push(outcome);
-                }
-            }
-            Ok(ordered)
+            Ok(outcomes.into_values().collect())
         })
     }
 
@@ -758,7 +804,8 @@ impl GitLabTracker {
                 ))
             }
             Verdict::NotFound => {
-                let destination_readable = self.destination_readable(&issue.destination).await?;
+                let destination_readable =
+                    self.destination_readable(&issue.destination, false).await?;
                 Ok(IssueOutcome::NotFound {
                     destination_readable,
                 })
@@ -772,15 +819,14 @@ impl GitLabTracker {
         &self,
         destination: &str,
         issues: &[&IssueRef],
+        iids: &[i32],
+        budget: Option<&StateReadBudget<'_>>,
     ) -> Result<Vec<IssueOutcome>, TrackerError> {
-        let iids: Vec<i32> = issues
-            .iter()
-            .map(|issue| issue.issue_id.parse::<i32>().unwrap_or_default())
-            .filter(|iid| *iid > 0)
-            .collect();
+        let asked: BTreeSet<i32> = iids.iter().copied().collect();
+        let query: Vec<i32> = asked.iter().copied().collect();
         let answer = self
             .api
-            .list_issues(destination, &iids)
+            .list_issues(destination, &query)
             .await
             .map_err(unreachable)?;
         if answer.cross_origin_redirect() {
@@ -792,65 +838,154 @@ impl GitLabTracker {
                 let Some(items) = answer.json_array() else {
                     return Ok(issues.iter().map(|issue| unchanged(issue)).collect());
                 };
+                let mut trusted = items.len() <= asked.len();
                 let mut found: BTreeMap<i32, &Value> = BTreeMap::new();
                 for item in items {
-                    if let Some(iid) = issue_iid(item) {
-                        found.insert(iid, item);
+                    match issue_iid(item) {
+                        Some(iid) if asked.contains(&iid) => {
+                            found.insert(iid, item);
+                        }
+                        _ => trusted = false,
                     }
                 }
-                let mut missing = false;
-                let mut result: Vec<Option<IssueOutcome>> = Vec::with_capacity(issues.len());
-                for issue in issues {
-                    let iid = issue.issue_id.parse::<i32>().unwrap_or_default();
-                    if let Some(object) = found.get(&iid) {
-                        result.push(Some(outcome_of(
-                            issue,
-                            object,
-                            &self.web_base,
-                            &self.row.declined_label,
-                        )));
-                    } else {
-                        missing = true;
-                        result.push(None);
-                    }
-                }
-                let destination_readable = if missing {
-                    self.destination_readable(destination).await?
-                } else {
-                    true
-                };
-                Ok(issues
+                let mut outcomes: BTreeMap<usize, IssueOutcome> = issues
                     .iter()
-                    .zip(result)
-                    .map(|(_issue, outcome)| {
-                        outcome.unwrap_or(IssueOutcome::NotFound {
-                            destination_readable,
-                        })
-                    })
-                    .collect())
+                    .enumerate()
+                    .map(|(index, issue)| (index, unchanged(issue)))
+                    .collect();
+                let mut missing: Vec<(usize, &IssueRef, i32)> = Vec::new();
+                for (index, (issue, iid)) in issues.iter().zip(iids).enumerate() {
+                    if let Some(object) = found.get(iid) {
+                        outcomes.insert(
+                            index,
+                            outcome_of(issue, object, &self.web_base, &self.row.declined_label),
+                        );
+                    } else if trusted {
+                        missing.push((index, issue, *iid));
+                    }
+                }
+                self.read_missing_issues(destination, missing, &mut outcomes, budget)
+                    .await?;
+                Ok(outcomes.into_values().collect())
             }
             Verdict::NotFound => {
-                let destination_readable = self.destination_readable(destination).await?;
-                Ok(issues
-                    .iter()
-                    .map(|_| IssueOutcome::NotFound {
-                        destination_readable,
-                    })
-                    .collect())
+                if budget_spent(budget) {
+                    return Ok(issues.iter().map(|_| IssueOutcome::Unavailable).collect());
+                }
+                match self.destination_readable(destination, true).await {
+                    Ok(destination_readable) => Ok(issues
+                        .iter()
+                        .map(|_| IssueOutcome::NotFound {
+                            destination_readable,
+                        })
+                        .collect()),
+                    Err(error) if token_wide(&error) => Err(error),
+                    Err(error) => Ok(issues
+                        .iter()
+                        .map(|_| IssueOutcome::Failed(error.clone()))
+                        .collect()),
+                }
             }
-            _ => Err(failure(&answer, Success::Fetched)),
+            _ => {
+                let error = failure(&answer, Success::Fetched);
+                if token_wide(&error) {
+                    Err(error)
+                } else {
+                    Ok(issues
+                        .iter()
+                        .map(|_| IssueOutcome::Failed(error.clone()))
+                        .collect())
+                }
+            }
         }
     }
 
+    /// Proves each trusted-list missing issue through the single-issue endpoint.
+    async fn read_missing_issues(
+        &self,
+        destination: &str,
+        missing: Vec<(usize, &IssueRef, i32)>,
+        outcomes: &mut BTreeMap<usize, IssueOutcome>,
+        budget: Option<&StateReadBudget<'_>>,
+    ) -> Result<(), TrackerError> {
+        let mut stopped_by_budget = false;
+        let mut probe: Option<Result<bool, TrackerError>> = None;
+        for (index, issue, iid) in missing {
+            if stopped_by_budget || budget_spent(budget) {
+                stopped_by_budget = true;
+                outcomes.insert(index, IssueOutcome::Unavailable);
+                continue;
+            }
+            let answer = self
+                .api
+                .get_issue(destination, iid)
+                .await
+                .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(cross_origin_redirect(&answer));
+            }
+            match answer.classify(Success::Fetched) {
+                Verdict::Accepted => {
+                    let outcome = answer.json_object().map_or_else(
+                        || unchanged(issue),
+                        |object| {
+                            outcome_of(issue, object, &self.web_base, &self.row.declined_label)
+                        },
+                    );
+                    outcomes.insert(index, outcome);
+                }
+                Verdict::NotFound => {
+                    let readable = if let Some(cached) = &probe {
+                        cached.clone()
+                    } else if budget_spent(budget) {
+                        stopped_by_budget = true;
+                        outcomes.insert(index, IssueOutcome::Unavailable);
+                        continue;
+                    } else {
+                        let attempt = match self.destination_readable(destination, true).await {
+                            Ok(readable) => Ok(readable),
+                            Err(error) if token_wide(&error) => return Err(error),
+                            Err(error) => Err(error),
+                        };
+                        probe = Some(attempt.clone());
+                        attempt
+                    };
+                    let outcome = match readable {
+                        Ok(destination_readable) => IssueOutcome::NotFound {
+                            destination_readable,
+                        },
+                        Err(error) => IssueOutcome::Failed(error),
+                    };
+                    outcomes.insert(index, outcome);
+                }
+                _ => {
+                    let error = failure(&answer, Success::Fetched);
+                    if token_wide(&error) {
+                        return Err(error);
+                    }
+                    outcomes.insert(index, IssueOutcome::Failed(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the token can read issues in `destination`.
-    async fn destination_readable(&self, destination: &str) -> Result<bool, TrackerError> {
+    async fn destination_readable(
+        &self,
+        destination: &str,
+        require_identity: bool,
+    ) -> Result<bool, TrackerError> {
         let answer = self
             .api
             .get_project(destination)
             .await
             .map_err(unreachable)?;
         match answer.classify(Success::Fetched) {
-            Verdict::Accepted => Ok(project_issues_readable(answer.json_object())),
+            Verdict::Accepted => Ok(answer.json_object().is_some_and(|object| {
+                (!require_identity || project_identity_matches(object, destination))
+                    && project_issues_readable(object)
+            })),
             Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound => Ok(false),
             _ => Err(TrackerError {
                 unstamped: true,

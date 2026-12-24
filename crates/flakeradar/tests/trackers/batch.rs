@@ -11,7 +11,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use flakeradar::settings::Settings;
+use flakeradar::settings::{Secret, Settings};
+use flakeradar::trackers::gitlab::GitLabTracker;
+use flakeradar::trackers::http::Http;
 use flakeradar::trackers::policy::BatchStop;
 use flakeradar::trackers::registry::{LoadedTracker, TrackerState};
 use flakeradar::trackers::{
@@ -19,15 +21,18 @@ use flakeradar::trackers::{
     TrackerLimits, sync_closed_issues_for_clients, sync_closed_issues_with_monotonic,
 };
 use flakeradar_core::model::EntityKind;
-use flakeradar_core::tracker::IssueState;
+use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::clock::SharedMonotonic;
 use flakeradar_test_support::{
-    CapturedLog, ScriptedMonotonic, TestDb, ensure_test_default_tracker, link_of, stamp,
-    stamp_link, stamp_note, system_clock,
+    CapturedLog, ScriptedMonotonic, TestDb, ensure_test_default_tracker, link_of, make_project,
+    stamp, stamp_link, stamp_note, system_clock,
 };
 use sea_orm::{ConnectionTrait as _, DbBackend, Statement, Value};
+use serde_json::{Value as Json, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::support::{flaky_test_in, gh_settings, lines_with, unstopped};
 
@@ -39,6 +44,7 @@ struct BatchStub {
     calls: Arc<Mutex<Vec<Vec<String>>>>,
     reply: Arc<Reply>,
     block: Option<Arc<Notify>>,
+    plan_block: Option<Arc<Notify>>,
 }
 
 impl BatchStub {
@@ -52,6 +58,7 @@ impl BatchStub {
             calls,
             reply: Arc::new(reply),
             block: None,
+            plan_block: None,
         }
     }
 
@@ -65,6 +72,11 @@ impl BatchStub {
         self.block = Some(started);
         self
     }
+
+    fn plan_blocked(mut self, started: Arc<Notify>) -> Self {
+        self.plan_block = Some(started);
+        self
+    }
 }
 
 impl Tracker for BatchStub {
@@ -72,8 +84,8 @@ impl Tracker for BatchStub {
         "BatchStub"
     }
 
-    fn kind(&self) -> flakeradar_core::tracker::TrackerKind {
-        flakeradar_core::tracker::TrackerKind::Plugin
+    fn kind(&self) -> TrackerKind {
+        TrackerKind::Plugin
     }
 
     fn limits(&self) -> TrackerLimits {
@@ -82,6 +94,21 @@ impl Tracker for BatchStub {
             body_max_chars: 1000,
             state_batch: self.limit,
         }
+    }
+
+    fn state_read_plan(
+        &self,
+    ) -> flakeradar::BoxFuture<'_, Result<flakeradar::trackers::StateReadPlan, TrackerError>> {
+        Box::pin(async move {
+            if let Some(started) = &self.plan_block {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(flakeradar::trackers::StateReadPlan {
+                batch_limit: self.limit.max(1),
+                one_destination: false,
+            })
+        })
     }
 
     fn check_connection(&self) -> flakeradar::BoxFuture<'_, Result<String, TrackerError>> {
@@ -250,6 +277,95 @@ async fn sync_with(
     stop: &CancellationToken,
 ) -> flakeradar::trackers::BatchReport {
     sync_closed_issues_for_clients(db.connection(), settings, loaded, &system_clock(), stop).await
+}
+
+/// One GitLab client over the default Tracker row pointing at `server`.
+async fn loaded_gitlab(db: &TestDb, server: &MockServer) -> LoadedTracker {
+    let id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let mut row = flakeradar_db::trackers::tracker_row(db.connection(), id)
+        .await
+        .expect("the Tracker row reads")
+        .expect("the Tracker exists");
+    row.kind = TrackerKind::GitLab;
+    row.address = server.uri();
+    "wontfix".clone_into(&mut row.declined_label);
+    let client = GitLabTracker::new(
+        row.clone(),
+        Secret::new("glpat_batch_token"),
+        Http::new().expect("the HTTP client builds"),
+    )
+    .expect("the GitLab Tracker builds");
+    LoadedTracker {
+        tracker: row,
+        client: Some(Arc::new(client)),
+        state: TrackerState::Ready,
+    }
+}
+
+/// Answers a GitLab list call with one opened issue for every requested iid.
+#[derive(Clone)]
+struct GitLabListResponder {
+    skip: Option<i64>,
+}
+
+impl Respond for GitLabListResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut items = Vec::new();
+        for (key, value) in form_urlencoded::parse(request.url.query().unwrap_or("").as_bytes()) {
+            if key == "iids[]"
+                && let Ok(iid) = value.parse::<i64>()
+                && self.skip != Some(iid)
+            {
+                items.push(json!({
+                    "iid": iid,
+                    "state": "opened",
+                    "references": {"short": format!("#{iid}")},
+                }));
+            }
+        }
+        ResponseTemplate::new(200).set_body_json(Json::Array(items))
+    }
+}
+
+/// Seeds `count` linked Tests under `destinations`.
+async fn seed_bulk_links(db: &TestDb, tracker_id: i32, count: i32, destinations: &[&str]) {
+    let project = make_project()
+        .repo("acme/app")
+        .project("bulk")
+        .create(db)
+        .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO test_cases (project_id, fingerprint, name, last_seen_at, first_seen_at) \
+             SELECT {}, md5('batch-' || g), 't' || g, now(), now() FROM generate_series(1, {count}) g",
+            project.id
+        ))
+        .await
+        .expect("the test rows seed");
+    let destination = if let [only] = destinations {
+        format!("'{only}'")
+    } else {
+        let list: Vec<String> = destinations.iter().map(|d| format!("'{d}'")).collect();
+        format!(
+            "(ARRAY[{}])[1 + (tc.id % {})]",
+            list.join(","),
+            destinations.len()
+        )
+    };
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO issue_links (test_case_id, tracker_id, destination, issue_id, key, url, \
+             state, filed) \
+             SELECT tc.id, {tracker_id}, {destination}, (2000 + tc.id)::text, \
+             '#' || (2000 + tc.id)::text, \
+             'https://kept.example/acme/app/-/issues/' || (2000 + tc.id)::text, 'open', true \
+             FROM test_cases tc WHERE tc.project_id = {}",
+            project.id
+        ))
+        .await
+        .expect("the link rows seed");
 }
 
 #[tokio::test]
@@ -775,7 +891,7 @@ async fn a_tiny_budget_runs_one_hundred_row_batch_then_waits_for_the_next_slice(
     let tracker_id = ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
-    let project = flakeradar_test_support::make_project()
+    let project = make_project()
         .repo("acme/app")
         .project("bulk")
         .create(&db)
@@ -886,4 +1002,513 @@ async fn a_whole_request_gone_keeps_a_batch_of_many_rows() {
         assert_eq!(link.number, Some(number));
         assert!(link.checked());
     }
+}
+
+#[tokio::test]
+async fn a_hundred_links_in_one_project_need_one_request_and_in_three_projects_three() {
+    for destinations in [&["acme/app"][..], &["acme/a", "acme/b", "acme/c"][..]] {
+        let db = TestDb::new().await.expect("a test database");
+        let tracker_id = ensure_test_default_tracker(db.connection())
+            .await
+            .expect("the default Tracker exists");
+        seed_bulk_links(&db, tracker_id, 100, destinations).await;
+        let server = MockServer::start().await;
+        for destination in destinations {
+            let encoded = destination.replace('/', "%2F");
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v4/projects/{encoded}/issues")))
+                .respond_with(GitLabListResponder { skip: None })
+                .mount(&server)
+                .await;
+        }
+        let loaded = loaded_gitlab(&db, &server).await;
+        let report = sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped()).await;
+        assert_eq!(report.stopped, None);
+        let requests = server.received_requests().await.expect("record");
+        assert_eq!(
+            requests.len(),
+            destinations.len(),
+            "{destinations:?}: one list request per Destination"
+        );
+        for destination in destinations {
+            let encoded = destination.replace('/', "%2F");
+            let expected = format!("/api/v4/projects/{encoded}/issues");
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|request| request.url.path() == expected)
+                    .count(),
+                1,
+                "{destinations:?}: {expected}"
+            );
+        }
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*) AS value FROM issue_links WHERE checked_at IS NOT NULL".to_owned(),
+            ))
+            .await
+            .expect("the count reads")
+            .expect("a count row");
+        let checked: i64 = row.try_get("", "value").expect("a count");
+        assert_eq!(checked, 100, "{destinations:?}: every link is stamped");
+    }
+}
+
+#[tokio::test]
+async fn a_project_list_error_skips_only_its_destination() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let destinations = ["acme/a", "acme/b", "acme/c"];
+    seed_bulk_links(&db, tracker_id, 6, &destinations).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fa/issues"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "issues off"})))
+        .mount(&server)
+        .await;
+    for encoded in ["acme%2Fb", "acme%2Fc"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v4/projects/{encoded}/issues")))
+            .respond_with(GitLabListResponder { skip: None })
+            .mount(&server)
+            .await;
+    }
+    let loaded = loaded_gitlab(&db, &server).await;
+    let report = sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped()).await;
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        report.skipped,
+        std::collections::BTreeSet::from(["acme/a".to_owned()]),
+        "only the denied Destination is skipped"
+    );
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 3, "each Destination gets its own list call");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*) AS value FROM issue_links WHERE checked_at IS NOT NULL".to_owned(),
+        ))
+        .await
+        .expect("the count reads")
+        .expect("a count row");
+    let checked: i64 = row.try_get("", "value").expect("a count");
+    assert_eq!(checked, 6, "every Destination stamps its rows");
+}
+
+#[tokio::test]
+async fn a_failed_readability_probe_leaves_only_its_missing_row_due() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    seed_bulk_links(&db, tracker_id, 100, &["acme/app"]).await;
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT min(issue_id::bigint) AS value FROM issue_links".to_owned(),
+        ))
+        .await
+        .expect("the minimum reads")
+        .expect("a row");
+    let missing: i64 = row
+        .try_get::<Option<i64>>("", "value")
+        .expect("an issue id")
+        .expect("at least one link");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(GitLabListResponder {
+            skip: Some(missing),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v4/projects/acme%2Fapp/issues/{missing}"
+        )))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "broken"})))
+        .mount(&server)
+        .await;
+    let loaded = loaded_gitlab(&db, &server).await;
+    let report = sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped()).await;
+    assert_eq!(report.stopped, None);
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*) AS value FROM issue_links WHERE checked_at IS NOT NULL".to_owned(),
+        ))
+        .await
+        .expect("the count reads")
+        .expect("a count row");
+    let checked: i64 = row.try_get("", "value").expect("a count");
+    assert_eq!(checked, 99, "only the missing row's proof failed");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT checked_at IS NULL AS value FROM issue_links WHERE issue_id = $1",
+            [Value::from(missing.to_string())],
+        ))
+        .await
+        .expect("the row reads")
+        .expect("the link exists");
+    let due: bool = row.try_get("", "value").expect("checked flag");
+    assert!(due, "the failed probe leaves its row due");
+    assert_eq!(
+        server.received_requests().await.expect("record").len(),
+        3,
+        "list, single proof and probe only"
+    );
+}
+
+#[tokio::test]
+async fn the_budget_is_checked_between_missing_issue_single_reads() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = seed_link(&db, 11).await;
+    let second = seed_link(&db, 12).await;
+    let third = seed_link(&db, 13).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"iid": 11, "state": "opened", "references": {"short": "#11"}},
+        ])))
+        .mount(&server)
+        .await;
+    for missing in [12, 13] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/api/v4/projects/acme%2Fapp/issues/{missing}"
+            )))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "path_with_namespace": "acme/app",
+            "issues_enabled": true,
+        })))
+        .mount(&server)
+        .await;
+    let loaded = loaded_gitlab(&db, &server).await;
+    let monotonic: SharedMonotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 0.0, 20.0]));
+    let report = sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[("FLAKERADAR_SYNC_BUDGET_SECONDS", "20")]),
+        &[loaded],
+        &system_clock(),
+        &monotonic,
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(report.stopped, None);
+    let requests = server.received_requests().await.expect("record");
+    let paths: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            if request.url.path() == "/api/v4/projects/acme%2Fapp/issues" {
+                "list".to_owned()
+            } else {
+                request.url.path().to_owned()
+            }
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "list".to_owned(),
+            "/api/v4/projects/acme%2Fapp/issues/12".to_owned(),
+            "/api/v4/projects/acme%2Fapp".to_owned(),
+            "/api/v4/projects/acme%2Fapp/issues/13".to_owned(),
+            "/api/v4/projects/acme%2Fapp".to_owned(),
+        ],
+        "the spent budget leaves the second missing row due for the next slice"
+    );
+    assert!(
+        link_of(&db, EntityKind::Test, first).await.checked(),
+        "the answered row is stamped"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, second).await.number, None);
+    assert_eq!(link_of(&db, EntityKind::Test, third).await.number, None);
+}
+
+#[tokio::test]
+async fn failed_scoped_outcomes_apply_to_their_own_rows() {
+    let db = TestDb::new().await.expect("a test database");
+    let mut tests = Vec::new();
+    for number in [141, 142, 143, 144, 145] {
+        tests.push(seed_link(&db, number).await);
+    }
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let loaded = loaded_stub(
+        &db,
+        BatchStub::new(10, Arc::clone(&calls), |issues| {
+            Ok(issues
+                .iter()
+                .map(|issue| match issue.issue_id.as_str() {
+                    "141" => open_outcome(issue),
+                    "142" => IssueOutcome::Failed(tracker_error(
+                        flakeradar::trackers::Verdict::RepoDenied,
+                        Some(403),
+                        false,
+                    )),
+                    "143" => IssueOutcome::Failed(tracker_error(
+                        flakeradar::trackers::Verdict::Other,
+                        Some(500),
+                        false,
+                    )),
+                    "145" => IssueOutcome::Failed(tracker_error(
+                        flakeradar::trackers::Verdict::Gone,
+                        Some(410),
+                        false,
+                    )),
+                    _ => IssueOutcome::Failed(tracker_error(
+                        flakeradar::trackers::Verdict::Other,
+                        Some(500),
+                        true,
+                    )),
+                })
+                .collect())
+        }),
+    )
+    .await;
+    let report = sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped()).await;
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        report.skipped,
+        std::collections::BTreeSet::from(["acme/app".to_owned()])
+    );
+    for (index, test) in tests.into_iter().enumerate() {
+        let link = link_of(&db, EntityKind::Test, test).await;
+        if index == 3 {
+            assert!(!link.checked(), "an unstamped failure leaves its row due");
+        } else {
+            assert!(link.checked(), "row {index} is stamped");
+            assert!(link.number.is_some(), "row {index} keeps its link");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_outcome_carrying_a_rate_limit_stops_without_stamping() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = seed_link(&db, 151).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let loaded = loaded_stub(
+        &db,
+        BatchStub::new(10, Arc::clone(&calls), |_issues| {
+            Ok(vec![IssueOutcome::Failed(tracker_error(
+                flakeradar::trackers::Verdict::RateLimited,
+                Some(429),
+                false,
+            ))])
+        }),
+    )
+    .await;
+    let report = sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped()).await;
+    assert_eq!(report.stopped, Some(BatchStop::RateLimited));
+    assert!(!link_of(&db, EntityKind::Test, test).await.checked());
+}
+
+#[tokio::test]
+async fn a_limit_of_one_empty_answer_keeps_and_stamps_without_a_warning() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = seed_link(&db, 161).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let loaded = loaded_stub(
+        &db,
+        BatchStub::new(1, Arc::clone(&calls), |_issues| Ok(Vec::new())),
+    )
+    .await;
+    let (report, logged) =
+        CapturedLog::during_call(sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped())).await;
+    assert_eq!(report.stopped, None);
+    let link = link_of(&db, EntityKind::Test, test).await;
+    assert!(link.checked(), "the old single-row path stamps the link");
+    assert_eq!(link.number, Some(161));
+    assert!(
+        lines_with(&logged, "invalid_batch_answer").is_empty(),
+        "limit 1 keeps the old silent answer: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn more_than_one_hundred_links_in_one_project_need_two_requests() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker_id = ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    seed_bulk_links(&db, tracker_id, 150, &["acme/app"]).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(GitLabListResponder { skip: None })
+        .mount(&server)
+        .await;
+    let loaded = loaded_gitlab(&db, &server).await;
+    let report = sync_with(&db, &gh_settings(&[]), &[loaded], &unstopped()).await;
+    assert_eq!(report.stopped, None);
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 2, "100 then 50 links need two list calls");
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT count(*) AS value FROM issue_links WHERE checked_at IS NOT NULL".to_owned(),
+        ))
+        .await
+        .expect("the count reads")
+        .expect("a count row");
+    let checked: i64 = row.try_get("", "value").expect("a count");
+    assert_eq!(checked, 150);
+}
+
+#[tokio::test]
+async fn the_budget_is_checked_before_a_list_404_probe() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = seed_link(&db, 21).await;
+    let second = seed_link(&db, 22).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "path_with_namespace": "acme/app",
+            "issues_enabled": false,
+        })))
+        .mount(&server)
+        .await;
+    let loaded = loaded_gitlab(&db, &server).await;
+    let monotonic: SharedMonotonic = Arc::new(ScriptedMonotonic::new([0.0, 20.0]));
+    let report = sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[("FLAKERADAR_SYNC_BUDGET_SECONDS", "20")]),
+        &[loaded],
+        &system_clock(),
+        &monotonic,
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(report.stopped, None);
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("record")
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v4/projects/acme%2Fapp/issues".to_owned(),
+            "/api/v4/projects/acme%2Fapp/issues".to_owned(),
+            "/api/v4/projects/acme%2Fapp".to_owned(),
+        ],
+        "the spent budget defers the probe to the next slice"
+    );
+    assert!(link_of(&db, EntityKind::Test, first).await.checked());
+    assert!(link_of(&db, EntityKind::Test, second).await.checked());
+}
+
+#[tokio::test]
+async fn the_budget_is_checked_before_a_missing_issue_probe() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = seed_link(&db, 31).await;
+    let second = seed_link(&db, 32).await;
+    let third = seed_link(&db, 33).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"iid": 31, "state": "opened", "references": {"short": "#31"}},
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/32"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    let loaded = loaded_gitlab(&db, &server).await;
+    let monotonic: SharedMonotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 20.0]));
+    let report = sync_closed_issues_with_monotonic(
+        db.connection(),
+        &gh_settings(&[("FLAKERADAR_SYNC_BUDGET_SECONDS", "20")]),
+        &[loaded],
+        &system_clock(),
+        &monotonic,
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(report.stopped, None);
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("record")
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v4/projects/acme%2Fapp/issues".to_owned(),
+            "/api/v4/projects/acme%2Fapp/issues/32".to_owned(),
+            "/api/v4/projects/acme%2Fapp/issues".to_owned(),
+        ],
+        "the spent budget leaves both missing rows due for the next slice"
+    );
+    assert!(link_of(&db, EntityKind::Test, first).await.checked());
+    assert!(link_of(&db, EntityKind::Test, second).await.checked());
+    assert!(link_of(&db, EntityKind::Test, third).await.checked());
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_read_plan_stops_before_any_row() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = seed_link(&db, 171).await;
+    let started = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let loaded = loaded_stub(
+        &db,
+        BatchStub::open(10, Arc::clone(&calls)).plan_blocked(Arc::clone(&started)),
+    )
+    .await;
+    let stop = CancellationToken::new();
+    let connection = db.connection().clone();
+    let settings = gh_settings(&[]);
+    let stop_task = stop.clone();
+    let handle = tokio::spawn(async move {
+        sync_closed_issues_for_clients(
+            &connection,
+            &settings,
+            &[loaded],
+            &system_clock(),
+            &stop_task,
+        )
+        .await
+    });
+    started.notified().await;
+    stop.cancel();
+    let report = handle.await.expect("the sync task finishes");
+    assert_eq!(report.stopped, Some(BatchStop::Stopped));
+    assert!(calls.lock().expect("calls lock").is_empty());
+    assert!(!link_of(&db, EntityKind::Test, test).await.checked());
 }
