@@ -21,9 +21,9 @@ use flakeradar::{
         healthcheck, read_password, read_plugin_token, tracker_check,
         validate_tracker_check_inputs,
     },
-    init_tracing,
     server::Server,
     settings::Settings,
+    telemetry::init_tracing,
 };
 
 /// The allocator musl builds run with.

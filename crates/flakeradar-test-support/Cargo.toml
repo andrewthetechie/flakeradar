@@ -18,8 +18,11 @@ chrono = { workspace = true, features = ["clock", "std"] }
 flakeradar.workspace = true
 flakeradar-core.workspace = true
 flakeradar-db.workspace = true
+flate2 = { workspace = true, features = ["rust_backend"] }
 form_urlencoded.workspace = true
 openidconnect.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace"] }
+prost = { workspace = true, features = ["std"] }
 sea-orm = { workspace = true, features = [
   "macros",
   "runtime-tokio-rustls",
@@ -36,3 +39,8 @@ tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true, features = ["log-always"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["rustls"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

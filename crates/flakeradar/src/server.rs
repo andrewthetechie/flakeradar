@@ -21,6 +21,8 @@ use crate::app::{AppState, build_app};
 use crate::digest::DigestWorker;
 use crate::refusals::{self, RefusalLimit};
 use crate::settings::Settings;
+use crate::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
+use crate::telemetry::gauges::{self, GaugeTask};
 use crate::tracker_worker::TrackerWorker;
 use crate::trackers::credential::prepare_credentials;
 use crate::webhooks::WebhookWorker;
@@ -38,6 +40,8 @@ pub struct Server {
     pool: DatabaseConnection,
     worker: Arc<ReportWorker>,
     refusals: Arc<RefusalLimit>,
+    telemetry: Telemetry,
+    gauges: GaugeTask,
 }
 
 /// The Notification task, built only when at least one Webhook URL is configured.
@@ -200,6 +204,27 @@ impl Server {
         settings: Settings,
         signal: Option<Arc<tokio::sync::Notify>>,
     ) -> anyhow::Result<Self> {
+        Self::start_parts(settings, signal, Telemetry::off()).await
+    }
+
+    /// [`Server::start`], exporting through `telemetry`, which [`Server::serve`]
+    /// stops last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::start`].
+    pub async fn start_with_telemetry(
+        settings: Settings,
+        telemetry: Telemetry,
+    ) -> anyhow::Result<Self> {
+        Self::start_parts(settings, None, telemetry).await
+    }
+
+    async fn start_parts(
+        settings: Settings,
+        signal: Option<Arc<tokio::sync::Notify>>,
+        telemetry: Telemetry,
+    ) -> anyhow::Result<Self> {
         let pool = flakeradar_db::connect(
             settings.database_url.expose(),
             settings.database_settings()?,
@@ -217,7 +242,8 @@ impl Server {
             .context("checking the stored Tracker credentials")?;
         warn_startup(&pool, &settings).await?;
         let mut state = AppState::new(pool.clone(), Arc::new(settings.clone()))?
-            .with_assets(crate::assets::embedded());
+            .with_assets(crate::assets::embedded())
+            .with_telemetry(telemetry.handle());
         if let Some(signal) = signal {
             state = state.with_request_signal(signal);
         }
@@ -278,6 +304,15 @@ impl Server {
         }
         let worker = Arc::new(worker);
         Arc::clone(&worker).start().await;
+        let gauges = match (telemetry.meter(), &settings.telemetry.export) {
+            (Some(meter), Some(export)) => gauges::register(
+                &meter,
+                pool.clone(),
+                settings.totp_keys.clone(),
+                export.metric_interval,
+            ),
+            _ => GaugeTask::default(),
+        };
         Ok(Self {
             listener,
             address,
@@ -285,6 +320,8 @@ impl Server {
             pool,
             worker,
             refusals,
+            telemetry,
+            gauges,
         })
     }
 
@@ -323,6 +360,8 @@ impl Server {
             pool,
             worker,
             refusals: Arc::default(),
+            telemetry: Telemetry::off(),
+            gauges: GaugeTask::default(),
         })
     }
 
@@ -409,6 +448,9 @@ impl Server {
             name: "server.stopped",
             "flakeradar stopped",
         );
+        // Last, so that everything the stop logged and measured is sent.
+        self.telemetry.shutdown(SHUTDOWN_LIMIT).await;
+        drop(self.gauges);
         match outcome {
             None => Ok(()),
             Some(error) => Err(error),
