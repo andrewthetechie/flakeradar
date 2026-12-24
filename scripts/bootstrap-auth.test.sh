@@ -165,7 +165,13 @@ printf '%s\\n' "\$*" >>"$work/argv.log"
 if [ "\${1:-}" = "admin" ]; then
   last=""
   for arg in "\$@"; do last="\$arg"; done
-  cat > "$work/cli-password-\$last"
+  password="\$(cat)"
+  if [ -e "$work/user-\$last" ]; then
+    printf "creating User '%s': a User named '%s' already exists\\n" "\$last" "\$last"
+    exit 1
+  fi
+  : > "$work/user-\$last"
+  printf '%s\\n' "\$password" > "$work/cli-password-\$last"
 else
   sleep 300
 fi
@@ -188,7 +194,14 @@ shift
 if [ "\${1:-}" != "admin" ] || [ "\${2:-}" != "create" ]; then
   exit 1
 fi
-cat > "$work/cli-password-\${3:-unknown}"
+last="\${3:-unknown}"
+password="\$(cat)"
+if [ -e "$work/user-\$last" ]; then
+  printf "creating User '%s': a User named '%s' already exists\\n" "\$last" "\$last"
+  exit 1
+fi
+: > "$work/user-\$last"
+printf '%s\\n' "\$password" > "$work/cli-password-\$last"
 EOF
 chmod +x "$fakecontainer"
 
@@ -275,7 +288,9 @@ if grep -q "POST /api/auth/login Origin=http://127.0.0.1:$port user=force-admin"
 else
   fail "login did not carry the matching Origin"
 fi
-check "login ran twice for the forced change" "2" \
+# One probe before the User exists, one sign-in that asks for the change, and
+# one on the new password: three login requests for the forced-change run.
+check "login ran three times for the forced change" "3" \
   "$(grep -c 'POST /api/auth/login.*user=force-admin' "$work/requests.log")"
 
 token_body="$(cat "$work/token-body.json" 2>/dev/null || echo "{}")"
@@ -316,7 +331,8 @@ if cmp -s "$work/cli-password-container-admin" "$existing_file"; then
 else
   fail "the existing password did not reach the CLI"
 fi
-check "container mode signs in once with no forced change" "1" \
+# A probe before the User exists and the sign-in after create: two requests.
+check "container mode signs in twice with no forced change" "2" \
   "$(grep -c 'POST /api/auth/login.*user=container-admin' "$work/requests.log")"
 check "only the forced case changed a password" "1" \
   "$(grep -c 'POST /api/account/password' "$work/requests.log")"
@@ -378,11 +394,85 @@ else
   fail "stderr did not name the explicit password file"
 fi
 body3="$(cat "$work/token-body.json")"
-check "explicit file mode signs in once with no forced change" "1" \
+check "explicit file mode signs in twice with no forced change" "2" \
   "$(grep -c 'POST /api/auth/login.*user=file-admin' "$work/requests.log")"
 check "the explicit file token name" "first" "$(printf '%s' "$body3" | jq -r .name)"
 check "the explicit file token access" "write" "$(printf '%s' "$body3" | jq -r .access_level)"
 check "a never-expiring token sends null" "null" "$(printf '%s' "$body3" | jq -c .expires_at)"
+
+# --- 3b. A rerun signs in and skips admin create ---------------------------
+rerun_file="$work/rerun-admin-password.txt"
+printf '%s\n' 'Rerun-Pass-1!' > "$rerun_file"
+chmod 600 "$rerun_file"
+out5="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "rerun-admin" --token-name "rerun-one" --access read --all-repos \
+  --admin-password-file "$rerun_file" 2>"$work/err-rerun1.log")"
+code5=$?
+check "the first rerun-admin run exits 0" "0" "$code5"
+check "the first rerun-admin run mints the secret" "flkr_test_secret_0123456789abcdef" "$out5"
+check "the first rerun-admin run created the User once" "1" \
+  "$(grep -c 'admin create rerun-admin' "$work/argv.log")"
+
+out6="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "rerun-admin" --token-name "rerun-two" --access read --all-repos \
+  --admin-password-file "$rerun_file" 2>"$work/err-rerun2.log")"
+code6=$?
+check "a second run exits 0" "0" "$code6"
+check "a second run mints the secret" "flkr_test_secret_0123456789abcdef" "$out6"
+check "a rerun skips admin create when the password signs in" "1" \
+  "$(grep -c 'admin create rerun-admin' "$work/argv.log")"
+if grep -qF "already exists and the password signs in; skipping admin create" "$work/err-rerun2.log"; then
+  pass "a rerun says it skipped admin create"
+else
+  fail "a rerun did not say it skipped admin create"
+fi
+body6="$(cat "$work/token-body.json")"
+check "a rerun mints the requested token" "rerun-two" "$(printf '%s' "$body6" | jq -r .name)"
+
+# An existing User with another password is refused clearly, without a change.
+wrong_pass_file="$work/rerun-wrong-password.txt"
+printf '%s\n' 'Wrong-Pass-1!' > "$wrong_pass_file"
+chmod 600 "$wrong_pass_file"
+cp "$wrong_pass_file" "$work/wrong-before.txt"
+out7="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "rerun-admin" --token-name "rerun-wrong" --access read --all-repos \
+  --admin-password-file "$wrong_pass_file" 2>"$work/err-rerun-wrong.log")"
+code7=$?
+if [ "$code7" -ne 0 ]; then
+  pass "an existing User with another password exits non-zero"
+else
+  fail "an existing User with another password succeeded"
+fi
+if [ -z "$out7" ]; then
+  pass "the refused rerun prints no token"
+else
+  fail "the refused rerun printed a token"
+fi
+if grep -qF "User 'rerun-admin' already exists, but the password in '$wrong_pass_file' does not sign in" "$work/err-rerun-wrong.log"; then
+  pass "the refused rerun names the User and password file"
+else
+  fail "the refused rerun does not give a clear refusal"
+fi
+if grep -qF "admin reset-password rerun-admin" "$work/err-rerun-wrong.log"; then
+  pass "the refusal names the way to set the password"
+else
+  fail "the refusal does not name the reset command"
+fi
+check "the wrong-password attempt tried admin create once" "2" \
+  "$(grep -c 'admin create rerun-admin' "$work/argv.log")"
+if cmp -s "$work/cli-password-rerun-admin" "$rerun_file"; then
+  pass "the refused rerun did not overwrite the existing User password"
+else
+  fail "the refused rerun overwrote the existing User password"
+fi
+if cmp -s "$wrong_pass_file" "$work/wrong-before.txt"; then
+  pass "the refused rerun leaves the password file unchanged"
+else
+  fail "the refused rerun changed the password file"
+fi
 
 # Options without a default fail before the server is touched.
 for case_args in \

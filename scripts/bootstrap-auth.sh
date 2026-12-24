@@ -186,8 +186,10 @@ origin="${base_url%%/}"
 # --- A temporary, root-private cookie jar ------------------------------------
 
 jar="$(mktemp)"
-chmod 600 "$jar"
-cleanup() { rm -f "$jar"; }
+response="$(mktemp)"
+cli_error="$(mktemp)"
+chmod 600 "$jar" "$response" "$cli_error"
+cleanup() { rm -f "$jar" "$response" "$cli_error"; }
 trap cleanup EXIT
 
 # --- Server start (binary mode), or wait for an install that is already up ---
@@ -288,40 +290,88 @@ else
   create_admin_password_file "$admin_password_file"
 fi
 
-# --- Create the first admin ---------------------------------------------------
+# --- Sign in, creating the first admin only when needed ----------------------
 
-# The CLI reads the password from standard input and never takes it as an
-# argument (docs/access.md).
-if [ -n "$container_cmd" ]; then
-  # shellcheck disable=SC2086,SC2046
-  if ! printf '%s\n' "$admin_password" | $container_cmd admin create "$admin_user" >/dev/null 2>&1; then
-    fail "flakeradar admin create failed — check the admin password policy, whether the user '$admin_user' already exists, and that the container command ends with /flakeradar."
-  fi
-else
-  if ! printf '%s\n' "$admin_password" | FLAKERADAR_DATABASE_URL="$database_url" \
-    "$binary" admin create "$admin_user" >/dev/null 2>&1; then
-    fail "flakeradar admin create failed — check the admin password policy and whether the user '$admin_user' already exists."
-  fi
-fi
-note "admin '$admin_user' created; the password is in '$admin_password_file'"
-
-# --- Sign in ------------------------------------------------------------------
-
+# Signs in with `password`, storing the HTTP status in login_code and the body
+# in login_body. A wrong password answers 401 with no status field.
 login() {
-  printf '{"username":"%s","password":"%s"}' "$admin_user" "$1" |
+  login_code="$(printf '{"username":"%s","password":"%s"}' "$admin_user" "$1" |
     curl -sS --max-time 15 -X POST "$base_url/api/auth/login" \
       -H "Origin: $origin" \
       -H "Content-Type: application/json" \
       -c "$jar" \
-      --data @-
+      -o "$response" \
+      -w '%{http_code}' \
+      --data @-)" || return 1
+  login_body="$(<"$response")"
 }
 
-login_body="$(login "$admin_password")" || fail "POST /api/auth/login failed"
-case "$(printf '%s' "$login_body" | jq -r '.status // empty')" in
-  ok) ;;
-  totp_required) fail "login answered totp_required — a fresh admin cannot have 2FA yet" ;;
-  "") fail "login answered nothing usable: $login_body" ;;
-  *) fail "login answered an unknown status: $login_body" ;;
+login_status() {
+  printf '%s' "$login_body" | jq -r '.status // empty'
+}
+
+# The CLI reads the password from standard input and never takes it as an
+# argument (docs/access.md).
+create_admin() {
+  # The CLI prints its failure and its log lines to standard output, so both
+  # streams go to the same file: the refusal must find "already exists" in it.
+  if [ -n "$container_cmd" ]; then
+    # shellcheck disable=SC2086,SC2046
+    printf '%s\n' "$admin_password" |
+      $container_cmd admin create "$admin_user" >"$cli_error" 2>&1
+  else
+    printf '%s\n' "$admin_password" |
+      FLAKERADAR_DATABASE_URL="$database_url" "$binary" admin create "$admin_user" \
+        >"$cli_error" 2>&1
+  fi
+}
+
+if ! login "$admin_password"; then
+  fail "POST /api/auth/login failed"
+fi
+case "$login_code" in
+  200)
+    case "$(login_status)" in
+      ok)
+        note "admin '$admin_user' already exists and the password signs in; skipping admin create"
+        ;;
+      totp_required)
+        fail "login answered totp_required — sign in with an authenticator code or reset the password, then retry"
+        ;;
+      "")
+        fail "login answered nothing usable: $login_body"
+        ;;
+      *)
+        fail "login answered an unknown status: $login_body"
+        ;;
+    esac
+    ;;
+  401)
+    if create_admin; then
+      note "admin '$admin_user' created; the password is in '$admin_password_file'"
+      if ! login "$admin_password"; then
+        fail "POST /api/auth/login failed after admin create"
+      fi
+      case "$login_code:$(login_status)" in
+        200:ok) ;;
+        200:totp_required) fail "login answered totp_required — a fresh admin cannot have 2FA yet" ;;
+        200:) fail "login answered nothing usable: $login_body" ;;
+        *) fail "login after admin create answered HTTP $login_code: $login_body" ;;
+      esac
+    else
+      if grep -qF "already exists" "$cli_error"; then
+        fail "User '$admin_user' already exists, but the password in '$admin_password_file' does not sign in; refusing to change the existing User. Put the matching password in '$admin_password_file', run 'flakeradar admin reset-password $admin_user' on the server, or choose another --admin-user."
+      fi
+      if [ -n "$container_cmd" ]; then
+        fail "flakeradar admin create failed — check the admin password policy, whether the user '$admin_user' already exists, and that the container command ends with /flakeradar."
+      else
+        fail "flakeradar admin create failed — check the admin password policy and whether the user '$admin_user' already exists."
+      fi
+    fi
+    ;;
+  *)
+    fail "POST /api/auth/login failed with HTTP $login_code: $login_body"
+    ;;
 esac
 
 # The CLI does not force a password change. With another server that asks, the
@@ -358,10 +408,12 @@ if [ "$must_change" = "true" ]; then
   note "admin password file '$admin_password_file' now holds the new password"
   # The change ends the other sessions. Sign in again on the new password so
   # the token mint below runs on a session that is certainly valid.
-  login_body="$(login "$admin_new_password")" || fail "re-login failed"
-  case "$(printf '%s' "$login_body" | jq -r '.status // empty')" in
-    ok) ;;
-    *) fail "re-login answered: $login_body" ;;
+  if ! login "$admin_new_password"; then
+    fail "re-login failed"
+  fi
+  case "$login_code:$(login_status)" in
+    200:ok) ;;
+    *) fail "re-login answered HTTP $login_code: $login_body" ;;
   esac
 fi
 
