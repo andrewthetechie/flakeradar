@@ -18,6 +18,9 @@ pub struct Model {
     pub forge_kind: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub forge_address: Option<String>,
+    pub upload_forge_kind: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub upload_forge_address: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

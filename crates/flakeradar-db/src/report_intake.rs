@@ -38,6 +38,7 @@ use crate::error::DbError;
 use crate::identity::{get_or_create_project, get_or_create_repo};
 use crate::reads::apply_access;
 use crate::sql::{Binds, ci_run_id, get, one, required_one, rows};
+use crate::trackers::RepoForge;
 
 /// The JUnit duplicate identity: a CI retry whose response was lost uploads the
 /// same bytes under the same attribution, so it must not queue a second Run.
@@ -87,6 +88,8 @@ pub struct NewJunitReport {
     pub pipeline: Option<String>,
     /// The Repo's Default branch, when the upload named one.
     pub default_branch: Option<String>,
+    /// The Forge the upload named, when it named one.
+    pub upload_forge: Option<RepoForge>,
 }
 
 impl NewJunitReport {
@@ -216,6 +219,36 @@ pub async fn find_junit_duplicate(
     }
 }
 
+/// Writes the upload Forge on the Repo when it differs, and answers whether it changed.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+async fn store_upload_forge(
+    transaction: &impl ConnectionTrait,
+    repo_id: i32,
+    upload_forge: Option<&RepoForge>,
+) -> Result<bool, DbError> {
+    let Some(forge) = upload_forge else {
+        return Ok(false);
+    };
+    let done = transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE repos SET upload_forge_kind = $2, upload_forge_address = $3 \
+             WHERE id = $1 \
+               AND (upload_forge_kind IS DISTINCT FROM $2 \
+                    OR upload_forge_address IS DISTINCT FROM $3)",
+            [
+                Value::from(repo_id),
+                Value::from(forge.kind.as_str()),
+                Value::from(forge.address.clone()),
+            ],
+        ))
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Stores a pending JUnit Report, or answers the one already stored, as one
 /// unit of work.
 ///
@@ -296,10 +329,19 @@ pub async fn accept_junit_report(
             duplicate: true,
         });
     }
+    let upload_forge = candidate.upload_forge.clone();
     let inserted = reports::Entity::insert(candidate.into_active_model(now))
         .exec_with_returning(&transaction)
         .await?;
     let report_id = i64::from(inserted.id);
+    let upload_forge_changed =
+        store_upload_forge(&transaction, inserted.repo_id, upload_forge.as_ref()).await?;
+    let detail = match (&upload_forge, upload_forge_changed) {
+        (Some(forge), true) => Some(serde_json::json!({
+            "upload_forge": {"kind": forge.kind, "address": forge.address}
+        })),
+        _ => None,
+    };
     audit::record(
         &transaction,
         AuditRecord {
@@ -309,7 +351,7 @@ pub async fn accept_junit_report(
             repo: Some(repo),
             target: Some(&report_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail,
             at: now,
         },
     )

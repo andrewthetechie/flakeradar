@@ -103,7 +103,8 @@ async fn upload_as_the_report_action(
     let query = format!(
         "repo={repo}&commit_sha={commit_sha}&branch=main&project=backend&ci_run_id={ci_run_id}&\
          ci_run_attempt=1&ci_job_id=8812&pipeline=.github%2Fworkflows%2Fci.yml&\
-         default_branch=main&root=backend&line_base=0"
+         default_branch=main&root=backend&line_base=0&forge_kind=github&\
+         forge_address=https%3A%2F%2Fgithub.com"
     );
     let request = Request::builder()
         .method(Method::POST)
@@ -193,6 +194,17 @@ async fn the_writers_app_curl_upload_reaches_a_processed_run() {
     assert_eq!(failing["line"], 41);
     assert_eq!(failing["tier"], "stable");
     assert_eq!(failing["failure_category"], "assertion");
+    let failing_id = failing["id"].as_i64().expect("a Test id");
+    let history = get_as(&app, &token, &format!("/api/tests/{failing_id}/history"))
+        .await
+        .json();
+    assert_eq!(
+        history["location"]["url"],
+        json!(
+            "https://github.com/andrewthetechie/writers-app/blob/4f2c1d9/backend/tests/test_writers.py#L41"
+        ),
+        "the upload Forge from the report action gives a source link"
+    );
 }
 
 /// The body `samples/flakeradar-jobs.yml` posts, for one attempt of one CI run.

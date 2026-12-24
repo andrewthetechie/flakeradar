@@ -539,7 +539,7 @@ async fn the_redirect_to_the_mcp_path_names_the_caller_and_joins_its_trace() {
 async fn upload(client: &reqwest::Client, base: &str, token: &str, body: &str, run: &str) -> u16 {
     client
         .post(format!(
-            "{base}/api/ingest?repo=acme/allowedrepo&commit_sha=c0ffee&branch=m4rk-branch&ci_run_id={run}"
+            "{base}/api/ingest?repo=acme/allowedrepo&commit_sha=c0ffee&branch=m4rk-branch&ci_run_id={run}&forge_kind=github&forge_address=https://m4rk-forge.example"
         ))
         .header("x-api-key", token)
         .header("x-forwarded-for", CLIENT_IP)
