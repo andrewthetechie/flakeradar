@@ -313,16 +313,6 @@ async fn the_intake_refuses_what_it_must_and_answers_204_when_off() {
     .await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 
-    // Every record fails a check: 204 and nothing goes to the sink.
-    let reply = post(
-        &unsunk_app,
-        "/api/telemetry/browser",
-        &headers(&caller.cookie, &caller.token),
-        json_body(&json!({"v":1,"records":[{"type":"unknown","age_ms":1}]})),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
-
     // Without a session.
     let reply = post(
         &off,
@@ -401,6 +391,23 @@ async fn the_intake_refuses_what_it_must_and_answers_204_when_off() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_batch_with_no_valid_record_is_dropped_and_answers_204() {
+    let db = TestDb::new().await.expect("a test database");
+    let caller = sign_in(&db, AccessLevel::Read, None);
+    let mut settings = flakeradar_test_support::settings(&[]);
+    settings.telemetry.dashboard = true;
+    let app = quiet_app(&db, settings);
+    let reply = post(
+        &app,
+        "/api/telemetry/browser",
+        &headers(&caller.cookie, &caller.token),
+        json_body(&json!({"v":1,"records":[{"type":"unknown","age_ms":1}]})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 }
 
 #[tokio::test]
@@ -522,7 +529,7 @@ async fn a_broken_collector_makes_the_dashboard_sink_flush_fail_for_spans_and_lo
         .expect("an export")
         .sampler;
     let (spans, errors) = browser::translate(records, now, &sampler);
-    assert!(!spans.is_empty());
+    assert_eq!(spans.len(), 1);
     let sink = spans_test
         .telemetry()
         .browser_sink()
@@ -551,7 +558,7 @@ async fn a_broken_collector_makes_the_dashboard_sink_flush_fail_for_spans_and_lo
         .expect("an export")
         .sampler;
     let (spans, errors) = browser::translate(records, now, &sampler);
-    assert!(spans.is_empty());
+    assert_eq!(spans.len(), 0);
     assert_eq!(errors.len(), 1);
     let sink = logs_test
         .telemetry()
