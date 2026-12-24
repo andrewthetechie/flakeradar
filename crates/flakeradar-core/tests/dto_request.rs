@@ -534,3 +534,35 @@ fn an_issue_link_body_takes_a_key_or_a_url() {
         .expect_err("an empty key is refused");
     assert_eq!(bad_key[0].r#type, "string_too_short");
 }
+
+#[test]
+fn an_issue_link_key_that_is_too_long_or_unprintable_is_refused() {
+    for (key, kind) in [
+        ("1".repeat(256), "string_too_long"),
+        ("1\u{1}2".to_owned(), "value_error"),
+    ] {
+        let issues = IssueLinkIn::from_value(json!({"key": key}).as_object().expect("an object"))
+            .expect_err("the key is refused");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].r#type, kind, "{issues:?}");
+        assert_eq!(issues[0].loc.len(), 2, "{issues:?}");
+    }
+}
+
+#[test]
+fn tracker_bodies_never_print_their_credential() {
+    let create: flakeradar_core::dto::TrackerCreateIn = serde_json::from_value(json!({
+        "name": "Docs",
+        "kind": "github",
+        "address": "https://github.com",
+        "credential": "ghs_secret_token"
+    }))
+    .expect("the body deserializes");
+    let replace: flakeradar_core::dto::TrackerCredentialIn =
+        serde_json::from_value(json!({"credential": "ghs_secret_token"}))
+            .expect("the body deserializes");
+    for printed in [format!("{create:?}"), format!("{replace:?}")] {
+        assert!(!printed.contains("ghs_secret_token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+}
