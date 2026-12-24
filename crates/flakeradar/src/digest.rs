@@ -161,6 +161,7 @@ impl DigestShared {
         let digests = match weekly_digest(&self.pool, now, &self.reads).await {
             Ok(digests) => digests,
             Err(error) => {
+                tracing::Span::current().record("error.type", "database");
                 log_build_failed(&slot, &error);
                 return;
             }
@@ -184,8 +185,14 @@ impl DigestShared {
             // the digest's.
             Delivery::Refused {
                 endpoint, status, ..
-            } => log_rejected(&endpoint, status),
-            Delivery::Unreachable { endpoint, error } => log_unreachable(&endpoint, &error),
+            } => {
+                tracing::Span::current().record("error.type", tracing::field::display(status));
+                log_rejected(&endpoint, status);
+            }
+            Delivery::Unreachable { endpoint, error } => {
+                tracing::Span::current().record("error.type", "transport");
+                log_unreachable(&endpoint, &error);
+            }
         }
     }
 }

@@ -403,7 +403,7 @@ async fn a_prune_run_opens_one_background_trace() {
     use flakeradar_test_support::{CountingLock, CountingPruner, ScriptedProcessor};
 
     let db = TestDb::new().await.expect("a test database");
-    let pruner = Arc::new(CountingPruner::new(false));
+    let pruner = Arc::new(CountingPruner::new(true));
     let processor: Arc<dyn ReportProcessor> = Arc::new(ScriptedProcessor::empty());
     let lock: Arc<dyn LockSession> = Arc::new(CountingLock::new(&db));
     let worker = Arc::new(
@@ -430,6 +430,7 @@ async fn a_prune_run_opens_one_background_trace() {
     let prune_spans: Vec<_> = spans.iter().filter(|span| span.name == "prune").collect();
     assert_eq!(prune_spans.len(), 1, "one prune is one trace");
     assert_eq!(attribute(prune_spans[0], "task"), Some("prune"));
+    assert_eq!(attribute(prune_spans[0], "error.type"), Some("database"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -477,7 +478,7 @@ async fn a_digest_run_opens_one_background_trace() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/hook"))
-        .respond_with(ResponseTemplate::new(200))
+        .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
     let reads = ReadSettings {
@@ -504,6 +505,7 @@ async fn a_digest_run_opens_one_background_trace() {
     let digests: Vec<_> = spans.iter().filter(|span| span.name == "digest").collect();
     assert_eq!(digests.len(), 1, "one digest is one trace");
     assert_eq!(attribute(digests[0], "task"), Some("digest"));
+    assert_eq!(attribute(digests[0], "error.type"), Some("500"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -823,4 +825,37 @@ async fn a_failed_tracker_call_records_its_status_or_transport_error() {
     assert_eq!(attribute(failed, "http.response.status_code"), None);
     assert_eq!(attribute(failed, "error.type"), Some("transport"));
     assert!(!format!("{spans:?}").contains(TOKEN));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_webhook_records_the_status_on_its_root_span() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let worker = Arc::new(
+        WebhookWorker::with_retry_delays(
+            vec![format!("{}/hook", server.uri())],
+            WebhookFormat::Json,
+            "",
+            [0.0, 0.0],
+        )
+        .expect("the client builds"),
+    );
+    let (spans, ()) = spans_of(async {
+        LeaderTask::start(worker.as_ref()).await;
+        LeaderTask::enqueue(worker.as_ref(), &outcome(None)).expect("enqueue");
+        until_finished(worker.queue(), 1).await;
+        LeaderTask::stop(worker.as_ref()).await.expect("stops");
+    })
+    .await;
+    let background = spans
+        .iter()
+        .find(|span| span.name == "webhook")
+        .expect("the delivery span was exported");
+    assert_eq!(attribute(background, "error.type"), Some("404"));
+    let outbound = outbound(&spans, "webhook");
+    assert_eq!(attribute(outbound, "error.type"), Some("404"));
 }

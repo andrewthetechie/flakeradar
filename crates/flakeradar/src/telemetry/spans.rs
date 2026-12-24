@@ -317,6 +317,7 @@ pub fn background(task: BackgroundTask, linked: &[TraceLink]) -> Span {
         task = task.as_str(),
         repo = field::Empty,
         project = field::Empty,
+        error.type = field::Empty,
     );
     for link in linked {
         span.add_link(link.0.clone());

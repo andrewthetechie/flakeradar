@@ -198,12 +198,18 @@ impl WebhookShared {
             };
             let after = match self.attempt(&ctx).await {
                 Attempt::Stopped | Attempt::Finished => return,
-                Attempt::Retry { after } => after.unwrap_or(delay),
+                Attempt::Failed(failure) => {
+                    record_failure(failure);
+                    return;
+                }
+                Attempt::Retry { after, failure } => {
+                    if attempt + 1 == ATTEMPTS {
+                        record_failure(failure);
+                        return;
+                    }
+                    after.unwrap_or(delay)
+                }
             };
-            // The last attempt has nothing left to wait for.
-            if attempt + 1 == ATTEMPTS {
-                return;
-            }
             let wait =
                 tokio::time::sleep(Duration::try_from_secs_f64(after.max(0.0)).unwrap_or_default());
             if until_stopped(stop, wait).await.is_none() {
@@ -257,7 +263,10 @@ impl WebhookShared {
                     error = %error,
                     "Webhook endpoint unreachable"
                 );
-                Attempt::Retry { after: None }
+                Attempt::Retry {
+                    after: None,
+                    failure: Failure::Transport,
+                }
             }
             Delivery::Refused {
                 endpoint,
@@ -271,7 +280,7 @@ impl WebhookShared {
                         status,
                         "Webhook endpoint rejected the batch"
                     );
-                    return Attempt::Finished;
+                    return Attempt::Failed(Failure::Status(status));
                 }
                 tracing::warn!(
                     name: "webhook.delivery.failed",
@@ -283,6 +292,7 @@ impl WebhookShared {
                 );
                 Attempt::Retry {
                     after: retry_after_seconds(&headers),
+                    failure: Failure::Status(status),
                 }
             }
         }
@@ -300,6 +310,28 @@ fn common_scope(changes: &[TierChange]) -> Option<(&str, Option<&str>)> {
     (same_repo && same_project).then_some((first.repo.as_str(), project))
 }
 
+/// What a failed delivery recorded on its outbound span.
+#[derive(Debug, Clone, Copy)]
+enum Failure {
+    /// The endpoint answered with this status.
+    Status(u16),
+    /// No answer arrived.
+    Transport,
+}
+
+/// Records a final delivery failure on the current background span.
+fn record_failure(failure: Failure) {
+    let span = tracing::Span::current();
+    match failure {
+        Failure::Status(status) => {
+            span.record("error.type", tracing::field::display(status));
+        }
+        Failure::Transport => {
+            span.record("error.type", "transport");
+        }
+    }
+}
+
 /// One try at one endpoint: everything the attempt names but does not own.
 struct AttemptContext<'a> {
     url: &'a str,
@@ -315,11 +347,18 @@ struct AttemptContext<'a> {
 enum Attempt {
     /// The leader stopped while the request was in flight, so it ends here.
     Stopped,
-    /// The endpoint took the batch, or refused it for good.
+    /// The endpoint took the batch.
     Finished,
+    /// The endpoint refused the batch for good.
+    Failed(Failure),
     /// Another attempt may succeed, after the `retry-after` the endpoint named
     /// or the policy's own delay when it named none.
-    Retry { after: Option<f64> },
+    Retry {
+        /// The wait before the next attempt, when the endpoint named one.
+        after: Option<f64>,
+        /// Why this attempt failed.
+        failure: Failure,
+    },
 }
 
 /// Whether `status` is the same on the next attempt, so a retry cannot help.

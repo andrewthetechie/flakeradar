@@ -484,7 +484,12 @@ impl ReportWorker {
             crate::telemetry::spans::BackgroundTask::Prune,
             &[],
         );
-        if let Err(error) = pruner.prune(self.pool.clone()).instrument(span).await {
+        if let Err(error) = pruner
+            .prune(self.pool.clone())
+            .instrument(span.clone())
+            .await
+        {
+            span.record("error.type", "database");
             tracing::error!(
                 name: "worker.prune.failed",
                 error = %error,

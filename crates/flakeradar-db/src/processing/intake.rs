@@ -360,6 +360,27 @@ impl Counts {
     }
 }
 
+/// Records `report.outcome = aborted` if processing ends before an outcome.
+struct OutcomeGuard<'a> {
+    span: &'a tracing::Span,
+    recorded: bool,
+}
+
+impl OutcomeGuard<'_> {
+    fn record(&mut self, outcome: &'static str) {
+        self.span.record("report.outcome", outcome);
+        self.recorded = true;
+    }
+}
+
+impl Drop for OutcomeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.span.record("report.outcome", "aborted");
+        }
+    }
+}
+
 /// Claim and process the oldest pending Report; `None` when the queue is empty.
 ///
 /// The work runs in a SAVEPOINT: on any error it is rolled back and, in the same
@@ -384,10 +405,21 @@ pub async fn process_next(
         .to_std()
         .unwrap_or(Duration::ZERO);
     let trace = (settings.report_span)(report, queue_wait);
+    let processing_span = trace.span.clone();
+    let mut outcome_guard = OutcomeGuard {
+        span: &processing_span,
+        recorded: false,
+    };
     let scope = if trace.span.is_disabled() {
         None
     } else {
-        let found = report_scope(&transaction, report).await?;
+        let found = match report_scope(&transaction, report).await {
+            Ok(found) => found,
+            Err(error) => {
+                outcome_guard.record("error");
+                return Err(error);
+            }
+        };
         if let Some((repo, project)) = &found {
             trace.span.record("repo", repo.as_str());
             if let Some(project) = project {
@@ -396,7 +428,6 @@ pub async fn process_next(
         }
         found
     };
-    let processing_span = trace.span.clone();
     let answer: Result<ProcessOutcome, DbError> = async {
         let savepoint = transaction.begin().await?;
         match process_report(&savepoint, report, settings).await {
@@ -457,7 +488,7 @@ pub async fn process_next(
         Ok(outcome) => outcome_word(outcome),
         Err(_) => "error",
     };
-    processing_span.record("report.outcome", outcome_word);
+    outcome_guard.record(outcome_word);
     let outcome = answer?;
     let (repo, project) = match scope {
         Some((repo, project)) => (Some(repo), project),

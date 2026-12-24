@@ -18,8 +18,9 @@ use flakeradar_core::model::ReportStatus;
 use flakeradar_db::processing::{ProcessOutcome, ProcessingSettings};
 use flakeradar_test_support::{
     Collector, ReceivedSpan, TestDb, flushed, make_junit, make_project, make_report, telemetry,
+    wait_until,
 };
-use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement, TransactionTrait as _};
 use tracing::Instrument as _;
 use tracing::Subscriber;
 use tracing::span::{Attributes, Id};
@@ -321,6 +322,60 @@ async fn report_names_are_read_only_when_the_processing_span_is_enabled() {
     assert_eq!(
         report.attributes.get("project").map(String::as_str),
         Some("backend")
+    );
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_processing_records_the_aborted_outcome() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t", "passed")]))
+        .create(&db)
+        .await;
+    let blocker = db
+        .connection()
+        .begin()
+        .await
+        .expect("a blocking transaction");
+    blocker
+        .execute_unprepared("LOCK TABLE repos IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the Repo table locks");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let handle = tokio::spawn(
+        DatabaseProcessor.process_next(db.connection().clone(), ProcessingSettings::default()),
+    );
+    wait_until("the processing scope query waits on the lock", || async {
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*)::bigint AS waiting FROM pg_locks WHERE NOT granted".to_owned(),
+            ))
+            .await
+            .expect("pg_locks reads")
+            .expect("one row");
+        row.try_get::<i64>("", "waiting").expect("a count") >= 1
+    })
+    .await;
+    handle.abort();
+    let _ = handle.await;
+    blocker.rollback().await.expect("the lock is released");
+    flushed(&test);
+
+    let report = collector
+        .spans()
+        .into_iter()
+        .find(|span| span.name == spans::REPORT)
+        .expect("the processing span was exported");
+    assert_eq!(
+        report.attributes.get("report.outcome").map(String::as_str),
+        Some("aborted")
     );
     test.into_telemetry()
         .shutdown(Duration::from_millis(100))

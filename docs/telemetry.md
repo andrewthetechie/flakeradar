@@ -185,8 +185,11 @@ the traces with a sampler.
 
 The processor starts a new trace when it claims a Report. The `report.process`
 span has the Report's id, its kind, its Repo and Project, the time it waited in
-the queue and its outcome. Its spans follow the steps: parse, store, rescore and
-finish. Each step is a named database operation span, such as `store run`.
+the queue and its outcome: `processed`, `failed`, `requeued`, `error` or
+`aborted` when the processor stopped or panicked before an outcome. Its spans
+follow the steps: parse, store, rescore and finish. Each step is a named
+database operation span, such as `store run`. The query that claims the Report
+runs outside the trace, so an idle poll starts none.
 
 The upload's trace context is stored on the Report in the
 `reports.trace_context` column, so a Report links to its upload even when
@@ -201,7 +204,9 @@ trace. Issue filing and webhook delivery run later from queues in memory, so
 each of them starts its own trace and links it to the processing trace that
 queued the work. A processed Report with no ready Tracker opens no filing trace.
 A filing or webhook span names the Repo and Project when every piece of its work
-belongs to one.
+belongs to one. A failed background root records `error.type`: the status code
+of a refused delivery, `transport` when no answer arrived, or `database` when a
+query failed.
 
 ### Outbound calls
 
