@@ -70,6 +70,7 @@ pub struct HistoryUpdate {
 ///
 /// Returns [`DbError::Database`] when the statement fails, or when a stored
 /// score cannot be read.
+#[tracing::instrument(target = "flakeradar_otel", name = "past scores", skip_all, fields(db.operation.name = "past scores"))]
 pub async fn past_scores(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -127,6 +128,7 @@ pub fn newest_history_before(kind: EntityKind, owner: &str, cutoff: NaiveDate) -
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "score window", skip_all, fields(db.operation.name = "score window"))]
 pub async fn window_rows(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -161,6 +163,7 @@ pub async fn window_rows(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "write score history", skip_all, fields(db.operation.name = "write score history"))]
 pub async fn write_today_history(
     db: &impl ConnectionTrait,
     kind: EntityKind,

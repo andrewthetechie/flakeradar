@@ -450,6 +450,7 @@ async fn process_junit_report(
 ///
 /// A Default-branch change rescored the whole Repo, so its Tier changes stay
 /// silent wherever they came from (ADR 0009).
+#[tracing::instrument(target = "flakeradar_otel", name = "finish report", skip_all, fields(db.operation.name = "finish report"))]
 async fn finish_report(
     db: &impl ConnectionTrait,
     report: &mut reports::Model,
@@ -487,6 +488,7 @@ async fn finish_report(
 ///
 /// The body moves to the blocking thread, because the parser owns the bytes it
 /// reads and the row keeps its own copy for the status write.
+#[tracing::instrument(target = "flakeradar_otel", name = "parse report", skip_all, fields(db.operation.name = "parse report"))]
 async fn parse_report(report: &reports::Model) -> Result<ClassifiedReport, ProcessError> {
     let (body, line_base) = stored_junit_body(report);
     let body = body.to_vec();
@@ -497,6 +499,7 @@ async fn parse_report(report: &reports::Model) -> Result<ClassifiedReport, Proce
 }
 
 /// Writes the Project root the Report named, when it differs from the stored one.
+#[tracing::instrument(target = "flakeradar_otel", name = "write project root", skip_all, fields(db.operation.name = "write project root"))]
 async fn write_project_root(
     db: &impl ConnectionTrait,
     report: &reports::Model,
@@ -516,6 +519,7 @@ async fn write_project_root(
 }
 
 /// Stores the Run this Report becomes, and answers its id.
+#[tracing::instrument(target = "flakeradar_otel", name = "store run", skip_all, fields(db.operation.name = "store run"))]
 async fn store_run(
     db: &impl ConnectionTrait,
     report: &reports::Model,
@@ -539,6 +543,7 @@ async fn store_run(
 }
 
 /// Upserts the Report's Tests, then builds its Executions off the async thread.
+#[tracing::instrument(target = "flakeradar_otel", name = "build executions", skip_all, fields(db.operation.name = "build executions"))]
 async fn build_executions(
     db: &impl ConnectionTrait,
     parsed: ClassifiedReport,
@@ -556,6 +561,7 @@ async fn build_executions(
 }
 
 /// Stores this Report's Executions and the Tests' newest status.
+#[tracing::instrument(target = "flakeradar_otel", name = "store executions", skip_all, fields(db.operation.name = "store executions"))]
 async fn store_executions(
     db: &impl ConnectionTrait,
     executions: Vec<test_executions::ActiveModel>,
@@ -582,6 +588,7 @@ async fn store_executions(
 /// streaks off a bad runner. The Executions stay stored, counted and
 /// listed. A Run under the floor is never judged, because a small suite that fails
 /// entirely most likely has a broken Test.
+#[tracing::instrument(target = "flakeradar_otel", name = "mark infra suspect", skip_all, fields(db.operation.name = "mark infra suspect"))]
 async fn mark_infra_suspect(
     db: &impl ConnectionTrait,
     run_id: i32,
@@ -712,6 +719,7 @@ struct LatestTest {
 }
 
 /// Inserts unseen Tests; returns `{fingerprint: test_case_id}` for all of them.
+#[tracing::instrument(target = "flakeradar_otel", name = "upsert tests", skip_all, fields(db.operation.name = "upsert tests"))]
 async fn upsert_test_cases(
     db: &impl ConnectionTrait,
     project_id: i32,
@@ -774,6 +782,7 @@ async fn upsert_test_cases(
 }
 
 /// The bulk update of Tests' last status and Location.
+#[tracing::instrument(target = "flakeradar_otel", name = "update latest tests", skip_all, fields(db.operation.name = "update latest tests"))]
 async fn update_latest_tests(
     db: &impl ConnectionTrait,
     latest: &[LatestTest],
@@ -816,6 +825,7 @@ async fn update_latest_tests(
 /// Stores a reported Default branch on the Repo; `true` when it changed.
 ///
 /// A Report that names none never clears a known one.
+#[tracing::instrument(target = "flakeradar_otel", name = "apply default branch", skip_all, fields(db.operation.name = "apply default branch"))]
 async fn apply_default_branch(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -878,6 +888,7 @@ async fn process_pipeline_report(
 
 /// Upserts the report's Pipeline and Jobs, returning every Job id by name and
 /// the Jobs whose `summary` flag this report changed.
+#[tracing::instrument(target = "flakeradar_otel", name = "store pipeline jobs", skip_all, fields(db.operation.name = "store pipeline jobs"))]
 async fn upsert_pipeline_jobs(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -969,6 +980,7 @@ async fn upsert_pipeline_jobs(
 /// Inserts the report's Job executions, deduplicated by `(job_id, ci_job_id)`.
 ///
 /// Only brand-new executions count toward scoring and today's history.
+#[tracing::instrument(target = "flakeradar_otel", name = "store job executions", skip_all, fields(db.operation.name = "store job executions"))]
 async fn insert_pipeline_job_executions(
     db: &impl ConnectionTrait,
     payload: &PipelineReportIn,
@@ -1080,6 +1092,7 @@ fn insert_job_executions_sql(
 }
 
 /// Writes every Job's last status from the executions this report inserted.
+#[tracing::instrument(target = "flakeradar_otel", name = "update job last status", skip_all, fields(db.operation.name = "update job last status"))]
 async fn update_job_last_status(
     db: &impl ConnectionTrait,
     payload: &PipelineReportIn,

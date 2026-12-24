@@ -42,6 +42,7 @@ struct PairExecution {
 ///
 /// Returns [`ReadError::NotFound`] for an unknown Repo, CI run or attempt, and
 /// [`ReadError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "ci run failures", skip_all, fields(db.operation.name = "ci run failures"))]
 pub async fn ci_run_failures(
     db: &impl ConnectionTrait,
     scope: &Scope,

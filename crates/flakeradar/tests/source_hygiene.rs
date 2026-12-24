@@ -524,6 +524,90 @@ fn line_holding(text: &str, needle: &str) -> usize {
         + 1
 }
 
+/// The target every operation span of a database function carries.
+const DB_OPERATION_TARGET: &str = "flakeradar_otel";
+
+/// Every operation attribute in `text` that does not skip all arguments, or
+/// that asks `tracing` to record an error or the return value.
+///
+/// An argument capture would put a Report's body, a credential or a query value
+/// into a span, so every operation span names its operation and nothing else.
+fn instrument_offences(text: &str) -> Vec<String> {
+    let mut offences = Vec::new();
+    let mut lines = text.lines().enumerate();
+    while let Some((number, line)) = lines.next() {
+        if !line.contains("tracing::instrument(") {
+            continue;
+        }
+        let mut attribute = line.to_owned();
+        // An attribute may span several lines; follow it to its closing `)]`.
+        while !attribute.contains(")]") {
+            let Some((_, next)) = lines.next() else {
+                break;
+            };
+            attribute.push('\n');
+            attribute.push_str(next);
+        }
+        if !attribute.contains(DB_OPERATION_TARGET) {
+            continue;
+        }
+        if !attribute.contains("skip_all") {
+            offences.push(format!("{}: no skip_all: {}", number + 1, line.trim()));
+        }
+        for forbidden in ["err", "retval", "follows_from"] {
+            if attribute
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|token| token == forbidden)
+            {
+                offences.push(format!(
+                    "{}: records {forbidden}: {}",
+                    number + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    offences
+}
+
+/// Every database operation span skips its arguments and records no error or return.
+#[test]
+fn every_database_operation_span_skips_its_arguments() {
+    let offenders: Vec<String> = sources()
+        .iter()
+        .filter(|(name, _)| !name.ends_with("tests/source_hygiene.rs"))
+        .flat_map(|(name, text)| {
+            instrument_offences(text)
+                .into_iter()
+                .map(move |offence| format!("{name}:{offence}"))
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these operation attributes capture arguments or results:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The attribute check flags the two violations and passes the permitted shape.
+#[test]
+fn an_operation_attribute_that_does_not_skip_all_is_flagged() {
+    let good = "    #[tracing::instrument(target = \"flakeradar_otel\", name = \"list tests\", \
+                skip_all, fields(db.operation.name = \"list tests\"))]";
+    assert!(instrument_offences(good).is_empty(), "{good}");
+    let captured = "#[tracing::instrument(target = \"flakeradar_otel\", \
+                    name = \"list tests\")]";
+    assert!(!instrument_offences(captured).is_empty(), "{captured}");
+    let with_error = "#[tracing::instrument(target = \"flakeradar_otel\", \
+                      name = \"list tests\", skip_all, err)]";
+    assert!(!instrument_offences(with_error).is_empty(), "{with_error}");
+    let other_target = "#[tracing::instrument(target = \"flakeradar\", name = \"x\")]";
+    assert!(
+        instrument_offences(other_target).is_empty(),
+        "{other_target}"
+    );
+}
+
 /// The shapes by which a route module would own a database write of its own.
 ///
 /// The Report route used to hold all of them; the queue writes are

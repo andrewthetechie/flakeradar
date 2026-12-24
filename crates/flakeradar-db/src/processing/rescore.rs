@@ -229,6 +229,7 @@ async fn job_windows(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a read or write fails, including a stored state with no row.
+#[tracing::instrument(target = "flakeradar_otel", name = "rescore", skip_all, fields(db.operation.name = "rescore"))]
 pub async fn rescore(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -443,6 +444,7 @@ fn writes(kind: EntityKind) -> &'static Writes {
 /// The clear is a second statement, after the score update; a note stamped between
 /// them is harmless because the note gate also needs a Clean streak at or above
 /// `fixed_streak`.
+#[tracing::instrument(target = "flakeradar_otel", name = "write score updates", skip_all, fields(db.operation.name = "write score updates"))]
 async fn write_updates(
     db: &impl ConnectionTrait,
     kind: EntityKind,
@@ -496,6 +498,7 @@ pub struct JobHistory {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a read fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "job history", skip_all, fields(db.operation.name = "job history"))]
 pub async fn job_history(
     db: &impl ConnectionTrait,
     job_ids: &[i32],
@@ -520,6 +523,7 @@ pub async fn job_history(
 }
 
 /// Rescales every Job that carries this `ci_job_id` in the Repo.
+#[tracing::instrument(target = "flakeradar_otel", name = "rescore jobs", skip_all, fields(db.operation.name = "rescore jobs"))]
 pub(super) async fn rescore_jobs_for_ci_job_id(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -547,6 +551,7 @@ pub(super) async fn rescore_jobs_for_ci_job_id(
 /// The Tier changes are dropped on purpose: a Default branch change rescores the
 /// whole Repo at once, so notifying about it would send hundreds of events for
 /// one Report (ADR 0009). Only their count is reported.
+#[tracing::instrument(target = "flakeradar_otel", name = "rescore repo", skip_all, fields(db.operation.name = "rescore repo"))]
 pub(super) async fn rescore_repo(
     db: &impl ConnectionTrait,
     repo_id: i32,
