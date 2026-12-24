@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Browser telemetry goes through the server, in a format of our own
