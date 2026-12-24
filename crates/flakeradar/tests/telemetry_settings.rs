@@ -169,7 +169,7 @@ fn each_sampler_and_limit_is_read() {
         ("OTEL_BLRP_MAX_QUEUE_SIZE", "100"),
         ("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "10"),
         ("OTEL_BLRP_SCHEDULE_DELAY", "9"),
-        ("OTEL_METRIC_EXPORT_INTERVAL", "11"),
+        ("OTEL_METRIC_EXPORT_INTERVAL", "11000"),
     ]);
     assert_eq!(
         (export.span_batch.max_queue, export.span_batch.max_batch),
@@ -181,7 +181,7 @@ fn each_sampler_and_limit_is_read() {
         (100, 10)
     );
     assert_eq!(export.log_batch.delay, Duration::from_millis(9));
-    assert_eq!(export.metric_interval, Duration::from_millis(11));
+    assert_eq!(export.metric_interval, Duration::from_secs(11));
 }
 
 #[test]
@@ -227,6 +227,9 @@ fn a_wrong_value_is_refused_by_the_name_of_its_variable() {
         ("OTEL_BSP_SCHEDULE_DELAY", "0"),
         ("OTEL_BLRP_MAX_QUEUE_SIZE", "many"),
         ("OTEL_METRIC_EXPORT_INTERVAL", "1.5"),
+        ("OTEL_METRIC_EXPORT_INTERVAL", "999"),
+        ("OTEL_BSP_MAX_QUEUE_SIZE", "65537"),
+        ("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "65537"),
     ] {
         let text = refusal(&[(name, value)]);
         assert!(text.contains(name), "{name}={value}: {text}");

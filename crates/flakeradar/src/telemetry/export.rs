@@ -152,6 +152,11 @@ impl Telemetry {
         L: Layer<Registry> + Send + Sync + 'static,
     {
         let subscriber = Registry::default().with(stdout);
+        // A signal that is off adds its layer as `None`, which takes every
+        // span. With all of them off, spans that stdout hides must not exist.
+        if self.traces.is_none() && self.logs.is_none() && self.meter().is_none() {
+            return Dispatch::new(subscriber);
+        }
         let subscriber = subscriber.with(self.traces.as_ref().map(traced));
         let subscriber = subscriber.with(self.logs.as_ref().map(|provider| {
             LogRecords::new(provider.logger(SCOPE)).with_filter(layers::log_filter(log_filter))
