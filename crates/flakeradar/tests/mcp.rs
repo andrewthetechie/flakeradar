@@ -2589,3 +2589,26 @@ async fn a_row_deleted_between_the_name_lookup_and_the_read_is_reported_by_its_i
         refused(&shadow, tool, arguments, &message).await;
     }
 }
+
+#[tokio::test]
+async fn the_mcp_router_serves_without_a_request_trace_extension() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let client = signed_in_app(&db, &[]).await;
+    let settings = flakeradar_test_support::settings(&[("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL)]);
+    let state =
+        flakeradar::app::AppState::new(db.connection().clone(), std::sync::Arc::new(settings))
+            .expect("the app state builds");
+    let bare = flakeradar::mcp::router(state.clone()).with_state(state);
+    let authorization = format!("Bearer {}", client.token);
+    let redirect = post(
+        &bare,
+        "/mcp",
+        &[("authorization", authorization.as_str())],
+        Body::from("{}"),
+    )
+    .await;
+    assert_eq!(redirect.status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(redirect.header("location").as_deref(), Some("/mcp/"));
+    let listed = mcp_call(&bare, &client.token, "tools/list", None, json!({})).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+}

@@ -446,14 +446,6 @@ async fn link_with_client(
             return Err(tracker_failure(error));
         }
     };
-    if !destination.eq_ignore_ascii_case(&context.destination)
-        && !destination.eq_ignore_ascii_case(&context.repo)
-    {
-        return Err(refused(format!(
-            "the issue must be in the Repo itself or in the {}'s Destination",
-            call.target.name()
-        )));
-    }
     Ok(issue_links::link_issue_found(
         call.db,
         call.access,

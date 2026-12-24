@@ -434,7 +434,10 @@ impl RefusalLimit {
     /// Counts one refusal, and answers a [`Ticket`] when it is due an entry.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a refusal names its action, reason, Repo, Caller, address, instant and pending job"
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "a refusal names its action, reason, Repo, Caller, address, instant and pending job, \
+                  and a just-inserted window is present"
     )]
     fn admit(
         &self,
@@ -525,9 +528,10 @@ impl RefusalLimit {
                 State::drop_window(settled, carried, old_key, &mut old_window);
             }
             let carried_count = carried.remove(&key).unwrap_or(0);
-            if let Some(window) = windows.get_mut(&key) {
-                window.suppressed = carried_count;
-            }
+            windows
+                .get_mut(&key)
+                .expect("the window was just inserted")
+                .suppressed = carried_count;
             Some(Ticket {
                 key,
                 opened: now,
