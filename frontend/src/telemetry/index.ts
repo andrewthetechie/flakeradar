@@ -81,6 +81,9 @@ export const BATCH_INTERVAL_MS = 10_000;
 /** The most encoded bytes one batch body may hold, below the intake's 64 KiB. */
 export const MAX_BODY_BYTES = 60 * 1024;
 
+/** The most records one batch may hold: `MAX_RECORDS` in the server's `browser/check.rs`. */
+export const MAX_BATCH_RECORDS = 100;
+
 /** The longest script path sent to the server. */
 const MAX_SCRIPT_CHARS = 512;
 
@@ -360,7 +363,8 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
     for (const line of lines) {
       const lineBytes = byteLength(line);
       const added = lineBytes + (batch.length > 0 ? 1 : 0);
-      if (batch.length > 0 && bytes + added > MAX_BODY_BYTES) {
+      const full = batch.length >= MAX_BATCH_RECORDS || bytes + added > MAX_BODY_BYTES;
+      if (batch.length > 0 && full) {
         sendBatch(batch, keepalive);
         batch = [];
         bytes = baseBytes;

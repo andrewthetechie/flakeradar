@@ -10,7 +10,7 @@ system. Anyone who can read the data there can read those names. Read
 [What leaves the server](#what-leaves-the-server) before you turn the export
 on.
 
-## Traces of requests, and logs
+## Export of traces, metrics and logs
 
 ### Turn on the export
 
@@ -19,6 +19,10 @@ Set the address of your collector, then restart the server:
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
 ```
+
+The server must be able to reach the address. In a container, `127.0.0.1` is
+the container itself. [A sample collector](#a-sample-collector) shows a setup
+for Docker Compose and for the binary.
 
 FlakeRadar adds `/v1/traces`, `/v1/metrics` and `/v1/logs` to that address.
 Only `flakeradar serve` exports. The `healthcheck`, `admin` and `tracker`
@@ -65,9 +69,35 @@ export. It does not follow a redirect from the collector.
 ### A sample collector
 
 [`samples/otel/collector.yaml`](../samples/otel/collector.yaml) is a minimal
-configuration of the OpenTelemetry Collector. It prints what it receives.
-Replace its `debug` exporter with the exporter of your monitoring system. The
-file says how to run it.
+configuration of the OpenTelemetry Collector. It prints each span, metric and
+log record that it receives. Replace its `debug` exporter with the exporter of
+your monitoring system.
+
+With Docker Compose,
+[`samples/otel/docker-compose.yml`](../samples/otel/docker-compose.yml) adds the
+collector as the `collector` service. It also sets
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318` for FlakeRadar, over the
+value in `.env`. Run this command from the root of the repository:
+
+```bash
+docker compose -f docker-compose.yml -f samples/otel/docker-compose.yml up -d
+```
+
+To read what the collector receives, run this command:
+
+```bash
+docker compose -f docker-compose.yml -f samples/otel/docker-compose.yml logs -f collector
+```
+
+For a FlakeRadar binary on the host, start the collector with this command:
+
+```bash
+docker run --rm -p 127.0.0.1:4318:4318 \
+  -v "$PWD/samples/otel/collector.yaml:/etc/otelcol/config.yaml:ro" \
+  otel/opentelemetry-collector:0.167.0
+```
+
+Then start FlakeRadar with `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`.
 
 ### Traces of requests
 
@@ -129,6 +159,21 @@ full, FlakeRadar drops new records and writes one warning to stdout. A
 `RUST_LOG` value that hides warnings from `opentelemetry_sdk` also hides this
 warning.
 
+Start-up writes no line that says that the export is on or that the collector
+answers. To check the export, look at the collector. When an export fails or a
+queue is full, stdout has a line with one of these names:
+
+| Level | Name | Meaning |
+|---|---|---|
+| `WARN` | `Export.Failed.Exhausted` | All retries failed. |
+| `WARN` | `Export.Failed.NonRetryable` | The export failed with an error that FlakeRadar does not retry. |
+| `WARN` | `Export.Failed.DeadlineExceeded` | The timeout ended before the export succeeded. |
+| `ERROR` | `BatchSpanProcessor.ExportError`, `BatchLogProcessor.ExportError`, `PeriodicReader.ExportError` | One export of spans, log records or metrics is lost. |
+| `WARN` | `BatchSpanProcessor.SpanDroppingStarted` | The span queue is full. |
+| `WARN` | `BatchLogProcessor.LogDroppingStarted` | The log queue is full. |
+
+The lost data of a failed export does not return.
+
 FlakeRadar tries a failed export again. A collector that answers `503` or does
 not answer can hold the export of one signal for four times the timeout. A
 collector that sends `Retry-After` can add up to 30 seconds before each of the
@@ -149,7 +194,10 @@ and each log field that is not on the list.
 | Route, method, status, MCP tool name | Yes |
 | Repo and Project name | Yes, after the access check |
 | Caller kind and number | Yes |
-| Report, Test, Job and CI run numbers | Yes |
+| Report number | Yes |
+| Test and Job numbers | Yes, only in log records about issues |
+| Repo number | Yes, only in one log record about dropped Notifications |
+| CI run number | No |
 | Tracker name | Yes, only as the `tracker` label of `flakeradar.tracker_failing` |
 | Raw path, query string, headers, request and response bodies | No |
 | Username, token name, client IP address | No |
@@ -167,6 +215,30 @@ A log record has the message of the event only when the message is a fixed
 text. It never has the text of an error. A record of background work about a
 Tracker can name the Repo path at the Tracker. A record about a webhook names
 only the host of the webhook.
+
+### Attribute and field names
+
+A span and a log record carry only the attribute and field names in this table.
+A name is present only when FlakeRadar has a value for it.
+[Metrics](#metrics) lists the labels of the metrics.
+
+| Where | Names |
+|---|---|
+| Resource of each signal | `service.name`, `service.version`, `service.instance.id`, `telemetry.sdk.name`, `telemetry.sdk.language`, `telemetry.sdk.version`, and the names in `OTEL_RESOURCE_ATTRIBUTES` |
+| Request span | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `error.type`, `mcp.tool.name`, `repo`, `project`, `caller.kind`, `caller.id` |
+| Outbound `http.client` span | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port`, `url.scheme`, `url.template` |
+| `report.process` span | `report.id`, `report.kind`, `report.queue_wait_seconds`, `report.outcome`, `repo`, `project` |
+| Background span | `task`, `repo`, `project`, `error.type` |
+| Database operation span | `db.operation.name` |
+| `SeaORM` statement span | `db.system`, `db.operation` |
+| Dashboard `page.load` span | `browser.ttfb_ms`, `browser.dom_ms`, `browser.fcp_ms` |
+| Dashboard API call span | `http.request.method`, `http.route`, `http.response.status_code`, `error.type` |
+| Server log record, identifiers and words | `repo`, `repo_id`, `report_id`, `entity`, `entity_id`, `target`, `endpoint`, `task`, `action`, `operation`, `setting`, `variables`, `slot`, `status`, `repair` |
+| Server log record, counts and times | `affected`, `attempt`, `attempts`, `checked`, `closed`, `dropped`, `events`, `left`, `linked`, `millis`, `notifications`, `refused`, `seconds`, `skipped_repos`, `stopped`, `streak` |
+| Dashboard error log record | `error.type`, `code.file.path`, `code.line.number`, `code.column.number` |
+
+A log record also has a time, a severity, the event name and the module that
+wrote it.
 
 ## Database, processing and background traces
 
@@ -257,7 +329,7 @@ These measurements are sent only over OTLP and are not in
 |---|---|---|---|
 | `http.server.request.duration` | Histogram | `s` | `http.request.method`, `http.route`, `http.response.status_code`, `error.type`, `url.scheme` |
 | `http.server.active_requests` | Up-down counter | `{request}` | `http.request.method` |
-| `db.client.operation.duration` | Histogram | `s` | `db.operation.name`, `db.system.name`, `error.type` |
+| `db.client.operation.duration` | Histogram | `s` | `db.operation.name` |
 | `http.client.request.duration` | Histogram | `s` | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port`, `url.scheme` |
 | `flakeradar.report.processing.duration` | Histogram | `s` | `report.kind`, `report.outcome` |
 | `flakeradar.report.queue.wait` | Histogram | `s` | `report.kind` |
