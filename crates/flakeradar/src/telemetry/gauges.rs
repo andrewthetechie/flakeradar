@@ -8,7 +8,7 @@ use std::time::Duration;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{AsyncInstrument, Meter};
 use sea_orm::DatabaseConnection;
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::trackers::tracker_health;
@@ -61,7 +61,7 @@ pub const GAUGES: [GaugeDef; 8] = [
         otel_name: "flakeradar.processor_leader",
         unit: "",
         prometheus_name: "flakeradar_processor_leader",
-        help: "1 when a process holds the Report processor advisory lock.",
+        help: "1 when any database session holds the Report processor advisory lock.",
         label: None,
     },
     GaugeDef {
@@ -276,11 +276,42 @@ fn render_seconds(value: f64) -> String {
 
 /// The task that reads the gauges, stopped when the value is dropped.
 #[derive(Debug, Default)]
-pub struct GaugeTask(Option<AbortHandle>);
+pub struct GaugeTask {
+    handle: Option<JoinHandle<()>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl GaugeTask {
+    /// Stops the task and waits for it, aborting it when a read hangs.
+    ///
+    /// The task is asked to stop between reads so it leaves its reading in the
+    /// cell for the last export; a read that has not finished within `limit` is
+    /// aborted so the pool can close without waiting for it.
+    pub async fn stop(&mut self, limit: Duration) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let Some(mut handle) = self.handle.take() else {
+            return;
+        };
+        if tokio::time::timeout(limit, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Whether the task exists and has not ended yet, for the lifespan test.
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+}
 
 impl Drop for GaugeTask {
     fn drop(&mut self) {
-        if let Some(task) = &self.0 {
+        if let Some(task) = &self.handle {
             task.abort();
         }
     }
@@ -341,29 +372,59 @@ fn observe(
     }
 }
 
-/// Reads the gauges into `cell`, emptying it when the database read fails.
-async fn refresh(cell: &Cell, pool: &DatabaseConnection, keys: &TotpKeys) {
-    let reading = match read(pool, keys).await {
-        Ok(samples) => Some(Reading {
+/// What the gauge log events are named; both messages are fixed text.
+const READ_FAILED_EVENT: &str = "telemetry.gauges.read_failed";
+const READ_RECOVERED_EVENT: &str = "telemetry.gauges.read_recovered";
+
+/// Stores one read in `cell` and logs the transitions between failing and working.
+///
+/// A failed read empties the cell so no export repeats old values. The error
+/// text stays out of the log, because a database error can quote a value.
+fn record(cell: &Cell, failing: &mut bool, result: Result<Vec<Sample>, DbError>) {
+    if let Ok(samples) = result {
+        *guard(cell) = Some(Reading {
             at: tokio::time::Instant::now(),
             samples,
-        }),
-        Err(_) => None,
-    };
-    *guard(cell) = reading;
+        });
+        if std::mem::take(failing) {
+            tracing::info!(
+                name: READ_RECOVERED_EVENT,
+                "the gauge read works again"
+            );
+        }
+    } else {
+        *guard(cell) = None;
+        if !*failing {
+            *failing = true;
+            tracing::warn!(
+                name: READ_FAILED_EVENT,
+                "the gauge read failed; this export leaves the gauges out"
+            );
+        }
+    }
 }
 
-/// Reads the gauges on `interval` until the task is aborted.
-#[expect(
-    clippy::infinite_loop,
-    reason = "the loop runs until the GaugeTask removes the task's AbortHandle"
-)]
-async fn read_loop(cell: Cell, pool: DatabaseConnection, keys: TotpKeys, interval: Duration) {
+/// Reads the gauges into `cell`, logging only when the outcome changes.
+async fn refresh(cell: &Cell, pool: &DatabaseConnection, keys: &TotpKeys, failing: &mut bool) {
+    record(cell, failing, read(pool, keys).await);
+}
+
+/// Reads the gauges on `interval` until `stop` fires.
+async fn read_loop(
+    cell: Cell,
+    pool: DatabaseConnection,
+    keys: TotpKeys,
+    interval: Duration,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut failing = false;
     loop {
-        ticker.tick().await;
-        refresh(&cell, &pool, &keys).await;
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = ticker.tick() => refresh(&cell, &pool, &keys, &mut failing).await,
+        }
     }
 }
 
@@ -385,8 +446,12 @@ pub fn register(
     let interval = interval.max(Duration::from_millis(1));
     let cell: Cell = Arc::new(Mutex::new(None));
     install(meter, &cell, interval);
-    let task = tokio::spawn(read_loop(Arc::clone(&cell), pool, keys, interval));
-    GaugeTask(Some(task.abort_handle()))
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(read_loop(Arc::clone(&cell), pool, keys, interval, stopped));
+    GaugeTask {
+        handle: Some(handle),
+        stop: Some(stop),
+    }
 }
 
 #[cfg(test)]
@@ -403,7 +468,7 @@ mod tests {
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
     use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
     use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
-    use sea_orm::ConnectionTrait as _;
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 
     use super::{
         Cell, GAUGES, GaugeDef, GaugeTask, Reading, Sample, guard, install, observe, read_loop,
@@ -458,6 +523,9 @@ mod tests {
         let body = render_prometheus(&empty_samples());
         assert!(body.contains("flakeradar_oldest_pending_report_age_seconds 0.0"));
         assert!(body.contains("flakeradar_processor_leader 0"));
+        assert!(body.contains(
+            "# HELP flakeradar_processor_leader 1 when any database session holds the Report processor advisory lock."
+        ));
         assert!(body.contains("flakeradar_reports{status=\"pending\"} 0"));
         assert!(body.contains("flakeradar_tests{tier=\"stable\"} 0"));
         // A zero would mean the epoch, so the sample is absent until a Report is
@@ -794,11 +862,13 @@ mod tests {
             .await
             .expect("a test database");
         let cell: Cell = Arc::new(Mutex::new(None));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(read_loop(
             Arc::clone(&cell),
             db.connection().clone(),
             TotpKeys::default(),
             Duration::from_secs(3600),
+            stopped,
         ));
         flakeradar_test_support::wait_until("the gauge task reads the database", || async {
             guard(&cell).is_some()
@@ -806,15 +876,113 @@ mod tests {
         .await;
         let samples = guard(&cell).as_ref().expect("the reading").samples.clone();
         assert!(samples.iter().any(|sample| sample.def == &GAUGES[7]));
-        task.abort();
+        let _ = stop.send(());
+        task.await.expect("the task stops at the signal");
 
         db.connection()
             .clone()
             .close()
             .await
             .expect("the pool closes");
-        refresh(&cell, db.connection(), &TotpKeys::default()).await;
+        let mut failing = false;
+        refresh(&cell, db.connection(), &TotpKeys::default(), &mut failing).await;
         assert!(guard(&cell).is_none(), "a failed read leaves no old values");
+        assert!(failing, "the failed read is remembered");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_warns_once_and_the_recovery_logs_once_without_error_text() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let cell: Cell = Arc::new(Mutex::new(None));
+        let keys = TotpKeys::default();
+        let ((), log) = flakeradar_test_support::CapturedLog::during_call(async {
+            let mut failing = false;
+            refresh(&cell, db.connection(), &keys, &mut failing).await;
+            db.connection()
+                .execute_unprepared("ALTER TABLE reports RENAME TO reports_away")
+                .await
+                .expect("the table is hidden");
+            refresh(&cell, db.connection(), &keys, &mut failing).await;
+            refresh(&cell, db.connection(), &keys, &mut failing).await;
+            assert!(guard(&cell).is_none());
+            db.connection()
+                .execute_unprepared("ALTER TABLE reports_away RENAME TO reports")
+                .await
+                .expect("the table is restored");
+            refresh(&cell, db.connection(), &keys, &mut failing).await;
+            refresh(&cell, db.connection(), &keys, &mut failing).await;
+            assert!(guard(&cell).is_some());
+        })
+        .await;
+        let failed: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("the gauge read failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "{log}");
+        assert!(!failed[0].contains("does not exist"), "{}", failed[0]);
+        assert!(!failed[0].contains("reports_away"), "{}", failed[0]);
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("the gauge read works again"))
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_a_read_that_hangs() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let pool = db.connection().clone();
+        let lock = pool.begin().await.expect("a transaction");
+        lock.execute_unprepared("LOCK TABLE user_totp IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("the lock");
+        let harness = Harness::new();
+        let meter = harness.provider.meter("test");
+        let mut task = register(
+            &meter,
+            pool.clone(),
+            TotpKeys::default(),
+            Duration::from_secs(3600),
+        );
+        let db_ref = &db;
+        flakeradar_test_support::wait_until("the gauge read waits on the lock", || async move {
+            let row = db_ref
+                .connection()
+                .query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT count(*) AS total FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        .to_owned(),
+                ))
+                .await
+                .expect("the wait query runs")
+                .expect("one row");
+            let waiting: i64 = row.try_get("", "total").expect("a total");
+            waiting > 0
+        })
+        .await;
+
+        flakeradar_test_support::within(
+            "the gauge stop",
+            Duration::from_secs(5),
+            task.stop(Duration::from_millis(100)),
+        )
+        .await;
+        assert!(!task.is_running());
+        lock.rollback().await.expect("unlocked");
+        flakeradar_test_support::within(
+            "the pool close after the stopped task",
+            Duration::from_secs(5),
+            pool.close(),
+        )
+        .await
+        .expect("the pool closes");
     }
 
     #[tokio::test]
@@ -837,19 +1005,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_returns_a_task_that_can_be_dropped_and_a_default_task_is_empty() {
+    async fn a_registered_task_is_stopped_and_a_default_task_stops_cleanly() {
+        let mut empty = GaugeTask::default();
+        empty.stop(Duration::from_millis(10)).await;
+        assert!(!empty.is_running());
+
         let db = flakeradar_test_support::TestDb::new()
             .await
             .expect("a test database");
         let harness = Harness::new();
         let meter = harness.provider.meter("test");
-        let task = register(
+        let mut task = register(
             &meter,
             db.connection().clone(),
             TotpKeys::default(),
             Duration::ZERO,
         );
-        drop(task);
-        drop(GaugeTask::default());
+        assert!(task.is_running());
+        task.stop(Duration::from_secs(1)).await;
+        assert!(!task.is_running());
     }
 }

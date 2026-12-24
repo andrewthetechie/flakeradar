@@ -73,7 +73,10 @@ file says how to run it.
 Each API and MCP request is one span, named by its method and route, such as
 `GET /api/tests/{test_id}/history`. An unknown path has only the method. A
 method that is not a standard one has the name `HTTP`. The time includes
-authentication.
+authentication. The span leaves out `url.path`: a path can name a Repo before
+the access check. It reports `url.scheme` as `http`, the scheme of the direct
+connection: FlakeRadar serves plain HTTP behind its proxy and never trusts
+`Forwarded` or `X-Forwarded-Proto`.
 
 These requests have no span:
 
@@ -171,17 +174,38 @@ These measurements are sent only over OTLP and are not in
 
 | Metric | Type | Unit | Labels |
 |---|---|---|---|
-| `http.server.request.duration` | Histogram | `s` | `http.request.method`, `http.route`, `http.response.status_code`, `error.type` |
+| `http.server.request.duration` | Histogram | `s` | `http.request.method`, `http.route`, `http.response.status_code`, `error.type`, `url.scheme` |
 | `http.server.active_requests` | Up-down counter | `{request}` | `http.request.method` |
 | `db.client.operation.duration` | Histogram | `s` | `db.operation.name`, `db.system.name`, `error.type` |
-| `http.client.request.duration` | Histogram | `s` | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port` |
+| `http.client.request.duration` | Histogram | `s` | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port`, `url.scheme` |
 | `flakeradar.report.processing.duration` | Histogram | `s` | `report.kind`, `report.outcome` |
 | `flakeradar.report.queue.wait` | Histogram | `s` | `report.kind` |
 | `flakeradar.queue.dropped` | Counter | `{item}` | `queue` (`filing` or `webhook`) |
 
 `http.route` is absent for an unknown path. `url.template` and the Repo or
 Project name are never metric labels. The `server.address` label of an outbound
-call is a host only, never its path.
+call is a host only, never its path. The server's `url.scheme` is `http`, the
+direct connection scheme; an outbound call reports the scheme of its URL.
+
+`error.type` is the status code for a server 5xx response and for a client 4xx
+or 5xx response. A server 4xx response has no `error.type`: the HTTP
+conventions leave the span status of a server 4xx unset, so it is not an error
+there. A cancelled request or one whose handler panics records its duration
+with no `http.response.status_code` and no `error.type`.
+
+The histograms use these bucket boundaries, in seconds:
+
+- `http.server.request.duration` and `http.client.request.duration`: 0.005,
+  0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10.
+- `db.client.operation.duration`: 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
+  0.25, 0.5, 1, 2.5, 5, 10.
+- `flakeradar.report.processing.duration` and `flakeradar.report.queue.wait`:
+  0.1, 0.5, 1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600.
+
+The HTTP and database lists are the ones the OpenTelemetry semantic
+conventions advise. The Report lists run from a fraction of a second to one
+hour: processing takes seconds to minutes, and a queue backlog can hold a
+Report for up to an hour.
 
 ### Operational gauges
 
@@ -204,7 +228,12 @@ then once each export interval on each replica.
 If a database read fails, that export leaves the gauges out and never repeats
 an old value. A reading older than two export intervals is not sent. As with
 `/metrics`, a failed read of the unreadable 2FA secret count omits only that
-gauge.
+gauge. The first failed read logs one warning and the first successful read
+after it logs one info; the database error text is never logged.
+
+At a stop, the gauge reader is stopped within the 5-second shutdown limit before
+the database pool closes, and the last export sends the last fresh reading even
+when a read is waiting on a vanished database.
 
 `flakeradar.tracker_failing` keeps the Tracker name as its `tracker` label, as
 `/metrics` does. A Tracker name is often a host name, and it reaches your

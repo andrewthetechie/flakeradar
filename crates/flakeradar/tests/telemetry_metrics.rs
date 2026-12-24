@@ -189,7 +189,17 @@ async fn spans_and_drops_reach_the_collector_as_metrics_even_with_traces_off() {
         repo = "acme/secret",
         report.id = 7_i64,
     );
-    span.in_scope(|| {});
+    span.in_scope(|| {
+        // A library statement span passes the metrics filter but adds no
+        // database point of its own.
+        let statement = tracing::info_span!(
+            target: "sea_orm::database::x",
+            "sea_orm.query_one",
+            db.operation.name = "ignored",
+            db.statement = "SELECT secret",
+        );
+        statement.record("db.operation.name", "still ignored");
+    });
     drop(span);
     let url = Url::parse("https://github.example.com/acme/secret/path").expect("a URL");
     let span = spans::outbound(
@@ -224,12 +234,14 @@ async fn spans_and_drops_reach_the_collector_as_metrics_even_with_traces_off() {
     assert_eq!(request.attributes["http.request.method"], "GET");
     assert_eq!(request.attributes["http.route"], "/api/tests");
     assert_eq!(request.attributes["http.response.status_code"], "200");
+    assert_eq!(request.attributes["url.scheme"], "http");
 
     let db = find("db.client.operation.duration");
     assert_eq!(db.unit, "s");
     assert_eq!(db.count, 1);
     assert_eq!(db.attributes["db.operation.name"], "list tests");
     assert_eq!(db.attributes["db.system.name"], "postgresql");
+    assert_eq!(db.count, 1, "the nested statement adds no point");
 
     let client = find("http.client.request.duration");
     assert_eq!(client.unit, "s");
@@ -240,6 +252,7 @@ async fn spans_and_drops_reach_the_collector_as_metrics_even_with_traces_off() {
     assert_eq!(client.attributes["peer.kind"], "github");
     assert_eq!(client.attributes["server.address"], "github.example.com");
     assert_eq!(client.attributes["server.port"], "443");
+    assert_eq!(client.attributes["url.scheme"], "https");
 
     let processing = find("flakeradar.report.processing.duration");
     assert_eq!(processing.unit, "s");
@@ -353,23 +366,179 @@ async fn turning_metrics_off_records_nothing() {
     );
 }
 
+/// Whether `export` carries at least one of the operational gauges.
+fn has_gauge(export: &[flakeradar_test_support::ReceivedPoint]) -> bool {
+    export
+        .iter()
+        .any(|point| point.name == "flakeradar.reports")
+}
+
 #[tokio::test]
-async fn a_closed_database_exports_no_gauge_point() {
+async fn each_histogram_exports_the_conventions_buckets() {
+    let collector = Collector::start();
+    let test = telemetry(
+        &collector,
+        &[
+            ("OTEL_TRACES_SAMPLER", "always_off"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "3600000"),
+        ],
+    );
+    let request = spans::server(&Method::GET, Some("/api/tests"));
+    spans::finish_server(&request, 200);
+    drop(request);
+    let operation = tracing::info_span!(
+        target: TARGET,
+        "list tests",
+        db.operation.name = "list tests",
+        db.system.name = "postgresql",
+    );
+    operation.in_scope(|| {});
+    drop(operation);
+    let url = Url::parse("https://git.example.com/").expect("a URL");
+    let outbound = spans::outbound(
+        &Method::POST,
+        Peer::Tracker(TrackerKind::GitHub),
+        Some(&url),
+        Some("/repos/{}/{}"),
+    );
+    spans::finish_outbound(&outbound, Some(201));
+    drop(outbound);
+    let report = spans::report(7, "junit", Duration::from_secs(30), None);
+    report.record("report.outcome", "processed");
+    drop(report);
+    flushed(&test);
+
+    let points = collector.metrics();
+    let expected: &[(&str, &[f64])] = &[
+        (
+            "http.server.request.duration",
+            &[
+                0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+            ],
+        ),
+        (
+            "http.client.request.duration",
+            &[
+                0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+            ],
+        ),
+        (
+            "db.client.operation.duration",
+            &[
+                0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+            ],
+        ),
+        (
+            "flakeradar.report.processing.duration",
+            &[
+                0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+            ],
+        ),
+        (
+            "flakeradar.report.queue.wait",
+            &[
+                0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+            ],
+        ),
+    ];
+    for (name, bounds) in expected {
+        let matching: Vec<_> = points.iter().filter(|point| point.name == *name).collect();
+        assert_eq!(matching.len(), 1, "{name}: {matching:?}");
+        let point = matching[0];
+        assert_eq!(point.explicit_bounds, *bounds, "{name}");
+        assert_eq!(point.bucket_counts.len(), bounds.len() + 1, "{name}");
+        assert_eq!(
+            point.bucket_counts.iter().sum::<u64>(),
+            point.count,
+            "{name}"
+        );
+        assert_eq!(point.count, 1, "{name}");
+    }
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}
+
+#[tokio::test]
+async fn a_good_read_then_a_failed_read_leaves_no_gauges_at_the_collector() {
     let db = TestDb::new().await.expect("a test database");
     let pool = db.connection().clone();
-    pool.close().await.expect("the pool closes");
     let collector = Collector::start();
     let test = telemetry(&collector, &[("OTEL_METRIC_EXPORT_INTERVAL", "3600000")]);
     let meter = test.telemetry().meter().expect("metrics are exported");
-    let task = gauges::register(
+    let mut task = gauges::register(
+        &meter,
+        pool.clone(),
+        TotpKeys::default(),
+        Duration::from_millis(1),
+    );
+    wait_until("a fresh gauge reading reaches the collector", || async {
+        flushed(&test);
+        collector
+            .metric_exports()
+            .last()
+            .is_some_and(|export| has_gauge(export))
+    })
+    .await;
+    assert_eq!(test.stdout().matches("the gauge read failed").count(), 0);
+
+    pool.close().await.expect("the pool closes");
+    wait_until("the failed gauge read is logged", || async {
+        test.stdout().contains("the gauge read failed")
+    })
+    .await;
+    assert_eq!(test.stdout().matches("the gauge read failed").count(), 1);
+    let before = collector.metric_exports().len();
+    flushed(&test);
+    for export in collector.metric_exports().iter().skip(before) {
+        assert!(!has_gauge(export), "{export:?}");
+    }
+    task.stop(SHUTDOWN_LIMIT).await;
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}
+
+#[tokio::test]
+async fn the_last_export_after_stop_and_pool_close_carries_the_fresh_gauges() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    make_report(&project, project.repo_id)
+        .commit_sha("processed")
+        .status("processed")
+        .processed_at(FIXTURE_INSTANT.fixed_offset())
+        .create(&db)
+        .await;
+    make_tracker().create(&db).await;
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("OTEL_METRIC_EXPORT_INTERVAL", "3600000")]);
+    let meter = test.telemetry().meter().expect("metrics are exported");
+    let mut task = gauges::register(
         &meter,
         db.connection().clone(),
         TotpKeys::default(),
-        Duration::from_secs(60),
+        Duration::from_secs(3600),
     );
-    tokio::task::yield_now().await;
-    flushed(&test);
-    drop(task);
+    wait_until("a fresh gauge reading reaches the collector", || async {
+        flushed(&test);
+        collector
+            .metric_exports()
+            .last()
+            .is_some_and(|export| has_gauge(export))
+    })
+    .await;
+    let before = collector.metric_exports().len();
+    task.stop(SHUTDOWN_LIMIT).await;
+    db.connection()
+        .clone()
+        .close()
+        .await
+        .expect("the pool closes");
     test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
-    assert!(collector.metrics().is_empty(), "{:?}", collector.metrics());
+    let exports = collector.metric_exports();
+    assert!(exports.len() > before, "the shutdown export ran");
+    let last = exports.last().expect("the shutdown export");
+    for def in &GAUGES {
+        assert!(
+            last.iter().any(|point| point.name == def.otel_name),
+            "the last export misses {}: {last:?}",
+            def.otel_name
+        );
+    }
 }
