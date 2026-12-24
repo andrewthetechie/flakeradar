@@ -82,7 +82,7 @@ fn the_defaults_are_the_standard_ones() {
     );
     assert_eq!(traces.timeout, Duration::from_secs(10));
     assert!(!traces.gzip);
-    assert!(traces.headers.is_empty());
+    assert_eq!(traces.headers, Vec::new());
     assert!(traces.ca_pem.is_none());
     assert_eq!(export.service_name, "flakeradar");
     assert_eq!(export.sampler, SamplerSetting::ParentAlwaysOn);

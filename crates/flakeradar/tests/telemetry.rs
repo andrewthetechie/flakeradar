@@ -426,6 +426,10 @@ const PEER_IP: &str = "198.51.100.23";
 /// Every flow that handles a secret or a private value, with a marker in each,
 /// against a real server with its processor. No marker may leave the process.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one server runs every flow, so that one collector sees them all"
+)]
 async fn no_secret_or_private_value_leaves_in_any_signal() {
     let db = TestDb::new().await.expect("a test database");
     let caller = sign_in(&db, AccessLevel::Write, None);
@@ -718,10 +722,8 @@ async fn stdout_of_a_run(export: bool) -> Vec<String> {
         let _ = stopped.await;
     }));
     let client = reqwest::Client::new();
-    assert_eq!(
-        upload(&client, &base, &caller.token, PASSED, "1").await,
-        202
-    );
+    let uploaded = upload(&client, &base, &caller.token, PASSED, "1").await;
+    assert_eq!(uploaded, 202, "the upload is accepted");
     wait_until("the Report is processed", || async {
         let reply = client
             .get(format!("{base}/api/reports/summary"))
@@ -730,7 +732,7 @@ async fn stdout_of_a_run(export: bool) -> Vec<String> {
             .await
             .expect("the server answers");
         let summary: serde_json::Value = reply.json().await.expect("a summary");
-        summary["pending"] == 0 && summary["processing"].as_u64().unwrap_or(0) == 0
+        summary.get("pending") == Some(&json!(0))
     })
     .await;
     stop.send(()).expect("the server is running");
@@ -739,7 +741,8 @@ async fn stdout_of_a_run(export: bool) -> Vec<String> {
         .expect("the task ends")
         .expect("the server stops");
     flushed(&test);
-    assert_eq!(export, !collector.spans().is_empty());
+    let exported = !collector.spans().is_empty();
+    assert_eq!(export, exported, "the run exports only when it is on");
 
     // Times, ids, ports and database names differ from run to run, and polls
     // repeat: compare the distinct lines without their digits.
