@@ -21,6 +21,13 @@ use crate::error::DbError;
 /// own traffic.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The `application_name` every FlakeRadar connection carries.
+///
+/// The Report worker reads the application name of the session that holds the
+/// processor lock from `pg_stat_activity`, so it can tell another FlakeRadar
+/// replica from an unrelated session that also took the lock.
+pub const DATABASE_APPLICATION_NAME: &str = "flakeradar";
+
 /// Seconds a statement may run before PostgreSQL cancels it.
 ///
 /// The settings and this pool take the value from one place, so they cannot
@@ -162,6 +169,7 @@ fn apply_shared(mut options: ConnectOptions, settings: DbSettings) -> ConnectOpt
     options.statement_timeout(settings.command_timeout());
     options.acquire_timeout(ACQUIRE_TIMEOUT);
     options.sqlx_logging_level(log::LevelFilter::Debug);
+    options.set_application_name(DATABASE_APPLICATION_NAME);
     options
 }
 

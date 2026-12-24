@@ -26,8 +26,9 @@ use std::time::Duration;
 
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::{
-    DbError, clock::SharedMonotonic, clock::SystemMonotonic, processing::ProcessOutcome,
-    processing::ProcessingSettings, processing::process_next, retention::PruneResult,
+    DATABASE_APPLICATION_NAME, DbError, WORKER_LOCK_KEY, clock::SharedMonotonic,
+    clock::SystemMonotonic, processing::ProcessOutcome, processing::ProcessingSettings,
+    processing::process_next, processor_lock_holder, retention::PruneResult,
     retention::RetentionSettings, retention::run_prune,
 };
 use sea_orm::DatabaseConnection;
@@ -133,6 +134,24 @@ impl Waiter for TokioWaiter {
 /// standby several times a second.
 const STANDBY_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a foreign session may hold the processor lock before the worker warns.
+///
+/// The lock holder is read from `pg_stat_activity` only after this time, so a
+/// brief overlap during a redeploy or a session teardown does not warn. Raising
+/// it delays the warning for a lock that a non-FlakeRadar session holds and
+/// Reports stay pending; lowering it warns about a holder that may already be
+/// releasing the lock.
+pub const FOREIGN_LOCK_WARNING_AFTER: Duration = Duration::from_secs(60);
+
+/// What the worker has seen of a processor lock held by another session.
+#[derive(Debug, Clone, Copy, Default)]
+struct LockWatch {
+    /// The monotonic second this worker first saw the lock held by another session.
+    held_since: Option<f64>,
+    /// Whether the foreign-holder warning for this outage was logged.
+    warned: bool,
+}
+
 /// The longest wait between the retries of one Report.
 ///
 /// A Report requeued for a retry waits `poll * 2^retry_count`, so the wait grows
@@ -185,6 +204,7 @@ pub struct ReportWorker {
     monotonic: SharedMonotonic,
     leader_tasks: Vec<Arc<dyn LeaderTask>>,
     leader: AtomicBool,
+    lock_watch: Mutex<LockWatch>,
     last_prune: Mutex<Option<f64>>,
     cancel: CancellationToken,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -222,6 +242,7 @@ impl ReportWorker {
             monotonic: Arc::new(SystemMonotonic::new()),
             leader_tasks: Vec::new(),
             leader: AtomicBool::new(false),
+            lock_watch: Mutex::new(LockWatch::default()),
             last_prune: Mutex::new(None),
             cancel: CancellationToken::new(),
             task: tokio::sync::Mutex::new(None),
@@ -350,6 +371,7 @@ impl ReportWorker {
                 match self.lock.try_lock().await {
                     Ok(true) => self.take_leadership().await,
                     Ok(false) => {
+                        self.watch_held_lock().await;
                         self.sleep(self.settings.standby).await;
                         continue;
                     }
@@ -393,6 +415,7 @@ impl ReportWorker {
 
     /// Marks this process as the leader and starts every leader task.
     async fn take_leadership(&self) {
+        self.end_lock_watch();
         self.leader.store(true, Ordering::SeqCst);
         for task in &self.leader_tasks {
             task.start().await;
@@ -465,6 +488,87 @@ impl ReportWorker {
                 name: "worker.prune.failed",
                 error = %error,
                 "Retention prune failed; will retry next interval",
+            );
+        }
+    }
+
+    /// Watches a lock held by another session and warns once per foreign outage.
+    ///
+    /// The first time the lock is seen taken, the wait starts. Once the threshold
+    /// passes the holder is read from `pg_stat_activity`: another FlakeRadar
+    /// replica is a working leader and resets the wait, while any other session
+    /// is named in one warning. A failed holder lookup resets the wait so a
+    /// database error neither warns falsely nor stops the standby loop.
+    async fn watch_held_lock(&self) {
+        let now = self.monotonic.now();
+        {
+            let mut watch = self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match watch.held_since {
+                None => {
+                    watch.held_since = Some(now);
+                    return;
+                }
+                Some(since)
+                    if !watch.warned && now - since < FOREIGN_LOCK_WARNING_AFTER.as_secs_f64() =>
+                {
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        let Ok(holder) = processor_lock_holder(&self.pool, WORKER_LOCK_KEY).await else {
+            *self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = LockWatch::default();
+            return;
+        };
+        let Some(application_name) =
+            holder.filter(|name| name.as_str() != DATABASE_APPLICATION_NAME)
+        else {
+            self.end_lock_watch();
+            return;
+        };
+        let warn = {
+            let mut watch = self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if watch.warned {
+                false
+            } else {
+                watch.warned = true;
+                true
+            }
+        };
+        if warn {
+            tracing::warn!(
+                name: "worker.processor.foreign_lock",
+                application_name = ?application_name,
+                seconds = FOREIGN_LOCK_WARNING_AFTER.as_secs(),
+                "a database session that is not FlakeRadar holds the Report processor lock; Reports wait pending",
+            );
+        }
+    }
+
+    /// Clears the foreign-lock watch and logs the end of the outage once.
+    fn end_lock_watch(&self) {
+        let warned = {
+            let mut watch = self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let warned = watch.warned;
+            *watch = LockWatch::default();
+            warned
+        };
+        if warned {
+            tracing::info!(
+                name: "worker.processor.foreign_lock_ended",
+                "the Report processor lock outage ended",
             );
         }
     }

@@ -25,6 +25,13 @@ Then read the processor's log lines:
 docker compose logs --since 15m flakeradar | grep -E 'worker|ERROR'
 ```
 
+When a database session that is not FlakeRadar holds the processor lock for 60
+seconds, the log holds one warning with the message `a database session that is
+not FlakeRadar holds the Report processor lock; Reports wait pending`. The log
+holds one `the Report processor lock outage ended` message when the outage ends.
+Another FlakeRadar replica holding the lock is a working leader and does not log
+the warning.
+
 ## Steps
 
 1. If the answer is `"database":false`, repair the database first. See
@@ -37,8 +44,8 @@ docker compose logs --since 15m flakeradar | grep -E 'worker|ERROR'
    docker compose restart flakeradar
    ```
 
-3. If reports stay pending, find the database session that holds the processor
-   lock:
+3. If reports stay pending, or the log names a session that is not FlakeRadar,
+   find the database session that holds the processor lock:
 
    ```bash
    docker compose exec db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -c "SELECT a.pid, a.client_addr, a.backend_start, a.state FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = '\''advisory'\'' AND l.objid = 726300002 AND l.granted;"'

@@ -28,7 +28,7 @@ values.
 |---|---|
 | `flakeradar_reports{status}` | The number of reports for each status: `pending`, `processed` or `failed`. |
 | `flakeradar_oldest_pending_report_age_seconds` | The age in seconds of the oldest pending report. It is 0 when the queue is empty. |
-| `flakeradar_processor_leader` | 1 when a process holds the advisory lock of the report processor. |
+| `flakeradar_processor_leader` | 1 when any database session holds the advisory lock of the report processor, including a session that is not FlakeRadar. |
 | `flakeradar_tests{tier}` | The number of tests in each tier: `flaky`, `suspect` or `stable`. |
 | `flakeradar_jobs{tier}` | The number of jobs in each tier. |
 | `flakeradar_tracker_failing` | 1 for each enabled failing Tracker, 0 for each enabled healthy Tracker, labeled by Tracker name. FlakeRadar omits disabled Trackers. |
@@ -41,7 +41,9 @@ reports. `FLAKERADAR_REPORT_RETENTION_DAYS` sets that retention, and the
 default is 7 days.
 
 `flakeradar_processor_leader 0` during a redeploy is normal. The lock moves
-between processes, so this value alone is not a reason for an alert.
+between processes, so this value alone is not a reason for an alert. The server
+logs a warning after 60 seconds when a session that is not FlakeRadar holds the
+lock and Reports wait pending. It logs once when the outage ends.
 
 These settings change the `/metrics` output:
 

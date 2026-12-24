@@ -9,8 +9,8 @@
 
 use std::collections::BTreeMap;
 
-use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Value;
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
 use crate::error::DbError;
 use crate::sql::{get, one, required_one, rows};
@@ -31,6 +31,20 @@ const QUEUE_SQL: &str = "
       (SELECT count(*) FROM reports WHERE status = 'pending') AS pending,
       (SELECT coalesce(extract(epoch FROM (now() - min(created_at))), 0)::double precision
          FROM reports WHERE status = 'pending') AS oldest
+";
+
+// The application name of the session that holds the processor lock in this
+// database. `pg_stat_activity` hides columns of other roles' sessions, so a
+// coalesce keeps an unreadable name as the empty string and the caller treats
+// it as not FlakeRadar.
+const LOCK_HOLDER_SQL: &str = "
+    SELECT coalesce(a.application_name, '') AS application_name
+      FROM pg_locks l
+      JOIN pg_stat_activity a ON a.pid = l.pid
+     WHERE l.locktype = 'advisory' AND l.classid = 0 AND l.objid::bigint = $1
+       AND l.granted
+       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+     LIMIT 1
 ";
 
 // The tiers are the stored tier state: a row with `flaky_since` set is flaky,
@@ -85,6 +99,24 @@ pub async fn queue_facts(db: &impl ConnectionTrait, lock_key: i64) -> Result<Que
         pending: get(&row, "pending")?,
         oldest: get(&row, "oldest")?,
     })
+}
+
+/// The application name of the session that holds the processor lock.
+///
+/// Answers `None` when no session holds the lock in this database, including
+/// when the holder releases it between the probe and this read.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails or its answer is not text.
+pub async fn processor_lock_holder(
+    db: &impl ConnectionTrait,
+    lock_key: i64,
+) -> Result<Option<String>, DbError> {
+    let statement =
+        Statement::from_sql_and_values(DbBackend::Postgres, LOCK_HOLDER_SQL, [lock_key.into()]);
+    let row = db.query_one_raw(statement).await?;
+    row.map(|row| get(&row, "application_name")).transpose()
 }
 
 /// How many Reports hold each status.
@@ -151,7 +183,8 @@ mod tests {
     //! The query text needs no database.
 
     use super::{
-        LAST_PROCESSED_SQL, QUEUE_SQL, REPORT_STATUSES_SQL, job_tiers_sql, test_tiers_sql,
+        LAST_PROCESSED_SQL, LOCK_HOLDER_SQL, QUEUE_SQL, REPORT_STATUSES_SQL, job_tiers_sql,
+        test_tiers_sql,
     };
 
     #[test]
@@ -165,6 +198,7 @@ mod tests {
             job_tiers_sql(),
             REPORT_STATUSES_SQL.to_owned(),
             LAST_PROCESSED_SQL.to_owned(),
+            LOCK_HOLDER_SQL.to_owned(),
         ] {
             let lowered = sql.to_lowercase();
             for table in ["test_executions", "test_runs", "job_executions"] {
