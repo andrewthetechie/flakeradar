@@ -5,6 +5,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::tracker_write_keys::IdempotencyKey;
 use reqwest::Method;
 use reqwest::header::HeaderMap;
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::settings::Secret;
+use crate::telemetry::spans::Peer;
 use crate::trackers::http::{Http, HttpError, scrub};
 use crate::trackers::policy::Verdict;
 use crate::trackers::{CloseReason, TrackerError};
@@ -151,7 +153,7 @@ impl PluginApi {
         Self {
             base: base.trim_end_matches('/').to_owned(),
             token,
-            http,
+            http: http.for_peer(Peer::Tracker(TrackerKind::Plugin)),
         }
     }
 

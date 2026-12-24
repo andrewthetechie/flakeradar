@@ -5,10 +5,14 @@
 
 use std::time::Duration;
 
+use flakeradar_core::tracker::TrackerKind;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
 use serde_json::Value;
+use tracing::Instrument as _;
 use url::Url;
+
+use crate::telemetry::spans::{self, Peer};
 
 /// The total deadline for one Tracker call, including redirects.
 ///
@@ -207,6 +211,7 @@ pub enum HttpError {
 #[derive(Debug, Clone)]
 pub struct Http {
     client: Client,
+    peer: Option<Peer>,
 }
 
 impl Http {
@@ -218,7 +223,15 @@ impl Http {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
             client: build_client()?,
+            peer: None,
         })
+    }
+
+    /// Tags this client with the Tracker kind its outbound spans name.
+    #[must_use]
+    pub(crate) fn for_peer(mut self, peer: Peer) -> Self {
+        self.peer = Some(peer);
+        self
     }
 
     /// Builds an HTTP wrapper over a caller-provided client builder.
@@ -229,7 +242,10 @@ impl Http {
     pub fn with_client_build(
         build: impl FnOnce() -> anyhow::Result<Client>,
     ) -> anyhow::Result<Self> {
-        Ok(Self { client: build()? })
+        Ok(Self {
+            client: build()?,
+            peer: None,
+        })
     }
 
     /// The underlying client, for a caller that needs only its configuration.
@@ -279,97 +295,215 @@ impl Http {
         let mut current = initial.clone();
         let write = !matches!(method, Method::GET | Method::HEAD);
         for hop in 0..=MAX_REDIRECTS {
-            let mut request = self.client.request(method.clone(), current.clone());
-            for (name, value) in extra_headers {
-                let header = HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
-                let header_value = HeaderValue::from_str(value)
-                    .map_err(|_error| HttpError::Address("bad request header value".to_owned()))?;
-                request = request.header(header, header_value);
-            }
-            if let Some(token) = token.filter(|value| !value.is_empty())
-                && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
-            {
-                request = request.header(AUTHORIZATION, value);
-            }
-            if let Some(body) = body {
-                request = request.header(CONTENT_TYPE, "application/json").json(body);
-            }
-            let mut response = request.send().await.map_err(|error| {
-                HttpError::Transport(transport_text(error, token.unwrap_or("")))
-            })?;
-            let status = response.status().as_u16();
-            let headers = response.headers().clone();
-            let location = headers
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            if response
-                .content_length()
-                .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
-            {
-                return Err(HttpError::TooLarge);
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| HttpError::Transport(transport_text(error, token.unwrap_or(""))))?
-            {
-                if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
+            let span = self.peer.map_or_else(tracing::Span::none, |peer| {
+                let template = template(peer, current.path());
+                spans::outbound(&method, peer, Some(&current), template)
+            });
+            let outcome = async {
+                let mut request = self.client.request(method.clone(), current.clone());
+                for (name, value) in extra_headers {
+                    let header = HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_error| HttpError::Address("bad request header".to_owned()))?;
+                    let header_value = HeaderValue::from_str(value).map_err(|_error| {
+                        HttpError::Address("bad request header value".to_owned())
+                    })?;
+                    request = request.header(header, header_value);
+                }
+                if let Some(token) = token.filter(|value| !value.is_empty())
+                    && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+                {
+                    request = request.header(AUTHORIZATION, value);
+                }
+                if let Some(body) = body {
+                    request = request.header(CONTENT_TYPE, "application/json").json(body);
+                }
+                let mut response = match request.send().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        spans::finish_outbound(&span, None);
+                        return Err(HttpError::Transport(transport_text(
+                            error,
+                            token.unwrap_or(""),
+                        )));
+                    }
+                };
+                let status = response.status().as_u16();
+                let headers = response.headers().clone();
+                let location = headers
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
+                {
+                    spans::finish_outbound(&span, Some(status));
                     return Err(HttpError::TooLarge);
                 }
-                bytes.extend_from_slice(&chunk);
+                let mut bytes = Vec::new();
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
+                                spans::finish_outbound(&span, Some(status));
+                                return Err(HttpError::TooLarge);
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            spans::finish_outbound(&span, None);
+                            return Err(HttpError::Transport(transport_text(
+                                error,
+                                token.unwrap_or(""),
+                            )));
+                        }
+                    }
+                }
+                spans::finish_outbound(&span, Some(status));
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+                if redirect && let Some(location_value) = location.as_deref() {
+                    let target = current.join(location_value).ok().ok_or_else(|| {
+                        HttpError::Address("redirect has an invalid Location".to_owned())
+                    })?;
+                    validate_request_url(&target)?;
+                    let target_origin = target.origin().ascii_serialization();
+                    let different_origin = target_origin != base_origin;
+                    let has_credential = token.is_some_and(|value| !value.is_empty());
+                    if write {
+                        return Ok(Hop::Final(HttpResponse {
+                            status,
+                            headers,
+                            text: mask(&text, token.unwrap_or("")),
+                            final_url: current.as_str().to_owned(),
+                            location,
+                            cross_origin_redirect: different_origin && has_credential,
+                            redirected: hop > 0,
+                        }));
+                    }
+                    if different_origin && has_credential {
+                        return Ok(Hop::Final(HttpResponse {
+                            status,
+                            headers,
+                            text: mask(&text, token.unwrap_or("")),
+                            final_url: current.as_str().to_owned(),
+                            location,
+                            cross_origin_redirect: true,
+                            redirected: hop > 0,
+                        }));
+                    }
+                    if hop == MAX_REDIRECTS {
+                        return Err(HttpError::TooManyRedirects);
+                    }
+                    return Ok(Hop::Follow(target));
+                }
+                Ok(Hop::Final(HttpResponse {
+                    status,
+                    headers,
+                    text: mask(&text, token.unwrap_or("")),
+                    final_url: current.as_str().to_owned(),
+                    location,
+                    cross_origin_redirect: false,
+                    redirected: hop > 0,
+                }))
             }
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-            if redirect && let Some(location_value) = location.as_deref() {
-                let target = current.join(location_value).ok().ok_or_else(|| {
-                    HttpError::Address("redirect has an invalid Location".to_owned())
-                })?;
-                validate_request_url(&target)?;
-                let target_origin = target.origin().ascii_serialization();
-                let different_origin = target_origin != base_origin;
-                let has_credential = token.is_some_and(|value| !value.is_empty());
-                if write {
-                    return Ok(HttpResponse {
-                        status,
-                        headers,
-                        text: mask(&text, token.unwrap_or("")),
-                        final_url: current.as_str().to_owned(),
-                        location,
-                        cross_origin_redirect: different_origin && has_credential,
-                        redirected: hop > 0,
-                    });
-                }
-                if different_origin && has_credential {
-                    return Ok(HttpResponse {
-                        status,
-                        headers,
-                        text: mask(&text, token.unwrap_or("")),
-                        final_url: current.as_str().to_owned(),
-                        location,
-                        cross_origin_redirect: true,
-                        redirected: hop > 0,
-                    });
-                }
-                if hop == MAX_REDIRECTS {
-                    return Err(HttpError::TooManyRedirects);
-                }
-                current = target;
-                continue;
+            .instrument(span.clone())
+            .await?;
+            match outcome {
+                Hop::Final(response) => return Ok(response),
+                Hop::Follow(target) => current = target,
             }
-            return Ok(HttpResponse {
-                status,
-                headers,
-                text: mask(&text, token.unwrap_or("")),
-                final_url: current.as_str().to_owned(),
-                location,
-                cross_origin_redirect: false,
-                redirected: hop > 0,
-            });
         }
         Err(HttpError::TooManyRedirects)
+    }
+}
+
+/// What one hop of a request does next.
+enum Hop {
+    /// The final answer, or a redirect this policy does not follow.
+    Final(HttpResponse),
+    /// The same-origin address a read follows to.
+    Follow(Url),
+}
+
+/// The fixed templates of GitHub's paths, none carrying a Repo name.
+const GITHUB_TEMPLATES: &[&str] = &[
+    "/user",
+    "/repos/{owner}/{repo}",
+    "/repos/{owner}/{repo}/issues",
+    "/repos/{owner}/{repo}/issues/{number}",
+    "/repos/{owner}/{repo}/issues/{number}/comments",
+];
+
+/// The fixed templates of GitLab's paths, none carrying a project name.
+const GITLAB_TEMPLATES: &[&str] = &[
+    "/api/v4/user",
+    "/api/v4/projects/{project}",
+    "/api/v4/projects/{project}/issues",
+    "/api/v4/projects/{project}/issues/{iid}",
+    "/api/v4/projects/{project}/issues/{iid}/notes",
+];
+
+/// The fixed templates of Forgejo's paths, none carrying a Repo name.
+const FORGEJO_TEMPLATES: &[&str] = &[
+    "/api/v1/repos/issues/search",
+    "/api/v1/repos/{owner}/{repo}/issues/pinned",
+    "/api/v1/repos/{owner}/{repo}/labels",
+    "/api/v1/repos/{owner}/{repo}/issues",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}/labels",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}/labels/{label}",
+    "/api/v1/repos/{owner}/{repo}/issues/{number}/comments",
+];
+
+/// The fixed templates of the plugin contract's paths.
+const PLUGIN_TEMPLATES: &[&str] = &[
+    "/v1/describe",
+    "/v1/issues",
+    "/v1/issues/comment",
+    "/v1/issues/close",
+    "/v1/issues/reopen",
+    "/v1/issues/find",
+    "/v1/issues/states",
+];
+
+/// The fixed path template one Tracker call matches, or `None`.
+///
+/// A whole path must match a template: a Repo or project name is a wildcard
+/// segment, and no part of the real path is ever recorded.
+fn template(peer: Peer, path: &str) -> Option<&'static str> {
+    let templates: &[&str] = match peer {
+        Peer::Tracker(TrackerKind::GitHub) => GITHUB_TEMPLATES,
+        Peer::Tracker(TrackerKind::GitLab) => GITLAB_TEMPLATES,
+        Peer::Tracker(TrackerKind::Forgejo) => FORGEJO_TEMPLATES,
+        Peer::Tracker(TrackerKind::Plugin) => PLUGIN_TEMPLATES,
+        _ => return None,
+    };
+    templates
+        .iter()
+        .copied()
+        .find(|pattern| matches_template(pattern, path))
+}
+
+/// Whether every segment of `path` matches `template`.
+fn matches_template(template: &str, path: &str) -> bool {
+    let mut expected = template.split('/');
+    let mut actual = path.split('/');
+    loop {
+        match (expected.next(), actual.next()) {
+            (None, None) => return true,
+            (Some(want), Some(got)) => {
+                if want.starts_with('{') {
+                    if got.is_empty() {
+                        return false;
+                    }
+                } else if want != got {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -426,6 +560,74 @@ mod tests {
     use super::{ERROR_TEXT_MAX, Http, RESPONSE_LIMIT_BYTES, validate_address};
 
     const TOKEN: &str = "ghs_super_secret_token_value_1234567890";
+
+    #[test]
+    fn a_template_matches_the_whole_path_of_each_tracker_kind() {
+        use flakeradar_core::tracker::TrackerKind;
+
+        use crate::telemetry::spans::{OidcCall, Peer};
+
+        let cases = [
+            (
+                TrackerKind::GitHub,
+                "/repos/acme/issues/issues",
+                "/repos/{owner}/{repo}/issues",
+            ),
+            (
+                TrackerKind::GitHub,
+                "/repos/acme/projects/issues/12/comments",
+                "/repos/{owner}/{repo}/issues/{number}/comments",
+            ),
+            (
+                TrackerKind::GitLab,
+                "/api/v4/projects/acme%2Fapp/issues/7/notes",
+                "/api/v4/projects/{project}/issues/{iid}/notes",
+            ),
+            (
+                TrackerKind::Forgejo,
+                "/api/v1/repos/acme/issues/issues/3/labels/4",
+                "/api/v1/repos/{owner}/{repo}/issues/{number}/labels/{label}",
+            ),
+            (
+                TrackerKind::Plugin,
+                "/v1/issues/comment",
+                "/v1/issues/comment",
+            ),
+        ];
+        for (kind, path, expected) in cases {
+            assert_eq!(
+                super::template(Peer::Tracker(kind), path),
+                Some(expected),
+                "{kind:?} {path}"
+            );
+            let template = super::template(Peer::Tracker(kind), path).expect("a template");
+            assert!(!template.contains("acme"), "{template}");
+            assert!(!template.starts_with("/repos/acme"), "{template}");
+        }
+        for path in [
+            "/repos/acme/app/issues/12/comments/extra",
+            "/repos/acme/app",
+            "/repos/issues/app/issues/12/unknown",
+        ] {
+            assert_eq!(
+                super::template(Peer::Tracker(TrackerKind::GitHub), path),
+                if path == "/repos/acme/app" {
+                    Some("/repos/{owner}/{repo}")
+                } else {
+                    None
+                },
+                "{path}"
+            );
+        }
+        assert_eq!(
+            super::template(Peer::Oidc(OidcCall::Discovery), "/v1/describe"),
+            None
+        );
+        assert_eq!(
+            super::template(Peer::Tracker(TrackerKind::Plugin), "/v1/describe"),
+            Some("/v1/describe")
+        );
+    }
 
     #[test]
     fn addresses_accept_private_and_subpaths_but_refuse_bad_urls() {

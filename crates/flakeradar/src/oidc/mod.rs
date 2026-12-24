@@ -30,9 +30,11 @@ use openidconnect::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
+use tracing::Instrument as _;
 use url::Url;
 
 use crate::settings::{OidcSettings, PublicUrl};
+use crate::telemetry::spans::{self, OidcCall, Peer};
 
 /// How long one provider HTTP request may take.
 const PROVIDER_TIMEOUT: StdDuration = StdDuration::from_secs(10);
@@ -230,39 +232,48 @@ impl HttpTransport {
     async fn call_inner(&self, request: OidcHttpRequest) -> Result<OidcHttpResponse, HttpError> {
         let reqwest_request =
             reqwest::Request::try_from(request).map_err(|_error| HttpError::Request)?;
-        let response = self
-            .client
-            .execute(reqwest_request)
-            .await
-            .map_err(|error| HttpError::from_reqwest(&error))?;
-        let status = response.status();
-        let version = response.version();
-        let headers = response.headers().clone();
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.limit as u64)
-        {
-            return Err(HttpError::TooLarge);
-        }
-        let mut body = Vec::new();
-        let mut response = response;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| HttpError::from_reqwest(&error))?
-        {
-            if body.len().saturating_add(chunk.len()) > self.limit {
+        let method = reqwest_request.method().clone();
+        let url = reqwest_request.url().clone();
+        let span = spans::outbound(&method, Peer::Oidc(OidcCall::Token), Some(&url), None);
+        async {
+            let response = match self.client.execute(reqwest_request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    spans::finish_outbound(&span, None);
+                    return Err(HttpError::from_reqwest(&error));
+                }
+            };
+            let status = response.status();
+            spans::finish_outbound(&span, Some(status.as_u16()));
+            let version = response.version();
+            let headers = response.headers().clone();
+            if response
+                .content_length()
+                .is_some_and(|length| length > self.limit as u64)
+            {
                 return Err(HttpError::TooLarge);
             }
-            body.extend_from_slice(&chunk);
+            let mut body = Vec::new();
+            let mut response = response;
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                spans::finish_outbound(&span, None);
+                HttpError::from_reqwest(&error)
+            })? {
+                if body.len().saturating_add(chunk.len()) > self.limit {
+                    return Err(HttpError::TooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let mut builder = openidconnect::http::Response::builder()
+                .status(status)
+                .version(version);
+            for (name, value) in &headers {
+                builder = builder.header(name, value);
+            }
+            builder.body(body).map_err(|_error| HttpError::Response)
         }
-        let mut builder = openidconnect::http::Response::builder()
-            .status(status)
-            .version(version);
-        for (name, value) in &headers {
-            builder = builder.header(name, value);
-        }
-        builder.body(body).map_err(|_error| HttpError::Response)
+        .instrument(span.clone())
+        .await
     }
 }
 
@@ -713,7 +724,14 @@ impl OidcClient {
             "{}/.well-known/openid-configuration",
             self.settings.issuer.trim_end_matches('/')
         );
-        let response = self.get(&discovery_url, None, METADATA_MAX_BYTES).await?;
+        let response = self
+            .get(
+                OidcCall::Discovery,
+                &discovery_url,
+                None,
+                METADATA_MAX_BYTES,
+            )
+            .await?;
         if response.status != reqwest::StatusCode::OK {
             return Err(ProviderError::Status);
         }
@@ -787,7 +805,7 @@ impl OidcClient {
     }
 
     async fn fetch_jwks(&self, url: &str) -> Result<CoreJsonWebKeySet, ProviderError> {
-        let response = self.get(url, None, JWKS_MAX_BYTES).await?;
+        let response = self.get(OidcCall::Jwks, url, None, JWKS_MAX_BYTES).await?;
         if response.status != reqwest::StatusCode::OK {
             return Err(ProviderError::Status);
         }
@@ -796,7 +814,12 @@ impl OidcClient {
 
     async fn fetch_userinfo(&self, url: &str, access_token: &str) -> Result<Value, ProviderError> {
         let response = self
-            .get(url, Some(access_token), USERINFO_MAX_BYTES)
+            .get(
+                OidcCall::UserInfo,
+                url,
+                Some(access_token),
+                USERINFO_MAX_BYTES,
+            )
             .await?;
         if response.status != reqwest::StatusCode::OK {
             return Err(ProviderError::UserInfo);
@@ -806,6 +829,7 @@ impl OidcClient {
 
     async fn get(
         &self,
+        call: OidcCall,
         url: &str,
         bearer: Option<&str>,
         limit: usize,
@@ -813,27 +837,48 @@ impl OidcClient {
         if !provider_url_is_secure(url, self.allow_http_loopback) {
             return Err(ProviderError::Metadata);
         }
-        let mut builder = self.client.get(url);
-        if let Some(token) = bearer {
-            builder = builder.bearer_auth(token);
-        }
-        let response = builder.send().await.map_err(|error| http_error(&error))?;
-        let status = response.status();
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(ProviderError::ResponseTooLarge);
-        }
-        let mut body = Vec::new();
-        let mut response = response;
-        while let Some(chunk) = response.chunk().await.map_err(|error| http_error(&error))? {
-            if body.len().saturating_add(chunk.len()) > limit {
+        let parsed = Url::parse(url).ok();
+        let span = spans::outbound(
+            &reqwest::Method::GET,
+            Peer::Oidc(call),
+            parsed.as_ref(),
+            None,
+        );
+        async {
+            let mut builder = self.client.get(url);
+            if let Some(token) = bearer {
+                builder = builder.bearer_auth(token);
+            }
+            let response = match builder.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    spans::finish_outbound(&span, None);
+                    return Err(http_error(&error));
+                }
+            };
+            let status = response.status();
+            spans::finish_outbound(&span, Some(status.as_u16()));
+            if response
+                .content_length()
+                .is_some_and(|length| length > limit as u64)
+            {
                 return Err(ProviderError::ResponseTooLarge);
             }
-            body.extend_from_slice(&chunk);
+            let mut body = Vec::new();
+            let mut response = response;
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                spans::finish_outbound(&span, None);
+                http_error(&error)
+            })? {
+                if body.len().saturating_add(chunk.len()) > limit {
+                    return Err(ProviderError::ResponseTooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(BoundedResponse { status, body })
         }
-        Ok(BoundedResponse { status, body })
+        .instrument(span.clone())
+        .await
     }
 }
 
@@ -891,6 +936,8 @@ mod tests {
     };
     use flakeradar_core::federated::Groups;
     use serde_json::json;
+
+    use crate::telemetry::spans::OidcCall;
 
     #[test]
     fn provider_urls_require_https_except_loopback() {
@@ -1047,6 +1094,7 @@ mod tests {
             .expect("the client builds");
         let error = client
             .get(
+                OidcCall::Discovery,
                 "http://id.example.com/.well-known/openid-configuration",
                 None,
                 1024,
@@ -1055,7 +1103,7 @@ mod tests {
             .expect_err("an insecure URL is refused");
         assert!(matches!(error, ProviderError::Metadata), "{error:?}");
         let error = client
-            .get("http://127.0.0.1:1/jwks", None, 1024)
+            .get(OidcCall::Discovery, "http://127.0.0.1:1/jwks", None, 1024)
             .await
             .expect_err("loopback HTTP is refused for an HTTPS issuer");
         assert!(matches!(error, ProviderError::Metadata), "{error:?}");
@@ -1106,7 +1154,12 @@ mod tests {
         let client = OidcClient::new(settings, &PublicUrl::parse("http://localhost:8000"))
             .expect("the client builds");
         let error = client
-            .get(&format!("http://127.0.0.1:{port}/large"), None, 10)
+            .get(
+                OidcCall::Discovery,
+                &format!("http://127.0.0.1:{port}/large"),
+                None,
+                10,
+            )
             .await
             .expect_err("a chunked body over the limit is refused");
         assert!(

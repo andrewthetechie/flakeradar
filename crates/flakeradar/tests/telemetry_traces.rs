@@ -1,0 +1,460 @@
+//! The background and outbound traces of a running task.
+
+// Rust guideline compliant 2026-07-21
+
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when a double or a tracker does not behave"
+)]
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use chrono::DateTime;
+use flakeradar::oauth::metadata::{HttpTransport, Transport as _};
+use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient};
+use flakeradar::settings::Secret;
+use flakeradar::telemetry::allow;
+use flakeradar::telemetry::spans::TARGET;
+use flakeradar::trackers::forgejo::ForgejoTracker;
+use flakeradar::trackers::github::GithubTracker;
+use flakeradar::trackers::gitlab::GitLabTracker;
+use flakeradar::trackers::http::Http;
+use flakeradar::trackers::plugin::PluginTracker;
+use flakeradar::webhooks::WebhookWorker;
+use flakeradar::worker::LeaderTask;
+use flakeradar_core::model::{EntityKind, ReportStatus, Tier};
+use flakeradar_core::notify::{TierChange, WebhookFormat};
+use flakeradar_core::tracker::TrackerKind;
+use flakeradar_core::types::Score;
+use flakeradar_db::processing::ProcessOutcome;
+use flakeradar_db::trackers::TrackerRow;
+use flakeradar_test_support::{
+    MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, TestDb, settings, until_finished, wait_until,
+};
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData, SpanExporter};
+use tracing::Metadata;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::{Layer as _, Registry};
+use url::Url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TOKEN: &str = "secret-token-marker-123";
+
+/// Keeps what the export layer hands to the wire.
+#[derive(Debug, Clone, Default)]
+struct Exported(Arc<Mutex<Vec<SpanData>>>);
+
+impl SpanExporter for Exported {
+    fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(batch);
+        std::future::ready(Ok(()))
+    }
+}
+
+/// Runs `work` under an always-on export layer and answers its allowed spans.
+async fn spans_of<T>(work: impl Future<Output = T>) -> (Vec<SpanData>, T) {
+    let exported = Exported::default();
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOn)
+        .with_simple_exporter(exported.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("test"))
+        .with_filter(filter_fn(|metadata: &Metadata<'_>| {
+            metadata.target() == TARGET
+        }));
+    let _guard = tracing::subscriber::set_default(Registry::default().with(layer));
+    let value = work.await;
+    drop(_guard);
+    let spans = exported
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let kept = spans
+        .into_iter()
+        .filter_map(allow::filter_span)
+        .collect::<Vec<_>>();
+    (kept, value)
+}
+
+fn row(kind: TrackerKind, address: &str) -> TrackerRow {
+    TrackerRow {
+        id: 1,
+        name: "Tracker".to_owned(),
+        kind,
+        address: address.trim_end_matches('/').to_owned(),
+        issue_label: "flakeradar".to_owned(),
+        declined_label: "wontfix".to_owned(),
+        default_destination: None,
+        enabled: true,
+        is_default: true,
+        last_success_at: None,
+        last_error_at: None,
+        last_error: None,
+    }
+}
+
+/// One outbound span of `spans` whose peer is `kind`.
+fn outbound<'a>(spans: &'a [SpanData], kind: &str) -> &'a SpanData {
+    spans
+        .iter()
+        .find(|span| {
+            attribute(span, "peer.kind") == Some(kind)
+                && attribute(span, "http.request.method").is_some()
+        })
+        .expect("the outbound span was exported")
+}
+
+fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
+    match &span
+        .attributes
+        .iter()
+        .find(|pair| pair.key.as_str() == key)?
+        .value
+    {
+        opentelemetry::Value::String(value) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn assert_no_traceparent(requests: &[wiremock::Request]) {
+    for request in requests {
+        assert!(
+            request.headers.get("traceparent").is_none(),
+            "FlakeRadar never sends traceparent outbound"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_tracker_kind_records_method_status_host_and_a_fixed_template() {
+    let github_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"login": "octocat", "id": 1})),
+        )
+        .mount(&github_server)
+        .await;
+    let github = GithubTracker::new(
+        row(TrackerKind::GitHub, &github_server.uri()),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("GitHub builds");
+
+    let gitlab_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"username": "root", "id": 1})),
+        )
+        .mount(&gitlab_server)
+        .await;
+    let gitlab = GitLabTracker::new(
+        row(TrackerKind::GitLab, &gitlab_server.uri()),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("GitLab builds");
+
+    let forgejo_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/issues/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&forgejo_server)
+        .await;
+    let forgejo = ForgejoTracker::new(
+        row(TrackerKind::Forgejo, &forgejo_server.uri()),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("Forgejo builds");
+
+    let plugin_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "Bridge",
+            "contract_version": "1.0",
+            "max_state_batch": 10,
+            "max_body_chars": 100,
+        })))
+        .mount(&plugin_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header(
+            "authorization",
+            "Bearer flakeradar-check-invalid-token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_raw(
+                serde_json::json!({
+                    "type": "about:blank",
+                    "title": "Unauthorized",
+                    "status": 401,
+                })
+                .to_string(),
+                "application/problem+json",
+            ),
+        )
+        .mount(&plugin_server)
+        .await;
+    let plugin = PluginTracker::new(
+        row(TrackerKind::Plugin, &plugin_server.uri()),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    );
+
+    let cases: [(&str, &str, &dyn flakeradar::trackers::Tracker, &MockServer); 4] = [
+        ("github", "/user", &github, &github_server),
+        ("gitlab", "/api/v4/user", &gitlab, &gitlab_server),
+        (
+            "forgejo",
+            "/api/v1/repos/issues/search",
+            &forgejo,
+            &forgejo_server,
+        ),
+        ("plugin", "/v1/describe", &plugin, &plugin_server),
+    ];
+    for (kind, template, tracker, server) in cases {
+        let (spans, answer) = spans_of(tracker.check_connection()).await;
+        answer.expect("the connection check answers");
+        let span = outbound(&spans, kind);
+        assert_eq!(attribute(span, "http.request.method"), Some("GET"));
+        assert_eq!(attribute(span, "http.response.status_code"), Some("200"));
+        assert_eq!(attribute(span, "server.address"), Some("127.0.0.1"));
+        assert_eq!(attribute(span, "url.template"), Some(template));
+        let text = format!("{spans:?}");
+        assert!(
+            !text.contains(TOKEN),
+            "the credential left the process: {text}"
+        );
+        assert!(
+            !text.contains("acme"),
+            "no Repo or path value is in the span: {text}"
+        );
+        let requests = server.received_requests().await.expect("a record");
+        assert_no_traceparent(&requests);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oidc_calls_record_their_peer_kind_and_host_but_no_path() {
+    let provider = MockProvider::start().await;
+    provider.update(|config| {
+        config.username_in_id_token = false;
+    });
+    let pairs = [
+        ("FLAKERADAR_PUBLIC_URL", "http://localhost:8000"),
+        ("FLAKERADAR_OIDC_ISSUER", provider.issuer()),
+        ("FLAKERADAR_OIDC_CLIENT_ID", MOCK_CLIENT_ID),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", MOCK_CLIENT_SECRET),
+    ];
+    let settings = settings(&pairs);
+    let client = OidcClient::new(
+        settings.oidc.clone().expect("the provider is configured"),
+        &settings.public_url,
+    )
+    .expect("the provider client builds");
+    let now = DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");
+    let (spans, identity) = spans_of(async {
+        let start = client.start().await.expect("the login starts");
+        let code = provider.authorize(&start.authorize_url);
+        client
+            .finish(
+                CallbackInput {
+                    code: &code,
+                    issuer: None,
+                },
+                ExpectedLogin {
+                    nonce: &start.nonce,
+                    pkce_verifier: &start.pkce_verifier,
+                },
+                now,
+            )
+            .await
+            .expect("the login finishes")
+    })
+    .await;
+    assert_eq!(identity.subject, "subject-1");
+    let host = Url::parse(provider.base())
+        .expect("the provider URL")
+        .host_str()
+        .map(str::to_owned);
+    for (kind, method) in [
+        ("oidc.discovery", "GET"),
+        ("oidc.jwks", "GET"),
+        ("oidc.token", "POST"),
+        ("oidc.userinfo", "GET"),
+    ] {
+        let span = outbound(&spans, kind);
+        assert_eq!(
+            attribute(span, "http.request.method"),
+            Some(method),
+            "{kind}"
+        );
+        assert_eq!(attribute(span, "server.address"), host.as_deref(), "{kind}");
+        assert_eq!(attribute(span, "url.template"), None, "{kind}");
+        assert!(
+            !span
+                .attributes
+                .iter()
+                .any(|pair| pair.key.as_str() == "url.path"),
+            "{kind} carries no path"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_metadata_fetch_records_no_destination_and_no_path() {
+    let stub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&stub)
+        .await;
+    let address = *stub.address();
+    let url = Url::parse(&format!(
+        "http://pinned.invalid:{}/client/document.json?secret=1",
+        address.port()
+    ))
+    .expect("a URL");
+    let (spans, answer) = spans_of(async { HttpTransport.get(&url, address).await }).await;
+    assert_eq!(answer.expect("the document answers").status, 200);
+    let span = outbound(&spans, "oauth.metadata");
+    assert_eq!(attribute(span, "http.request.method"), Some("GET"));
+    assert_eq!(attribute(span, "http.response.status_code"), Some("200"));
+    assert_eq!(attribute(span, "server.address"), None);
+    assert_eq!(attribute(span, "url.template"), None);
+    let requests = stub.received_requests().await.expect("a record");
+    assert_no_traceparent(&requests);
+}
+
+fn change() -> TierChange {
+    TierChange {
+        kind: EntityKind::Test,
+        id: 1,
+        repo: "acme/app".to_owned(),
+        project: Some("backend".to_owned()),
+        name: "test_total".to_owned(),
+        flakiness_score: Score::new(0.42).expect("a score"),
+        tier: Tier::Flaky,
+        proven_flake_count: 2,
+        classname: None,
+        pipeline: None,
+        failure_category: None,
+        broken: false,
+    }
+}
+
+fn outcome(trace: Option<&str>) -> ProcessOutcome {
+    ProcessOutcome {
+        report_id: 1,
+        status: ReportStatus::Processed,
+        run_id: Some(1),
+        counts: None,
+        touched_test_ids: Vec::new(),
+        error: None,
+        touched_job_ids: Vec::new(),
+        tier_changes: vec![change()],
+        retry_count: 0,
+        trace: trace.map(str::to_owned),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_webhook_delivery_links_to_the_processing_trace() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let worker = Arc::new(
+        WebhookWorker::new(
+            vec![format!("{}/hook/secret-path", server.uri())],
+            WebhookFormat::Json,
+            "",
+        )
+        .expect("the client builds"),
+    );
+    let link = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let (spans, ()) = spans_of(async {
+        LeaderTask::start(worker.as_ref()).await;
+        LeaderTask::enqueue(worker.as_ref(), &outcome(Some(link))).expect("enqueue");
+        until_finished(worker.queue(), 1).await;
+        LeaderTask::stop(worker.as_ref()).await.expect("stops");
+    })
+    .await;
+    let background = spans
+        .iter()
+        .find(|span| span.name == "webhook")
+        .expect("the delivery span was exported");
+    assert_eq!(
+        background.links.links[0]
+            .span_context
+            .trace_id()
+            .to_string(),
+        "0af7651916cd43dd8448eb211c80319c"
+    );
+    let outbound = outbound(&spans, "webhook");
+    assert_eq!(attribute(outbound, "server.address"), Some("127.0.0.1"));
+    assert_eq!(attribute(outbound, "url.template"), None);
+    assert_eq!(
+        outbound.span_context.trace_id(),
+        background.span_context.trace_id()
+    );
+    let text = format!("{spans:?}");
+    assert!(!text.contains("secret-path"), "the hook path left: {text}");
+    let requests = server.received_requests().await.expect("a record");
+    assert_no_traceparent(&requests);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_prune_run_opens_one_background_trace() {
+    use flakeradar::worker::{LockSession, ReportProcessor, ReportWorker, WorkerSettings};
+    use flakeradar_db::processing::ProcessingSettings;
+    use flakeradar_test_support::{CountingLock, CountingPruner, ScriptedProcessor};
+
+    let db = TestDb::new().await.expect("a test database");
+    let pruner = Arc::new(CountingPruner::new(false));
+    let processor: Arc<dyn ReportProcessor> = Arc::new(ScriptedProcessor::empty());
+    let lock: Arc<dyn LockSession> = Arc::new(CountingLock::new(&db));
+    let worker = Arc::new(
+        ReportWorker::new(
+            db.connection().clone(),
+            lock,
+            ProcessingSettings::default(),
+            WorkerSettings {
+                poll: Duration::from_millis(1),
+                standby: Duration::from_millis(1),
+                prune_interval: Duration::from_secs(3600),
+                max_backoff: Duration::from_secs(30),
+            },
+        )
+        .with_processor(processor)
+        .with_pruner(Arc::clone(&pruner) as Arc<dyn flakeradar::worker::Pruner>),
+    );
+    let (spans, ()) = spans_of(async {
+        Arc::clone(&worker).start().await;
+        wait_until("the first prune ran", || async { pruner.runs() >= 1 }).await;
+        worker.stop().await;
+    })
+    .await;
+    let prunes: Vec<_> = spans.iter().filter(|span| span.name == "prune").collect();
+    assert_eq!(prunes.len(), 1, "one prune is one trace");
+    assert_eq!(attribute(prunes[0], "task"), Some("prune"));
+}
