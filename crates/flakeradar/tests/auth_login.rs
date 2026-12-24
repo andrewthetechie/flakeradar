@@ -2157,12 +2157,6 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
         .post("/api/account/password", Some(&cookie), change)
         .await;
     assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
-    let direct =
-        db_auth::verify_login(site.db.connection(), "ada", PASSWORD, site.clock.now()).await;
-    assert!(
-        matches!(direct, Err(db_auth::AuthError::Hashing(_))),
-        "{direct:?}"
-    );
     assert_eq!(site.count("sessions").await, sessions);
     assert_eq!(site.count("audit_events").await, audited);
     // The client is told nothing; the operator is told the cause.
@@ -2184,9 +2178,8 @@ async fn a_password_check_that_runs_out_of_memory_is_a_500_and_counts_against_no
 
     // A hash that is unusable for itself stays a plain refusal.
     run("UPDATE users SET password_hash = replace(password_hash, 'v=19', 'v=18')").await;
-    let direct =
-        db_auth::verify_login(site.db.connection(), "ada", PASSWORD, site.clock.now()).await;
-    assert!(matches!(direct, Ok(None)), "{direct:?}");
+    let reply = site.login("ada", PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

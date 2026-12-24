@@ -462,46 +462,22 @@ async fn database_auth_resolves_and_expires_sessions_and_tokens() {
 }
 
 #[tokio::test]
-async fn database_auth_verifies_login_and_changes_passwords() {
+async fn database_auth_changes_passwords_and_refuses_disabled_sessions() {
     let db = TestDb::new().await.expect("a test database");
     let user = seed_alice(&db).await;
-    // Login verification and password change helpers.
-    assert!(
-        db_auth::verify_login(db.connection(), "nobody", PASSWORD, instant())
-            .await
-            .expect("query")
-            .is_none()
-    );
-    assert!(
-        db_auth::verify_login(db.connection(), "alice", "wrong-password-1!", instant())
-            .await
-            .expect("query")
-            .is_none()
-    );
-    assert!(
-        db_auth::verify_login(db.connection(), "alice", PASSWORD, instant())
-            .await
-            .expect("query")
-            .is_some()
-    );
+    // A password change replaces the stored hash the login check reads.
     db_auth::mark_password_changed(db.connection(), user.id, "another-pass-2!")
         .await
         .expect("change");
-    assert!(
-        db_auth::verify_login(db.connection(), "alice", "another-pass-2!", instant())
-            .await
-            .expect("query")
-            .is_some()
-    );
+    let credentials = flakeradar_db::login::by_username_key(db.connection(), "alice")
+        .await
+        .expect("query")
+        .expect("the User");
+    let hash = credentials.password_hash.expect("a local User hash");
+    assert!(db_auth::verify_password("another-pass-2!", &hash).expect("readable"));
     db_auth::disable_user(db.connection(), user.id, &Caller::cli(), None, instant())
         .await
         .expect("disable");
-    assert!(
-        db_auth::verify_login(db.connection(), "alice", "another-pass-2!", instant())
-            .await
-            .expect("query")
-            .is_none()
-    );
     assert!(matches!(
         db_auth::create_session(db.connection(), user.id, instant(), None, None).await,
         Err(AuthError::Invalid(_))

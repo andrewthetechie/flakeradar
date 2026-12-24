@@ -14,7 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use flakeradar_core::auth::{
     AccessLevel, ApiTokenCreatedOut, ApiTokenOut, ApiTokenSecretOut, AuditOutcome, Caller,
-    PASSWORD_MAX_BYTES, PasswordError, Scope, TokenStatus, UserOut, validate_password,
+    PasswordError, Scope, TokenStatus, UserOut, validate_password,
 };
 use flakeradar_core::federated::{Groups, LoginMethod};
 use rand::Rng as _;
@@ -259,13 +259,6 @@ async fn hash_password_off_thread(password: String) -> Result<String, AuthError>
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|error| AuthError::Hashing(format!("hashing did not finish: {error}")))?
-}
-
-/// Verifies a password on a blocking thread so Argon2 never stalls the runtime.
-async fn verify_password_off_thread(password: String, encoded: String) -> Result<bool, AuthError> {
-    tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
-        .await
-        .map_err(|error| AuthError::Hashing(format!("verification did not finish: {error}")))?
 }
 
 /// The lowercase hexadecimal SHA-256 digest of `secret`.
@@ -1342,51 +1335,6 @@ pub async fn mark_password_changed(
     ))
     .await?;
     Ok(())
-}
-
-/// Verifies a username and password for a login attempt.
-///
-/// The answer is the User when both match and the User is not disabled.
-///
-/// # Errors
-///
-/// Returns [`AuthError::Database`] when a query fails, and
-/// [`AuthError::Hashing`] when the password work could not run.
-pub async fn verify_login(
-    db: &impl ConnectionTrait,
-    username: &str,
-    password: &str,
-    now: DateTimeWithTimeZone,
-) -> Result<Option<UserOut>, AuthError> {
-    let key = username_key(username);
-    let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE username_key = $1");
-    let Some(row) = one(db, sql, vec![Value::from(key)]).await? else {
-        // Hash a dummy value at the same cost so an unknown username takes about
-        // as long as a wrong password.
-        let mut end = password.len().min(PASSWORD_MAX_BYTES);
-        while !password.is_char_boundary(end) {
-            end -= 1;
-        }
-        let bounded = password.get(..end).unwrap_or_default().to_owned();
-        let _ = hash_password_off_thread(bounded).await?;
-        return Ok(None);
-    };
-    let disabled = optional_timestamp(&row, "disabled_at")?.is_some();
-    let hash: Option<String> = get(&row, "password_hash")?;
-    let matches = match hash {
-        Some(hash) => match verify_password_off_thread(password.to_owned(), hash).await {
-            // An unusable stored hash opens nothing.
-            Err(AuthError::Invalid(_)) => false,
-            checked => checked?,
-        },
-        None => false,
-    };
-    if !matches || disabled {
-        return Ok(None);
-    }
-    let user_id: i64 = get(&row, "id")?;
-    let repos = owner_repos(db, "user_repos", "user_id", user_id).await?;
-    Ok(Some(user_out(&row, repos, now)?))
 }
 
 /// The Scope of a User response.
