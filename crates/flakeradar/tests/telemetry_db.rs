@@ -14,6 +14,7 @@ use flakeradar::telemetry::export::Telemetry;
 use flakeradar::telemetry::layers::{stdout_filter, trace_filter};
 use flakeradar::telemetry::spans;
 use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
+use flakeradar_core::dto::{PipelineReportIn, pipeline_body};
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::processing::{ProcessOutcome, ProcessingSettings};
 use flakeradar_test_support::{
@@ -326,6 +327,136 @@ async fn report_names_are_read_only_when_the_processing_span_is_enabled() {
     test.into_telemetry()
         .shutdown(Duration::from_millis(100))
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_pipeline_report_names_its_repo_without_a_project_on_the_processing_span() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let payload: PipelineReportIn = serde_json::from_value(serde_json::json!({
+        "repo": "acme/app",
+        "provider": "github",
+        "pipeline": ".github/workflows/ci.yml",
+        "commit_sha": "sha1",
+        "branch": "main",
+        "default_branch": "main",
+        "ci_run_id": "1",
+        "ci_run_attempt": 1,
+        "jobs": [{"ci_job_id": "1", "name": "test", "status": "passed"}]
+    }))
+    .expect("the pipeline report fixture deserializes");
+    make_report(&project, project.repo_id)
+        .kind("pipeline")
+        .body(&pipeline_body(&payload))
+        .create(&db)
+        .await;
+
+    let (spans, outcome) = exported_spans_with::<ProcessOutcome>(async {
+        DatabaseProcessor
+            .process_next(db.connection().clone(), ProcessingSettings::default())
+            .await
+            .expect("the claim answers")
+            .expect("one Report is pending")
+    })
+    .await;
+    assert_eq!(outcome.status, ReportStatus::Processed);
+    assert_eq!(outcome.repo.as_deref(), Some("acme/app"));
+    assert_eq!(outcome.project, None);
+    let report = spans
+        .iter()
+        .find(|span| span.name == spans::REPORT)
+        .expect("the processing span was exported");
+    assert_eq!(
+        report.attributes.get("repo").map(String::as_str),
+        Some("acme/app")
+    );
+    assert!(!report.attributes.contains_key("project"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_repo_that_vanished_before_the_scope_read_keeps_the_report_processing() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let report = make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t", "passed")]))
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "ALTER TABLE repos RENAME TO repos_real; \
+             CREATE VIEW repos AS SELECT * FROM repos_real WHERE id <> {};",
+            report.repo_id
+        ))
+        .await
+        .expect("the probe view hides the repo");
+
+    let (spans, outcome) = exported_spans_with::<ProcessOutcome>(async {
+        DatabaseProcessor
+            .process_next(db.connection().clone(), ProcessingSettings::default())
+            .await
+            .expect("the claim answers")
+            .expect("one Report is pending")
+    })
+    .await;
+    assert_eq!(outcome.status, ReportStatus::Processed);
+    assert_eq!(outcome.repo, None);
+    assert_eq!(outcome.project, None);
+    let report = spans
+        .iter()
+        .find(|span| span.name == spans::REPORT)
+        .expect("the processing span was exported");
+    assert!(!report.attributes.contains_key("repo"));
+    assert!(!report.attributes.contains_key("project"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_scope_read_records_an_error_on_the_processing_span() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t", "passed")]))
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_scope_read() RETURNS boolean LANGUAGE plpgsql AS \
+               $$ BEGIN RAISE EXCEPTION 'the scope read is refused'; END $$; \
+             ALTER TABLE repos RENAME TO repos_real; \
+             CREATE VIEW repos AS SELECT * FROM repos_real WHERE refuse_scope_read();",
+        )
+        .await
+        .expect("the failing view is installed");
+
+    let (spans, answer) = exported_spans_with::<Result<Option<ProcessOutcome>, _>>(async {
+        DatabaseProcessor
+            .process_next(db.connection().clone(), ProcessingSettings::default())
+            .await
+    })
+    .await;
+    assert!(
+        matches!(answer, Err(flakeradar_db::DbError::Database(_))),
+        "the scope read fails: {answer:?}"
+    );
+    let report = spans
+        .iter()
+        .find(|span| span.name == spans::REPORT)
+        .expect("the processing span was exported");
+    assert_eq!(
+        report.attributes.get("report.outcome").map(String::as_str),
+        Some("error")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

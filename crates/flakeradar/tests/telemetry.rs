@@ -1461,3 +1461,28 @@ async fn a_server_logs_the_settings_that_do_less_than_they_say() {
     assert!(stdout.contains("OTEL_PROPAGATORS"), "{stdout}");
     assert!(stdout.contains("needs trace export"), "{stdout}");
 }
+
+#[tokio::test]
+async fn a_logs_only_export_sends_logs_and_no_spans_or_metrics() {
+    let collector = Collector::start();
+    let test = telemetry(
+        &collector,
+        &[
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("OTEL_METRICS_EXPORTER", "none"),
+        ],
+    );
+    assert!(test.telemetry().meter().is_none());
+    tracing::warn!(
+        name: "http.route.failed",
+        target: "flakeradar::test",
+        "only the log record leaves"
+    );
+    flushed(&test);
+    assert!(collector.spans().is_empty());
+    assert!(collector.metrics().is_empty());
+    let logs = collector.logs();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].event_name, "http.route.failed");
+    assert_eq!(logs[0].body, "only the log record leaves");
+}

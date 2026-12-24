@@ -1007,6 +1007,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one stub server covers the redirect and request-refusal cases"
+    )]
     async fn redirect_edge_cases_and_bad_headers_are_reported() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1017,6 +1021,13 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/badloc"))
             .respond_with(ResponseTemplate::new(302).insert_header("location", "http://[::1"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bad-target"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", "ftp://example.com/next"),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1047,6 +1058,20 @@ mod tests {
             .await
             .expect_err("an invalid Location is refused");
         assert!(matches!(bad, super::HttpError::Address(_)), "{bad}");
+        let refused_target = http
+            .send(
+                Method::GET,
+                &format!("{}/bad-target", server.uri()),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("a redirect to a non-http target is refused");
+        assert!(
+            matches!(refused_target, super::HttpError::Address(_)),
+            "{refused_target}"
+        );
         let looped = http
             .send(
                 Method::GET,
@@ -1089,6 +1114,41 @@ mod tests {
             matches!(bad_value, super::HttpError::Address(_)),
             "{bad_value}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracker_request_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("the address");
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("a connection");
+            std::future::pending::<()>().await;
+        });
+        let http = Http::with_client_build(|| Ok(reqwest::Client::builder().build()?))
+            .expect("the client builds");
+        let began = tokio::time::Instant::now();
+        let error = http
+            .send(
+                Method::GET,
+                &format!("http://{address}/slow"),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .expect_err("the deadline is enforced");
+        assert!(
+            matches!(&error, super::HttpError::Transport(message) if message == "the request timed out"),
+            "{error:?}"
+        );
+        assert_eq!(
+            began.elapsed(),
+            std::time::Duration::from_secs(super::TIMEOUT_SECONDS)
+        );
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

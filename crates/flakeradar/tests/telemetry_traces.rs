@@ -455,7 +455,15 @@ async fn a_truncated_metadata_body_records_a_transport_failure() {
         address.port()
     ))
     .expect("a URL");
-    let (spans, answer) = spans_of(async { HttpTransport.get(&url, address).await }).await;
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("RUST_LOG", "debug")]);
+    let answer = HttpTransport.get(&url, address).await;
+    flushed(&test);
+    let spans = collector.spans();
+    let logs = collector.logs();
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
     server.await.expect("the server ends");
     assert!(
         matches!(answer, Err(MetadataError::Unreachable)),
@@ -463,6 +471,14 @@ async fn a_truncated_metadata_body_records_a_transport_failure() {
     );
     let span = outbound(&spans, "oauth.metadata");
     assert_eq!(attribute(span, "error.type"), Some("transport"));
+    let log = logs
+        .iter()
+        .find(|log| log.event_name == "oauth.metadata.transport_failed")
+        .expect("the transport failure is exported as a log event");
+    assert_eq!(log.severity, "DEBUG");
+    assert_eq!(log.body, "fetching a client metadata document failed");
+    assert!(log.attributes.is_empty(), "{:?}", log.attributes);
+    assert!(!format!("{log:?}").contains("pinned.invalid"));
 }
 
 #[tokio::test(flavor = "current_thread")]

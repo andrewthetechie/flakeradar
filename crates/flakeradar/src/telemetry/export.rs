@@ -731,10 +731,12 @@ mod tests {
     use opentelemetry_http::HttpClient as _;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use opentelemetry_sdk::trace::SpanData;
-    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample as _};
+    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample as _, SpanExporter as _};
     use tracing_subscriber::EnvFilter;
 
-    use super::{ExportError, OwnDecision, SHUTDOWN_LIMIT, Telemetry, sender};
+    use super::{
+        ExportError, Listed, OwnDecision, SHUTDOWN_LIMIT, Telemetry, sender, span_exporter,
+    };
     use crate::settings::Secret;
     use crate::settings::telemetry::{
         BatchSettings, ExportSettings, SamplerSetting, SignalSettings, TelemetrySettings,
@@ -762,13 +764,14 @@ mod tests {
 
     /// What one line at each of two levels writes through `telemetry`.
     fn stdout_of(telemetry: &Telemetry) -> String {
-        let sink = Sink::default();
+        let mut sink = Sink::default();
         let writer = sink.clone();
         let dispatch = telemetry.dispatch(EnvFilter::new("info"), move || writer.clone());
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::info!(name: "test.shown", "shown line");
             tracing::debug!(name: "test.hidden", "hidden line");
         });
+        std::io::Write::flush(&mut sink).expect("the test sink flushes");
         let bytes = sink.0.lock().expect("the sink").clone();
         String::from_utf8(bytes).expect("UTF-8")
     }
@@ -893,6 +896,21 @@ mod tests {
         assert!(!names.contains(&"x-from-the-environment"), "{names:?}");
     }
 
+    #[test]
+    fn a_panicked_processor_thread_becomes_an_internal_failure() {
+        let panicked = std::thread::spawn(|| -> opentelemetry_sdk::error::OTelSdkResult {
+            panic!("the test span processor panicked");
+        })
+        .join();
+        let error = super::joined(panicked).expect_err("the panic is an SDK failure");
+        match error {
+            opentelemetry_sdk::error::OTelSdkError::InternalFailure(reason) => {
+                assert_eq!(reason, "a span processor panicked");
+            }
+            other => panic!("unexpected SDK error: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn telemetry_with_nothing_built_only_writes_stdout_by_the_filter() {
         for settings in [TelemetrySettings::default(), export_settings()] {
@@ -949,6 +967,41 @@ mod tests {
         assert_eq!(
             *calls.0.lock().expect("the calls"),
             ["send", "flush", "shutdown"]
+        );
+    }
+
+    #[test]
+    fn an_empty_span_batch_is_not_sent_to_the_collector() {
+        let collector = flakeradar_test_support::Collector::start();
+        let mut settings = export_settings();
+        let export = settings.export.as_mut().expect("export settings");
+        let endpoint = format!("{}/v1/traces", collector.url());
+        export.traces = Some(SignalSettings {
+            endpoint: endpoint.parse().expect("a URL"),
+            headers: Vec::new(),
+            timeout: Duration::from_secs(10),
+            gzip: false,
+            ca_pem: None,
+        });
+        export.retry = false;
+        let signal = export.traces.as_ref().expect("traces");
+        let listed = Listed {
+            exporter: span_exporter(export, signal).expect("the exporter builds"),
+            queue: Arc::new(super::SpanQueue::new(
+                8,
+                super::metrics::DroppedQueue::Spans,
+            )),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime
+            .block_on(listed.export(Vec::new()))
+            .expect("an empty batch succeeds");
+        assert!(
+            collector.requests().is_empty(),
+            "an empty batch makes no request"
         );
     }
 }

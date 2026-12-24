@@ -243,6 +243,7 @@ mod tests {
         let records = check(batch, &known);
         assert!(records.is_empty(), "{records:?}");
         let (spans, errors) = translate(records, SystemTime::now(), &SamplerSetting::AlwaysOn);
-        assert!(spans.is_empty() && errors.is_empty());
+        assert!(spans.is_empty(), "{spans:?}");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }
