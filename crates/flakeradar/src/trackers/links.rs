@@ -312,6 +312,14 @@ async fn link_plugin_with_client(
     if key.is_none() && url.is_none() {
         return Err(refused("a key or a url is required"));
     }
+    if let Some(raw) = url {
+        let parsed = url::Url::parse(raw).ok().filter(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+        });
+        if parsed.is_none() || raw.chars().any(char::is_control) {
+            return Err(refused("url must be an absolute http:// or https:// URL"));
+        }
+    }
     let destination = context.destination.clone();
     let found = match client.find_issue(&destination, key.as_deref(), url).await {
         Ok(found) => found,

@@ -117,6 +117,10 @@ system-specific details, see
 1. Open `/admin/trackers` and click `Create Tracker`.
 2. Set `Kind` to `plugin`, then set `Name` and `Address`. The address is the
    final HTTP or HTTPS base URL, with no query, fragment, username or password.
+   An `http://` address sends the Bearer token and the issue text without
+   encryption. Use `https://` unless the plugin runs on a network you trust.
+   FlakeRadar accepts a private or loopback host because only an admin sets the
+   address.
 3. Set the issue label. A plugin does not use the declined label because it
    reports `declined` itself.
 4. Set an optional `Default Destination`. Assign Repos to this Tracker on

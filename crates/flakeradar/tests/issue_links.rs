@@ -1883,6 +1883,99 @@ async fn a_plugin_link_uses_find_by_key_or_url_without_another_project_call() {
 }
 
 #[tokio::test]
+async fn a_plugin_link_by_number_sends_the_number_as_its_key() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/find"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "100",
+            "key": "QA-12",
+            "url": "https://jira.example/browse/QA-12",
+            "state": "open",
+            "close_reason": "none"
+        })))
+        .mount(&server)
+        .await;
+    credential_plugin_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"number": 12}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["issue"]["key"], json!("QA-12"));
+    let requests = server.received_requests().await.expect("record");
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).expect("JSON");
+    assert_eq!(body, json!({"destination": "QA", "key": "12"}));
+}
+
+#[tokio::test]
+async fn a_plugin_link_refuses_a_blank_url_and_an_out_of_range_number() {
+    use flakeradar::trackers::links::{LinkInput, LinkServiceError};
+    use flakeradar_db::issue_links::IssueLinkError;
+    use flakeradar_db::issue_links::LinkError;
+    use wiremock::MockServer;
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    credential_plugin_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    let blank = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"url": "   "}),
+    )
+    .await;
+    assert_eq!(
+        blank.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        blank.text()
+    );
+    assert_eq!(blank.json()["detail"], json!("a key or a url is required"));
+
+    let settings = settings(&[(
+        "FLAKERADAR_ENCRYPTION_KEY",
+        flakeradar_test_support::TEST_KEY,
+    )]);
+    let reads = settings.reads(system_clock());
+    let refused = flakeradar::trackers::links::link_issue(
+        db.connection(),
+        &settings,
+        &flakeradar::trackers::http::Http::new().expect("http"),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        EntityKind::Test,
+        i64::from(test.id),
+        LinkInput {
+            number: Some(0),
+            key: None,
+            url: None,
+        },
+        false,
+        &reads,
+    )
+    .await;
+    let LinkServiceError::Link(LinkError::Refused(IssueLinkError::NotLinkable(detail))) =
+        refused.expect_err("a zero number is refused")
+    else {
+        panic!("the service refuses");
+    };
+    assert_eq!(detail, "number must be between 1 and 2147483647");
+    assert!(server.received_requests().await.expect("record").is_empty());
+}
+
+#[tokio::test]
 async fn a_plugin_link_without_a_credential_is_refused_without_a_request() {
     let db = TestDb::new().await.expect("a test database");
     let test = one_test(&db).await;
@@ -1914,6 +2007,54 @@ async fn a_plugin_link_without_a_credential_is_refused_without_a_request() {
     );
     assert!(server.received_requests().await.expect("record").is_empty());
 }
+
+#[tokio::test]
+async fn a_plugin_link_refuses_a_url_that_is_not_absolute_http() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/find"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    credential_plugin_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    for (index, bad) in [
+        "example.com/QA-1",
+        "javascript:alert(1)",
+        "ftp://jira.example/browse/QA-12",
+        "https://jira.example/browse/QA-12\u{1}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = put(
+            &app,
+            &format!("/api/tests/{}/issue?replace=true", test.id),
+            &json!({"url": bad}),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            reply.text()
+        );
+        assert!(
+            reply
+                .text()
+                .contains("url must be an absolute http:// or https:// URL"),
+            "case {index}: {}",
+            reply.text()
+        );
+    }
+    assert!(server.received_requests().await.expect("record").is_empty());
+}
+
 #[tokio::test]
 async fn a_gitlab_link_builds_gitlab_urls_and_accepts_work_items_links() {
     let db = TestDb::new().await.expect("a test database");

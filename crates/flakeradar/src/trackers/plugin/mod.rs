@@ -68,16 +68,22 @@ impl PluginTracker {
             .await
     }
 
+    /// Reads the description for one keyed write; a failure never looks like
+    /// a refusal of the keyed request, so the key stays.
+    async fn describe_for_write(&self) -> Result<&PluginDescription, TrackerError> {
+        self.describe().await.map_err(|error| TrackerError {
+            status: None,
+            ..error
+        })
+    }
+
     /// Creates one issue with the plugin's title and body limits and `key`.
     async fn send_create(
         &self,
         req: CreateIssue<'_>,
         key: &IdempotencyKey,
     ) -> Result<CreatedIssue, TrackerError> {
-        let description = self.describe().await.map_err(|error| TrackerError {
-            status: None,
-            ..error
-        })?;
+        let description = self.describe_for_write().await?;
         let title: String = req.title.chars().take(CONTRACT_MAX_TITLE_CHARS).collect();
         let body = fit_body(req.body, description.max_body_chars);
         let issue = self
@@ -98,7 +104,7 @@ impl PluginTracker {
         body: &str,
         key: &IdempotencyKey,
     ) -> Result<(), TrackerError> {
-        let description = self.describe().await?;
+        let description = self.describe_for_write().await?;
         let body = fit_body(body, description.max_body_chars);
         self.api
             .comment(&issue.destination, &issue.issue_id, &body, key)

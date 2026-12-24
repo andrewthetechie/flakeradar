@@ -269,3 +269,107 @@ fn the_binarys_error_path_never_names_the_password() {
         "the output names the URL with the password removed: {printed}"
     );
 }
+
+#[test]
+fn tracker_check_reads_the_plugin_token_from_stdin_and_refuses_bad_values() {
+    use std::io::Write as _;
+
+    let directory =
+        std::env::temp_dir().join(format!("flakeradar-cli-token-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a scratch directory for the run");
+    let profile = std::env::var("LLVM_PROFILE_FILE").ok();
+    let run = |input: &str| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_flakeradar"));
+        command
+            .args([
+                "tracker",
+                "check",
+                "http://127.0.0.1:1",
+                "--destination",
+                "QA",
+            ])
+            .current_dir(&directory)
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(profile) = &profile {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let mut child = command.spawn().expect("the binary runs");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("the token is written");
+        child.wait_with_output().expect("the binary exits")
+    };
+    for (input, expected) in [
+        ("\n", "the plugin token is empty"),
+        (
+            &format!("{}\n", "x".repeat(4097)),
+            "the plugin token is too long",
+        ),
+        (
+            "bad\u{7}token\n",
+            "the plugin token contains a control character",
+        ),
+    ] {
+        let output = run(input);
+        assert_eq!(output.status.code(), Some(2), "{input:?}");
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(printed.contains(expected), "{printed}");
+    }
+    let output = run("valid-token\n");
+    assert_eq!(output.status.code(), Some(1));
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(printed.contains("FAILED:"), "{printed}");
+    assert!(!printed.contains("valid-token"), "{printed}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn tracker_check_reads_the_plugin_token_from_a_terminal_prompt() {
+    use std::io::Write as _;
+
+    let directory = std::env::temp_dir().join(format!("flakeradar-cli-pty-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a scratch directory for the run");
+    let profile = std::env::var("LLVM_PROFILE_FILE").ok();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let command = format!(
+        "{} tracker check http://127.0.0.1:1 --destination QA",
+        env!("CARGO_BIN_EXE_flakeradar")
+    );
+    let mut cmd = std::process::Command::new("script");
+    cmd.args(["-qec", &command, "/dev/null"])
+        .current_dir(&directory)
+        .env_clear()
+        .env("PATH", &path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(profile) = &profile {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd.spawn().expect("script runs");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"pty-token\n")
+        .expect("the token is written");
+    let output = child.wait_with_output().expect("script exits");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("FAILED:"), "{printed}");
+    let _ = std::fs::remove_dir_all(&directory);
+}

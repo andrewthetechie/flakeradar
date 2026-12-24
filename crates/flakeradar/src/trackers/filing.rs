@@ -1180,10 +1180,10 @@ mod tests {
         TrackerLimits,
     };
 
-    /// A Tracker whose `201` carries a verdict other than `Other`.
-    struct CreatedRateLimited;
+    /// A Tracker whose create fails with a chosen verdict.
+    struct CreatedRefusal(Verdict);
 
-    impl Tracker for CreatedRateLimited {
+    impl Tracker for CreatedRefusal {
         fn name(&self) -> &'static str {
             "stub"
         }
@@ -1208,9 +1208,10 @@ mod tests {
             &'a self,
             _req: CreateIssue<'a>,
         ) -> crate::BoxFuture<'a, Result<CreatedIssue, TrackerError>> {
-            Box::pin(async {
+            let verdict = self.0;
+            Box::pin(async move {
                 Err(TrackerError {
-                    verdict: Verdict::RateLimited,
+                    verdict,
                     retry_after: Some(std::time::Duration::from_secs(60)),
                     detail: "a rate-limited answer with status 201".to_owned(),
                     remaining: Some("0".to_owned()),
@@ -1284,7 +1285,7 @@ mod tests {
         let filed = file_one(
             db.connection(),
             &request,
-            &CreatedRateLimited,
+            &CreatedRefusal(Verdict::RateLimited),
             "flakeradar",
             &clock,
             &mut health,
@@ -1293,6 +1294,37 @@ mod tests {
         assert!(
             matches!(filed, Filed::Stop(BatchStop::RateLimited)),
             "a 201 with a rate-limit verdict stops the batch"
+        );
+        assert_eq!(
+            health.error.as_deref(),
+            Some("a rate-limited answer with status 201")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_error_with_an_accepted_verdict_costs_only_its_row() {
+        let db = TestDb::new().await.expect("a test database");
+        let request = FileRequest::new(
+            EntityKind::Test,
+            1,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        let clock = system_clock();
+        let mut health = Health::default();
+        let filed = file_one(
+            db.connection(),
+            &request,
+            &CreatedRefusal(Verdict::Accepted),
+            "flakeradar",
+            &clock,
+            &mut health,
+        )
+        .await;
+        assert!(
+            matches!(filed, Filed::Next),
+            "an error the policy would use still costs only its row"
         );
         assert_eq!(
             health.error.as_deref(),
