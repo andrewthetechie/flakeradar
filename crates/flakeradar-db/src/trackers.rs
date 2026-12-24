@@ -358,6 +358,7 @@ fn tracker_row_from(
 ///
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for a kind the four variants do not cover.
+#[tracing::instrument(target = "flakeradar_otel", name = "list trackers", skip_all, fields(db.operation.name = "list trackers"))]
 pub async fn list_trackers(db: &impl ConnectionTrait) -> Result<Vec<TrackerRow>, DbError> {
     let sql = "SELECT id AS tracker_id, name AS tracker_name, kind AS tracker_kind, \
         address AS tracker_address, issue_label AS tracker_issue_label, \
@@ -379,6 +380,7 @@ pub async fn list_trackers(db: &impl ConnectionTrait) -> Result<Vec<TrackerRow>,
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "tracker row", skip_all, fields(db.operation.name = "tracker row"))]
 pub async fn tracker_row(
     db: &impl ConnectionTrait,
     id: i32,
@@ -405,6 +407,7 @@ pub async fn tracker_row(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "tracker row for update", skip_all, fields(db.operation.name = "tracker row for update"))]
 pub async fn tracker_row_for_update(
     db: &impl ConnectionTrait,
     id: i32,
@@ -432,6 +435,7 @@ pub async fn tracker_row_for_update(
 ///
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+#[tracing::instrument(target = "flakeradar_otel", name = "list trackers with counts", skip_all, fields(db.operation.name = "list trackers with counts"))]
 pub async fn list_trackers_with_counts(
     db: &impl ConnectionTrait,
 ) -> Result<Vec<(TrackerRow, TrackerCounts)>, DbError> {
@@ -469,6 +473,7 @@ pub async fn list_trackers_with_counts(
 ///
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+#[tracing::instrument(target = "flakeradar_otel", name = "list trackers for admin", skip_all, fields(db.operation.name = "list trackers for admin"))]
 pub async fn list_trackers_for_admin(
     db: &impl ConnectionTrait,
 ) -> Result<Vec<(TrackerRow, TrackerCounts, Option<SealedCredential>)>, DbError> {
@@ -518,6 +523,7 @@ pub async fn list_trackers_for_admin(
 ///
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+#[tracing::instrument(target = "flakeradar_otel", name = "tracker for admin", skip_all, fields(db.operation.name = "tracker for admin"))]
 pub async fn tracker_for_admin(
     db: &impl ConnectionTrait,
     id: i32,
@@ -567,6 +573,7 @@ pub async fn tracker_for_admin(
 ///
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for an unknown stored kind.
+#[tracing::instrument(target = "flakeradar_otel", name = "list trackers with credentials", skip_all, fields(db.operation.name = "list trackers with credentials"))]
 pub async fn list_trackers_with_credentials(
     db: &impl ConnectionTrait,
 ) -> Result<Vec<(TrackerRow, Option<SealedCredential>)>, DbError> {
@@ -603,6 +610,7 @@ pub async fn list_trackers_with_credentials(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "tracker credential", skip_all, fields(db.operation.name = "tracker credential"))]
 pub async fn tracker_credential(
     db: &impl ConnectionTrait,
     id: i32,
@@ -632,6 +640,7 @@ pub async fn tracker_credential(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the sequence cannot be read.
+#[tracing::instrument(target = "flakeradar_otel", name = "reserve tracker id", skip_all, fields(db.operation.name = "reserve tracker id"))]
 pub async fn reserve_tracker_id(db: &impl ConnectionTrait) -> Result<i32, DbError> {
     let row = one(
         db,
@@ -656,6 +665,7 @@ pub async fn reserve_tracker_id(db: &impl ConnectionTrait) -> Result<i32, DbErro
 ///
 /// Returns [`TrackerError::DuplicateName`] for a taken name and
 /// [`TrackerError::Database`] for a failed statement.
+#[tracing::instrument(target = "flakeradar_otel", name = "insert tracker", skip_all, fields(db.operation.name = "insert tracker"))]
 pub async fn insert_tracker(
     db: &impl ConnectionTrait,
     id: i32,
@@ -719,6 +729,7 @@ pub async fn insert_tracker(
 ///
 /// Returns [`TrackerError::NotFound`], [`TrackerError::DuplicateName`] or
 /// [`TrackerError::Database`].
+#[tracing::instrument(target = "flakeradar_otel", name = "update tracker", skip_all, fields(db.operation.name = "update tracker"))]
 pub async fn update_tracker(
     db: &impl ConnectionTrait,
     id: i32,
@@ -802,6 +813,7 @@ pub async fn update_tracker(
 /// # Errors
 ///
 /// Returns [`TrackerError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "replace tracker credential", skip_all, fields(db.operation.name = "replace tracker credential"))]
 pub async fn replace_tracker_credential(
     db: &impl ConnectionTrait,
     id: i32,
@@ -831,6 +843,7 @@ pub async fn replace_tracker_credential(
 /// # Errors
 ///
 /// Returns [`TrackerError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "set tracker enabled", skip_all, fields(db.operation.name = "set tracker enabled"))]
 pub async fn set_tracker_enabled(
     db: &impl ConnectionTrait,
     id: i32,
@@ -851,6 +864,7 @@ pub async fn set_tracker_enabled(
 /// # Errors
 ///
 /// Returns [`TrackerError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "tracker counts", skip_all, fields(db.operation.name = "tracker counts"))]
 pub async fn tracker_counts(
     db: &impl ConnectionTrait,
     id: i32,
@@ -876,6 +890,7 @@ pub async fn tracker_counts(
 /// # Errors
 ///
 /// Returns [`TrackerError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete tracker", skip_all, fields(db.operation.name = "delete tracker"))]
 pub async fn delete_tracker(
     db: &impl ConnectionTrait,
     id: i32,
@@ -897,6 +912,7 @@ pub async fn delete_tracker(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "assignments for repos", skip_all, fields(db.operation.name = "assignments for repos"))]
 pub async fn assignments_for_repos(
     db: &impl ConnectionTrait,
     repos: &[String],
@@ -996,6 +1012,7 @@ pub fn effective_destination(
 /// uses no Tracker, uses the default Tracker and none exists
 /// ([`AssignmentError::NoDefaultTracker`]) or has no Destination for its plugin
 /// Tracker, and [`ResolveAssignmentError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "resolve assignment", skip_all, fields(db.operation.name = "resolve assignment"))]
 pub async fn resolve_assignment(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -1021,6 +1038,7 @@ pub async fn resolve_assignment(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "repo assignments", skip_all, fields(db.operation.name = "repo assignments"))]
 pub async fn repo_assignments_all(
     db: &impl ConnectionTrait,
 ) -> Result<Vec<RepoAssignment>, DbError> {
@@ -1053,6 +1071,7 @@ pub async fn repo_assignments_all(
 ///
 /// Returns [`TrackerError::NotFound`] for a missing Repo or named Tracker, and
 /// [`TrackerError::Database`] for a failed statement or refused combination.
+#[tracing::instrument(target = "flakeradar_otel", name = "assign repo", skip_all, fields(db.operation.name = "assign repo"))]
 pub async fn assign_repo(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -1095,6 +1114,7 @@ pub async fn assign_repo(
 ///
 /// Returns [`TrackerError::NotFound`] for a missing Repo and
 /// [`TrackerError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "set repo forge", skip_all, fields(db.operation.name = "set repo forge"))]
 pub async fn set_repo_forge(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -1161,6 +1181,7 @@ pub async fn clear_repo_upload_forge(
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for a stored Forge or Tracker kind this
 /// version does not know.
+#[tracing::instrument(target = "flakeradar_otel", name = "source forges for repos", skip_all, fields(db.operation.name = "source forges for repos"))]
 pub async fn source_forges_for_repos(
     db: &impl ConnectionTrait,
     repos: &[String],
@@ -1264,6 +1285,7 @@ pub async fn source_forges_for_repos(
 /// Returns [`DbError::Database`] when the statement fails, or
 /// [`DbError::UnusableStoredValue`] for a stored Forge or Tracker kind this
 /// version does not know.
+#[tracing::instrument(target = "flakeradar_otel", name = "source forge for repo", skip_all, fields(db.operation.name = "source forge for repo"))]
 pub async fn source_forge_for_repo(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -1288,6 +1310,7 @@ fn forge_kind_of(kind: TrackerKind) -> Option<ForgeKind> {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "mark tracker success", skip_all, fields(db.operation.name = "mark tracker success"))]
 pub async fn mark_tracker_success(
     db: &impl ConnectionTrait,
     id: i32,
@@ -1308,6 +1331,7 @@ pub async fn mark_tracker_success(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "mark tracker error", skip_all, fields(db.operation.name = "mark tracker error"))]
 pub async fn mark_tracker_error(
     db: &impl ConnectionTrait,
     id: i32,

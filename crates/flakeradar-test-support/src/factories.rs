@@ -1651,6 +1651,7 @@ impl ReportBuilder {
                 processed_at: Set(self.processed_at.map(|at| at.fixed_offset())),
                 retry_count: Set(self.retry_count),
                 kind: Set(self.kind),
+                trace_context: Set(None),
             },
         )
         .await

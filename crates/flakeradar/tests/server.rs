@@ -173,7 +173,7 @@ async fn a_newer_migration_stops_serve_and_admin_commands_with_a_backup_path() {
         .execute_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
             "INSERT INTO seaql_migrations (version, applied_at) VALUES ($1, 0)",
-            ["0015_from_a_newer_flakeradar".into()],
+            ["0017_from_a_newer_flakeradar".into()],
         ))
         .await
         .expect("the newer migration is recorded");
@@ -183,7 +183,7 @@ async fn a_newer_migration_stops_serve_and_admin_commands_with_a_backup_path() {
         .await
         .expect_err("serve refuses a database migrated by a newer FlakeRadar");
     let message = format!("{error:#}");
-    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+    for expected in ["newer FlakeRadar", "0017_from_a_newer_flakeradar", "backup"] {
         assert!(
             message.contains(expected),
             "serve names {expected}: {message}"
@@ -194,7 +194,7 @@ async fn a_newer_migration_stops_serve_and_admin_commands_with_a_backup_path() {
         .await
         .expect_err("admin create refuses a newer database");
     let message = format!("{error:#}");
-    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+    for expected in ["newer FlakeRadar", "0017_from_a_newer_flakeradar", "backup"] {
         assert!(
             message.contains(expected),
             "admin create names {expected}: {message}"
@@ -205,7 +205,7 @@ async fn a_newer_migration_stops_serve_and_admin_commands_with_a_backup_path() {
         .await
         .expect_err("admin reset-password refuses a newer database");
     let message = format!("{error:#}");
-    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+    for expected in ["newer FlakeRadar", "0017_from_a_newer_flakeradar", "backup"] {
         assert!(
             message.contains(expected),
             "admin reset-password names {expected}: {message}"

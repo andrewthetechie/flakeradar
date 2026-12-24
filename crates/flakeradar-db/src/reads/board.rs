@@ -416,6 +416,7 @@ fn page_bounds(options: &ListOptions, binds: &mut Binds) -> Result<PageBounds, D
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "list repos", skip_all, fields(db.operation.name = "list repos"))]
 pub async fn list_repos(db: &impl ConnectionTrait, scope: &Scope) -> Result<Vec<RepoOut>, DbError> {
     let mut binds = Binds::new();
     apply_access(scope.access(), "r.name", &mut binds);
@@ -686,6 +687,7 @@ pub(super) async fn read_items<T>(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "list board", skip_all, fields(db.operation.name = "list board"))]
 pub async fn list(
     db: &impl ConnectionTrait,
     listing: &Listing,
@@ -734,6 +736,7 @@ pub async fn list(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "test summary", skip_all, fields(db.operation.name = "test summary"))]
 pub async fn summary(
     db: &impl ConnectionTrait,
     scope: &Scope,

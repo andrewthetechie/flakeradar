@@ -12,11 +12,13 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
+use flakeradar_core::tracker::TrackerKind;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
 use crate::settings::Secret;
+use crate::telemetry::spans::Peer;
 use crate::trackers::http::{Http, HttpError};
 use crate::trackers::policy::Verdict;
 
@@ -287,7 +289,7 @@ impl Api {
     #[must_use]
     pub(crate) fn from_http(token: Secret, address: &str, http: Http) -> Self {
         Self {
-            http,
+            http: http.for_peer(Peer::Tracker(TrackerKind::GitLab)),
             base: rest_base(address),
             token,
         }

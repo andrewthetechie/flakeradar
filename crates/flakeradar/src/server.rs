@@ -520,14 +520,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_lifespan_builds_a_digest_worker_only_when_a_schedule_and_urls_are_set() {
+    #[tokio::test]
+    async fn the_lifespan_builds_a_digest_worker_only_when_a_schedule_and_urls_are_set() {
         // The process clock the lifespan hands the task; a unit test never reads
         // the instant it answers, and the worker only stores the handle.
         let clock: flakeradar_db::clock::SharedClock = Arc::new(flakeradar_db::clock::SystemClock);
-        // A disconnected handle: building the task stores the pool and opens
+        // An unreachable pool: building the task stores the pool and opens
         // nothing, so gating needs no database.
-        let pool = sea_orm::DatabaseConnection::default();
+        let pool = flakeradar_test_support::unavailable_pool().await;
 
         assert!(
             digest_task(

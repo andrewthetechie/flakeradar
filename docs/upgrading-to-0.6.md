@@ -102,10 +102,13 @@ Run the Docker Compose commands on this page in the directory that holds
    ```
 
    The server runs migrations `0011_oidc`, `0012_trackers`,
-   `0013_group_mappings`, `0014_tracker_write_keys` and `0015_upload_forge` in one transaction. If a migration fails, the database
-   keeps the 0.5 schema and rows. The migration creates a default GitHub Tracker
-   only when a legacy Issue link or remembered close exists. An install with
-   neither has no Tracker yet.
+   `0013_group_mappings`, `0014_tracker_write_keys`, `0015_upload_forge` and
+   `0016_report_trace_context` in one transaction. If a migration fails, the
+   database keeps the 0.5 schema and rows. The migration creates a default GitHub
+   Tracker only when a legacy Issue link or remembered close exists. An install
+   with neither has no Tracker yet. `0015_upload_forge` adds nullable upload
+   Forge columns to `repos`; `0016_report_trace_context` adds one nullable column
+   to `reports`. Neither needs action, and every Report is kept.
 
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
    Add a GitHub Tracker first when the list is empty (the first Tracker becomes

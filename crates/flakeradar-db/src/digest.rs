@@ -84,6 +84,7 @@ pub async fn claim_digest_slot(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "weekly digest", skip_all, fields(db.operation.name = "weekly digest"))]
 pub async fn weekly_digest(
     db: &impl ConnectionTrait,
     now: DateTime<Utc>,
@@ -114,6 +115,7 @@ pub async fn weekly_digest(
 }
 
 /// Every Repo's `owner/name` or `group/subgroup/name`, in the order the digest answers them.
+#[tracing::instrument(target = "flakeradar_otel", name = "digest repo names", skip_all, fields(db.operation.name = "digest repo names"))]
 async fn repo_names(db: &impl ConnectionTrait) -> Result<Vec<String>, DbError> {
     let stored = rows(db, "SELECT name FROM repos ORDER BY name", Vec::new()).await?;
     let mut names = Vec::with_capacity(stored.len());
@@ -124,6 +126,7 @@ async fn repo_names(db: &impl ConnectionTrait) -> Result<Vec<String>, DbError> {
 }
 
 /// The Tests of `repo` whose flaky state began inside the week ending `now`.
+#[tracing::instrument(target = "flakeradar_otel", name = "digest newly flaky", skip_all, fields(db.operation.name = "digest newly flaky"))]
 async fn list_newly_flaky(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -143,6 +146,7 @@ async fn list_newly_flaky(
 
 /// The Tests of `repo` that are no longer flaky, but were as of the week's start:
 /// their newest Score history at or before then already flaky.
+#[tracing::instrument(target = "flakeradar_otel", name = "digest recovered", skip_all, fields(db.operation.name = "digest recovered"))]
 async fn list_recovered(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -170,6 +174,7 @@ async fn list_recovered(
 ///
 /// The cost is the impact rule itself: the same lateral, the same columns and the
 /// same window the board's `impact` sort uses.
+#[tracing::instrument(target = "flakeradar_otel", name = "digest top impact", skip_all, fields(db.operation.name = "digest top impact"))]
 async fn list_top_impact(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -202,6 +207,7 @@ async fn list_top_impact(
 /// flag is what says a Test is quarantined, and the instant is only the date
 /// maintenance will clear that flag on, so the list asks the flag and warns over the
 /// instant (ADR 0011).
+#[tracing::instrument(target = "flakeradar_otel", name = "digest quarantine expiring", skip_all, fields(db.operation.name = "digest quarantine expiring"))]
 async fn list_quarantine_expiring(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -233,6 +239,7 @@ async fn list_quarantine_expiring(
 }
 
 /// Runs one digest statement and reads every row of it.
+#[tracing::instrument(target = "flakeradar_otel", name = "digest rows", skip_all, fields(db.operation.name = "digest rows"))]
 async fn digest_rows(
     db: &impl ConnectionTrait,
     sql: String,

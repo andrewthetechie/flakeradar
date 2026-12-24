@@ -83,6 +83,9 @@ fn outcome(changes: Vec<TierChange>) -> ProcessOutcome {
         touched_job_ids: Vec::new(),
         tier_changes: changes,
         retry_count: 0,
+        trace: None,
+        repo: None,
+        project: None,
     }
 }
 
@@ -462,6 +465,7 @@ async fn a_full_queue_drops_the_oldest_batch_and_delivers_the_newest() {
         .await;
     let worker = Arc::new(worker(vec![format!("{}/hook", server.uri())]));
 
+    let log = CapturedLog::install();
     // Fill the queue without a task draining it: the oldest batch is the stalest news.
     for _ in 0..flakeradar::webhooks::QUEUE_MAX {
         LeaderTask::enqueue(worker.as_ref(), &outcome(vec![test_change()]))
@@ -472,6 +476,12 @@ async fn a_full_queue_drops_the_oldest_batch_and_delivers_the_newest() {
     LeaderTask::enqueue(worker.as_ref(), &outcome(vec![recovered])).expect("the queue takes it");
     assert_eq!(dropped(worker.queue()), 1, "one batch was dropped");
     assert_eq!(queued(worker.queue()), flakeradar::webhooks::QUEUE_MAX);
+    let logged = log.lines();
+    assert!(
+        logged.contains("Webhook queue full; dropped the oldest batch"),
+        "{logged}"
+    );
+    drop(log);
 
     LeaderTask::start(worker.as_ref()).await;
     until_finished(worker.queue(), flakeradar::webhooks::QUEUE_MAX).await;
@@ -509,6 +519,7 @@ async fn a_slack_payload_is_one_text_with_a_line_per_event() {
         )
         .expect("the HTTP client builds"),
     );
+    let log = CapturedLog::install();
     LeaderTask::start(worker.as_ref()).await;
     LeaderTask::enqueue(worker.as_ref(), &outcome(vec![test_change(), job_change()]))
         .expect("the queue takes it");
@@ -516,6 +527,8 @@ async fn a_slack_payload_is_one_text_with_a_line_per_event() {
     LeaderTask::stop(worker.as_ref())
         .await
         .expect("the task stops");
+    let logged = log.lines();
+    assert!(logged.contains("sent a batch of Tier changes"), "{logged}");
 
     let requests = server
         .received_requests()
@@ -553,6 +566,10 @@ async fn a_webhook_url_is_never_logged_at_any_level() {
 
     let logged = log.lines();
     assert!(!logged.is_empty(), "the rejected batch logged something");
+    assert!(
+        logged.contains("Webhook endpoint rejected the batch"),
+        "{logged}"
+    );
     assert!(
         !logged.contains(SECRET),
         "no log line carries the URL: {logged}"
@@ -657,6 +674,7 @@ async fn stopping_ends_the_wait_before_a_retry_at_once() {
         )
         .expect("the HTTP client builds"),
     );
+    let log = CapturedLog::install();
     LeaderTask::start(worker.as_ref()).await;
     LeaderTask::enqueue(worker.as_ref(), &outcome(vec![test_change()]))
         .expect("the queue takes it");
@@ -678,12 +696,15 @@ async fn stopping_ends_the_wait_before_a_retry_at_once() {
         1,
         "a stopped task makes no second attempt"
     );
+    let logged = log.lines();
+    assert!(logged.contains("Webhook delivery failed"), "{logged}");
 }
 
 #[tokio::test]
 async fn stopping_ends_an_unanswered_delivery_at_once() {
     let endpoint = Unanswered::start().await;
     let worker = Arc::new(worker(vec![format!("{}/hook", endpoint.base)]));
+    let log = CapturedLog::install();
     LeaderTask::start(worker.as_ref()).await;
     LeaderTask::enqueue(worker.as_ref(), &outcome(vec![test_change()]))
         .expect("the queue takes it");
@@ -699,5 +720,10 @@ async fn stopping_ends_an_unanswered_delivery_at_once() {
         endpoint.requests(),
         1,
         "a stopped delivery is neither retried nor waited out"
+    );
+    let logged = log.lines();
+    assert!(
+        logged.contains("stopped with a delivery in flight"),
+        "{logged}"
     );
 }

@@ -13,6 +13,7 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::http::Method;
@@ -228,8 +229,57 @@ pub fn finish_outbound(span: &Span, status: Option<u16>) {
             span.record("otel.status_code", "ERROR");
         }
     } else {
-        span.record("error.type", "transport");
-        span.record("otel.status_code", "ERROR");
+        fail_outbound(span, None, "transport");
+    }
+}
+
+/// Records a client-side failure on an outbound span, with any status received.
+pub fn fail_outbound(span: &Span, status: Option<u16>, error_type: &'static str) {
+    if let Some(status) = status {
+        span.record("http.response.status_code", status);
+    }
+    span.record("error.type", error_type);
+    span.record("otel.status_code", "ERROR");
+}
+
+/// Finishes one outbound span, and records a transport failure if dropped first.
+///
+/// Dropping the request future, on a timeout or a stop, leaves the span without
+/// an answer; the guard gives it `error.type = transport`.
+#[derive(Debug)]
+pub struct OutboundGuard {
+    span: Span,
+    finished: AtomicBool,
+}
+
+impl OutboundGuard {
+    /// Guards `span` until it is finished.
+    #[must_use]
+    pub fn new(span: &Span) -> Self {
+        Self {
+            span: span.clone(),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Records a completed answer or a transport failure.
+    pub fn finish(&self, status: Option<u16>) {
+        self.finished.store(true, Ordering::Release);
+        finish_outbound(&self.span, status);
+    }
+
+    /// Records a client-side failure, with any status received.
+    pub fn fail(&self, status: Option<u16>, error_type: &'static str) {
+        self.finished.store(true, Ordering::Release);
+        fail_outbound(&self.span, status, error_type);
+    }
+}
+
+impl Drop for OutboundGuard {
+    fn drop(&mut self) {
+        if !self.finished.load(Ordering::Acquire) {
+            finish_outbound(&self.span, None);
+        }
     }
 }
 
@@ -247,6 +297,8 @@ pub fn report(id: i32, kind: &str, queue_wait: Duration, upload: Option<&str>) -
         report.kind = kind,
         report.queue_wait_seconds = queue_wait.as_secs_f64(),
         report.outcome = field::Empty,
+        repo = field::Empty,
+        project = field::Empty,
     );
     if let Some(link) = upload.and_then(link_of) {
         span.add_link(link.0);
@@ -263,6 +315,9 @@ pub fn background(task: BackgroundTask, linked: &[TraceLink]) -> Span {
         BACKGROUND,
         otel.name = task.as_str(),
         task = task.as_str(),
+        repo = field::Empty,
+        project = field::Empty,
+        error.type = field::Empty,
     );
     for link in linked {
         span.add_link(link.0.clone());
@@ -270,15 +325,19 @@ pub fn background(task: BackgroundTask, linked: &[TraceLink]) -> Span {
     span
 }
 
-/// Names the Repo on the current span. Call it only after the access check.
-///
-/// The current span must be the request's, not a database operation's.
-pub fn name_repo(repo: &str, project: Option<&str>) {
-    let span = Span::current();
+/// Names `repo` and `project` on `span`. Call it only after the access check.
+pub fn name_span(span: &Span, repo: &str, project: Option<&str>) {
     span.record("repo", repo);
     if let Some(project) = project {
         span.record("project", project);
     }
+}
+
+/// Names the Repo on the current span. Call it only after the access check.
+///
+/// The current span must be the request's, not a database operation's.
+pub fn name_repo(repo: &str, project: Option<&str>) {
+    name_span(&Span::current(), repo, project);
 }
 
 /// Names the Caller's kind and id on `span`, never its name.
@@ -298,12 +357,27 @@ pub fn current_link() -> Option<TraceLink> {
 /// The current span as a `traceparent` value, when its trace is sampled.
 #[must_use]
 pub fn current_traceparent() -> Option<String> {
-    let context = sampled(&Span::current().context())?;
+    traceparent_of(&Span::current())
+}
+
+/// `span` as a `traceparent` value, when its trace is sampled.
+///
+/// The span need not be entered: the export layer attaches the trace context
+/// when it creates the span.
+#[must_use]
+pub fn traceparent_of(span: &Span) -> Option<String> {
+    let context = sampled(&span.context())?;
     Some(format!(
         "00-{}-{}-01",
         context.trace_id(),
         context.span_id()
     ))
+}
+
+/// The link `traceparent` names, when it is a valid `traceparent` value.
+#[must_use]
+pub fn link(traceparent: &str) -> Option<TraceLink> {
+    link_of(traceparent)
 }
 
 /// The span context of `context`, when it is valid and sampled.

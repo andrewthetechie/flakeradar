@@ -207,6 +207,7 @@ fn text_placeholders(start: usize, count: usize) -> String {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "explained ci jobs", skip_all, fields(db.operation.name = "explained ci jobs"))]
 pub async fn explained_ci_job_ids(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -269,6 +270,7 @@ pub async fn explained_ci_job_ids(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "summary explaining siblings", skip_all, fields(db.operation.name = "summary explaining siblings"))]
 pub async fn summary_explaining_siblings(
     db: &impl ConnectionTrait,
     repo_id: i32,
@@ -333,6 +335,7 @@ pub async fn summary_explaining_siblings(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "unexplained failure counts", skip_all, fields(db.operation.name = "unexplained failure counts"))]
 pub async fn unexplained_failure_counts(
     db: &impl ConnectionTrait,
     job_ids: &[i32],

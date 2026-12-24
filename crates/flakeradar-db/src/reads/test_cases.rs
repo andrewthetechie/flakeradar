@@ -30,6 +30,7 @@ use super::{
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "get test", skip_all, fields(db.operation.name = "get test"))]
 pub async fn get_test(
     db: &impl ConnectionTrait,
     query_scope: &Scope,
@@ -214,6 +215,7 @@ async fn source_forge_for_location(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "test job links", skip_all, fields(db.operation.name = "test job links"))]
 pub async fn test_job_links(
     db: &impl ConnectionTrait,
     scope: &Scope,
@@ -263,6 +265,7 @@ pub async fn test_job_links(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "latest failure", skip_all, fields(db.operation.name = "latest failure"))]
 pub async fn latest_failure(
     db: &impl ConnectionTrait,
     scope: &Scope,
@@ -325,6 +328,7 @@ pub(super) async fn search(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "search tests", skip_all, fields(db.operation.name = "search tests"))]
 pub async fn search_tests(
     db: &impl ConnectionTrait,
     scope: &Scope,
@@ -378,6 +382,7 @@ pub(super) async fn find_ids(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "find test ids", skip_all, fields(db.operation.name = "find test ids"))]
 pub async fn find_test_ids(
     db: &impl ConnectionTrait,
     scope: &Scope,

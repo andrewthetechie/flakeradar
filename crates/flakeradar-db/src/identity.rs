@@ -21,6 +21,7 @@ use crate::error::DbError;
 ///
 /// Returns [`DbError::Database`] when the select or insert fails, or when the
 /// row cannot be read back after a concurrent insert.
+#[tracing::instrument(target = "flakeradar_otel", name = "get or create repo", skip_all, fields(db.operation.name = "get or create repo"))]
 pub async fn get_or_create_repo(
     db: &impl ConnectionTrait,
     repo: &str,
@@ -63,6 +64,7 @@ pub async fn get_or_create_repo(
 ///
 /// Returns [`DbError::Database`] when a select or insert fails, or when a row
 /// cannot be read back after a concurrent insert.
+#[tracing::instrument(target = "flakeradar_otel", name = "get or create project", skip_all, fields(db.operation.name = "get or create project"))]
 pub async fn get_or_create_project(
     db: &impl ConnectionTrait,
     repo: &str,

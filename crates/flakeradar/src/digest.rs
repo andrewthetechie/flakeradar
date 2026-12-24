@@ -36,8 +36,10 @@ use flakeradar_db::{
 use sea_orm::DatabaseConnection;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
+use crate::telemetry::spans::{self, BackgroundTask};
 use crate::webhook_sender::{Delivery, WebhookSender};
 use crate::worker::{LeaderRun, LeaderTask, until_stopped};
 
@@ -150,9 +152,16 @@ impl DigestShared {
                 return;
             }
         }
+        let span = spans::background(BackgroundTask::Digest, &[]);
+        self.build_and_post(slot, now).instrument(span).await;
+    }
+
+    /// Builds the claimed week's digest and posts it to every endpoint.
+    async fn build_and_post(&self, slot: DateTime<Utc>, now: DateTime<Utc>) {
         let digests = match weekly_digest(&self.pool, now, &self.reads).await {
             Ok(digests) => digests,
             Err(error) => {
+                tracing::Span::current().record("error.type", "database");
                 log_build_failed(&slot, &error);
                 return;
             }
@@ -176,8 +185,14 @@ impl DigestShared {
             // the digest's.
             Delivery::Refused {
                 endpoint, status, ..
-            } => log_rejected(&endpoint, status),
-            Delivery::Unreachable { endpoint, error } => log_unreachable(&endpoint, &error),
+            } => {
+                tracing::Span::current().record("error.type", tracing::field::display(status));
+                log_rejected(&endpoint, status);
+            }
+            Delivery::Unreachable { endpoint, error } => {
+                tracing::Span::current().record("error.type", "transport");
+                log_unreachable(&endpoint, &error);
+            }
         }
     }
 }

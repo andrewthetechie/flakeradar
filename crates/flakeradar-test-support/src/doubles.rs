@@ -465,6 +465,9 @@ impl ScriptedProcessor {
                 touched_job_ids: Vec::new(),
                 tier_changes: Vec::<TierChange>::new(),
                 retry_count,
+                trace: None,
+                repo: None,
+                project: None,
             })
             .collect();
         Self {
