@@ -1603,3 +1603,48 @@ async fn a_run_whose_loop_panicked_is_reported_when_it_is_stopped() {
     );
     assert!(!run.is_running(), "a stopped run is not going");
 }
+
+#[tokio::test]
+async fn winning_the_lock_after_a_warned_outage_ends_the_outage_once() {
+    let db = TestDb::new().await.expect("a test database");
+    let foreign = hold_processor_lock(&db, "foreign-holder").await;
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let step = Arc::new(StepWaiter::new());
+    let processor = Arc::new(ScriptedProcessor::empty());
+    let worker = Arc::new(
+        worker(&db, shared_lock(&counted), fast())
+            .with_processor(shared_processor(&processor))
+            .with_monotonic(shared_monotonic(&monotonic))
+            .with_waiter(shared_waiter(&step)),
+    );
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+
+    step.next_wait().await;
+    monotonic.set(61.0);
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .len(),
+        1,
+        "the outage is warned: {}",
+        log.lines()
+    );
+
+    // The lock is free before the next attempt, so this worker wins it without
+    // another look at the holder.
+    release_processor_lock(foreign).await;
+    step.allow_one();
+    step.next_wait().await;
+    assert!(worker.is_leader(), "the worker leads");
+    assert_eq!(
+        log.lines_holding("the Report processor lock outage ended")
+            .len(),
+        1,
+        "the end of the outage is logged once: {}",
+        log.lines()
+    );
+    worker.stop().await;
+}
