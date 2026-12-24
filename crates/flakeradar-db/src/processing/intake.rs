@@ -563,9 +563,13 @@ async fn finish_report(
 async fn parse_report(report: &reports::Model) -> Result<ClassifiedReport, ProcessError> {
     let (body, line_base) = stored_junit_body(report);
     let body = body.to_vec();
-    let parsed = tokio::task::spawn_blocking(move || classify_report(&body, i64::from(line_base)))
-        .await
-        .map_err(|error| ProcessError::permanent(format!("RuntimeError: {error}")))?;
+    let span = tracing::Span::current();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        classify_report(&body, i64::from(line_base))
+    })
+    .await
+    .map_err(|error| ProcessError::permanent(format!("RuntimeError: {error}")))?;
     Ok(parsed?)
 }
 
@@ -623,7 +627,9 @@ async fn build_executions(
     now: DateTimeWithTimeZone,
 ) -> Result<BuiltExecutions, ProcessError> {
     let ids = upsert_test_cases(db, project_id, &parsed, now).await?;
+    let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || -> Result<BuiltExecutions, ProcessError> {
+        let _entered = span.enter();
         let plan = execution::build_executions(&parsed, &ids, run_id, now)?;
         Ok(write_plan(plan, &parsed))
     })

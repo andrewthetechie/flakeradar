@@ -121,15 +121,16 @@ impl Shared {
     /// Files one outcome, answering `false` when the registry could not be read
     /// and the outcome went back on the queue.
     async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) -> bool {
-        let filing = (outcome.status == ReportStatus::Processed).then(|| {
-            let links: Vec<TraceLink> = outcome
-                .trace
-                .as_deref()
-                .and_then(spans::link)
-                .into_iter()
-                .collect();
-            spans::background(BackgroundTask::Filing, &links)
-        });
+        if outcome.status != ReportStatus::Processed {
+            return true;
+        }
+        let links: Vec<TraceLink> = outcome
+            .trace
+            .as_deref()
+            .and_then(spans::link)
+            .into_iter()
+            .collect();
+        let span = spans::background(BackgroundTask::Filing, &links);
         let work = async {
             if stop.is_cancelled() {
                 self.push(outcome);
@@ -154,10 +155,7 @@ impl Shared {
             .await;
             true
         };
-        match filing {
-            Some(span) => work.instrument(span).await,
-            None => work.await,
-        }
+        work.instrument(span).await
     }
 
     /// Starts a sync pass, or stamps the interval when the registry cannot be read.
@@ -425,5 +423,24 @@ mod tests {
         let stop = CancellationToken::new();
         assert!(!worker.shared.advance_sync(&mut pass, &stop).await);
         assert_eq!(worker.queue().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_outcome_that_is_not_processed_files_nothing() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared("ALTER TABLE trackers RENAME TO trackers_hidden")
+            .await
+            .expect("the table is hidden");
+        let worker = TrackerWorker::new(
+            db.connection().clone(),
+            Arc::new(settings()),
+            Http::new().expect("http"),
+            Duration::from_secs(3600),
+        );
+        let mut outcome = an_outcome();
+        outcome.status = ReportStatus::Pending;
+        assert!(worker.shared.file(outcome, &CancellationToken::new()).await);
+        assert!(worker.queue().is_empty());
     }
 }

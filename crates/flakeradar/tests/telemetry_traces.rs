@@ -462,3 +462,35 @@ async fn a_prune_run_opens_one_background_trace() {
     assert_eq!(prune_spans.len(), 1, "one prune is one trace");
     assert_eq!(attribute(prune_spans[0], "task"), Some("prune"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_truncated_metadata_body_records_a_transport_failure() {
+    use flakeradar::oauth::metadata::MetadataError;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the address");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        let _ = stream.read(&mut [0; 1024]).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nab")
+            .await;
+        let _ = stream.shutdown().await;
+    });
+    let url = Url::parse(&format!(
+        "http://pinned.invalid:{}/document",
+        address.port()
+    ))
+    .expect("a URL");
+    let (spans, answer) = spans_of(async { HttpTransport.get(&url, address).await }).await;
+    server.await.expect("the server ends");
+    assert!(
+        matches!(answer, Err(MetadataError::Unreachable)),
+        "{answer:?}"
+    );
+    let span = outbound(&spans, "oauth.metadata");
+    assert_eq!(attribute(span, "error.type"), Some("transport"));
+}

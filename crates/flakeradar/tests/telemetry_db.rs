@@ -233,3 +233,44 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
         spans.len()
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_commit_failure_records_the_error_outcome_and_nothing_is_lost() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t", "passed")]))
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_report_commit() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN RAISE EXCEPTION 'the Report commit is refused'; END $$;\
+             CREATE CONSTRAINT TRIGGER refuse_report_commit AFTER INSERT OR UPDATE ON reports \
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+               EXECUTE FUNCTION refuse_report_commit();",
+        )
+        .await
+        .expect("the deferred trigger is added");
+    let (spans, answer) = exported_spans_with::<Result<Option<ProcessOutcome>, _>>(async {
+        flakeradar::worker::DatabaseProcessor
+            .process_next(db.connection().clone(), ProcessingSettings::default())
+            .await
+    })
+    .await;
+    assert!(answer.is_err(), "the commit failed");
+    let report = spans
+        .iter()
+        .find(|span| span.name == spans::REPORT)
+        .expect("the processing span was exported");
+    let outcome = report
+        .attributes
+        .iter()
+        .find(|pair| pair.key.as_str() == "report.outcome")
+        .expect("the outcome is recorded");
+    assert!(
+        matches!(&outcome.value, opentelemetry::Value::String(value) if value.as_str() == "error"),
+        "{:?}",
+        outcome.value
+    );
+}

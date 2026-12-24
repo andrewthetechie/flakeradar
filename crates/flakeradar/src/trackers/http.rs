@@ -643,6 +643,8 @@ mod tests {
             super::template(Peer::Tracker(TrackerKind::Plugin), "/v1/describe"),
             Some("/v1/describe")
         );
+        assert!(!super::matches_template("/a/{}/{}", "/a//b"));
+        assert!(!super::matches_template("/a/{}", "/a/b/c"));
     }
 
     #[test]
