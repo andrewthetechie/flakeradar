@@ -12,7 +12,7 @@
 
 // cargo-llvm-cov sets `coverage_nightly` on nightly, where the `coverage`
 // attribute is still experimental. `telemetry::init_tracing` is the only item
-// that carries one.
+// in the library that carries one.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg_attr(
     test,
@@ -52,7 +52,7 @@ pub mod sealed;
 pub mod server;
 pub mod settings;
 pub mod signin;
-mod telemetry;
+pub mod telemetry;
 pub mod totp;
 pub mod totp_key;
 pub mod tracker_worker;
@@ -60,9 +60,6 @@ pub mod trackers;
 pub mod webhook_sender;
 pub mod webhooks;
 pub mod worker;
-
-#[doc(inline)]
-pub use telemetry::init_tracing;
 
 /// A boxed, `Send` future: what this crate's trait seams answer with.
 ///

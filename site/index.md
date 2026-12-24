@@ -57,6 +57,7 @@ docs/forgejo-issues
 docs/gitlab-issues
 docs/notifications
 docs/monitoring
+docs/telemetry
 docs/upgrading-to-0.5
 docs/upgrading-to-0.6
 ```

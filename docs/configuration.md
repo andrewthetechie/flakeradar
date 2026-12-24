@@ -135,6 +135,13 @@ have a separate one-address limit. Behind a reverse proxy, set
 `FLAKERADAR_TRUSTED_PROXIES` to the proxy peer, or all users share one address
 limit. One client can then make every sign-in answer `429` or ask for a captcha.
 
+## OpenTelemetry
+
+FlakeRadar exports nothing until you set `OTEL_EXPORTER_OTLP_ENDPOINT`. It
+reads the standard `OTEL_` variables, not `FLAKERADAR_` ones. See
+[OpenTelemetry](telemetry.md) for the variables and the data that leaves the
+server.
+
 ## Logs
 
 FlakeRadar writes logs to stdout. The default level is `info`. `RUST_LOG`

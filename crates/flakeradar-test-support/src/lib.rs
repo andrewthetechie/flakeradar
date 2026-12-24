@@ -7,7 +7,8 @@
 //! [`ensure_postgres`] finds a server: `FLAKERADAR_TEST_DATABASE_URL` when it is
 //! set, otherwise one reused Docker container. [`TestDb`] then clones a
 //! migrated template database per test, and [`make_project`] and the other
-//! builders write rows with the documented defaults. [`block_on_db`] is for the
+//! builders write rows with the documented defaults. [`Collector`] stands in for
+//! the collector that telemetry is exported to. [`block_on_db`] is for the
 //! one place a test needs its database from synchronous code, inside a stub
 //! server's answer.
 
@@ -24,6 +25,7 @@
 mod app;
 mod caller;
 mod clock;
+mod collector;
 mod db;
 mod doubles;
 mod error;
@@ -35,6 +37,7 @@ mod monotonic;
 mod oidc;
 mod postgres;
 mod snapshot;
+mod telemetry;
 mod wait;
 
 #[doc(inline)]
@@ -46,6 +49,10 @@ pub use app::{
 pub use caller::{SignedIn, TEST_PASSWORD, sign_in};
 #[doc(inline)]
 pub use clock::{FixedClock, SteppedClock, system_clock};
+#[doc(inline)]
+pub use collector::{
+    Attributes, Behavior, Collector, ReceivedLog, ReceivedPoint, ReceivedRequest, ReceivedSpan,
+};
 #[doc(inline)]
 pub use db::{TestDb, block_on_db};
 #[doc(inline)]
@@ -87,5 +94,7 @@ pub use oidc::{
 pub use postgres::ensure_postgres;
 #[doc(inline)]
 pub use snapshot::{RECORD_VARIABLE, assert_snapshot};
+#[doc(inline)]
+pub use telemetry::{TestTelemetry, flushed, telemetry};
 #[doc(inline)]
 pub use wait::{WAIT_DEADLINE, WAIT_INTERVAL, dropped, queued, until_finished, wait_until, within};

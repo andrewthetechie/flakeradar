@@ -769,7 +769,7 @@ impl CapturedLog {
 
 /// An `io::Write` that appends to the shared buffer.
 #[derive(Debug)]
-pub struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+pub struct SharedWriter(pub(crate) Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for SharedWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

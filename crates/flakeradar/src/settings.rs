@@ -27,6 +27,10 @@ use url::Url;
 
 use crate::totp_key::{TotpKeyError, TotpKeys};
 
+pub mod telemetry;
+
+use telemetry::TelemetrySettings;
+
 /// The database a fresh install expects.
 pub const DEFAULT_DATABASE_URL: &str =
     "postgresql://flakeradar:flakeradar@localhost:5432/flakeradar";
@@ -218,6 +222,15 @@ pub enum SettingsError {
         variable: String,
         /// What is wrong, without any secret value.
         detail: String,
+    },
+    /// A telemetry setting is unusable. It never carries the value, which may
+    /// hold a secret.
+    #[error("{variable}: {detail}")]
+    Telemetry {
+        /// The variable that needs attention.
+        variable: String,
+        /// What is wrong, without the value.
+        detail: &'static str,
     },
     /// The `.env` file exists but cannot be read.
     #[error("reading {path}: {source}")]
@@ -960,6 +973,8 @@ pub struct Settings {
     pub host: String,
     /// The port the server binds.
     pub port: u16,
+    /// What this process exports over OTLP, and whether the dashboard reports.
+    pub telemetry: TelemetrySettings,
 }
 
 impl Default for Settings {
@@ -1005,6 +1020,7 @@ impl Default for Settings {
             prune_time_budget_seconds: defaults::PRUNE_TIME_BUDGET_SECONDS,
             host: DEFAULT_HOST.to_owned(),
             port: DEFAULT_PORT,
+            telemetry: TelemetrySettings::default(),
         }
     }
 }
@@ -1166,6 +1182,7 @@ impl Settings {
         );
         set_if_some(&mut settings.host, raw.text("HOST"));
         set_if_some(&mut settings.port, raw.port("PORT")?);
+        settings.telemetry = telemetry::read(values)?;
         settings.validate()?;
         settings.public_url.check()?;
         settings.trusted_proxy_ranges = parse_trusted_proxies(&settings.trusted_proxies)?;

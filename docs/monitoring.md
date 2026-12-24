@@ -6,6 +6,11 @@ API token with a Scope of all Repos, and give Prometheus its secret in a bearer
 token file. No secret then sits in the scrape configuration. See
 [Users, tokens and Scopes](access.md).
 
+## OpenTelemetry
+
+FlakeRadar can also send traces and logs to an OpenTelemetry collector. See
+[OpenTelemetry](telemetry.md).
+
 ## Health checks
 
 - `GET /api/health` is a liveness check.

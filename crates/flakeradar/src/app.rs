@@ -35,6 +35,7 @@ use crate::refusals::RefusalLimit;
 use crate::routes;
 use crate::settings::Settings;
 use crate::signin::SignInServices;
+use crate::telemetry::TelemetryHandle;
 use crate::trackers::http::Http;
 
 /// The largest JSON request body the app accepts unless a route says otherwise.
@@ -90,6 +91,7 @@ pub struct AppState {
     oidc: Option<Arc<OidcClient>>,
     refusals: Arc<RefusalLimit>,
     forwarded_peer_warned: Arc<Mutex<BTreeSet<IpAddr>>>,
+    telemetry: Arc<TelemetryHandle>,
 }
 
 impl AppState {
@@ -131,6 +133,7 @@ impl AppState {
             oidc,
             refusals: Arc::default(),
             forwarded_peer_warned: Arc::new(Mutex::new(BTreeSet::new())),
+            telemetry: Arc::default(),
         })
     }
 
@@ -164,6 +167,19 @@ impl AppState {
             signin.captcha_gate = Gate::with_capacity(capacity);
         }
         self
+    }
+
+    /// Gives handlers the running export's meter and dashboard sink.
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Arc<TelemetryHandle>) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// What handlers reach of the running export.
+    #[must_use]
+    pub fn telemetry(&self) -> &TelemetryHandle {
+        &self.telemetry
     }
 
     /// The sign-in services, for work that outlives its request.
@@ -304,6 +320,11 @@ pub fn build_app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_authenticated,
+        ))
+        // Just outside authentication, whose time the span includes.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::trace_request,
         ));
     with_common_layers(router, &settings)
         .layer(axum::middleware::map_response(security_headers))
@@ -598,7 +619,7 @@ fn content_type(name: &str) -> String {
 /// a request for `/assets/index%2Dabc.js` names the same file as the plain form.
 /// An escape that is not two hexadecimal digits, and a byte sequence that is not
 /// UTF-8, leave the path unreadable, which is the 404 below.
-fn percent_decode(raw: &str) -> Option<String> {
+pub(crate) fn percent_decode(raw: &str) -> Option<String> {
     let input = raw.as_bytes();
     let mut decoded = Vec::with_capacity(input.len());
     let mut index = 0;

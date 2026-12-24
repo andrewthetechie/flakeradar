@@ -14,8 +14,10 @@ workspace = true
 aes-gcm = { workspace = true, features = ["aes", "alloc", "getrandom"] }
 altcha.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 base64 = { workspace = true, features = ["std"] }
-axum = { workspace = true, features = ["http1", "json", "macros", "query", "tokio", "tracing"] }
+axum = { workspace = true, features = ["http1", "json", "macros", "matched-path", "query", "tokio", "tracing"] }
+bytes.workspace = true
 chrono = { workspace = true, features = ["clock", "std"] }
 httpdate = { workspace = true }
 clap = { workspace = true, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
@@ -30,9 +32,23 @@ ipnet = { workspace = true, features = ["std"] }
 memchr = { workspace = true, features = ["std"] }
 mime_guess.workspace = true
 openidconnect.workspace = true
+opentelemetry = { workspace = true, features = ["internal-logs", "logs", "metrics", "trace"] }
+opentelemetry-http = { workspace = true, features = ["internal-logs", "reqwest-blocking"] }
+opentelemetry-otlp = { workspace = true, features = [
+    "gzip-http",
+    "http-proto",
+    "internal-logs",
+    "logs",
+    "metrics",
+    "reqwest-blocking-client",
+    "trace",
+] }
+# `spec_unstable_metrics_views` lets a view name the labels an instrument keeps,
+# which is how the allow-list reaches metrics.
+opentelemetry_sdk = { workspace = true, features = ["internal-logs", "logs", "metrics", "spec_unstable_metrics_views", "trace"] }
 qrcodegen.workspace = true
 rand = { workspace = true, features = ["sys_rng", "unbiased"] }
-reqwest = { workspace = true, features = ["json", "rustls"] }
+reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 rpassword.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed"] }
@@ -49,6 +65,7 @@ tokio-util.workspace = true
 totp-rs = { workspace = true, features = ["otpauth"] }
 tower = { workspace = true, features = ["util"] }
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 utoipa = { workspace = true, features = ["macros"] }
 utoipa-redoc.workspace = true

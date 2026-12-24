@@ -744,6 +744,32 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/flakeradar"
           scripts/tracker-plugin-check.sh "$RUNNER_TEMP/bin/flakeradar"
 
+  # The release binary against the real OpenTelemetry Collector, with the
+  # sample configuration: a span and a log record must arrive.
+  collector:
+    name: OpenTelemetry Collector
+    needs: binary
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Start PostgreSQL
+        uses: ./.github/actions/test-postgres
+        with:
+          env-name: FLAKERADAR_DATABASE_URL
+
+      - name: Download the binary
+        uses: actions/download-artifact@v8
+        with:
+          name: flakeradar-linux-x86_64
+          path: ${{ runner.temp }}/bin
+
+      - name: Export to the collector
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/flakeradar"
+          scripts/otel-collector-test.sh "$RUNNER_TEMP/bin/flakeradar"
+
   # scripts/bootstrap-auth.sh is the one credential path CI and demos share,
   # so its contract stub test runs on every push: bash, curl, jq and python3
   # are all preinstalled on the runner.
@@ -763,7 +789,7 @@ jobs:
 
       - name: Shellcheck the shell scripts
         run: |
-          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh scripts/tracker-plugin-check.sh
+          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh scripts/tracker-plugin-check.sh scripts/otel-collector-test.sh
           shellcheck actions/report/report.sh actions/summary/summary.sh
           shellcheck samples/quarantine/nextest/quarantine-filter.sh samples/quarantine/go/quarantine-skip.sh
 
