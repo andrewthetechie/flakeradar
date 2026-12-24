@@ -2086,12 +2086,6 @@ pub fn default_token_expiry(now: DateTimeWithTimeZone) -> DateTime<Utc> {
     (now + Duration::days(DEFAULT_TOKEN_DAYS)).with_timezone(&Utc)
 }
 
-/// A direct password hash check, for tests and future login routes.
-#[must_use]
-pub fn password_matches(password: &str, hash: &str) -> bool {
-    verify_password(password, hash).unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{

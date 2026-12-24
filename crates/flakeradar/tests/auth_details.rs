@@ -148,10 +148,6 @@ async fn database_auth_validates_names_and_passwords() {
         db_auth::verify_password(PASSWORD, &db_auth::hash_password(PASSWORD).expect("hash"))
             .expect("verify")
     );
-    assert!(db_auth::password_matches(
-        PASSWORD,
-        &db_auth::hash_password(PASSWORD).expect("hash")
-    ));
     let _ = validate_username(" ").expect_err("a blank username is refused");
     for https in [
         "https://x.test",
