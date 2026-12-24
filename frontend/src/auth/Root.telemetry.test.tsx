@@ -4,7 +4,7 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Root from "./Root";
-import { witnessUnauthorized } from "../api";
+import { fetchRepos, witnessUnauthorized } from "../api";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
 
 const mocks = vi.hoisted(() => ({ startTelemetry: vi.fn() }));
@@ -80,6 +80,38 @@ describe("Root telemetry", () => {
     act(() => witnessUnauthorized());
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     await wait(() => expect(stop).toHaveBeenCalledTimes(1));
+  });
+
+  it("sends no traceparent once the module stops itself", async () => {
+    stubAuthFetch([
+      ["/api/auth/state", () => jsonResponse(200, anAuthState({ telemetry: true }))],
+      ...dashboardRoutes,
+    ]);
+    render(<Root />);
+    await wait(() => expect(mocks.startTelemetry).toHaveBeenCalledTimes(1));
+    const [{ onStopped }] = mocks.startTelemetry.mock.calls[0] as [{ onStopped: () => void }];
+    const sentHeaders = async () => {
+      await fetchRepos();
+      const init = vi.mocked(globalThis.fetch).mock.lastCall?.[1];
+      return new Headers(init?.headers);
+    };
+    expect((await sentHeaders()).has("traceparent")).toBe(true);
+    onStopped();
+    expect((await sentHeaders()).has("traceparent")).toBe(false);
+  });
+
+  it("shows the dashboard when the module cannot start", async () => {
+    mocks.startTelemetry.mockImplementation(() => {
+      throw new Error("broken");
+    });
+    stubAuthFetch([
+      ["/api/auth/state", () => jsonResponse(200, anAuthState({ telemetry: true }))],
+      ...dashboardRoutes,
+    ]);
+    render(<Root />);
+    await wait(() => expect(mocks.startTelemetry).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("button", { name: /ada/ })).toBeInTheDocument();
+    await expect(fetchRepos()).resolves.toEqual([]);
   });
 
   it("stops at log out before the server answers", async () => {

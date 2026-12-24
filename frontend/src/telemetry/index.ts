@@ -34,7 +34,7 @@ export interface PaintEntry {
 /** The browser's `performance` surface, narrowed to what the module reads. */
 export interface PerformanceLike {
   getEntriesByType(type: string): Array<Record<string, unknown>>;
-  observePaint?(callback: (fcpMs: number) => void): () => void;
+  observePaint(callback: (fcpMs: number) => void): () => void;
 }
 
 /** The browser's `document` surface, narrowed to visibility changes. */
@@ -46,7 +46,7 @@ export interface DocumentLike {
 
 /** The browser's random source, narrowed to `getRandomValues`. */
 export interface CryptoLike {
-  getRandomValues?(array: Uint8Array<ArrayBuffer>): unknown;
+  getRandomValues(array: Uint8Array<ArrayBuffer>): unknown;
 }
 
 /** The browser's `window` surface, narrowed to what the module reads. */
@@ -54,7 +54,7 @@ export interface TelemetryWindow {
   location: { href: string };
   document: DocumentLike;
   performance: PerformanceLike;
-  crypto?: CryptoLike;
+  crypto: CryptoLike;
   addEventListener(
     type: "error" | "unhandledrejection" | "pagehide",
     listener: (event: unknown) => void,
@@ -202,11 +202,7 @@ function rejectionLocation(
 /** Hexadecimal random bytes from the browser's cryptographic source. */
 function randomHex(win: TelemetryWindow, bytes: number): string {
   const values = new Uint8Array(bytes);
-  if (win.crypto?.getRandomValues) {
-    win.crypto.getRandomValues(values);
-  } else {
-    for (let i = 0; i < values.length; i++) values[i] = Math.floor(Math.random() * 256);
-  }
+  win.crypto.getRandomValues(values);
   if (values.every((value) => value === 0)) values[bytes - 1] = 1;
   return Array.from(values, (value) => value.toString(16).padStart(2, "0")).join("");
 }
@@ -225,30 +221,18 @@ function defaultDeps(): Deps {
     addEventListener: (type, listener) => win.document.addEventListener(type, listener),
     removeEventListener: (type, listener) => win.document.removeEventListener(type, listener),
   };
-  const perf = win.performance as Performance & {
-    getEntriesByType?: (type: string) => PerformanceEntryList;
-  };
-  const observerCtor =
-    (win as unknown as { PerformanceObserver?: typeof PerformanceObserver }).PerformanceObserver ??
-    (typeof PerformanceObserver === "function" ? PerformanceObserver : undefined);
   const performance: PerformanceLike = {
     getEntriesByType: (type) =>
-      typeof perf?.getEntriesByType === "function"
-        ? (perf.getEntriesByType(type) as unknown as Array<Record<string, unknown>>)
-        : [],
-    ...(observerCtor
-      ? {
-          observePaint: (callback: (fcpMs: number) => void) => {
-            const observer = new observerCtor((list: PerformanceObserverEntryList) => {
-              for (const entry of list.getEntries()) {
-                if (entry.name === "first-contentful-paint") callback(timing(entry.startTime));
-              }
-            });
-            observer.observe({ type: "paint", buffered: true });
-            return () => observer.disconnect();
-          },
+      win.performance.getEntriesByType(type) as unknown as Array<Record<string, unknown>>,
+    observePaint: (callback) => {
+      const observer = new win.PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.name === "first-contentful-paint") callback(timing(entry.startTime));
         }
-      : {}),
+      });
+      observer.observe({ type: "paint", buffered: true });
+      return () => observer.disconnect();
+    },
   };
   return {
     fetch: (input, init) => globalThis.fetch(input, init),
@@ -258,13 +242,7 @@ function defaultDeps(): Deps {
       location: { href: win.location.href },
       document: doc,
       performance,
-      crypto: win.crypto
-        ? {
-            getRandomValues: (array) => {
-              win.crypto.getRandomValues(array);
-            },
-          }
-        : undefined,
+      crypto: win.crypto,
       addEventListener: (type, listener) => win.addEventListener(type, listener as EventListener),
       removeEventListener: (type, listener) =>
         win.removeEventListener(type, listener as EventListener),
@@ -324,10 +302,6 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
   };
 
   let stopped = false;
-  let stopNow = () => {
-    stopped = true;
-    pending.length = 0;
-  };
 
   /** Sends one encoded batch, stopping the module when the intake refuses it. */
   const sendBatch = (lines: string[], keepalive: boolean) => {
@@ -343,7 +317,7 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
       const result = deps.fetch("/api/telemetry/browser", init);
       void Promise.resolve(result).then(
         (response) => {
-          if (response.status === 401) stopNow();
+          if (response.status === 401) stop();
         },
         () => {},
       );
@@ -373,7 +347,8 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
       bytes += lineBytes + (batch.length > 0 ? 1 : 0);
       batch.push(line);
     }
-    if (batch.length > 0) sendBatch(batch, keepalive);
+    // The queue was not empty, so the last batch holds at least one record.
+    sendBatch(batch, keepalive);
   };
 
   // The page load, from the navigation timing and the first contentful paint.
@@ -400,7 +375,7 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
     });
   }
   // First contentful paint can arrive after the navigation entry.
-  const stopPaint = win.performance.observePaint?.((fcpMs) => {
+  const stopPaint = win.performance.observePaint((fcpMs) => {
     const load = pending.find(
       (record): record is PendingPageLoad => record.kind === "page_load" && record.fcpMs === null,
     );
@@ -457,7 +432,7 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
     if (stopped) return;
     stopped = true;
     deps.timers.clearInterval(interval);
-    stopPaint?.();
+    stopPaint();
     win.removeEventListener("error", onError);
     win.removeEventListener("unhandledrejection", onRejection);
     win.removeEventListener("pagehide", onPageHide);
@@ -469,7 +444,6 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
       // Telemetry never changes what the dashboard does.
     }
   };
-  stopNow = stop;
 
   return {
     apiCall(method: string, route: string) {

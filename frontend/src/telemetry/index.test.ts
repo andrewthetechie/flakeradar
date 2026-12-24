@@ -57,6 +57,7 @@ function harness(
         : type === "paint"
           ? (options.paint ?? [])
           : [],
+    observePaint: () => () => {},
   };
   const win: TelemetryWindow = {
     location: { href: "http://localhost:8000/?repo=demo/shop" },
@@ -456,6 +457,189 @@ describe("startTelemetry", () => {
     expect(h.fetch).toHaveBeenCalledTimes(1);
     telemetry.stop();
     expect(onStopped).toHaveBeenCalledTimes(1);
+  });
+});
+
+function sentRecords(h: Harness): Array<Record<string, unknown>> {
+  h.tick();
+  return bodiesOf(h).flatMap((body) => body.records);
+}
+
+describe("startTelemetry with hostile or odd values", () => {
+  it("names a thrown non-error Error and sends no location it cannot read", () => {
+    const h = harness();
+    const telemetry = start(h);
+    h.fire("error", { error: "SECRET-STRING", filename: "", lineno: -1, colno: "x" });
+    h.fire("error", { error: { name: "" }, filename: 7 });
+    h.fire("error", { error: { name: 7 }, filename: "http://[" });
+    h.fire("unhandledrejection", { reason: "SECRET-REASON" });
+    h.fire("unhandledrejection", { reason: { stack: "no location here" } });
+    h.fire("unhandledrejection", { reason: {} });
+    const records = sentRecords(h);
+    expect(records).toHaveLength(6);
+    for (const record of records) {
+      expect(record).toMatchObject({ error_type: "Error", script: "", line: 0, column: 0 });
+    }
+    expect(String(callOf(h)[1].body)).not.toContain("SECRET");
+    telemetry.stop();
+  });
+
+  it("reads the location a rejection names in fileName and lineNumber", () => {
+    const h = harness();
+    const telemetry = start(h);
+    h.fire("unhandledrejection", {
+      reason: {
+        name: "TypeError",
+        fileName: "http://localhost:8000/assets/app.js",
+        lineNumber: 3,
+        columnNumber: 9,
+      },
+    });
+    expect(sentRecords(h)[0]).toMatchObject({ script: "/assets/app.js", line: 3, column: 9 });
+    telemetry.stop();
+  });
+
+  it("drops an event or call it cannot read and records the next one", () => {
+    const h = harness();
+    let broken = false;
+    const telemetry = startTelemetry({
+      fetch: h.fetch as unknown as typeof fetch,
+      now: () => {
+        if (broken) throw new Error("no clock");
+        return h.now();
+      },
+      timers: h.timers,
+      window: h.win,
+    });
+    const hostile = {
+      get error(): never {
+        throw new Error("hostile");
+      },
+      get reason(): never {
+        throw new Error("hostile");
+      },
+    };
+    const call = telemetry.apiCall("GET", "/api/repos");
+    broken = true;
+    expect(() => {
+      h.fire("error", hostile);
+      h.fire("unhandledrejection", hostile);
+      call.done(200);
+    }).not.toThrow();
+    broken = false;
+    telemetry.apiCall("GET", "/api/tests").done(200);
+    expect(sentRecords(h).map((record) => record.route)).toEqual(["/api/tests"]);
+    telemetry.stop();
+  });
+
+  it("stops even when the stop callback throws", () => {
+    const h = harness();
+    const telemetry = startTelemetry({
+      timers: h.timers,
+      window: h.win,
+      onStopped: () => {
+        throw new Error("broken");
+      },
+    });
+    expect(() => telemetry.stop()).not.toThrow();
+    expect(h.cleared()).toBe(true);
+  });
+
+  it("never sends an all-zero trace or span id", () => {
+    const h = harness();
+    h.win.crypto = { getRandomValues: () => {} };
+    const telemetry = start(h);
+    expect(telemetry.apiCall("GET", "/api/tests").traceparent).toBe(
+      `00-${"0".repeat(31)}1-${"0".repeat(15)}1-01`,
+    );
+    telemetry.stop();
+  });
+
+  it("uses the load event when the duration is missing and ignores a paint with no page load", () => {
+    const h = harness({ navigation: [{ startTime: 5, loadEventEnd: 105 }] });
+    let paint: (ms: number) => void = () => {};
+    h.win.performance.observePaint = (callback) => {
+      paint = callback;
+      return () => {};
+    };
+    const telemetry = start(h);
+    expect(sentRecords(h)[0]).toMatchObject({ type: "page_load", duration_ms: 100 });
+    paint(420);
+    h.tick();
+    expect(h.fetch).toHaveBeenCalledTimes(1);
+    telemetry.stop();
+  });
+});
+
+describe("startTelemetry in the browser", () => {
+  it("reads the page, sends on the timer and on hiding, and lets go at stop", () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+    const disconnect = vi.fn();
+    let paint: PerformanceObserverCallback = () => {};
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal(
+      "PerformanceObserver",
+      class {
+        constructor(callback: PerformanceObserverCallback) {
+          paint = callback;
+        }
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
+    const entries = vi
+      .spyOn(window.performance, "getEntriesByType")
+      .mockImplementation((type) =>
+        type === "navigation"
+          ? ([{ startTime: 0, duration: 90 }] as unknown as PerformanceEntryList)
+          : [],
+      );
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const records = (index: number) => {
+      const init = (fetch.mock.calls[index] as unknown as [string, RequestInit])[1];
+      return (JSON.parse(String(init.body)) as { records: Array<Record<string, unknown>> }).records;
+    };
+    // A listener of the test's own keeps vitest from failing on the dispatched errors.
+    const swallow = (event: Event) => event.preventDefault();
+    window.addEventListener("error", swallow);
+    try {
+      const telemetry = startTelemetry();
+      const list = {
+        getEntries: () => [
+          { name: "first-paint", startTime: 10 },
+          { name: "first-contentful-paint", startTime: 40 },
+        ],
+      } as unknown as PerformanceObserverEntryList;
+      paint(list, {} as PerformanceObserver);
+      vi.advanceTimersByTime(BATCH_INTERVAL_MS);
+      expect(records(0)).toEqual([
+        expect.objectContaining({ type: "page_load", duration_ms: 90, fcp_ms: 40 }),
+      ]);
+
+      const call = telemetry.apiCall("GET", "/api/tests");
+      expect(call.traceparent).not.toContain("0".repeat(16));
+      call.done(200);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(records(1)).toEqual([expect.objectContaining({ type: "api" })]);
+
+      window.dispatchEvent(new ErrorEvent("error", { error: new RangeError("x") }));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(records(2)).toEqual([expect.objectContaining({ error_type: "RangeError" })]);
+
+      telemetry.stop();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      window.dispatchEvent(new ErrorEvent("error", { error: new RangeError("x") }));
+      window.dispatchEvent(new Event("pagehide"));
+      vi.advanceTimersByTime(BATCH_INTERVAL_MS);
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally {
+      window.removeEventListener("error", swallow);
+      entries.mockRestore();
+      visibility.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });
 
