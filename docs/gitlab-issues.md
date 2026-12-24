@@ -40,7 +40,8 @@ request.
 FlakeRadar opens one issue for each flaky test or job, with the Tracker's issue
 label. It opens issues after it processes a report, never while it accepts an
 upload. GitLab accepts issue descriptions up to 1,048,576 characters, and
-FlakeRadar shortens a longer body to that limit.
+FlakeRadar shortens a longer body to that limit. GitLab accepts issue titles up
+to 255 characters, and FlakeRadar shortens a longer title to 255.
 
 **Test connection** proves that the token signs in. It does not prove the `api`
 scope or access to the Destination; the first filed issue does.
@@ -83,7 +84,8 @@ issue key (`#12` or `12`) or its URL. Both GitLab issue URL forms work:
 - `https://gitlab.com/group/project/-/work_items/12`
 
 The issue must be in the Repo's Tracker, in the Repo itself or in its
-Destination. Anything else answers `422`. When the Tracker has a credential,
+Destination. Anything else answers `422`. A refused credential answers `503`,
+and the Trackers page shows the error. When the Tracker has a credential,
 FlakeRadar reads the issue before it stores the link. A GitLab Tracker without
 a credential accepts links and builds the URL, but files and checks nothing.
 

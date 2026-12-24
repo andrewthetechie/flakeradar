@@ -233,7 +233,7 @@ fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
     let github = body_for("acme/app", Some(&github_forge()));
     assert!(
         github.contains(
-            "- **Permalink (last failing commit):** https://github.com/acme/app/blob/abc/tests/test_cart.py#L12"
+            "- **Permalink (last failing commit):** <https://github.com/acme/app/blob/abc/tests/test_cart.py#L12>"
         ),
         "{github}"
     );
@@ -244,7 +244,7 @@ fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
     let gitlab = body_for("group/sub/app", Some(&gitlab_forge));
     assert!(
         gitlab.contains(
-            "- **Permalink (last failing commit):** https://gitlab.example/group/sub/app/-/blob/abc/tests/test_cart.py#L12"
+            "- **Permalink (last failing commit):** <https://gitlab.example/group/sub/app/-/blob/abc/tests/test_cart.py#L12>"
         ),
         "{gitlab}"
     );
@@ -255,12 +255,94 @@ fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
     let forgejo = body_for("acme/app", Some(&forgejo_forge));
     assert!(
         forgejo.contains(
-            "- **Permalink (last failing commit):** https://codeberg.org/acme/app/src/commit/abc/tests/test_cart.py#L12"
+            "- **Permalink (last failing commit):** <https://codeberg.org/acme/app/src/commit/abc/tests/test_cart.py#L12>"
         ),
         "{forgejo}"
     );
     let unknown = body_for("acme/app", None);
     assert!(!unknown.contains("Permalink"), "{unknown}");
+}
+
+#[test]
+fn a_permalink_with_a_port_keeps_the_host_and_port_together() {
+    let test = TestRow {
+        id: 1,
+        classname: "tests.test_cart".to_owned(),
+        name: "test_total".to_owned(),
+        suite: "unit".to_owned(),
+        file: Some("tests/test_cart.py".to_owned()),
+        line: Some(12),
+        fingerprint: digest("unit", "tests.test_cart", "test_total"),
+        flakiness_score: score(0.5),
+        confirmed_flake_count: 1,
+    };
+    let recent = [RecentExecution {
+        status: ExecutionStatus::Failed,
+        message: "AssertionError".to_owned(),
+        details: None,
+        commit_sha: "abc".to_owned(),
+        branch: "main".to_owned(),
+        created_at: FIXTURE_INSTANT,
+    }];
+    let settings = gh_settings(&[]);
+    let body_for = |repo: &str, forge: Option<&RepoSourceForge>| {
+        github::test_issue_body(
+            &test,
+            &recent,
+            context(repo, "unit", "", forge),
+            &settings,
+            BODY_MAX,
+        )
+    };
+    for (body, repo, kind, expected) in [
+        (
+            body_for(
+                "acme/app",
+                Some(&RepoSourceForge {
+                    kind: ForgeKind::GitHub,
+                    base: "http://github.example.com:8443".to_owned(),
+                }),
+            ),
+            "acme/app",
+            ForgeKind::GitHub,
+            "<http://github.example.com:8443/acme/app/blob/abc/tests/test_cart.py#L12>",
+        ),
+        (
+            body_for(
+                "group/sub/app",
+                Some(&RepoSourceForge {
+                    kind: ForgeKind::GitLab,
+                    base: "http://gitlab.example.com:8929".to_owned(),
+                }),
+            ),
+            "group/sub/app",
+            ForgeKind::GitLab,
+            "<http://gitlab.example.com:8929/group/sub/app/-/blob/abc/tests/test_cart.py#L12>",
+        ),
+        (
+            body_for(
+                "acme/app",
+                Some(&RepoSourceForge {
+                    kind: ForgeKind::Forgejo,
+                    base: "http://forgejo.example.com:3000".to_owned(),
+                }),
+            ),
+            "acme/app",
+            ForgeKind::Forgejo,
+            "<http://forgejo.example.com:3000/acme/app/src/commit/abc/tests/test_cart.py#L12>",
+        ),
+    ] {
+        let line = body
+            .lines()
+            .find(|line| line.starts_with("- **Permalink"))
+            .expect("a permalink line");
+        assert_eq!(
+            line,
+            format!("- **Permalink (last failing commit):** {expected}"),
+            "{repo} {kind:?}"
+        );
+        assert!(!line.contains('\u{200b}'), "{repo} {kind:?}: {line}");
+    }
 }
 
 #[test]
@@ -566,7 +648,7 @@ async fn a_filed_body_uses_the_tracker_forge_when_the_repo_has_no_manual_forge()
     let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
     let text = body["body"].as_str().expect("a body");
     let expected = format!(
-        "- **Permalink (last failing commit):** {}/acme/app/blob/abcdef1234567890/tests/test_cart.py#L12",
+        "- **Permalink (last failing commit):** <{}/acme/app/blob/abcdef1234567890/tests/test_cart.py#L12>",
         server.uri()
     );
     assert!(text.contains(&expected), "{text}");

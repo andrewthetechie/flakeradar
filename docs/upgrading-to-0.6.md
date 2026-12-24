@@ -184,6 +184,11 @@ Other API changes:
 - `GET /api/admin/repos` and `PUT /api/admin/repos/assignment` carry
   `forge_kind`, `forge_address`, `effective_forge_kind` and
   `effective_forge_address`.
+- `PUT /api/tests/{id}/issue` and `PUT /api/jobs/{id}/issue` answer `503` when
+  the Tracker's credential is refused, and `422` for a key-only link to a
+  GitLab issue that moved. A GitLab Tracker refuses a label with a comma.
+- An issue title is shortened to 255 characters on GitLab and Forgejo and to
+  256 on GitHub.
 - Repos that existed keep `github.com`. A Repo created after the upgrade whose
   uploads are JUnit only gets no source link until a forge Tracker is its
   default or its Source forge is set.

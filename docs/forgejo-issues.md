@@ -25,6 +25,12 @@ Set the issue label and the declined label on the Tracker. A new Tracker uses
 Destination and reuses one that exists. Forgejo assigns labels by numeric ID,
 and it drops an unknown ID without an error. FlakeRadar checks the label after
 it creates an issue and adds the label again when the answer did not apply it.
+When the label is still missing after that, FlakeRadar keeps the issue and
+writes `tracker.forgejo.label_missing` to the log. The issue has no
+`flakeradar` label; the link in FlakeRadar is correct. Add the label by hand.
+
+Forgejo accepts issue titles up to 255 characters, and FlakeRadar shortens a
+longer title to 255.
 
 FlakeRadar is tested against Forgejo 17. Gitea may work with a Forgejo Tracker
 when its address is set, but it is not tested.
