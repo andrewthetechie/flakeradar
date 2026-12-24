@@ -37,6 +37,8 @@ struct TrackerPass {
     accepted: bool,
     last_error: Option<String>,
     unreadable_destinations: BTreeSet<String>,
+    deferred_rows: BTreeSet<(EntityKind, i32)>,
+    sent_batches: BTreeSet<Vec<(EntityKind, i32)>>,
     done: bool,
 }
 
@@ -91,6 +93,8 @@ impl SyncPass {
                 accepted: false,
                 last_error: None,
                 unreadable_destinations: BTreeSet::new(),
+                deferred_rows: BTreeSet::new(),
+                sent_batches: BTreeSet::new(),
                 done,
             });
         }
@@ -281,6 +285,16 @@ async fn slice_tracker(
         if pending.is_empty() {
             continue;
         }
+        let signature: Vec<(EntityKind, i32)> = pending
+            .iter()
+            .map(|(target, row, _)| (*target, row.entity_id))
+            .collect();
+        if state.sent_batches.contains(&signature) {
+            state.rows.clear();
+            state.done = true;
+            break;
+        }
+        state.sent_batches.insert(signature);
         let result = if let Some(error) = plan_error {
             Err(error)
         } else {
@@ -510,6 +524,17 @@ async fn slice_tracker(
                     break;
                 }
                 if !retry.is_empty() {
+                    let already_deferred = retry.iter().any(|(target, row)| {
+                        state.deferred_rows.contains(&(*target, row.entity_id))
+                    });
+                    if already_deferred {
+                        state.rows.clear();
+                        state.done = true;
+                        break;
+                    }
+                    for (target, row) in &retry {
+                        state.deferred_rows.insert((*target, row.entity_id));
+                    }
                     retry.extend(std::mem::take(&mut state.rows));
                     state.rows = retry;
                     break;

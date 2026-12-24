@@ -54,7 +54,7 @@ and remembered closes stay on the Tracker.
 Click `Test connection` to call the Tracker and write its health. Filing,
 checking issues, and testing the connection update `last_success_at` or
 `last_error_at` and `last_error`. The issue-state sync reads due links in
-batches; a failed read leaves unanswered links due for the next pass. Replacing
+batches; a failed or unanswered read leaves those links due for the next pass. Replacing
 the credential, and a start-up that encrypts it again under a new key, clear the
 last error. The next call writes it again when it fails. After you save a
 credential, the page tests the connection.

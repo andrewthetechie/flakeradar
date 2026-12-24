@@ -869,22 +869,16 @@ impl GitLabTracker {
                 Ok(outcomes.into_values().collect())
             }
             Verdict::NotFound => {
-                if budget_spent(budget) {
-                    return Ok(issues.iter().map(|_| IssueOutcome::Unavailable).collect());
-                }
-                match self.destination_readable(destination, true).await {
-                    Ok(destination_readable) => Ok(issues
-                        .iter()
-                        .map(|_| IssueOutcome::NotFound {
-                            destination_readable,
-                        })
-                        .collect()),
-                    Err(error) if token_wide(&error) => Err(error),
-                    Err(error) => Ok(issues
-                        .iter()
-                        .map(|_| IssueOutcome::Failed(error.clone()))
-                        .collect()),
-                }
+                let mut outcomes: BTreeMap<usize, IssueOutcome> = BTreeMap::new();
+                let missing: Vec<(usize, &IssueRef, i32)> = issues
+                    .iter()
+                    .zip(iids)
+                    .enumerate()
+                    .map(|(index, (issue, iid))| (index, *issue, *iid))
+                    .collect();
+                self.read_missing_issues(destination, missing, &mut outcomes, budget)
+                    .await?;
+                Ok(outcomes.into_values().collect())
             }
             _ => {
                 let error = failure(&answer, Success::Fetched);
@@ -900,7 +894,7 @@ impl GitLabTracker {
         }
     }
 
-    /// Proves each trusted-list missing issue through the single-issue endpoint.
+    /// Proves each missing issue through the single-issue endpoint.
     async fn read_missing_issues(
         &self,
         destination: &str,
@@ -908,14 +902,15 @@ impl GitLabTracker {
         outcomes: &mut BTreeMap<usize, IssueOutcome>,
         budget: Option<&StateReadBudget<'_>>,
     ) -> Result<(), TrackerError> {
-        let mut stopped_by_budget = false;
         let mut probe: Option<Result<bool, TrackerError>> = None;
-        for (index, issue, iid) in missing {
-            if stopped_by_budget || budget_spent(budget) {
-                stopped_by_budget = true;
+        let mut missing = missing.into_iter();
+        let mut worked = false;
+        while let Some((index, issue, iid)) = missing.next() {
+            if worked && budget_spent(budget) {
                 outcomes.insert(index, IssueOutcome::Unavailable);
                 continue;
             }
+            worked = true;
             let answer = self
                 .api
                 .get_issue(destination, iid)
@@ -937,10 +932,6 @@ impl GitLabTracker {
                 Verdict::NotFound => {
                     let readable = if let Some(cached) = &probe {
                         cached.clone()
-                    } else if budget_spent(budget) {
-                        stopped_by_budget = true;
-                        outcomes.insert(index, IssueOutcome::Unavailable);
-                        continue;
                     } else {
                         let attempt = match self.destination_readable(destination, true).await {
                             Ok(readable) => Ok(readable),
@@ -950,13 +941,36 @@ impl GitLabTracker {
                         probe = Some(attempt.clone());
                         attempt
                     };
-                    let outcome = match readable {
-                        Ok(destination_readable) => IssueOutcome::NotFound {
-                            destination_readable,
-                        },
-                        Err(error) => IssueOutcome::Failed(error),
-                    };
-                    outcomes.insert(index, outcome);
+                    match readable {
+                        Ok(true) => {
+                            outcomes.insert(
+                                index,
+                                IssueOutcome::NotFound {
+                                    destination_readable: true,
+                                },
+                            );
+                        }
+                        Ok(false) => {
+                            outcomes.insert(
+                                index,
+                                IssueOutcome::NotFound {
+                                    destination_readable: false,
+                                },
+                            );
+                            for (rest_index, _, _) in missing.by_ref() {
+                                outcomes.insert(
+                                    rest_index,
+                                    IssueOutcome::NotFound {
+                                        destination_readable: false,
+                                    },
+                                );
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            outcomes.insert(index, IssueOutcome::Failed(error));
+                        }
+                    }
                 }
                 _ => {
                     let error = failure(&answer, Success::Fetched);
@@ -982,10 +996,27 @@ impl GitLabTracker {
             .await
             .map_err(unreachable)?;
         match answer.classify(Success::Fetched) {
-            Verdict::Accepted => Ok(answer.json_object().is_some_and(|object| {
-                (!require_identity || project_identity_matches(object, destination))
-                    && project_issues_readable(object)
-            })),
+            Verdict::Accepted => match answer.json_object() {
+                None => Ok(false),
+                Some(object) => {
+                    if require_identity
+                        && !answer.redirected()
+                        && !project_identity_matches(object, destination)
+                    {
+                        return Err(TrackerError {
+                            verdict: Verdict::Other,
+                            retry_after: None,
+                            detail: format!(
+                                "GitLab project answer does not identify {destination}"
+                            ),
+                            remaining: None,
+                            status: Some(answer.status()),
+                            unstamped: false,
+                        });
+                    }
+                    Ok(project_issues_readable(object))
+                }
+            },
             Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound => Ok(false),
             _ => Err(TrackerError {
                 unstamped: true,

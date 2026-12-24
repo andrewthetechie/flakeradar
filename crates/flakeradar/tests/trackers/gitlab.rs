@@ -18,7 +18,7 @@ use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::trackers::TrackerRow;
 use flakeradar_test_support::{TEST_KEY, TestDb, make_tracker, settings};
 use serde_json::{Value as Json, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const TOKEN: &str = "glpat_secret_token_value";
@@ -1840,8 +1840,16 @@ async fn read_states_batch_reports_not_found_redirect_and_error_answers() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/api/v4/projects/acme%2Fapp"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues_enabled": false})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "path_with_namespace": "acme/app",
+            "issues_enabled": false,
+        })))
         .mount(&server)
         .await;
     let outcomes = direct_tracker(&server.uri())
@@ -1854,6 +1862,17 @@ async fn read_states_batch_reports_not_found_redirect_and_error_answers() {
             destination_readable: false
         }
     )));
+    let requests = server.received_requests().await.expect("record");
+    let paths: Vec<&str> = requests.iter().map(|request| request.url.path()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v4/projects/acme%2Fapp/issues",
+            "/api/v4/projects/acme%2Fapp/issues/12",
+            "/api/v4/projects/acme%2Fapp",
+        ],
+        "the list 404 proves the first issue and the unreadable project decides the rest"
+    );
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -2515,20 +2534,23 @@ async fn a_batch_project_probe_must_match_the_requested_project_and_say_issues_a
     let cases = [
         (
             json!({"id": 4, "path_with_namespace": "acme/app", "issues_access_level": "enabled"}),
-            true,
+            Some(true),
         ),
         (
             json!({"id": 9, "path_with_namespace": "other/app", "issues_access_level": "enabled"}),
-            false,
+            None,
         ),
         (
             json!({"id": 4, "path_with_namespace": "acme/app", "issues_access_level": "disabled"}),
-            false,
+            Some(false),
         ),
-        (json!({"id": 4, "path_with_namespace": "acme/app"}), true),
-        (json!([]), false),
+        (
+            json!({"id": 4, "path_with_namespace": "acme/app"}),
+            Some(true),
+        ),
+        (json!([]), Some(false)),
     ];
-    for (body, readable) in cases {
+    for (body, expected) in cases {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v4/projects/acme%2Fapp/issues"))
@@ -2563,15 +2585,28 @@ async fn a_batch_project_probe_must_match_the_requested_project_and_say_issues_a
             matches!(outcomes.first(), Some(IssueOutcome::Open(_))),
             "{body}"
         );
-        assert!(
-            matches!(
-                outcomes.get(1),
-                Some(IssueOutcome::NotFound {
-                    destination_readable
-                }) if *destination_readable == readable
+        match expected {
+            Some(readable) => assert!(
+                matches!(
+                    outcomes.get(1),
+                    Some(IssueOutcome::NotFound {
+                        destination_readable
+                    }) if *destination_readable == readable
+                ),
+                "{body}: {outcomes:?}"
             ),
-            "{body}: {outcomes:?}"
-        );
+            None => assert!(
+                matches!(
+                    outcomes.get(1),
+                    Some(IssueOutcome::Failed(error))
+                        if error.verdict == Verdict::Other
+                            && error.status == Some(200)
+                            && !error.unstamped
+                            && error.detail == "GitLab project answer does not identify acme/app"
+                ),
+                "{body}: {outcomes:?}"
+            ),
+        }
     }
 
     // A numeric destination matches the project id.
@@ -2646,9 +2681,11 @@ async fn a_batch_project_probe_must_match_the_requested_project_and_say_issues_a
         .expect("the batch reads");
     assert!(matches!(
         outcomes.get(1),
-        Some(IssueOutcome::NotFound {
-            destination_readable: false
-        })
+        Some(IssueOutcome::Failed(error))
+            if error.verdict == Verdict::Other
+                && error.status == Some(200)
+                && !error.unstamped
+                && error.detail == "GitLab project answer does not identify 4"
     ));
 }
 
@@ -2932,5 +2969,111 @@ async fn a_missing_iids_single_read_error_is_token_wide_or_keeps_answered_rows()
     assert_eq!(
         error.detail,
         "Redirected to another origin without the credential. Set the address to the final URL."
+    );
+}
+
+#[tokio::test]
+async fn a_list_404_proves_each_iid_through_the_single_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "iid": 12,
+            "state": "opened",
+            "references": {"short": "#12"},
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues/13"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "path_with_namespace": "acme/app",
+            "issues_enabled": true,
+        })))
+        .mount(&server)
+        .await;
+    let issues = [
+        issue_ref("acme/app", "12", "#12", ""),
+        issue_ref("acme/app", "13", "#13", ""),
+    ];
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("the list 404 falls back to single reads");
+    assert!(matches!(
+        outcomes.first(),
+        Some(IssueOutcome::Open(found)) if found.issue_id == "12"
+    ));
+    assert!(matches!(
+        outcomes.get(1),
+        Some(IssueOutcome::NotFound {
+            destination_readable: true
+        })
+    ));
+    let requests = server.received_requests().await.expect("record");
+    let paths: Vec<&str> = requests.iter().map(|request| request.url.path()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v4/projects/acme%2Fapp/issues",
+            "/api/v4/projects/acme%2Fapp/issues/12",
+            "/api/v4/projects/acme%2Fapp/issues/13",
+            "/api/v4/projects/acme%2Fapp",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_list_404_with_a_gone_project_skips_the_remaining_issue_reads() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp/issues"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/api/v4/projects/acme%2Fapp/issues/[0-9]+$"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "404"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fapp"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "missing"})))
+        .mount(&server)
+        .await;
+    let issues: Vec<IssueRef> = (1..=100)
+        .map(|iid| issue_ref("acme/app", &iid.to_string(), &format!("#{iid}"), ""))
+        .collect();
+    let outcomes = direct_tracker(&server.uri())
+        .read_states(&issues)
+        .await
+        .expect("the list 404 falls back to one single read");
+    assert_eq!(outcomes.len(), 100);
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        IssueOutcome::NotFound {
+            destination_readable: false
+        }
+    )));
+    let requests = server.received_requests().await.expect("record");
+    let paths: Vec<&str> = requests.iter().map(|request| request.url.path()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v4/projects/acme%2Fapp/issues",
+            "/api/v4/projects/acme%2Fapp/issues/1",
+            "/api/v4/projects/acme%2Fapp",
+        ],
+        "one single read and one project probe decide all 100 missing issues"
     );
 }
