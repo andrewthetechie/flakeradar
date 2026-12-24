@@ -2,9 +2,11 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use opentelemetry::metrics::Meter;
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{AsyncInstrument, Meter};
 use sea_orm::DatabaseConnection;
 use tokio::task::AbortHandle;
 
@@ -15,6 +17,7 @@ use flakeradar_db::{
     report_status_counts, test_tier_counts,
 };
 
+use crate::telemetry::allow;
 use crate::totp_key::TotpKeys;
 
 /// The tiers the tier gauges report, in the order `/metrics` lists them.
@@ -283,23 +286,126 @@ impl Drop for GaugeTask {
     }
 }
 
+/// One completed read of every gauge and when it finished.
+#[derive(Debug)]
+struct Reading {
+    at: tokio::time::Instant,
+    samples: Vec<Sample>,
+}
+
+/// The latest reading, or `None` after a failed read or before the first one.
+type Cell = Arc<Mutex<Option<Reading>>>;
+
+fn guard(cell: &Cell) -> MutexGuard<'_, Option<Reading>> {
+    cell.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records the current gauge values on `meter`, reading the cell each export.
+fn install(meter: &Meter, cell: &Cell, interval: Duration) {
+    for index in 0..GAUGES.len() {
+        let def = &GAUGES[index];
+        let cell = Arc::clone(cell);
+        let mut builder = meter
+            .f64_observable_gauge(def.otel_name)
+            .with_description(def.help);
+        if !def.unit.is_empty() {
+            builder = builder.with_unit(def.unit);
+        }
+        let _ = builder
+            .with_callback(move |observer| observe(def, &cell, interval, observer))
+            .build();
+    }
+}
+
+/// Observes `def` from the cell, omitting it when the cell is empty or stale.
+fn observe(
+    def: &'static GaugeDef,
+    cell: &Cell,
+    interval: Duration,
+    observer: &dyn AsyncInstrument<f64>,
+) {
+    let reading = guard(cell);
+    let Some(reading) = reading.as_ref() else {
+        return;
+    };
+    if reading.at.elapsed() > interval.saturating_mul(2) {
+        return;
+    }
+    for sample in reading.samples.iter().filter(|sample| sample.def == def) {
+        let attributes = match (def.label, sample.label.as_deref()) {
+            (Some(label), Some(value)) if allow::metric_label(def.otel_name, label) => {
+                vec![KeyValue::new(label, value.to_owned())]
+            }
+            _ => Vec::new(),
+        };
+        observer.observe(sample.value, &attributes);
+    }
+}
+
+/// Reads the gauges into `cell`, emptying it when the database read fails.
+async fn refresh(cell: &Cell, pool: &DatabaseConnection, keys: &TotpKeys) {
+    let reading = match read(pool, keys).await {
+        Ok(samples) => Some(Reading {
+            at: tokio::time::Instant::now(),
+            samples,
+        }),
+        Err(_) => None,
+    };
+    *guard(cell) = reading;
+}
+
+/// Reads the gauges on `interval` until the task is aborted.
+async fn read_loop(cell: Cell, pool: DatabaseConnection, keys: TotpKeys, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        refresh(&cell, &pool, &keys).await;
+    }
+}
+
 /// Makes `meter` report the gauges, read every `interval` by a task of the
-/// current runtime. It registers nothing yet.
+/// current runtime.
+///
+/// The task reads once at start-up and then at each interval. A failed read
+/// empties the cell, and a value older than two intervals is never observed, so
+/// no export repeats an old value.
 #[must_use]
 pub fn register(
-    _meter: &Meter,
-    _pool: DatabaseConnection,
-    _keys: TotpKeys,
-    _interval: Duration,
+    meter: &Meter,
+    pool: DatabaseConnection,
+    keys: TotpKeys,
+    interval: Duration,
 ) -> GaugeTask {
-    GaugeTask::default()
+    // A zero period panics every interval timer; the settings check refuses it
+    // first, and this floor keeps a direct caller alive.
+    let interval = interval.max(Duration::from_millis(1));
+    let cell: Cell = Arc::new(Mutex::new(None));
+    install(meter, &cell, interval);
+    let task = tokio::spawn(read_loop(Arc::clone(&cell), pool, keys, interval));
+    GaugeTask(Some(task.abort_handle()))
 }
 
 #[cfg(test)]
 mod tests {
-    //! The scrape's rendering needs no database.
+    //! The scrape's rendering and the OTLP gauges.
 
-    use super::{GAUGES, Sample, render_prometheus, render_seconds};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use opentelemetry::KeyValue;
+    use opentelemetry::metrics::{AsyncInstrument, MeterProvider as _};
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+
+    use super::{
+        Cell, GAUGES, GaugeDef, GaugeTask, Reading, Sample, guard, install, observe, read_loop,
+        refresh, register, render_prometheus, render_seconds,
+    };
+    use crate::totp_key::TotpKeys;
 
     fn sample(index: usize, label: Option<&str>, value: f64, integer: bool) -> Sample {
         Sample {
@@ -419,5 +525,298 @@ mod tests {
         let body = render_prometheus(&samples);
         assert!(!body.contains("flakeradar_totp_unreadable_secrets"));
         assert!(body.contains("flakeradar_processor_leader 0"));
+    }
+
+    /// One captured OTLP gauge point.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Point {
+        name: String,
+        unit: String,
+        attributes: BTreeMap<String, String>,
+        value: f64,
+    }
+
+    /// Captures every gauge point an export carries.
+    #[derive(Debug)]
+    struct Capture(Arc<Mutex<Vec<Point>>>);
+
+    impl PushMetricExporter for Capture {
+        fn export(&self, metrics: &ResourceMetrics) -> impl Future<Output = OTelSdkResult> + Send {
+            let mut found = Vec::new();
+            for scope in metrics.scope_metrics() {
+                for metric in scope.metrics() {
+                    let AggregatedMetrics::F64(data) = metric.data() else {
+                        continue;
+                    };
+                    let MetricData::Gauge(gauge) = data else {
+                        continue;
+                    };
+                    for dp in gauge.data_points() {
+                        let attributes = dp
+                            .attributes()
+                            .map(|pair| {
+                                (
+                                    pair.key.as_str().to_owned(),
+                                    pair.value.as_str().into_owned(),
+                                )
+                            })
+                            .collect();
+                        found.push(Point {
+                            name: metric.name().to_owned(),
+                            unit: metric.unit().to_owned(),
+                            attributes,
+                            value: dp.value(),
+                        });
+                    }
+                }
+            }
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = found;
+            std::future::ready(Ok(()))
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> Temporality {
+            Temporality::Cumulative
+        }
+    }
+
+    /// A provider whose gauge exports go to a shared capture.
+    struct Harness {
+        provider: SdkMeterProvider,
+        captured: Arc<Mutex<Vec<Point>>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let reader = PeriodicReader::builder(Capture(Arc::clone(&captured)))
+                .with_interval(Duration::from_secs(3600))
+                .build();
+            let provider = SdkMeterProvider::builder().with_reader(reader).build();
+            Self { provider, captured }
+        }
+
+        fn export(&self) -> Vec<Point> {
+            self.captured
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.provider.force_flush().expect("the provider flushes");
+            self.captured
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    /// Every gauge with one distinctive value and label.
+    fn all_samples() -> Vec<Sample> {
+        vec![
+            sample(0, Some("pending"), 2.0, true),
+            sample(0, Some("processed"), 1.0, true),
+            sample(0, Some("failed"), 0.0, true),
+            sample(1, None, 90.5, false),
+            sample(2, None, 1.0, true),
+            sample(3, Some("flaky"), 3.0, true),
+            sample(3, Some("suspect"), 0.0, true),
+            sample(3, Some("stable"), 0.0, true),
+            sample(4, Some("suspect"), 4.0, true),
+            sample(4, Some("flaky"), 0.0, true),
+            sample(4, Some("stable"), 0.0, true),
+            sample(5, Some("GitHub"), 0.0, true),
+            sample(6, None, 1_700_000_000.0, false),
+            sample(7, None, 1.0, true),
+        ]
+    }
+
+    /// A reader matching one observed sample.
+    #[derive(Default)]
+    struct Observed(Arc<Mutex<Vec<(f64, BTreeMap<String, String>)>>>);
+
+    impl Observed {
+        fn take(&self) -> Vec<(f64, BTreeMap<String, String>)> {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    impl AsyncInstrument<f64> for Observed {
+        fn observe(&self, measurement: f64, attributes: &[KeyValue]) {
+            let attributes = attributes
+                .iter()
+                .map(|pair| {
+                    (
+                        pair.key.as_str().to_owned(),
+                        pair.value.as_str().into_owned(),
+                    )
+                })
+                .collect();
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((measurement, attributes));
+        }
+    }
+
+    fn reading(samples: Vec<Sample>) -> Cell {
+        Arc::new(Mutex::new(Some(Reading {
+            at: tokio::time::Instant::now(),
+            samples,
+        })))
+    }
+
+    #[test]
+    fn install_exports_every_gauge_with_its_labels() {
+        let harness = Harness::new();
+        let meter = harness.provider.meter("test");
+        let cell = reading(all_samples());
+        install(&meter, &cell, Duration::from_secs(60));
+        let points = harness.export();
+        assert_eq!(points.len(), 14, "{points:?}");
+        let find = |name: &str, label: Option<(&str, &str)>| {
+            points
+                .iter()
+                .find(|point| {
+                    point.name == name
+                        && label.is_none_or(|(key, value)| {
+                            point.attributes.get(key).map(String::as_str) == Some(value)
+                        })
+                })
+                .unwrap_or_else(|| panic!("{name} {label:?} in {points:?}"))
+        };
+        let reports = find("flakeradar.reports", Some(("status", "pending")));
+        assert_eq!(reports.unit, "{report}");
+        assert_eq!(reports.value, 2.0);
+        assert_eq!(reports.attributes.len(), 1);
+        let oldest = find("flakeradar.oldest_pending_report_age", None);
+        assert_eq!(oldest.unit, "s");
+        assert_eq!(oldest.value, 90.5);
+        assert!(oldest.attributes.is_empty());
+        let leader = find("flakeradar.processor_leader", None);
+        assert_eq!(leader.unit, "");
+        assert_eq!(leader.value, 1.0);
+        let tests = find("flakeradar.tests", Some(("tier", "flaky")));
+        assert_eq!(tests.unit, "{test}");
+        assert_eq!(tests.value, 3.0);
+        let jobs = find("flakeradar.jobs", Some(("tier", "suspect")));
+        assert_eq!(jobs.unit, "{job}");
+        assert_eq!(jobs.value, 4.0);
+        let tracker = find("flakeradar.tracker_failing", Some(("tracker", "GitHub")));
+        assert_eq!(tracker.value, 0.0);
+        let last = find("flakeradar.last_report_processed_timestamp", None);
+        assert_eq!(last.unit, "s");
+        assert_eq!(last.value, 1_700_000_000.0);
+        let totp = find("flakeradar.totp_unreadable_secrets", None);
+        assert_eq!(totp.unit, "{user}");
+        assert_eq!(totp.value, 1.0);
+
+        *guard(&cell) = None;
+        assert!(
+            harness.export().is_empty(),
+            "an empty cell exports no gauge"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_or_unlisted_value_is_never_observed() {
+        let interval = Duration::from_secs(10);
+        let cell = reading(vec![
+            sample(0, Some("pending"), 2.0, true),
+            sample(2, None, 1.0, true),
+        ]);
+        let observer = Observed::default();
+        observe(&GAUGES[0], &cell, interval, &observer);
+        observe(&GAUGES[2], &cell, interval, &observer);
+        let seen = observer.take();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, 2.0);
+        assert_eq!(seen[0].1["status"], "pending");
+        assert_eq!(seen[1].0, 1.0);
+        assert!(seen[1].1.is_empty());
+
+        tokio::time::advance(interval * 2).await;
+        observe(&GAUGES[2], &cell, interval, &observer);
+        assert_eq!(observer.take().len(), 1, "two intervals is still fresh");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        observe(&GAUGES[2], &cell, interval, &observer);
+        assert!(
+            observer.take().is_empty(),
+            "older than two intervals is stale"
+        );
+
+        *guard(&cell) = None;
+        observe(&GAUGES[2], &cell, interval, &observer);
+        assert!(observer.take().is_empty(), "an empty cell observes nothing");
+
+        // A label the allow-list does not name for the instrument is dropped.
+        static UNLISTED: GaugeDef = GaugeDef {
+            otel_name: "flakeradar.unlisted",
+            unit: "",
+            prometheus_name: "flakeradar_unlisted",
+            help: "unlisted",
+            label: Some("repo"),
+        };
+        let cell = reading(vec![Sample {
+            def: &UNLISTED,
+            label: Some("acme/secret".to_owned()),
+            value: 1.0,
+            integer: true,
+        }]);
+        observe(&UNLISTED, &cell, interval, &observer);
+        let seen = observer.take();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_read_loop_fills_the_cell_and_a_failed_read_empties_it() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let cell: Cell = Arc::new(Mutex::new(None));
+        let task = tokio::spawn(read_loop(
+            Arc::clone(&cell),
+            db.connection().clone(),
+            TotpKeys::default(),
+            Duration::from_secs(3600),
+        ));
+        flakeradar_test_support::wait_until("the gauge task reads the database", || async {
+            guard(&cell).is_some()
+        })
+        .await;
+        let samples = guard(&cell).as_ref().expect("the reading").samples.clone();
+        assert!(samples.iter().any(|sample| sample.def == &GAUGES[7]));
+        task.abort();
+
+        db.connection()
+            .clone()
+            .close()
+            .await
+            .expect("the pool closes");
+        refresh(&cell, db.connection(), &TotpKeys::default()).await;
+        assert!(guard(&cell).is_none(), "a failed read leaves no old values");
+    }
+
+    #[tokio::test]
+    async fn register_returns_a_task_that_can_be_dropped_and_a_default_task_is_empty() {
+        let db = flakeradar_test_support::TestDb::new()
+            .await
+            .expect("a test database");
+        let harness = Harness::new();
+        let meter = harness.provider.meter("test");
+        let task = register(
+            &meter,
+            db.connection().clone(),
+            TotpKeys::default(),
+            Duration::ZERO,
+        );
+        drop(task);
+        drop(GaugeTask::default());
     }
 }
