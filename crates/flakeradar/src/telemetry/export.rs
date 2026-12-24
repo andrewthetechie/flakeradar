@@ -1,6 +1,6 @@
 //! The exporters: how they start, what they subscribe to and how they stop.
 
-// Rust guideline compliant 2026-07-21
+// Rust guideline compliant 2026-12-21
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -312,9 +312,9 @@ impl std::fmt::Debug for Sender {
     }
 }
 
-#[async_trait]
-impl HttpClient for Sender {
-    async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+impl Sender {
+    /// The exporter's own content headers and the checked ones, nothing else.
+    fn checked(&self, given: &HeaderMap) -> HeaderMap {
         let own = [
             header::CONTENT_TYPE,
             header::CONTENT_ENCODING,
@@ -322,12 +322,22 @@ impl HttpClient for Sender {
         ];
         let mut headers = HeaderMap::new();
         for name in own {
-            if let Some(value) = request.headers().get(&name) {
+            if let Some(value) = given.get(&name) {
                 let _ = headers.insert(name, value.clone());
             }
         }
         headers.extend(self.headers.clone());
-        *request.headers_mut() = headers;
+        headers
+    }
+}
+
+#[async_trait]
+impl HttpClient for Sender {
+    // Keep branches out of this body: rustc can give an `async_trait` body branch
+    // mappings with no code region, and `llvm-cov export -format=lcov` segfaults
+    // on such a function (seen with nightly-2026-10-25).
+    async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        *request.headers_mut() = self.checked(request.headers());
         self.client.send_bytes(request).await
     }
 }
