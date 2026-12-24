@@ -28,8 +28,8 @@ use flakeradar_core::model::ReportStatus;
 use flakeradar_core::notify::WebhookFormat;
 use flakeradar_db::entities::{projects, reports};
 use flakeradar_db::{
-    DbError, DbSettings, WORKER_LOCK_KEY, clock::MonotonicClock, processing::ProcessOutcome,
-    processing::ProcessingSettings,
+    DATABASE_APPLICATION_NAME, DbError, DbSettings, WORKER_LOCK_KEY, clock::MonotonicClock,
+    processing::ProcessOutcome, processing::ProcessingSettings,
 };
 use flakeradar_test_support::{
     CapturedLog, CountingLock, CountingPruner, FailingLock, FailingOnceProcessor,
@@ -42,6 +42,7 @@ use sea_orm::{
     ConnectionTrait as _, DatabaseConnection, DbBackend, EntityTrait, QueryOrder as _, Statement,
 };
 use serde_json::Value as Json;
+use tokio::sync::{Notify, Semaphore};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -973,6 +974,65 @@ async fn release_processor_lock(session: DatabaseConnection) {
     session.close().await.expect("the holder's session closes");
 }
 
+/// A waiter that parks each standby sleep until the test lets it go once more.
+#[derive(Debug)]
+struct StepWaiter {
+    arrived: Notify,
+    permits: Semaphore,
+}
+
+impl StepWaiter {
+    /// A waiter with no permit, so the first sleep parks.
+    fn new() -> Self {
+        Self {
+            arrived: Notify::new(),
+            permits: Semaphore::new(0),
+        }
+    }
+
+    /// Lets one parked wait return.
+    fn allow_one(&self) {
+        self.permits.add_permits(1);
+    }
+
+    /// Resolves once the worker reaches a wait.
+    async fn next_wait(&self) {
+        self.arrived.notified().await;
+    }
+}
+
+impl Waiter for StepWaiter {
+    fn wait(&self, _delay: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.arrived.notify_one();
+            let permit = self
+                .permits
+                .acquire()
+                .await
+                .expect("the waiter's semaphore is never closed");
+            permit.forget();
+        })
+    }
+}
+
+/// Whether a session is queued for the processor lock in this database.
+async fn processor_lock_is_requested(db: &TestDb) -> bool {
+    db.connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM pg_locks \
+             WHERE locktype = 'advisory' AND classid = 0 AND objid::bigint = $1 \
+               AND objsubid = 1 AND NOT granted \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) AS waiting",
+            [WORKER_LOCK_KEY.into()],
+        ))
+        .await
+        .expect("the lock request query runs")
+        .expect("the lock request query returns a row")
+        .try_get("", "waiting")
+        .expect("the answer is a boolean")
+}
+
 /// A worker that cannot lead because `holder` took the lock, with a manual clock.
 fn standby_under(
     db: &TestDb,
@@ -1108,6 +1168,118 @@ async fn a_foreign_lock_holder_warns_once_after_the_threshold_and_when_it_ends()
         log.lines()
     );
     worker.stop().await;
+}
+
+#[tokio::test]
+async fn a_flakeradar_replica_taking_the_lock_ends_a_foreign_outage_once() {
+    let db = TestDb::new().await.expect("a test database");
+    let foreign = hold_processor_lock(&db, "foreign-holder").await;
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let step = Arc::new(StepWaiter::new());
+    let processor = Arc::new(ScriptedProcessor::empty());
+    let worker = Arc::new(
+        worker(&db, shared_lock(&counted), fast())
+            .with_processor(shared_processor(&processor))
+            .with_monotonic(shared_monotonic(&monotonic))
+            .with_waiter(shared_waiter(&step)),
+    );
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+
+    // The first standby attempt records when it saw the lock taken and parks.
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 1);
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .is_empty(),
+        "no warning before the threshold: {}",
+        log.lines()
+    );
+
+    // Past the threshold, the foreign holder is named once.
+    monotonic.set(61.0);
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 2);
+    let warning = log.lines_holding("not FlakeRadar holds the Report processor lock");
+    assert_eq!(
+        warning.len(),
+        1,
+        "the foreign holder is warned once: {}",
+        log.lines()
+    );
+    assert!(
+        warning[0].contains("foreign-holder"),
+        "the warning names the holder: {}",
+        warning[0]
+    );
+
+    // Another FlakeRadar replica queues behind the foreign holder and takes the
+    // lock the moment the foreign session releases it.
+    let url = db.url().to_owned();
+    let newcomer = tokio::spawn(async move {
+        let session = flakeradar_db::connect_session(&url, DbSettings::default())
+            .await
+            .expect("the replica's session opens");
+        session
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT pg_advisory_lock($1)",
+                [WORKER_LOCK_KEY.into()],
+            ))
+            .await
+            .expect("the replica waits for and takes the processor lock");
+        session
+    });
+    wait_until("the replica queued for the processor lock", || async {
+        processor_lock_is_requested(&db).await
+    })
+    .await;
+    release_processor_lock(foreign).await;
+    let replica = newcomer.await.expect("the replica's task finished");
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        Some(DATABASE_APPLICATION_NAME.to_owned()),
+        "the replica holds the processor lock"
+    );
+
+    // The standby sees a FlakeRadar holder and logs the end of the outage once.
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 3);
+    assert_eq!(
+        log.lines_holding("the Report processor lock outage ended")
+            .len(),
+        1,
+        "the end of the outage is logged once: {}",
+        log.lines()
+    );
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .len()
+            == 1,
+        "the warning is not repeated after the outage: {}",
+        log.lines()
+    );
+    assert!(!worker.is_leader(), "the FlakeRadar replica keeps the lock");
+
+    // Later standby attempts under the replica neither warn nor end the outage
+    // again.
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 4);
+    assert_eq!(
+        log.lines_holding("the Report processor lock outage ended")
+            .len(),
+        1,
+        "the end stays once per outage: {}",
+        log.lines()
+    );
+    worker.stop().await;
+    release_processor_lock(replica).await;
 }
 
 #[tokio::test]

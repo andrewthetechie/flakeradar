@@ -553,18 +553,10 @@ impl ReportWorker {
         match action {
             WatchAction::Nothing => {}
             WatchAction::Warn(application_name) => {
-                tracing::warn!(
-                    name: "worker.processor.foreign_lock",
-                    application_name = ?application_name,
-                    seconds = FOREIGN_LOCK_WARNING_AFTER.as_secs(),
-                    "a database session that is not FlakeRadar holds the Report processor lock",
-                );
+                tracing::warn!(name: "worker.processor.foreign_lock", application_name = ?application_name, seconds = FOREIGN_LOCK_WARNING_AFTER.as_secs(), "a database session that is not FlakeRadar holds the Report processor lock");
             }
             WatchAction::Ended => {
-                tracing::info!(
-                    name: "worker.processor.foreign_lock_ended",
-                    "the Report processor lock outage ended",
-                );
+                tracing::info!(name: "worker.processor.foreign_lock_ended", "the Report processor lock outage ended");
             }
         }
     }
@@ -579,10 +571,7 @@ impl ReportWorker {
             reset_lock_watch(&mut watch)
         };
         if warned {
-            tracing::info!(
-                name: "worker.processor.foreign_lock_ended",
-                "the Report processor lock outage ended",
-            );
+            tracing::info!(name: "worker.processor.foreign_lock_ended", "the Report processor lock outage ended");
         }
     }
 
