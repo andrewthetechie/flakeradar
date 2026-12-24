@@ -169,7 +169,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
         ),
         (
             json!({"name": "Bad", "kind": "bogus", "address": "https://github.com"}),
-            "kind",
+            "documented fields",
         ),
         (
             json!({"name": "Bad", "kind": "github", "address": "ftp://example.com"}),

@@ -622,7 +622,10 @@ fn expect_status(
     operation: &str,
     token: &str,
 ) -> Result<(), TrackerError> {
-    if response.cross_origin_redirect {
+    if response.status == expected {
+        return Ok(());
+    }
+    if response.cross_origin_redirect && operation == "describe" {
         return Err(redirect_error(
             response.status,
             CROSS_ORIGIN_REDIRECT,
@@ -642,8 +645,12 @@ fn expect_status(
         };
         return Err(redirect_error(response.status, &detail, token));
     }
-    if response.status == expected {
-        return Ok(());
+    if response.cross_origin_redirect {
+        return Err(redirect_error(
+            response.status,
+            CROSS_ORIGIN_REDIRECT,
+            token,
+        ));
     }
     Err(response_error(response, operation, token))
 }
