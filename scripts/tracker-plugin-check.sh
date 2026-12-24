@@ -48,8 +48,7 @@ start_plugin() {
   PLUGIN_TOKEN="$TOKEN" python3 -u "$script" --port 0 "$@" >/dev/null 2>"$log" &
   PID=$!
   URL=""
-  local i
-  for i in $(seq 1 100); do
+  for _ in $(seq 1 100); do
     if grep -q '^Listening on http://' "$log" 2>/dev/null; then
       URL="$(sed -n 's/^Listening on \(http[^ ]*\).*/\1/p' "$log" | head -n 1)"
       break
