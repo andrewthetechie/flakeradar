@@ -228,9 +228,8 @@ function defaultDeps(): Deps {
   const perf = win.performance as Performance & {
     getEntriesByType?: (type: string) => PerformanceEntryList;
   };
-  const observerCtor =
-    (win as unknown as { PerformanceObserver?: typeof PerformanceObserver }).PerformanceObserver ??
-    (typeof PerformanceObserver === "function" ? PerformanceObserver : undefined);
+  const observerCtor = (win as unknown as { PerformanceObserver?: typeof PerformanceObserver })
+    .PerformanceObserver;
   const performance: PerformanceLike = {
     getEntriesByType: (type) =>
       typeof perf?.getEntriesByType === "function"
@@ -324,10 +323,6 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
   };
 
   let stopped = false;
-  let stopNow = () => {
-    stopped = true;
-    pending.length = 0;
-  };
 
   /** Sends one encoded batch, stopping the module when the intake refuses it. */
   const sendBatch = (lines: string[], keepalive: boolean) => {
@@ -343,7 +338,7 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
       const result = deps.fetch("/api/telemetry/browser", init);
       void Promise.resolve(result).then(
         (response) => {
-          if (response.status === 401) stopNow();
+          if (response.status === 401) stop();
         },
         () => {},
       );
@@ -373,7 +368,7 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
       bytes += lineBytes + (batch.length > 0 ? 1 : 0);
       batch.push(line);
     }
-    if (batch.length > 0) sendBatch(batch, keepalive);
+    sendBatch(batch, keepalive);
   };
 
   // The page load, from the navigation timing and the first contentful paint.
@@ -469,7 +464,6 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
       // Telemetry never changes what the dashboard does.
     }
   };
-  stopNow = stop;
 
   return {
     apiCall(method: string, route: string) {

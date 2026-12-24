@@ -88,7 +88,7 @@ const MATCHERS = ROUTES.map((route) => {
 
 /** The known route template `url` names, or `"other"`. */
 export function routeTemplate(url: string): string {
-  const path = url.split(/[?#]/)[0] ?? "";
+  const path = url.replace(/[?#].*$/s, "");
   const found = MATCHERS.find(({ pattern }) => pattern.test(path));
   return found ? found.route : "other";
 }
