@@ -20,7 +20,8 @@ use flakeradar_db::auth as db_auth;
 use flakeradar_db::clock::Clock as _;
 use flakeradar_db::link;
 use flakeradar_test_support::{
-    MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, Reply, SteppedClock, TestDb, send, settings,
+    CapturedLog, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, Reply, SteppedClock, TestDb,
+    send, settings,
 };
 use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
 use serde_json::{Value, json};
@@ -476,6 +477,51 @@ async fn a_link_login_sets_the_session_returns_to_the_page_and_spends_the_link()
     .await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     assert_eq!(reply.header("location").as_deref(), Some("/account#keys"));
+}
+
+#[tokio::test]
+async fn provider_callback_logs_hold_no_state_nonce_code_or_link_secret() {
+    let provider = MockProvider::start().await;
+    let (db, clock, app) = site(Some(provider.issuer()), ORIGIN).await;
+    let user = pending_user(&db, "ada", clock.now()).await;
+    add_link(&db, user, "link-log-secret", clock.now()).await;
+    let started = start(
+        &app,
+        &provider,
+        ORIGIN,
+        json!({"next": "/account", "link": "link-log-secret"}),
+        None,
+    )
+    .await;
+    let nonce = started
+        .url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "nonce").then_some(value.into_owned()))
+        .expect("a nonce query");
+    let (reply, logged) = CapturedLog::during_call(async {
+        callback(
+            &app,
+            Some(&provider),
+            &started.state,
+            Some(&started.code),
+            Some(&started.binding),
+            None,
+        )
+        .await
+    })
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
+    for secret in [
+        started.state.as_str(),
+        started.code.as_str(),
+        nonce.as_str(),
+        "link-log-secret",
+    ] {
+        assert!(
+            !logged.contains(secret),
+            "the callback log held {secret}: {logged}"
+        );
+    }
 }
 
 #[tokio::test]

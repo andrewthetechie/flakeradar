@@ -71,3 +71,7 @@ reviews the API tokens that person created.
   remove their access when another admin remains. The save ends their session.
 - FlakeRadar's OAuth server still serves MCP clients. The Identity provider signs
   people in to FlakeRadar and is not the MCP authorization server.
+- On HTTPS the provider-login cookie uses the `__Host-flakeradar_oidc` name and
+  `Path=/`. The `__Host-` prefix makes the browser refuse a cookie without
+  `Secure` and without `Path=/`. It also stops another subdomain from setting
+  the cookie the callback reads.

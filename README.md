@@ -60,7 +60,7 @@ A solo developer with a 30-second test suite does not need FlakeRadar.
 - A quarantine list tells your test runner which tests to skip.
 - An MCP server gives AI agents the worst flaky tests, with the data to fix
   them.
-- Optional GitHub, GitLab or Forgejo issues and Slack or webhook notifications
+- Optional GitHub, GitLab, Forgejo or plugin issues and Slack or webhook notifications
   tell you when a test or job becomes flaky. You can also link issues that other tools or
   people filed.
 - Users sign in with a password, or through one OIDC identity provider. An
