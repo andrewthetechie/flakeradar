@@ -2975,3 +2975,179 @@ async fn a_whole_request_404_or_410_keeps_every_link() {
         );
     }
 }
+
+#[derive(Clone)]
+struct OpenStatesResponder {
+    batches: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl Respond for OpenStatesResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Json = serde_json::from_slice(&request.body).expect("JSON");
+        let queries = body
+            .get("issues")
+            .and_then(Json::as_array)
+            .expect("issues array");
+        let mut ids = Vec::new();
+        let mut results = Vec::new();
+        for query in queries {
+            let destination = query
+                .get("destination")
+                .and_then(Json::as_str)
+                .expect("destination");
+            let id = query.get("id").and_then(Json::as_str).expect("id");
+            ids.push(id.to_owned());
+            results.push(json!({
+                "destination": destination,
+                "id": id,
+                "outcome": "found",
+                "issue": issue_json(
+                    id,
+                    &format!("QA-{id}"),
+                    &format!("https://jira.example/browse/QA-{id}"),
+                    "open",
+                    "none",
+                ),
+            }));
+        }
+        self.batches.lock().expect("batches lock").push(ids);
+        ResponseTemplate::new(200).set_body_json(json!({"results": results}))
+    }
+}
+
+#[tokio::test]
+async fn sync_batches_plugin_state_reads_and_splits_at_the_plugin_limit() {
+    let cases: Vec<(usize, Vec<Vec<&str>>)> = vec![
+        (10, vec![vec!["11", "12", "13"]]),
+        (2, vec![vec!["11", "12"], vec!["13"]]),
+        (1, vec![vec!["11"], vec!["12"], vec!["13"]]),
+    ];
+    for (max_state_batch, expected) in cases {
+        let db = TestDb::new().await.expect("a test database");
+        let server = MockServer::start().await;
+        mount_describe(&server, max_state_batch, 100).await;
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/v1/issues/states"))
+            .respond_with(OpenStatesResponder {
+                batches: Arc::clone(&batches),
+            })
+            .mount(&server)
+            .await;
+        plugin_tracker_id(&db, &server.uri(), "Batched").await;
+        let mut tests = Vec::new();
+        for number in [11, 12, 13] {
+            let test = crate::support::flaky_test_in(
+                &db,
+                "acme/app",
+                &format!("p{number}"),
+                &format!("t{number}"),
+            )
+            .await;
+            flakeradar_test_support::stamp_link(
+                &db,
+                EntityKind::Test,
+                test,
+                flakeradar_test_support::stamp().number(number),
+            )
+            .await;
+            tests.push(test);
+        }
+
+        sync_plugins(&db).await;
+
+        let expected: Vec<Vec<String>> = expected
+            .into_iter()
+            .map(|batch| batch.into_iter().map(str::to_owned).collect())
+            .collect();
+        assert_eq!(
+            *batches.lock().expect("batches lock"),
+            expected,
+            "max_state_batch {max_state_batch}"
+        );
+        let requests = server.received_requests().await.expect("record");
+        let describe = requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/describe")
+            .count();
+        let states = requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/issues/states")
+            .count();
+        assert_eq!(describe, 1, "one cached describe for the pass");
+        assert_eq!(
+            states,
+            expected.len(),
+            "max_state_batch {max_state_batch}: one request per plugin batch, not per link"
+        );
+        for test in tests {
+            let link = flakeradar_test_support::link_of(&db, EntityKind::Test, test).await;
+            assert!(
+                link.checked(),
+                "max_state_batch {max_state_batch}: every link is stamped"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_item_state_batches_refuse_reordered_duplicate_incomplete_and_foreign_answers() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    mount_describe(&server, 10, 100).await;
+    let not_found = |destination: &str, id: &str| json!({"destination": destination, "id": id, "outcome": "not_found"});
+    let bodies = [
+        json!({"results": [not_found("QA", "2"), not_found("QA", "1")]}),
+        json!({"results": [not_found("QA", "1"), not_found("QA", "1")]}),
+        json!({"results": [not_found("QA", "1")]}),
+        json!({"results": [not_found("QA", "1"), not_found("QA", "9")]}),
+        json!({"results": [not_found("QA", "1"), not_found("ENG", "2")]}),
+        json!({"results": [
+            not_found("QA", "1"),
+            not_found("QA", "2"),
+            not_found("QA", "1")
+        ]}),
+    ];
+    let responses: Vec<ResponseTemplate> = bodies
+        .iter()
+        .map(|body| ResponseTemplate::new(200).set_body_json(body.clone()))
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/states"))
+        .respond_with(SequenceResponder {
+            responses: Mutex::new(responses.into()),
+        })
+        .mount(&server)
+        .await;
+    let loaded = loaded_plugin(&db, &server, "BadBatch").await;
+    let client = loaded.ready().expect("ready");
+    let issues = [issue_ref("1"), issue_ref("2")];
+    for case in 0..bodies.len() {
+        let error = client
+            .read_states(&issues)
+            .await
+            .expect_err(&format!("case {case} is refused"));
+        assert_eq!(error.verdict, flakeradar::trackers::Verdict::Other);
+        assert!(
+            error.detail.contains("invalid read states"),
+            "case {case}: {}",
+            error.detail
+        );
+    }
+    let requests = server.received_requests().await.expect("record");
+    let states_requests: Vec<&Request> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/issues/states")
+        .collect();
+    assert_eq!(states_requests.len(), bodies.len());
+    for request in states_requests {
+        let body: Json = serde_json::from_slice(&request.body).expect("JSON");
+        assert_eq!(
+            body,
+            json!({"issues": [
+                {"destination": "QA", "id": "1"},
+                {"destination": "QA", "id": "2"}
+            ]})
+        );
+    }
+}
