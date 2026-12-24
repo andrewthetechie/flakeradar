@@ -539,8 +539,10 @@ async fn load_user_by_key(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::Invalid`] for a bad name, password, level or Repo,
-/// [`AuthError::Conflict`] for a duplicate username, and the database error.
+/// Returns [`AuthError::Invalid`] for a bad name, level or Repo,
+/// [`AuthError::Password`] for a bad password, [`AuthError::Conflict`] for a
+/// duplicate username, [`AuthError::Hashing`] when the password cannot be
+/// hashed, and the database error.
 pub async fn create_user(
     db: &(impl ConnectionTrait + TransactionTrait),
     new: &NewUser,
@@ -558,7 +560,9 @@ pub async fn create_user(
 ///
 /// # Errors
 ///
-/// As [`create_user`].
+/// Returns [`AuthError::Invalid`] for a bad name, level or Repo,
+/// [`AuthError::Password`] for a bad password, [`AuthError::Conflict`] for a
+/// duplicate username, and the database error.
 pub async fn create_user_hashed(
     db: &(impl ConnectionTrait + TransactionTrait),
     new: &NewUser,
@@ -1210,7 +1214,9 @@ async fn remove_federated_login_state(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::NotFound`], [`AuthError::Password`] or the database error.
+/// Returns [`AuthError::NotFound`] when the User does not exist,
+/// [`AuthError::Password`] for a bad password, [`AuthError::Hashing`] when the
+/// password cannot be hashed, or the database error.
 pub async fn set_password(
     db: &(impl ConnectionTrait + TransactionTrait),
     user_id: i64,
@@ -1325,7 +1331,9 @@ pub async fn set_password_hash(
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::Database`] when the update fails.
+/// Returns [`AuthError::Password`] for a bad password, [`AuthError::Hashing`]
+/// when the password cannot be hashed, and [`AuthError::Database`] when the
+/// update fails.
 pub async fn mark_password_changed(
     db: &impl ConnectionTrait,
     user_id: i64,
