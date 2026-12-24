@@ -5,22 +5,49 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use opentelemetry::metrics::Meter;
-use tracing::Dispatch;
-use tracing_subscriber::EnvFilter;
+use anyhow::Context as _;
+use async_trait::async_trait;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, header};
+use bytes::Bytes;
+use opentelemetry::logs::LoggerProvider as _;
+use opentelemetry::metrics::{Meter, MeterProvider as _};
+use opentelemetry::trace::{Link, SpanKind, TraceContextExt as _, TraceId, TracerProvider as _};
+use opentelemetry::{Context, KeyValue};
+use opentelemetry_http::{HttpClient, HttpError};
+use opentelemetry_otlp::{
+    Compression, LogExporter, MetricExporter, Protocol, RetryPolicy, SpanExporter,
+    WithExportConfig, WithHttpConfig,
+};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::logs::{self, BatchLogProcessor, SdkLoggerProvider};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::trace::{
+    self, BatchSpanProcessor, IdGenerator as _, RandomIdGenerator, Sampler, SamplingResult,
+    SdkTracerProvider, ShouldSample, SpanData,
+};
+use tracing::{Dispatch, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::{Layer as _, Registry, fmt};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Layer, Registry, fmt};
 
-use super::browser::{self, BrowserSink};
-use super::{TelemetryHandle, layers, metrics};
-use crate::settings::telemetry::TelemetrySettings;
+use super::browser::{self, BrowserSink, SinkParts};
+use super::logs::LogRecords;
+use super::{TelemetryHandle, allow, env_filter, layers, metrics};
+use crate::settings::telemetry::{
+    ExportSettings, SamplerSetting, SignalSettings, TelemetrySettings,
+};
 
 /// How long all signals together may take to send what is left at shutdown.
 ///
 /// The process has already drained its requests by then, so this time is added
 /// to the stop. Raising it risks the orchestrator's kill during shutdown.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+/// The instrumentation scope of everything the server exports.
+const SCOPE: &str = "flakeradar";
 
 /// Why records could not be sent.
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +58,9 @@ pub struct ExportError(pub String);
 #[derive(Debug, Default)]
 pub struct Telemetry {
     handle: Arc<TelemetryHandle>,
+    traces: Option<SdkTracerProvider>,
+    metrics: Option<SdkMeterProvider>,
+    logs: Option<SdkLoggerProvider>,
 }
 
 impl Telemetry {
@@ -40,23 +70,64 @@ impl Telemetry {
         Self::default()
     }
 
-    /// Builds the exporters `settings` asks for.
-    ///
-    /// No exporter is built yet, so nothing is sent.
+    /// Builds the exporters `settings` asks for. It opens no connection.
     ///
     /// # Errors
     ///
     /// Returns an error when an exporter cannot be built.
     pub fn start(settings: &TelemetrySettings) -> anyhow::Result<Self> {
-        if settings.export.is_none() {
+        let Some(export) = &settings.export else {
             return Ok(Self::off());
-        }
+        };
+        // The blocking HTTP client may not be built on a thread of an async
+        // runtime, so the exporters are built on one of their own.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| Self::build(export, settings.dashboard))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
+    fn build(export: &ExportSettings, dashboard: bool) -> anyhow::Result<Self> {
+        // One id for the process, shared by its signals.
+        let instance = RandomIdGenerator::default().new_trace_id().to_string();
+        let resource = resource(export, &export.service_name, &instance);
+        let traces = match &export.traces {
+            Some(signal) => Some(tracer_provider(export, signal, resource.clone())?),
+            None => None,
+        };
+        let metrics = match &export.metrics {
+            Some(signal) => Some(meter_provider(export, signal, resource.clone())?),
+            None => None,
+        };
+        let logs = match &export.logs {
+            Some(signal) => Some(logger_provider(export, signal, resource)?),
+            None => None,
+        };
+        let parts = match &export.traces {
+            Some(signal) if dashboard => Some(SinkParts {
+                spans: span_exporter(export, signal)?,
+                logs: export
+                    .logs
+                    .as_ref()
+                    .map(|signal| log_exporter(export, signal))
+                    .transpose()?,
+                resource: self::resource(export, "flakeradar-dashboard", &instance),
+                span_batch: export.span_batch,
+                log_batch: export.log_batch,
+            }),
+            _ => None,
+        };
         let handle = TelemetryHandle {
-            browser: browser::sink(None)?,
-            meter: None,
+            browser: browser::sink(parts)?,
+            meter: metrics.as_ref().map(|provider| provider.meter(SCOPE)),
         };
         Ok(Self {
             handle: Arc::new(handle),
+            traces,
+            metrics,
+            logs,
         })
     }
 
@@ -66,14 +137,29 @@ impl Telemetry {
     where
         W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
     {
+        // `EnvFilter` is not `Clone`; its text form is the same filter.
+        let exported = EnvFilter::new(filter.to_string());
         let stdout = fmt::layer()
             .with_ansi(false)
             .with_writer(writer)
             .with_filter(layers::stdout_filter(filter));
+        self.compose(stdout, exported)
+    }
+
+    /// `stdout` plus one layer for each signal that is exported.
+    fn compose<L>(&self, stdout: L, log_filter: EnvFilter) -> Dispatch
+    where
+        L: Layer<Registry> + Send + Sync + 'static,
+    {
+        let subscriber = Registry::default().with(stdout);
+        let subscriber = subscriber.with(self.traces.as_ref().map(traced));
+        let subscriber = subscriber.with(self.logs.as_ref().map(|provider| {
+            LogRecords::new(provider.logger(SCOPE)).with_filter(layers::log_filter(log_filter))
+        }));
         let measured = self
             .meter()
             .map(|meter| metrics::layer(meter).with_filter(layers::metrics_filter()));
-        Dispatch::new(Registry::default().with(stdout).with(measured))
+        Dispatch::new(subscriber.with(measured))
     }
 
     /// What request handlers may reach.
@@ -100,6 +186,14 @@ impl Telemetry {
     ///
     /// Returns [`ExportError`] when the collector did not take the records.
     pub fn flush(&self) -> Result<(), ExportError> {
+        let results = [
+            self.traces.as_ref().map(SdkTracerProvider::force_flush),
+            self.metrics.as_ref().map(SdkMeterProvider::force_flush),
+            self.logs.as_ref().map(SdkLoggerProvider::force_flush),
+        ];
+        for result in results.into_iter().flatten() {
+            result.map_err(|error| ExportError(error.to_string()))?;
+        }
         self.handle
             .browser
             .as_ref()
@@ -107,16 +201,303 @@ impl Telemetry {
     }
 
     /// Sends what is queued and stops the exporters, within `limit`.
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "no exporter is built yet; stopping one of #433 is awaited"
-    )]
+    ///
+    /// The signals stop side by side. One that has not finished within `limit`
+    /// is left behind, and its records are lost when the process exits.
     pub async fn shutdown(self, limit: Duration) {
-        if let Some(sink) = &self.handle.browser {
-            sink.shutdown(limit);
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        // The SDK reports a failed last export on stdout itself.
+        if let Some(provider) = self.traces {
+            stops.push(Box::new(move || {
+                drop(provider.shutdown_with_timeout(limit));
+            }));
         }
+        if let Some(provider) = self.metrics {
+            stops.push(Box::new(move || {
+                drop(provider.shutdown_with_timeout(limit));
+            }));
+        }
+        if let Some(provider) = self.logs {
+            stops.push(Box::new(move || {
+                drop(provider.shutdown_with_timeout(limit));
+            }));
+        }
+        if let Some(sink) = self.handle.browser.clone() {
+            stops.push(Box::new(move || sink.shutdown(limit)));
+        }
+        // Plain threads, not `spawn_blocking`: the runtime would wait for those
+        // at exit, whatever the limit.
+        let running: Vec<_> = stops
+            .into_iter()
+            .map(|stop| {
+                let (done, finished) = tokio::sync::oneshot::channel::<()>();
+                drop(std::thread::spawn(move || {
+                    stop();
+                    drop(done);
+                }));
+                finished
+            })
+            .collect();
+        let _ = tokio::time::timeout(limit, async {
+            for finished in running {
+                // The sender is dropped, never sent on.
+                let _ = finished.await;
+            }
+        })
+        .await;
     }
+}
+
+/// Makes `telemetry` the process-wide subscriber, with stdout filtered by
+/// `RUST_LOG`.
+///
+/// A subscriber that is already installed is left in place.
+// Process-wide state a test cannot install twice or observe from another thread.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn install(telemetry: &Telemetry) {
+    let stdout = fmt::layer().with_filter(layers::stdout_filter(env_filter()));
+    let _ = telemetry.compose(stdout, env_filter()).try_init();
+}
+
+/// The layer that turns the traced spans into exported ones.
+fn traced<S>(provider: &SdkTracerProvider) -> impl Layer<S> + use<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer(SCOPE))
+        .with_location(false)
+        .with_threads(false)
+        .with_tracked_inactivity(false)
+        .with_target(false)
+        .with_level(false)
+        .with_filter(layers::trace_filter())
+}
+
+/// The resource of one service. The operator's attributes cannot replace the
+/// version or the instance id.
+fn resource(export: &ExportSettings, service_name: &str, instance: &str) -> Resource {
+    let added = export
+        .resource
+        .iter()
+        .filter(|(key, _)| key != "service.name")
+        .map(|(key, value)| KeyValue::new(key.clone(), value.clone()));
+    Resource::builder()
+        .with_attributes(added)
+        .with_service_name(service_name.to_owned())
+        .with_attributes([
+            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+            KeyValue::new("service.instance.id", instance.to_owned()),
+        ])
+        .build()
+}
+
+/// The HTTP client of one signal.
+///
+/// The exporter reads header variables itself and lets them win over the ones it
+/// is given, so this client removes them and sets the checked ones.
+struct Sender {
+    client: reqwest::blocking::Client,
+    headers: HeaderMap,
+}
+
+impl std::fmt::Debug for Sender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sender").finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl HttpClient for Sender {
+    async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        let own = [
+            header::CONTENT_TYPE,
+            header::CONTENT_ENCODING,
+            header::USER_AGENT,
+        ];
+        let mut headers = HeaderMap::new();
+        for name in own {
+            if let Some(value) = request.headers().get(&name) {
+                let _ = headers.insert(name, value.clone());
+            }
+        }
+        headers.extend(self.headers.clone());
+        *request.headers_mut() = headers;
+        self.client.send_bytes(request).await
+    }
+}
+
+fn sender(signal: &SignalSettings) -> anyhow::Result<Sender> {
+    // A redirect would carry the login header to another address.
+    let mut client = reqwest::blocking::Client::builder()
+        .timeout(signal.timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(pem) = &signal.ca_pem {
+        let certificates = reqwest::Certificate::from_pem_bundle(pem)
+            .context("reading the collector's certificate authority")?;
+        client = client.tls_certs_merge(certificates);
+    }
+    let mut headers = HeaderMap::new();
+    for (name, value) in &signal.headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).context("a header name")?;
+        let mut value = HeaderValue::from_str(value.expose()).context("a header value")?;
+        value.set_sensitive(true);
+        let _ = headers.append(name, value);
+    }
+    Ok(Sender {
+        client: client
+            .build()
+            .context("building the HTTP client of the export")?,
+        headers,
+    })
+}
+
+/// Sets everything of one signal on its exporter, so no variable is left for the
+/// exporter to read.
+fn configured<B>(builder: B, export: &ExportSettings, signal: &SignalSettings) -> anyhow::Result<B>
+where
+    B: WithExportConfig + WithHttpConfig,
+{
+    let mut builder = builder
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(signal.endpoint.as_str())
+        .with_timeout(signal.timeout)
+        .with_http_client(sender(signal)?);
+    if signal.gzip {
+        builder = builder.with_compression(Compression::Gzip);
+    }
+    if !export.retry {
+        builder = builder.with_retry_policy(RetryPolicy::disabled());
+    }
+    Ok(builder)
+}
+
+fn span_exporter(export: &ExportSettings, signal: &SignalSettings) -> anyhow::Result<SpanExporter> {
+    configured(SpanExporter::builder().with_http(), export, signal)?
+        .build()
+        .context("building the trace exporter")
+}
+
+fn log_exporter(export: &ExportSettings, signal: &SignalSettings) -> anyhow::Result<LogExporter> {
+    configured(LogExporter::builder().with_http(), export, signal)?
+        .build()
+        .context("building the log exporter")
+}
+
+/// The last step before the wire: only what the allow-list names is sent.
+#[derive(Debug)]
+struct Listed(SpanExporter);
+
+impl trace::SpanExporter for Listed {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        let listed: Vec<SpanData> = batch.into_iter().filter_map(allow::filter_span).collect();
+        if listed.is_empty() {
+            return Ok(());
+        }
+        self.0.export(listed).await
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.0.set_resource(resource);
+    }
+}
+
+/// The operator's sampler, which decides without a client's sampled flag.
+///
+/// A remote parent keeps its trace id and counts as no parent for the decision.
+#[derive(Debug, Clone)]
+struct OwnDecision(Sampler);
+
+impl From<SamplerSetting> for OwnDecision {
+    fn from(setting: SamplerSetting) -> Self {
+        let parent_based = |root: Sampler| Sampler::ParentBased(Box::new(root));
+        Self(match setting {
+            SamplerSetting::AlwaysOn => Sampler::AlwaysOn,
+            SamplerSetting::AlwaysOff => Sampler::AlwaysOff,
+            SamplerSetting::Ratio(ratio) => Sampler::TraceIdRatioBased(ratio),
+            SamplerSetting::ParentAlwaysOn => parent_based(Sampler::AlwaysOn),
+            SamplerSetting::ParentAlwaysOff => parent_based(Sampler::AlwaysOff),
+            SamplerSetting::ParentRatio(ratio) => parent_based(Sampler::TraceIdRatioBased(ratio)),
+        })
+    }
+}
+
+impl ShouldSample for OwnDecision {
+    fn should_sample(
+        &self,
+        parent_context: Option<&Context>,
+        trace_id: TraceId,
+        name: &str,
+        span_kind: &SpanKind,
+        attributes: &[KeyValue],
+        links: &[Link],
+    ) -> SamplingResult {
+        let local = parent_context.filter(|context| !context.span().span_context().is_remote());
+        self.0
+            .should_sample(local, trace_id, name, span_kind, attributes, links)
+    }
+}
+
+fn tracer_provider(
+    export: &ExportSettings,
+    signal: &SignalSettings,
+    resource: Resource,
+) -> anyhow::Result<SdkTracerProvider> {
+    let limits = export.span_batch;
+    let batch = trace::BatchConfigBuilder::default()
+        .with_max_queue_size(limits.max_queue)
+        .with_max_export_batch_size(limits.max_batch)
+        .with_scheduled_delay(limits.delay)
+        .build();
+    let processor = BatchSpanProcessor::builder(Listed(span_exporter(export, signal)?))
+        .with_batch_config(batch)
+        .build();
+    Ok(SdkTracerProvider::builder()
+        .with_resource(resource)
+        .with_sampler(OwnDecision::from(export.sampler))
+        .with_span_processor(processor)
+        .build())
+}
+
+fn meter_provider(
+    export: &ExportSettings,
+    signal: &SignalSettings,
+    resource: Resource,
+) -> anyhow::Result<SdkMeterProvider> {
+    let exporter = configured(MetricExporter::builder().with_http(), export, signal)?
+        .build()
+        .context("building the metric exporter")?;
+    let reader = PeriodicReader::builder(exporter)
+        .with_interval(export.metric_interval)
+        .build();
+    Ok(SdkMeterProvider::builder()
+        .with_resource(resource)
+        .with_reader(reader)
+        .build())
+}
+
+fn logger_provider(
+    export: &ExportSettings,
+    signal: &SignalSettings,
+    resource: Resource,
+) -> anyhow::Result<SdkLoggerProvider> {
+    let limits = export.log_batch;
+    let batch = logs::BatchConfigBuilder::default()
+        .with_max_queue_size(limits.max_queue)
+        .with_max_export_batch_size(limits.max_batch)
+        .with_scheduled_delay(limits.delay)
+        .build();
+    let processor = BatchLogProcessor::builder(log_exporter(export, signal)?)
+        .with_batch_config(batch)
+        .build();
+    Ok(SdkLoggerProvider::builder()
+        .with_resource(resource)
+        .with_log_processor(processor)
+        .build())
 }
 
 #[cfg(test)]
@@ -238,6 +619,7 @@ mod tests {
                 browser: Some(Arc::clone(&calls) as Arc<dyn BrowserSink>),
                 meter: Some(provider.meter("test")),
             }),
+            ..Telemetry::off()
         };
         assert_stdout_follows_the_filter(&telemetry);
         let refused = telemetry.flush().expect_err("the sink refused");

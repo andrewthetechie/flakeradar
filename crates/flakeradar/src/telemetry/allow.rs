@@ -131,6 +131,8 @@ const MESSAGE_EVENTS: &[&str] = &[
     "server.trusted_proxies_missing",
     "server.untrusted_forwarded_peer",
     "settings.removed",
+    "settings.telemetry_dashboard_off",
+    "settings.telemetry_unsupported",
     "totp.secrets_unreadable",
     "tracker.batch.finished",
     "tracker.credentials_unreadable",

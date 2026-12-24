@@ -614,7 +614,7 @@ fn content_type(name: &str) -> String {
 /// a request for `/assets/index%2Dabc.js` names the same file as the plain form.
 /// An escape that is not two hexadecimal digits, and a byte sequence that is not
 /// UTF-8, leave the path unreadable, which is the 404 below.
-fn percent_decode(raw: &str) -> Option<String> {
+pub(crate) fn percent_decode(raw: &str) -> Option<String> {
     let input = raw.as_bytes();
     let mut decoded = Vec::with_capacity(input.len());
     let mut index = 0;
