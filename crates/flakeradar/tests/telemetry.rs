@@ -903,6 +903,10 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
         report.links[0].0, upload_trace,
         "linked to the upload trace"
     );
+    assert_ne!(
+        upload.resource["service.instance.id"], report.resource["service.instance.id"],
+        "the two instances are told apart"
+    );
     assert_eq!(
         outcome.trace,
         Some(format!("00-{}-{}-01", report.trace_id, report.span_id))
