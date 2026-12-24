@@ -29,8 +29,12 @@ use flakeradar_test_support::{
 };
 use opentelemetry::KeyValue;
 use serde_json::json;
+use totp_rs::{Builder, Secret};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 32 bytes of `A` in base64, so the server can seal a TOTP secret.
+const ENCRYPTION_KEY: &str = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
 
 #[tokio::test]
 async fn a_server_given_telemetry_serves_and_stops() {
@@ -178,6 +182,56 @@ fn requests(collector: &Collector) -> Vec<ReceivedSpan> {
 
 fn attribute<'a>(span: &'a ReceivedSpan, key: &str) -> Option<&'a str> {
     span.attributes.get(key).map(String::as_str)
+}
+
+/// Turns 2FA on behind `cookie` and logs in once with a code and once with a
+/// recovery code. Answers every secret the flows used or were given.
+async fn use_second_factor(app: &Router, cookie: &str) -> Vec<String> {
+    let headers = [
+        ("content-type", "application/json"),
+        ("origin", MCP_PUBLIC_URL),
+        ("cookie", cookie),
+    ];
+    let password = json!({"current_password": MCP_PASSWORD}).to_string();
+    let started = post(app, "/api/account/totp/start", &headers, password).await;
+    let secret = started.json()["secret"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no secret: {}", started.text()))
+        .to_owned();
+    let generator = Builder::new()
+        .with_secret(Secret::try_from_base32(&secret).expect("base32"))
+        .build()
+        .expect("a generator");
+    // A code works once, so the login takes the next step's code.
+    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("after 1970");
+    let (confirming, logging_in) = (
+        generator.generate(now).to_string(),
+        generator.generate(now + 30).to_string(),
+    );
+    let confirm = json!({"code": confirming}).to_string();
+    let confirmed = post(app, "/api/account/totp/confirm", &headers, confirm).await;
+    let recovery: Vec<String> = serde_json::from_value(confirmed.json()["recovery_codes"].clone())
+        .unwrap_or_else(|_| panic!("no recovery codes: {}", confirmed.text()));
+
+    let mut secrets = vec![secret, confirming, logging_in.clone()];
+    let second_steps = [("code", &logging_in), ("recovery_code", &recovery[0])];
+    for (field, value) in second_steps {
+        let login = json!({"username": "m4rk-username", "password": MCP_PASSWORD}).to_string();
+        let first = post(app, "/api/auth/login", &headers[..2], login).await;
+        let ticket = first.json()["ticket"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no ticket: {}", first.text()))
+            .to_owned();
+        let mut body = json!({"ticket": ticket});
+        body[field] = json!(value);
+        let second = post(app, "/api/auth/login/totp", &headers[..2], body.to_string()).await;
+        assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+        let session = second.header("set-cookie").expect("a session cookie");
+        let session = session.split(['=', ';']).nth(1).expect("its value");
+        secrets.extend([ticket, session.to_owned()]);
+    }
+    secrets.extend(recovery);
+    secrets
 }
 
 #[tokio::test]
@@ -458,6 +512,7 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
     let webhook = format!("{}/hooks/m4rk-webhook-path", hook.uri());
     let pairs = [
         ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_ENCRYPTION_KEY", ENCRYPTION_KEY),
         ("FLAKERADAR_PORT", "0"),
         ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
         ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1/32"),
@@ -608,6 +663,8 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         arguments,
     )
     .await;
+    // 2FA: enrolment, a login with a code and one with a recovery code.
+    let second_factor = use_second_factor(&app, &signed_in.cookie).await;
     // A forwarded header from a peer that is not the proxy logs a warning.
     let mut forged = Request::get("/api/tests")
         .header("x-forwarded-for", CLIENT_IP)
@@ -650,6 +707,7 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         &code,
     ];
     for private in [
+        ENCRYPTION_KEY,
         "m4rk",
         "test-token",
         "acme/refusedrepo",
@@ -661,6 +719,7 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
     .chain(verifier_and_password)
     .chain(oauth)
     .chain(issued)
+    .chain(second_factor.iter().map(String::as_str))
     {
         assert!(!collector.contains(private), "{private} left the process");
     }
