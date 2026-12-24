@@ -218,6 +218,35 @@ async fn ingest_queues_report() {
 }
 
 #[tokio::test]
+async fn ingest_accepts_a_nested_repo_for_junit_and_pipeline() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let junit = ingest(
+        &app,
+        &[("repo", "Group/Sub/App"), ("project", "Backend")],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(junit.status, StatusCode::ACCEPTED, "{}", junit.text());
+    let pipeline = pipeline(
+        &app,
+        &json!({"repo": "Group/Sub/App", "pipeline": ".gitlab-ci.yml", "provider": "gitlab"}),
+    )
+    .await;
+    assert_eq!(pipeline.status, StatusCode::ACCEPTED, "{}", pipeline.text());
+    let stored = stored_reports(&db).await;
+    assert_eq!(stored.len(), 2);
+    let repo = repos::Entity::find()
+        .all(db.connection())
+        .await
+        .expect("the Repo rows")
+        .into_iter()
+        .map(|repo| repo.name)
+        .collect::<Vec<_>>();
+    assert_eq!(repo, vec!["group/sub/app"]);
+}
+
+#[tokio::test]
 async fn ingest_defaults_project_to_default() {
     let db = TestDb::new().await.expect("a test database is available");
     let reply = ingest(&test_app(&db), &[], passing_report()).await;
@@ -691,7 +720,7 @@ async fn ingest_rejects_bad_names() {
     let cases: [(&[(&str, &str)], &str); 4] = [
         (
             &[("repo", "writers-app")],
-            "repo must look like 'owner/name', got 'writers-app'",
+            "repo must look like 'owner/name' or 'group/subgroup/name', got 'writers-app'",
         ),
         (
             &[("project", "front end")],

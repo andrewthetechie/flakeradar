@@ -36,7 +36,7 @@ pub(super) const LISTS: bool = true;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchJobsArgs {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     repo: String,
     /// The text to look for.
     query: String,

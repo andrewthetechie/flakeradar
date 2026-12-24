@@ -63,7 +63,7 @@ export function ScopeEditor({
             <input
               className="control w-56 font-mono text-xs"
               value={draft}
-              placeholder="owner/name — may not exist yet"
+              placeholder="owner/name or group/subgroup/name — may not exist yet"
               aria-label="Repo name to add to the scope"
               spellCheck={false}
               autoComplete="off"

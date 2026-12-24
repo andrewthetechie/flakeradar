@@ -35,7 +35,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "List the Projects (test suites) of one Repo, e.g. repo='owner/name'.",
+      "description": "List the Projects (test suites) of one Repo, e.g. repo='owner/name' or repo='group/subgroup/name'.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -225,7 +225,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Everything about one test: pass test_id, or repo + project + name\n(+ classname when the name is ambiguous). Returns Location with a\nGitHub permalink at the last failing commit, the latest failure's\nmessage and details (traceback, capped at 4 KB), and recent executions.",
+      "description": "Everything about one test: pass test_id, or repo + project + name\n(+ classname when the name is ambiguous). Returns Location with a\nsource permalink on the Repo's Forge, when known, at the last failing commit, the latest failure's\nmessage and details (traceback, capped at 4 KB), and recent executions.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

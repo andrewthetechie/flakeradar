@@ -5,7 +5,8 @@ and what the dashboard shows.
 
 ## Repos and projects
 
-A repo is a repository (`owner/name`). A project is a test suite in a repo. For
+A repo is a repository path of two or more parts, such as `owner/name` or
+`group/subgroup/name`. A project is a test suite in a repo. For
 example, `andrewthetechie/writers-app` can have the projects `frontend`,
 `backend` and `e2e`. Another repo can have projects with the same names, and
 FlakeRadar keeps them separate. A repo with one suite can omit `project`, and

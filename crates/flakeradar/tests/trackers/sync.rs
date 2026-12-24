@@ -2057,13 +2057,16 @@ async fn a_transfer_to_an_unreadable_place_marks_the_link_moved_and_files_nothin
     let test = flaky_test(&db).await;
     stamp_link(&db, EntityKind::Test, test, stamp().number(12)).await;
     let server = MockServer::start().await;
-    let other = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/app/issues/12"))
-        .respond_with(ResponseTemplate::new(302).insert_header(
-            "location",
-            format!("{}/repos/acme/other/issues/12", other.uri()),
-        ))
+        .respond_with(
+            ResponseTemplate::new(301).insert_header("location", "/repos/acme/other/issues/12"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/other/issues/12"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
         .mount(&server)
         .await;
 
@@ -2073,19 +2076,20 @@ async fn a_transfer_to_an_unreadable_place_marks_the_link_moved_and_files_nothin
         link_destination_and_state(&db, test).await,
         ("acme/app".to_owned(), "moved".to_owned())
     );
-    assert!(
-        other
-            .received_requests()
-            .await
-            .expect("a record")
-            .is_empty(),
-        "the credential never follows a redirect to another origin"
-    );
     assert!(link_of(&db, EntityKind::Test, test).await.checked());
+    let checked_requests = requested_paths(&server).await.len();
+    assert_eq!(
+        checked_requests, 2,
+        "the same-origin redirect is followed once"
+    );
 
     // A moved link is out of the rotation and still blocks a duplicate filing.
     sync(&db, &server).await;
-    assert_eq!(requested_paths(&server).await.len(), 1);
+    assert_eq!(
+        requested_paths(&server).await.len(),
+        checked_requests,
+        "the moved link rotates no further"
+    );
     let filing = MockServer::start().await;
     mount_create(
         &filing,

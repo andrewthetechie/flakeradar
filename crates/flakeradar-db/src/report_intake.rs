@@ -506,7 +506,7 @@ const QUEUE_SELECT: &str = "
 pub struct StoredReport {
     /// The row itself.
     pub report: reports::Model,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Project's name, or `None` for a Pipeline Report.
     pub project: Option<String>,

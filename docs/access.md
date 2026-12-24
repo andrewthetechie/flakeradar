@@ -93,7 +93,7 @@ Use a database URL that the container can reach. `-i` keeps standard input open 
 
 ### Scripted bootstrap
 
-`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password. Name the Access level with `--access read` or `--access write`. Name the Scope with `--all-repos` or one or more `--repo OWNER/NAME`. The token expires after 365 days unless `--token-expires DAYS` or `--token-expires never` sets another term.
+`scripts/bootstrap-auth.sh` creates the first admin, signs in, handles a password change if the server asks for one, and mints one API token. Standard output carries only the token secret. The script never prints the admin password. Name the Access level with `--access read` or `--access write`. Name the Scope with `--all-repos` or one or more `--repo PATH`, such as `owner/name` or `group/subgroup/name`. The token expires after 365 days unless `--token-expires DAYS` or `--token-expires never` sets another term.
 
 With `--admin-password-file FILE`, the script reads FILE when it exists. When FILE does not exist, the script generates a password, writes it to FILE with mode 0600, and refuses to overwrite an existing file. Without the option, the file is `flakeradar-admin-password.txt` in the current directory, and the script uses or creates it in the same way. `.gitignore` excludes that name. The script names the file on standard error.
 
@@ -236,7 +236,7 @@ Only an admin User session can open `/admin/users`. The admin pages have tabs `U
 1. Open `/admin/users` and click `Create user`.
 2. Enter `Username` and choose `Login method`: `Local User` or `Federated User`. A local User needs `Initial password`. A federated User signs in only through the identity provider and needs no password. Usernames are unique without regard to case. FlakeRadar trims leading and trailing spaces from a username. There is no email address.
 3. Choose `Access level`: `read`, `write`, or `admin`. With Group mapping rules, a new federated User starts at `read` with no Repo until the first provider login, and the form hides these fields.
-4. Select `All repos`, or add each Repo as `owner/name`. A new User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
+4. Select `All repos`, or add each Repo path, such as `owner/name` or `group/subgroup/name`. A new User starts with `read` access and no Repo. `Save` stays disabled until you make this choice.
 5. Click `Save`.
 
 A Repo in a Scope may have no data yet. The Scope covers it when its first Report arrives.
@@ -258,7 +258,7 @@ The Users table shows the `Login method`, the last provider login, the provider 
 - `write` adds uploads, Issue links, Report retry and delete, and quarantine and acknowledge for a User.
 - `admin` adds User and API token management, Tracker management and Repo Tracker assignment, the Audit log, and Repo and Project delete. An admin always covers all Repos.
 
-A Scope is all Repos or a list of Repos in `owner/name` form. FlakeRadar lowercases every name in the list. Lists, counts, and searches show only the Repos in the Scope.
+A Scope is all Repos or a list of Repo paths, such as `owner/name` or `group/subgroup/name`. FlakeRadar lowercases every name in the list. Lists, counts, and searches show only the Repos in the Scope.
 
 ### Change access or Scope
 

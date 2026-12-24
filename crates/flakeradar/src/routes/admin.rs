@@ -1,10 +1,10 @@
 //! The admin delete routes: one Repo, or one Project of a Repo.
 //!
-//! Both are token-protected and have no UI and no MCP tool. The delete itself is
-//! `flakeradar_db::deletes`; this module names the Repo and Project, maps the
-//! refusals, and closes the stranded issues after the commit — best effort, so a
-//! slow or failing GitHub API neither holds the transaction nor changes the
-//! answer.
+//! Both are admin User session routes with a page and API calls and no MCP tool.
+//! The delete itself is `flakeradar_db::deletes`; this module names the Repo and
+//! Project, maps the refusals, and closes the stranded issues after the commit.
+//! The close is best effort, so a slow or failing Tracker API holds neither the
+//! transaction nor the answer.
 
 // Rust guideline compliant 2026-07-21
 
@@ -23,36 +23,21 @@ use serde::Deserialize;
 use crate::app::AppState;
 use crate::caller::Auth;
 use crate::error::{ApiError, RouteResult, identity_error};
-use crate::extract::ApiPath;
+use crate::extract::{ApiPath, ApiQuery};
+use crate::routes::admin_repos::RepoQuery;
 
 /// The admin delete routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/repos/{owner}/{name}", delete(delete_repo))
-        .route(
-            "/api/repos/{owner}/{name}/projects/{project}",
-            delete(delete_project),
-        )
+        .route("/api/repos", delete(delete_repo))
+        .route("/api/repos/projects/{project}", delete(delete_project))
         .merge(crate::routes::admin_trackers::router())
         .merge(crate::routes::admin_repos::router())
 }
 
-/// The path parameters of the Repo delete.
-#[derive(Debug, Clone, Deserialize)]
-pub struct RepoPath {
-    /// The Repo's owner.
-    owner: String,
-    /// The Repo's name.
-    name: String,
-}
-
-/// The path parameters of the Project delete.
+/// The path parameter of the Project delete.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProjectPath {
-    /// The Repo's owner.
-    owner: String,
-    /// The Repo's name.
-    name: String,
     /// The Project's name.
     project: String,
 }
@@ -66,12 +51,11 @@ pub struct ProjectPath {
 /// cycle with the processor.
 #[utoipa::path(
     delete,
-    path = "/api/repos/{owner}/{name}",
+    path = "/api/repos",
     tag = "admin",
     params(
         ("x-api-key" = Option<String>, Header, description = "An API token secret"),
-        ("owner" = String, Path, description = "The Repo's owner"),
-        ("name" = String, Path, description = "The Repo's name")
+        ("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name")
     ),
     responses(
         (status = 200, body = RepoDeleteOut),
@@ -84,10 +68,9 @@ pub struct ProjectPath {
 pub async fn delete_repo(
     State(state): State<AppState>,
     auth: Auth,
-    ApiPath(path): ApiPath<RepoPath>,
+    ApiQuery(query): ApiQuery<RepoQuery>,
 ) -> RouteResult<Json<RepoDeleteOut>> {
-    let name = normalize_repo(&format!("{}/{}", path.owner, path.name))
-        .map_err(|error| identity_error(&error))?;
+    let name = normalize_repo(&query.repo).map_err(|error| identity_error(&error))?;
     require_delete_admin(&state, &auth, "repo.delete", &name).await?;
     let now = state.clock().now();
     let Some(deleted) = flakeradar_db::delete_repo(
@@ -115,12 +98,11 @@ pub async fn delete_repo(
 /// for a lock cycle with the processor.
 #[utoipa::path(
     delete,
-    path = "/api/repos/{owner}/{name}/projects/{project}",
+    path = "/api/repos/projects/{project}",
     tag = "admin",
     params(
         ("x-api-key" = Option<String>, Header, description = "An API token secret"),
-        ("owner" = String, Path, description = "The Repo's owner"),
-        ("name" = String, Path, description = "The Repo's name"),
+        ("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("project" = String, Path, description = "The Project's name")
     ),
     responses(
@@ -135,9 +117,9 @@ pub async fn delete_project(
     State(state): State<AppState>,
     auth: Auth,
     ApiPath(path): ApiPath<ProjectPath>,
+    ApiQuery(query): ApiQuery<RepoQuery>,
 ) -> RouteResult<Json<ProjectDeleteOut>> {
-    let repo = normalize_repo(&format!("{}/{}", path.owner, path.name))
-        .map_err(|error| identity_error(&error))?;
+    let repo = normalize_repo(&query.repo).map_err(|error| identity_error(&error))?;
     let project = normalize_project(Some(&path.project)).map_err(|error| identity_error(&error))?;
     require_delete_admin(&state, &auth, "project.delete", &repo).await?;
     let now = state.clock().now();

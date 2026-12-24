@@ -12,6 +12,7 @@ use flakeradar_core::dto::{
     LocSegment, TrackerCreateIn, TrackerCredentialIn, TrackerCredentialState, TrackerListOut,
     TrackerOut, TrackerPatchIn, TrackerTestOut, ValidationIssue,
 };
+use flakeradar_core::identity::has_dot_part;
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::audit::{self, AuditRecord};
 use flakeradar_db::trackers::{
@@ -134,6 +135,15 @@ fn check_text(field: &str, value: &str, min: usize, max: usize, issues: &mut Vec
     }
 }
 
+fn check_destination_parts(field: &str, value: &str, issues: &mut Vec<ValidationIssue>) {
+    if has_dot_part(value) || value.split('/').any(str::is_empty) {
+        issues.push(value_error(
+            field,
+            "destination must not contain a '.', '..' or empty path part",
+        ));
+    }
+}
+
 fn check_address(field: &str, value: &str, issues: &mut Vec<ValidationIssue>) -> Option<String> {
     match validate_address(value) {
         Ok(normalized) => Some(normalized),
@@ -144,11 +154,36 @@ fn check_address(field: &str, value: &str, issues: &mut Vec<ValidationIssue>) ->
     }
 }
 
+/// GitLab takes label lists as comma-separated names, so a label cannot hold one.
+fn check_labels(
+    kind: Option<TrackerKind>,
+    issue_label: Option<&str>,
+    declined_label: Option<&str>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if kind != Some(TrackerKind::GitLab) {
+        return;
+    }
+    for (field, value) in [
+        ("issue_label", issue_label),
+        ("declined_label", declined_label),
+    ] {
+        if let Some(label) = value
+            && label.contains(',')
+        {
+            issues.push(value_error(field, "GitLab labels cannot contain commas"));
+        }
+    }
+}
+
 fn check_kind(kind: TrackerKind, issues: &mut Vec<ValidationIssue>) {
-    if !matches!(kind, TrackerKind::GitHub | TrackerKind::Plugin) {
+    if !matches!(
+        kind,
+        TrackerKind::GitHub | TrackerKind::GitLab | TrackerKind::Forgejo | TrackerKind::Plugin
+    ) {
         issues.push(value_error(
             "kind",
-            "this version supports only the github and plugin Tracker kinds",
+            "this version supports only the github, gitlab, forgejo and plugin Tracker kinds",
         ));
     }
 }
@@ -317,6 +352,12 @@ pub async fn create_tracker(
         LABEL_MAX,
         &mut issues,
     );
+    check_labels(
+        Some(body.kind),
+        Some(&body.issue_label),
+        Some(&body.declined_label),
+        &mut issues,
+    );
     if let Some(destination) = &body.default_destination {
         check_text(
             "default_destination",
@@ -325,6 +366,7 @@ pub async fn create_tracker(
             DESTINATION_MAX,
             &mut issues,
         );
+        check_destination_parts("default_destination", destination, &mut issues);
     }
     if let Some(credential) = &body.credential {
         check_credential(credential, &mut issues);
@@ -415,6 +457,19 @@ pub async fn update_tracker(
     if let Some(label) = &body.declined_label {
         check_text("declined_label", label, 1, LABEL_MAX, &mut issues);
     }
+    let existing_kind = if body.kind.is_none() {
+        trackers::tracker_row(state.pool(), id)
+            .await?
+            .map(|row| row.kind)
+    } else {
+        None
+    };
+    check_labels(
+        body.kind.or(existing_kind),
+        body.issue_label.as_deref(),
+        body.declined_label.as_deref(),
+        &mut issues,
+    );
     if let Some(Some(destination)) = &body.default_destination {
         check_text(
             "default_destination",
@@ -423,6 +478,7 @@ pub async fn update_tracker(
             DESTINATION_MAX,
             &mut issues,
         );
+        check_destination_parts("default_destination", destination, &mut issues);
     }
     finish(issues)?;
     let now = state.clock().now().with_timezone(&Utc);

@@ -30,8 +30,9 @@ use flakeradar_db::{
     reads::search_tests, reads::summary, reads::test_job_links,
 };
 use flakeradar_test_support::{
-    FIXTURE_INSTANT, FixedClock, TestDb, make_execution, make_job, make_job_execution,
+    CapturedLog, FIXTURE_INSTANT, FixedClock, TestDb, make_execution, make_job, make_job_execution,
     make_job_score, make_pipeline, make_project, make_report, make_run, make_test_case,
+    make_tracker,
 };
 use sea_orm::{ConnectionTrait as _, DatabaseConnection};
 
@@ -1588,14 +1589,14 @@ async fn a_stored_repo_name_the_identity_rule_refuses_is_reported() {
         60,
     )
     .await
-    .expect_err("the stored Repo name is not a lowercase owner/name");
+    .expect_err("the stored Repo name is not a lowercase Repo path");
 
     assert!(
         matches!(
             &refused,
             DbError::UnusableStoredValue { column, what, detail }
                 if *column == "name"
-                    && *what == "a lowercase owner/name"
+                    && *what == "a lowercase Repo path"
                     && detail.contains("got 'not a repo name'")
         ),
         "a stored Repo name outside the rule is reported, got {refused:?}"
@@ -2075,4 +2076,134 @@ async fn a_scope_with_no_repo_names_no_ci_run_and_no_job_link() {
         matches!(&missing, Err(ReadError::NotFound(reason)) if reason == "Repo not found"),
         "a scope with no Repo answers the same refusal an unknown name does: {missing:?}"
     );
+}
+
+/// A Repo whose Tracker row holds a kind this version does not know.
+async fn a_repo_with_a_drifted_tracker_kind(db: &TestDb) -> projects::Model {
+    let tracker = make_tracker()
+        .name("Drifted")
+        .kind("github")
+        .address("https://github.com")
+        .is_default(false)
+        .create(db)
+        .await;
+    let project = make_project()
+        .repo("acme/drift")
+        .project("backend")
+        .root("backend")
+        .create(db)
+        .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE repos SET use_default_tracker = false, tracker_id = {} WHERE id = {}",
+            tracker.id, project.repo_id
+        ))
+        .await
+        .expect("the Repo names the drifted Tracker");
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers DROP CONSTRAINT ck_trackers_kind")
+        .await
+        .expect("the constraint is dropped to store a drifted value");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE trackers SET kind = 'jira' WHERE id = {}",
+            tracker.id
+        ))
+        .await
+        .expect("the drifted kind writes");
+    project
+}
+
+/// A Test of a Repo with a drifted Tracker kind still reads, with no source link
+/// and one warning: filing applies the same rule.
+#[tokio::test]
+async fn a_drifted_tracker_kind_answers_no_source_link_and_logs() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = a_repo_with_a_drifted_tracker_kind(&db).await;
+    let test = make_test_case(&project)
+        .name("test_drift")
+        .file("tests/test_drift.py")
+        .line(7)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let run = make_run(&project).commit_sha("aaa111").create(&db).await;
+    make_execution(&test, &run)
+        .status("failed")
+        .create(&db)
+        .await;
+
+    let (answer, logged) = CapturedLog::during_call(get_test(
+        db.connection(),
+        &all_repos(),
+        i64::from(test.id),
+        &settings(),
+        60,
+    ))
+    .await;
+    let history = answer
+        .expect("a drifted Tracker kind does not fail the Test detail")
+        .expect("the Test exists");
+    let location = history.location.expect("the Test reports a file");
+    assert_eq!(location.path, "backend/tests/test_drift.py");
+    assert_eq!(location.url, None);
+    assert_eq!(history.last_failing_sha.as_deref(), Some("aaa111"));
+    let warnings: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("could not read the Repo's source Forge"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{logged}");
+    assert!(warnings[0].contains("acme/drift"), "{logged}");
+    assert!(warnings[0].contains("trackers.kind"), "{logged}");
+}
+
+/// Without a file or a failing commit no source link can exist, so the source
+/// Forge is not read at all.
+#[tokio::test]
+async fn a_test_without_a_file_or_failing_commit_does_not_read_the_source_forge() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = a_repo_with_a_drifted_tracker_kind(&db).await;
+    let no_file = make_test_case(&project)
+        .name("no_file")
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let run = make_run(&project).commit_sha("aaa111").create(&db).await;
+    make_execution(&no_file, &run)
+        .status("failed")
+        .create(&db)
+        .await;
+    let no_sha = make_test_case(&project)
+        .name("no_sha")
+        .file("tests/test_no_sha.py")
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+
+    for id in [no_file.id, no_sha.id] {
+        let (answer, logged) = CapturedLog::during_call(get_test(
+            db.connection(),
+            &all_repos(),
+            i64::from(id),
+            &settings(),
+            60,
+        ))
+        .await;
+        let history = answer
+            .expect("the Test detail answers")
+            .expect("the Test exists");
+        assert!(
+            !logged.contains("could not read the Repo's source Forge"),
+            "{logged}"
+        );
+        if id == no_sha.id {
+            let location = history.location.expect("the Test reports a file");
+            assert_eq!(location.url, None);
+        } else {
+            assert_eq!(history.location, None);
+        }
+    }
 }

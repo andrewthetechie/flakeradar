@@ -233,7 +233,7 @@ impl Scope {
         Self::new(repo, None)
     }
 
-    /// The Repo's `owner/name`, when the scope names one.
+    /// The Repo's `owner/name` or `group/subgroup/name`, when the scope names one.
     #[must_use]
     pub fn repo(&self) -> Option<&str> {
         self.repo.as_deref()
@@ -276,7 +276,7 @@ impl Scope {
 /// it was given, because that is what both front doors publish for a bad name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScopeError {
-    /// The Repo name is not a lowercase `owner/name`.
+    /// The Repo name is not a lowercase path of two or more parts.
     #[error(transparent)]
     RepoName(IdentityError),
     /// The Project name is not 1–100 lowercase characters.
@@ -499,7 +499,7 @@ mod tests {
         for (built, expected) in [
             (
                 super::Scope::new(Some("acme".to_owned()), None),
-                "repo must look like 'owner/name', got 'acme'",
+                "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
             ),
             (
                 super::Scope::new(Some("acme/app".to_owned()), Some("@@!".to_owned())),
@@ -518,7 +518,7 @@ mod tests {
         assert!(matches!(error, super::ScopeError::RepoName(_)));
         assert_eq!(
             error.to_string(),
-            "repo must look like 'owner/name', got ' Bad Repo '"
+            "repo must look like 'owner/name' or 'group/subgroup/name', got ' Bad Repo '"
         );
 
         // A normalized Project is still a named Project, so it reaches the pair rule.

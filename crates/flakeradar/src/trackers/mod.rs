@@ -5,7 +5,9 @@
 pub mod bodies;
 pub mod credential;
 pub mod filing;
+pub mod forgejo;
 pub mod github;
+pub mod gitlab;
 pub mod hook;
 pub mod http;
 pub mod links;
@@ -17,10 +19,11 @@ pub mod sync;
 pub mod text;
 
 pub use bodies::{
-    BODY_EXECUTIONS, BODY_RUNNERS, SAMPLE_FAILURE_MAX, fixed_comment, job_issue_body, run_hint,
-    test_issue_body,
+    BODY_EXECUTIONS, BODY_RUNNERS, SAMPLE_FAILURE_MAX, TestIssueContext, fixed_comment,
+    job_issue_body, run_hint, test_issue_body,
 };
 pub use filing::REOPEN_COMMENT;
+pub use forgejo::ForgejoTracker;
 pub use github::{API_BASE, API_VERSION, Answer, Api, GithubTracker, Success, TransportError};
 pub use notes::note_fixed_for_clients;
 pub use policy::{Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action};

@@ -38,7 +38,7 @@ pub struct TierChange {
     pub kind: EntityKind,
     /// The Test's or Job's id.
     pub id: i64,
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Test's Project, or `None` for a Job.
     pub project: Option<String>,

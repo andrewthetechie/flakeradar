@@ -40,7 +40,7 @@ pub(super) const LISTS: bool = false;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CiRunFailuresArgs {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     repo: String,
     /// The CI provider's run id.
     ci_run_id: String,

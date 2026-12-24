@@ -1319,6 +1319,7 @@ dependencies = [
  "futures-util",
  "governor",
  "hickory-resolver",
+ "httpdate",
  "ipnet",
  "memchr",
  "mimalloc",

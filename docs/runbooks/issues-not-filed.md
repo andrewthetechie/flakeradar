@@ -2,32 +2,36 @@
 
 ## Symptom
 
-A test or job is flaky in the dashboard, but no issue appears in its issue
-system.
+A test or job is flaky in the dashboard, but its Tracker has no issue.
 
 ## Confirm
 
-Open `/admin/trackers` as an admin User. The Tracker row shows its enabled
-state, credential state, last success, last error, and live Issue link count.
-Use `Test connection` to call the Tracker.
+Open the Trackers page in the web UI. Each Tracker shows its last success, last
+error and a **Test connection** button. A refused connection or a visible error
+names the cause without showing the credential. A failing enabled Tracker also
+shows an admin banner on every page and sets the `flakeradar_tracker_failing`
+gauge. No Notification is sent for a Tracker failure.
+
+For the server log, run:
 
 ```bash
-docker compose logs --since 24h flakeradar | grep 'Tracker'
+docker compose logs --since 24h flakeradar | grep -E 'Tracker|tracker\.'
 ```
 
-For a release binary, search its log for `Tracker`.
-
-| Log text | Cause | Fix |
+| Log text or page state | Cause | Fix |
 |---|---|---|
-| No line at all | You disabled the Tracker, or it has no credential. | Enable the Tracker and enter its credential on `/admin/trackers`. |
-| Only `Tracker batch finished` with `linked=0 skipped_repos=0 stopped=None` | No test or job passed the [filing gate](../github-issues.md#filing-gate). | Do the checks below. |
-| `Tracker issue creation skipped for this Repo`, `status=401` | The credential is wrong or expired. | Enter a new credential on `/admin/trackers`. |
-| The same text, `status=403`, `404` or `410` | The credential lacks `Issues: write` for the Repo, the Repo or Destination is wrong, or issues are off. | Correct the credential, Tracker address, or Repo assignment. |
-| `Tracker unreachable, skipping issue filing` | The server cannot connect to the Tracker. | Allow outbound HTTPS from the server to that address, or start the plugin service. |
-| `Tracker rate limit; stopping the filing batch` | The Tracker limits the credential. | Wait. A later report starts filing again. |
+| The Trackers page lists no Tracker, or the Repo uses a Tracker with no credential | No Tracker files for that Repo. | Add a Tracker, or set its credential on the Trackers page. |
+| `Tracker batch finished` with `linked=0 skipped_repos=0 stopped=None` | No test or job passed the [filing gate](../github-issues.md#filing-gate). | Check the minimums below. |
+| `Tracker issue creation skipped for this Repo`, `status=401` | The credential is wrong or expired. GitLab access tokens expire by default. | Enter a new credential on the Trackers page. |
+| The same text, `status=403`, `404` or `410` | The credential lacks issue permission for the Destination, the Destination path is wrong, or issues are off there. | Correct the credential or the Destination. |
+| The same text, `status=405` | The Destination was renamed or transferred. | Update the Repo's Destination or the Tracker's default Destination. |
+| `Tracker unreachable, skipping issue filing` | The server cannot connect to the Tracker address. | Check the address and outbound HTTPS. Start the plugin service when the Tracker is a plugin. |
+| `Tracker rate limit; stopping the filing batch` | The Tracker limits the credential. GitLab sends `Retry-After`. | Wait. A later report starts filing again. |
 | `Tracker issue creation failed` | The Tracker refused the issue. The line has the status and the answer. | Read the answer. For a plugin, also run `flakeradar tracker check`. |
 | `plugin answered an invalid ...` | The plugin broke the contract. | Run `flakeradar tracker check` and fix the named step. |
 | `Tracker issue filing could not store its write key` | The database refused the pending key write. | Inspect the database connection. |
+| `status=404` on a sync check and a Tracker problem | The token cannot read the Destination. | Restore access; links are kept. |
+| `Tracker issue creation skipped for this Repo` with `Forgejo answered 404` (a Forgejo Tracker) | Issues are off in the repository, or the account of the token cannot see it. | Turn issues on in the repository, or give the account of the token access to it. |
 
 For a plugin Tracker, run the contract check against its address. It creates
 real issues in the named Destination and says so before it sends a request:
@@ -43,41 +47,45 @@ an issue. A Repo with no Destination on a plugin Tracker files nothing. The
 Repo assignment API answers `422` with
 `the plugin Tracker needs a Destination for this Repo`.
 
-If no line explains the missing issue, check in this order:
+If the log has no line that explains it, check in this order:
 
-1. You enabled the Tracker, its credential is readable, and it has no failing
-   banner. See [Trackers and Repos](../trackers.md).
-2. The Repo uses that Tracker or a default Tracker exists, and its Destination
-   is correct. A plugin Tracker also needs a Destination from the Repo or the
-   Tracker's default.
-3. The score is at least `FLAKERADAR_ISSUE_MIN_SCORE`, and the other minimums
-   are met. With the default minimums a `suspect` test gets no issue. The gate
+1. The Repo resolves to an enabled Tracker with a readable credential and the
+   right Destination, and no failing banner appears. A plugin Tracker also
+   needs a Destination from the Repo or the Tracker's default. See
+   [Trackers and Repos](../trackers.md).
+2. The score is at least `FLAKERADAR_ISSUE_MIN_SCORE`, and the other minimums
+   are met. With the default minimums a `suspect` test gets no issue; the gate
    reads the score, not the tier.
-4. Nobody acknowledged the test or job.
-5. The test or job has no issue link already.
-6. A new report arrived for it. FlakeRadar files issues only after it processes
+3. Nobody acknowledged the test or job.
+4. The test or job has no issue link already. A link in the `declined` state
+   blocks filing until someone reopens the issue or removes the link.
+5. A new report arrived for it. FlakeRadar files issues only after it processes
    a report.
 
 ## Steps
 
-1. Correct the Tracker, credential, Repo assignment, or setting. See
+1. Correct the Tracker's address, credential, Destination or label on the
+   Trackers page. Changes apply without a restart. Changing the address or kind
+   clears the stored credential and pending keys, so enter the credential
+   again. Replacing only the credential keeps pending keys. See
    [Trackers and Repos](../trackers.md) and
    [Turn on issue filing](../github-issues.md#turn-on-issue-filing).
-   Changing the address or kind clears the stored credential and pending keys,
-   so enter the credential again. Replacing only the credential keeps pending
-   keys.
-2. For an environment setting, create the container again. `docker compose
+2. For a repository that uses the wrong Tracker, assign it on the Repos page.
+   Old links stay on the Tracker and Destination they were made on. Give a
+   plugin Repo a Destination when the Tracker has no default Destination.
+3. For an environment setting, create the container again. `docker compose
    restart` does not read `.env`.
 
    ```bash
    docker compose up -d flakeradar
    ```
 
-3. Click `Test connection` for a built-in Tracker, or run
+4. Click `Test connection` for a built-in Tracker, or run
    `flakeradar tracker check` for a plugin.
-4. Run the CI job of the flaky test again, so that a new report arrives.
+5. Run the CI job of the flaky test again, so that a new report arrives.
 
-For a release binary, set the variable and restart the process.
+For a release binary, do the same in its web UI; for an environment setting,
+set the variable and restart the process.
 
 ## Check that it worked
 

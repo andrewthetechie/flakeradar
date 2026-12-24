@@ -8,10 +8,11 @@
 )]
 
 use flakeradar_core::model::{Tier, Trend};
+use flakeradar_core::tracker::ForgeKind;
 use flakeradar_core::types::Score;
 use flakeradar_core::{
     helpers::LocationRef, helpers::body_digest, helpers::escape_like, helpers::is_broken,
-    helpers::issue_url, helpers::next_flaky_since, helpers::permalink, helpers::repo_path,
+    helpers::issue_url, helpers::next_flaky_since, helpers::repo_path, helpers::source_link,
     helpers::tier_for, helpers::trend_for,
 };
 
@@ -93,28 +94,150 @@ fn repo_path_joins_only_a_non_empty_root() {
 }
 
 #[test]
-fn permalink_anchors_only_a_positive_line() {
+fn source_link_anchors_only_a_positive_line_and_keeps_github_links() {
     let at = |project_root: &'static str, line: Option<i64>| {
-        permalink(&LocationRef {
-            repo: "acme/app",
-            commit_sha: "abc",
-            project_root,
-            file: "src/a.ts",
-            line,
-        })
+        source_link(
+            ForgeKind::GitHub,
+            "https://github.com",
+            &LocationRef {
+                repo: "acme/app",
+                commit_sha: "abc",
+                project_root,
+                file: "src/a.ts",
+                line,
+            },
+        )
     };
     assert_eq!(
-        at("frontend", Some(12)),
-        "https://github.com/acme/app/blob/abc/frontend/src/a.ts#L12"
+        at("frontend", Some(12)).as_deref(),
+        Some("https://github.com/acme/app/blob/abc/frontend/src/a.ts#L12")
     );
     assert_eq!(
-        at("", Some(0)),
-        "https://github.com/acme/app/blob/abc/src/a.ts"
+        at("", Some(0)).as_deref(),
+        Some("https://github.com/acme/app/blob/abc/src/a.ts")
     );
     assert_eq!(
-        at("", None),
-        "https://github.com/acme/app/blob/abc/src/a.ts"
+        at("", None).as_deref(),
+        Some("https://github.com/acme/app/blob/abc/src/a.ts")
     );
+}
+
+#[test]
+fn source_link_uses_each_forge_path_and_a_nested_gitlab_repo() {
+    let nested = LocationRef {
+        repo: "group/sub/app",
+        commit_sha: "abc",
+        project_root: "",
+        file: "p#q.rs",
+        line: Some(3),
+    };
+    assert_eq!(
+        source_link(ForgeKind::GitLab, "https://gitlab.com", &nested).as_deref(),
+        Some("https://gitlab.com/group/sub/app/-/blob/abc/p%23q.rs#L3")
+    );
+    let forgejo = LocationRef {
+        repo: "owner/repo",
+        commit_sha: "abc",
+        project_root: "",
+        file: "p#q.rs",
+        line: Some(3),
+    };
+    assert_eq!(
+        source_link(ForgeKind::Forgejo, "https://codeberg.org", &forgejo).as_deref(),
+        Some("https://codeberg.org/owner/repo/src/commit/abc/p%23q.rs#L3")
+    );
+    let github = LocationRef {
+        repo: "owner/repo",
+        ..forgejo
+    };
+    assert_eq!(
+        source_link(ForgeKind::GitHub, "https://github.com", &github).as_deref(),
+        Some("https://github.com/owner/repo/blob/abc/p%23q.rs#L3")
+    );
+    assert_eq!(
+        source_link(ForgeKind::GitHub, "https://github.com", &nested),
+        None,
+        "GitHub has no nested Repos"
+    );
+    assert_eq!(
+        source_link(ForgeKind::Forgejo, "https://codeberg.org", &nested),
+        None,
+        "Forgejo has no nested Repos"
+    );
+    assert_eq!(
+        source_link(ForgeKind::GitLab, "https://gitlab.example/gitlab", &nested).as_deref(),
+        Some("https://gitlab.example/gitlab/group/sub/app/-/blob/abc/p%23q.rs#L3"),
+        "a Forge under a subpath keeps its path"
+    );
+}
+
+#[test]
+fn source_link_encodes_every_path_part_and_refuses_dot_parts() {
+    let at = |file: &'static str, project_root: &'static str, sha: &'static str| {
+        source_link(
+            ForgeKind::GitHub,
+            "https://github.com",
+            &LocationRef {
+                repo: "acme/app",
+                commit_sha: sha,
+                project_root,
+                file,
+                line: Some(7),
+            },
+        )
+    };
+    assert_eq!(
+        at("a#b?c%d e.rs", "", "abc").as_deref(),
+        Some("https://github.com/acme/app/blob/abc/a%23b%3Fc%25d%20e.rs#L7")
+    );
+    assert_eq!(
+        at("a%23b.rs", "", "abc").as_deref(),
+        Some("https://github.com/acme/app/blob/abc/a%2523b.rs#L7")
+    );
+    assert_eq!(
+        at("50%_off.rs", "", "abc").as_deref(),
+        Some("https://github.com/acme/app/blob/abc/50%25_off.rs#L7")
+    );
+    assert_eq!(
+        at("a/./b", "", "abc").as_deref(),
+        Some("https://github.com/acme/app/blob/abc/a/b#L7")
+    );
+    assert_eq!(
+        at("//b", "", "abc").as_deref(),
+        Some("https://github.com/acme/app/blob/abc/b#L7")
+    );
+    assert_eq!(at("a/../b", "", "abc"), None);
+    assert_eq!(at("src/a.ts", "", ".."), None);
+    assert_eq!(at("src/a.ts", "", "a/b"), None);
+    assert_eq!(
+        at("src/a.ts", "", "x#y").as_deref(),
+        Some("https://github.com/acme/app/blob/x%23y/src/a.ts#L7"),
+        "a hash in the SHA is encoded, not a fragment"
+    );
+}
+
+#[test]
+fn source_link_refuses_a_base_that_is_not_a_plain_web_address() {
+    let location = LocationRef {
+        repo: "acme/app",
+        commit_sha: "abc",
+        project_root: "",
+        file: "src/a.ts",
+        line: None,
+    };
+    for base in [
+        "gitlab.example",
+        "javascript:alert(1)",
+        "https://u:p@h",
+        "https://h/?q",
+        "https://h/#f",
+    ] {
+        assert_eq!(
+            source_link(ForgeKind::GitLab, base, &location),
+            None,
+            "{base:?} must be refused"
+        );
+    }
 }
 
 #[test]

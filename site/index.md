@@ -53,6 +53,8 @@ docs/oidc/entra-id
 docs/oidc/okta
 docs/trackers
 docs/github-issues
+docs/forgejo-issues
+docs/gitlab-issues
 docs/notifications
 docs/monitoring
 docs/upgrading-to-0.5

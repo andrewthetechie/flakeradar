@@ -52,7 +52,12 @@ pub(super) fn text(request: &GetPromptRequestParams) -> Result<String, McpError>
     let repo = match fields.and_then(|fields| fields.get("repo")) {
         None | Some(Value::Null) => None,
         Some(Value::String(repo)) => Some(repo.as_str()),
-        Some(_) => return Err(refused("repo", "the Repo's owner/name, in a string")),
+        Some(_) => {
+            return Err(refused(
+                "repo",
+                "the Repo's path, such as owner/name or group/subgroup/name, in a string",
+            ));
+        }
     };
     Ok(template(test_id, repo))
 }
@@ -78,15 +83,15 @@ fn template(test_id: i64, repo: Option<&str>) -> String {
          \n\
          1. Call get_test with test_id={test_id}.\n\
          2. Read the latest Failure message and the Failure details, and open the \
-         Location: the file, the line, and the GitHub permalink at the last failing \
-         commit.\n\
+         Location: the file, the line, and the source permalink on the Repo's \
+         Forge, when known, at the last failing commit.\n\
          3. Check score_history and clean_streak to see whether a past fix held: a \
          growing clean_streak alongside a falling score is a fix that held.\n\
          4. Treat failure_category as a hint, not a diagnosis; read the failure \
          details before you conclude.\n\
          5. When you file an issue for it, call link_issue with that issue \
-         number and test_id={test_id}, so FlakeRadar shows the link and files no \
-         duplicate.\n\
+         key or url and test_id={test_id}, so FlakeRadar shows the link and files \
+         no duplicate.\n\
          \n\
          Quarantine stays a human decision: recommend it in your report, and write \
          nothing."
@@ -102,7 +107,8 @@ pub(super) fn definition() -> Prompt {
             PromptArgument::new("test_id")
                 .with_description("The Test's id, from top_flaky_tests or search_tests")
                 .with_required(true),
-            PromptArgument::new("repo").with_description("The Repo's owner/name"),
+            PromptArgument::new("repo")
+                .with_description("The Repo's name, such as owner/name or group/subgroup/name"),
         ]),
     )
     .with_title(TITLE)

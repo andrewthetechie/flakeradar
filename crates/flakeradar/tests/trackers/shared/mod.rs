@@ -1,4 +1,4 @@
-//! Shared GitLab Tracker suite: one set of scenarios over a stub per kind.
+//! Shared Tracker suite: one set of scenarios over a stub per kind.
 
 // Rust guideline compliant 2026-07-21
 
@@ -7,7 +7,9 @@
     reason = "a stub, fixture or assertion failure is the test failing loudly"
 )]
 
+mod forgejo;
 mod github;
+mod gitlab;
 
 use std::sync::Arc;
 
@@ -15,6 +17,7 @@ use flakeradar::settings::Settings;
 use flakeradar::trackers::http::Http;
 use flakeradar::trackers::registry::{self, LoadedTracker};
 use flakeradar::trackers::{self, BatchReport};
+use flakeradar_core::helpers::issue_display_key;
 use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::clock::SharedClock;
@@ -33,16 +36,22 @@ use crate::support::{TOKEN, fixed_settings, gh_settings, unstopped};
 pub(super) enum Kind {
     /// GitHub.
     GitHub,
+    /// GitLab.
+    GitLab,
+    /// Forgejo.
+    Forgejo,
 }
 
 impl Kind {
     /// Every kind with a stub in this build.
-    pub(super) const ALL: &'static [Self] = &[Self::GitHub];
+    pub(super) const ALL: &'static [Self] = &[Self::GitHub, Self::GitLab, Self::Forgejo];
 
     /// The shared Tracker kind.
     pub(super) fn tracker_kind(self) -> TrackerKind {
         match self {
             Self::GitHub => TrackerKind::GitHub,
+            Self::GitLab => TrackerKind::GitLab,
+            Self::Forgejo => TrackerKind::Forgejo,
         }
     }
 
@@ -50,7 +59,14 @@ impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
+            Self::Forgejo => "Forgejo",
         }
+    }
+
+    /// The display key this kind stores for an issue.
+    pub(super) fn issue_key(self, issue_id: i32) -> String {
+        issue_display_key(self.tracker_kind(), &issue_id.to_string())
     }
 }
 
@@ -110,6 +126,10 @@ impl Stub {
     pub(super) async fn mount_create_ok(&self, destination: &str, issue_id: i32, url: &str) {
         match self.kind {
             Kind::GitHub => github::mount_create_ok(&self.server, destination, issue_id, url).await,
+            Kind::GitLab => gitlab::mount_create_ok(&self.server, destination, issue_id, url).await,
+            Kind::Forgejo => {
+                forgejo::mount_create_ok(&self.server, destination, issue_id, url).await;
+            }
         }
     }
 
@@ -124,15 +144,21 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_create_fails(&self.server, destination, status, headers).await;
             }
+            Kind::GitLab => {
+                gitlab::mount_create_fails(&self.server, destination, status, headers).await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_create_fails(&self.server, destination, status, headers).await;
+            }
         }
     }
 
     /// Mounts a successful comment on an issue.
     pub(super) async fn mount_comment_ok(&self, destination: &str, issue_id: &str) {
         match self.kind {
-            Kind::GitHub => {
-                github::mount_comment_ok(&self.server, destination, issue_id).await;
-            }
+            Kind::GitHub => github::mount_comment_ok(&self.server, destination, issue_id).await,
+            Kind::GitLab => gitlab::mount_comment_ok(&self.server, destination, issue_id).await,
+            Kind::Forgejo => forgejo::mount_comment_ok(&self.server, destination, issue_id).await,
         }
     }
 
@@ -140,6 +166,10 @@ impl Stub {
     pub(super) async fn mount_close_ok(&self, destination: &str, issue_id: &str) {
         match self.kind {
             Kind::GitHub => github::mount_close_ok(&self.server, destination, issue_id).await,
+            Kind::GitLab => gitlab::mount_close_ok(&self.server, destination, issue_id).await,
+            Kind::Forgejo => {
+                forgejo::mount_close_ok(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -147,6 +177,10 @@ impl Stub {
     pub(super) async fn mount_reopen_ok(&self, destination: &str, issue_id: &str) {
         match self.kind {
             Kind::GitHub => github::mount_reopen_ok(&self.server, destination, issue_id).await,
+            Kind::GitLab => gitlab::mount_reopen_ok(&self.server, destination, issue_id).await,
+            Kind::Forgejo => {
+                forgejo::mount_reopen_ok(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -162,6 +196,12 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_issue(&self.server, destination, issue_id, model, url).await;
             }
+            Kind::GitLab => {
+                gitlab::mount_issue(&self.server, destination, issue_id, model, url).await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_issue(&self.server, destination, issue_id, model, url).await;
+            }
         }
     }
 
@@ -171,6 +211,34 @@ impl Stub {
             Kind::GitHub => {
                 github::mount_issue_moved_unreadable(&self.server, destination, issue_id).await;
             }
+            Kind::GitLab => {
+                gitlab::mount_issue_moved_unreadable(&self.server, destination, issue_id).await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_issue_moved_unreadable(&self.server, destination, issue_id).await;
+            }
+        }
+    }
+
+    /// Mounts an issue read that redirects to another origin without the credential.
+    pub(super) async fn mount_issue_cross_origin_redirect(
+        &self,
+        destination: &str,
+        issue_id: &str,
+    ) {
+        match self.kind {
+            Kind::GitHub => {
+                github::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
+                    .await;
+            }
+            Kind::GitLab => {
+                gitlab::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
+                    .await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_issue_cross_origin_redirect(&self.server, destination, issue_id)
+                    .await;
+            }
         }
     }
 
@@ -178,6 +246,10 @@ impl Stub {
     pub(super) async fn mount_issue_missing(&self, destination: &str, issue_id: &str) {
         match self.kind {
             Kind::GitHub => github::mount_issue_missing(&self.server, destination, issue_id).await,
+            Kind::GitLab => gitlab::mount_issue_missing(&self.server, destination, issue_id).await,
+            Kind::Forgejo => {
+                forgejo::mount_issue_missing(&self.server, destination, issue_id).await;
+            }
         }
     }
 
@@ -194,14 +266,24 @@ impl Stub {
                 github::mount_issue_fails(&self.server, destination, issue_id, status, headers)
                     .await;
             }
+            Kind::GitLab => {
+                gitlab::mount_issue_fails(&self.server, destination, issue_id, status, headers)
+                    .await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_issue_fails(&self.server, destination, issue_id, status, headers)
+                    .await;
+            }
         }
     }
 
     /// Mounts the Destination readability probe.
     pub(super) async fn mount_destination(&self, destination: &str, readable: bool) {
         match self.kind {
-            Kind::GitHub => {
-                github::mount_destination(&self.server, destination, readable).await;
+            Kind::GitHub => github::mount_destination(&self.server, destination, readable).await,
+            Kind::GitLab => gitlab::mount_destination(&self.server, destination, readable).await,
+            Kind::Forgejo => {
+                forgejo::mount_destination(&self.server, destination, readable).await;
             }
         }
     }
@@ -210,6 +292,8 @@ impl Stub {
     pub(super) async fn mount_connection_ok(&self, login: &str) {
         match self.kind {
             Kind::GitHub => github::mount_connection_ok(&self.server, login).await,
+            Kind::GitLab => gitlab::mount_connection_ok(&self.server, login).await,
+            Kind::Forgejo => forgejo::mount_connection_ok(&self.server, login).await,
         }
     }
 
@@ -217,6 +301,8 @@ impl Stub {
     pub(super) async fn mount_connection_fails(&self, status: u16) {
         match self.kind {
             Kind::GitHub => github::mount_connection_fails(&self.server, status).await,
+            Kind::GitLab => gitlab::mount_connection_fails(&self.server, status).await,
+            Kind::Forgejo => forgejo::mount_connection_fails(&self.server, status).await,
         }
     }
 
@@ -232,6 +318,8 @@ impl Stub {
     pub(super) fn created_parts(&self, request: &Request) -> (String, String, String) {
         match self.kind {
             Kind::GitHub => github::created_parts(request),
+            Kind::GitLab => gitlab::created_parts(request),
+            Kind::Forgejo => forgejo::created_parts(request),
         }
     }
 
@@ -239,6 +327,8 @@ impl Stub {
     pub(super) fn note_body(&self, request: &Request) -> String {
         match self.kind {
             Kind::GitHub => github::note_body(request),
+            Kind::GitLab => gitlab::note_body(request),
+            Kind::Forgejo => forgejo::note_body(request),
         }
     }
 
@@ -246,6 +336,8 @@ impl Stub {
     pub(super) fn credential_ok(&self, request: &Request, token: &str) -> bool {
         match self.kind {
             Kind::GitHub => github::credential_ok(request, token),
+            Kind::GitLab => gitlab::credential_ok(request, token),
+            Kind::Forgejo => forgejo::credential_ok(request, token),
         }
     }
 
@@ -253,7 +345,26 @@ impl Stub {
     pub(super) fn request_kind(&self, request: &Request) -> RequestKind {
         match self.kind {
             Kind::GitHub => github::request_kind(request),
+            Kind::GitLab => gitlab::request_kind(request),
+            Kind::Forgejo => forgejo::request_kind(request),
         }
+    }
+
+    /// The canonical issue URL of this stub's kind.
+    pub(super) fn issue_url(&self, destination: &str, issue_id: i32) -> String {
+        match self.kind {
+            Kind::GitHub | Kind::Forgejo => {
+                format!("{}/{destination}/issues/{issue_id}", self.address())
+            }
+            Kind::GitLab => {
+                format!("{}/{destination}/-/work_items/{issue_id}", self.address())
+            }
+        }
+    }
+
+    /// The display key of this stub's kind.
+    pub(super) fn issue_key(&self, issue_id: i32) -> String {
+        self.kind.issue_key(issue_id)
     }
 
     /// Creates this stub's Tracker as the default Tracker and returns its id.
@@ -501,7 +612,7 @@ async fn filing_a_flaky_test_stores_the_link_for_every_kind() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/7", stub.address());
+        let url = stub.issue_url("acme/app", 7);
         stub.mount_create_ok("acme/app", 7, &url).await;
 
         let report = file(&db, EntityKind::Test, &[test]).await;
@@ -512,9 +623,12 @@ async fn filing_a_flaky_test_stores_the_link_for_every_kind() {
             "{kind:?}"
         );
         let requests = stub.requests().await;
-        assert_eq!(requests.len(), 1, "{kind:?}: one create request");
-        let request = &requests[0];
-        assert_eq!(stub.request_kind(request), RequestKind::Create, "{kind:?}");
+        let creates: Vec<&Request> = requests
+            .iter()
+            .filter(|request| stub.request_kind(request) == RequestKind::Create)
+            .collect();
+        assert_eq!(creates.len(), 1, "{kind:?}: one create request");
+        let request = creates[0];
         assert!(
             stub.credential_ok(request, TOKEN),
             "{kind:?}: the request carries the Tracker credential"
@@ -536,7 +650,7 @@ async fn filing_a_flaky_test_stores_the_link_for_every_kind() {
         let link = stored_link(&db, EntityKind::Test, test)
             .await
             .expect("the link stores");
-        assert_eq!(link.key, "7", "{kind:?}");
+        assert_eq!(link.key, stub.issue_key(7), "{kind:?}");
         assert_eq!(link.url, url, "{kind:?}");
         assert_eq!(link.destination, "acme/app", "{kind:?}");
         assert_eq!(link.state, "open", "{kind:?}");
@@ -557,7 +671,7 @@ async fn filing_a_flaky_job_stores_the_link_for_every_kind() {
         let stub = Stub::start(kind).await;
         stub.default_tracker(&db).await;
         let job = flaky_job(&db).await;
-        let url = format!("{}/acme/app/issues/8", stub.address());
+        let url = stub.issue_url("acme/app", 8);
         stub.mount_create_ok("acme/app", 8, &url).await;
 
         let report = file(&db, EntityKind::Job, &[job]).await;
@@ -568,8 +682,12 @@ async fn filing_a_flaky_job_stores_the_link_for_every_kind() {
             "{kind:?}"
         );
         let requests = stub.requests().await;
-        assert_eq!(requests.len(), 1, "{kind:?}");
-        let (title, body, _) = stub.created_parts(&requests[0]);
+        let creates: Vec<&Request> = requests
+            .iter()
+            .filter(|request| stub.request_kind(request) == RequestKind::Create)
+            .collect();
+        assert_eq!(creates.len(), 1, "{kind:?}");
+        let (title, body, _) = stub.created_parts(creates[0]);
         assert!(
             title.contains("Flaky CI job: .github/workflows/ci.yml / unit"),
             "{kind:?}: {title}"
@@ -581,7 +699,55 @@ async fn filing_a_flaky_job_stores_the_link_for_every_kind() {
         let link = stored_link(&db, EntityKind::Job, job)
             .await
             .expect("the link stores");
-        assert_eq!(link.key, "8", "{kind:?}");
+        assert_eq!(link.key, stub.issue_key(8), "{kind:?}");
+    }
+}
+
+/// A very long Test name is shortened to each kind's title limit.
+#[tokio::test]
+async fn a_long_title_is_shortened_to_the_tracker_limit_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        stub.default_tracker(&db).await;
+        let project = make_project()
+            .repo("acme/app")
+            .project("backend")
+            .create(&db)
+            .await;
+        let test = make_test_case(&project)
+            .classname("tests.test_cart")
+            .name(&"n".repeat(600))
+            .flakiness_score(0.5)
+            .confirmed_flake_count(2)
+            .create(&db)
+            .await;
+        let run = make_run(&project)
+            .commit_sha("abcdef1234567890")
+            .branch("main")
+            .create(&db)
+            .await;
+        make_execution(&test, &run)
+            .status("failed")
+            .create(&db)
+            .await;
+        let url = stub.issue_url("acme/app", 8);
+        stub.mount_create_ok("acme/app", 8, &url).await;
+
+        let report = file(&db, EntityKind::Test, &[test.id]).await;
+
+        assert_eq!(report.linked.len(), 1, "{kind:?}");
+        let requests = stub.requests().await;
+        let create = requests
+            .iter()
+            .find(|request| stub.request_kind(request) == RequestKind::Create)
+            .expect("a create request");
+        let (title, _, _) = stub.created_parts(create);
+        let limit = match kind {
+            Kind::GitHub => 256,
+            Kind::GitLab | Kind::Forgejo => 255,
+        };
+        assert_eq!(title.chars().count(), limit, "{kind:?}: {title}");
     }
 }
 
@@ -601,8 +767,8 @@ async fn a_fixed_note_comments_and_closes_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
-                url: &format!("{}/acme/app/issues/12", stub.address()),
+                key: &stub.issue_key(12),
+                url: &stub.issue_url("acme/app", 12),
             },
         )
         .await;
@@ -649,8 +815,8 @@ async fn a_recently_closed_issue_is_reopened_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
-                url: &format!("{}/acme/app/issues/12", stub.address()),
+                key: &stub.issue_key(12),
+                url: &stub.issue_url("acme/app", 12),
             },
         )
         .await;
@@ -684,7 +850,7 @@ async fn a_recently_closed_issue_is_reopened_for_every_kind() {
             .await
             .expect("the link stays");
         assert_eq!(link.state, "open", "{kind:?}");
-        assert_eq!(link.key, "12", "{kind:?}");
+        assert_eq!(link.key, stub.issue_key(12), "{kind:?}");
     }
 }
 
@@ -696,7 +862,7 @@ async fn a_completed_close_rearms_the_link_for_every_kind() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -705,7 +871,7 @@ async fn a_completed_close_rearms_the_link_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -733,7 +899,7 @@ async fn a_declined_issue_is_kept_and_reopening_it_marks_the_link_open_for_every
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -742,7 +908,7 @@ async fn a_declined_issue_is_kept_and_reopening_it_marks_the_link_open_for_every
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -762,7 +928,7 @@ async fn a_declined_issue_is_kept_and_reopening_it_marks_the_link_open_for_every
         assert_eq!(stub.requests().await.len(), 1, "{kind:?}: no new request");
 
         let reopened = Stub::start(kind).await;
-        let open_url = format!("{}/acme/app/issues/12", reopened.address());
+        let open_url = reopened.issue_url("acme/app", 12);
         reopened
             .mount_issue("acme/app", "12", IssueModel::Open, &open_url)
             .await;
@@ -790,7 +956,7 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -799,7 +965,7 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -814,7 +980,62 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         assert_eq!(link.state, "moved", "{kind:?}");
         let filed = file(&db, EntityKind::Test, &[test]).await;
         assert!(filed.linked.is_empty(), "{kind:?}");
-        assert_eq!(stub.requests().await.len(), 1, "{kind:?}: no new request");
+        let expected_requests = match kind {
+            Kind::GitLab => 1,
+            Kind::GitHub | Kind::Forgejo => 2,
+        };
+        assert_eq!(
+            stub.requests().await.len(),
+            expected_requests,
+            "{kind:?}: no new request"
+        );
+    }
+}
+
+/// A cross-origin redirect on an issue read keeps the link and reports an error.
+#[tokio::test]
+async fn a_cross_origin_issue_redirect_keeps_the_link_and_reports_an_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        let tracker_id = stub.default_tracker(&db).await;
+        let test = flaky_test(&db).await;
+        let url = stub.issue_url("acme/app", 12);
+        seed_link(
+            &db,
+            tracker_id,
+            EntityKind::Test,
+            test,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: &kind.issue_key(12),
+                url: &url,
+            },
+        )
+        .await;
+        stub.mount_issue_cross_origin_redirect("acme/app", "12")
+            .await;
+
+        sync(&db).await;
+
+        let link = stored_link(&db, EntityKind::Test, test)
+            .await
+            .expect("the link stays");
+        assert_eq!(link.state, "open", "{kind:?}");
+        assert!(link.checked, "{kind:?}: the kept row is stamped");
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert_eq!(
+            tracker.last_error.as_deref(),
+            Some(
+                "Redirected to another origin without the credential. Set the address to the final URL."
+            ),
+            "{kind:?}"
+        );
+        assert_eq!(stub.requests().await.len(), 1, "{kind:?}");
     }
 }
 
@@ -826,7 +1047,7 @@ async fn a_missing_issue_clears_the_link_when_the_destination_is_readable() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -835,7 +1056,7 @@ async fn a_missing_issue_clears_the_link_when_the_destination_is_readable() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -871,7 +1092,7 @@ async fn a_missing_issue_keeps_the_link_when_the_destination_is_unreadable() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -880,7 +1101,7 @@ async fn a_missing_issue_keeps_the_link_when_the_destination_is_unreadable() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -914,7 +1135,7 @@ async fn a_lost_credential_keeps_the_link_on_sync_for_every_kind() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -923,7 +1144,7 @@ async fn a_lost_credential_keeps_the_link_on_sync_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -937,6 +1158,73 @@ async fn a_lost_credential_keeps_the_link_on_sync_for_every_kind() {
             .expect("the link stays");
         assert_eq!(link.state, "open", "{kind:?}");
         assert!(link.checked, "{kind:?}");
+    }
+}
+
+/// A 403 on create skips the Repo, stores no link and reports the Tracker error.
+#[tokio::test]
+async fn a_permission_denied_create_keeps_no_link_and_reports_the_tracker_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        let tracker_id = stub.default_tracker(&db).await;
+        let test = flaky_test(&db).await;
+        stub.mount_create_fails("acme/app", 403, &[]).await;
+
+        let report = file(&db, EntityKind::Test, &[test]).await;
+
+        assert!(report.linked.is_empty(), "{kind:?}");
+        assert!(report.skipped.contains("acme/app"), "{kind:?}");
+        assert_eq!(stub.requests().await.len(), 1, "{kind:?}");
+        assert!(
+            stored_link(&db, EntityKind::Test, test).await.is_none(),
+            "{kind:?}"
+        );
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert!(tracker.last_error.is_some(), "{kind:?}");
+    }
+}
+
+/// A 403 on sync keeps the link, stamps the check and reports the Tracker error.
+#[tokio::test]
+async fn a_permission_denied_sync_keeps_the_link_and_reports_the_tracker_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        let tracker_id = stub.default_tracker(&db).await;
+        let test = flaky_test(&db).await;
+        let url = stub.issue_url("acme/app", 12);
+        seed_link(
+            &db,
+            tracker_id,
+            EntityKind::Test,
+            test,
+            SeedLink {
+                destination: "acme/app",
+                issue_id: "12",
+                key: &kind.issue_key(12),
+                url: &url,
+            },
+        )
+        .await;
+        stub.mount_issue_fails("acme/app", "12", 403, &[]).await;
+
+        let report = sync(&db).await;
+
+        assert!(report.skipped.contains("acme/app"), "{kind:?}");
+        let link = stored_link(&db, EntityKind::Test, test)
+            .await
+            .expect("the link stays");
+        assert_eq!(link.state, "open", "{kind:?}");
+        assert!(link.checked, "{kind:?}");
+        let tracker = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert!(tracker.last_error.is_some(), "{kind:?}");
     }
 }
 
@@ -975,7 +1263,7 @@ async fn a_rate_limit_stops_sync_for_every_kind() {
         let stub = Stub::start(kind).await;
         let tracker_id = stub.default_tracker(&db).await;
         let test = flaky_test(&db).await;
-        let url = format!("{}/acme/app/issues/12", stub.address());
+        let url = stub.issue_url("acme/app", 12);
         seed_link(
             &db,
             tracker_id,
@@ -984,7 +1272,7 @@ async fn a_rate_limit_stops_sync_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -1042,7 +1330,7 @@ async fn an_outage_stops_filing_and_sync_for_every_kind() {
             SeedLink {
                 destination: "acme/app",
                 issue_id: "12",
-                key: "12",
+                key: &kind.issue_key(12),
                 url: &url,
             },
         )
@@ -1075,7 +1363,11 @@ async fn credential_checks_answer_for_every_kind() {
             .check_connection()
             .await
             .expect("the connection check passes");
-        assert!(detail.contains("octocat"), "{kind:?}: {detail}");
+        if kind == Kind::Forgejo {
+            assert_eq!(detail, "Connected", "{kind:?}: {detail}");
+        } else {
+            assert!(detail.contains("octocat"), "{kind:?}: {detail}");
+        }
 
         let bad = Stub::start(kind).await;
         bad.mount_connection_fails(401).await;
@@ -1111,7 +1403,7 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
         let test = make_test_case(&project)
             .suite("unit")
             .classname("tests.test_cart")
-            .name("test_total\n/close ```")
+            .name("test_total @octocat\n/close ```")
             .flakiness_score(0.5)
             .confirmed_flake_count(2)
             .file("tests/test_cart.py")
@@ -1125,7 +1417,7 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
             .await;
         make_execution(&test, &run)
             .status("failed")
-            .message("boom\n/close @octocat")
+            .message("boom")
             .details("Traceback:\n```\n/close @octocat\n```")
             .create(&db)
             .await;
@@ -1140,13 +1432,17 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
             ))
             .await
             .expect("the default branch writes");
-        let url = format!("{}/acme/app/issues/7", stub.address());
+        let url = stub.issue_url("acme/app", 7);
         stub.mount_create_ok("acme/app", 7, &url).await;
 
         file(&db, EntityKind::Test, &[test.id]).await;
 
         let requests = stub.requests().await;
-        let (title, body, _) = stub.created_parts(&requests[0]);
+        let create = requests
+            .iter()
+            .find(|request| stub.request_kind(request) == RequestKind::Create)
+            .expect("a create request");
+        let (title, body, _) = stub.created_parts(create);
         assert_harmless(kind, "title", &title);
         assert_harmless(kind, "body", &body);
         assert!(

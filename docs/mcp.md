@@ -199,12 +199,12 @@ these conditions:
 | `list_projects(repo)` | The projects of one repo. |
 | `top_flaky_tests(repo, project?, limit=20, include_suspect=true, file?, category?, new_within_days?, sort?)` | The worst tests first. `category` (network, environment, timing, assertion or other) filters by likely cause. `new_within_days=N` (1 to 90) lists only what became flaky in the last N days. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the tests that broke the most CI runs first. |
 | `search_tests(repo, query, project?, limit=20)` | Tests whose name, classname or file contains `query`. |
-| `get_test(test_id \| repo+project+name[+classname], executions_limit=20)` | The location and GitHub permalink, the last failing commit, the latest failure message and traceback (4 KB maximum), recent executions, and up to 30 days of score history. |
+| `get_test(test_id \| repo+project+name[+classname], executions_limit=20)` | The location and source permalink on the Repo's Forge when known, the last failing commit, the latest failure message and traceback (4 KB maximum), recent executions, and up to 30 days of score history. |
 | `top_flaky_jobs(repo, limit=20, include_suspect=true, new_within_days?, sort?)` | The worst CI jobs first. Scores count only unexplained failures. `new_within_days=N` (1 to 90) lists only what became flaky in the last N days. `sort` is `score` (the default), `last_seen`, `proven` or `impact`, which lists the jobs that broke the most CI runs first. |
 | `search_jobs(repo, query, limit=20)` | Jobs whose name or pipeline contains `query`. |
 | `get_job(job_id \| repo+name[+pipeline], executions_limit=20)` | Unexplained and explained failures, recent executions with the tests that explain them, and up to 30 days of score history. |
 | `ci_run_failures(repo, ci_run_id, ci_run_attempt?)` | The failing tests of one CI run attempt (the latest by default) with their current tier and score, its failed jobs (explained or unexplained), and its report counts. |
-| `link_issue(number, test_id \| job_id, replace=false, url?)` | Writes. Links issue `number` on the Repo's Tracker in its Destination, so FlakeRadar shows it and files no issue of its own. A different linked issue is an error unless `replace` is true. Returns the test or job. |
+| `link_issue(key \| url, test_id \| job_id, replace=false)` | Writes. Links an issue by its key (such as `#12`) or URL on the Repo's Tracker, in the Repo itself or in its Destination, so FlakeRadar shows it and files no issue of its own. A credentialled Tracker reads the issue first; when the Tracker cannot answer, the call fails and stores nothing. A different linked issue is an error unless `replace` is true. Returns the test or job. |
 | `unlink_issue(test_id \| job_id)` | Writes. Removes the issue link of a test or job. Returns the test or job. |
 | `get_settings` | This instance's scoring, filing and digest settings, with no arguments: the eight scoring keys `flake_threshold`, `recover_threshold`, `score_window`, `score_decay`, `broken_streak`, `new_test_days`, `infra_fail_share` and `infra_min_tests`; the filing gates shared by every Tracker under `filing`, namely `min_score`, `min_proven_flakes`, `min_failures`, `fixed_streak`, `close_fixed` and `reopen_days`; and the weekly digest schedule as `digest`, the text `mon@09` or `null` when digest sending is off. Read-only, and contains no credentials: never a token, database URL or Webhook URL. |
 
@@ -221,14 +221,14 @@ reads the same evidence.
 | Argument | Required | Meaning |
 |---|---|---|
 | `test_id` | yes | The test's id, from `top_flaky_tests` or `search_tests`, as a positive integer in a string. |
-| `repo` | no | The repo's `owner/name`. |
+| `repo` | no | The repo's path, such as `owner/name` or `group/subgroup/name`. |
 
 The prompt text tells the agent to:
 
 1. call `get_test` with that `test_id`;
 2. read the latest failure message and the Failure details, and open the
-   Location: the file, the line, and the GitHub permalink at the last failing
-   commit;
+   Location: the file, the line, and the source permalink on the Repo's Forge,
+   when known, at the last failing commit;
 3. check `score_history` and `clean_streak` to see whether a past fix held;
 4. treat `failure_category` as a hint, not a diagnosis;
 5. when it files an issue, call `link_issue` with that issue number and the

@@ -14,6 +14,7 @@ use flakeradar_core::model::EntityKind;
 use flakeradar_db::filing::{self, FilingGate};
 use flakeradar_db::issue_links;
 use flakeradar_db::tracker_write_keys::{self, IdempotencyKey};
+use flakeradar_db::trackers::{self, RepoSourceForge};
 use flakeradar_db::{DbError, clock::SharedClock, reads::get_job};
 use futures_util::StreamExt as _;
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -21,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::settings::Settings;
 use crate::trackers::bodies::{
-    BODY_EXECUTIONS, job_issue_body, job_title, test_issue_body, test_title,
+    BODY_EXECUTIONS, TestIssueContext, job_issue_body, job_title, test_issue_body, test_title,
 };
 use crate::trackers::policy::{
     Action, BatchReport, BatchStop, Operation, Verdict, action, batch_stop,
@@ -67,7 +68,7 @@ impl Candidate {
         }
     }
 
-    /// The Repo's `owner/name` the candidate belongs to.
+    /// The Repo's `owner/name` or `group/subgroup/name` the candidate belongs to.
     fn repo(&self) -> &str {
         match self {
             Self::Test(candidate) => &candidate.repo,
@@ -141,7 +142,7 @@ async fn requests(
     ids: &[i32],
     settings: &Settings,
     clock: &SharedClock,
-    body_limits: &BTreeMap<i32, usize>,
+    limits: &BTreeMap<i32, (usize, usize)>,
 ) -> Vec<FileRequest> {
     let gate = filing_gate(settings);
     let window = settings.score_window;
@@ -162,13 +163,40 @@ async fn requests(
         })
         .collect();
     let reopen = reopen_map(db, kind, &targets, settings, clock).await;
+    let repos: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.repo().to_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let source_forges = match trackers::source_forges_for_repos(db, &repos).await {
+        Ok(forges) => forges,
+        Err(error) => {
+            tracing::warn!(
+                name: "tracker.filing.source_forges_unreadable",
+                error = %error,
+                "Tracker issue filing could not read Repo source Forges",
+            );
+            BTreeMap::new()
+        }
+    };
     let mut batch = Vec::new();
     for candidate in candidates {
-        let body_max_chars = body_limits
+        let (title_max_chars, body_max_chars) = limits
             .get(&candidate.tracker_id())
             .copied()
-            .unwrap_or(usize::MAX);
-        let (title, body) = candidate_issue(db, &candidate, settings, clock, body_max_chars).await;
+            .unwrap_or((usize::MAX, usize::MAX));
+        let source_forge = source_forges.get(candidate.repo());
+        let (title, body) = candidate_issue(
+            db,
+            &candidate,
+            settings,
+            clock,
+            title_max_chars,
+            body_max_chars,
+            source_forge,
+        )
+        .await;
         batch.push(FileRequest {
             reopen: reopen.get(&candidate.id()).cloned(),
             tracker_id: candidate.tracker_id(),
@@ -191,7 +219,9 @@ async fn candidate_issue(
     candidate: &Candidate,
     settings: &Settings,
     clock: &SharedClock,
+    title_max_chars: usize,
     body_max_chars: usize,
+    source_forge: Option<&RepoSourceForge>,
 ) -> (String, String) {
     match candidate {
         Candidate::Test(c) => {
@@ -208,13 +238,19 @@ async fn candidate_issue(
                 }
             };
             (
-                test_title(&c.test.classname, &c.test.name),
+                crate::trackers::text::fit_title(
+                    &test_title(&c.test.classname, &c.test.name),
+                    title_max_chars,
+                ),
                 test_issue_body(
                     &c.test,
                     &recent,
-                    &c.repo,
-                    &c.project,
-                    &c.root,
+                    TestIssueContext {
+                        repo: &c.repo,
+                        project: &c.project,
+                        root: &c.root,
+                        source_forge,
+                    },
                     settings,
                     body_max_chars,
                 ),
@@ -243,7 +279,10 @@ async fn candidate_issue(
                 }
             };
             (
-                job_title(&c.pipeline, &c.job.name),
+                crate::trackers::text::fit_title(
+                    &job_title(&c.pipeline, &c.job.name),
+                    title_max_chars,
+                ),
                 job_issue_body(
                     &c.job,
                     &c.pipeline,
@@ -336,15 +375,19 @@ pub async fn file_for_clients(
     if ids.is_empty() {
         return BatchReport::default();
     }
-    let body_limits: BTreeMap<i32, usize> = trackers
+    let limits: BTreeMap<i32, (usize, usize)> = trackers
         .iter()
         .filter_map(|loaded| {
-            loaded
-                .ready()
-                .map(|client| (loaded.tracker.id, client.limits().body_max_chars))
+            loaded.ready().map(|client| {
+                let limits = client.limits();
+                (
+                    loaded.tracker.id,
+                    (limits.title_max_chars, limits.body_max_chars),
+                )
+            })
         })
         .collect();
-    let requests = requests(db, kind, ids, settings, clock, &body_limits).await;
+    let requests = requests(db, kind, ids, settings, clock, &limits).await;
     let mut by_tracker: BTreeMap<i32, Vec<FileRequest>> = BTreeMap::new();
     for request in requests {
         by_tracker
@@ -448,10 +491,10 @@ pub(crate) async fn mark_health(
 ) {
     let now = clock.now().with_timezone(&Utc);
     if let Some(error) = health.error {
-        let _ = flakeradar_db::trackers::mark_tracker_error(db, tracker_id, now, &error).await;
+        let _ = trackers::mark_tracker_error(db, tracker_id, now, &error).await;
     }
     if health.accepted {
-        let _ = flakeradar_db::trackers::mark_tracker_success(db, tracker_id, now).await;
+        let _ = trackers::mark_tracker_success(db, tracker_id, now).await;
     }
 }
 

@@ -357,7 +357,7 @@ async fn every_write_action_records_an_audit_entry() {
     let reply = send_json(
         &app,
         Method::DELETE,
-        "/api/repos/acme/removable",
+        "/api/repos?repo=acme%2Fremovable",
         &admin_headers,
         None,
     )
@@ -371,7 +371,7 @@ async fn every_write_action_records_an_audit_entry() {
     let reply = send_json(
         &app,
         Method::DELETE,
-        "/api/repos/acme/projectdel/projects/backend",
+        "/api/repos/projects/backend?repo=acme%2Fprojectdel",
         &admin_headers,
         None,
     )

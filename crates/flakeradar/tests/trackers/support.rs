@@ -317,7 +317,7 @@ pub(crate) fn fixed_settings(pairs: &[(&str, &str)]) -> Settings {
 /// serves.
 #[derive(Debug)]
 pub(crate) struct FlakyTest<'a> {
-    /// The `owner/name` the Test belongs to.
+    /// The Repo name, such as `owner/name` or `group/subgroup/name`, the Test belongs to.
     pub repo: &'a str,
     /// The Project the Test lives in.
     pub project: &'a str,
@@ -336,7 +336,10 @@ async fn seed_flaky_test(db: &TestDb, identity: FlakyTest<'_>) -> i32 {
     let _ = flakeradar_test_support::ensure_test_default_tracker(db.connection())
         .await
         .expect("the default Tracker exists");
-    let mut project = make_project().repo(identity.repo).project(identity.project);
+    let mut project = make_project()
+        .repo(identity.repo)
+        .project(identity.project)
+        .forge("github", "https://github.com");
     if let Some(root) = identity.root {
         project = project.root(root);
     }

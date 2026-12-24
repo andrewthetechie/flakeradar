@@ -185,7 +185,9 @@ async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
     let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
     assert_eq!(
         body["title"],
-        json!("[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@example.com")
+        json!(
+            "[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@\u{200b}example.com"
+        )
     );
 }
 

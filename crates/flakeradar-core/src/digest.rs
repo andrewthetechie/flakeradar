@@ -50,7 +50,7 @@ pub struct DigestTest {
 /// shows them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoDigest {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     pub repo: String,
     /// The Tests that became flaky during the week.
     pub newly_flaky: Vec<DigestTest>,

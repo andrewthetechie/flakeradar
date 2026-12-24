@@ -14,7 +14,7 @@ set -uo pipefail
 # the run's own values here from the runner environment. Explicit inputs win.
 FR_REPO="${FR_REPO:-${GITHUB_REPOSITORY:-}}"
 FR_RUN_ID="${FR_RUN_ID:-${GITHUB_RUN_ID:-}}"
-: "${FR_REPO:?FR_REPO (owner/name) is required}"
+: "${FR_REPO:?FR_REPO (owner/name or group/subgroup/name) is required}"
 : "${FR_RUN_ID:?FR_RUN_ID (the CI run id) is required}"
 FR_ATTEMPT="${FR_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}"
 FR_JOB_ID="${FR_JOB_ID:-}"

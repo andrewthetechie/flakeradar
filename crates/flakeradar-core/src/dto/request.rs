@@ -69,7 +69,7 @@ pub struct JobResultIn {
 /// This is the bound this API publishes: a longer value is refused with the 422
 /// `string_too_long` naming the field. Raising it would accept a Report no consumer
 /// has ever sent and store a name in a `text` column that the published contract
-/// says is too long; lowering it would refuse an `owner/repo` or a matrix Job name
+/// says is too long; lowering it would refuse a Repo path or a matrix Job name
 /// a CI provider really reports.
 pub const NAME_MAX: usize = 255;
 
@@ -354,7 +354,7 @@ pub const ATTEMPT_MAX: i64 = i32::MAX as i64;
 /// One attempt of one Pipeline run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PipelineReportIn {
-    /// The Repo's `owner/name`, normalized on the way in.
+    /// The Repo's `owner/name` or `group/subgroup/name`, normalized on the way in.
     pub repo: String,
     /// The CI provider's label, such as `github`.
     pub provider: String,
