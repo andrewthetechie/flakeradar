@@ -522,22 +522,16 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
         "0014_tracker_write_keys",
         "the Tracker write keys migration is recorded under its own name"
     );
-    assert_eq!(
-        migrations
-            .get(14)
-            .expect("a set with sixteen entries")
-            .name(),
-        "0015_upload_forge",
-        "the upload Forge migration is recorded under its own name"
-    );
-    assert_eq!(
-        migrations
-            .get(15)
-            .expect("a set with sixteen entries")
-            .name(),
-        "0016_report_trace_context",
-        "the Report trace context migration is recorded under its own name"
-    );
+    for (index, name) in [(14, "0015_upload_forge"), (15, "0016_report_trace_context")] {
+        assert_eq!(
+            migrations
+                .get(index)
+                .expect("a set with sixteen entries")
+                .name(),
+            name,
+            "each added migration is recorded under its own name"
+        );
+    }
 }
 
 #[tokio::test]
