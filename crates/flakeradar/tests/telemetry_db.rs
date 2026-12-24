@@ -355,7 +355,9 @@ async fn a_cancelled_processing_records_the_aborted_outcome() {
             .connection()
             .query_one_raw(Statement::from_string(
                 DbBackend::Postgres,
-                "SELECT count(*)::bigint AS waiting FROM pg_locks WHERE NOT granted".to_owned(),
+                "SELECT count(*)::bigint AS waiting FROM pg_locks \
+                 WHERE NOT granted AND relation = 'repos'::regclass"
+                    .to_owned(),
             ))
             .await
             .expect("pg_locks reads")

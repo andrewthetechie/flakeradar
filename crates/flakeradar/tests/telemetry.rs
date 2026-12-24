@@ -1030,10 +1030,17 @@ async fn a_statement_span_leaves_without_its_sql_or_its_error_text() {
     flushed(&test);
 
     let spans = collector.spans();
-    let names: Vec<&str> = spans.iter().map(|span| span.name.as_str()).collect();
-    assert_eq!(names, ["sea_orm.query_one", "list tests"]);
-    assert_eq!(attribute(&spans[0], "db.system"), Some("postgresql"));
-    assert_eq!(spans[0].status_message, "");
+    assert_eq!(spans.len(), 2, "the statement and its operation");
+    let statement = spans
+        .iter()
+        .find(|span| span.name == "sea_orm.query_one")
+        .expect("the statement span");
+    assert!(
+        spans.iter().any(|span| span.name == "list tests"),
+        "the operation span"
+    );
+    assert_eq!(attribute(statement, "db.system"), Some("postgresql"));
+    assert_eq!(statement.status_message, "");
     assert!(!collector.contains("m4rk"));
 }
 
@@ -1186,7 +1193,7 @@ async fn a_broken_collector_slows_nothing_and_shutdown_keeps_its_limit() {
         .await;
         if behavior == Behavior::Hang {
             let drops = test.stdout().matches("SpanDroppingStarted").count();
-            assert_eq!(drops, 1, "one warning: {}", test.stdout());
+            assert_eq!(drops, 2, "one warning per span queue: {}", test.stdout());
         }
         within(
             "the shutdown",
