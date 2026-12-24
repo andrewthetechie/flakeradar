@@ -4,10 +4,11 @@ FlakeRadar can send data to an OpenTelemetry collector that you run. It uses
 OTLP, the OpenTelemetry protocol, over HTTP. Without an endpoint, FlakeRadar
 sends nothing and opens no connection.
 
-Repo and Project names are part of the data. The Scopes of FlakeRadar do not
-apply in your monitoring system. Anyone who can read the data there can read
-those names. Read [What leaves the server](#what-leaves-the-server) before you
-turn the export on.
+Repo and Project names are part of the data. So is a Tracker name, as the
+label of one metric. The Scopes of FlakeRadar do not apply in your monitoring
+system. Anyone who can read the data there can read those names. Read
+[What leaves the server](#what-leaves-the-server) before you turn the export
+on.
 
 ## Traces of requests, and logs
 
@@ -130,6 +131,7 @@ and each log field that is not on the list.
 | Repo and Project name | Yes, after the access check |
 | Caller kind and number | Yes |
 | Report, Test, Job and CI run numbers | Yes |
+| Tracker name | Yes, only as the `tracker` label of `flakeradar.tracker_failing` |
 | Raw path, query string, headers, request and response bodies | No |
 | Username, token name, client IP address | No |
 | Test name, branch, search text | No |
@@ -151,8 +153,66 @@ work or outbound calls yet.
 
 ## Metrics
 
-FlakeRadar records no metrics for OTLP yet. Use
-[`/metrics`](monitoring.md#metrics) for metrics.
+Set the same endpoint to export traces, logs and metrics. Set only
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` to export metrics alone, and set
+`OTEL_METRICS_EXPORTER=none` to turn metrics off while the other signals keep
+exporting. `OTEL_METRIC_EXPORT_INTERVAL` sets the time between two metric
+exports, in milliseconds; the default is 60000.
+
+FlakeRadar measures durations and counts from its spans. It does not record
+these measurements when metric export is off. The trace sampler does not
+change a metric: a span dropped from the trace still records its duration and
+count.
+
+### Measurements
+
+These measurements are sent only over OTLP and are not in
+[`/metrics`](monitoring.md#metrics).
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `http.server.request.duration` | Histogram | `s` | `http.request.method`, `http.route`, `http.response.status_code`, `error.type` |
+| `http.server.active_requests` | Up-down counter | `{request}` | `http.request.method` |
+| `db.client.operation.duration` | Histogram | `s` | `db.operation.name`, `db.system.name`, `error.type` |
+| `http.client.request.duration` | Histogram | `s` | `http.request.method`, `http.response.status_code`, `error.type`, `peer.kind`, `server.address`, `server.port` |
+| `flakeradar.report.processing.duration` | Histogram | `s` | `report.kind`, `report.outcome` |
+| `flakeradar.report.queue.wait` | Histogram | `s` | `report.kind` |
+| `flakeradar.queue.dropped` | Counter | `{item}` | `queue` (`filing` or `webhook`) |
+
+`http.route` is absent for an unknown path. `url.template` and the Repo or
+Project name are never metric labels. The `server.address` label of an outbound
+call is a host only, never its path.
+
+### Operational gauges
+
+The eight gauges of `/metrics` use one definition for both outputs. The OTLP
+name is the OpenTelemetry style name; the standard translation to Prometheus
+gives the `/metrics` name. FlakeRadar reads the gauges once at start-up and
+then once each export interval on each replica.
+
+| OTLP name | `/metrics` name | Unit | Label |
+|---|---|---|---|
+| `flakeradar.reports` | `flakeradar_reports` | `{report}` | `status` |
+| `flakeradar.oldest_pending_report_age` | `flakeradar_oldest_pending_report_age_seconds` | `s` | none |
+| `flakeradar.processor_leader` | `flakeradar_processor_leader` | none | none |
+| `flakeradar.tests` | `flakeradar_tests` | `{test}` | `tier` |
+| `flakeradar.jobs` | `flakeradar_jobs` | `{job}` | `tier` |
+| `flakeradar.tracker_failing` | `flakeradar_tracker_failing` | none | `tracker` |
+| `flakeradar.last_report_processed_timestamp` | `flakeradar_last_report_processed_timestamp_seconds` | `s` | none |
+| `flakeradar.totp_unreadable_secrets` | `flakeradar_totp_unreadable_secrets` | `{user}` | none |
+
+If a database read fails, that export leaves the gauges out and never repeats
+an old value. A reading older than two export intervals is not sent. As with
+`/metrics`, a failed read of the unreadable 2FA secret count omits only that
+gauge.
+
+`flakeradar.tracker_failing` keeps the Tracker name as its `tracker` label, as
+`/metrics` does. A Tracker name is often a host name, and it reaches your
+monitoring system. No other metric carries a Tracker name, Repo name, Project
+name, id or URL template.
+
+Prometheus can receive these metrics over OTLP itself. See
+[Metrics](monitoring.md#metrics).
 
 ## Dashboard telemetry
 

@@ -8,8 +8,8 @@ token file. No secret then sits in the scrape configuration. See
 
 ## OpenTelemetry
 
-FlakeRadar can also send traces and logs to an OpenTelemetry collector. See
-[OpenTelemetry](telemetry.md).
+FlakeRadar can also send traces, metrics and logs to an OpenTelemetry collector.
+See [OpenTelemetry](telemetry.md).
 
 ## Health checks
 
@@ -96,3 +96,39 @@ An alert for a failing Tracker:
 
 When it fires, open `/admin/trackers` to see the error and test the connection.
 See [Trackers and Repos](trackers.md#tracker-health).
+
+### Metrics over OTLP
+
+The OpenTelemetry export sends the same eight gauges, read from the same
+queries. With the standard translation to Prometheus, their names are the names
+in the table above. It also sends these measurements, which `/metrics` does not
+carry:
+
+| Metric | Type | Unit | Value |
+|---|---|---|---|
+| `http.server.request.duration` | Histogram | `s` | Duration of API and MCP requests. |
+| `http.server.active_requests` | Up-down counter | `{request}` | Requests in progress. |
+| `db.client.operation.duration` | Histogram | `s` | Duration of database operations. |
+| `http.client.request.duration` | Histogram | `s` | Duration of outbound calls. |
+| `flakeradar.report.processing.duration` | Histogram | `s` | Duration of Report processing. |
+| `flakeradar.report.queue.wait` | Histogram | `s` | Time a Report waited in the queue. |
+| `flakeradar.queue.dropped` | Counter | `{item}` | Work dropped because a queue was full. |
+
+The metrics are recorded from spans, so the trace sampler does not change them.
+Their labels, and the labels of the gauges over OTLP, are listed in
+[OpenTelemetry metrics](telemetry.md#metrics).
+
+#### Prometheus receiver
+
+Prometheus 3 can receive OTLP metrics itself. Start Prometheus with
+`--web.enable-otlp-receiver`, then give FlakeRadar the full address of the
+receiver:
+
+```bash
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+```
+
+FlakeRadar uses the address of a signal as given and adds no path. You can keep
+the `/metrics` scrape or remove it. An OpenTelemetry Collector can also forward
+the metrics to Prometheus; see
+[samples/otel/collector.yaml](../samples/otel/collector.yaml).
