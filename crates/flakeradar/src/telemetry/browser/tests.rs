@@ -201,6 +201,45 @@ fn bad_api_ids_method_status_and_lines_are_dropped() {
 }
 
 #[test]
+fn every_standard_method_parses_and_long_or_missing_values_are_handled() {
+    let routes = known_routes();
+    let scripts = known_script;
+    let known = Known {
+        routes: &routes,
+        scripts: &scripts,
+    };
+    let methods = [
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE",
+    ];
+    let records: Vec<Value> = methods
+        .iter()
+        .map(|method| {
+            json!({
+                "type":"api","age_ms":1,"trace_id":TRACE,"span_id":SPAN,
+                "method":method,"route":"/api/tests","duration_ms":1
+            })
+        })
+        .collect();
+    let parsed = check(batch(records), &known);
+    assert_eq!(parsed.len(), methods.len());
+    for (record, method) in parsed.iter().zip(methods) {
+        assert!(
+            matches!(record, Record::Api { method: found, status: None, .. } if found.as_str() == method)
+        );
+    }
+    let long = "x".repeat(513);
+    let long_records = vec![
+        json!({"type":"api","age_ms":1,"trace_id":TRACE,"span_id":SPAN,"method":"GET","route":long,"status":200,"duration_ms":1}),
+        json!({"type":"error","age_ms":1,"error_type":"Error","script":long,"line":1,"column":1}),
+        json!({"type":"page_load","age_ms":1,"ttfb_ms":1,"dom_ms":1}),
+    ];
+    let long_parsed = check(batch(long_records), &known);
+    assert_eq!(long_parsed.len(), 2);
+    assert!(matches!(&long_parsed[0], Record::Api { route, .. } if route.0 == "other"));
+    assert!(matches!(&long_parsed[1], Record::Error { script, .. } if script.0 == "other"));
+}
+
+#[test]
 fn every_standard_error_kind_round_trips_and_unknown_names_are_other() {
     for (name, kind) in [
         ("Error", ErrorKind::Error),
@@ -375,6 +414,28 @@ fn the_sampler_drops_spans_by_trace_id_and_keeps_errors() {
         assert_eq!(spans.len(), usize::from(kept), "{sampler:?}");
         assert_eq!(errors.len(), 1, "{sampler:?}");
     }
+    let page = Record::PageLoad {
+        age_ms: 0,
+        duration_ms: 1.0,
+        ttfb_ms: 1.0,
+        dom_ms: 1.0,
+        fcp_ms: None,
+    };
+    let page_dropped = translate(vec![page], now(), &SamplerSetting::AlwaysOff);
+    assert_eq!(page_dropped.0.len(), 0);
+    let at_epoch = translate(
+        vec![Record::PageLoad {
+            age_ms: 0,
+            duration_ms: 1e12,
+            ttfb_ms: 0.0,
+            dom_ms: 0.0,
+            fcp_ms: None,
+        }],
+        SystemTime::UNIX_EPOCH,
+        &SamplerSetting::AlwaysOn,
+    );
+    assert_eq!(at_epoch.0[0].start_time, SystemTime::UNIX_EPOCH);
+    assert_eq!(at_epoch.0[0].end_time, SystemTime::UNIX_EPOCH);
     let ratio_dropped = translate(
         vec![api_with(dropped), error.clone()],
         now(),

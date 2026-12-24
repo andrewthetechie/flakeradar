@@ -176,6 +176,7 @@ fn times(now: SystemTime, age_ms: u64, duration_ms: f64) -> (SystemTime, SystemT
     let end = event_time(now, age_ms);
     let start = end
         .checked_sub(span_duration(duration_ms))
+        .filter(|instant| instant.duration_since(SystemTime::UNIX_EPOCH).is_ok())
         .unwrap_or(SystemTime::UNIX_EPOCH);
     (start, end)
 }

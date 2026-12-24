@@ -231,6 +231,56 @@ async fn an_unlisted_span_attribute_is_removed_before_export() {
 }
 
 #[tokio::test]
+async fn a_dashboard_without_log_export_drops_errors_and_keeps_spans() {
+    let collector = Collector::start();
+    let test = telemetry(
+        &collector,
+        &[
+            ("FLAKERADAR_OTEL_DASHBOARD", "true"),
+            ("OTEL_LOGS_EXPORTER", "none"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "3600000"),
+        ],
+    );
+    let routes = vec!["/api/tests".to_owned()];
+    let scripts = |_: &str| true;
+    let known = Known {
+        routes: &routes,
+        scripts: &scripts,
+    };
+    let records = browser::check(
+        Batch {
+            v: 1,
+            records: vec![
+                json!({"type":"page_load","age_ms":1,"duration_ms":1,"ttfb_ms":1,"dom_ms":1}),
+                json!({"type":"error","age_ms":1,"error_type":"Error","script":"/assets/x.js","line":1,"column":1}),
+            ],
+        },
+        &known,
+    );
+    let sampler = test
+        .settings()
+        .telemetry
+        .export
+        .as_ref()
+        .expect("an export")
+        .sampler;
+    let (spans, errors) = browser::translate(
+        records,
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        &sampler,
+    );
+    let sink = test
+        .telemetry()
+        .browser_sink()
+        .expect("dashboard telemetry is on");
+    sink.send(spans, errors);
+    flushed(&test);
+    assert_eq!(collector.spans().len(), 1);
+    assert!(collector.logs().is_empty());
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}
+
+#[tokio::test]
 async fn the_intake_refuses_what_it_must_and_answers_204_when_off() {
     let db = TestDb::new().await.expect("a test database");
     let caller = sign_in(&db, AccessLevel::Read, None);
@@ -242,6 +292,19 @@ async fn the_intake_refuses_what_it_must_and_answers_204_when_off() {
     let off = quiet_app(&db, off_settings);
     let reply = post(
         &off,
+        "/api/telemetry/browser",
+        &headers(&caller.cookie, &caller.token),
+        json_body(&body),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+
+    // Dashboard on but no sink: the records are dropped and the answer is 204.
+    let mut unsunk = flakeradar_test_support::settings(&[]);
+    unsunk.telemetry.dashboard = true;
+    let unsunk_app = quiet_app(&db, unsunk);
+    let reply = post(
+        &unsunk_app,
         "/api/telemetry/browser",
         &headers(&caller.cookie, &caller.token),
         json_body(&body),
