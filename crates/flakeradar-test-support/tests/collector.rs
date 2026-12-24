@@ -18,7 +18,7 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, Key
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
     Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
-    Sum, metric, number_data_point,
+    Sum, Summary, SummaryDataPoint, metric, number_data_point,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status, span};
@@ -232,6 +232,13 @@ async fn gauges_sums_and_histograms_arrive_as_points() {
                                 ..HistogramDataPoint::default()
                             }],
                             ..Histogram::default()
+                        }),
+                    ),
+                    // A kind the server does not make yields no point.
+                    named(
+                        "summary",
+                        metric::Data::Summary(Summary {
+                            data_points: vec![SummaryDataPoint::default()],
                         }),
                     ),
                 ],

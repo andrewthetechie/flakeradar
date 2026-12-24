@@ -382,3 +382,18 @@ impl RequestTrace {
         next.instrument(self.span.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::propagation::Extractor as _;
+
+    use super::Traceparent;
+
+    #[test]
+    fn the_carrier_holds_the_one_header_it_was_given() {
+        let carrier = Traceparent("value");
+        assert_eq!(carrier.keys(), ["traceparent"]);
+        assert_eq!(carrier.get("traceparent"), Some("value"));
+        assert_eq!(carrier.get("tracestate"), None);
+    }
+}

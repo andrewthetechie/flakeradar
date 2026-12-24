@@ -502,6 +502,29 @@ mod tests {
     use crate::settings::Secret;
 
     #[test]
+    fn the_dashboard_stays_on_when_traces_are_exported() {
+        let endpoint = SignalSettings {
+            endpoint: Url::parse("http://collector:4318/v1/traces").expect("a URL"),
+            headers: Vec::new(),
+            timeout: Duration::from_secs(10),
+            gzip: false,
+            ca_pem: None,
+        };
+        let values = [(
+            "OTEL_EXPORTER_OTLP_ENDPOINT".to_owned(),
+            "http://collector:4318".to_owned(),
+        )];
+        let mut settings = super::read(&values.into_iter().collect()).expect("valid settings");
+        settings.dashboard = true;
+        if let Some(export) = settings.export.as_mut() {
+            export.traces = Some(endpoint);
+        }
+        dashboard_needs_traces(&mut settings);
+        assert!(settings.dashboard);
+        assert!(settings.warnings.is_empty(), "{:?}", settings.warnings);
+    }
+
+    #[test]
     fn the_dashboard_is_off_with_a_warning_without_trace_export() {
         let mut settings = TelemetrySettings {
             dashboard: true,
