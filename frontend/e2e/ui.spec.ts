@@ -566,7 +566,7 @@ test.describe("ui: Tracker pages", () => {
     await page.getByRole("button", { name: "Create Tracker" }).click();
     const dialog = page.getByRole("dialog", { name: "Create Tracker" });
     await expect(dialog.getByLabel("Default Tracker")).toBeChecked();
-    await expect(dialog.getByLabel("Kind").locator("option")).toHaveText(["GitHub"]);
+    await expect(dialog.getByLabel("Kind").locator("option")).toHaveText(["GitHub", "plugin"]);
     mocks.assertNoUnmocked();
   });
 
