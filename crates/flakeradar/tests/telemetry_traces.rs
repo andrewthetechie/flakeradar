@@ -17,6 +17,7 @@ use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient};
 use flakeradar::settings::Secret;
 use flakeradar::telemetry::allow;
 use flakeradar::telemetry::spans::TARGET;
+use flakeradar::tracker_worker::TrackerWorker;
 use flakeradar::trackers::forgejo::ForgejoTracker;
 use flakeradar::trackers::github::GithubTracker;
 use flakeradar::trackers::gitlab::GitLabTracker;
@@ -33,8 +34,9 @@ use flakeradar_db::processing::ProcessOutcome;
 use flakeradar_db::reads::ReadSettings;
 use flakeradar_db::trackers::TrackerRow;
 use flakeradar_test_support::{
-    FixedClock, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, TestDb, make_project,
-    make_test_case, settings, until_finished, wait_until,
+    Collector, FixedClock, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, ReceivedSpan,
+    ScriptedMonotonic, TEST_KEY, TestDb, flushed, make_project, make_test_case, make_tracker,
+    settings, stamp, stamp_link, telemetry, until_finished, wait_until,
 };
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -128,6 +130,11 @@ fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
         opentelemetry::Value::String(value) => Some(value.as_str()),
         _ => None,
     }
+}
+
+/// Reads a text attribute from a span the fake collector received.
+fn received<'a>(span: &'a ReceivedSpan, key: &str) -> Option<&'a str> {
+    span.attributes.get(key).map(String::as_str)
 }
 
 fn assert_no_traceparent(requests: &[wiremock::Request]) {
@@ -539,4 +546,169 @@ async fn a_digest_run_opens_one_background_trace() {
     let digests: Vec<_> = spans.iter().filter(|span| span.name == "digest").collect();
     assert_eq!(digests.len(), 1, "one digest is one trace");
     assert_eq!(attribute(digests[0], "task"), Some("digest"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_issue_sync_pass_opens_one_background_trace() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    const SYNC_TOKEN: &str = "m4rk-sync-token";
+    make_tracker()
+        .address(&server.uri())
+        .credential(SYNC_TOKEN)
+        .create(&db)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"state": "open"})),
+        )
+        .mount(&server)
+        .await;
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("m4rk-sync-test")
+        .flakiness_score(0.5)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    stamp_link(&db, EntityKind::Test, test.id, stamp().number(12)).await;
+
+    let collector = Collector::start();
+    let telemetry = telemetry(
+        &collector,
+        &[
+            ("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY),
+            ("FLAKERADAR_SYNC_BUDGET_SECONDS", "0.001"),
+        ],
+    );
+    // The scripted clock makes the first pass finish immediately and the second
+    // pass start without waiting out an interval; the reading after it sleeps
+    // until cancellation.
+    let monotonic = Arc::new(ScriptedMonotonic::new([0.0, 0.0, 2.0, 2.0, 2.0]));
+    let worker = TrackerWorker::new(
+        db.connection().clone(),
+        Arc::new(telemetry.settings().clone()),
+        Http::new().expect("the HTTP client builds"),
+        Duration::from_secs(1),
+    )
+    .with_monotonic(monotonic);
+    LeaderTask::start(&worker).await;
+    wait_until("two sync passes ran", || async {
+        server
+            .received_requests()
+            .await
+            .map_or(0, |requests| requests.len())
+            >= 2
+    })
+    .await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+    flushed(&telemetry);
+
+    let spans = collector.spans();
+    let syncs: Vec<&ReceivedSpan> = spans
+        .iter()
+        .filter(|span| span.name == "issue_sync")
+        .collect();
+    assert_eq!(syncs.len(), 2, "one trace per sync pass");
+    assert_ne!(syncs[0].trace_id, syncs[1].trace_id);
+    for pass in &syncs {
+        assert_eq!(received(pass, "task"), Some("issue_sync"));
+        assert!(
+            spans.iter().any(|span| {
+                span.trace_id == pass.trace_id
+                    && received(span, "peer.kind") == Some("github")
+                    && received(span, "http.request.method") == Some("GET")
+            }),
+            "the pass's GitHub request is in its trace"
+        );
+    }
+    assert!(!collector.contains(SYNC_TOKEN), "the Tracker token left");
+    assert!(!collector.contains("m4rk-sync-test"), "the Test name left");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_filing_trace_links_to_processing_and_hides_private_values() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    const FILING_TOKEN: &str = "m4rk-filing-token";
+    make_tracker()
+        .address(&server.uri())
+        .credential(FILING_TOKEN)
+        .create(&db)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"number": 7})))
+        .mount(&server)
+        .await;
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("m4rk-filing-test")
+        .flakiness_score(0.5)
+        .confirmed_flake_count(2)
+        .create(&db)
+        .await;
+
+    let collector = Collector::start();
+    let telemetry = telemetry(
+        &collector,
+        &[
+            ("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY),
+            ("FLAKERADAR_ISSUE_MIN_SCORE", "0.3"),
+        ],
+    );
+    let worker = TrackerWorker::new(
+        db.connection().clone(),
+        Arc::new(telemetry.settings().clone()),
+        Http::new().expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    );
+    let upload_trace = "0af7651916cd43dd8448eb211c80319c";
+    let outcome = ProcessOutcome {
+        report_id: 1,
+        status: ReportStatus::Processed,
+        run_id: Some(1),
+        counts: None,
+        touched_test_ids: vec![test.id],
+        error: None,
+        touched_job_ids: Vec::new(),
+        tier_changes: Vec::new(),
+        retry_count: 0,
+        trace: Some(format!("00-{upload_trace}-b7ad6b7169203331-01")),
+    };
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &outcome).expect("the outcome is queued");
+    until_finished(worker.queue(), 1).await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+    flushed(&telemetry);
+
+    let spans = collector.spans();
+    let filing = spans
+        .iter()
+        .find(|span| span.name == "filing")
+        .expect("the filing trace was exported");
+    assert_eq!(received(filing, "task"), Some("filing"));
+    assert_eq!(
+        filing.links.first().map(|link| link.0.as_str()),
+        Some(upload_trace),
+        "the filing links to the processing trace"
+    );
+    let outbound = spans
+        .iter()
+        .find(|span| {
+            span.trace_id == filing.trace_id
+                && received(span, "peer.kind") == Some("github")
+                && received(span, "http.request.method") == Some("POST")
+        })
+        .expect("the filing POST is in the filing trace");
+    assert_eq!(
+        received(outbound, "url.template"),
+        Some("/repos/{owner}/{repo}/issues")
+    );
+    assert!(!collector.contains(FILING_TOKEN), "the Tracker token left");
+    assert!(
+        !collector.contains("m4rk-filing-test"),
+        "the Test name left"
+    );
 }
