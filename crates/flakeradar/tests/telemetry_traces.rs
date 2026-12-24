@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::DateTime;
+use flakeradar::digest::DigestWorker;
 use flakeradar::oauth::metadata::{HttpTransport, Transport as _};
 use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient};
 use flakeradar::settings::Secret;
@@ -23,14 +24,17 @@ use flakeradar::trackers::http::Http;
 use flakeradar::trackers::plugin::PluginTracker;
 use flakeradar::webhooks::WebhookWorker;
 use flakeradar::worker::LeaderTask;
+use flakeradar_core::digest::DigestSchedule;
 use flakeradar_core::model::{EntityKind, ReportStatus, Tier};
 use flakeradar_core::notify::{TierChange, WebhookFormat};
 use flakeradar_core::tracker::TrackerKind;
 use flakeradar_core::types::Score;
 use flakeradar_db::processing::ProcessOutcome;
+use flakeradar_db::reads::ReadSettings;
 use flakeradar_db::trackers::TrackerRow;
 use flakeradar_test_support::{
-    MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, TestDb, settings, until_finished, wait_until,
+    FixedClock, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MockProvider, TestDb, make_project,
+    make_test_case, settings, until_finished, wait_until,
 };
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -493,4 +497,46 @@ async fn a_truncated_metadata_body_records_a_transport_failure() {
     );
     let span = outbound(&spans, "oauth.metadata");
     assert_eq!(attribute(span, "error.type"), Some("transport"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_digest_run_opens_one_background_trace() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().repo("acme/app").create(&db).await;
+    let since = DateTime::parse_from_rfc3339("2026-11-08T09:00:00+00:00").expect("an instant");
+    make_test_case(&project)
+        .name("test_login")
+        .flaky_since(Some(since))
+        .create(&db)
+        .await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let reads = ReadSettings {
+        clock: Arc::new(FixedClock::new(
+            DateTime::parse_from_rfc3339("2026-11-09T09:30:00+00:00").expect("an instant"),
+        )),
+        ..ReadSettings::default()
+    };
+    let schedule: DigestSchedule = "mon@09".parse().expect("a schedule");
+    let worker = DigestWorker::new(
+        db.connection().clone(),
+        schedule,
+        WebhookFormat::Json,
+        vec![format!("{}/hook", server.uri())],
+        reads,
+    )
+    .expect("the client builds");
+    let (spans, ()) = spans_of(async {
+        LeaderTask::start(&worker).await;
+        wait_until("the first check ran", || async { worker.checks() >= 1 }).await;
+        LeaderTask::stop(&worker).await.expect("the task stops");
+    })
+    .await;
+    let digests: Vec<_> = spans.iter().filter(|span| span.name == "digest").collect();
+    assert_eq!(digests.len(), 1, "one digest is one trace");
+    assert_eq!(attribute(digests[0], "task"), Some("digest"));
 }
