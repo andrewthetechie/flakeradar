@@ -1,4 +1,4 @@
-//! The Issue link routes: link and unlink a GitHub issue on a Test or a Job.
+//! The Issue link routes: link and unlink an issue on a Test or a Job.
 //!
 //! The Issue link routes and their lifecycle: the response shapes, the rules
 //! that refuse a request, and the state the pair leaves behind.
@@ -2139,5 +2139,51 @@ async fn a_credential_refusal_on_find_answers_503_and_records_the_tracker_error(
         .find(|tracker| tracker.is_default)
         .expect("a default Tracker");
     assert!(tracker.last_error.is_some(), "{tracker:?}");
+    assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
+}
+
+#[tokio::test]
+async fn a_cross_origin_link_check_answers_503_and_records_the_tracker_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let db = TestDb::new().await.expect("a test database");
+    let test = one_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues/12"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "https://elsewhere.example/other/app/issues/12"),
+        )
+        .mount(&server)
+        .await;
+    credential_tracker(&db, &server.uri()).await;
+    let app = credential_app(&db);
+    let reply = put(
+        &app,
+        &format!("/api/tests/{}/issue", test.id),
+        &json!({"key": "12"}),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    let tracker = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.is_default)
+        .expect("a default Tracker");
+    assert!(
+        tracker
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Redirected to another origin")),
+        "{tracker:?}"
+    );
     assert_eq!(link_of(&db, EntityKind::Test, test.id).await.number, None);
 }

@@ -30,6 +30,7 @@ docker compose logs --since 24h flakeradar | grep -E 'Tracker|tracker\.'
 | `Tracker issue creation failed` | The Tracker refused the issue. The line has the status and the answer. | Read the answer. |
 | `status=404` on a sync check and a Tracker problem | The token cannot read the Destination. | Restore access; links are kept. |
 | `Tracker issue creation skipped for this Repo` with `Forgejo answered 404` (a Forgejo Tracker) | Issues are off in the repository, or the account of the token cannot see it. | Turn issues on in the repository, or give the account of the token access to it. |
+| `tracker.forgejo.label_missing` (a Forgejo Tracker) | Forgejo created the issue without its label. The issue link is correct. | Add the label on the issue in Forgejo. |
 
 If the log has no line that explains it, check in this order:
 

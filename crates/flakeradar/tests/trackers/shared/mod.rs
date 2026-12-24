@@ -242,6 +242,44 @@ impl Stub {
         }
     }
 
+    /// Mounts a same-origin issue redirect that answers `status` at its target.
+    pub(super) async fn mount_issue_redirect_fails(
+        &self,
+        destination: &str,
+        issue_id: &str,
+        status: u16,
+    ) {
+        match self.kind {
+            Kind::GitHub => {
+                github::mount_issue_redirect_fails(&self.server, destination, issue_id, status)
+                    .await;
+            }
+            Kind::GitLab => {
+                gitlab::mount_issue_redirect_fails(&self.server, destination, issue_id, status)
+                    .await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_issue_redirect_fails(&self.server, destination, issue_id, status)
+                    .await;
+            }
+        }
+    }
+
+    /// Mounts an issue create that redirects to another origin.
+    pub(super) async fn mount_create_cross_origin_redirect(&self, destination: &str) {
+        match self.kind {
+            Kind::GitHub => {
+                github::mount_create_cross_origin_redirect(&self.server, destination).await;
+            }
+            Kind::GitLab => {
+                gitlab::mount_create_cross_origin_redirect(&self.server, destination).await;
+            }
+            Kind::Forgejo => {
+                forgejo::mount_create_cross_origin_redirect(&self.server, destination).await;
+            }
+        }
+    }
+
     /// Mounts a missing issue answer.
     pub(super) async fn mount_issue_missing(&self, destination: &str, issue_id: &str) {
         match self.kind {
@@ -738,17 +776,16 @@ async fn a_long_title_is_shortened_to_the_tracker_limit_for_every_kind() {
 
         assert_eq!(report.linked.len(), 1, "{kind:?}");
         let requests = stub.requests().await;
-        let creates: Vec<_> = requests
+        let create = requests
             .iter()
-            .filter(|request| stub.request_kind(request) == RequestKind::Create)
-            .collect();
-        assert_eq!(creates.len(), 1, "{kind:?}");
-        let (title, _, _) = stub.created_parts(creates[0]);
+            .find(|request| stub.request_kind(request) == RequestKind::Create)
+            .expect("a create request");
+        let (title, _, _) = stub.created_parts(create);
         let limit = match kind {
             Kind::GitHub => 256,
             Kind::GitLab | Kind::Forgejo => 255,
         };
-        assert!(title.chars().count() <= limit, "{kind:?}: {title}");
+        assert_eq!(title.chars().count(), limit, "{kind:?}: {title}");
     }
 }
 
@@ -974,8 +1011,6 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         stub.mount_issue_moved_unreadable("acme/app", "12").await;
 
         sync(&db).await;
-        let after_sync = stub.requests().await.len();
-        assert!(after_sync > 0, "{kind:?}: sync read the issue");
 
         let link = stored_link(&db, EntityKind::Test, test)
             .await
@@ -983,10 +1018,14 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         assert_eq!(link.state, "moved", "{kind:?}");
         let filed = file(&db, EntityKind::Test, &[test]).await;
         assert!(filed.linked.is_empty(), "{kind:?}");
+        let expected_requests = match kind {
+            Kind::GitLab => 1,
+            Kind::GitHub | Kind::Forgejo => 2,
+        };
         assert_eq!(
             stub.requests().await.len(),
-            after_sync,
-            "{kind:?}: file sends no new request"
+            expected_requests,
+            "{kind:?}: no new request"
         );
     }
 }
@@ -1035,6 +1074,81 @@ async fn a_cross_origin_issue_redirect_keeps_the_link_and_reports_an_error_for_e
             "{kind:?}"
         );
         assert_eq!(stub.requests().await.len(), 1, "{kind:?}");
+    }
+}
+
+/// A same-origin redirect that ends 401 or 403 reports a Tracker error.
+#[tokio::test]
+async fn a_same_origin_redirect_then_401_or_403_reports_a_tracker_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        for status in [401, 403] {
+            let db = TestDb::new().await.expect("a test database");
+            let stub = Stub::start(kind).await;
+            let tracker_id = stub.default_tracker(&db).await;
+            stub.mount_issue_redirect_fails("acme/app", "12", status)
+                .await;
+            let settings = gh_settings(&[]);
+            let trackers = loaded(&db, &settings).await;
+            let client = trackers[0].ready().expect("the Tracker is ready");
+            let issue = trackers::IssueRef {
+                tracker_id,
+                destination: "acme/app".to_owned(),
+                issue_id: "12".to_owned(),
+                key: kind.issue_key(12),
+                url: String::new(),
+            };
+            let error = client
+                .read_states(std::slice::from_ref(&issue))
+                .await
+                .expect_err("a redirected refusal is an error");
+            let expected = if status == 401 {
+                trackers::Verdict::Unauthorized
+            } else {
+                trackers::Verdict::RepoDenied
+            };
+            assert_eq!(
+                error.verdict, expected,
+                "{kind:?} {status}: {}",
+                error.detail
+            );
+            assert_eq!(error.status, Some(status), "{kind:?}");
+        }
+    }
+}
+
+/// A cross-origin redirect on a create reports the redirect error.
+#[tokio::test]
+async fn a_cross_origin_redirect_on_a_create_is_an_error_for_every_kind() {
+    for &kind in Kind::ALL {
+        let db = TestDb::new().await.expect("a test database");
+        let stub = Stub::start(kind).await;
+        stub.default_tracker(&db).await;
+        stub.mount_create_cross_origin_redirect("acme/app").await;
+        let settings = gh_settings(&[]);
+        let trackers = loaded(&db, &settings).await;
+        let client = trackers[0].ready().expect("the Tracker is ready");
+        let error = client
+            .create_issue(trackers::CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            })
+            .await
+            .expect_err("a cross-origin write redirect is an error");
+        assert_eq!(
+            error.verdict,
+            trackers::Verdict::Other,
+            "{kind:?}: {}",
+            error.detail
+        );
+        assert!(
+            error
+                .detail
+                .contains("Redirected to another origin without the credential"),
+            "{kind:?}: {}",
+            error.detail
+        );
     }
 }
 

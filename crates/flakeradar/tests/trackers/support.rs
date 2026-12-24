@@ -462,7 +462,7 @@ pub(crate) const RECORDED_BODY: &str = "FlakeRadar detected a flaky test: `tests
 
 - **Repo / project:** `acme/app` / `backend`
 - **Location:** `backend/tests/test_cart.py` line 12
-- **Permalink (last failing commit):** https://github.com/acme/app/blob/s2/backend/tests/test_cart.py#L12
+- **Permalink (last failing commit):** <https://github.com/acme/app/blob/s2/backend/tests/test_cart.py#L12>
 - **Flakiness score:** 0.50 (filed at ≥ 0.30)
 - **Proven flakes (same commit failed *and* passed):** 2
 - **Suite / classname:** `unit` / `tests.test_cart`

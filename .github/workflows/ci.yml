@@ -28,6 +28,7 @@ jobs:
   rust:
     name: Rust (fmt + clippy + test + audit)
     runs-on: ubuntu-26.04
+    timeout-minutes: 60
     env:
       # Pinned so the cached binary is replaced when this is bumped.
       CARGO_AUDIT_VERSION: 0.23.0
@@ -163,6 +164,7 @@ jobs:
   coverage:
     name: Rust coverage (lines + branches)
     runs-on: ubuntu-26.04
+    timeout-minutes: 60
     permissions:
       contents: read
       # Read main's coverage artifact for the PR comparison.

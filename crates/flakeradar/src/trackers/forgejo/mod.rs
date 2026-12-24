@@ -21,9 +21,6 @@ use url::Url;
 
 pub use client::{API_PATH, Answer, Api, Success, TransportError};
 
-/// The largest issue title Forgejo accepts, in characters.
-const TITLE_MAX_CHARS: usize = 255;
-
 /// The largest issue body FlakeRadar sends to Forgejo, in code points.
 ///
 /// Forgejo 17 accepted a five-megabyte body in testing, so the server itself
@@ -31,6 +28,12 @@ const TITLE_MAX_CHARS: usize = 255;
 /// issue readable and bounds what an instance sends; FlakeRadar's bodies are
 /// normally far shorter.
 const BODY_MAX_CHARS: usize = 65_536;
+
+/// The largest issue title Forgejo accepts, in characters.
+///
+/// Forgejo's `CreateIssueForm` binds the title with `MaxSize(255)`, so a longer
+/// title is refused.
+const TITLE_MAX_CHARS: usize = 255;
 
 /// The Forgejo Tracker adapter over the REST API v1.
 #[derive(Clone)]
@@ -565,6 +568,9 @@ impl Tracker for ForgejoTracker {
                 .create_issue(&destination, req.title, req.body, label_id)
                 .await
                 .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(redirected_away(&answer));
+            }
             if answer.classify(Success::Created) != Verdict::Accepted {
                 return Err(failure(&answer, Success::Created));
             }
@@ -734,12 +740,7 @@ impl Tracker for ForgejoTracker {
                     return Err(redirected_away(&answer));
                 }
                 let verdict = answer.classify(Success::Ok);
-                if answer.redirected()
-                    && matches!(
-                        verdict,
-                        Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound
-                    )
-                {
+                if answer.redirected() && verdict == Verdict::NotFound {
                     outcomes.push(IssueOutcome::Moved {
                         to: redirect_destination(&answer, issue, &self.web_base),
                         readable: None,

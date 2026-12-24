@@ -2,9 +2,9 @@
 //!
 //! The DELETE removes the Repo or Project row and lets the `ON DELETE CASCADE`
 //! foreign keys take the children in the same transaction. The counts and the
-//! GitHub issue numbers are read before that, because the rows have to exist for
-//! either to be read; the numbers FlakeRadar filed are returned separately so the
-//! caller can close those issues after the commit.
+//! issue keys are read before that, because the rows have to exist for either to
+//! be read; the issues FlakeRadar filed are returned separately so the caller can
+//! close them after the commit.
 //!
 //! The lock order with the processor is a two-way wait: the processor holds the
 //! pending Report it is processing `FOR UPDATE`, so this delete blocks until that

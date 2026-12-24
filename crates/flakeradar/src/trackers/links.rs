@@ -344,7 +344,7 @@ async fn link_with_client(
     let found = match result {
         Ok(found) => found,
         Err(error) => {
-            if matches!(error.verdict, Verdict::Unauthorized | Verdict::RepoDenied) {
+            if !matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
                 let now = call.reads.clock.now().with_timezone(&Utc);
                 let _ = flakeradar_db::trackers::mark_tracker_error(
                     call.db,

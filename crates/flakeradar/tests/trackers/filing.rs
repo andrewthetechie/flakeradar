@@ -104,7 +104,7 @@ async fn a_flaky_test_is_filed_in_its_own_repo_with_its_evidence() {
         "FlakeRadar detected a flaky test: `tests.test_cart::test_total`",
         "- **Repo / project:** `acme/app` / `backend`",
         "- **Location:** `backend/tests/test_cart.py` line 12",
-        "- **Permalink (last failing commit):** https://github.com/acme/app/blob/abcdef1234567890/backend/tests/test_cart.py#L12",
+        "- **Permalink (last failing commit):** <https://github.com/acme/app/blob/abcdef1234567890/backend/tests/test_cart.py#L12>",
         "- **Flakiness score:** 0.50 (filed at ≥ 0.30)",
         "- **Proven flakes (same commit failed *and* passed):** 2",
         "- **Suite / classname:** `unit` / `tests.test_cart`",

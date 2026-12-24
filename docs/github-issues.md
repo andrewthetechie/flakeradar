@@ -30,7 +30,9 @@ issue in the repo of that test or job. For a test, the issue contains:
 
 FlakeRadar opens one issue for each test or job, with the Tracker's issue label.
 It opens issues after it processes a report, never while it accepts an upload.
-When GitHub returns a rate-limit error, FlakeRadar stops that batch.
+When GitHub returns a rate-limit error, FlakeRadar stops that batch. GitHub
+accepts issue titles up to 256 characters, and FlakeRadar shortens a longer
+title to 256.
 
 To turn off this feature, disable the Tracker or remove its credential on the
 [Trackers page](trackers.md). A failing enabled Tracker shows admins a banner and

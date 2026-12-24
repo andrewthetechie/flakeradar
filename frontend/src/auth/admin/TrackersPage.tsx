@@ -30,10 +30,11 @@ import type { TrackerKind } from "../../api";
 const KINDS: readonly TrackerKind[] = ["github", "gitlab", "forgejo"];
 
 /** The web address a kind starts with when the form changes kind. */
-const DEFAULT_ADDRESS: Partial<Record<TrackerKind, string>> = {
+const DEFAULT_ADDRESS: Record<TrackerKind, string> = {
   github: "https://github.com",
   gitlab: "https://gitlab.com",
   forgejo: "https://codeberg.org",
+  plugin: "https://github.com",
 };
 
 /** Server normalization: an address loses trailing slashes. */
@@ -589,12 +590,9 @@ function TrackerFormDialog({
               const next = e.target.value as TrackerKind;
               if (next === kind) return;
               const previousDefault = DEFAULT_ADDRESS[kind];
-              const nextDefault = DEFAULT_ADDRESS[next] ?? "";
+              const nextDefault = DEFAULT_ADDRESS[next];
               setKind(next);
-              if (
-                nextDefault !== "" &&
-                (address.trim() === "" || normalizeAddress(address) === previousDefault)
-              ) {
+              if (address.trim() === "" || normalizeAddress(address) === previousDefault) {
                 setAddress(nextDefault);
               }
             }}
@@ -612,7 +610,7 @@ function TrackerFormDialog({
             <input
               className="control mt-1 w-full font-mono text-xs"
               value={address}
-              placeholder={DEFAULT_ADDRESS[kind] ?? "https://github.com"}
+              placeholder={DEFAULT_ADDRESS[kind]}
               spellCheck={false}
               autoComplete="off"
               inputMode="url"

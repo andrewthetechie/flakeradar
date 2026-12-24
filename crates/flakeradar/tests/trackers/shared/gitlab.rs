@@ -210,6 +210,42 @@ pub(super) async fn mount_issue_cross_origin_redirect(
     .await;
 }
 
+pub(super) async fn mount_issue_redirect_fails(
+    server: &MockServer,
+    destination: &str,
+    issue_id: &str,
+    status: u16,
+) {
+    mount(
+        server,
+        "GET",
+        &format!("{}/issues/{issue_id}", project_path(destination)),
+        ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{}/issues/{issue_id}", project_path("other/app")),
+        ),
+    )
+    .await;
+    mount(
+        server,
+        "GET",
+        &format!("{}/issues/{issue_id}", project_path("other/app")),
+        ResponseTemplate::new(status).set_body_json(json!({"message": "refused"})),
+    )
+    .await;
+}
+
+pub(super) async fn mount_create_cross_origin_redirect(server: &MockServer, destination: &str) {
+    mount(
+        server,
+        "POST",
+        &format!("{}/issues", project_path(destination)),
+        ResponseTemplate::new(302)
+            .insert_header("location", "https://elsewhere.example/other/app/issues/1"),
+    )
+    .await;
+}
+
 pub(super) async fn mount_issue_missing(server: &MockServer, destination: &str, issue_id: &str) {
     mount(
         server,
