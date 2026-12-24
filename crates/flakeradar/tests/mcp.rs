@@ -251,6 +251,7 @@ async fn seed(db: &TestDb) -> i64 {
         .repo("andrewthetechie/writers-app")
         .project("frontend")
         .root("frontend")
+        .forge("github", "https://github.com")
         .create(db)
         .await;
     let backend = make_project()
@@ -434,7 +435,7 @@ async fn the_prompts_are_the_one_the_wire_declares() {
             },
             {
                 "name": "repo",
-                "description": "The Repo's owner/name",
+                "description": "The Repo's name, such as owner/name or group/subgroup/name",
             },
         ]),
         "only `test_id` is required: {prompt}"
@@ -766,9 +767,61 @@ async fn list_projects_answers_the_identity_rule_for_a_bad_repo_name() {
         &app,
         "list_projects",
         json!({"repo": "acme"}),
-        "repo must look like 'owner/name', got 'acme'",
+        "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_nested_repo_works_across_the_mcp_reads() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let project = make_project()
+        .repo("group/sub/app")
+        .project("backend")
+        .forge("gitlab", "https://gitlab.com")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .name("nested_test")
+        .classname("tests.test_nested")
+        .file("tests/test_nested.py")
+        .line(7)
+        .flakiness_score(0.6)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let run = make_run(&project).commit_sha("abc").create(&db).await;
+    make_execution(&test, &run)
+        .status("failed")
+        .message("boom")
+        .create(&db)
+        .await;
+
+    let repos = call(&app, "list_repos", json!({})).await;
+    assert_eq!(names(&repos), ["group/sub/app"]);
+    let projects = call(&app, "list_projects", json!({"repo": "group/sub/app"})).await;
+    assert_eq!(projects, json!([{"name": "backend", "root": ""}]));
+    let listed = call(&app, "top_flaky_tests", json!({"repo": "group/sub/app"})).await;
+    assert_eq!(names(&listed), ["nested_test"]);
+    let searched = call(
+        &app,
+        "search_tests",
+        json!({"repo": "group/sub/app", "query": "nested"}),
+    )
+    .await;
+    assert_eq!(names(&searched), ["nested_test"]);
+    let detail = call(
+        &app,
+        "get_test",
+        json!({"repo": "group/sub/app", "project": "backend", "name": "nested_test"}),
+    )
+    .await;
+    assert_eq!(detail["test"]["repo"], json!("group/sub/app"));
+    assert_eq!(
+        detail["location"]["url"],
+        json!("https://gitlab.com/group/sub/app/-/blob/abc/tests/test_nested.py#L7")
+    );
 }
 
 #[tokio::test]
@@ -1348,7 +1401,7 @@ async fn the_jobs_tools_read_a_mixed_case_repo_and_refuse_a_bad_name() {
             &app,
             tool,
             arguments,
-            "repo must look like 'owner/name', got 'acme'",
+            "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
         )
         .await;
     }
@@ -1642,7 +1695,7 @@ async fn ci_run_failures_answers_the_identity_rule_for_a_bad_repo_name() {
         &app,
         "ci_run_failures",
         json!({"repo": "acme", "ci_run_id": "100"}),
-        "repo must look like 'owner/name', got 'acme'",
+        "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'",
     )
     .await;
 }
@@ -2378,4 +2431,86 @@ async fn stored_non_http_job_urls_are_filtered_on_mcp() {
     )
     .await;
     assert_eq!(body["failed_jobs"][0]["url"], "");
+}
+
+#[tokio::test]
+async fn link_issue_takes_a_key_or_a_url() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = mcp_app(&db).await;
+    let flaky = seed(&db).await;
+    let by_key = call(&app, "link_issue", json!({"key": "#31", "test_id": flaky})).await;
+    assert_eq!(by_key["issue"]["key"], "31");
+    assert_eq!(
+        by_key["issue"]["url"],
+        "https://github.com/andrewthetechie/writers-app/issues/31"
+    );
+    let own_url = "https://github.com/andrewthetechie/writers-app/issues/31";
+    let again = call(
+        &app,
+        "link_issue",
+        json!({"url": own_url, "test_id": flaky}),
+    )
+    .await;
+    assert_eq!(again["issue"]["key"], "31");
+}
+
+#[tokio::test]
+async fn a_row_deleted_between_the_name_lookup_and_the_read_is_reported_by_its_id() {
+    use sea_orm::ConnectionTrait as _;
+
+    let db = TestDb::new().await.expect("a test database is available");
+    let signed_in = mcp_app(&db).await;
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project).name("gone").create(&db).await;
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    let job = make_job(&pipeline).name("unit").create(&db).await;
+    // Each view shows its one row to the first statement only: the name lookup.
+    for statement in [
+        "CREATE SCHEMA shadow",
+        "CREATE SEQUENCE shadow.test_reads",
+        "CREATE SEQUENCE shadow.job_reads",
+        "CREATE VIEW shadow.test_cases AS SELECT * FROM public.test_cases \
+         WHERE nextval('shadow.test_reads') < 2",
+        "CREATE VIEW shadow.jobs AS SELECT * FROM public.jobs \
+         WHERE nextval('shadow.job_reads') < 2",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let pool = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let config = std::sync::Arc::new(flakeradar_test_support::settings(&[(
+        "FLAKERADAR_PUBLIC_URL",
+        MCP_PUBLIC_URL,
+    )]));
+    let shadow = Client {
+        app: flakeradar::app::build_app(
+            flakeradar::app::AppState::new(pool, config).expect("app state"),
+        ),
+        token: signed_in.token.clone(),
+    };
+    for (tool, arguments, message) in [
+        (
+            "get_test",
+            json!({"repo": "acme/app", "project": "backend", "name": "gone"}),
+            format!("No test with id {}.", test.id),
+        ),
+        (
+            "get_job",
+            json!({"repo": "acme/app", "name": "unit"}),
+            format!("No job with id {}.", job.id),
+        ),
+    ] {
+        refused(&shadow, tool, arguments, &message).await;
+    }
 }

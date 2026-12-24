@@ -1,6 +1,6 @@
-//! The GitHub issue automation: filing, the filing gate, the sync and the notes.
+//! The Tracker issue automation: filing, the filing gate, the sync and the notes.
 //!
-//! Every GitHub call goes to a stub server, so a test asserts the request it made
+//! Every Tracker call goes to a stub server, so a test asserts the request it made
 //! — method, path, body, headers — and never that a function was called.
 //!
 //! One module per file of `flakeradar::trackers`: `client`, `policy`, `bodies`,
@@ -20,8 +20,11 @@ mod batches;
 mod bodies;
 mod client;
 mod filing;
+mod gitlab;
+mod gitlab_real;
 mod hook;
 mod notes;
 mod policy;
+mod shared;
 mod support;
 mod sync;

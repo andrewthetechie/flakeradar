@@ -28,6 +28,7 @@ jobs:
   rust:
     name: Rust (fmt + clippy + test + audit)
     runs-on: ubuntu-26.04
+    timeout-minutes: 60
     env:
       # Pinned so the cached binary is replaced when this is bumped.
       CARGO_AUDIT_VERSION: 0.23.0
@@ -41,6 +42,9 @@ jobs:
       # is unset; this action sets it, so the suite needs no Docker.
       - name: Start PostgreSQL
         uses: ./.github/actions/test-postgres
+
+      - name: Start Forgejo
+        uses: ./.github/actions/test-forgejo
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -153,9 +157,14 @@ jobs:
       - name: Run cargo audit
         run: cargo audit
 
+      - name: Stop Forgejo
+        if: always()
+        run: docker rm --force fr435-forgejo >/dev/null 2>&1 || true
+
   coverage:
     name: Rust coverage (lines + branches)
     runs-on: ubuntu-26.04
+    timeout-minutes: 60
     permissions:
       contents: read
       # Read main's coverage artifact for the PR comparison.
@@ -173,6 +182,9 @@ jobs:
 
       - name: Start PostgreSQL
         uses: ./.github/actions/test-postgres
+
+      - name: Start Forgejo
+        uses: ./.github/actions/test-forgejo
 
       - name: Install the coverage toolchain
         # Installed by name and invoked as `cargo +$COVERAGE_TOOLCHAIN`, never
@@ -244,6 +256,10 @@ jobs:
           path: coverage-summary.json
           if-no-files-found: warn
           retention-days: 90
+
+      - name: Stop Forgejo
+        if: always()
+        run: docker rm --force fr435-forgejo >/dev/null 2>&1 || true
 
   # Always runs, on every push and PR, so a version drift is caught before it can
   # reach a release. Needs only checkout and Node.

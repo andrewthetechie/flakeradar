@@ -83,7 +83,7 @@ fn a_bad_repo_is_a_value_error_with_the_wire_wording() {
                 LocSegment::Field("body".to_owned()),
                 LocSegment::Field("repo".to_owned())
             ],
-            msg: "Value error, repo must look like 'owner/name', got 'Not A Repo'".to_owned(),
+            msg: "Value error, repo must look like 'owner/name' or 'group/subgroup/name', got 'Not A Repo'".to_owned(),
             input: Some(Value::from("Not A Repo")),
             ctx: None,
         }]
@@ -512,4 +512,57 @@ fn a_job_url_that_is_not_a_string_is_an_issue() {
     body["jobs"][0]["url"] = json!(5);
     let issues = validated(&body).expect_err("a url is a string");
     assert_eq!(issues.len(), 1, "{issues:?}");
+}
+
+#[test]
+fn an_issue_link_body_takes_a_key_or_a_url() {
+    let by_key: IssueLinkIn =
+        serde_json::from_value(json!({"key": "#12"})).expect("a body with only a key deserializes");
+    assert_eq!(by_key.key.as_deref(), Some("#12"));
+    assert_eq!(by_key.number, 0);
+    let by_url: IssueLinkIn =
+        serde_json::from_value(json!({"url": "https://github.com/o/r/issues/3"}))
+            .expect("a body with only a url deserializes");
+    assert_eq!(
+        by_url.url.as_deref(),
+        Some("https://github.com/o/r/issues/3")
+    );
+    let empty =
+        IssueLinkIn::from_value(&serde_json::Map::new()).expect_err("an empty body is refused");
+    assert_eq!(empty.len(), 1);
+    let bad_key = IssueLinkIn::from_value(json!({"key": "  "}).as_object().expect("an object"))
+        .expect_err("an empty key is refused");
+    assert_eq!(bad_key[0].r#type, "string_too_short");
+}
+
+#[test]
+fn an_issue_link_key_that_is_too_long_or_unprintable_is_refused() {
+    for (key, kind) in [
+        ("1".repeat(256), "string_too_long"),
+        ("1\u{1}2".to_owned(), "value_error"),
+    ] {
+        let issues = IssueLinkIn::from_value(json!({"key": key}).as_object().expect("an object"))
+            .expect_err("the key is refused");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].r#type, kind, "{issues:?}");
+        assert_eq!(issues[0].loc.len(), 2, "{issues:?}");
+    }
+}
+
+#[test]
+fn tracker_bodies_never_print_their_credential() {
+    let create: flakeradar_core::dto::TrackerCreateIn = serde_json::from_value(json!({
+        "name": "Docs",
+        "kind": "github",
+        "address": "https://github.com",
+        "credential": "ghs_secret_token"
+    }))
+    .expect("the body deserializes");
+    let replace: flakeradar_core::dto::TrackerCredentialIn =
+        serde_json::from_value(json!({"credential": "ghs_secret_token"}))
+            .expect("the body deserializes");
+    for printed in [format!("{create:?}"), format!("{replace:?}")] {
+        assert!(!printed.contains("ghs_secret_token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
 }

@@ -292,10 +292,7 @@ fn rule(method: &str, path: &str) -> Rule {
             | "/api/tests/{test_id}/acknowledge"
             | "/api/jobs/{job_id}/acknowledge",
         ) => Rule::HumanWrite,
-        (
-            "DELETE",
-            "/api/repos/{owner}/{name}" | "/api/repos/{owner}/{name}/projects/{project}",
-        ) => Rule::AdminDelete,
+        ("DELETE", "/api/repos" | "/api/repos/projects/{project}") => Rule::AdminDelete,
         _ if path.starts_with("/api/admin/") => Rule::Admin,
         _ => panic!("route {method} {path} has no declared access rule"),
     }
@@ -614,6 +611,8 @@ impl Fixture {
             uri.push_str("?repo=acme/one&project=default");
         } else if path == "/api/admin/repos/assignment"
             || path == "/api/ci-runs/{ci_run_id}/failures"
+            || (method == "DELETE"
+                && (path == "/api/repos" || path == "/api/repos/projects/{project}"))
         {
             uri.push_str("?repo=acme/one");
         } else if path == "/api/ingest" {
@@ -737,12 +736,16 @@ async fn call(fixture: &Fixture, method: &str, path: &str, who: Who) -> Reply {
 }
 
 #[tokio::test]
-async fn a_federated_admin_writes_trackers_only_from_this_origin() {
+async fn a_federated_admin_writes_only_from_this_origin() {
     let fixture = fixture().await;
     for (method, path) in [
         ("POST", "/api/admin/trackers"),
         ("PUT", "/api/admin/trackers/{id}/credential"),
         ("PUT", "/api/admin/repos/assignment"),
+        ("POST", "/api/admin/group-mappings/preview"),
+        ("PUT", "/api/admin/group-mappings"),
+        ("DELETE", "/api/repos"),
+        ("DELETE", "/api/repos/projects/{project}"),
     ] {
         let mut builder = Request::builder()
             .method(method)
@@ -750,9 +753,13 @@ async fn a_federated_admin_writes_trackers_only_from_this_origin() {
             .header("cookie", fixture.federated_admin_cookie.as_str())
             .header("origin", "https://elsewhere.example")
             .header("host", "localhost:8000");
-        let (body, _, _) = Fixture::body(path, method);
-        builder = builder.header("content-type", "application/json");
-        let body = Body::from(body.expect("a write body").to_string());
+        let (json_body, _, _) = Fixture::body(path, method);
+        let body = if let Some(body) = json_body {
+            builder = builder.header("content-type", "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
         let reply = send(&fixture.app, builder.body(body).expect("request")).await;
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}");
     }

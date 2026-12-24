@@ -387,7 +387,7 @@ check "a never-expiring token sends null" "null" "$(printf '%s' "$body3" | jq -c
 # Options without a default fail before the server is touched.
 for case_args in \
   "--all-repos:--access read|write is required" \
-  "--access write:--all-repos or --repo OWNER/NAME is required" \
+  "--access write:--all-repos or --repo PATH is required" \
   "--access write --all-repos --repo demo/shop:give either --all-repos or --repo, not both" \
   "--access write --all-repos --token-expires 0:--token-expires must be a positive number of days or never"; do
   case_opts="${case_args%%:*}"

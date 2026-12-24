@@ -31,7 +31,8 @@ pub(super) const TITLE: &str = "Get Test";
 pub(super) const DESCRIPTION: &str =
     "Everything about one test: pass test_id, or repo + project + name
 (+ classname when the name is ambiguous). Returns Location with a
-GitHub permalink at the last failing commit, the latest failure's
+source permalink on the Repo's Forge, when known, at the last failing \
+commit, the latest failure's\n\
 message and details (traceback, capped at 4 KB), and recent executions.";
 
 /// Whether this tool answers a list, wrapped in `{"result": …}`.
@@ -48,7 +49,7 @@ struct GetTestArgs {
     /// The Test's id, when the caller has one.
     #[serde(default, deserialize_with = "lax_optional_integer")]
     test_id: Option<i64>,
-    /// The Repo's `owner/name`, for a lookup by name.
+    /// The Repo's `owner/name` or `group/subgroup/name`, for a lookup by name.
     #[serde(default)]
     repo: Option<String>,
     /// The Project's name, for a lookup by name.

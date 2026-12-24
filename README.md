@@ -48,8 +48,9 @@ A solo developer with a 30-second test suite does not need FlakeRadar.
   and a fail on the same commit set the score to 0.6 or higher.
 - One instance keeps data for many repos. Each repo can have more than one
   test suite (project), for example `frontend`, `backend` and `e2e`.
-- Each flaky test shows its file and line, a GitHub permalink at the last
-  failing commit, and the full traceback of each failure.
+- Each flaky test shows its file and line, a source permalink on the Repo's
+  Forge when known at the last failing commit, and the full traceback of each
+  failure.
 - Fixed rules give each failure a likely cause: network, environment, timing,
   assertion or other.
 - A daily score history shows if a test becomes worse or better, and a clean
@@ -59,8 +60,8 @@ A solo developer with a 30-second test suite does not need FlakeRadar.
 - A quarantine list tells your test runner which tests to skip.
 - An MCP server gives AI agents the worst flaky tests, with the data to fix
   them.
-- Optional GitHub issues and Slack or webhook notifications tell you when a
-  test or job becomes flaky. You can also link issues that other tools or
+- Optional GitHub, GitLab or Forgejo issues and Slack or webhook notifications
+  tell you when a test or job becomes flaky. You can also link issues that other tools or
   people filed.
 - Users sign in with a password, or through one OIDC identity provider. An
   admin can send a single-use link to connect a federated User, and Group
@@ -143,6 +144,8 @@ has the full guide:
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |
 | [GitHub issues](docs/github-issues.md) | Automatic issue filing, the filing gate, and linking issues filed elsewhere. |
 | [Trackers and Repos](docs/trackers.md) | Trackers, credentials, Repo assignment, and Tracker health. |
+| [GitLab issues](docs/gitlab-issues.md) | GitLab Trackers, nested group Destinations, declined labels and issue links. |
+| [Forgejo issues](docs/forgejo-issues.md) | Filing issues on Forgejo or Codeberg, the declined label, and the rule for a 404. |
 | [Notifications](docs/notifications.md) | Slack and webhook messages when a test or job becomes flaky or recovers. |
 | [MCP server for agents](docs/mcp.md) | Connecting an AI agent, and the tools it can use. |
 | [API reference](docs/api.md) | Each HTTP endpoint. |

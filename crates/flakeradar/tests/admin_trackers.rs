@@ -168,7 +168,7 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             "name",
         ),
         (
-            json!({"name": "Bad", "kind": "gitlab", "address": "https://github.com"}),
+            json!({"name": "Bad", "kind": "plugin", "address": "https://github.com"}),
             "kind",
         ),
         (
@@ -1263,6 +1263,276 @@ async fn repo_assignment_routes_list_and_store_choices() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test walks setting, keeping, clearing and auditing a manual Forge"
+)]
+async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    make_project().repo("acme/one").create(&db).await;
+    let uri = "/api/admin/repos/assignment?repo=acme%2Fone";
+
+    let set = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "forge_kind": "gitlab",
+            "forge_address": "https://gitlab.example/"
+        })),
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.text());
+    let body = set.json();
+    assert_eq!(body["use_default_tracker"], json!(false));
+    assert_eq!(body["tracker_id"], json!(null));
+    assert_eq!(body["effective_tracker_id"], json!(null));
+    assert_eq!(body["forge_kind"], json!("gitlab"));
+    assert_eq!(body["forge_address"], json!("https://gitlab.example"));
+    assert_eq!(body["effective_forge_kind"], json!("gitlab"));
+    assert_eq!(
+        body["effective_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge": {"change": "set", "kind": "gitlab", "address": "https://gitlab.example"}
+        }))
+    );
+
+    let kept = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": "acme/triage"
+        })),
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
+    let body = kept.json();
+    assert_eq!(body["destination"], json!("acme/triage"));
+    assert_eq!(body["forge_kind"], json!("gitlab"));
+    assert_eq!(body["forge_address"], json!("https://gitlab.example"));
+    assert_eq!(
+        body["effective_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": "acme/triage",
+            "forge": {"change": "unchanged"}
+        }))
+    );
+
+    let cleared = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge_kind": null,
+            "forge_address": null
+        })),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    let body = cleared.json();
+    assert_eq!(body["forge_kind"], json!(null));
+    assert_eq!(body["forge_address"], json!(null));
+    assert_eq!(body["effective_forge_kind"], json!(null));
+    assert_eq!(body["effective_forge_address"], json!(null));
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge": {"change": "cleared"}
+        }))
+    );
+
+    for payload in [
+        json!({"use_default_tracker": false, "forge_kind": "gitlab"}),
+        json!({"use_default_tracker": false, "forge_address": "https://gitlab.example"}),
+        json!({"forge_kind": null, "forge_address": "https://gitlab.example"}),
+        json!({"forge_kind": "gitlab", "forge_address": null}),
+    ] {
+        let refused = send_json(&app, Method::PUT, uri, Some(payload.clone())).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{payload}: {}",
+            refused.text()
+        );
+        assert!(
+            refused
+                .text()
+                .contains("forge_kind and forge_address must be set or cleared together"),
+            "{payload}: {}",
+            refused.text()
+        );
+    }
+    let bad_address = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "forge_kind": "gitlab",
+            "forge_address": "gitlab.example"
+        })),
+    )
+    .await;
+    assert_eq!(bad_address.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_address.text().contains("address must be an absolute"),
+        "{}",
+        bad_address.text()
+    );
+
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET forge_kind = 'github', forge_address = 'github.com' \
+             WHERE name = 'acme/one'",
+        )
+        .await
+        .expect("the legacy Forge row writes");
+    let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
+    let body = listed.json();
+    assert_eq!(body["items"][0]["forge_kind"], json!("github"));
+    assert_eq!(
+        body["items"][0]["forge_address"],
+        json!("https://github.com")
+    );
+    assert_eq!(body["items"][0]["effective_forge_kind"], json!("github"));
+    assert_eq!(
+        body["items"][0]["effective_forge_address"],
+        json!("https://github.com")
+    );
+
+    let missing = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fmissing",
+        Some(json!({
+            "use_default_tracker": false,
+            "forge_kind": "gitlab",
+            "forge_address": "https://gitlab.example"
+        })),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_destination_with_dot_parts_is_refused_on_assignments_and_trackers() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    make_project().repo("acme/one").create(&db).await;
+    for bad in [
+        "..",
+        "../..",
+        "owner/../repo",
+        "owner/./repo",
+        "owner/app/",
+        "owner//app",
+    ] {
+        let reply = send_json(
+            &app,
+            Method::PUT,
+            "/api/admin/repos/assignment?repo=acme%2Fone",
+            Some(json!({"use_default_tracker": true, "destination": bad})),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            reply.text()
+        );
+        assert!(
+            reply
+                .text()
+                .contains("destination must not contain a '.', '..' or empty path part"),
+            "{bad}: {}",
+            reply.text()
+        );
+        let created = send_json(
+            &app,
+            Method::POST,
+            "/api/admin/trackers",
+            Some(json!({
+                "name": format!("Bad {bad}"),
+                "kind": "github",
+                "address": "https://github.com",
+                "default_destination": bad
+            })),
+        )
+        .await;
+        assert_eq!(
+            created.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            created.text()
+        );
+        assert!(
+            created
+                .text()
+                .contains("destination must not contain a '.', '..' or empty path part"),
+            "{bad}: {}",
+            created.text()
+        );
+    }
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Docs",
+            "kind": "github",
+            "address": "https://github.com"
+        }),
+    )
+    .await;
+    let tracker_id = json_id(&tracker);
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{tracker_id}"),
+        Some(json!({"default_destination": "owner/../repo"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        patched
+            .text()
+            .contains("destination must not contain a '.', '..' or empty path part"),
+        "{}",
+        patched.text()
+    );
+
+    let nested = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fone",
+        Some(json!({"use_default_tracker": true, "destination": "group/sub/triage"})),
+    )
+    .await;
+    assert_eq!(nested.status, StatusCode::OK, "{}", nested.text());
+    assert_eq!(nested.json()["destination"], json!("group/sub/triage"));
+}
+
+#[tokio::test]
 async fn a_credential_replace_whose_tracker_vanishes_before_the_update_is_not_found() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
@@ -1379,5 +1649,349 @@ async fn a_delete_whose_tracker_vanishes_between_statements_is_not_found() {
             .iter()
             .any(|action| action == "tracker.delete"),
         "the refused delete writes no Audit entry"
+    );
+}
+
+#[tokio::test]
+async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "Codeberg",
+            "kind": "forgejo",
+            "address": "https://codeberg.org/forgejo/",
+            "credential": "forgejo_secret_token"
+        }),
+    )
+    .await;
+    assert_eq!(created["kind"], json!("forgejo"));
+    assert_eq!(created["address"], json!("https://codeberg.org/forgejo"));
+    assert_eq!(created["credential_state"], json!("ready"));
+    let id = json_id(&created);
+    let changed = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "github"})),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+    assert_eq!(changed.json()["kind"], json!("github"));
+    assert_eq!(changed.json()["has_credential"], json!(false));
+    let refused = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "plugin"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text().contains("kind"), "{}", refused.text());
+}
+
+#[tokio::test]
+async fn changing_a_github_tracker_to_gitlab_refuses_stored_labels_with_a_comma() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitHub comma",
+            "kind": "github",
+            "address": "https://github.com",
+            "issue_label": "won't fix, ever"
+        }),
+    )
+    .await;
+    let id = json_id(&created);
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "gitlab"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    assert!(reply.text().contains("commas"), "{}", reply.text());
+    let stored = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.id == id)
+        .expect("the Tracker exists");
+    assert_eq!(stored.kind, flakeradar_core::tracker::TrackerKind::GitHub);
+}
+
+#[tokio::test]
+async fn an_admin_creates_a_gitlab_tracker_with_its_web_address() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitLab",
+            "kind": "gitlab",
+            "address": "https://gitlab.com/",
+            "credential": "glpat_secret_token"
+        }),
+    )
+    .await;
+    assert_eq!(created["kind"], json!("gitlab"));
+    assert_eq!(created["address"], json!("https://gitlab.com"));
+    assert_eq!(created["has_credential"], json!(true));
+    assert!(!created.to_string().contains("glpat_secret_token"));
+}
+
+#[tokio::test]
+async fn an_admin_cannot_save_a_gitlab_label_with_a_comma() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    for field in ["issue_label", "declined_label"] {
+        let mut body = json!({
+            "name": format!("GitLab-{field}"),
+            "kind": "gitlab",
+            "address": "https://gitlab.com",
+            "credential": "glpat_secret_token",
+        });
+        body[field] = json!("won't fix, ever");
+        let reply = send_json(&app, Method::POST, "/api/admin/trackers", Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.text()
+        );
+        assert!(reply.text().contains("commas"), "{}", reply.text());
+    }
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitLab ok",
+            "kind": "gitlab",
+            "address": "https://gitlab.com",
+            "credential": "glpat_secret_token",
+        }),
+    )
+    .await;
+    let id = json_id(&created);
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"issue_label": "a,b"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+}
+
+/// The same app over connections that read `shadow.trackers` for `trackers`.
+async fn shadowed(db: &TestDb, base: &AdminApp, condition: &str) -> AdminApp {
+    for statement in [
+        "CREATE SCHEMA shadow".to_owned(),
+        "CREATE SEQUENCE shadow.locks".to_owned(),
+        format!("CREATE VIEW shadow.trackers AS SELECT * FROM public.trackers WHERE {condition}"),
+    ] {
+        db.connection()
+            .execute_unprepared(&statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let pool = Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let config = Arc::new(settings(&[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]));
+    AdminApp {
+        app: build_app(AppState::new(pool, config).expect("app state")),
+        cookie: base.cookie.clone(),
+    }
+}
+
+#[tokio::test]
+async fn an_update_whose_tracker_vanishes_between_statements_is_not_found() {
+    // The row vanishes from the counts, then from the second locked read.
+    for condition in [
+        "current_query() NOT LIKE '%AS has_credential%FROM trackers WHERE id = $1'",
+        "CASE WHEN current_query() LIKE '%FOR UPDATE' \
+         THEN nextval('shadow.locks') < 2 ELSE true END",
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let base = app(&db);
+        let tracker = create_tracker(
+            &base,
+            json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+        )
+        .await;
+        let id = json_id(&tracker);
+        let shadow = shadowed(&db, &base, condition).await;
+        let reply = send_json(
+            &shadow,
+            Method::PATCH,
+            &format!("/api/admin/trackers/{id}"),
+            Some(json!({"name": "Renamed"})),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+        let stored = trackers::tracker_row(db.connection(), id)
+            .await
+            .expect("the Tracker reads")
+            .expect("the Tracker stays");
+        assert_eq!(stored.name, "Docs");
+        assert!(
+            !audit_actions(&db)
+                .await
+                .iter()
+                .any(|action| action == "tracker.update"),
+            "the refused update writes no Audit entry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_patch_with_an_unknown_or_wrongly_typed_field_is_refused() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = json_id(&tracker);
+    for (body, needle) in [
+        (json!({"nmae": "Typo"}), "unknown field `nmae`"),
+        (json!({"enabled": "no"}), "expected a boolean"),
+    ] {
+        let reply = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/admin/trackers/{id}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.text()
+        );
+        assert!(reply.text().contains(needle), "{}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn a_missing_or_plugin_tracker_and_a_failed_insert_answer_their_status() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    for action in ["enable", "disable"] {
+        let reply = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/admin/trackers/999999/{action}"),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    }
+
+    let plugin = flakeradar_test_support::make_tracker()
+        .name("Triage")
+        .kind("plugin")
+        .default_destination("QA")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let reply = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{}/test", plugin.id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    assert!(
+        reply.text().contains("not supported yet"),
+        "{}",
+        reply.text()
+    );
+
+    db.connection()
+        .execute_unprepared(
+            "ALTER TABLE trackers ADD CONSTRAINT ck_no_more CHECK (name <> 'Refused')",
+        )
+        .await
+        .expect("the constraint installs");
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/trackers",
+        Some(json!({"name": "Refused", "kind": "github", "address": "https://github.com"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reply.text()
+    );
+    assert!(!reply.text().contains("ck_no_more"), "{}", reply.text());
+}
+
+#[tokio::test]
+async fn a_delete_whose_counts_vanish_and_a_gitlab_patch_of_no_tracker_are_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    let base = app(&db);
+    let tracker = create_tracker(
+        &base,
+        json!({"name": "Docs", "kind": "github", "address": "https://github.com"}),
+    )
+    .await;
+    let id = json_id(&tracker);
+    let missing = send_json(
+        &base,
+        Method::PATCH,
+        "/api/admin/trackers/999999",
+        Some(json!({"kind": "gitlab"})),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
+    let shadow = shadowed(
+        &db,
+        &base,
+        "current_query() NOT LIKE '%AS has_credential%FROM trackers WHERE id = $1'",
+    )
+    .await;
+    let reply = send_json(
+        &shadow,
+        Method::DELETE,
+        &format!("/api/admin/trackers/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text());
+    assert!(
+        trackers::tracker_row(db.connection(), id)
+            .await
+            .expect("the Tracker reads")
+            .is_some(),
+        "the refused delete leaves the Tracker"
     );
 }

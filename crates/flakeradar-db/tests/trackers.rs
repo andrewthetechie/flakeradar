@@ -16,7 +16,7 @@ use flakeradar_db::trackers::{
     SealedCredential, TrackerError, TrackerHealth, TrackerPatch,
 };
 use flakeradar_test_support::{
-    FIXTURE_INSTANT, TestDb, make_project, make_test_case, make_tracker,
+    FIXTURE_INSTANT, TestDb, make_pipeline, make_project, make_test_case, make_tracker,
 };
 use sea_orm::{
     ActiveModelTrait as _, ConnectionTrait as _, DbBackend, EntityTrait as _, IntoActiveModel as _,
@@ -377,7 +377,304 @@ async fn repo_assignments_list_every_repo_in_name_order_and_assign_stores_a_choi
 }
 
 #[tokio::test]
-async fn web_base_maps_public_github_and_strips_api_v3() {
+async fn a_manual_forge_sets_clears_and_canonicalizes_the_legacy_github_host() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let legacy_project = make_project()
+        .repo("acme/legacy")
+        .project("default")
+        .create(&db)
+        .await;
+    make_project()
+        .repo("acme/bare")
+        .project("default")
+        .create(&db)
+        .await;
+
+    let forge = RepoForge {
+        kind: ForgeKind::GitLab,
+        address: "https://gitlab.example".to_owned(),
+    };
+    trackers::set_repo_forge(db.connection(), "acme/app", Some(&forge))
+        .await
+        .expect("the Forge stores");
+    let legacy = repo_row(&db, legacy_project.repo_id).await;
+    let mut update = legacy.into_active_model();
+    update.forge_kind = Set(Some("github".to_owned()));
+    update.forge_address = Set(Some("github.com".to_owned()));
+    update
+        .update(db.connection())
+        .await
+        .expect("the legacy Forge row writes");
+    let bare_id: i32 = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT id FROM repos WHERE name = 'acme/bare'".to_owned(),
+        ))
+        .await
+        .expect("the Repo reads")
+        .expect("the Repo exists")
+        .try_get("", "id")
+        .expect("an id");
+    let bare = repo_row(&db, bare_id).await;
+    let mut update = bare.into_active_model();
+    update.forge_kind = Set(Some("gitlab".to_owned()));
+    update.forge_address = Set(Some("gitlab.example".to_owned()));
+    update
+        .update(db.connection())
+        .await
+        .expect("the bare non-legacy Forge row writes");
+
+    let names = [
+        "acme/app".to_owned(),
+        "acme/legacy".to_owned(),
+        "acme/bare".to_owned(),
+    ];
+    let assignments = trackers::assignments_for_repos(db.connection(), &names)
+        .await
+        .expect("the assignments read");
+    assert_eq!(
+        assignments["acme/app"].forge,
+        Some(RepoForge {
+            kind: ForgeKind::GitLab,
+            address: "https://gitlab.example".to_owned(),
+        })
+    );
+    assert_eq!(
+        assignments["acme/legacy"].forge,
+        Some(RepoForge {
+            kind: ForgeKind::GitHub,
+            address: "https://github.com".to_owned(),
+        })
+    );
+    assert_eq!(
+        assignments["acme/bare"].forge,
+        Some(RepoForge {
+            kind: ForgeKind::GitLab,
+            address: "gitlab.example".to_owned(),
+        })
+    );
+
+    trackers::set_repo_forge(db.connection(), "acme/app", None)
+        .await
+        .expect("the Forge clears");
+    let mut assignments = trackers::assignments_for_repos(db.connection(), &names)
+        .await
+        .expect("the assignments read");
+    assert_eq!(
+        assignments.remove("acme/app").expect("the Repo").forge,
+        None
+    );
+
+    let missing = trackers::set_repo_forge(db.connection(), "acme/missing", None)
+        .await
+        .expect_err("an unknown Repo is refused");
+    assert!(matches!(missing, TrackerError::NotFound(_)));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test walks every Forge precedence step and its refusal"
+)]
+async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
+    let db = TestDb::new().await.expect("a test database");
+    for repo in [
+        "acme/manual",
+        "acme/disabled",
+        "acme/plugin",
+        "acme/plugin-github",
+        "acme/pipeline",
+        "acme/other-pipeline",
+        "acme/none",
+    ] {
+        make_project()
+            .repo(repo)
+            .project("default")
+            .create(&db)
+            .await;
+    }
+    let gitlab = make_tracker()
+        .name("Team GitLab")
+        .kind("gitlab")
+        .address("https://gitlab.example/api/v4")
+        .is_default(false)
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE trackers SET enabled = false WHERE id = {}",
+            gitlab.id
+        ))
+        .await
+        .expect("the Tracker disables");
+    let plugin = make_tracker()
+        .name("Jira")
+        .kind("plugin")
+        .address("https://jira.example")
+        .default_destination("QA")
+        .is_default(false)
+        .create(&db)
+        .await;
+    for (repo, tracker_id) in [
+        ("acme/manual", gitlab.id),
+        ("acme/disabled", gitlab.id),
+        ("acme/plugin", plugin.id),
+        ("acme/plugin-github", plugin.id),
+    ] {
+        trackers::assign_repo(
+            db.connection(),
+            repo,
+            &RepoAssignmentChoice {
+                use_default_tracker: false,
+                tracker_id: Some(tracker_id),
+                destination: None,
+            },
+            FIXTURE_INSTANT,
+        )
+        .await
+        .expect("the assignment stores");
+    }
+    trackers::set_repo_forge(
+        db.connection(),
+        "acme/manual",
+        Some(&RepoForge {
+            kind: ForgeKind::Forgejo,
+            address: "https://codeberg.org".to_owned(),
+        }),
+    )
+    .await
+    .expect("the manual Forge stores");
+    make_pipeline()
+        .repo("acme/plugin-github")
+        .provider("github")
+        .create(&db)
+        .await;
+    make_pipeline()
+        .repo("acme/pipeline")
+        .provider("github")
+        .create(&db)
+        .await;
+    make_pipeline()
+        .repo("acme/other-pipeline")
+        .provider("gitlab")
+        .create(&db)
+        .await;
+
+    let names: Vec<String> = [
+        "acme/manual",
+        "acme/disabled",
+        "acme/plugin",
+        "acme/plugin-github",
+        "acme/pipeline",
+        "acme/other-pipeline",
+        "acme/none",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let forges = trackers::source_forges_for_repos(db.connection(), &names)
+        .await
+        .expect("the source Forges read");
+    assert_eq!(
+        forges.get("acme/manual"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::Forgejo,
+            base: "https://codeberg.org".to_owned(),
+        })
+    );
+    assert_eq!(
+        forges.get("acme/disabled"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitLab,
+            base: "https://gitlab.example".to_owned(),
+        }),
+        "a disabled Forge Tracker still names the Repo's Forge, without its /api/v4 suffix"
+    );
+    assert_eq!(forges.get("acme/plugin"), None);
+    assert_eq!(
+        forges.get("acme/plugin-github"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitHub,
+            base: "https://github.com".to_owned(),
+        }),
+        "a plugin Tracker is not a Forge, so a GitHub Actions Pipeline still applies"
+    );
+    assert_eq!(
+        forges.get("acme/pipeline"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitHub,
+            base: "https://github.com".to_owned(),
+        })
+    );
+    assert_eq!(forges.get("acme/other-pipeline"), None);
+    assert_eq!(forges.get("acme/none"), None);
+    assert_eq!(
+        trackers::source_forge_for_repo(db.connection(), "acme/pipeline")
+            .await
+            .expect("one source Forge reads")
+            .map(|forge| forge.kind),
+        Some(ForgeKind::GitHub)
+    );
+    assert!(
+        trackers::source_forges_for_repos(db.connection(), &[])
+            .await
+            .expect("an empty list asks nothing")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_stored_tracker_kind_this_version_does_not_know_is_reported_in_source_forges() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = make_tracker()
+        .name("Drifted")
+        .kind("github")
+        .address("https://github.com")
+        .is_default(false)
+        .create(&db)
+        .await;
+    make_project()
+        .repo("acme/drift")
+        .project("default")
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE trackers DROP CONSTRAINT ck_trackers_kind")
+        .await
+        .expect("the constraint is dropped to store a drifted value");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE trackers SET kind = 'jira' WHERE id = {}",
+            tracker.id
+        ))
+        .await
+        .expect("the drifted kind writes");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE repos SET use_default_tracker = false, tracker_id = {} \
+             WHERE name = 'acme/drift'",
+            tracker.id
+        ))
+        .await
+        .expect("the Repo names the drifted Tracker");
+    let error = trackers::source_forges_for_repos(db.connection(), &["acme/drift".to_owned()])
+        .await
+        .expect_err("a drifted Tracker kind is refused");
+    assert!(matches!(
+        error,
+        DbError::UnusableStoredValue { column, what, detail }
+            if column == "trackers.kind" && what == "a Tracker kind" && detail == "jira"
+    ));
+}
+
+#[tokio::test]
+async fn web_base_maps_public_github_and_strips_one_rest_suffix() {
     let db = TestDb::new().await.expect("a test database");
     let public = insert(&db, &github("GitHub", true, None)).await;
     assert_eq!(
@@ -388,28 +685,35 @@ async fn web_base_maps_public_github_and_strips_api_v3() {
             .web_base(),
         "https://github.com"
     );
-    let mut api = github("Self", false, None);
-    api.address = "https://git.example/api/v3".to_owned();
-    let id = insert(&db, &api).await;
-    assert_eq!(
-        trackers::tracker_row(db.connection(), id)
-            .await
-            .expect("the Tracker reads")
-            .expect("the Tracker exists")
-            .web_base(),
-        "https://git.example"
-    );
-    let mut stub = github("Stub", false, None);
-    stub.address = "http://127.0.0.1:8080/".to_owned();
-    let id = insert(&db, &stub).await;
-    assert_eq!(
-        trackers::tracker_row(db.connection(), id)
-            .await
-            .expect("the Tracker reads")
-            .expect("the Tracker exists")
-            .web_base(),
-        "http://127.0.0.1:8080"
-    );
+    let cases = [
+        ("https://git.example/api/v3", "https://git.example"),
+        ("https://git.example/api/v4", "https://git.example"),
+        ("https://git.example/api/v4/", "https://git.example"),
+        ("https://git.example/api/v1", "https://git.example"),
+        (
+            "https://example.com/gitlab/api/v4",
+            "https://example.com/gitlab",
+        ),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+        (
+            "https://example.com/api/v3/api/v4",
+            "https://example.com/api/v3",
+        ),
+    ];
+    for (index, (address, expected)) in cases.into_iter().enumerate() {
+        let mut row = github(&format!("Self {index}"), false, None);
+        row.address = address.to_owned();
+        let id = insert(&db, &row).await;
+        assert_eq!(
+            trackers::tracker_row(db.connection(), id)
+                .await
+                .expect("the Tracker reads")
+                .expect("the Tracker exists")
+                .web_base(),
+            expected,
+            "{address}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -866,4 +1170,86 @@ async fn a_default_plugin_tracker_uses_its_destination_and_refuses_without_one()
             .expect("the plugin Tracker resolves");
     assert_eq!(tracker.id, plugin.id);
     assert_eq!(destination, "QA");
+}
+
+#[tokio::test]
+async fn an_insert_the_database_drops_is_not_reported_as_stored() {
+    let db = TestDb::new().await.expect("a test database");
+    for statement in [
+        "CREATE FUNCTION skip_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RETURN NULL; END; $$",
+        "CREATE TRIGGER skip_insert BEFORE INSERT ON trackers \
+         FOR EACH ROW EXECUTE FUNCTION skip_insert()",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the trigger installs");
+    }
+    let error = insert_result(&db, &github("Docs", false, None)).await;
+    assert!(matches!(error, TrackerError::NotFound(_)), "{error}");
+}
+
+#[tokio::test]
+async fn an_assignment_whose_repo_vanishes_before_the_read_back_is_not_found() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project().repo("acme/app").create(&db).await;
+    for statement in [
+        "CREATE SCHEMA shadow",
+        "CREATE VIEW shadow.repos AS SELECT * FROM public.repos \
+         WHERE current_query() NOT LIKE '%LEFT JOIN trackers%'",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let shadow = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let error = trackers::assign_repo(
+        &shadow,
+        "acme/app",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: None,
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect_err("the Repo is gone");
+    assert!(
+        matches!(&error, TrackerError::NotFound(detail) if detail == "Repo acme/app not found"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn source_forges_report_a_stored_forge_kind_this_version_does_not_know() {
+    let db = TestDb::new().await.expect("a test database");
+    make_project().repo("acme/drift").create(&db).await;
+    for statement in [
+        "ALTER TABLE repos DROP CONSTRAINT ck_repos_forge_kind",
+        "UPDATE repos SET forge_kind = 'bitbucket', forge_address = 'bitbucket.example'",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the drifted Forge writes");
+    }
+    let error = trackers::source_forges_for_repos(db.connection(), &["acme/drift".to_owned()])
+        .await
+        .expect_err("the unknown kind is reported");
+    assert!(
+        matches!(
+            &error,
+            DbError::UnusableStoredValue { column, detail, .. }
+                if *column == "repos.forge_kind" && detail == "bitbucket"
+        ),
+        "{error}"
+    );
 }

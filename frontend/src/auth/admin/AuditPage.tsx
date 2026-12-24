@@ -25,7 +25,7 @@ const OUTCOMES = ["ok", "denied", "failed"] as const;
 
 // --- URL spelling ----------------------------------------------------------
 //
-// ?caller_kind=user&caller_id=7&repo=owner/name&action=login&outcome=denied
+// ?caller_kind=user&caller_id=7&repo=group/subgroup/name&action=login&outcome=denied
 // &from=2026-07-01&to=2026-07-21&tab=reads&page=2
 //
 // Every field defaults to "any" (""), page 1, the events tab; a field at its
@@ -210,7 +210,7 @@ export function AuditPage() {
               className="control mt-1 w-40 font-mono text-xs"
               value={repoDraft}
               spellCheck={false}
-              placeholder="owner/name"
+              placeholder="owner/name or group/subgroup/name"
               onChange={(e) => setRepoDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {

@@ -4,14 +4,18 @@
 
 use std::sync::Arc;
 
+use flakeradar_core::tracker::TrackerKind;
 use flakeradar_db::DbError;
 use flakeradar_db::trackers::{self, SealedCredential, TrackerRow};
 use sea_orm::ConnectionTrait;
 
+use crate::settings::Secret;
 use crate::totp_key::TotpKeys;
 use crate::trackers::Tracker;
 use crate::trackers::credential::open;
+use crate::trackers::forgejo::ForgejoTracker;
 use crate::trackers::github::GithubTracker;
+use crate::trackers::gitlab::GitLabTracker;
 use crate::trackers::http::Http;
 
 /// Why a Tracker has no client.
@@ -57,6 +61,9 @@ impl LoadedTracker {
     }
 }
 
+/// Builds one Tracker client from its row, token and shared HTTP policy.
+type BuildTracker = fn(TrackerRow, Secret, Http) -> anyhow::Result<Arc<dyn Tracker>>;
+
 /// Builds one loaded Tracker from its row and credential.
 #[must_use]
 pub fn build(
@@ -72,37 +79,69 @@ pub fn build(
             state: TrackerState::Disabled,
         };
     }
-    let state = match row.kind {
-        flakeradar_core::tracker::TrackerKind::GitHub => match credential {
-            None => TrackerState::NoCredential,
-            Some(sealed) => match open(keys, row.id, &sealed) {
-                Some(token) => {
-                    let token_secret = token.to_secret();
-                    if token_secret.expose().is_empty() {
-                        TrackerState::NoCredential
-                    } else {
-                        match GithubTracker::new(row.clone(), token_secret, http.clone()) {
-                            Ok(client) => {
-                                return LoadedTracker {
-                                    tracker: row,
-                                    client: Some(Arc::new(client)),
-                                    state: TrackerState::Ready,
-                                };
-                            }
-                            Err(_) => TrackerState::UnreadableCredential,
-                        }
-                    }
-                }
-                None => TrackerState::UnreadableCredential,
-            },
-        },
-        _ => TrackerState::UnsupportedKind,
+    let make: BuildTracker = match row.kind {
+        TrackerKind::GitHub => github_client,
+        TrackerKind::GitLab => gitlab_client,
+        TrackerKind::Forgejo => forgejo_client,
+        TrackerKind::Plugin => {
+            return LoadedTracker {
+                tracker: row,
+                client: None,
+                state: TrackerState::UnsupportedKind,
+            };
+        }
+    };
+    let state = match build_client(&row, credential, keys, http, make) {
+        Ok(client) => {
+            return LoadedTracker {
+                tracker: row,
+                client: Some(client),
+                state: TrackerState::Ready,
+            };
+        }
+        Err(state) => state,
     };
     LoadedTracker {
         tracker: row,
         client: None,
         state,
     }
+}
+
+/// Builds one GitHub Tracker client.
+fn github_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Arc<dyn Tracker>> {
+    GithubTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
+}
+
+/// Builds one GitLab Tracker client.
+fn gitlab_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Arc<dyn Tracker>> {
+    GitLabTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
+}
+
+/// Builds one Forgejo Tracker client.
+fn forgejo_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<Arc<dyn Tracker>> {
+    ForgejoTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
+}
+
+/// Opens one stored credential and builds its client with `make`.
+fn build_client(
+    row: &TrackerRow,
+    credential: Option<SealedCredential>,
+    keys: &TotpKeys,
+    http: &Http,
+    make: fn(TrackerRow, Secret, Http) -> anyhow::Result<Arc<dyn Tracker>>,
+) -> Result<Arc<dyn Tracker>, TrackerState> {
+    let Some(sealed) = credential else {
+        return Err(TrackerState::NoCredential);
+    };
+    let Some(token) = open(keys, row.id, &sealed) else {
+        return Err(TrackerState::UnreadableCredential);
+    };
+    let token = token.to_secret();
+    if token.expose().is_empty() {
+        return Err(TrackerState::NoCredential);
+    }
+    make(row.clone(), token, http.clone()).map_err(|_error| TrackerState::UnreadableCredential)
 }
 
 /// Loads every Tracker and builds the ready clients once.

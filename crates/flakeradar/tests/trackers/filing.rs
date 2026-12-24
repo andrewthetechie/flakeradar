@@ -104,7 +104,7 @@ async fn a_flaky_test_is_filed_in_its_own_repo_with_its_evidence() {
         "FlakeRadar detected a flaky test: `tests.test_cart::test_total`",
         "- **Repo / project:** `acme/app` / `backend`",
         "- **Location:** `backend/tests/test_cart.py` line 12",
-        "- **Permalink (last failing commit):** https://github.com/acme/app/blob/abcdef1234567890/backend/tests/test_cart.py#L12",
+        "- **Permalink (last failing commit):** <https://github.com/acme/app/blob/abcdef1234567890/backend/tests/test_cart.py#L12>",
         "- **Flakiness score:** 0.50 (filed at ≥ 0.30)",
         "- **Proven flakes (same commit failed *and* passed):** 2",
         "- **Suite / classname:** `unit` / `tests.test_cart`",
@@ -185,7 +185,9 @@ async fn an_issue_title_keeps_its_characters_without_markdown_escapes() {
     let body: Json = serde_json::from_slice(&requests[0].body).expect("the body is JSON");
     assert_eq!(
         body["title"],
-        json!("[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@example.com")
+        json!(
+            "[FlakeRadar] Flaky test: tests.test_parser::test_parse[case-1]<*>@\u{200b}example.com"
+        )
     );
 }
 
@@ -3308,6 +3310,7 @@ impl github::Tracker for CreatedRateLimited {
 
     fn limits(&self) -> github::TrackerLimits {
         github::TrackerLimits {
+            title_max_chars: 100,
             body_max_chars: 100,
             state_batch: 1,
         }
@@ -3361,6 +3364,24 @@ impl github::Tracker for CreatedRateLimited {
         _issues: &'a [github::IssueRef],
     ) -> flakeradar::BoxFuture<'a, Result<Vec<github::IssueOutcome>, github::TrackerError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn find_issue<'a>(
+        &'a self,
+        _destination: &'a str,
+        _key: Option<&'a str>,
+        _url: Option<&'a str>,
+    ) -> flakeradar::BoxFuture<'a, Result<github::FoundIssue, github::TrackerError>> {
+        Box::pin(async {
+            Err(github::TrackerError {
+                verdict: github::Verdict::Other,
+                retry_after: None,
+                detail: "not used".to_owned(),
+                remaining: None,
+                status: None,
+                unstamped: false,
+            })
+        })
     }
 }
 

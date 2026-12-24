@@ -301,7 +301,7 @@ test("signing in returns to a deep link, and logging out ends the session", asyn
 });
 
 test("the uploaded Repo is deleted again", async () => {
-  const reply = await admin.request.delete(`/api/repos/${UPLOADS}`, {
+  const reply = await admin.request.delete(`/api/repos?repo=${encodeURIComponent(UPLOADS)}`, {
     headers: { origin: ORIGIN },
   });
   expect(reply.ok()).toBe(true);

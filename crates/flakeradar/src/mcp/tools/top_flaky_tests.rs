@@ -43,7 +43,7 @@ pub(super) const LISTS: bool = true;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TopFlakyTestsArgs {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     repo: String,
     /// The Project's name, or none for the whole Repo.
     #[serde(default)]

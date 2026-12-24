@@ -39,11 +39,16 @@ Run the Docker Compose commands on this page in the directory that holds
    after 0.6 started.
 
    With a release binary and your own PostgreSQL, save your environment file.
-   Then run the dump with your database URL:
+   The release-binary commands need `pg_dump` and `psql` of the same major
+   version as your server, or newer, on the host. Create the backup directory,
+   then run the dump with your database URL:
 
    ```bash
+   mkdir -p ~/flakeradar-backup
+   chmod 700 ~/flakeradar-backup
    test ! -e ~/flakeradar-backup/before-0.6.sql &&
      pg_dump "$FLAKERADAR_DATABASE_URL" --clean --if-exists > ~/flakeradar-backup/before-0.6.sql.part &&
+     tail -n 10 ~/flakeradar-backup/before-0.6.sql.part | grep -q 'PostgreSQL database dump complete' &&
      mv ~/flakeradar-backup/before-0.6.sql.part ~/flakeradar-backup/before-0.6.sql &&
      echo 'backup complete'
    ```
@@ -104,7 +109,7 @@ Run the Docker Compose commands on this page in the directory that holds
 
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
    Add a GitHub Tracker first when the list is empty (the first Tracker becomes
-   the default Tracker).
+   the default Tracker). A Tracker can also use the GitLab or Forgejo kind.
 
 8. Set the label on that Tracker when the old label was not `flakeradar`.
 
@@ -154,7 +159,8 @@ docker compose stop flakeradar &&
 
 With a release binary, stop 0.6. Restore `before-0.6.sql` as
 [Restore with a release binary](runbooks/backup-restore.md#release-binary)
-describes. Then start the 0.5.0 binary with the old environment.
+describes. The release-binary restore needs `psql` on the host. Then start the
+0.5.0 binary with the old environment.
 
 Until you enter the token, links are kept, and nothing is filed or checked.
 
@@ -185,3 +191,28 @@ The MCP tools that carry `issue`:
 `top_flaky_tests`, `search_tests`, `get_test`, `top_flaky_jobs`,
 `search_jobs`, `get_job`, `link_issue` and `unlink_issue` (each for Tests and
 for Jobs), and `ci_run_failures`.
+
+Other API changes:
+
+- `DELETE /api/repos/{owner}/{name}` is now `DELETE /api/repos?repo=`, and
+  `DELETE /api/repos/{owner}/{name}/projects/{project}` is now
+  `DELETE /api/repos/projects/{project}?repo=`. The old URLs answer 404.
+  Percent-encode a name of more than two parts: `repo=group%2Fsub%2Fapp`.
+- A Repo name has two or more parts, such as `group/subgroup/app`. A part that
+  is `.` or `..` is refused. The 422 for a bad name reads `repo must look like
+  'owner/name' or 'group/subgroup/name', got …`.
+- `location.url` in `GET /api/tests/{id}/history` and MCP `get_test` is `null`
+  when no Forge is known, and its host follows the Repo's Forge. It is no
+  longer always `github.com`. See
+  [Source links](github-issues.md#source-links).
+- `GET /api/admin/repos` and `PUT /api/admin/repos/assignment` carry
+  `forge_kind`, `forge_address`, `effective_forge_kind` and
+  `effective_forge_address`.
+- `PUT /api/tests/{id}/issue` and `PUT /api/jobs/{id}/issue` answer `503` when
+  the Tracker's credential is refused, and `422` for a key-only link to a
+  GitLab issue that moved. A GitLab Tracker refuses a label with a comma.
+- An issue title is shortened to 255 characters on GitLab and Forgejo and to
+  256 on GitHub.
+- Repos that existed keep `github.com`. A Repo created after the upgrade whose
+  uploads are JUnit only gets no source link until a forge Tracker is its
+  default or its Source forge is set.

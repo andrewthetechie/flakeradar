@@ -117,7 +117,7 @@ function readableDetail(detail: ErrorBody["detail"]): string | null {
 }
 
 function detailOf(url: string, status: number, body: ErrorBody | null): string {
-  return readableDetail(body?.detail) ?? `${url} -> ${status}`;
+  return readableDetail(body?.detail) ?? `${url.split("?")[0]} -> ${status}`;
 }
 
 /** One JSON request of the signed-in API: 2xx answers parsed (204 → undefined),

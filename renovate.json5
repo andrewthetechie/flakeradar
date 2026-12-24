@@ -134,6 +134,17 @@
       "depNameTemplate": "uv",
       "datasourceTemplate": "github-releases",
       "packageNameTemplate": "astral-sh/uv"
+    },
+    {
+      "customType": "regex",
+      "description": "The Forgejo test container in the composite action, pinned by tag and digest so Renovate moves it with each stable release.",
+      "managerFilePatterns": ["/^\\.github\\/actions\\/test-forgejo\\/action\\.yml$/"],
+      "matchStrings": [
+        "codeberg\\.org/forgejo/forgejo:(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "depNameTemplate": "codeberg.org/forgejo/forgejo",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
     }
   ],
 

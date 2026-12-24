@@ -10,8 +10,8 @@ Repo uses one. GitHub, GitLab and Forgejo are built in. Any other system is a
 plugin: an HTTP service that implements FlakeRadar's versioned contract. The rules
 for when to file, comment, close and reopen exist once, outside the Trackers.
 
-Status in 0.6: the GitHub kind is implemented. The API refuses GitLab, Forgejo and
-the plugin kind until the rest of #435 lands.
+Status in 0.6: version 0.6 implements the GitHub, GitLab and Forgejo kinds. The
+API refuses the plugin kind until a plugin implementation lands.
 
 An **Issue link** stores its Tracker, its **Destination** and a stable ID beside the
 key and URL, because Jira and Linear keys change when an issue moves. This amends
@@ -40,3 +40,9 @@ ADR 0008, where a link was a GitHub issue number in the Test's own Repo.
 - A 404 clears an Issue link only when the token can still read issues in that
   Destination. Before, a token that lost access cleared good links.
 - The `github_issue_*` fields leave the API and MCP with no transition period.
+- Source links use the Repo's manual Forge first, then its Tracker when that is
+  a Forge, then `https://github.com` when a Pipeline uses the `github` provider.
+  A Repo with no known Forge has no source link.
+- A Repo delete is `DELETE /api/repos?repo=`, and a Project delete is
+  `DELETE /api/repos/projects/{project}?repo=`. A nested Repo name in a path
+  segment would be ambiguous.

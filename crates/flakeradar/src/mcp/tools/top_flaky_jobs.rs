@@ -40,7 +40,7 @@ pub(super) const LISTS: bool = true;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TopFlakyJobsArgs {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     repo: String,
     /// How many Jobs to answer.
     #[serde(default = "default_limit", deserialize_with = "lax_integer")]

@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(refusal.field, "repo");
         assert_eq!(
             refusal.to_string(),
-            "repo must look like 'owner/name', got 'acme'"
+            "repo must look like 'owner/name' or 'group/subgroup/name', got 'acme'"
         );
     }
 

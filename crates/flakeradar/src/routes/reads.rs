@@ -220,7 +220,7 @@ fn validate_limit(limit: Option<i64>, issues: &mut Vec<ValidationIssue>) {
 /// The optional `?repo=&project=` pair several routes take.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ScopeQuery {
-    /// The Repo's `owner/name`.
+    /// The Repo's `owner/name` or `group/subgroup/name`.
     #[serde(default)]
     repo: Option<String>,
     /// The Project's name, which needs a Repo.
@@ -430,7 +430,7 @@ pub struct CiRunPath {
 /// The query parameters of the CI run failure listing.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CiRunFailuresQuery {
-    /// The Repo's `owner/name`; required.
+    /// The Repo's `owner/name` or `group/subgroup/name`; required.
     repo: String,
     /// Which attempt to read; the newest when absent.
     #[serde(default, deserialize_with = "flakeradar_core::dto::lax_int::optional")]
@@ -449,7 +449,7 @@ impl Validate for CiRunFailuresQuery {
 /// The query parameters of `GET /api/quarantine`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuarantineQuery {
-    /// The Repo's `owner/name`; required.
+    /// The Repo's `owner/name` or `group/subgroup/name`; required.
     repo: String,
     /// The Project's name; `default` when absent.
     #[serde(default)]
@@ -502,7 +502,7 @@ pub async fn repos(State(state): State<AppState>, auth: Auth) -> RouteResult<Jso
     path = "/api/tests",
     tag = "reads",
     params(
-        ("repo" = Option<String>, Query, description = "The Repo's owner/name"),
+        ("repo" = Option<String>, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("project" = Option<String>, Query, description = "The Project's name, which needs a repo"),
         ("include_stable" = Option<bool>, Query, description = "Include Tests with a zero score"),
         ("sort" = Option<String>, Query, description = "score, last_seen, proven or impact"),
@@ -560,7 +560,7 @@ pub async fn tests(
     path = "/api/summary",
     tag = "reads",
     params(
-        ("repo" = Option<String>, Query, description = "The Repo's owner/name"),
+        ("repo" = Option<String>, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("project" = Option<String>, Query, description = "The Project's name, which needs a repo")
     ),
     responses((status = 200, body = SummaryOut))
@@ -821,7 +821,7 @@ async fn write_acknowledge(
     tag = "reads",
     params(
         ("x-api-key" = Option<String>, Header, description = "An API token secret"),
-        ("repo" = String, Query, description = "The Repo's owner/name"),
+        ("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("project" = Option<String>, Query, description = "The Project's name; default when omitted")
     ),
     responses((status = 200, body = Vec<QuarantineItem>))
@@ -867,7 +867,7 @@ pub async fn quarantine(
     path = "/api/jobs",
     tag = "reads",
     params(
-        ("repo" = Option<String>, Query, description = "The Repo's owner/name"),
+        ("repo" = Option<String>, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("include_stable" = Option<bool>, Query, description = "Include Jobs with a zero score"),
         ("sort" = Option<String>, Query, description = "score, last_seen, proven or impact"),
         ("page" = Option<i64>, Query, description = "The page number, from 1"),
@@ -917,7 +917,7 @@ pub async fn jobs(
     get,
     path = "/api/jobs/summary",
     tag = "reads",
-    params(("repo" = Option<String>, Query, description = "The Repo's owner/name")),
+    params(("repo" = Option<String>, Query, description = "The Repo's name, such as owner/name or group/subgroup/name")),
     responses((status = 200, body = JobSummaryOut))
 ,
     security(("session" = []), ("api_token" = []), ("bearer" = []))
@@ -1064,7 +1064,7 @@ pub async fn acknowledge_job(
     tag = "reads",
     params(
         ("ci_run_id" = String, Path, description = "The CI provider's run id"),
-        ("repo" = String, Query, description = "The Repo's owner/name"),
+        ("repo" = String, Query, description = "The Repo's name, such as owner/name or group/subgroup/name"),
         ("ci_run_attempt" = Option<i64>, Query, description = "Which attempt to read; the newest when absent")
     ),
     responses(
