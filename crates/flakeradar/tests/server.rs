@@ -914,9 +914,13 @@ async fn start_up_logs_when_a_provider_has_no_active_local_admin() {
         drop(server);
     })
     .await;
-    assert!(
-        logged.contains("no active local admin"),
-        "a provider with no active local admin logs an error: {logged}"
+    assert_eq!(
+        logged
+            .lines()
+            .filter(|line| line.contains("no active local admin"))
+            .count(),
+        1,
+        "a provider with no active local admin logs one error: {logged}"
     );
 
     db.connection()
@@ -947,5 +951,36 @@ async fn start_up_logs_when_a_provider_has_no_active_local_admin() {
     assert!(
         !logged.contains("no active local admin"),
         "a local admin clears the start-up error: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_tracker_credential_fails_visibly_and_the_server_starts() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = flakeradar_test_support::make_tracker()
+        .name("Locked")
+        .is_default(false)
+        .credential("ghs_secret_token")
+        .create(&db)
+        .await;
+    let logged = CapturedLog::during(async {
+        let server = Box::pin(Server::start(settings_for(&db)))
+            .await
+            .expect("the server starts with an unreadable tracker credential");
+        assert_ne!(server.local_addr().port(), 0);
+        drop(server);
+    })
+    .await;
+    let row = flakeradar_db::trackers::tracker_row(db.connection(), tracker.id)
+        .await
+        .expect("the Tracker reads")
+        .expect("the Tracker exists");
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("the stored credential cannot be decrypted")
+    );
+    assert!(
+        logged.contains("stored Tracker credentials cannot be read"),
+        "{logged}"
     );
 }

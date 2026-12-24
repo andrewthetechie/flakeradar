@@ -648,6 +648,21 @@ async fn changing_the_address_with_live_links_needs_confirm_and_keeps_the_link()
     .await
     .expect("the link stores");
 
+    let replaced = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_newer_token"})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    let kept = flakeradar_test_support::link_of(&db, EntityKind::Test, test.id).await;
+    assert_eq!(
+        kept.number,
+        Some(12),
+        "replacing the credential keeps the link"
+    );
+
     let unchanged = send_json(
         &app,
         Method::PATCH,
