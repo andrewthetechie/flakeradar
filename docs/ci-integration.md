@@ -495,7 +495,8 @@ until `reports.pending` is 0. It then keeps only the failures with the
 - Tier and score.
 - Proven flakes.
 - Quarantined.
-- The Issue link.
+- The Issue link. It shows `#<key>` for a GitHub Tracker and `<key>` without
+  `#` for a GitLab, Forgejo or plugin Tracker.
 
 Above the table, it writes one line, for example
 `3 of 5 failures are known flaky tests`. A failure is known flaky when one of

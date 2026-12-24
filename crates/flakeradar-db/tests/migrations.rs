@@ -1048,13 +1048,13 @@ async fn migrations_run_without_the_pool_statement_timeout() {
     );
 }
 
-/// A 0.5.0 database at 0010 with rows runs 0011, 0012 and 0013 in one start.
+/// A 0.5.0 database at 0010 with rows runs 0011 through 0016 in one start.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one test checks that the three migrations keep the 0.5 rows and add their own schema"
+    reason = "one test checks that the five migrations keep the 0.5 rows and add their own schema"
 )]
-async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
+async fn a_0_5_database_runs_0011_through_0016_in_one_start() {
     let db = TestDb::empty().await.expect("an empty test database");
     Migrator::up(db.connection(), Some(10))
         .await
@@ -1077,7 +1077,7 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
 
     run_migrations(db.connection())
         .await
-        .expect("0011, 0012 and 0013 apply in one start");
+        .expect("0011 through 0016 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
     assert_eq!(versions.len(), 16, "{versions:?}");

@@ -56,8 +56,10 @@ Run the Docker Compose commands on this page in the directory that holds
    See [Back up and restore the database](runbooks/backup-restore.md).
 
 3. Set `FLAKERADAR_ENCRYPTION_KEY` and back up the key. FlakeRadar encrypts
-   Tracker credentials with it, so set it before the first 0.6 start. Keep the
-   key of the 0.5 install when one is set.
+   Tracker credentials and 2FA secrets with it. The server starts and runs the
+   migrations without the key, but no Tracker credential can be saved (`409`)
+   and no User can turn on 2FA. Set the key before you enter the Tracker
+   credential. Keep the key that the 0.5 install uses, when the install has one.
 
    With Docker Compose, the key must be in `.env`. An `export` on the host does
    not reach the container. This command adds a key only when `.env` has none:
@@ -88,6 +90,11 @@ Run the Docker Compose commands on this page in the directory that holds
    | `FLAKERADAR_GITHUB_CLOSE_FIXED` | `FLAKERADAR_CLOSE_FIXED` |
    | `FLAKERADAR_GITHUB_REOPEN_DAYS` | `FLAKERADAR_REOPEN_DAYS` |
 
+   `FLAKERADAR_SYNC_BUDGET_SECONDS` is new in 0.6 and defaults to `20`. It
+   limits how many seconds one slice of an issue-state sync pass may spend on
+   one Tracker. Leave it unset for the default. See
+   [Configuration](configuration.md).
+
 5. Delete `FLAKERADAR_GITHUB_TOKEN` and `FLAKERADAR_GITHUB_ISSUE_LABEL` from
    `.env` and from the environment. A line that is still present with an empty
    value also stops start-up. The error names the replacement setting or the
@@ -113,7 +120,8 @@ Run the Docker Compose commands on this page in the directory that holds
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
    Add a GitHub Tracker first when the list is empty (the first Tracker becomes
    the default Tracker). A Tracker can also use the GitLab, Forgejo or plugin
-   kind.
+   kind. Until you enter the token, links are kept, and nothing is filed or
+   checked.
 
 8. Set the label on that Tracker when the old label was not `flakeradar`.
 
@@ -130,6 +138,17 @@ environment or `.env`, then restart the server. With Docker Compose, change
 the container. Register `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` as the
 redirect URI at the provider. A partial or invalid provider configuration stops
 start-up and names the missing or invalid variable.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLAKERADAR_OIDC_ISSUER` | none | The provider issuer URL. Required when any `FLAKERADAR_OIDC_*` variable is set. |
+| `FLAKERADAR_OIDC_CLIENT_ID` | none | The client id. Required with the issuer. |
+| `FLAKERADAR_OIDC_CLIENT_SECRET` or `FLAKERADAR_OIDC_CLIENT_SECRET_FILE` | none | The client secret, directly or in a file. Set one form, not both. |
+| `FLAKERADAR_OIDC_BUTTON_LABEL` | `Sign in with your organization` | The label of the provider button on `/login`. |
+| `FLAKERADAR_OIDC_SCOPES` | empty | Extra space-separated scopes beyond `openid`, for example `profile email`. |
+| `FLAKERADAR_OIDC_USERNAME_CLAIM` | `preferred_username` | The ID-token claim that carries the username. |
+| `FLAKERADAR_OIDC_GROUPS_CLAIM` | `groups` | The ID-token claim that carries the groups list. |
+| `FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS` | `24` | Hours between provider logins, a whole number from `1` to `168`. |
 
 Keep at least one active local admin. A federated admin does not count for the
 last-admin rule. Without an active local admin, the server logs an error at
@@ -176,8 +195,6 @@ With a release binary, stop 0.6. Restore `before-0.6.sql` as
 describes. The release-binary restore needs `psql` on the host. Then start the
 0.5.0 binary with the old environment.
 
-Until you enter the token, links are kept, and nothing is filed or checked.
-
 ## API and MCP changes
 
 Every Test and Job answer carries `issue` as `{tracker, tracker_kind, key, url,
@@ -205,6 +222,22 @@ The MCP tools that carry `issue`:
 `top_flaky_tests`, `search_tests`, `get_test`, `top_flaky_jobs`,
 `search_jobs`, `get_job`, `link_issue` and `unlink_issue` (each for Tests and
 for Jobs), and `ci_run_failures`.
+
+New in 0.6 and described on other pages:
+
+- The MCP refusal `provider_login_required` is in the
+  [Users, tokens and Scopes reference](access-reference.md#refused-credentials-and-requests).
+- The command `flakeradar tracker check` is in
+  [Write a Tracker plugin](tracker-plugin-guide.md#what-the-check-runs).
+- The gauge `flakeradar_tracker_failing{tracker}` is in
+  [Monitoring](monitoring.md#metrics).
+- The Tracker, Repo assignment, Group mapping, link and OIDC routes are in the
+  [API reference](api.md).
+- The bootstrap script re-run and Origin check are in
+  [Users, tokens and Scopes](access.md#scripted-bootstrap).
+- The summary action prints the issue key without `#` for a non-GitHub Tracker
+  kind. See
+  [CI integration](ci-integration.md#the-summary-action-github-actions).
 
 Other API changes:
 
