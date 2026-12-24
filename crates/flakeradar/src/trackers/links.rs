@@ -345,21 +345,31 @@ async fn link_plugin_with_client(
 }
 
 /// Records one Tracker failure unless the issue itself is missing.
+async fn mark_tracker_failure(
+    call: &LinkCall<'_>,
+    context: &LinkContext,
+    error: &crate::trackers::TrackerError,
+) {
+    if matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
+        return;
+    }
+    let now = call.reads.clock.now().with_timezone(&Utc);
+    let _ = flakeradar_db::trackers::mark_tracker_error(
+        call.db,
+        context.tracker.id,
+        now,
+        &error.detail,
+    )
+    .await;
+}
+
+/// Maps one plugin link failure and records the Tracker's health.
 async fn tracker_link_error(
     call: &LinkCall<'_>,
     context: &LinkContext,
     error: crate::trackers::TrackerError,
 ) -> LinkServiceError {
-    if !matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
-        let now = call.reads.clock.now().with_timezone(&Utc);
-        let _ = flakeradar_db::trackers::mark_tracker_error(
-            call.db,
-            context.tracker.id,
-            now,
-            &error.detail,
-        )
-        .await;
-    }
+    mark_tracker_failure(call, context, &error).await;
     tracker_failure(error)
 }
 
@@ -432,16 +442,7 @@ async fn link_with_client(
     let found = match result {
         Ok(found) => found,
         Err(error) => {
-            if !matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
-                let now = call.reads.clock.now().with_timezone(&Utc);
-                let _ = flakeradar_db::trackers::mark_tracker_error(
-                    call.db,
-                    context.tracker.id,
-                    now,
-                    &error.detail,
-                )
-                .await;
-            }
+            mark_tracker_failure(call, context, &error).await;
             return Err(tracker_failure(error));
         }
     };

@@ -458,12 +458,12 @@ impl Tracker for GitLabTracker {
                 .json_object()
                 .and_then(|object| object.get("username"))
                 .and_then(Value::as_str)
-                .map(|username| answer.scrubbed(username))
                 .filter(|username| {
                     !username.is_empty()
                         && username.chars().count() <= 100
                         && username.chars().all(|ch| !ch.is_control())
-                });
+                })
+                .map(|username| answer.scrubbed(username));
             Ok(match username {
                 Some(username) => format!("Signed in as {username}"),
                 None => "Connected".to_owned(),

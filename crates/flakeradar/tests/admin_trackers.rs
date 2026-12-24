@@ -2046,14 +2046,9 @@ async fn a_missing_or_plugin_tracker_and_a_failed_insert_answer_their_status() {
         None,
     )
     .await;
-    assert_eq!(
-        reply.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        reply.text()
-    );
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
     assert!(
-        reply.text().contains("not supported yet"),
+        reply.text().contains("the Tracker has no credential"),
         "{}",
         reply.text()
     );

@@ -107,10 +107,10 @@ async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() 
     assert_eq!(state(off_row.id), Some(TrackerState::Disabled));
     assert_eq!(
         state(plugin_row.id),
-        Some(TrackerState::UnsupportedKind),
-        "a Plugin Tracker has no adapter in this version"
+        Some(TrackerState::Ready),
+        "a credentialled Plugin Tracker has a client"
     );
-    for id in [none_row.id, empty_row.id, off_row.id, plugin_row.id] {
+    for id in [none_row.id, empty_row.id, off_row.id] {
         assert!(
             loaded
                 .iter()

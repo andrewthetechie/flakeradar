@@ -1920,6 +1920,10 @@ async fn a_plugin_link_by_number_sends_the_number_as_its_key() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::panic,
+    reason = "the test names the arm that must not happen when the service answers"
+)]
 async fn a_plugin_link_refuses_a_blank_url_and_an_out_of_range_number() {
     use flakeradar::trackers::links::{LinkInput, LinkServiceError};
     use flakeradar_db::issue_links::IssueLinkError;
@@ -2816,9 +2820,10 @@ async fn a_tracker_without_a_usable_client_answers_why() {
             "cannot be decrypted",
         ),
         (
-            "UPDATE trackers SET kind = 'plugin', default_destination = 'QA'",
+            "UPDATE trackers SET kind = 'plugin', default_destination = 'QA', \
+             credential_key_id = NULL, credential_nonce = NULL, credential_ciphertext = NULL",
             StatusCode::UNPROCESSABLE_ENTITY,
-            "not supported yet",
+            "the Tracker has no credential",
         ),
     ] {
         let db = TestDb::new().await.expect("a test database");
