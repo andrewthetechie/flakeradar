@@ -130,9 +130,13 @@ Common statuses:
   `Retry-After`.
 - `410`: the issue is gone.
 - `429`: rate limited. Retry after `Retry-After` seconds.
-- `5xx`: temporary server failure. Retryable.
+- `5xx`: temporary server failure. FlakeRadar records the Tracker error and
+  continues the batch, as it does for the three forge kinds. For `Create issue`
+  and `Comment`, it keeps the `Idempotency-Key`, so a later Report retries the
+  same write without a duplicate.
 
-`Retry-After` is a non-negative number of seconds. A `429`, a `5xx` and an
-idempotency `409` are retryable. Any other non-2xx answer is permanent. A
-malformed 2xx body or a result that breaks the schema is an error, not a
-guessed state.
+`Retry-After` is a non-negative number of seconds. A `429` stops the batch for
+that Tracker. A `5xx` or an idempotency `409` costs only the failed call, and
+FlakeRadar tries that row again on a later Report. Any other non-2xx answer is
+permanent. A malformed 2xx body or a result that breaks the schema is an
+error, not a guessed state.

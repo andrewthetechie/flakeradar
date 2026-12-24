@@ -1556,8 +1556,8 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
             .find(|request| stub.request_kind(request) == RequestKind::Create)
             .expect("a create request");
         let (title, body, _) = stub.created_parts(create);
-        assert_harmless(kind, "title", &title);
-        assert_harmless(kind, "body", &body);
+        assert_harmless(kind.label(), "title", &title);
+        assert_harmless(kind.label(), "body", &body);
         assert!(
             body.contains("````"),
             "{kind:?}: the fence outgrows the report's backticks"
@@ -1578,21 +1578,21 @@ async fn safe_text_reaches_the_final_request_harmless_for_every_kind() {
         let requests = reopened.requests().await;
         assert_eq!(requests.len(), 1, "{kind:?}: one comment");
         let note = reopened.note_body(&requests[0]);
-        assert_harmless(kind, "note", &note);
+        assert_harmless(kind.label(), "note", &note);
     }
 }
 
 /// Asserts that no visible line starts a quick action or mentions raw `@octocat`.
-fn assert_harmless(kind: Kind, what: &str, text: &str) {
+pub(super) fn assert_harmless(kind: &str, what: &str, text: &str) {
     let visible = without_code(text);
     assert!(
         !visible.contains("@octocat"),
-        "{kind:?}: {what} leaves a visible mention: {visible}"
+        "{kind}: {what} leaves a visible mention: {visible}"
     );
     for line in visible.lines() {
         assert!(
             !line.trim_start().starts_with("/close"),
-            "{kind:?}: {what} leaves a quick action line: {line}"
+            "{kind}: {what} leaves a quick action line: {line}"
         );
     }
 }

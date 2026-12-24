@@ -14,8 +14,11 @@ use flakeradar::trackers::{CloseReason, CreateIssue, IssueOutcome, IssueRef, Tra
 use flakeradar_core::model::EntityKind;
 use flakeradar_core::tracker::{IssueState, TrackerKind};
 use flakeradar_db::tracker_write_keys::IdempotencyKey;
-use flakeradar_db::trackers::TrackerRow;
-use flakeradar_test_support::{TEST_KEY, TestDb, make_tracker, settings};
+use flakeradar_db::trackers::{RepoAssignmentChoice, TrackerRow};
+use flakeradar_test_support::{
+    TEST_KEY, TestDb, make_execution, make_project, make_run, make_test_case, make_tracker,
+    settings,
+};
 use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::{Value as Json, json};
 use tokio::io::AsyncWriteExt as _;
@@ -401,6 +404,137 @@ async fn comment_shortens_the_body_to_the_plugin_limit() {
     let sent = body["body"].as_str().expect("a comment body");
     assert!(sent.chars().count() <= 40, "{}", sent.chars().count());
     assert_eq!(sent, "é".repeat(40));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages a hostile Report, files an issue and posts a fixed note"
+)]
+async fn hostile_report_text_reaches_plugin_requests_harmless() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    mount_describe(&server, 4, 8_000).await;
+    let url = "https://jira.example/browse/QA-7";
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(issue_json("7", "QA-7", url, "open", "none")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/comment"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    plugin_tracker_id(&db, &server.uri(), "Hostile").await;
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project)
+        .suite("unit")
+        .classname("tests.test_cart")
+        .name("test_total @octocat\n/close ```")
+        .flakiness_score(0.5)
+        .confirmed_flake_count(2)
+        .file("tests/test_cart.py")
+        .line(12)
+        .create(&db)
+        .await;
+    let run = make_run(&project)
+        .commit_sha("abcdef1234567890")
+        .branch("main")
+        .create(&db)
+        .await;
+    make_execution(&test, &run)
+        .status("failed")
+        .message("boom")
+        .details("Traceback:\n```\n/close @octocat\n```")
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE repos SET default_branch = $1 WHERE name = $2",
+            [
+                sea_orm::Value::from("main\n/close @octocat"),
+                sea_orm::Value::from("acme/app"),
+            ],
+        ))
+        .await
+        .expect("the default branch writes");
+    let settings = crate::support::gh_settings(&[]);
+    let loaded = loaded_plugins(&db).await;
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+
+    let filed = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test.id],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(filed.linked.into_iter().collect::<Vec<_>>(), vec![test.id]);
+
+    let requests = server.received_requests().await.expect("record");
+    let create = requests
+        .iter()
+        .find(|request| request.url.path() == "/v1/issues")
+        .expect("a create request");
+    let body: Json = serde_json::from_slice(&create.body).expect("JSON body");
+    let title = body["title"].as_str().expect("a title");
+    let issue_body = body["body"].as_str().expect("a body");
+    crate::shared::assert_harmless("Plugin", "title", title);
+    crate::shared::assert_harmless("Plugin", "body", issue_body);
+    assert!(
+        issue_body.contains("````"),
+        "the fence outgrows the report's backticks"
+    );
+
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE test_cases SET clean_streak = 5 WHERE id = {}",
+            test.id
+        ))
+        .await
+        .expect("the clean streak writes");
+    let note_settings = crate::support::fixed_settings(&[]);
+    let _ = flakeradar::trackers::notes::note_fixed_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[test.id],
+        &note_settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    let requests = server.received_requests().await.expect("record");
+    let comment = requests
+        .iter()
+        .find(|request| request.url.path() == "/v1/issues/comment")
+        .expect("a comment request");
+    let body: Json = serde_json::from_slice(&comment.body).expect("JSON body");
+    crate::shared::assert_harmless(
+        "Plugin",
+        "note",
+        body["body"].as_str().expect("a comment body"),
+    );
+    assert!(
+        stored_link(&db, test.id)
+            .await
+            .expect("the link stays")
+            .fixed_noted_at
+            .is_some(),
+        "the fixed note is stamped"
+    );
 }
 
 #[tokio::test]
@@ -3150,4 +3284,184 @@ async fn multi_item_state_batches_refuse_reordered_duplicate_incomplete_and_fore
             ]})
         );
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages a failing and a healthy plugin for filing and sync isolation"
+)]
+async fn one_plugin_trackers_failure_leaves_another_plugin_trackers_filing_and_sync_untouched() {
+    let db = TestDb::new().await.expect("a test database");
+    let failing = MockServer::start().await;
+    let healthy = MockServer::start().await;
+    mount_describe(&failing, 4, 100).await;
+    mount_describe(&healthy, 4, 100).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(problem_body(
+            500,
+            "Internal Server Error",
+            "exploded",
+        )))
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/states"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "60")
+                .set_body_json(problem_body(429, "Too Many Requests", "slow down")),
+        )
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(issue_json(
+            "7",
+            "QA-7",
+            "https://jira.example/browse/QA-7",
+            "open",
+            "none",
+        )))
+        .mount(&healthy)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/states"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "destination": "QA",
+                "id": "7",
+                "outcome": "found",
+                "issue": issue_json(
+                    "7",
+                    "QA-7",
+                    "https://jira.example/browse/QA-7",
+                    "open",
+                    "none",
+                ),
+            }],
+        })))
+        .mount(&healthy)
+        .await;
+    let a = make_tracker()
+        .name("PluginA")
+        .kind("plugin")
+        .address(&failing.uri())
+        .default_destination("QA")
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let b = make_tracker()
+        .name("PluginB")
+        .kind("plugin")
+        .is_default(false)
+        .address(&healthy.uri())
+        .default_destination("QA")
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let a_test = crate::support::flaky_test_in(&db, "acme/a", "default", "a_test").await;
+    let b_test = crate::support::flaky_test_in(&db, "acme/b", "default", "b_test").await;
+    flakeradar_db::trackers::assign_repo(
+        db.connection(),
+        "acme/b",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(b.id),
+            destination: None,
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the Repo assignment stores");
+    let settings = crate::support::gh_settings(&[]);
+    let loaded = loaded_plugins(&db).await;
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+
+    let filed = flakeradar::trackers::filing::file_for_clients(
+        db.connection(),
+        EntityKind::Test,
+        &[a_test, b_test],
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(filed.linked.into_iter().collect::<Vec<_>>(), vec![b_test]);
+    assert_eq!(stored_link(&db, a_test).await, None);
+    assert_eq!(
+        stored_link(&db, b_test)
+            .await
+            .expect("the healthy plugin filed")
+            .key,
+        "QA-7"
+    );
+    let a_row = flakeradar_db::trackers::tracker_row(db.connection(), a.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    let b_row = flakeradar_db::trackers::tracker_row(db.connection(), b.id)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(
+        a_row
+            .last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("500")),
+        "{:?}",
+        a_row.last_error
+    );
+    assert!(a_row.last_success_at.is_none());
+    assert!(b_row.last_error.is_none());
+    assert!(b_row.last_success_at.is_some());
+
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: a_test,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(a.id),
+            destination: Some("QA".to_owned()),
+            issue_id: "11".to_owned(),
+            key: "QA-11".to_owned(),
+            url: "https://jira.example/browse/QA-11".to_owned(),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the failing plugin link stores");
+    let before_failing = stored_link(&db, a_test).await.expect("the seeded link");
+    let sync_report = flakeradar::trackers::sync_closed_issues_for_clients(
+        db.connection(),
+        &settings,
+        &loaded,
+        &clock,
+        &stop,
+    )
+    .await;
+    assert_eq!(
+        sync_report.stopped,
+        Some(flakeradar::trackers::BatchStop::RateLimited)
+    );
+    assert!(
+        stored_link(&db, b_test)
+            .await
+            .expect("the healthy link stays")
+            .checked_at
+            .is_some(),
+        "the other plugin still syncs"
+    );
+    assert_eq!(
+        stored_link(&db, a_test)
+            .await
+            .expect("the failing link stays"),
+        before_failing,
+        "the rate-limited plugin row stays untouched"
+    );
 }
