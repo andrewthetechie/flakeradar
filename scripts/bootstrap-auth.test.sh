@@ -102,8 +102,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         username = body.get("username", "")
         self.note(f"POST {self.path} Origin={self.headers.get('Origin')} user={username}")
+        if self.path == "/api/auth/login" and self.headers.get("Origin") != f"http://127.0.0.1:{port}":
+            write_json(self, 403, {"detail": "The Origin does not match this instance"})
+            return
         if not self.headers.get("Origin") == f"http://127.0.0.1:{port}":
-            write_json(self, 403, {"detail": "cookie writes need a matching Origin"})
+            write_json(self, 403, {"detail": "A cookie-authenticated write needs a matching Origin"})
             return
         if self.path == "/api/auth/login":
             expected = expected_password(username)
@@ -399,6 +402,48 @@ check "explicit file mode signs in twice with no forced change" "2" \
 check "the explicit file token name" "first" "$(printf '%s' "$body3" | jq -r .name)"
 check "the explicit file token access" "write" "$(printf '%s' "$body3" | jq -r .access_level)"
 check "a never-expiring token sends null" "null" "$(printf '%s' "$body3" | jq -c .expires_at)"
+
+# --- 3a. A mismatched Origin is refused before anything is created ----------
+# The stub (like the real server) expects the origin http://127.0.0.1:PORT,
+# while --base-url says localhost. Readiness ignores the Origin, so the script
+# must discover the mismatch with its origin probe before it writes a password
+# file or creates the User.
+origin_file="$work/origin-admin-password.txt"
+token_requests_before="$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+out_origin="$("$script" --base-url "http://localhost:$port" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "origin-admin" --token-name "origin-probe" --access read --all-repos \
+  --admin-password-file "$origin_file" 2>"$work/err-origin.log")"
+code_origin=$?
+if [ "$code_origin" -ne 0 ]; then
+  pass "a mismatched Origin exits non-zero"
+else
+  fail "a mismatched Origin succeeded"
+fi
+if [ -z "$out_origin" ]; then
+  pass "a mismatched Origin prints no token"
+else
+  fail "a mismatched Origin printed a token"
+fi
+if grep -qF "The Origin does not match this instance" "$work/err-origin.log"; then
+  pass "a mismatched Origin is refused clearly"
+else
+  fail "a mismatched Origin is not refused clearly"
+fi
+if grep -qF "FLAKERADAR_PUBLIC_URL" "$work/err-origin.log"; then
+  pass "the Origin refusal names FLAKERADAR_PUBLIC_URL"
+else
+  fail "the Origin refusal does not name FLAKERADAR_PUBLIC_URL"
+fi
+if [ ! -e "$origin_file" ]; then
+  pass "a mismatched Origin creates no password file"
+else
+  fail "a mismatched Origin created a password file"
+fi
+check "a mismatched Origin creates no admin" "0" \
+  "$(grep -c 'admin create origin-admin' "$work/argv.log" || true)"
+check "a mismatched Origin mints no token" "$token_requests_before" \
+  "$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
 
 # --- 3b. A rerun signs in and skips admin create ---------------------------
 rerun_file="$work/rerun-admin-password.txt"

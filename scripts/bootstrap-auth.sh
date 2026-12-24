@@ -244,6 +244,32 @@ done
 ready || fail "$base_url/api/health/ready never became ready"
 note "the install is ready"
 
+# --- Check the Origin before creating anything --------------------------------
+
+# POST /api/auth/login checks its Origin before it reads credentials or writes
+# a row. A probe with an invalid login and the Origin this script will send
+# gets 403 when --base-url does not match the instance's public URL, and 401
+# or 429 when the Origin matched, without a valid User.
+origin_code="$(printf '{"username":"origin-probe","password":"not-a-password"}' |
+  curl -sS --max-time 15 -X POST "$base_url/api/auth/login" \
+    -H "Origin: $origin" \
+    -H "Content-Type: application/json" \
+    -o "$response" \
+    -w '%{http_code}' \
+    --data @-)" || fail "could not check the Origin at $base_url/api/auth/login"
+if [ "$origin_code" = "403" ]; then
+  origin_detail="$(jq -r '.detail // empty' "$response" 2>/dev/null || true)"
+  if [ -n "$origin_detail" ]; then
+    fail "the install refused the Origin '$origin' (HTTP 403: $origin_detail). Set --base-url to match FLAKERADAR_PUBLIC_URL, or unset FLAKERADAR_PUBLIC_URL, then run the script again. Nothing was created."
+  fi
+  fail "the install refused the Origin '$origin' (HTTP 403). Set --base-url to match FLAKERADAR_PUBLIC_URL, or unset FLAKERADAR_PUBLIC_URL, then run the script again. Nothing was created."
+fi
+case "$origin_code" in
+  200 | 401 | 429) ;;
+  *) fail "the Origin probe at $base_url/api/auth/login answered HTTP $origin_code; check --base-url and FLAKERADAR_PUBLIC_URL" ;;
+esac
+note "the Origin '$origin' matches this install"
+
 # --- The admin password file -------------------------------------------------
 
 # A password that always satisfies the policy (12+ characters, letter, digit,

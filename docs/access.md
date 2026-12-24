@@ -97,6 +97,7 @@ Use a database URL that the container can reach. `-i` keeps standard input open 
 
 With `--admin-password-file FILE`, the script reads FILE when it exists. When FILE does not exist, the script generates a password, writes it to FILE with mode 0600, and refuses to overwrite an existing file. Without the option, the file is `flakeradar-admin-password.txt` in the current directory, and the script uses or creates it in the same way. `.gitignore` excludes that name. The script names the file on standard error.
 A rerun skips `admin create` and says so when the User exists and the password in the file signs in. If the User exists with another password, the script refuses, changes nothing, and names `flakeradar admin reset-password <username>`.
+Before it creates the password file or the User, the script checks that `--base-url` sends the Origin the server accepts. A mismatch fails with no changes and names `FLAKERADAR_PUBLIC_URL`. When `FLAKERADAR_PUBLIC_URL` is set, make `--base-url` use the same origin.
 
 ```bash
 scripts/bootstrap-auth.sh --base-url https://flakeradar.example.com \
