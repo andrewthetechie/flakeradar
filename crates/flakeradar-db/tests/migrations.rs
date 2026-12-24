@@ -138,6 +138,26 @@ async fn a_second_migration_run_migrates_nothing() {
     );
 }
 
+#[tokio::test]
+async fn a_newer_migration_is_named_with_the_backup_path() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    db.connection()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO seaql_migrations (version, applied_at) VALUES ($1, 0)",
+            ["0015_from_a_newer_flakeradar".into()],
+        ))
+        .await
+        .expect("the newer migration is recorded");
+    let error = run_migrations(db.connection())
+        .await
+        .expect_err("a database with a newer migration is refused");
+    let message = error.to_string();
+    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+        assert!(message.contains(expected), "{expected}: {message}");
+    }
+}
+
 /// The column `0002_infra_suspect` adds, as the applied schema records it.
 #[tokio::test]
 async fn the_added_infra_suspect_column_is_not_null_with_a_false_default() {

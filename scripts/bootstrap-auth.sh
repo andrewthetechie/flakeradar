@@ -186,8 +186,10 @@ origin="${base_url%%/}"
 # --- A temporary, root-private cookie jar ------------------------------------
 
 jar="$(mktemp)"
-chmod 600 "$jar"
-cleanup() { rm -f "$jar"; }
+response="$(mktemp)"
+cli_error="$(mktemp)"
+chmod 600 "$jar" "$response" "$cli_error"
+cleanup() { rm -f "$jar" "$response" "$cli_error"; }
 trap cleanup EXIT
 
 # --- Server start (binary mode), or wait for an install that is already up ---
@@ -242,6 +244,35 @@ done
 ready || fail "$base_url/api/health/ready never became ready"
 note "the install is ready"
 
+# --- Check the Origin before creating anything --------------------------------
+
+# POST /api/auth/login/totp checks its Origin before it reads the ticket, and a
+# body with neither code nor recovery_code stops with 422 before any guard count
+# or row. A probe with a ticket that cannot exist gets 422 when the Origin
+# matches and 403 when it does not. Neither counts a failed sign-in, writes an
+# Audit entry or needs a captcha.
+origin_code="$(printf '{"ticket":"origin-probe"}' |
+  curl -sS --max-time 15 -X POST "$base_url/api/auth/login/totp" \
+    -H "Origin: $origin" \
+    -H "Content-Type: application/json" \
+    -o "$response" \
+    -w '%{http_code}' \
+    --data @-)" || fail "could not check the Origin at $base_url/api/auth/login/totp"
+origin_detail="$(jq -r '.detail // empty' "$response" 2>/dev/null || true)"
+case "$origin_code:$origin_detail" in
+  "422:Send either code or recovery_code") ;;
+  "403:The Origin does not match this instance")
+    fail "the install refused the Origin '$origin' (HTTP 403: $origin_detail). Set --base-url to match FLAKERADAR_PUBLIC_URL, then run the script again. An https install needs FLAKERADAR_PUBLIC_URL set; without it the server accepts only http://HOST. Nothing was created."
+    ;;
+  429:*)
+    fail "the Origin probe at $base_url/api/auth/login/totp is throttled (HTTP 429: $origin_detail). Wait, then run the script again. Nothing was created."
+    ;;
+  *)
+    fail "the Origin probe at $base_url/api/auth/login/totp answered HTTP $origin_code (detail: '$origin_detail'). Could not confirm the Origin. Check --base-url and the proxy in front of the install. Nothing was created."
+    ;;
+esac
+note "the Origin '$origin' matches this install"
+
 # --- The admin password file -------------------------------------------------
 
 # A password that always satisfies the policy (12+ characters, letter, digit,
@@ -288,40 +319,110 @@ else
   create_admin_password_file "$admin_password_file"
 fi
 
-# --- Create the first admin ---------------------------------------------------
+# --- Create the first admin when needed, then sign in ------------------------
 
-# The CLI reads the password from standard input and never takes it as an
-# argument (docs/access.md).
-if [ -n "$container_cmd" ]; then
-  # shellcheck disable=SC2086,SC2046
-  if ! printf '%s\n' "$admin_password" | $container_cmd admin create "$admin_user" >/dev/null 2>&1; then
-    fail "flakeradar admin create failed — check the admin password policy, whether the user '$admin_user' already exists, and that the container command ends with /flakeradar."
-  fi
-else
-  if ! printf '%s\n' "$admin_password" | FLAKERADAR_DATABASE_URL="$database_url" \
-    "$binary" admin create "$admin_user" >/dev/null 2>&1; then
-    fail "flakeradar admin create failed — check the admin password policy and whether the user '$admin_user' already exists."
-  fi
-fi
-note "admin '$admin_user' created; the password is in '$admin_password_file'"
-
-# --- Sign in ------------------------------------------------------------------
-
+# Signs in with `password`, storing the HTTP status in login_code and the body
+# in login_body. A wrong password answers 401 with no status field.
 login() {
-  printf '{"username":"%s","password":"%s"}' "$admin_user" "$1" |
+  login_code="$(printf '{"username":"%s","password":"%s"}' "$admin_user" "$1" |
     curl -sS --max-time 15 -X POST "$base_url/api/auth/login" \
       -H "Origin: $origin" \
       -H "Content-Type: application/json" \
       -c "$jar" \
-      --data @-
+      -o "$response" \
+      -w '%{http_code}' \
+      --data @-)" || return 1
+  login_body="$(<"$response")"
 }
 
-login_body="$(login "$admin_password")" || fail "POST /api/auth/login failed"
-case "$(printf '%s' "$login_body" | jq -r '.status // empty')" in
-  ok) ;;
-  totp_required) fail "login answered totp_required — a fresh admin cannot have 2FA yet" ;;
-  "") fail "login answered nothing usable: $login_body" ;;
-  *) fail "login answered an unknown status: $login_body" ;;
+login_status() {
+  printf '%s' "$login_body" | jq -r '.status // empty'
+}
+
+login_field() {
+  printf '%s' "$login_body" | jq -r --arg key "$1" '.[$key] // empty' 2>/dev/null || true
+}
+
+# The CLI reads the password from standard input and never takes it as an
+# argument (docs/access.md).
+create_admin() {
+  # The CLI prints its failure and its log lines to standard output, so both
+  # streams go to the same file: the refusal must find "already exists" in it.
+  if [ -n "$container_cmd" ]; then
+    # shellcheck disable=SC2086,SC2046
+    printf '%s\n' "$admin_password" |
+      $container_cmd admin create "$admin_user" >"$cli_error" 2>&1
+  else
+    printf '%s\n' "$admin_password" |
+      FLAKERADAR_DATABASE_URL="$database_url" "$binary" admin create "$admin_user" \
+        >"$cli_error" 2>&1
+  fi
+}
+
+# Creating the admin first avoids a sign-in probe that would count a failed
+# login and ask for a captcha on the next run. A sign-in runs only after the
+# create succeeds, or after it says the User already exists.
+admin_created=false
+if create_admin; then
+  admin_created=true
+  note "admin '$admin_user' created; the password is in '$admin_password_file'"
+elif grep -qF "already exists" "$cli_error"; then
+  note "User '$admin_user' already exists; checking that the password in '$admin_password_file' signs in"
+else
+  if [ -n "$container_cmd" ]; then
+    fail "flakeradar admin create failed — check the admin password policy, whether the user '$admin_user' already exists, and that the container command ends with /flakeradar."
+  else
+    fail "flakeradar admin create failed — check the admin password policy and whether the user '$admin_user' already exists."
+  fi
+fi
+
+if ! login "$admin_password"; then
+  fail "POST /api/auth/login failed"
+fi
+case "$login_code" in
+  200)
+    case "$(login_status)" in
+      ok)
+        if [ "$admin_created" = true ]; then
+          note "admin '$admin_user' created and signed in"
+        else
+          note "the password in '$admin_password_file' signs in as '$admin_user'; no change made"
+        fi
+        ;;
+      totp_required)
+        if [ "$admin_created" = true ]; then
+          fail "login answered totp_required — a fresh admin cannot have 2FA yet"
+        fi
+        fail "User '$admin_user' has a second factor: login answered totp_required. Sign in with an authenticator code, or run 'flakeradar admin reset-password $admin_user --clear-2fa' on the server to clear the second factor, then run the script again. No token was created."
+        ;;
+      "")
+        fail "login answered nothing usable: $login_body"
+        ;;
+      *)
+        fail "login answered an unknown status: $login_body"
+        ;;
+    esac
+    ;;
+  401)
+    login_detail="$(login_field detail)"
+    captcha_required="$(login_field captcha_required)"
+    if [ "$captcha_required" = true ] || [ "$login_detail" = "Solve the captcha and try again" ]; then
+      fail "the sign-in needs a captcha (HTTP 401, captcha_required: $login_detail). Too many failed sign-ins came from this address recently. Wait 15 minutes or sign in from another address, then run the script again. No token was created."
+    fi
+    if [ "$login_detail" = "Invalid username or password" ]; then
+      if [ "$admin_created" = true ]; then
+        fail "the new User '$admin_user' could not sign in (HTTP 401: $login_detail). Check the server log and the password policy, then run the script again."
+      fi
+      fail "User '$admin_user' already exists, but the password in '$admin_password_file' does not sign in (HTTP 401: $login_detail). The password can be wrong, the User can be disabled, or it can be a Federated User, which has no FlakeRadar password. Put the matching password in '$admin_password_file'; enable a disabled User on /admin/users; or run 'flakeradar admin reset-password $admin_user' on the server to set a password (a Federated User becomes a local User). No change was made."
+    fi
+    fail "POST /api/auth/login answered HTTP 401: $login_body"
+    ;;
+  429)
+    fail "the sign-in is throttled (HTTP 429: $login_body). Wait, then run the script again. No token was created."
+    ;;
+  *)
+    fail "POST /api/auth/login failed with HTTP $login_code: $login_body"
+    ;;
 esac
 
 # The CLI does not force a password change. With another server that asks, the
@@ -358,10 +459,12 @@ if [ "$must_change" = "true" ]; then
   note "admin password file '$admin_password_file' now holds the new password"
   # The change ends the other sessions. Sign in again on the new password so
   # the token mint below runs on a session that is certainly valid.
-  login_body="$(login "$admin_new_password")" || fail "re-login failed"
-  case "$(printf '%s' "$login_body" | jq -r '.status // empty')" in
-    ok) ;;
-    *) fail "re-login answered: $login_body" ;;
+  if ! login "$admin_new_password"; then
+    fail "re-login failed"
+  fi
+  case "$login_code:$(login_status)" in
+    200:ok) ;;
+    *) fail "re-login answered HTTP $login_code: $login_body" ;;
   esac
 fi
 

@@ -15,7 +15,13 @@
               processor panics on purpose to prove a dead worker loop makes serve fail"
 )]
 
-use flakeradar::{BoxFuture, server::Server, settings::PublicUrl, settings::Settings};
+use flakeradar::{
+    BoxFuture,
+    cli::{admin_create, admin_reset_password},
+    server::Server,
+    settings::PublicUrl,
+    settings::Settings,
+};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::{DbError, processing::ProcessOutcome, processing::ProcessingSettings};
 use flakeradar_test_support::{
@@ -158,6 +164,53 @@ async fn a_database_flakeradar_did_not_create_stops_the_start_up() {
     let message = format!("{error:#}");
     assert!(message.contains("migrating the database"), "{message}");
     assert!(message.contains("it holds a repos table"), "{message}");
+}
+
+#[tokio::test]
+async fn a_newer_migration_stops_serve_and_admin_commands_with_a_backup_path() {
+    let db = TestDb::new().await.expect("a test database is available");
+    db.connection()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "INSERT INTO seaql_migrations (version, applied_at) VALUES ($1, 0)",
+            ["0015_from_a_newer_flakeradar".into()],
+        ))
+        .await
+        .expect("the newer migration is recorded");
+
+    let settings = settings_for(&db);
+    let error = Server::start(settings.clone())
+        .await
+        .expect_err("serve refuses a database migrated by a newer FlakeRadar");
+    let message = format!("{error:#}");
+    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+        assert!(
+            message.contains(expected),
+            "serve names {expected}: {message}"
+        );
+    }
+
+    let error = admin_create(&settings, "admin", "Long-Pass-1!")
+        .await
+        .expect_err("admin create refuses a newer database");
+    let message = format!("{error:#}");
+    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+        assert!(
+            message.contains(expected),
+            "admin create names {expected}: {message}"
+        );
+    }
+
+    let error = admin_reset_password(&settings, "admin", "Long-Pass-1!", false)
+        .await
+        .expect_err("admin reset-password refuses a newer database");
+    let message = format!("{error:#}");
+    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+        assert!(
+            message.contains(expected),
+            "admin reset-password names {expected}: {message}"
+        );
+    }
 }
 
 #[tokio::test]
