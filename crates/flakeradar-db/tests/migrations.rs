@@ -1054,7 +1054,7 @@ async fn migrations_run_without_the_pool_statement_timeout() {
     clippy::too_many_lines,
     reason = "one test checks that the five migrations keep the 0.5 rows and add their own schema"
 )]
-async fn a_0_5_database_runs_0011_through_0015_in_one_start() {
+async fn a_0_5_database_runs_0011_through_0016_in_one_start() {
     let db = TestDb::empty().await.expect("an empty test database");
     Migrator::up(db.connection(), Some(10))
         .await
@@ -1077,7 +1077,7 @@ async fn a_0_5_database_runs_0011_through_0015_in_one_start() {
 
     run_migrations(db.connection())
         .await
-        .expect("0011 through 0015 apply in one start");
+        .expect("0011 through 0016 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
     assert_eq!(versions.len(), 16, "{versions:?}");
