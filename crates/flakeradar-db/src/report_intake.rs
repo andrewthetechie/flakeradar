@@ -87,6 +87,8 @@ pub struct NewJunitReport {
     pub pipeline: Option<String>,
     /// The Repo's Default branch, when the upload named one.
     pub default_branch: Option<String>,
+    /// The upload trace's `traceparent`, when that trace was sampled.
+    pub trace_context: Option<String>,
 }
 
 impl NewJunitReport {
@@ -118,6 +120,7 @@ impl NewJunitReport {
             ci_run_attempt: Set(self.ci_run_attempt),
             pipeline: Set(self.pipeline),
             default_branch: Set(self.default_branch),
+            trace_context: Set(self.trace_context),
             status: Set(ReportStatus::Pending.as_str().to_owned()),
             created_at: Set(now),
             retry_count: Set(0),
@@ -146,6 +149,8 @@ pub struct NewPipelineReport {
     pub pipeline: Option<String>,
     /// The Repo's Default branch, when the reporter knew it.
     pub default_branch: Option<String>,
+    /// The upload trace's `traceparent`, when that trace was sampled.
+    pub trace_context: Option<String>,
 }
 
 impl NewPipelineReport {
@@ -164,6 +169,7 @@ impl NewPipelineReport {
             ci_run_attempt: Set(Some(self.ci_run_attempt)),
             pipeline: Set(self.pipeline),
             default_branch: Set(self.default_branch),
+            trace_context: Set(self.trace_context),
             status: Set(ReportStatus::Pending.as_str().to_owned()),
             created_at: Set(now),
             retry_count: Set(0),

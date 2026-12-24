@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::Duration;
 
 use flakeradar_core::{
     defaults,
@@ -30,6 +31,7 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, Set, Statement, TransactionSession, TransactionTrait, Value,
 };
 use serde_json::{Value as JsonValue, json};
+use tracing::Instrument as _;
 
 use super::history::DayCounts;
 use super::rescore::{self, rescore};
@@ -78,6 +80,36 @@ pub struct ProcessingSettings {
     pub infra_min_tests: i64,
     /// Where "now" and "today" come from.
     pub clock: SharedClock,
+    /// The span that covers the work of one claimed Report.
+    pub report_span: fn(&reports::Model, Duration) -> ProcessingTrace,
+}
+
+/// The span of one claimed Report and its trace context.
+///
+/// The database layer cannot call OpenTelemetry, so the binary supplies the
+/// traceparent its export layer assigns to the span.
+pub struct ProcessingTrace {
+    /// The span that covers the work of the claimed Report.
+    pub span: tracing::Span,
+    /// The span's `traceparent`, when its trace is sampled.
+    pub traceparent: Option<String>,
+}
+
+impl Default for ProcessingTrace {
+    fn default() -> Self {
+        Self {
+            span: tracing::Span::none(),
+            traceparent: None,
+        }
+    }
+}
+
+impl fmt::Debug for ProcessingTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessingTrace")
+            .field("sampled", &self.traceparent.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ProcessingSettings {
@@ -92,8 +124,14 @@ impl Default for ProcessingSettings {
             infra_fail_share: defaults::INFRA_FAIL_SHARE,
             infra_min_tests: defaults::INFRA_MIN_TESTS,
             clock: std::sync::Arc::new(SystemClock),
+            report_span: no_report_span,
         }
     }
+}
+
+/// The span a test without telemetry gets: none at all.
+fn no_report_span(_report: &reports::Model, _queue_wait: Duration) -> ProcessingTrace {
+    ProcessingTrace::default()
 }
 
 impl fmt::Debug for ProcessingSettings {
@@ -132,6 +170,8 @@ pub struct ProcessOutcome {
     pub tier_changes: Vec<TierChange>,
     /// The retries already spent on this Report after a requeue.
     pub retry_count: i32,
+    /// The processing trace's `traceparent`, when its trace is sampled.
+    pub trace: Option<String>,
 }
 
 /// A processing failure: whether a retry could succeed, and the text to store.
@@ -314,51 +354,81 @@ pub async fn process_next(
         transaction.rollback().await?;
         return Ok(None);
     };
-    let savepoint = transaction.begin().await?;
-    match process_report(&savepoint, report, settings).await {
-        Ok(outcome) => {
-            savepoint.commit().await?;
-            transaction.commit().await?;
-            Ok(Some(outcome))
-        }
-        Err(error) => {
-            savepoint.rollback().await?;
-            let message: String = error.message.chars().take(ERROR_MAX).collect();
-            if error.transient
-                && i64::from(report.retry_count) < i64::from(settings.max_report_retries)
-            {
-                requeue_report(report, Some(&message));
-                let retry_count = report.retry_count;
+    let queue_wait = (settings.clock.now() - report.created_at)
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let trace = (settings.report_span)(report, queue_wait);
+    let processing_span = trace.span.clone();
+    let answer: Result<ProcessOutcome, DbError> = async {
+        let savepoint = transaction.begin().await?;
+        match process_report(&savepoint, report, settings).await {
+            Ok(outcome) => {
+                savepoint.commit().await?;
+                transaction.commit().await?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                let message: String = error.message.chars().take(ERROR_MAX).collect();
+                if error.transient
+                    && i64::from(report.retry_count) < i64::from(settings.max_report_retries)
+                {
+                    requeue_report(report, Some(&message));
+                    let retry_count = report.retry_count;
+                    write_report(report, &transaction).await?;
+                    transaction.commit().await?;
+                    return Ok(ProcessOutcome {
+                        report_id: report.id,
+                        status: ReportStatus::Pending,
+                        run_id: None,
+                        counts: None,
+                        touched_test_ids: Vec::new(),
+                        error: Some(message),
+                        touched_job_ids: Vec::new(),
+                        tier_changes: Vec::new(),
+                        retry_count,
+                        trace: None,
+                    });
+                }
+                let now = settings.clock.now();
+                fail_report(report, now, &message);
                 write_report(report, &transaction).await?;
                 transaction.commit().await?;
-                return Ok(Some(ProcessOutcome {
+                Ok(ProcessOutcome {
                     report_id: report.id,
-                    status: ReportStatus::Pending,
+                    status: ReportStatus::Failed,
                     run_id: None,
                     counts: None,
                     touched_test_ids: Vec::new(),
                     error: Some(message),
                     touched_job_ids: Vec::new(),
                     tier_changes: Vec::new(),
-                    retry_count,
-                }));
+                    retry_count: report.retry_count,
+                    trace: None,
+                })
             }
-            let now = settings.clock.now();
-            fail_report(report, now, &message);
-            write_report(report, &transaction).await?;
-            transaction.commit().await?;
-            Ok(Some(ProcessOutcome {
-                report_id: report.id,
-                status: ReportStatus::Failed,
-                run_id: None,
-                counts: None,
-                touched_test_ids: Vec::new(),
-                error: Some(message),
-                touched_job_ids: Vec::new(),
-                tier_changes: Vec::new(),
-                retry_count: report.retry_count,
-            }))
         }
+    }
+    .instrument(processing_span.clone())
+    .await;
+    let outcome_word = match &answer {
+        Ok(outcome) => outcome_word(outcome),
+        Err(_) => "error",
+    };
+    processing_span.record("report.outcome", outcome_word);
+    let outcome = answer?;
+    Ok(Some(ProcessOutcome {
+        trace: trace.traceparent,
+        ..outcome
+    }))
+}
+
+/// The `report.outcome` word of one processing outcome.
+const fn outcome_word(outcome: &ProcessOutcome) -> &'static str {
+    match outcome.status {
+        ReportStatus::Processed => "processed",
+        ReportStatus::Failed => "failed",
+        ReportStatus::Pending => "requeued",
     }
 }
 
@@ -481,6 +551,7 @@ async fn finish_report(
             tier_changes
         },
         retry_count: report.retry_count,
+        trace: None,
     })
 }
 

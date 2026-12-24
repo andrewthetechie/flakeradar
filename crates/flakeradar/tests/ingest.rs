@@ -1485,6 +1485,7 @@ async fn a_reports_list_counts_only_the_rows_it_holds() {
             ci_run_attempt: None,
             pipeline: None,
             default_branch: None,
+            trace_context: None,
         }
         .into_active_model(FIXTURE_INSTANT.fixed_offset()),
     )

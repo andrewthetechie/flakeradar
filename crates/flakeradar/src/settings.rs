@@ -1071,6 +1071,7 @@ impl Settings {
             infra_min_tests: self.infra_min_tests,
             max_report_retries: self.max_report_retries,
             clock,
+            ..flakeradar_db::processing::ProcessingSettings::default()
         }
     }
 

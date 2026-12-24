@@ -441,6 +441,7 @@ pub(crate) fn processed(tests: &[i32], jobs: &[i32]) -> ProcessOutcome {
         touched_job_ids: jobs.to_vec(),
         tier_changes: Vec::new(),
         retry_count: 0,
+        trace: None,
     }
 }
 

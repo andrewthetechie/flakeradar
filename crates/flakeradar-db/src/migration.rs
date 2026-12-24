@@ -62,6 +62,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0014_tracker_write_keys",
         include_str!("../migrations/0014_tracker_write_keys.sql"),
     ),
+    (
+        "0016_report_trace_context",
+        include_str!("../migrations/0016_report_trace_context.sql"),
+    ),
 ];
 
 /// One [`SqlMigration`] per `(name, SQL)` entry, in the order the list gives.

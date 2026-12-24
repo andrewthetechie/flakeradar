@@ -589,6 +589,7 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         ci_run_attempt: None,
         pipeline: None,
         default_branch: None,
+        trace_context: None,
     };
     assert!(matches!(
         accept_junit_report(
@@ -613,6 +614,7 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         ci_run_attempt: 1,
         pipeline: None,
         default_branch: None,
+        trace_context: None,
     };
     assert!(matches!(
         accept_pipeline_report(

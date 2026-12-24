@@ -132,9 +132,84 @@ async fn a_second_migration_run_migrates_nothing() {
             "0011_oidc",
             "0012_trackers",
             "0013_group_mappings",
-            "0014_tracker_write_keys"
+            "0014_tracker_write_keys",
+            "0016_report_trace_context"
         ]
     );
+}
+
+/// The `trace_context` column `0016` adds: nullable text, so an upload with no
+/// sampled trace stores NULL.
+#[tokio::test]
+async fn the_added_trace_context_column_is_nullable_text() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    assert_eq!(
+        column_shape(db.connection(), "reports", "trace_context").await,
+        ("text".to_owned(), "YES".to_owned()),
+        "reports.trace_context is text and nullable"
+    );
+}
+
+/// A database at 0014 gets 0016 even when 0015 is absent from the list.
+#[tokio::test]
+async fn a_database_at_0014_gets_0016_with_0015_missing() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    Migrator::up(db.connection(), Some(14))
+        .await
+        .expect("migrations through 0014 apply");
+    run_migrations(db.connection())
+        .await
+        .expect("0016 applies with no 0015 in the list");
+    let versions = applied_versions(db.connection()).await;
+    assert!(versions.iter().any(|v| v == "0016_report_trace_context"));
+    assert!(
+        column_exists(db.connection(), "reports", "trace_context").await,
+        "0016 applied"
+    );
+}
+
+/// A migration list with a 0015 in it and the same 0016.
+const WITH_0015: &[(&str, &str)] = &[(
+    "0015_upload_forge",
+    "ALTER TABLE reports ADD COLUMN forge_kind text",
+)];
+
+/// A migrator that places an unrelated 0015 before 0016.
+#[derive(Debug)]
+struct With0015;
+
+#[sea_orm_migration::async_trait::async_trait]
+impl MigratorTrait for With0015 {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        let mut migrations = Vec::new();
+        for migration in Migrator::migrations() {
+            if migration.name() == "0016_report_trace_context" {
+                for &(name, sql) in WITH_0015 {
+                    migrations.push(Box::new(flakeradar_db::SqlMigration { name, sql })
+                        as Box<dyn MigrationTrait>);
+                }
+            }
+            migrations.push(migration);
+        }
+        migrations
+    }
+}
+
+/// A database at 0014 gets 0015 and then 0016 in one start.
+#[tokio::test]
+async fn a_database_at_0014_gets_0015_then_0016() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    With0015::up(db.connection(), Some(14))
+        .await
+        .expect("migrations through 0014 apply");
+    With0015::up(db.connection(), None)
+        .await
+        .expect("0015 and 0016 apply in order");
+    let versions = applied_versions(db.connection()).await;
+    assert!(versions.iter().any(|v| v == "0015_upload_forge"));
+    assert!(versions.iter().any(|v| v == "0016_report_trace_context"));
+    assert!(column_exists(db.connection(), "reports", "forge_kind").await);
+    assert!(column_exists(db.connection(), "reports", "trace_context").await);
 }
 
 /// The column `0002_infra_suspect` adds, as the applied schema records it.
@@ -401,7 +476,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        14,
+        15,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -485,6 +560,14 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
             .name(),
         "0014_tracker_write_keys",
         "the Tracker write keys migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(14)
+            .expect("a set with fifteen entries")
+            .name(),
+        "0016_report_trace_context",
+        "the Report trace context migration is recorded under its own name"
     );
 }
 
@@ -959,7 +1042,7 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
         .expect("0011, 0012 and 0013 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
-    assert_eq!(versions.len(), 14, "{versions:?}");
+    assert_eq!(versions.len(), 15, "{versions:?}");
     assert!(versions.iter().any(|version| version == "0011_oidc"));
     assert!(versions.iter().any(|version| version == "0012_trackers"));
     assert!(
@@ -1090,7 +1173,7 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
         .await
         .expect("every migration except 0012 applies");
     let before = applied_versions(db.connection()).await;
-    assert_eq!(before.len(), 12, "{before:?}");
+    assert_eq!(before.len(), 13, "{before:?}");
     assert!(before.iter().any(|version| version == "0011_oidc"));
     assert!(
         before
@@ -1107,7 +1190,7 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
         .await
         .expect("the runner applies the missing 0012 and 0014 after 0013");
     let after = applied_versions(db.connection()).await;
-    assert_eq!(after.len(), 14, "{after:?}");
+    assert_eq!(after.len(), 15, "{after:?}");
     assert!(after.iter().any(|version| version == "0012_trackers"));
     assert!(
         after

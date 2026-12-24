@@ -26,9 +26,10 @@ use std::time::Duration;
 
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::{
-    DbError, clock::SharedMonotonic, clock::SystemMonotonic, processing::ProcessOutcome,
-    processing::ProcessingSettings, processing::process_next, retention::PruneResult,
-    retention::RetentionSettings, retention::run_prune,
+    DbError, clock::SharedMonotonic, clock::SystemMonotonic, entities::reports,
+    processing::ProcessOutcome, processing::ProcessingSettings, processing::ProcessingTrace,
+    processing::process_next, retention::PruneResult, retention::RetentionSettings,
+    retention::run_prune,
 };
 use sea_orm::DatabaseConnection;
 use tokio::task::JoinHandle;
@@ -62,13 +63,31 @@ pub trait ReportProcessor: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DatabaseProcessor;
 
+/// The processing span of one claimed Report, with its trace context.
+fn report_trace(report: &reports::Model, queue_wait: Duration) -> ProcessingTrace {
+    let span = crate::telemetry::spans::report(
+        report.id,
+        &report.kind,
+        queue_wait,
+        report.trace_context.as_deref(),
+    );
+    let traceparent = crate::telemetry::spans::traceparent_of(&span);
+    ProcessingTrace { span, traceparent }
+}
+
 impl ReportProcessor for DatabaseProcessor {
     fn process_next(
         &self,
         pool: DatabaseConnection,
         settings: ProcessingSettings,
     ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>> {
-        Box::pin(async move { process_next(&pool, &settings).await })
+        Box::pin(async move {
+            let settings = ProcessingSettings {
+                report_span: report_trace,
+                ..settings
+            };
+            process_next(&pool, &settings).await
+        })
     }
 }
 

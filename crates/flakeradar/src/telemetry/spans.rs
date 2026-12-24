@@ -268,12 +268,27 @@ pub fn current_link() -> Option<TraceLink> {
 /// The current span as a `traceparent` value, when its trace is sampled.
 #[must_use]
 pub fn current_traceparent() -> Option<String> {
-    let context = sampled(&Span::current().context())?;
+    traceparent_of(&Span::current())
+}
+
+/// `span` as a `traceparent` value, when its trace is sampled.
+///
+/// The span need not be entered: the export layer attaches the trace context
+/// when it creates the span.
+#[must_use]
+pub fn traceparent_of(span: &Span) -> Option<String> {
+    let context = sampled(&span.context())?;
     Some(format!(
         "00-{}-{}-01",
         context.trace_id(),
         context.span_id()
     ))
+}
+
+/// The link `traceparent` names, when it is a valid `traceparent` value.
+#[must_use]
+pub fn link(traceparent: &str) -> Option<TraceLink> {
+    link_of(traceparent)
 }
 
 /// The span context of `context`, when it is valid and sampled.

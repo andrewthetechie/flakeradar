@@ -31,6 +31,8 @@ pub struct Model {
     pub retry_count: i32,
     pub body_sha256: Option<String>,
     pub line_base: Option<i32>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub trace_context: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

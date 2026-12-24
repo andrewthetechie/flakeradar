@@ -354,6 +354,7 @@ mod tests {
             touched_job_ids: Vec::new(),
             tier_changes: Vec::new(),
             retry_count: 0,
+            trace: None,
         }
     }
 
