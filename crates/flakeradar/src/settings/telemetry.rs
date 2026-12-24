@@ -516,9 +516,11 @@ mod tests {
         )];
         let mut settings = super::read(&values.into_iter().collect()).expect("valid settings");
         settings.dashboard = true;
-        if let Some(export) = settings.export.as_mut() {
-            export.traces = Some(endpoint);
-        }
+        settings
+            .export
+            .as_mut()
+            .expect("the endpoint configures an export")
+            .traces = Some(endpoint);
         dashboard_needs_traces(&mut settings);
         assert!(settings.dashboard);
         assert!(settings.warnings.is_empty(), "{:?}", settings.warnings);
