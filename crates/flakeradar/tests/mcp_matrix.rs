@@ -14,15 +14,19 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use chrono::{DateTime, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::{AccessLevel, Caller};
+use flakeradar_core::federated::{Groups, VerifiedIdentity};
 use flakeradar_db::auth::{self as db_auth, NewToken};
+use flakeradar_db::federated::{self, SignInFacts, SignInOutcome};
 use flakeradar_test_support::{
-    FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_job_execution, make_pipeline,
-    make_project, make_test_case, mcp_meta, mcp_post, mcp_sign_in, settings,
+    FixedClock, MCP_CHALLENGE, MCP_PUBLIC_URL, MCP_REDIRECT_URI, MCP_VERIFIER, Reply, TestDb,
+    make_job, make_job_execution, make_pipeline, make_project, make_test_case, mcp_meta, mcp_post,
+    mcp_sign_in, post, request_with_headers, settings,
 };
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::{Value, json};
 
 fn instant() -> DateTime<FixedOffset> {
@@ -57,6 +61,7 @@ enum Who {
     ReadGrant,
     WriteGrant,
     AdminGrant,
+    FederatedGrant,
 }
 
 impl Who {
@@ -71,12 +76,13 @@ impl Who {
             Self::ReadGrant => "read grant",
             Self::WriteGrant => "write grant",
             Self::AdminGrant => "admin grant",
+            Self::FederatedGrant => "federated grant",
         }
     }
 }
 
 struct Fixture {
-    _db: TestDb,
+    db: TestDb,
     app: Router,
     test_one: i64,
     test_two: i64,
@@ -89,6 +95,7 @@ struct Fixture {
     read_grant: String,
     write_grant: String,
     admin_grant: String,
+    federated_grant: String,
 }
 
 async fn seed_secret(
@@ -180,8 +187,9 @@ async fn fixture() -> Fixture {
     let read = mcp_sign_in(&app, &db, "reader", AccessLevel::Read, &["acme/one"]).await;
     let write = mcp_sign_in(&app, &db, "writer", AccessLevel::Write, &["acme/one"]).await;
     let admin = mcp_sign_in(&app, &db, "root", AccessLevel::Admin, &[]).await;
+    let federated_grant = federated_mcp_grant(&db, &app).await;
     Fixture {
-        _db: db,
+        db,
         app,
         test_one: i64::from(test_one.id),
         test_two: i64::from(test_two.id),
@@ -194,7 +202,99 @@ async fn fixture() -> Fixture {
         read_grant: read.access_token,
         write_grant: write.access_token,
         admin_grant: admin.access_token,
+        federated_grant,
     }
+}
+
+/// Creates a federated User under a Group mapping rule and signs an MCP client in for it.
+async fn federated_mcp_grant(db: &TestDb, app: &Router) -> String {
+    db.connection()
+        .execute_unprepared(
+            "WITH inserted AS (\
+               INSERT INTO group_mappings \
+                 (group_name, access_level, all_repos, created_at, updated_at) \
+               VALUES ('team', 'write', false, now(), now()) RETURNING id\
+             ) \
+             INSERT INTO group_mapping_repos (mapping_id, repo_name) \
+             SELECT id, 'acme/one' FROM inserted",
+        )
+        .await
+        .expect("the Group mapping rule inserts");
+    let identity = VerifiedIdentity {
+        issuer: "https://issuer.example".to_owned(),
+        subject: "fed-mcp".to_owned(),
+        username: Some("fed-mcp".to_owned()),
+        groups: Groups::Known(vec!["team".to_owned()]),
+    };
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity,
+        None,
+        SignInFacts {
+            ip: Some("127.0.0.1"),
+            user_agent: Some("mcp-matrix"),
+            previous_secret: None,
+        },
+        instant(),
+    )
+    .await
+    .expect("the federated login runs");
+    let secret = match outcome {
+        SignInOutcome::SignedIn { secret, .. } => secret,
+        other => panic!("the federated login must succeed, got {other:?}"),
+    };
+    let cookie = format!("flakeradar_session={secret}");
+    mcp_grant_for_cookie(app, &cookie).await
+}
+
+/// Approves an MCP client for the User behind `cookie` and answers its access token.
+async fn mcp_grant_for_cookie(app: &Router, cookie: &str) -> String {
+    let json_headers = [("content-type", "application/json")];
+    let registration =
+        json!({"client_name": "Federated matrix client", "redirect_uris": [MCP_REDIRECT_URI]})
+            .to_string();
+    let reply = post(app, "/oauth/register", &json_headers, registration).await;
+    let client_id = text_of(&reply, "client_id");
+    let query = format!(
+        "/api/oauth/authorize?response_type=code&client_id={client_id}\
+         &redirect_uri={MCP_REDIRECT_URI}&code_challenge={MCP_CHALLENGE}\
+         &code_challenge_method=S256&state=s"
+    );
+    let reply = request_with_headers(app, Method::GET, &query, &[("cookie", cookie)]).await;
+    let request_id = text_of(&reply, "request_id");
+    let decision = json!({
+        "request_id": request_id,
+        "decision": "approve",
+        "read_only": false,
+    })
+    .to_string();
+    let headers = [
+        ("content-type", "application/json"),
+        ("cookie", cookie),
+        ("origin", MCP_PUBLIC_URL),
+    ];
+    let reply = post(app, "/api/oauth/authorize", &headers, decision).await;
+    let redirect = text_of(&reply, "redirect_to");
+    let code = redirect
+        .split_once("?code=")
+        .and_then(|(_, rest)| rest.split('&').next())
+        .expect("the redirect carries a code");
+    let exchange = format!(
+        "grant_type=authorization_code&code={code}&client_id={client_id}\
+         &redirect_uri={MCP_REDIRECT_URI}&code_verifier={MCP_VERIFIER}"
+    );
+    let form_headers = [("content-type", "application/x-www-form-urlencoded")];
+    let reply = post(app, "/oauth/token", &form_headers, exchange).await;
+    text_of(&reply, "access_token")
+}
+
+fn text_of(reply: &Reply, name: &str) -> String {
+    reply
+        .json()
+        .get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("no {name} in {}: {}", reply.status, reply.text()))
+        .to_owned()
 }
 
 impl Fixture {
@@ -212,6 +312,9 @@ impl Fixture {
             Who::ReadGrant => vec![("authorization", format!("Bearer {}", self.read_grant))],
             Who::WriteGrant => vec![("authorization", format!("Bearer {}", self.write_grant))],
             Who::AdminGrant => vec![("authorization", format!("Bearer {}", self.admin_grant))],
+            Who::FederatedGrant => {
+                vec![("authorization", format!("Bearer {}", self.federated_grant))]
+            }
         }
     }
 
@@ -269,6 +372,91 @@ fn tool_error_text(reply: &Reply) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Asserts that every MCP read tool hides `acme/two` from this `acme/one` grant.
+async fn assert_scoped_grant_hides_the_other_repo(fixture: &Fixture, token: Who) {
+    let reply = fixture.call_tool("list_repos", json!({}), token).await;
+    let text = result_text(&reply);
+    assert!(text.contains("acme/one"), "{text}");
+    assert!(!text.contains("acme/two"), "{text}");
+
+    let reply = fixture
+        .call_tool("list_projects", json!({"repo": "acme/two"}), token)
+        .await;
+    let missing = tool_error_text(&reply).expect("unknown repo is a tool error");
+    assert!(missing.contains("Unknown repo"), "{missing}");
+    let reply = fixture
+        .call_tool("list_projects", json!({"repo": "acme/one"}), token)
+        .await;
+    assert!(
+        tool_error_text(&reply).is_none(),
+        "a Repo in the Scope lists its Projects: {}",
+        reply.text()
+    );
+
+    for (tool, arguments, banned) in [
+        ("top_flaky_tests", json!({"repo": "acme/two"}), "two_test"),
+        (
+            "search_tests",
+            json!({"repo": "acme/two", "query": "two"}),
+            "two_test",
+        ),
+        ("top_flaky_jobs", json!({"repo": "acme/two"}), "two_job"),
+        (
+            "search_jobs",
+            json!({"repo": "acme/two", "query": "two"}),
+            "two_job",
+        ),
+    ] {
+        let reply = fixture.call_tool(tool, arguments, token).await;
+        let text = result_text(&reply);
+        assert!(!text.contains(banned), "{tool} leaked {banned}: {text}");
+        assert!(
+            tool_error_text(&reply).is_none() || tool == "top_flaky_tests",
+            "{tool} hides the other Repo: {text}"
+        );
+    }
+
+    let reply = fixture
+        .call_tool("get_test", json!({"test_id": fixture.test_two}), token)
+        .await;
+    let text = tool_error_text(&reply).expect("outside test is not found");
+    assert!(
+        text.contains(&format!("No test with id {}", fixture.test_two)),
+        "{text}"
+    );
+    assert!(!text.contains("two_test"), "{text}");
+
+    let reply = fixture
+        .call_tool(
+            "get_test",
+            json!({"repo": "acme/two", "name": "two_test"}),
+            token,
+        )
+        .await;
+    let text = tool_error_text(&reply).expect("named test outside is not found");
+    assert!(text.contains("No test named"), "{text}");
+
+    let reply = fixture
+        .call_tool("get_job", json!({"job_id": fixture.job_two}), token)
+        .await;
+    let text = tool_error_text(&reply).expect("outside job is not found");
+    assert!(
+        text.contains(&format!("No job with id {}", fixture.job_two)),
+        "{text}"
+    );
+    assert!(!text.contains("two_job"), "{text}");
+
+    let reply = fixture
+        .call_tool(
+            "ci_run_failures",
+            json!({"repo": "acme/two", "ci_run_id": "run-two"}),
+            token,
+        )
+        .await;
+    let text = tool_error_text(&reply).expect("outside CI run is not found");
+    assert_eq!(text, "Repo not found", "the other Repo stays hidden");
+}
+
 #[tokio::test]
 async fn every_mcp_tool_has_a_rule_and_answers_every_caller_kind() {
     let fixture = fixture().await;
@@ -279,7 +467,12 @@ async fn every_mcp_tool_has_a_rule_and_answers_every_caller_kind() {
     assert_eq!(tools.len(), 12, "{tools:?}");
     for tool in &tools {
         let rule = tool_rule(tool);
-        for who in [Who::ReadGrant, Who::WriteGrant, Who::AdminGrant] {
+        for who in [
+            Who::ReadGrant,
+            Who::WriteGrant,
+            Who::AdminGrant,
+            Who::FederatedGrant,
+        ] {
             let reply = fixture.call_tool(tool, fixture.arguments(tool), who).await;
             assert_eq!(
                 reply.status,
@@ -332,82 +525,7 @@ fn result_text(reply: &Reply) -> String {
 #[tokio::test]
 async fn every_mcp_read_tool_hides_the_other_repo_from_a_scoped_grant() {
     let fixture = fixture().await;
-    let token = Who::ReadGrant;
-
-    let reply = fixture.call_tool("list_repos", json!({}), token).await;
-    let text = result_text(&reply);
-    assert!(text.contains("acme/one"), "{text}");
-    assert!(!text.contains("acme/two"), "{text}");
-
-    let reply = fixture
-        .call_tool("list_projects", json!({"repo": "acme/two"}), token)
-        .await;
-    let missing = tool_error_text(&reply).expect("unknown repo is a tool error");
-    assert!(missing.contains("Unknown repo"), "{missing}");
-    let reply = fixture
-        .call_tool("list_projects", json!({"repo": "acme/one"}), token)
-        .await;
-    assert!(tool_error_text(&reply).is_none());
-
-    for (tool, arguments, banned) in [
-        ("top_flaky_tests", json!({"repo": "acme/two"}), "two_test"),
-        (
-            "search_tests",
-            json!({"repo": "acme/two", "query": "two"}),
-            "two_test",
-        ),
-        ("top_flaky_jobs", json!({"repo": "acme/two"}), "two_job"),
-        (
-            "search_jobs",
-            json!({"repo": "acme/two", "query": "two"}),
-            "two_job",
-        ),
-    ] {
-        let reply = fixture.call_tool(tool, arguments, token).await;
-        let text = result_text(&reply);
-        assert!(!text.contains(banned), "{tool} leaked {banned}: {text}");
-        assert!(tool_error_text(&reply).is_none() || tool == "top_flaky_tests");
-    }
-
-    let reply = fixture
-        .call_tool("get_test", json!({"test_id": fixture.test_two}), token)
-        .await;
-    let text = tool_error_text(&reply).expect("outside test is not found");
-    assert!(
-        text.contains(&format!("No test with id {}", fixture.test_two)),
-        "{text}"
-    );
-    assert!(!text.contains("two_test"), "{text}");
-
-    let reply = fixture
-        .call_tool(
-            "get_test",
-            json!({"repo": "acme/two", "name": "two_test"}),
-            token,
-        )
-        .await;
-    let text = tool_error_text(&reply).expect("named test outside is not found");
-    assert!(text.contains("No test named"), "{text}");
-
-    let reply = fixture
-        .call_tool("get_job", json!({"job_id": fixture.job_two}), token)
-        .await;
-    let text = tool_error_text(&reply).expect("outside job is not found");
-    assert!(
-        text.contains(&format!("No job with id {}", fixture.job_two)),
-        "{text}"
-    );
-    assert!(!text.contains("two_job"), "{text}");
-
-    let reply = fixture
-        .call_tool(
-            "ci_run_failures",
-            json!({"repo": "acme/two", "ci_run_id": "run-two"}),
-            token,
-        )
-        .await;
-    let text = tool_error_text(&reply).expect("outside CI run is not found");
-    assert_eq!(text, "Repo not found");
+    assert_scoped_grant_hides_the_other_repo(&fixture, Who::ReadGrant).await;
 
     // An admin's all-repos grant still sees both Repos.
     let reply = fixture
@@ -418,4 +536,30 @@ async fn every_mcp_read_tool_hides_the_other_repo_from_a_scoped_grant() {
         text.contains("acme/one") && text.contains("acme/two"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_group_mapping_rule_scopes_a_federated_grant_and_hides_the_other_repo() {
+    let fixture = fixture().await;
+    let row = fixture
+        .db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT u.all_repos, \
+                    COALESCE((SELECT jsonb_agg(r.repo_name ORDER BY r.repo_name) \
+                                FROM user_repos r WHERE r.user_id = u.id), '[]'::jsonb) AS repos \
+               FROM users u WHERE u.username_key = 'fed-mcp'"
+                .to_owned(),
+        ))
+        .await
+        .expect("the federated User reads")
+        .expect("the federated User exists");
+    assert!(
+        !row.try_get::<bool>("", "all_repos").expect("all_repos"),
+        "the Group mapping rule narrows the Scope"
+    );
+    let repos: Value = row.try_get("", "repos").expect("repos");
+    assert_eq!(repos, json!(["acme/one"]));
+    assert_scoped_grant_hides_the_other_repo(&fixture, Who::FederatedGrant).await;
 }

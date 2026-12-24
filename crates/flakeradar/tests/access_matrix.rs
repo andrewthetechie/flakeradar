@@ -741,6 +741,9 @@ async fn a_federated_admin_writes_only_from_this_origin() {
     for (method, path) in [
         ("POST", "/api/admin/trackers"),
         ("PUT", "/api/admin/trackers/{id}/credential"),
+        ("POST", "/api/admin/trackers/{id}/test"),
+        ("POST", "/api/admin/trackers/{id}/disable"),
+        ("POST", "/api/admin/trackers/{id}/enable"),
         ("PUT", "/api/admin/repos/assignment"),
         ("POST", "/api/admin/group-mappings/preview"),
         ("PUT", "/api/admin/group-mappings"),
