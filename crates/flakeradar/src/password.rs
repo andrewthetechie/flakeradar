@@ -71,9 +71,13 @@ impl Passwords {
         let dummy = Arc::clone(&self.dummy);
         Ok(self
             .blocking(move || {
-                check(&dummy, &password, stored.as_deref(), || {
-                    hash_password(&random_secret())
-                })
+                check(
+                    &dummy,
+                    &password,
+                    stored.as_deref(),
+                    || hash_password(&random_secret()),
+                    verify_password,
+                )
             })
             .await??)
     }
@@ -99,6 +103,7 @@ fn check(
     password: &str,
     stored: Option<&str>,
     make: impl FnOnce() -> Result<String, AuthError>,
+    verify: impl FnOnce(&str, &str) -> Result<bool, AuthError>,
 ) -> Result<bool, AuthError> {
     let dummy = if let Some(made) = dummy.get() {
         made
@@ -106,7 +111,7 @@ fn check(
         let fresh = make()?;
         dummy.get_or_init(|| fresh)
     };
-    match verify_password(password, stored.unwrap_or(dummy)) {
+    match verify(password, stored.unwrap_or(dummy)) {
         Ok(matches) => Ok(matches && stored.is_some()),
         // An unusable stored hash opens nothing.
         Err(AuthError::Invalid(_)) => Ok(false),
@@ -133,18 +138,23 @@ mod tests {
         let stored = hash_password(PASSWORD).expect("hashed");
         let dummy = OnceLock::new();
         for known in [Some(stored.as_str()), None] {
-            let answer = check(&dummy, PASSWORD, known, refused);
+            let answer = check(&dummy, PASSWORD, known, refused, verify_password);
             assert!(matches!(answer, Err(AuthError::Hashing(_))), "{known:?}");
             assert_eq!(dummy.get(), None);
         }
         let make = || hash_password("the dummy");
-        assert!(!check(&dummy, "the dummy", None, make).expect("made on the retry"));
+        assert!(
+            !check(&dummy, "the dummy", None, make, verify_password).expect("made on the retry")
+        );
         assert!(
             dummy
                 .get()
                 .is_some_and(|made| made.starts_with("$argon2id$"))
         );
-        assert!(check(&dummy, PASSWORD, Some(&stored), refused).expect("not made again"));
+        assert!(
+            check(&dummy, PASSWORD, Some(&stored), refused, verify_password)
+                .expect("not made again")
+        );
     }
 
     #[test]
@@ -156,21 +166,23 @@ mod tests {
             Err(AuthError::Invalid(_))
         ));
         let dummy = OnceLock::from(stored);
-        let answer = check(&dummy, PASSWORD, Some(&other_version), refused);
+        let answer = check(
+            &dummy,
+            PASSWORD,
+            Some(&other_version),
+            refused,
+            verify_password,
+        );
         assert!(!answer.expect("a verdict"));
     }
 
-    // Linux refuses the allocation outright unless it always overcommits.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_check_that_runs_out_of_memory_is_no_verdict() {
-        let mode = std::fs::read_to_string("/proc/sys/vm/overcommit_memory").expect("the mode");
-        assert_ne!(mode.trim(), "1", "needs vm.overcommit_memory 0 or 2");
         let stored = hash_password(PASSWORD).expect("hashed");
-        // The same hash, asking for 4 TiB.
-        let huge = stored.replace("m=19456", "m=4294967295");
         let dummy = OnceLock::from(stored);
-        let answer = check(&dummy, PASSWORD, Some(&huge), refused);
+        let answer = check(&dummy, PASSWORD, Some("a stored hash"), refused, |_, _| {
+            Err(AuthError::Hashing("out of memory".to_owned()))
+        });
         assert!(matches!(answer, Err(AuthError::Hashing(_))), "{answer:?}");
     }
 
