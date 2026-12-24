@@ -175,8 +175,8 @@ fn unchanged(issue: &IssueRef) -> IssueOutcome {
     })
 }
 
-/// An absolute URL on `web_base`'s origin and under its path.
-fn web_url_under_base(raw: &str, web_base: &str) -> Option<String> {
+/// An absolute URL on `web_base`'s origin and under its path, naming `number` in `destination`.
+fn web_url_under_base(raw: &str, destination: &str, number: i32, web_base: &str) -> Option<String> {
     let url = job_url(raw);
     if url.is_empty() {
         return None;
@@ -188,10 +188,13 @@ fn web_url_under_base(raw: &str, web_base: &str) -> Option<String> {
     }
     let base_path = base.path().trim_end_matches('/');
     if base_path.is_empty() {
-        return Some(url);
+        return (parse_url(&url, destination, web_base).ok() == Some(number)).then_some(url);
     }
     let path = parsed.path();
-    (path == base_path || path.starts_with(&format!("{base_path}/"))).then_some(url)
+    if !(path == base_path || path.starts_with(&format!("{base_path}/"))) {
+        return None;
+    }
+    (parse_url(&url, destination, web_base).ok() == Some(number)).then_some(url)
 }
 
 /// The `owner/repo` one Forgejo URL names, when its path has that shape.
@@ -260,12 +263,16 @@ fn found_issue(
         |number| issue_display_key(TrackerKind::Forgejo, &number.to_string()),
     );
     let issue_id = number.map_or_else(|| issue.issue_id.clone(), |number| number.to_string());
-    let html_url = answer
-        .json_object()
-        .and_then(|object| object.get("html_url"))
-        .and_then(serde_json::Value::as_str)
-        .map(|raw| answer.scrubbed(raw))
-        .and_then(|raw| web_url_under_base(&raw, web_base));
+    let html_url = number
+        .or_else(|| issue.issue_id.parse::<i32>().ok())
+        .and_then(|number| {
+            let raw = answer
+                .json_object()
+                .and_then(|object| object.get("html_url"))
+                .and_then(serde_json::Value::as_str)
+                .map(|raw| answer.scrubbed(raw))?;
+            web_url_under_base(&raw, destination, number, web_base)
+        });
     let url = html_url.unwrap_or_else(|| issue.url.clone());
     let closed = answer.issue_state().as_deref() == Some("closed");
     let declined = answer.has_label(None, declined_label);
@@ -602,7 +609,7 @@ impl Tracker for ForgejoTracker {
                 .and_then(|object| object.get("html_url"))
                 .and_then(serde_json::Value::as_str)
                 .map(|raw| answer.scrubbed(raw))
-                .and_then(|raw| web_url_under_base(&raw, &self.web_base))
+                .and_then(|raw| web_url_under_base(&raw, req.destination, number, &self.web_base))
                 .unwrap_or_else(|| {
                     tracker_issue_url(
                         TrackerKind::Forgejo,
