@@ -352,6 +352,37 @@ async fn an_outcome_with_no_touched_ids_files_nothing() {
 }
 
 #[tokio::test]
+async fn a_disabled_tracker_files_nothing_and_the_outcome_finishes() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared("UPDATE trackers SET enabled = false")
+        .await
+        .expect("the Tracker is disabled");
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[test])).expect("the queue takes the outcome");
+    until_finished(worker.queue(), 1).await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("a record")
+            .is_empty(),
+        "a disabled Tracker receives no filing request"
+    );
+    assert_eq!(link_of(&db, EntityKind::Test, test).await.number, None);
+}
+
+#[tokio::test]
 async fn the_task_names_itself_and_its_debug_line_shows_the_shared_state() {
     let db = TestDb::new().await.expect("a test database");
     let worker = legacy_worker(

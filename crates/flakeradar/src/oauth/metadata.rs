@@ -147,11 +147,7 @@ impl Transport for HttpTransport {
         Box::pin(
             async move {
                 let failed = |error: reqwest::Error| {
-                    tracing::debug!(
-                        name: "oauth.metadata.transport_failed",
-                        error = %error.without_url(),
-                        "fetching a client metadata document failed",
-                    );
+                    tracing::debug!(name: "oauth.metadata.transport_failed", error = %error.without_url(), "fetching a client metadata document failed");
                     MetadataError::Unreachable
                 };
                 let host = url.host_str().ok_or(MetadataError::Url)?;

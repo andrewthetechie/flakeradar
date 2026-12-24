@@ -938,6 +938,24 @@ async fn raw_token_requests_refuse_malformed_forms_and_wrong_verifiers() {
     assert_eq!(provider.other_requests(), 1);
 }
 
+#[tokio::test]
+async fn the_mock_provider_notes_a_traceparent_header_when_one_arrives() {
+    let provider = MockProvider::start().await;
+    assert!(!provider.saw_traceparent());
+    let reply = reqwest::Client::new()
+        .get(format!("{}/missing", provider.base()))
+        .header(
+            "traceparent",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        )
+        .send()
+        .await
+        .expect("the mock provider answers");
+    assert_eq!(reply.status(), reqwest::StatusCode::NOT_FOUND);
+    assert!(provider.saw_traceparent());
+    assert_eq!(provider.other_requests(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_metadata_answer_times_out() {
     let provider = MockProvider::start().await;

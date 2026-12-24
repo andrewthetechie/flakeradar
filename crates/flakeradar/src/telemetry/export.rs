@@ -650,13 +650,14 @@ mod tests {
 
     /// What one line at each of two levels writes through `telemetry`.
     fn stdout_of(telemetry: &Telemetry) -> String {
-        let sink = Sink::default();
+        let mut sink = Sink::default();
         let writer = sink.clone();
         let dispatch = telemetry.dispatch(EnvFilter::new("info"), move || writer.clone());
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::info!(name: "test.shown", "shown line");
             tracing::debug!(name: "test.hidden", "hidden line");
         });
+        std::io::Write::flush(&mut sink).expect("the test sink flushes");
         let bytes = sink.0.lock().expect("the sink").clone();
         String::from_utf8(bytes).expect("UTF-8")
     }
@@ -779,6 +780,21 @@ mod tests {
         assert!(names.contains(&"x-own"), "{names:?}");
         assert!(names.contains(&"content-type"), "{names:?}");
         assert!(!names.contains(&"x-from-the-environment"), "{names:?}");
+    }
+
+    #[test]
+    fn a_panicked_processor_thread_becomes_an_internal_failure() {
+        let panicked = std::thread::spawn(|| -> opentelemetry_sdk::error::OTelSdkResult {
+            panic!("the test span processor panicked");
+        })
+        .join();
+        let error = super::joined(panicked).expect_err("the panic is an SDK failure");
+        match error {
+            opentelemetry_sdk::error::OTelSdkError::InternalFailure(reason) => {
+                assert_eq!(reason, "a span processor panicked");
+            }
+            other => panic!("unexpected SDK error: {other:?}"),
+        }
     }
 
     #[tokio::test]

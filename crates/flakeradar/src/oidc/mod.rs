@@ -714,11 +714,7 @@ impl OidcClient {
                 });
                 drop(cache);
                 if let Some(provider) = fallback {
-                    tracing::warn!(
-                        name: "oidc.provider.refresh_failed",
-                        error = %error,
-                        "could not refresh the identity provider metadata and keys; using the cached copy",
-                    );
+                    tracing::warn!(name: "oidc.provider.refresh_failed", error = %error, "could not refresh the identity provider metadata and keys; using the cached copy");
                     return Ok(provider);
                 }
                 Err(error)
@@ -1232,6 +1228,50 @@ mod tests {
             .expect_err("a body without its final chunk is refused");
         assert!(matches!(error, HttpError::Failed), "{error:?}");
         server.await.expect("the server task finishes");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_provider_response_is_a_transport_failure() {
+        use super::{OidcClient, ProviderError};
+        use crate::settings::{OidcSettings, PublicUrl, Secret};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("the address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nab")
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        let settings = OidcSettings {
+            issuer: format!("http://{address}"),
+            client_id: "client".to_owned(),
+            client_secret: Secret::new("secret"),
+            button_label: "Sign in".to_owned(),
+            scopes: Vec::new(),
+            username_claim: "preferred_username".to_owned(),
+            groups_claim: "groups".to_owned(),
+            login_max_age_hours: 24,
+        };
+        let client = OidcClient::new(settings, &PublicUrl::parse("http://localhost:8000"))
+            .expect("the client builds");
+        let error = client
+            .get(
+                OidcCall::UserInfo,
+                &format!("http://{address}/userinfo"),
+                None,
+                1024,
+            )
+            .await
+            .expect_err("a body that ends early is refused");
+        assert!(matches!(error, ProviderError::Unreachable), "{error:?}");
+        server.await.expect("the server ends");
     }
 
     #[tokio::test]
