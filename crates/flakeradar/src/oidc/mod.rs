@@ -235,31 +235,33 @@ impl HttpTransport {
         let method = reqwest_request.method().clone();
         let url = reqwest_request.url().clone();
         let span = spans::outbound(&method, Peer::Oidc(OidcCall::Token), Some(&url), None);
+        let guard = spans::OutboundGuard::new(&span);
         async {
             let response = match self.client.execute(reqwest_request).await {
                 Ok(response) => response,
                 Err(error) => {
-                    spans::finish_outbound(&span, None);
+                    guard.finish(None);
                     return Err(HttpError::from_reqwest(&error));
                 }
             };
             let status = response.status();
-            spans::finish_outbound(&span, Some(status.as_u16()));
             let version = response.version();
             let headers = response.headers().clone();
             if response
                 .content_length()
                 .is_some_and(|length| length > self.limit as u64)
             {
+                guard.fail(Some(status.as_u16()), "too_large");
                 return Err(HttpError::TooLarge);
             }
             let mut body = Vec::new();
             let mut response = response;
             while let Some(chunk) = response.chunk().await.map_err(|error| {
-                spans::finish_outbound(&span, None);
+                guard.fail(Some(status.as_u16()), "transport");
                 HttpError::from_reqwest(&error)
             })? {
                 if body.len().saturating_add(chunk.len()) > self.limit {
+                    guard.fail(Some(status.as_u16()), "too_large");
                     return Err(HttpError::TooLarge);
                 }
                 body.extend_from_slice(&chunk);
@@ -270,9 +272,17 @@ impl HttpTransport {
             for (name, value) in &headers {
                 builder = builder.header(name, value);
             }
-            builder.body(body).map_err(|_error| HttpError::Response)
+            let answer = match builder.body(body) {
+                Ok(answer) => answer,
+                Err(_) => {
+                    guard.fail(Some(status.as_u16()), "transport");
+                    return Err(HttpError::Response);
+                }
+            };
+            guard.finish(Some(status.as_u16()));
+            Ok(answer)
         }
-        .instrument(span.clone())
+        .instrument(span)
         .await
     }
 }
@@ -844,6 +854,7 @@ impl OidcClient {
             parsed.as_ref(),
             None,
         );
+        let guard = spans::OutboundGuard::new(&span);
         async {
             let mut builder = self.client.get(url);
             if let Some(token) = bearer {
@@ -852,32 +863,34 @@ impl OidcClient {
             let response = match builder.send().await {
                 Ok(response) => response,
                 Err(error) => {
-                    spans::finish_outbound(&span, None);
+                    guard.finish(None);
                     return Err(http_error(&error));
                 }
             };
             let status = response.status();
-            spans::finish_outbound(&span, Some(status.as_u16()));
             if response
                 .content_length()
                 .is_some_and(|length| length > limit as u64)
             {
+                guard.fail(Some(status.as_u16()), "too_large");
                 return Err(ProviderError::ResponseTooLarge);
             }
             let mut body = Vec::new();
             let mut response = response;
             while let Some(chunk) = response.chunk().await.map_err(|error| {
-                spans::finish_outbound(&span, None);
+                guard.fail(Some(status.as_u16()), "transport");
                 http_error(&error)
             })? {
                 if body.len().saturating_add(chunk.len()) > limit {
+                    guard.fail(Some(status.as_u16()), "too_large");
                     return Err(ProviderError::ResponseTooLarge);
                 }
                 body.extend_from_slice(&chunk);
             }
+            guard.finish(Some(status.as_u16()));
             Ok(BoundedResponse { status, body })
         }
-        .instrument(span.clone())
+        .instrument(span)
         .await
     }
 }

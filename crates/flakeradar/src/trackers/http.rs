@@ -299,13 +299,20 @@ impl Http {
                 let template = template(peer, current.path());
                 spans::outbound(&method, peer, Some(&current), template)
             });
+            let guard = spans::OutboundGuard::new(&span);
             let outcome = async {
                 let operation = self.client.request(method.clone(), current.clone());
-                let request = build_request(operation, token, extra_headers, body)?;
+                let request = match build_request(operation, token, extra_headers, body) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        guard.finish(None);
+                        return Err(error);
+                    }
+                };
                 let response = match request.send().await {
                     Ok(response) => response,
                     Err(error) => {
-                        spans::finish_outbound(&span, None);
+                        guard.finish(None);
                         return Err(HttpError::Transport(transport_text(
                             error,
                             token.unwrap_or(""),
@@ -318,19 +325,38 @@ impl Http {
                     .get(reqwest::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
-                let bytes = read_limited_body(response, token.unwrap_or(""), &span).await?;
-                spans::finish_outbound(&span, Some(status));
+                let bytes = match read_limited_body(response, token.unwrap_or("")).await {
+                    Ok(bytes) => bytes,
+                    Err(BodyFailure::TooLarge) => {
+                        guard.fail(Some(status), "too_large");
+                        return Err(HttpError::TooLarge);
+                    }
+                    Err(BodyFailure::Transport(message)) => {
+                        guard.fail(Some(status), "transport");
+                        return Err(HttpError::Transport(message));
+                    }
+                };
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
                 if redirect && let Some(location_value) = location.as_deref() {
-                    let target = current.join(location_value).ok().ok_or_else(|| {
-                        HttpError::Address("redirect has an invalid Location".to_owned())
-                    })?;
-                    validate_request_url(&target)?;
+                    let target = match current.join(location_value).ok() {
+                        Some(target) => target,
+                        None => {
+                            guard.fail(Some(status), "transport");
+                            return Err(HttpError::Address(
+                                "redirect has an invalid Location".to_owned(),
+                            ));
+                        }
+                    };
+                    if let Err(error) = validate_request_url(&target) {
+                        guard.fail(Some(status), "transport");
+                        return Err(error);
+                    }
                     let target_origin = target.origin().ascii_serialization();
                     let different_origin = target_origin != base_origin;
                     let has_credential = token.is_some_and(|value| !value.is_empty());
                     if write {
+                        guard.finish(Some(status));
                         return Ok(Hop::Final(HttpResponse {
                             status,
                             headers,
@@ -342,6 +368,7 @@ impl Http {
                         }));
                     }
                     if different_origin && has_credential {
+                        guard.finish(Some(status));
                         return Ok(Hop::Final(HttpResponse {
                             status,
                             headers,
@@ -353,10 +380,13 @@ impl Http {
                         }));
                     }
                     if hop == MAX_REDIRECTS {
+                        guard.fail(Some(status), "transport");
                         return Err(HttpError::TooManyRedirects);
                     }
+                    guard.finish(Some(status));
                     return Ok(Hop::Follow(target));
                 }
+                guard.finish(Some(status));
                 Ok(Hop::Final(HttpResponse {
                     status,
                     headers,
@@ -403,35 +433,36 @@ fn build_request(
     Ok(request)
 }
 
-/// Reads a response body up to [`RESPONSE_LIMIT_BYTES`], recording a failure on `span`.
+/// Why a bounded body read stopped.
+enum BodyFailure {
+    /// The response body passed [`RESPONSE_LIMIT_BYTES`].
+    TooLarge,
+    /// The connection failed while reading the body.
+    Transport(String),
+}
+
+/// Reads a response body up to [`RESPONSE_LIMIT_BYTES`].
 async fn read_limited_body(
     mut response: reqwest::Response,
     token: &str,
-    span: &tracing::Span,
-) -> Result<Vec<u8>, HttpError> {
-    let status = response.status().as_u16();
+) -> Result<Vec<u8>, BodyFailure> {
     if response
         .content_length()
         .is_some_and(|length| length > RESPONSE_LIMIT_BYTES as u64)
     {
-        spans::finish_outbound(span, Some(status));
-        return Err(HttpError::TooLarge);
+        return Err(BodyFailure::TooLarge);
     }
     let mut bytes = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT_BYTES {
-                    spans::finish_outbound(span, Some(status));
-                    return Err(HttpError::TooLarge);
+                    return Err(BodyFailure::TooLarge);
                 }
                 bytes.extend_from_slice(&chunk);
             }
             Ok(None) => return Ok(bytes),
-            Err(error) => {
-                spans::finish_outbound(span, None);
-                return Err(HttpError::Transport(transport_text(error, token)));
-            }
+            Err(error) => return Err(BodyFailure::Transport(transport_text(error, token))),
         }
     }
 }
@@ -487,8 +518,10 @@ const PLUGIN_TEMPLATES: &[&str] = &[
 
 /// The fixed path template one Tracker call matches, or `None`.
 ///
-/// A whole path must match a template: a Repo or project name is a wildcard
-/// segment, and no part of the real path is ever recorded.
+/// The template matches a suffix of whole segments, so a Tracker address with
+/// a path prefix still gets its template. The longest match wins, so a Repo
+/// named like a path part cannot select a shorter template. A Repo or project
+/// name is a wildcard segment, and no part of the real path is ever recorded.
 fn template(peer: Peer, path: &str) -> Option<&'static str> {
     let templates: &[&str] = match peer {
         Peer::Tracker(TrackerKind::GitHub) => GITHUB_TEMPLATES,
@@ -500,28 +533,25 @@ fn template(peer: Peer, path: &str) -> Option<&'static str> {
     templates
         .iter()
         .copied()
-        .find(|pattern| matches_template(pattern, path))
+        .filter(|pattern| matches_template(pattern, path))
+        .max_by_key(|pattern| pattern.matches('/').count())
 }
 
-/// Whether every segment of `path` matches `template`.
+/// Whether whole segments at the end of `path` match `template`.
 fn matches_template(template: &str, path: &str) -> bool {
-    let mut expected = template.split('/');
-    let mut actual = path.split('/');
-    loop {
-        match (expected.next(), actual.next()) {
-            (None, None) => return true,
-            (Some(want), Some(got)) => {
-                if want.starts_with('{') {
-                    if got.is_empty() {
-                        return false;
-                    }
-                } else if want != got {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
+    let expected: Vec<&str> = template.trim_start_matches('/').split('/').collect();
+    let actual: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if actual.len() < expected.len() {
+        return false;
     }
+    let start = actual.len() - expected.len();
+    actual.iter().skip(start).zip(expected).all(|(got, want)| {
+        if want.starts_with('{') {
+            !got.is_empty()
+        } else {
+            *got == want
+        }
+    })
 }
 
 /// The scrubbed text of a transport failure, naming a timeout plainly.
@@ -645,6 +675,57 @@ mod tests {
         );
         assert!(!super::matches_template("/a/{}/{}", "/a//b"));
         assert!(!super::matches_template("/a/{}", "/a/b/c"));
+    }
+
+    #[test]
+    fn a_prefixed_base_matches_a_template_and_a_repo_named_like_a_part_stays_out() {
+        use flakeradar_core::tracker::TrackerKind;
+
+        use crate::telemetry::spans::Peer;
+
+        let cases = [
+            (
+                TrackerKind::GitHub,
+                "/api/v3/repos/acme/app/issues",
+                "/repos/{owner}/{repo}/issues",
+            ),
+            (
+                TrackerKind::GitLab,
+                "/gitlab/api/v4/projects/acme%2Fapp/issues/7",
+                "/api/v4/projects/{project}/issues/{iid}",
+            ),
+            (
+                TrackerKind::Forgejo,
+                "/forgejo/api/v1/repos/issues/search",
+                "/api/v1/repos/issues/search",
+            ),
+            (
+                TrackerKind::Plugin,
+                "/flakeradar/v1/describe",
+                "/v1/describe",
+            ),
+        ];
+        for (kind, path, expected) in cases {
+            assert_eq!(
+                super::template(Peer::Tracker(kind), path),
+                Some(expected),
+                "{kind:?} {path}"
+            );
+        }
+        for path in [
+            "/repos/repos/app/issues",
+            "/api/v3/repos/repos/app/issues",
+            "/repos/acme/issues/issues",
+            "/repos/issues/app/issues/12/comments",
+        ] {
+            let template = super::template(Peer::Tracker(TrackerKind::GitHub), path)
+                .expect("the path names a known endpoint");
+            assert!(
+                template.starts_with("/repos/{owner}/{repo}/"),
+                "{path}: {template}"
+            );
+            assert!(!template.contains("acme"), "{template}");
+        }
     }
 
     #[test]

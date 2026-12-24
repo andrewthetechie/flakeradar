@@ -143,7 +143,7 @@ impl Transport for HttpTransport {
         address: SocketAddr,
     ) -> BoxFuture<'a, Result<Fetched, MetadataError>> {
         let span = spans::outbound(&reqwest::Method::GET, Peer::OauthMetadata, Some(url), None);
-        let inner = span.clone();
+        let guard = spans::OutboundGuard::new(&span);
         Box::pin(
             async move {
                 let failed = |error: reqwest::Error| {
@@ -166,7 +166,7 @@ impl Transport for HttpTransport {
                 {
                     Ok(client) => client,
                     Err(error) => {
-                        spans::finish_outbound(&inner, None);
+                        guard.finish(None);
                         return Err(failed(error));
                     }
                 };
@@ -178,16 +178,16 @@ impl Transport for HttpTransport {
                 {
                     Ok(response) => response,
                     Err(error) => {
-                        spans::finish_outbound(&inner, None);
+                        guard.finish(None);
                         return Err(failed(error));
                     }
                 };
                 let status = response.status().as_u16();
-                spans::finish_outbound(&inner, Some(status));
                 if response
                     .content_length()
                     .is_some_and(|length| length > DOCUMENT_MAX as u64)
                 {
+                    guard.fail(Some(status), "too_large");
                     return Err(MetadataError::TooLarge);
                 }
                 let cache_control = response
@@ -197,14 +197,16 @@ impl Transport for HttpTransport {
                     .map(str::to_owned);
                 let mut body = Vec::new();
                 while let Some(chunk) = response.chunk().await.map_err(|error| {
-                    spans::finish_outbound(&inner, None);
+                    guard.fail(Some(status), "transport");
                     failed(error)
                 })? {
                     if body.len() + chunk.len() > DOCUMENT_MAX {
+                        guard.fail(Some(status), "too_large");
                         return Err(MetadataError::TooLarge);
                     }
                     body.extend_from_slice(&chunk);
                 }
+                guard.finish(Some(status));
                 Ok(Fetched {
                     status,
                     cache_control,

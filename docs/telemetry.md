@@ -206,10 +206,11 @@ belongs to one.
 ### Outbound calls
 
 Each try of an outbound call is one `http.client` span, with the method, the
-status, the host and the port. A transport failure has `error.type` set to
-`transport`; an error status sets it to the status code. FlakeRadar never sends
-`traceparent` to GitHub, a Tracker, a webhook, the Identity provider or a
-metadata server.
+status, the host and the port. An error status sets `error.type` to the status
+code. A transport failure, a timeout, a cancellation, an invalid redirect or a
+local request failure sets it to `transport`; a response over the size limit
+sets it to `too_large`. FlakeRadar never sends `traceparent` to GitHub, a
+Tracker, a webhook, the Identity provider or a metadata server.
 
 The `peer.kind` attribute names the destination: `github`, `gitlab`, `forgejo`,
 `plugin`, `webhook`, `oidc.discovery`, `oidc.jwks`, `oidc.token`,

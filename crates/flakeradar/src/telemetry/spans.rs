@@ -13,6 +13,7 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::http::Method;
@@ -228,8 +229,57 @@ pub fn finish_outbound(span: &Span, status: Option<u16>) {
             span.record("otel.status_code", "ERROR");
         }
     } else {
-        span.record("error.type", "transport");
-        span.record("otel.status_code", "ERROR");
+        fail_outbound(span, None, "transport");
+    }
+}
+
+/// Records a client-side failure on an outbound span, with any status received.
+pub fn fail_outbound(span: &Span, status: Option<u16>, error_type: &'static str) {
+    if let Some(status) = status {
+        span.record("http.response.status_code", status);
+    }
+    span.record("error.type", error_type);
+    span.record("otel.status_code", "ERROR");
+}
+
+/// Finishes one outbound span, and records a transport failure if dropped first.
+///
+/// Dropping the request future, on a timeout or a stop, leaves the span without
+/// an answer; the guard gives it `error.type = transport`.
+#[derive(Debug)]
+pub struct OutboundGuard {
+    span: Span,
+    finished: AtomicBool,
+}
+
+impl OutboundGuard {
+    /// Guards `span` until it is finished.
+    #[must_use]
+    pub fn new(span: &Span) -> Self {
+        Self {
+            span: span.clone(),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Records a completed answer or a transport failure.
+    pub fn finish(&self, status: Option<u16>) {
+        self.finished.store(true, Ordering::Release);
+        finish_outbound(&self.span, status);
+    }
+
+    /// Records a client-side failure, with any status received.
+    pub fn fail(&self, status: Option<u16>, error_type: &'static str) {
+        self.finished.store(true, Ordering::Release);
+        fail_outbound(&self.span, status, error_type);
+    }
+}
+
+impl Drop for OutboundGuard {
+    fn drop(&mut self) {
+        if !self.finished.load(Ordering::Acquire) {
+            finish_outbound(&self.span, None);
+        }
     }
 }
 

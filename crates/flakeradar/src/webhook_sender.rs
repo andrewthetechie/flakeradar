@@ -140,11 +140,12 @@ impl WebhookSender {
         let label = endpoint(url);
         let parsed = url::Url::parse(url).ok();
         let span = spans::outbound(&reqwest::Method::POST, Peer::Webhook, parsed.as_ref(), None);
+        let guard = spans::OutboundGuard::new(&span);
         async {
             match self.client.post(url).json(body).send().await {
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    spans::finish_outbound(&span, Some(status));
+                    guard.finish(Some(status));
                     if response.status().is_success() {
                         Delivery::Sent { endpoint: label }
                     } else {
@@ -156,7 +157,7 @@ impl WebhookSender {
                     }
                 }
                 Err(error) => {
-                    spans::finish_outbound(&span, None);
+                    guard.finish(None);
                     Delivery::Unreachable {
                         endpoint: label,
                         error: error.without_url().to_string(),
@@ -164,7 +165,7 @@ impl WebhookSender {
                 }
             }
         }
-        .instrument(span.clone())
+        .instrument(span)
         .await
     }
 }
