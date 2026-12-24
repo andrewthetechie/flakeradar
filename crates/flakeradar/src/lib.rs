@@ -41,6 +41,7 @@ pub mod mcp;
 pub mod middleware;
 pub mod multipart;
 pub mod oauth;
+pub mod oidc;
 pub mod open;
 pub mod password;
 pub mod password_gate;

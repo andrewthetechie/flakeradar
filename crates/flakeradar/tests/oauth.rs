@@ -2593,3 +2593,102 @@ async fn a_code_or_refresh_token_removed_while_its_request_waits_issues_nothing(
     assert_eq!(refused.json()["error"], "invalid_grant");
     assert_eq!(site.count("oauth_tokens WHERE kind = 'refresh'").await, 0);
 }
+
+#[tokio::test]
+async fn a_federated_mcp_connection_stops_at_the_provider_login_age_and_works_after_login() {
+    let site = site_with(&[
+        ("FLAKERADAR_PUBLIC_URL", MCP_PUBLIC_URL),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "flakeradar"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "client-secret"),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "1"),
+    ])
+    .await;
+    let now = site.clock.now();
+    let user = db_auth::create_federated_user(
+        site.db.connection(),
+        &db_auth::NewFederatedUser {
+            username: "fed".to_owned(),
+            access_level: AccessLevel::Read,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        now,
+    )
+    .await
+    .expect("a federated User");
+    site.run(&format!(
+        "UPDATE users SET last_provider_login_at = '{}' WHERE id = {}",
+        now.to_rfc3339(),
+        user.id
+    ))
+    .await;
+    let (_id, secret) = db_auth::create_session(site.db.connection(), user.id, now, None, None)
+        .await
+        .expect("a session");
+    let cookie = format!("flakeradar_session={secret}");
+    let held = site.connected(&cookie).await;
+    assert_eq!(site.mcp_status(&held.access).await, StatusCode::OK);
+
+    // Age the provider login past the configured hour without expiring the token.
+    let old = now - Duration::hours(2);
+    site.run(&format!(
+        "UPDATE users SET last_provider_login_at = '{}' WHERE id = {}",
+        old.to_rfc3339(),
+        user.id
+    ))
+    .await;
+    let stale = mcp_call(&site.app, &held.access, "tools/list", None, json!({})).await;
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+    assert!(stale.header("www-authenticate").is_some());
+    assert_eq!(
+        site.count(
+            "audit_events WHERE action = 'read.mcp' \
+             AND detail->>'reason' = 'provider_login_required'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        site.count("audit_events WHERE detail->>'reason' = 'invalid_token'")
+            .await,
+        0
+    );
+    assert_eq!(site.count("oauth_grants").await, 1);
+
+    let refused = site.refresh(&held, &[]).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(field(&refused, "error"), "invalid_grant");
+    assert!(
+        refused
+            .text()
+            .contains("Sign in through the identity provider again"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(site.count("oauth_grants").await, 1);
+    assert_eq!(
+        site.count("oauth_tokens WHERE used_at IS NOT NULL").await,
+        0,
+        "a stale refresh consumes nothing"
+    );
+    assert_eq!(
+        site.count("audit_events WHERE detail->>'reason' = 'refresh_reuse'")
+            .await,
+        0
+    );
+
+    // A fresh provider login restores the same connection and refresh token.
+    site.run(&format!(
+        "UPDATE users SET last_provider_login_at = '{}' WHERE id = {}",
+        now.to_rfc3339(),
+        user.id
+    ))
+    .await;
+    assert_eq!(site.mcp_status(&held.access).await, StatusCode::OK);
+    let renewed = site.refresh(&held, &[]).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.text());
+}

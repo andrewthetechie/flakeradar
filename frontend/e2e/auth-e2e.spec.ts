@@ -2,6 +2,9 @@
 // against the real binary. The file sorts before `e2e.spec.ts` so that it meets
 // the install with no Users; it leaves the seeded data as it found it.
 //
+// Do not click the provider button here; see `keycloak-e2e.spec.ts`. The
+// stopped-provider test needs an empty discovery cache and must run first.
+//
 // The steps build on each other. One admin context lives through the file, so
 // the run stays well under the login limits.
 //
@@ -48,7 +51,7 @@ async function shot(page: Page, name: string) {
 async function signIn(page: Page, username: string, password: string) {
   await page.getByLabel("Username").fill(username);
   await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
 const userMenu = (page: Page, username: string) =>

@@ -3,9 +3,9 @@ import { defineConfig, type TestConfigWebServer } from "@playwright/test";
 // Two projects, both against the built `frontend/dist`, both in Chromium:
 //   `ui`  serves dist statically and answers every /api/* call with page.route
 //         from fixtures, for states a real server rarely produces.
-//   `e2e` starts the real binary with dist embedded plus a throwaway postgres,
-//         seeded by samples/simulate_ci.py, so a browser drives the dashboard
-//         that ships.
+//   `e2e` starts the real binary with dist embedded plus a throwaway postgres
+//         and a pinned Keycloak, seeded by samples/simulate_ci.py, so a browser
+//         drives the dashboard that ships.
 //
 // `retries: 0` is the task's contract: three consecutive local runs of both
 // projects must pass under CPU stress with no retries.

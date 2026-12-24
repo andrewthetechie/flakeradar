@@ -25,6 +25,8 @@ pub mod digest;
 pub mod dto;
 pub(crate) mod encodings;
 pub mod execution;
+pub mod federated;
+pub mod group_mapping;
 pub mod helpers;
 pub mod identity;
 pub mod issue_link;

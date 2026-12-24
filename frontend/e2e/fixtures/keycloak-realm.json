@@ -1,0 +1,140 @@
+{
+  "realm": "flakeradar",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": false,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "clients": [
+    {
+      "clientId": "flakeradar",
+      "name": "FlakeRadar",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "flakeradar-keycloak-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://localhost:8543/api/auth/oidc/callback"
+      ],
+      "webOrigins": [
+        "http://localhost:8543"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "name": "team-a"
+    },
+    {
+      "name": "team-b"
+    },
+    {
+      "name": "team-unmapped"
+    },
+    {
+      "name": "other",
+      "subGroups": [
+        {
+          "name": "team-a"
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Adams",
+      "email": "alice@example.test",
+      "groups": [
+        "/team-a"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Keycloak-password-1!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Brown",
+      "email": "bob@example.test",
+      "groups": [
+        "/team-b"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Keycloak-password-1!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "nobody",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "No",
+      "lastName": "Body",
+      "email": "nobody@example.test",
+      "groups": [
+        "/team-unmapped"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Keycloak-password-1!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "nested",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Nested",
+      "lastName": "Member",
+      "email": "nested@example.test",
+      "groups": [
+        "/other/team-a"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Keycloak-password-1!",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

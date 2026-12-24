@@ -612,6 +612,40 @@ describe("TrackersPage", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("tests the connection after a credential save", async () => {
+    const user = userEvent.setup();
+    const server = fakeServer([aTracker()]);
+    render(<TrackersPage />);
+    await user.click(
+      await screen.findByRole("button", { name: "Replace credential for github.com" }),
+    );
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Credential"), "ghp_new");
+    await user.click(within(dialog).getByRole("button", { name: "Save credential" }));
+    expect(await screen.findByText(/Test connection passed/)).toBeInTheDocument();
+    expect(server.calls.filter((c) => c.url === "/api/admin/trackers/1/test")).toHaveLength(1);
+  });
+
+  it("does not show a test that fails after a save as a failed save", async () => {
+    const user = userEvent.setup();
+    fakeServer([aTracker()], [], (method, _url, path) =>
+      method === "POST" && path === "/api/admin/trackers/1/test"
+        ? jsonResponse(500, { detail: "the test did not run" })
+        : undefined,
+    );
+    render(<TrackersPage />);
+    await user.click(
+      await screen.findByRole("button", { name: "Replace credential for github.com" }),
+    );
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Credential"), "ghp_new");
+    await user.click(within(dialog).getByRole("button", { name: "Save credential" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "github.com: Test connection failed — the test did not run",
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
   it("shows the missing encryption key refusal on credential save", async () => {
     const user = userEvent.setup();
     fakeServer(

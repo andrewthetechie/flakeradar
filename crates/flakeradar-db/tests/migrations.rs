@@ -129,7 +129,9 @@ async fn a_second_migration_run_migrates_nothing() {
             "0008_auth",
             "0009_login",
             "0010_oauth",
+            "0011_oidc",
             "0012_trackers",
+            "0013_group_mappings",
             "0014_tracker_write_keys"
         ]
     );
@@ -399,7 +401,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        12,
+        14,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -448,22 +450,38 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
         "the added migration is recorded under its own name"
     );
     assert_eq!(
-        migrations.get(9).expect("a set with eleven entries").name(),
+        migrations.get(9).expect("a set with twelve entries").name(),
         "0010_oauth",
         "the added migration is recorded under its own name"
     );
     assert_eq!(
         migrations
             .get(10)
-            .expect("a set with twelve entries")
+            .expect("a set with fourteen entries")
+            .name(),
+        "0011_oidc",
+        "the OIDC migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(11)
+            .expect("a set with fourteen entries")
             .name(),
         "0012_trackers",
         "the Trackers migration is recorded under its own name"
     );
     assert_eq!(
         migrations
-            .get(11)
-            .expect("a set with twelve entries")
+            .get(12)
+            .expect("a set with fourteen entries")
+            .name(),
+        "0013_group_mappings",
+        "the Group mapping migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(13)
+            .expect("a set with fourteen entries")
             .name(),
         "0014_tracker_write_keys",
         "the Tracker write keys migration is recorded under its own name"
@@ -667,7 +685,7 @@ async fn legacy_links_closes_and_declined_rows_move_to_a_default_github_tracker(
         .expect("legacy rows insert");
     run_migrations(db.connection())
         .await
-        .expect("0012 applies to the legacy database");
+        .expect("0011, 0012 and 0013 apply to the legacy database");
 
     let tracker = db
         .connection()
@@ -892,7 +910,7 @@ async fn migrations_run_without_the_pool_statement_timeout() {
         .expect("the legacy Repo and the timeout trigger are created");
     run_migrations(db.connection())
         .await
-        .expect("0012 applies to the legacy database");
+        .expect("0011, 0012 and 0013 apply to the legacy database");
     let row = db
         .connection()
         .query_one_raw(Statement::from_string(
@@ -909,7 +927,187 @@ async fn migrations_run_without_the_pool_statement_timeout() {
     );
 }
 
-/// A failure half way through 0012 rolls the whole migration back.
+/// A 0.5.0 database at 0010 with rows runs 0011, 0012 and 0013 in one start.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test checks that the three migrations keep the 0.5 rows and add their own schema"
+)]
+async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    Migrator::up(db.connection(), Some(10))
+        .await
+        .expect("migrations through 0010 apply");
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users (id, username, username_key, password_hash, access_level, \
+               all_repos, created_at) VALUES \
+               (1, 'ada', 'ada', 'argon2-hash', 'admin', true, now());\
+             INSERT INTO repos (id, name, created_at) VALUES (1, 'acme/app', now());\
+             INSERT INTO projects (id, repo_id, name, root, created_at) \
+               VALUES (1, 1, 'backend', '', now());\
+             INSERT INTO test_cases (id, project_id, fingerprint, name, last_seen_at, \
+               first_seen_at, github_issue_number, github_issue_filed, github_issue_closed) \
+               VALUES (1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 't', now(), now(), \
+               11, true, false);",
+        )
+        .await
+        .expect("0.5 rows insert");
+
+    run_migrations(db.connection())
+        .await
+        .expect("0011, 0012 and 0013 apply in one start");
+
+    let versions = applied_versions(db.connection()).await;
+    assert_eq!(versions.len(), 13, "{versions:?}");
+    assert!(versions.iter().any(|version| version == "0011_oidc"));
+    assert!(versions.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        versions
+            .iter()
+            .any(|version| version == "0013_group_mappings")
+    );
+    assert!(
+        column_exists(db.connection(), "users", "last_provider_login_at").await,
+        "0011 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "user_identities", "groups").await,
+        "0011 applied"
+    );
+    assert!(
+        !column_exists(db.connection(), "test_cases", "github_issue_number").await,
+        "0012 dropped the legacy column"
+    );
+    assert!(
+        column_exists(db.connection(), "group_mappings", "group_name").await,
+        "0013 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "group_mapping_repos", "repo_name").await,
+        "0013 applied"
+    );
+
+    let user = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT username, password_hash, last_provider_login_at FROM users WHERE id = 1"
+                .to_owned(),
+        ))
+        .await
+        .expect("the User reads")
+        .expect("the User survives");
+    assert_eq!(user.try_get::<String>("", "username").expect("name"), "ada");
+    assert_eq!(
+        user.try_get::<Option<String>>("", "password_hash")
+            .expect("password"),
+        Some("argon2-hash".to_owned())
+    );
+    assert_eq!(
+        user.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "last_provider_login_at")
+            .expect("last provider login"),
+        None
+    );
+
+    let tracker = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT id, name, is_default FROM trackers".to_owned(),
+        ))
+        .await
+        .expect("trackers read")
+        .expect("one default Tracker");
+    assert_eq!(
+        tracker.try_get::<String>("", "name").expect("name"),
+        "GitHub"
+    );
+    assert!(tracker.try_get::<bool>("", "is_default").expect("default"));
+    let tracker_id: i32 = tracker.try_get("", "id").expect("id");
+    let link = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT test_case_id, tracker_id, destination, issue_id, state, filed \
+               FROM issue_links WHERE test_case_id = 1"
+                .to_owned(),
+        ))
+        .await
+        .expect("the Issue link reads")
+        .expect("the legacy link migrated");
+    assert_eq!(link.try_get::<i32>("", "test_case_id").expect("test"), 1);
+    assert_eq!(
+        link.try_get::<i32>("", "tracker_id").expect("tracker"),
+        tracker_id
+    );
+    assert_eq!(
+        link.try_get::<String>("", "destination")
+            .expect("destination"),
+        "acme/app"
+    );
+    assert_eq!(link.try_get::<String>("", "issue_id").expect("issue"), "11");
+    assert_eq!(link.try_get::<String>("", "state").expect("state"), "open");
+    assert!(link.try_get::<bool>("", "filed").expect("filed"));
+}
+
+/// A migrator with every migration except `0012_trackers`, which is the set an
+/// install of the previous main had: 0011 and 0013 applied, 0012 missing.
+#[derive(Debug)]
+struct WithoutTrackers;
+
+#[sea_orm_migration::async_trait::async_trait]
+impl MigratorTrait for WithoutTrackers {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        Migrator::migrations()
+            .into_iter()
+            .filter(|migration| migration.name() != "0012_trackers")
+            .collect()
+    }
+}
+
+/// A database with 0011 and 0013 gets 0012 on the next start by `run_migrations`.
+#[tokio::test]
+async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    WithoutTrackers::up(db.connection(), None)
+        .await
+        .expect("every migration except 0012 applies");
+    let before = applied_versions(db.connection()).await;
+    assert_eq!(before.len(), 12, "{before:?}");
+    assert!(before.iter().any(|version| version == "0011_oidc"));
+    assert!(
+        before
+            .iter()
+            .any(|version| version == "0013_group_mappings")
+    );
+    assert!(!before.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        !column_exists(db.connection(), "repos", "forge_kind").await,
+        "0012 has not run yet"
+    );
+
+    run_migrations(db.connection())
+        .await
+        .expect("the runner applies the missing 0012 after 0013");
+    let after = applied_versions(db.connection()).await;
+    assert_eq!(after.len(), 13, "{after:?}");
+    assert!(after.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        column_exists(db.connection(), "repos", "forge_kind").await,
+        "0012 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "trackers", "name").await,
+        "0012 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "group_mappings", "group_name").await,
+        "0013 stayed applied"
+    );
+}
+
+/// A failure half way through 0012 rolls back 0011, 0012 and 0013.
 #[tokio::test]
 async fn a_failed_migration_leaves_the_legacy_schema_and_rows_untouched() {
     let db = TestDb::empty().await.expect("an empty test database");
@@ -959,7 +1157,21 @@ async fn a_failed_migration_leaves_the_legacy_schema_and_rows_untouched() {
         "the Tracker table creation rolled back"
     );
     let versions = applied_versions(db.connection()).await;
+    assert!(!versions.iter().any(|version| version == "0011_oidc"));
     assert!(!versions.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        !versions
+            .iter()
+            .any(|version| version == "0013_group_mappings")
+    );
+    assert!(
+        !column_exists(db.connection(), "users", "last_provider_login_at").await,
+        "the 0011 User column rolled back with 0012's failure"
+    );
+    assert!(
+        !column_exists(db.connection(), "group_mappings", "group_name").await,
+        "the 0013 tables rolled back with 0012's failure"
+    );
     let row = db
         .connection()
         .query_one_raw(Statement::from_string(

@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   isAuthPage,
   isSignedInPath,
+  linkTokenFromHash,
   loginUrlFor,
   navigate,
+  removeLinkFromFragment,
   returnTargetFrom,
   safeReturnTarget,
   useLocation,
@@ -26,6 +28,11 @@ describe("safeReturnTarget", () => {
     expect(safeReturnTarget("https://evil.example/")).toBe("/");
     expect(safeReturnTarget("//evil.example")).toBe("/");
     expect(safeReturnTarget("/\\evil.example")).toBe("/");
+    expect(safeReturnTarget("/..//evil.example")).toBe("/");
+    expect(safeReturnTarget("/.%2e//evil.example")).toBe("/");
+    expect(safeReturnTarget("/%2e%2e//evil.example")).toBe("/");
+    expect(safeReturnTarget("/a/..//evil.example/x")).toBe("/");
+    expect(safeReturnTarget(`/${"a".repeat(2048)}`)).toBe("/");
     // Control characters vanish inside the URL parser and can turn a path
     // into a protocol-relative URL; they are refused before it runs.
     expect(safeReturnTarget("/\t/evil.example")).toBe("/");
@@ -54,18 +61,65 @@ describe("loginUrlFor", () => {
     expect(loginUrlFor("/account")).toBe("/login?next=%2Faccount");
     expect(loginUrlFor("/?repo=x")).toBe("/login?next=%2F%3Frepo%3Dx");
   });
+
+  it("keeps a provider refusal in the address, with or without next", () => {
+    expect(loginUrlFor("/", "no_group_match")).toBe("/login?provider_error=no_group_match");
+    expect(loginUrlFor("/account", "unknown_groups")).toBe(
+      "/login?next=%2Faccount&provider_error=unknown_groups",
+    );
+    expect(loginUrlFor("/", "")).toBe("/login");
+  });
 });
 
 describe("path predicates", () => {
   it("knows the signed-in paths and the auth pages", () => {
     expect(isSignedInPath("/account")).toBe(true);
     expect(isSignedInPath("/admin/audit")).toBe(true);
+    expect(isSignedInPath("/admin/group-mappings")).toBe(true);
     expect(isSignedInPath("/admin/trackers")).toBe(true);
     expect(isSignedInPath("/admin/other")).toBe(false);
     expect(isSignedInPath("/")).toBe(false);
     expect(isAuthPage("/login")).toBe(true);
     expect(isAuthPage("/setup")).toBe(true);
     expect(isAuthPage("/account")).toBe(false);
+  });
+});
+
+describe("link fragment helpers", () => {
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("reads maybe-empty link secrets from fragments with or without a leading hash", () => {
+    expect(linkTokenFromHash("#link=secret")).toBe("secret");
+    expect(linkTokenFromHash("link=plain")).toBe("plain");
+    expect(linkTokenFromHash("#link=")).toBeNull();
+    expect(linkTokenFromHash("#other=1")).toBeNull();
+    expect(linkTokenFromHash("")).toBeNull();
+  });
+
+  it("removes only the link parameter and leaves other address parts alone", () => {
+    window.history.replaceState(null, "", "/login?next=%2Faccount#keep=1");
+    removeLinkFromFragment();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      "/login?next=%2Faccount#keep=1",
+    );
+
+    window.history.replaceState(null, "", "/login#link=secret&keep=1");
+    removeLinkFromFragment();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      "/login#keep=1",
+    );
+
+    window.history.replaceState(null, "", "/login?next=%2Faccount#link=secret");
+    removeLinkFromFragment();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+      "/login?next=%2Faccount",
+    );
+
+    window.history.replaceState(null, "", "/login");
+    removeLinkFromFragment();
+    expect(window.location.pathname).toBe("/login");
   });
 });
 

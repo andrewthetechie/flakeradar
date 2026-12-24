@@ -233,11 +233,27 @@ _Avoid_: Not planned, won't fix (each is one Tracker's wording)
 ### Who may do what
 
 **User**:
-A person with a FlakeRadar login, created by an admin.
+A person with a FlakeRadar login, created by an admin, or at first login when the Group mapping allows it.
 _Avoid_: Account, member
 
+**Identity provider**:
+The organization's OIDC service that vouches for a person.
+_Avoid_: IdP, SSO provider
+
+**Local User**:
+A User who logs in with a FlakeRadar password.
+_Avoid_: Password user
+
+**Federated User**:
+A User who logs in only through the Identity provider.
+_Avoid_: SSO user, provider user
+
+**Group mapping**:
+The rules that turn a Federated User's groups at the Identity provider into an Access level and a Scope. While at least one rule exists, the Group mapping alone sets those values for Federated Users.
+_Avoid_: Role mapping
+
 **API token**:
-A credential for a machine, such as a CI system. It is not owned by a User: it records who created it, and it outlives that User.
+A credential for a machine, such as a CI system. It is not owned by a User: it records who created it, and it outlives that User. An admin reviews the tokens a departing person created.
 _Avoid_: API key, shared token, secret
 
 **Caller**:
@@ -245,7 +261,7 @@ Whoever made a request: a User or an API token.
 _Avoid_: Actor, principal, client
 
 **Access level**:
-What a Caller may do inside its Scope: read, or write, which includes read. A User can also be an admin, who manages Users and API tokens, reads the Audit log and always has a Scope of all Repos. An API token is never an admin.
+What a Caller may do inside its Scope: read, or write, which includes read. A User can also be an admin, who manages Users, API tokens, Trackers and Repo Tracker assignment, reads the Audit log and always has a Scope of all Repos. An API token is never an admin.
 _Avoid_: Role, permission
 
 **Scope**:

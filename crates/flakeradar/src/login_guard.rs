@@ -77,6 +77,12 @@ pub enum Route {
     Register,
     /// Fetching an MCP client's metadata document.
     Metadata,
+    /// Looking up the User a single-use link names.
+    LinkPreview,
+    /// Starting a provider login.
+    OidcStart,
+    /// Finishing a provider login.
+    OidcCallback,
 }
 
 /// What one attempt is spent from.

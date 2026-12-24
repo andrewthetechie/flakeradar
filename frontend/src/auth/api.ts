@@ -14,6 +14,9 @@
 
 export type AccessLevel = "read" | "write" | "admin";
 
+/** How a User signs in to FlakeRadar. */
+export type LoginMethod = "local" | "federated";
+
 /** The signed-in user the API answers with (`Me` in the contract). */
 export interface Me {
   id: number;
@@ -23,12 +26,17 @@ export interface Me {
   repos: string[];
   must_change_password: boolean;
   totp_enabled: boolean;
+  login_method: LoginMethod;
 }
 
-export interface AuthWarning {
-  code: "totp_key_unreadable";
-  /** How many Users have secrets the current key cannot decrypt. */
-  affected: number;
+export type AuthWarning =
+  | { code: "totp_key_unreadable"; affected: number }
+  | { code: "tracker_failing"; trackers: string[] }
+  | { code: "no_local_admin"; affected: number };
+
+/** The provider login button, when an identity provider is configured. */
+export interface ProviderLoginOut {
+  button_label: string;
 }
 
 /** GET /api/auth/state — the page's first call, open and unauthenticated. */
@@ -37,6 +45,8 @@ export interface AuthState {
   user: Me | null;
   totp_available: boolean;
   captcha_available: boolean;
+  /** The provider login button, or null when provider login is off. */
+  provider?: ProviderLoginOut | null;
   /** Admins only; absent otherwise. */
   warnings?: AuthWarning[];
 }
@@ -113,7 +123,7 @@ function detailOf(url: string, status: number, body: ErrorBody | null): string {
 /** One JSON request of the signed-in API: 2xx answers parsed (204 → undefined),
  *  a 401 calls the unauthorized hook first, any failure throws ApiRequestError. */
 export async function request<T>(
-  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
   url: string,
   body?: unknown,
 ): Promise<T | undefined> {
@@ -195,6 +205,67 @@ export function loginTotp(
 
 /** POST /api/auth/logout — 204; the caller then re-reads /api/auth/state. */
 export const logout = () => request<void>("POST", "/api/auth/logout");
+
+// --- Provider login and single-use links (issue 432) -----------------------
+
+/** What POST /api/auth/link answers for a live single-use link. */
+export type LinkPreviewOutcome =
+  | { kind: "ok"; username: string }
+  | { kind: "invalid"; detail: string }
+  | { kind: "rate_limited"; retryAfterSeconds: number };
+
+/** POST /api/auth/link {token} — names the User a live link belongs to without
+ *  consuming it. The secret travels only in the body, never in a URL. */
+export async function previewLink(token: string): Promise<LinkPreviewOutcome> {
+  const resp = await fetch("/api/auth/link", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  if (resp.ok) {
+    const data = (await resp.json()) as { username: string };
+    return { kind: "ok", username: data.username };
+  }
+  if (resp.status === 429) {
+    return { kind: "rate_limited", retryAfterSeconds: retryAfterSeconds(resp) };
+  }
+  const parsed = await parseBody(resp);
+  return { kind: "invalid", detail: detailOf("/api/auth/link", resp.status, parsed) };
+}
+
+/** What POST /api/auth/oidc/start answers. */
+export type ProviderStartOutcome =
+  | { kind: "ok"; authorizeUrl: string }
+  | { kind: "rate_limited"; retryAfterSeconds: number }
+  | { kind: "failed"; status: number; detail: string };
+
+/** POST /api/auth/oidc/start {next, link?} — starts a provider login. The link
+ *  secret stays in the JSON body; only the provider URL comes back. */
+export async function startProviderLogin(
+  next: string,
+  link: string | null = null,
+): Promise<ProviderStartOutcome> {
+  const body: { next: string; link?: string } = { next };
+  if (link !== null) body.link = link;
+  const resp = await fetch("/api/auth/oidc/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (resp.ok) {
+    const data = (await resp.json()) as { authorize_url: string };
+    return { kind: "ok", authorizeUrl: data.authorize_url };
+  }
+  if (resp.status === 429) {
+    return { kind: "rate_limited", retryAfterSeconds: retryAfterSeconds(resp) };
+  }
+  const parsed = await parseBody(resp);
+  return {
+    kind: "failed",
+    status: resp.status,
+    detail: detailOf("/api/auth/oidc/start", resp.status, parsed),
+  };
+}
 
 // --- Account ---------------------------------------------------------------
 

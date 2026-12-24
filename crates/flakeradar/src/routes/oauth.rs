@@ -35,10 +35,11 @@ use crate::app::AppState;
 use crate::caller::{Auth, session_cookie};
 use crate::error::{ApiError, RouteResult};
 use crate::extract::ApiPath;
+use crate::extract::SecretJson;
 use crate::login_guard::{Limit, Route};
 use crate::oauth::{self, SCOPE_READ, SCOPE_WRITE, metadata, redirect};
 use crate::refusals;
-use crate::routes::login::{Client, SecretJson, internal};
+use crate::routes::login::{Client, internal};
 
 /// The largest body an OAuth endpoint reads.
 const BODY_LIMIT: usize = 16 * 1024;
@@ -431,7 +432,13 @@ async fn issue_tokens(
                 resource: &resource,
                 ip,
             };
-            store::refresh(state.pool(), refresh, now).await?
+            store::refresh(
+                state.pool(),
+                refresh,
+                now,
+                state.settings().provider_login_max_age(),
+            )
+            .await?
         }
         _ => {
             return Ok(Err(refused(
@@ -445,6 +452,10 @@ async fn issue_tokens(
         Refusal::Scope => refused("invalid_scope", "The grant does not allow that"),
         Refusal::Target => refused("invalid_target", "resource is not this MCP server"),
         Refusal::Throttled(wait) => TokenError::Throttled(wait),
+        Refusal::ProviderLoginStale => refused(
+            "invalid_grant",
+            "Sign in through the identity provider again",
+        ),
     }))
 }
 

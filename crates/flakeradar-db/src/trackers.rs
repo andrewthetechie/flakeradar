@@ -267,6 +267,40 @@ fn tracker_row_fields(
     })
 }
 
+/// One Tracker's health as the banner and metric read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerHealth {
+    /// The Tracker's name.
+    pub name: String,
+    /// Whether the Tracker is enabled.
+    pub enabled: bool,
+    /// Whether an enabled Tracker has a recorded error.
+    pub failing: bool,
+}
+
+/// Reads every Tracker's name, enabled flag and failing state.
+///
+/// The single SQL predicate for failing is `enabled AND last_error IS NOT NULL`,
+/// shared by the admin banner and the Prometheus gauge, so disabling a Tracker
+/// clears it from both at once.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+pub async fn tracker_health(db: &impl ConnectionTrait) -> Result<Vec<TrackerHealth>, DbError> {
+    let sql = "SELECT name, enabled, (enabled AND last_error IS NOT NULL) AS failing \
+        FROM trackers ORDER BY name, id";
+    let mut health = Vec::new();
+    for row in rows(db, sql, Vec::new()).await? {
+        health.push(TrackerHealth {
+            name: get(&row, "name")?,
+            enabled: get(&row, "enabled")?,
+            failing: get(&row, "failing")?,
+        });
+    }
+    Ok(health)
+}
+
 /// One Tracker read from a row whose columns use the `tracker_` prefix.
 fn tracker_row_from(
     row: &sea_orm::QueryResult,
@@ -690,7 +724,7 @@ pub async fn update_tracker(
         "UPDATE trackers SET name = $2, kind = $3, address = $4, issue_label = $5, \
          declined_label = $6, default_destination = $7, enabled = $8, is_default = $9, \
          credential_key_id = NULL, credential_nonce = NULL, credential_ciphertext = NULL, \
-         updated_at = $10 WHERE id = $1"
+         last_error_at = NULL, last_error = NULL, updated_at = $10 WHERE id = $1"
     } else {
         "UPDATE trackers SET name = $2, kind = $3, address = $4, issue_label = $5, \
          declined_label = $6, default_destination = $7, enabled = $8, is_default = $9, \
@@ -739,7 +773,8 @@ pub async fn replace_tracker_credential(
         .execute_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
             "UPDATE trackers SET credential_key_id = $2, credential_nonce = $3, \
-             credential_ciphertext = $4, updated_at = $5 WHERE id = $1",
+             credential_ciphertext = $4, last_error_at = NULL, last_error = NULL, \
+             updated_at = $5 WHERE id = $1",
             [
                 Value::from(id),
                 Value::from(sealed.key_id.clone()),

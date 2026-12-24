@@ -11,8 +11,8 @@ use anyhow::Context as _;
 use super::LineCounted;
 use super::{
     DEFAULT_DATABASE_URL, DEFAULT_HOST, DEFAULT_PORT, DigestSchedule, REMOVED_VARIABLES, Secret,
-    Settings, SettingsError, WebhookFormat, dotenv_values, environment_values,
-    warn_removed_settings,
+    Settings, SettingsError, WebhookFormat, dotenv_values, environment_values, valid_claim_name,
+    valid_client_id, warn_removed_settings,
 };
 
 /// Every variable `Settings::from_map` reads, without the `FLAKERADAR_`
@@ -39,6 +39,14 @@ const VARIABLES: &[&str] = &[
     "MAX_REPORT_RETRIES",
     "NEW_TEST_DAYS",
     "OAUTH_CLIENT_METADATA",
+    "OIDC_BUTTON_LABEL",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_ISSUER",
+    "OIDC_LOGIN_MAX_AGE_HOURS",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
     "PORT",
     "PRUNE_BATCH",
     "PRUNE_INTERVAL_SECONDS",
@@ -82,6 +90,22 @@ fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect()
+}
+
+#[test]
+fn claim_names_and_client_ids_are_non_empty_with_no_controls() {
+    assert_eq!(
+        valid_claim_name(" preferred_username "),
+        Some("preferred_username".to_owned())
+    );
+    assert_eq!(valid_claim_name("   "), None);
+    assert_eq!(valid_claim_name(""), None);
+    assert_eq!(valid_claim_name(&"a".repeat(129)), None);
+    assert_eq!(valid_claim_name("a\u{7}b"), None);
+    assert_eq!(valid_client_id(" client "), Some("client".to_owned()));
+    assert_eq!(valid_client_id("   "), None);
+    assert_eq!(valid_client_id(""), None);
+    assert_eq!(valid_client_id("cli\nent"), None);
 }
 
 /// The log lines `body` writes, captured from a subscriber installed for it.
@@ -176,6 +200,10 @@ fn assert_web_settings(settings: &Settings) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test sets every documented setting from its variable"
+)]
 fn every_setting_can_be_set_from_its_variable() {
     let values = map(&[
         ("FLAKERADAR_DATABASE_URL", "postgres://u@h/d"),
@@ -193,6 +221,17 @@ fn every_setting_can_be_set_from_its_variable() {
         ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
         ("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8"),
         ("FLAKERADAR_OAUTH_CLIENT_METADATA", "false"),
+        ("FLAKERADAR_OIDC_BUTTON_LABEL", "Company login"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client-1"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "client-secret"),
+        ("FLAKERADAR_OIDC_GROUPS_CLAIM", "groups"),
+        (
+            "FLAKERADAR_OIDC_ISSUER",
+            "https://id.example.com/realms/main",
+        ),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "12"),
+        ("FLAKERADAR_OIDC_SCOPES", "profile email"),
+        ("FLAKERADAR_OIDC_USERNAME_CLAIM", "preferred_username"),
         ("FLAKERADAR_AUDIT_RETENTION_DAYS", "30"),
         ("FLAKERADAR_FLAKE_THRESHOLD", "0.5"),
         ("FLAKERADAR_RECOVER_THRESHOLD", "0.1"),
@@ -241,6 +280,15 @@ fn every_setting_can_be_set_from_its_variable() {
     assert_eq!(settings.reopen_days, 7);
     assert_eq!(settings.sync_budget_seconds, 10.0);
     assert_web_settings(&settings);
+    let oidc = settings.oidc.as_ref().expect("OIDC settings");
+    assert_eq!(oidc.issuer, "https://id.example.com/realms/main");
+    assert_eq!(oidc.client_id, "client-1");
+    assert_eq!(oidc.client_secret.expose(), "client-secret");
+    assert_eq!(oidc.button_label, "Company login");
+    assert_eq!(oidc.scopes, ["profile", "email"]);
+    assert_eq!(oidc.username_claim, "preferred_username");
+    assert_eq!(oidc.groups_claim, "groups");
+    assert_eq!(oidc.login_max_age_hours, 12);
     assert_eq!(settings.flake_threshold, 0.5);
     assert_eq!(settings.recover_threshold, 0.1);
     assert_eq!(settings.infra_fail_share, 0.9);
@@ -1142,5 +1190,327 @@ fn an_old_setting_stops_start_from_dotenv_and_from_the_process_map() {
             "{variable}: {error}"
         );
         assert!(!error.to_string().contains("s3cret-old-value"), "{error}");
+    }
+}
+
+#[test]
+fn a_whitespace_only_client_secret_counts_as_missing() {
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "   "),
+    ]))
+    .expect_err("a whitespace-only secret is not set");
+    assert!(
+        error.to_string().contains("FLAKERADAR_OIDC_CLIENT_SECRET"),
+        "{error}"
+    );
+    let settings = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "  trimmed-secret  "),
+    ]))
+    .expect("a padded secret is trimmed");
+    assert_eq!(
+        settings
+            .oidc
+            .as_ref()
+            .expect("OIDC settings")
+            .client_secret
+            .expose(),
+        "trimmed-secret"
+    );
+}
+
+#[test]
+fn incomplete_or_invalid_oidc_settings_name_the_variable_without_the_secret() {
+    let error = Settings::from_map(&map(&[(
+        "FLAKERADAR_OIDC_ISSUER",
+        "https://id.example.com",
+    )]))
+    .expect_err("missing required provider fields");
+    assert!(
+        error.to_string().contains("FLAKERADAR_OIDC_CLIENT_ID"),
+        "{error}"
+    );
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "http://localhost:8000"),
+        ("FLAKERADAR_OIDC_ISSUER", "http://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+    ]))
+    .expect_err("provider must use HTTPS off localhost");
+    assert!(
+        error.to_string().contains("FLAKERADAR_OIDC_ISSUER"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("top-secret"), "{error}");
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "169"),
+    ]))
+    .expect_err("provider login age must be at most 7 days");
+    assert!(
+        error
+            .to_string()
+            .contains("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS"),
+        "{error}"
+    );
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+    ]))
+    .expect_err("provider needs a public URL");
+    assert!(
+        error.to_string().contains("FLAKERADAR_PUBLIC_URL"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("top-secret"), "{error}");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers every OIDC validation rule and default"
+)]
+fn oidc_settings_validation_covers_each_rule_and_default() {
+    fn oidc(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut pairs = vec![
+            ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+            ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+            ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+            ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret"),
+        ];
+        for &(key, value) in extra {
+            if let Some(index) = pairs.iter().position(|(existing, _)| *existing == key) {
+                if value.is_empty() {
+                    pairs.remove(index);
+                } else {
+                    pairs[index] = (key, value);
+                }
+            } else {
+                pairs.push((key, value));
+            }
+        }
+        map(&pairs)
+    }
+
+    let minimal = Settings::from_map(&oidc(&[])).expect("minimal OIDC settings parse");
+    let parsed_oidc = minimal.oidc.as_ref().expect("OIDC settings");
+    assert_eq!(parsed_oidc.button_label, "Sign in with your organization");
+    assert_eq!(parsed_oidc.username_claim, "preferred_username");
+    assert_eq!(parsed_oidc.groups_claim, "groups");
+    assert_eq!(parsed_oidc.login_max_age_hours, 24);
+    assert_eq!(parsed_oidc.scopes, Vec::<String>::new());
+    assert!(minimal.provider_configured());
+
+    let invalid: Vec<(BTreeMap<String, String>, &str)> = vec![
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_CLIENT_SECRET", "")]),
+            "FLAKERADAR_OIDC_CLIENT_SECRET",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_CLIENT_SECRET_FILE", "/tmp/no-such-file")]),
+            "FLAKERADAR_OIDC_CLIENT_SECRET_FILE",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_CLIENT_SECRET_FILE", "/tmp/also-set")]),
+            "FLAKERADAR_OIDC_CLIENT_SECRET_FILE",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "not a url")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "ftp://id.example.com")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "file:///etc/passwd")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://user:pw@id.example.com")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://:pass@id.example.com")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://id.example.com?x=1")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_ISSUER", "https://id.example.com#f")]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[(
+                "FLAKERADAR_OIDC_ISSUER",
+                "https://id.example.com/realms\tmain",
+            )]),
+            "FLAKERADAR_OIDC_ISSUER",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_CLIENT_ID", "cli\nent")]),
+            "FLAKERADAR_OIDC_CLIENT_ID",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_BUTTON_LABEL", "Sign\nin")]),
+            "FLAKERADAR_OIDC_BUTTON_LABEL",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_SCOPES", "profile\u{7}email")]),
+            "FLAKERADAR_OIDC_SCOPES",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_USERNAME_CLAIM", "bad\u{7}name")]),
+            "FLAKERADAR_OIDC_USERNAME_CLAIM",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_USERNAME_CLAIM", &"a".repeat(129))]),
+            "FLAKERADAR_OIDC_USERNAME_CLAIM",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_GROUPS_CLAIM", "bad\u{7}name")]),
+            "FLAKERADAR_OIDC_GROUPS_CLAIM",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "soon")]),
+            "FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS",
+        ),
+        (
+            oidc(&[("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "0")]),
+            "FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS",
+        ),
+        (
+            oidc(&[("FLAKERADAR_PUBLIC_URL", "https://flake.example.com/path")]),
+            "FLAKERADAR_PUBLIC_URL",
+        ),
+    ];
+    for (values, variable) in invalid {
+        let error = Settings::from_map(&values).expect_err(variable);
+        assert!(error.to_string().contains(variable), "{variable}: {error}");
+        assert!(!error.to_string().contains("top-secret"), "{error}");
+    }
+
+    for issuer in ["http://localhost:8080/realms/main", "http://[::1]:8080"] {
+        let loopback = Settings::from_map(&oidc(&[("FLAKERADAR_OIDC_ISSUER", issuer)]))
+            .expect("loopback http issuers are accepted");
+        assert_eq!(
+            loopback.oidc.as_ref().expect("OIDC settings").issuer,
+            issuer
+        );
+    }
+
+    let scoped = Settings::from_map(&oidc(&[(
+        "FLAKERADAR_OIDC_SCOPES",
+        "openid profile profile email",
+    )]))
+    .expect("duplicate and openid scopes are handled");
+    assert_eq!(
+        scoped.oidc.as_ref().expect("OIDC settings").scopes,
+        ["profile", "email"]
+    );
+
+    let secret_path =
+        std::env::temp_dir().join(format!("flakeradar-oidc-secret-{}", std::process::id()));
+    std::fs::write(&secret_path, "file-secret\r\n").expect("the secret file writes");
+    let path = secret_path.to_string_lossy().into_owned();
+    let from_file = Settings::from_map(&oidc(&[
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", ""),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET_FILE", &path),
+    ]))
+    .expect("a secret file is read");
+    assert_eq!(
+        from_file
+            .oidc
+            .as_ref()
+            .expect("OIDC settings")
+            .client_secret
+            .expose(),
+        "file-secret"
+    );
+    std::fs::write(&secret_path, "\n \n").expect("the empty secret file writes");
+    let empty = Settings::from_map(&oidc(&[
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", ""),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET_FILE", &path),
+    ]))
+    .expect_err("an empty secret file is refused");
+    assert!(
+        empty.to_string().contains("holds no client secret"),
+        "{empty}"
+    );
+    let _ = std::fs::remove_file(&secret_path);
+}
+
+#[test]
+fn an_oidc_settings_debug_line_redacts_its_client_secret() {
+    let settings = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "top-secret-value"),
+    ]))
+    .expect("OIDC settings parse");
+    let printed = format!("{:?}", settings.oidc.as_ref().expect("OIDC settings"));
+    assert!(!printed.contains("top-secret-value"), "{printed}");
+    assert!(printed.contains("Secret(..)"), "{printed}");
+    assert!(printed.contains("https://id.example.com"), "{printed}");
+    assert_eq!(
+        super::PublicUrl::parse("ftp://flake.example.com").issuer(),
+        None
+    );
+}
+
+#[test]
+fn an_unreadable_oidc_secret_file_is_refused_by_name() {
+    let error = Settings::from_map(&map(&[
+        ("FLAKERADAR_PUBLIC_URL", "https://flake.example.com"),
+        ("FLAKERADAR_OIDC_ISSUER", "https://id.example.com"),
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        (
+            "FLAKERADAR_OIDC_CLIENT_SECRET_FILE",
+            "/tmp/flakeradar-no-such-oidc-secret-file",
+        ),
+    ]))
+    .expect_err("an unreadable secret file is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("FLAKERADAR_OIDC_CLIENT_SECRET_FILE"),
+        "{error}"
+    );
+}
+
+#[test]
+fn every_single_oidc_variable_asks_for_the_issuer_first() {
+    for (variable, value) in [
+        ("FLAKERADAR_OIDC_CLIENT_ID", "client"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET", "secret"),
+        ("FLAKERADAR_OIDC_CLIENT_SECRET_FILE", "/tmp/no-file"),
+        ("FLAKERADAR_OIDC_BUTTON_LABEL", "Sign in"),
+        ("FLAKERADAR_OIDC_SCOPES", "profile"),
+        ("FLAKERADAR_OIDC_USERNAME_CLAIM", "username"),
+        ("FLAKERADAR_OIDC_GROUPS_CLAIM", "groups"),
+        ("FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS", "24"),
+    ] {
+        let error = Settings::from_map(&map(&[(variable, value)]))
+            .expect_err("a partial provider configuration is refused");
+        assert!(
+            error.to_string().contains("FLAKERADAR_OIDC_ISSUER"),
+            "{variable}: {error}"
+        );
     }
 }

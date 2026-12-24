@@ -3,6 +3,7 @@
 // behaves with middle-click like any other link.
 const TABS = [
   { path: "/admin/users", label: "Users" },
+  { path: "/admin/group-mappings", label: "Group mapping" },
   { path: "/admin/tokens", label: "API tokens" },
   { path: "/admin/trackers", label: "Trackers" },
   { path: "/admin/repos", label: "Repos" },
@@ -11,7 +12,7 @@ const TABS = [
 
 export function AdminNav({ current }: { current: string }) {
   return (
-    <nav aria-label="Admin pages" className="mb-4 flex gap-1 border-b border-line">
+    <nav aria-label="Admin pages" className="mb-4 flex flex-wrap gap-1 border-b border-line">
       {TABS.map((tab) =>
         tab.path === current ? (
           <span

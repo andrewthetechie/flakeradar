@@ -23,11 +23,12 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::{DateTime, Duration, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::{AccessLevel, Caller};
-use flakeradar_db::auth::{self as db_auth, NewToken, NewUser};
+use flakeradar_db::auth::{self as db_auth, NewFederatedUser, NewToken, NewUser};
 use flakeradar_test_support::{
     FixedClock, MCP_PUBLIC_URL, Reply, TestDb, make_job, make_junit, make_pipeline, make_project,
     make_report, make_test_case, mcp_sign_in, send, settings,
 };
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "correct-horse-1!";
@@ -66,11 +67,14 @@ enum Who {
     ReadAllUser,
     WriteAllUser,
     AdminUser,
+    FederatedLimitedUser,
+    /// An admin who signs in at the identity provider and has no password.
+    FederatedAdminUser,
     OAuthOnRest,
 }
 
 impl Who {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Anonymous,
         Self::BadCredential,
         Self::ExpiredToken,
@@ -86,6 +90,8 @@ impl Who {
         Self::ReadAllUser,
         Self::WriteAllUser,
         Self::AdminUser,
+        Self::FederatedLimitedUser,
+        Self::FederatedAdminUser,
         Self::OAuthOnRest,
     ];
 
@@ -106,6 +112,8 @@ impl Who {
             Self::ReadAllUser => "read-all session",
             Self::WriteAllUser => "write-all session",
             Self::AdminUser => "admin session",
+            Self::FederatedLimitedUser => "federated write-limited session",
+            Self::FederatedAdminUser => "federated admin session",
             Self::OAuthOnRest => "OAuth token on REST",
         }
     }
@@ -118,6 +126,8 @@ impl Who {
                 | Self::ReadAllUser
                 | Self::WriteAllUser
                 | Self::AdminUser
+                | Self::FederatedLimitedUser
+                | Self::FederatedAdminUser
         )
     }
 
@@ -129,6 +139,7 @@ impl Who {
                 | Self::ReadAllUser
                 | Self::WriteAllUser
                 | Self::AdminUser
+                | Self::FederatedAdminUser
         )
     }
 
@@ -140,6 +151,8 @@ impl Who {
                 | Self::WriteLimitedUser
                 | Self::WriteAllUser
                 | Self::AdminUser
+                | Self::FederatedLimitedUser
+                | Self::FederatedAdminUser
         )
     }
 
@@ -208,7 +221,7 @@ fn expect(rule: Rule, who: Who, method: &str, path: &str) -> Expect {
             }
         }
         AdminDelete | Admin => {
-            if who == Who::AdminUser {
+            if matches!(who, Who::AdminUser | Who::FederatedAdminUser) {
                 Allowed
             } else {
                 Denied403
@@ -232,8 +245,15 @@ fn expect(rule: Rule, who: Who, method: &str, path: &str) -> Expect {
 fn rule(method: &str, path: &str) -> Rule {
     match (method, path) {
         ("GET", "/api/health" | "/api/health/ready") => Rule::Open,
-        ("GET", "/api/auth/state" | "/api/auth/captcha")
-        | ("POST", "/api/auth/login" | "/api/auth/login/totp" | "/api/auth/logout") => Rule::Open,
+        ("GET", "/api/auth/state" | "/api/auth/captcha" | "/api/auth/oidc/callback")
+        | (
+            "POST",
+            "/api/auth/login"
+            | "/api/auth/login/totp"
+            | "/api/auth/logout"
+            | "/api/auth/link"
+            | "/api/auth/oidc/start",
+        ) => Rule::Open,
         ("GET" | "POST", "/.well-known/oauth-protected-resource")
         | (
             "GET",
@@ -299,6 +319,8 @@ struct Fixture {
     read_all_cookie: String,
     write_all_cookie: String,
     admin_cookie: String,
+    federated_cookie: String,
+    federated_admin_cookie: String,
     disabled_cookie: String,
     forced_cookie: String,
 }
@@ -367,6 +389,37 @@ async fn make_user(
     .id
 }
 
+/// A session of an admin with no password and a provider identity.
+async fn make_federated_admin(db: &TestDb) -> String {
+    let id = db_auth::create_federated_user(
+        db.connection(),
+        &NewFederatedUser {
+            username: "fed-root".to_owned(),
+            access_level: AccessLevel::Admin,
+            all_repos: true,
+            repos: Vec::new(),
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("federated admin")
+    .id;
+    db.connection()
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO user_identities \
+             (user_id, issuer, subject, groups, created_at, updated_at) \
+             VALUES ($1, 'https://id.example.com', 'fed-root', '[]', $2, $2)",
+            [id.into(), instant().into()],
+        ))
+        .await
+        .expect("identity");
+    make_cookie(db, id).await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture seeds every resource and every Caller the route matrix drives"
@@ -421,7 +474,25 @@ async fn fixture() -> Fixture {
     let read_all_cookie = make_cookie(&db, read_all).await;
     let write_all_cookie = make_cookie(&db, write_all).await;
     let admin_cookie = make_cookie(&db, admin).await;
+    let federated = db_auth::create_federated_user(
+        db.connection(),
+        &NewFederatedUser {
+            username: "federated".to_owned(),
+            access_level: AccessLevel::Write,
+            all_repos: false,
+            repos: vec!["acme/one".to_owned()],
+            created_by: "test".to_owned(),
+        },
+        &Caller::cli(),
+        None,
+        instant(),
+    )
+    .await
+    .expect("federated user")
+    .id;
+    let federated_cookie = make_cookie(&db, federated).await;
     let forced_cookie = make_cookie(&db, forced).await;
+    let federated_admin_cookie = make_federated_admin(&db).await;
 
     let (_, read_token) = make_token(
         &db,
@@ -489,6 +560,8 @@ async fn fixture() -> Fixture {
         read_all_cookie,
         write_all_cookie,
         admin_cookie,
+        federated_cookie,
+        federated_admin_cookie,
         disabled_cookie,
         forced_cookie,
     }
@@ -521,6 +594,8 @@ impl Fixture {
             Who::ReadAllUser => cookie_headers(self.read_all_cookie.as_str()),
             Who::WriteAllUser => cookie_headers(self.write_all_cookie.as_str()),
             Who::AdminUser => cookie_headers(self.admin_cookie.as_str()),
+            Who::FederatedLimitedUser => cookie_headers(self.federated_cookie.as_str()),
+            Who::FederatedAdminUser => cookie_headers(self.federated_admin_cookie.as_str()),
             Who::OAuthOnRest => vec![("authorization", &self.oauth_token)],
         }
     }
@@ -595,6 +670,21 @@ impl Fixture {
             ("PATCH", "/api/admin/tokens/{id}" | "/api/admin/trackers/{id}") => {
                 Some(json!({"name": "renamed"}))
             }
+            ("POST", "/api/admin/group-mappings/preview") => Some(json!({"rules": []})),
+            ("PUT", "/api/admin/group-mappings") => Some(json!({
+                "rules": [],
+                "expected": {
+                    "gain": 0,
+                    "lose": 0,
+                    "change": 0,
+                    "unknown_groups": 0,
+                    "admins_local": 1,
+                    "admins_after": 1,
+                    "admins_unknown_groups": 0,
+                    "actor_loses_access": false
+                },
+                "expected_before": []
+            })),
             ("POST", "/api/admin/tokens/{id}/rotate") => Some(json!({})),
             ("POST", "/api/admin/trackers") => Some(json!({
                 "name": "matrix-new-tracker",
@@ -644,6 +734,28 @@ async fn call(fixture: &Fixture, method: &str, path: &str, who: Who) -> Reply {
         Body::empty()
     };
     send(&fixture.app, builder.body(body).expect("request")).await
+}
+
+#[tokio::test]
+async fn a_federated_admin_writes_trackers_only_from_this_origin() {
+    let fixture = fixture().await;
+    for (method, path) in [
+        ("POST", "/api/admin/trackers"),
+        ("PUT", "/api/admin/trackers/{id}/credential"),
+        ("PUT", "/api/admin/repos/assignment"),
+    ] {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(fixture.uri(path, method))
+            .header("cookie", fixture.federated_admin_cookie.as_str())
+            .header("origin", "https://elsewhere.example")
+            .header("host", "localhost:8000");
+        let (body, _, _) = Fixture::body(path, method);
+        builder = builder.header("content-type", "application/json");
+        let body = Body::from(body.expect("a write body").to_string());
+        let reply = send(&fixture.app, builder.body(body).expect("request")).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
 }
 
 #[tokio::test]

@@ -5,10 +5,11 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::auth::{AccessLevel, UserOut};
+use crate::federated::LoginMethod;
 
 /// The signed-in User.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -27,6 +28,8 @@ pub struct MeOut {
     pub must_change_password: bool,
     /// Whether signing in needs a second step.
     pub totp_enabled: bool,
+    /// How the User signs in.
+    pub login_method: LoginMethod,
 }
 
 impl From<UserOut> for MeOut {
@@ -39,6 +42,7 @@ impl From<UserOut> for MeOut {
             repos: user.repos,
             must_change_password: user.must_change_password,
             totp_enabled: user.totp_enabled,
+            login_method: user.login_method,
         }
     }
 }
@@ -46,10 +50,21 @@ impl From<UserOut> for MeOut {
 /// A problem an admin should see.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AuthWarningOut {
-    /// The problem, such as `totp_key_unreadable`.
+    /// The problem, such as `totp_key_unreadable` or `tracker_failing`.
     pub code: String,
-    /// How many Users it affects.
-    pub affected: u64,
+    /// How many Users it affects, for a 2FA key warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected: Option<u64>,
+    /// Failing Trackers named by a `tracker_failing` warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<String>,
+}
+
+/// The provider login button, when an identity provider is configured.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ProviderLoginOut {
+    /// The label of the provider login button.
+    pub button_label: String,
 }
 
 /// What the web UI asks first.
@@ -63,9 +78,82 @@ pub struct AuthStateOut {
     pub totp_available: bool,
     /// Whether this instance can ask for a captcha.
     pub captcha_available: bool,
+    /// The provider login button, or null when provider login is off.
+    pub provider: Option<ProviderLoginOut>,
     /// Problems, sent to admins only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<AuthWarningOut>>,
+}
+
+/// The body of `POST /api/auth/link`.
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPreviewBody {
+    /// The single-use link secret.
+    pub token: String,
+}
+
+impl fmt::Debug for LinkPreviewBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkPreviewBody")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The User a live link names.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LinkPreviewOut {
+    /// The User's username.
+    pub username: String,
+}
+
+/// The body of `POST /api/auth/oidc/start`.
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OidcStartBody {
+    /// The same-install page to return to after login.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// The single-use link secret, when signing in through a link.
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+impl fmt::Debug for OidcStartBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcStartBody")
+            .field("next", &self.next)
+            .field("link", &self.link.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Where the browser goes to start the provider login.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OidcStartOut {
+    /// The provider authorization URL.
+    pub authorize_url: String,
+}
+
+/// A single-use link an admin created for a User.
+///
+/// The URL holds the link secret, so `Debug` redacts it.
+#[derive(Clone, Serialize, ToSchema)]
+pub struct UserLinkOut {
+    /// The login URL that carries the link secret.
+    pub url: String,
+    /// When the link expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for UserLinkOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserLinkOut")
+            .field("url", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// What a sign-in step answers.
@@ -154,4 +242,96 @@ pub struct SessionOut {
 pub struct SessionListOut {
     /// Newest activity first.
     pub items: Vec<SessionOut>,
+}
+
+/// One Group mapping rule in a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMappingRuleIn {
+    /// The provider group name, matched exactly.
+    pub group: String,
+    /// The Access level the rule grants.
+    pub access_level: AccessLevel,
+    /// Whether the rule covers every Repo.
+    #[serde(default)]
+    pub all_repos: bool,
+    /// The Repo names of a limited Scope.
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+/// One Group mapping rule as returned by the admin API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingRuleOut {
+    /// The provider group name.
+    pub group: String,
+    /// The Access level the rule grants.
+    pub access_level: AccessLevel,
+    /// Whether the rule covers every Repo.
+    pub all_repos: bool,
+    /// The Repo names of a limited Scope.
+    pub repos: Vec<String>,
+}
+
+/// The Group mapping rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingListOut {
+    /// Every rule, ordered by group name.
+    pub rules: Vec<GroupMappingRuleOut>,
+}
+
+/// The body of a preview request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMappingPreviewIn {
+    /// The rules to evaluate the preview for.
+    pub rules: Vec<GroupMappingRuleIn>,
+}
+
+/// The body of a save request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMappingUpdateIn {
+    /// The rules to save.
+    pub rules: Vec<GroupMappingRuleIn>,
+    /// The preview the admin confirmed.
+    pub expected: GroupMappingPreviewOut,
+    /// The rule list the page started from.
+    pub expected_before: Vec<GroupMappingRuleOut>,
+}
+
+/// What saving the Group mapping would do to Users and admins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingPreviewOut {
+    /// Users who gain access or a broader Scope.
+    pub gain: u64,
+    /// Users who lose access completely.
+    pub lose: u64,
+    /// Users who get less or different access.
+    pub change: u64,
+    /// Federated Users whose groups are unknown or not stored yet.
+    pub unknown_groups: u64,
+    /// Active local admins, who can always sign in.
+    pub admins_local: u64,
+    /// Admins who can sign in after the save.
+    pub admins_after: u64,
+    /// Federated admins whose groups are unknown.
+    pub admins_unknown_groups: u64,
+    /// Whether the acting federated admin loses access by this save.
+    pub actor_loses_access: bool,
+}
+
+/// The result of saving the Group mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GroupMappingSaveOut {
+    /// The saved rules.
+    pub rules: Vec<GroupMappingRuleOut>,
+    /// Users who gained access.
+    pub gain: u64,
+    /// Users who lost access completely.
+    pub lose: u64,
+    /// Users who got less or different access.
+    pub change: u64,
+    /// Federated Users whose groups are unknown or not stored yet.
+    pub unknown_groups: u64,
 }

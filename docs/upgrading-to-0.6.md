@@ -1,27 +1,74 @@
 # Upgrading to 0.6
 
 Version 0.6 moves Issue links and remembered closes to Trackers and replaces the
-`github_issue_*` response fields with an `issue` object.
+`github_issue_*` response fields with an `issue` object. It also adds identity
+provider login through one OIDC provider and Group mapping rules.
 
 ## Before you start
 
-1. Stop every FlakeRadar server that runs 0.5.0 or older. The migration drops
-   columns that those servers read.
+Run the Docker Compose commands on this page in the directory that holds
+`docker-compose.yml` and `.env`. Run them in the order shown.
 
-2. Back up the database. The backup is the only rollback path:
+1. Stop every FlakeRadar server that runs 0.5.0 or older. The migration drops
+   columns that those servers read. With Docker Compose, stop only the server,
+   because the backup needs the database:
 
    ```bash
-   pg_dump -U flakeradar -d flakeradar --clean --if-exists > flakeradar-before-0.6.sql
-   test -s flakeradar-before-0.6.sql
+   docker compose stop flakeradar
    ```
 
-3. Set `FLAKERADAR_ENCRYPTION_KEY` and back up the key. Keep the key that the
-   0.5 install already uses for 2FA when one is set. Credentials are stored
-   encrypted with it, so set it before the first 0.6 start:
+2. Back up the database and the old `.env`. These two files are the only
+   rollback path. The old `.env` holds the old setting names and the GitHub
+   token. With Docker Compose the database runs in the `db` service:
 
    ```bash
-   # only when the 0.5 install has no key yet
-   export FLAKERADAR_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+   mkdir -p ~/flakeradar-backup
+   chmod 700 ~/flakeradar-backup
+   test -e ~/flakeradar-backup/env-before-0.6 || cp .env ~/flakeradar-backup/env-before-0.6
+   docker compose up -d --wait db
+   test ! -e ~/flakeradar-backup/before-0.6.sql &&
+     docker compose exec -T db sh -c 'pg_dump -U flakeradar -d "$POSTGRES_DB" --clean --if-exists' > ~/flakeradar-backup/before-0.6.sql.part &&
+     tail -n 10 ~/flakeradar-backup/before-0.6.sql.part | grep -q 'PostgreSQL database dump complete' &&
+     mv ~/flakeradar-backup/before-0.6.sql.part ~/flakeradar-backup/before-0.6.sql &&
+     echo 'backup complete'
+   ```
+
+   Continue only when the last command prints `backup complete`. The command
+   does not replace an existing `before-0.6.sql`. If that file is from an
+   earlier attempt, move it to a different name first. Do not make this backup
+   after 0.6 started.
+
+   With a release binary and your own PostgreSQL, save your environment file.
+   Then run the dump with your database URL:
+
+   ```bash
+   test ! -e ~/flakeradar-backup/before-0.6.sql &&
+     pg_dump "$FLAKERADAR_DATABASE_URL" --clean --if-exists > ~/flakeradar-backup/before-0.6.sql.part &&
+     mv ~/flakeradar-backup/before-0.6.sql.part ~/flakeradar-backup/before-0.6.sql &&
+     echo 'backup complete'
+   ```
+
+   See [Back up and restore the database](runbooks/backup-restore.md).
+
+3. Set `FLAKERADAR_ENCRYPTION_KEY` and back up the key. FlakeRadar encrypts
+   Tracker credentials with it, so set it before the first 0.6 start. Keep the
+   key of the 0.5 install when one is set.
+
+   With Docker Compose, the key must be in `.env`. An `export` on the host does
+   not reach the container. This command adds a key only when `.env` has none:
+
+   ```bash
+   grep -qE '^[[:space:]]*(export )?FLAKERADAR_ENCRYPTION_KEY(_FILE)?[[:space:]]*=[[:space:]]*[^[:space:]]' .env ||
+     printf '\nFLAKERADAR_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> .env
+   cp .env ~/flakeradar-backup/env-with-key
+   ```
+
+   With a release binary, when 0.5 has no key yet, add the output of this
+   command to the environment file of the server as
+   `FLAKERADAR_ENCRYPTION_KEY`:
+
+   ```bash
+   openssl rand -base64 32
    ```
 
 4. Rename the filing settings in the environment or `.env`:
@@ -36,25 +83,78 @@ Version 0.6 moves Issue links and remembered closes to Trackers and replaces the
    | `FLAKERADAR_GITHUB_CLOSE_FIXED` | `FLAKERADAR_CLOSE_FIXED` |
    | `FLAKERADAR_GITHUB_REOPEN_DAYS` | `FLAKERADAR_REOPEN_DAYS` |
 
-5. Unset `FLAKERADAR_GITHUB_TOKEN` and `FLAKERADAR_GITHUB_ISSUE_LABEL`. Any old
-   name that is still set stops start-up and names its replacement or the
-   Trackers page; the old token is not imported.
+5. Delete `FLAKERADAR_GITHUB_TOKEN` and `FLAKERADAR_GITHUB_ISSUE_LABEL` from
+   `.env` and from the environment. A line that is still present with an empty
+   value also stops start-up. The error names the replacement setting or the
+   Trackers page. FlakeRadar does not import the old token.
 
-6. Start the 0.6 server. It runs the migration in one transaction. If the
-   migration fails, the database keeps the 0.5 schema and rows.
-   The migration creates a default GitHub Tracker only when a legacy Issue link
-   or remembered close exists. An install with neither has no Tracker yet.
+6. Start the 0.6 server. With Docker Compose, get the 0.6 source first:
+
+   ```bash
+   git fetch --tags &&
+     git checkout v0.6.0 &&
+     docker compose up -d --build
+   ```
+
+   The server runs migrations `0011_oidc`, `0012_trackers` and
+   `0013_group_mappings` in one transaction. If a migration fails, the database
+   keeps the 0.5 schema and rows. The migration creates a default GitHub Tracker
+   only when a legacy Issue link or remembered close exists. An install with
+   neither has no Tracker yet.
 
 7. Enter the GitHub token on the default GitHub Tracker on the Trackers page.
-   Add a GitHub Tracker first when the list is empty.
+   Add a GitHub Tracker first when the list is empty (the first Tracker becomes
+   the default Tracker).
 
 8. Set the label on that Tracker when the old label was not `flakeradar`.
+
+## Identity provider login and Group mapping
+
+Identity provider login is optional in 0.6. An install that sets no
+`FLAKERADAR_OIDC_*` variable keeps password login only, and the migration keeps
+every local User, password and 2FA secret. To connect a provider after the
+upgrade, follow [Set up an identity provider](oidc/index.md).
+
+Set `FLAKERADAR_PUBLIC_URL` and the `FLAKERADAR_OIDC_*` variables in the
+environment or `.env`, then restart the server. With Docker Compose, change
+`.env` and create the container again. An `export` on the host does not reach
+the container. Register `<FLAKERADAR_PUBLIC_URL>/api/auth/oidc/callback` as the
+redirect URI at the provider. A partial or invalid provider configuration stops
+start-up and names the missing or invalid variable.
+
+Keep at least one active local admin. A federated admin does not count for the
+last-admin rule. Without an active local admin, the server logs an error at
+start-up and admins see a banner. Map provider groups to Access levels and
+Scopes on `/admin/group-mappings`; see [Group mapping](access.md#group-mapping).
+Rules apply to Federated Users only, and local Users keep their access. Only the
+provider's administrators may change a mapped group. See
+[Before you start](oidc/index.md#before-you-start).
+
+## Roll back to 0.5.0
 
 A 0.5.0 server does not start against a database that 0.6 migrated:
 `sea-orm-migration` stops with `Migration file of version '...' is missing`
 when the database has a newer migration than the server knows. Do not start an
-older server after 0.6 migrated the database. To roll back, stop 0.6, restore
-the backup, and start 0.5.0.
+older server on that database. You lose the data that arrived after the backup.
+
+With Docker Compose, run these commands. They put the old `.env` back, replace
+the database with the backup, and start 0.5.0. A command that fails stops the
+ones after it.
+
+```bash
+docker compose stop flakeradar &&
+  tail -n 10 ~/flakeradar-backup/before-0.6.sql | grep -q 'PostgreSQL database dump complete' &&
+  cp ~/flakeradar-backup/env-before-0.6 .env &&
+  git checkout v0.5.0 &&
+  docker compose up -d --wait db &&
+  docker compose exec -T db sh -c 'psql -U flakeradar -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE);" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER flakeradar;"' &&
+  docker compose exec -T db sh -c 'psql -U flakeradar -d "$POSTGRES_DB" -q -v ON_ERROR_STOP=1' < ~/flakeradar-backup/before-0.6.sql &&
+  docker compose up -d --build flakeradar
+```
+
+With a release binary, stop 0.6. Restore `before-0.6.sql` as
+[Restore with a release binary](runbooks/backup-restore.md#release-binary)
+describes. Then start the 0.5.0 binary with the old environment.
 
 Until you enter the token, links are kept, and nothing is filed or checked.
 
@@ -82,6 +182,6 @@ The HTTP answers that carry `issue`:
 
 The MCP tools that carry `issue`:
 
-- `top_flaky_tests`, `search_tests`, `get_test`, `link_issue`, `unlink_issue`
-- `top_flaky_jobs`, `search_jobs`, `get_job`, `link_issue`, `unlink_issue`
-- `ci_run_failures`
+`top_flaky_tests`, `search_tests`, `get_test`, `top_flaky_jobs`,
+`search_jobs`, `get_job`, `link_issue` and `unlink_issue` (each for Tests and
+for Jobs), and `ci_run_failures`.

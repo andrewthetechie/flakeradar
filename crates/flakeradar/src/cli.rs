@@ -317,7 +317,7 @@ pub async fn admin_reset_password(
 ) -> anyhow::Result<()> {
     let pool = admin_pool(settings).await?;
     let now = SystemClock.now();
-    let user = flakeradar_db::auth::find_user_by_username(&pool, username)
+    let user = flakeradar_db::auth::find_user_by_username(&pool, username, now)
         .await
         .context("looking up the User")?
         .ok_or_else(|| anyhow::anyhow!("no User named '{username}'"))?;

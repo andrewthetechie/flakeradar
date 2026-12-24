@@ -3,7 +3,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Root from "./Root";
+import Root, { WarningBanner } from "./Root";
 import { returnTargetFrom } from "./routes";
 import { anAuthState, aMe, jsonResponse, stubAuthFetch } from "../test/authStub";
 import { aTest } from "../test/fixtures";
@@ -28,6 +28,7 @@ function stubSignedIn(user: Me) {
     ["/api/account/mcp-clients", () => jsonResponse(200, { items: [] })],
     ["/api/account/activity", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/users", () => jsonResponse(200, { items: [], total: 0 })],
+    ["/api/admin/group-mappings", () => jsonResponse(200, { rules: [] })],
     ["/api/admin/tokens", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/trackers", () => jsonResponse(200, { items: [], total: 0 })],
     ["/api/admin/repos", () => jsonResponse(200, { items: [], total: 0 })],
@@ -166,12 +167,60 @@ describe("the shell", () => {
     expect(urls).toEqual(["/api/auth/state"]);
   });
 
+  it("signed out, a link secret is read from the fragment and removed before the rewrite", async () => {
+    at("/login#link=secret-root-1");
+    stubAuthFetch([
+      ["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))],
+      ["/api/auth/link", () => jsonResponse(200, { username: "carol" })],
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getByText("carol")).toBeInTheDocument());
+    await wait(() => expect(window.location.hash).toBe(""));
+    expect(window.location.pathname + window.location.search).toBe("/login");
+  });
+
+  it("signed in, a link fragment is removed from the address", async () => {
+    at("/login#link=secret-root-2");
+    stubAuthFetch([...stubSignedIn(aMe({ access_level: "admin" }))]);
+    render(<Root />);
+    await wait(() => expect(screen.getByLabelText("Repo")).toBeInTheDocument());
+    await wait(() => expect(window.location.hash).toBe(""));
+  });
+
+  it("a link pasted into an open tab reloads for a link fragment only", async () => {
+    at("/login");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
+    const reload = vi.fn();
+    vi.stubGlobal("location", { hash: "#other=1", reload });
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(reload).not.toHaveBeenCalled();
+    vi.stubGlobal("location", { hash: "#link=abc", reload });
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
   it("an explicit /login?next= keeps its own target", async () => {
     at("/login?next=%2F%3Frepo%3Dx");
     stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
     render(<Root />);
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     await wait(() => expect(window.location.search).toBe("?next=%2F%3Frepo%3Dx"));
+  });
+
+  it("a provider refusal keeps its code in the address so a reload shows it again", async () => {
+    at("/login?provider_error=no_group_match");
+    stubAuthFetch([["/api/auth/state", () => jsonResponse(200, anAuthState({ user: null }))]]);
+    render(<Root />);
+    await wait(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("None of your groups grants access"),
+    );
+    await wait(() =>
+      expect(window.location.pathname + window.location.search).toBe(
+        "/login?provider_error=no_group_match",
+      ),
+    );
   });
 
   it("must_change_password shows the gate, not the dashboard", async () => {
@@ -200,6 +249,12 @@ describe("the shell", () => {
     at("/admin/users");
     window.dispatchEvent(new PopStateEvent("popstate"));
     await wait(() => expect(screen.getByRole("heading", { name: "Users" })).toBeInTheDocument());
+
+    at("/admin/group-mappings");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await wait(() =>
+      expect(screen.getByRole("heading", { name: "Group mapping" })).toBeInTheDocument(),
+    );
   });
 
   it("a non-admin on an admin path sees the dashboard", async () => {
@@ -254,6 +309,56 @@ describe("the shell", () => {
     expect(screen.queryByRole("heading", { name: "Users" })).toBeNull();
   });
 
+  it("shows only the no-local-admin banner when no 2FA key warning is present", async () => {
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () =>
+          jsonResponse(
+            200,
+            anAuthState({
+              user: aMe({ access_level: "admin" }),
+              warnings: [{ code: "no_local_admin", affected: 0 }],
+            }),
+          ),
+      ],
+      ...stubSignedIn(aMe({ access_level: "admin" })).slice(1),
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
+    expect(screen.getByRole("alert")).toHaveTextContent("No active local admin exists.");
+    expect(screen.queryByText(/2FA secrets cannot be decrypted/)).toBeNull();
+  });
+
+  it("shows both admin banners at the same time", async () => {
+    stubAuthFetch([
+      [
+        "/api/auth/state",
+        () =>
+          jsonResponse(
+            200,
+            anAuthState({
+              user: aMe({ access_level: "admin" }),
+              warnings: [
+                { code: "totp_key_unreadable", affected: 2 },
+                { code: "no_local_admin", affected: 0 },
+              ],
+            }),
+          ),
+      ],
+      ...stubSignedIn(aMe({ access_level: "admin" })).slice(1),
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts[0]).toHaveTextContent("2FA secrets cannot be decrypted.");
+    expect(alerts[1]).toHaveTextContent("No active local admin exists.");
+    expect(alerts[1]).toHaveTextContent("create an admin User with a password");
+    expect(alerts[0].parentElement).toBe(alerts[1].parentElement);
+    expect(alerts[0]).toHaveClass("rounded-lg");
+    expect(alerts[1]).toHaveClass("rounded-lg");
+  });
+
   it("the admin sees the unreadable-key banner with the affected count and the repair", async () => {
     stubAuthFetch([
       [
@@ -282,6 +387,43 @@ describe("the shell", () => {
       "FLAKERADAR_ENCRYPTION_KEY (or FLAKERADAR_ENCRYPTION_KEY_FILE)",
     );
     expect(banner).toHaveTextContent("FLAKERADAR_ENCRYPTION_KEY_PREVIOUS");
+  });
+
+  it("renders a failing-Tracker banner naming up to five and counting the rest", () => {
+    render(
+      <WarningBanner
+        warnings={[
+          {
+            code: "tracker_failing",
+            trackers: ["GitHub", "GitLab", "Forgejo", "Jira", "Linear", "Extra", "More"],
+          },
+        ]}
+      />,
+    );
+    const banner = screen.getByRole("alert");
+    expect(banner).toHaveTextContent(
+      'Trackers "GitHub", "GitLab", "Forgejo", "Jira", "Linear" and 2 more are failing.',
+    );
+    expect(banner).not.toHaveTextContent("Extra");
+    expect(banner).not.toHaveTextContent("More");
+    expect(banner.querySelector("a")).toHaveAttribute("href", "/admin/trackers");
+    expect(banner).toHaveTextContent("to see the errors and test the connections.");
+  });
+
+  it("renders one failing Tracker as singular and both warnings together", () => {
+    render(
+      <WarningBanner
+        warnings={[
+          { code: "totp_key_unreadable", affected: 1 },
+          { code: "tracker_failing", trackers: ["GitHub"] },
+        ]}
+      />,
+    );
+    const banners = screen.getAllByRole("alert");
+    expect(banners).toHaveLength(2);
+    expect(banners[0]).toHaveTextContent("1 user has 2FA enabled");
+    expect(banners[1]).toHaveTextContent('Tracker "GitHub" is failing.');
+    expect(banners[1]).toHaveTextContent("to see the error and test the connection.");
   });
 
   it("a 401 from a signed-in call rewrites to /login with the current page as next", async () => {
@@ -324,5 +466,38 @@ describe("the shell", () => {
     await wait(() => expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument());
     expect(signedOut).toBe(true);
     await wait(() => expect(window.location.pathname).toBe("/login"));
+    expect(screen.queryByText(/identity provider may still be open/)).toBeNull();
+  });
+
+  it("sign out of a federated User notes that the provider session may still be open", async () => {
+    const user = userEvent.setup();
+    let signedOut = false;
+    const federated = aMe({ login_method: "federated" });
+    stubAuthFetch([
+      [
+        "/api/auth/logout",
+        () => {
+          signedOut = true;
+          return new Response(null, { status: 204 });
+        },
+      ],
+      [
+        "/api/auth/state",
+        () => jsonResponse(200, anAuthState({ user: signedOut ? null : federated })),
+      ],
+      ["/api/repos", () => jsonResponse(200, [])],
+      ["/api/summary", () => jsonResponse(200, emptySummary())],
+      ["/api/tests", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+      ["/api/reports/summary", () => jsonResponse(200, { pending: 0, failed: 0 })],
+      ["/api/jobs/summary", () => jsonResponse(200, { pipelines: [] })],
+      ["/api/jobs", () => jsonResponse(200, { items: [], total: 0, page: 1, page_size: 50 })],
+    ]);
+    render(<Root />);
+    await wait(() => expect(screen.getByRole("button", { name: /ada/ })).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /ada/ }));
+    await user.click(screen.getByRole("menuitem", { name: "Log out" }));
+    await wait(() =>
+      expect(screen.getByText(/identity provider may still be open/)).toBeInTheDocument(),
+    );
   });
 });

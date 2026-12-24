@@ -8,11 +8,12 @@
 
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use chrono::{DateTime, NaiveDate, TimeZone as _, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone as _, Utc};
 use flakeradar_core::auth::{AccessLevel, AuditOutcome, CallerKind};
 use flakeradar_db::audit::AuditFilter;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use utoipa::ToSchema;
 
 use crate::app::AppState;
 use crate::caller::Auth;
@@ -22,15 +23,17 @@ use crate::extract::{ApiJson, ApiPath, ApiQuery, FromJsonObject, Validate, body_
 pub mod admin_audit;
 pub mod admin_tokens;
 pub mod admin_users;
+pub mod group_mappings;
 
 use admin_audit::{export_audit_csv, list_audit, list_audit_reads};
 use admin_tokens::{
     create_token, get_token, list_tokens, revoke_token, rotate_token, update_token,
 };
 use admin_users::{
-    create_user, delete_user, disable_user, enable_user, get_user, list_users, reset_password,
-    reset_totp, update_user,
+    cancel_user_link, create_user, create_user_link, delete_user, disable_user, enable_user,
+    get_user, list_users, reset_password, reset_totp, update_user,
 };
+use group_mappings::{list_group_mappings, preview_group_mappings, save_group_mappings};
 
 /// The largest page an admin list returns.
 const ADMIN_LIMIT_MAX: i64 = 200;
@@ -50,10 +53,22 @@ pub fn router() -> axum::Router<AppState> {
         .route("/api/admin/users/{id}/enable", post(enable_user))
         .route("/api/admin/users/{id}/password", post(reset_password))
         .route("/api/admin/users/{id}/totp/reset", post(reset_totp))
+        .route(
+            "/api/admin/users/{id}/link",
+            post(create_user_link).delete(cancel_user_link),
+        )
         .route("/api/admin/tokens", get(list_tokens).post(create_token))
         .route("/api/admin/tokens/{id}", get(get_token).patch(update_token))
         .route("/api/admin/tokens/{id}/rotate", post(rotate_token))
         .route("/api/admin/tokens/{id}/revoke", post(revoke_token))
+        .route(
+            "/api/admin/group-mappings",
+            get(list_group_mappings).put(save_group_mappings),
+        )
+        .route(
+            "/api/admin/group-mappings/preview",
+            post(preview_group_mappings),
+        )
         .route("/api/admin/audit", get(list_audit))
         .route("/api/admin/audit/reads", get(list_audit_reads))
         .route("/api/admin/audit.csv", get(export_audit_csv))
@@ -242,26 +257,24 @@ pub(super) fn parse_bound(text: &str, end_of_day: bool) -> Result<DateTime<Utc>,
     };
     if end_of_day {
         let next = day.succ_opt().unwrap_or(day);
-        let midnight = next
-            .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad date"))?;
-        Ok(Utc.from_utc_datetime(&midnight) - chrono::Duration::nanoseconds(1))
+        Ok(
+            Utc.from_utc_datetime(&next.and_time(NaiveTime::MIN))
+                - chrono::Duration::nanoseconds(1),
+        )
     } else {
-        let midnight = day
-            .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "bad date"))?;
-        Ok(Utc.from_utc_datetime(&midnight))
+        Ok(Utc.from_utc_datetime(&day.and_time(NaiveTime::MIN)))
     }
 }
 
 /// The create User request body.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserBody {
     /// The username.
     pub username: String,
-    /// The initial password.
-    pub password: String,
+    /// The initial password; absent or null creates a federated User.
+    #[serde(default)]
+    pub password: Option<String>,
     /// The Access level.
     pub access_level: AccessLevel,
     /// Whether the Scope covers every Repo.
@@ -276,7 +289,7 @@ impl std::fmt::Debug for CreateUserBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CreateUserBody")
             .field("username", &self.username)
-            .field("password", &"<redacted>")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("access_level", &self.access_level)
             .field("all_repos", &self.all_repos)
             .field("repos", &self.repos)
@@ -475,7 +488,7 @@ impl FromJsonObject for RotateTokenBody {
 }
 
 /// Decodes an object into a serde type, naming the field on failure.
-fn decode_object<T: serde::de::DeserializeOwned>(
+pub(super) fn decode_object<T: serde::de::DeserializeOwned>(
     object: &Map<String, Value>,
 ) -> crate::error::ApiResult<T> {
     serde_json::from_value(Value::Object(object.clone()))

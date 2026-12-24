@@ -19,8 +19,9 @@ use std::future::ready;
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
 use flakeradar_core::dto::lax_bool;
 use flakeradar_core::lax;
 use flakeradar_core::{
@@ -139,7 +140,7 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let content_type = req
             .headers()
-            .get(header::CONTENT_TYPE)
+            .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let bytes = Bytes::from_request(req, state)
@@ -573,6 +574,47 @@ pub(crate) fn body_error(rejection: &axum::extract::rejection::BytesRejection) -
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Reading the request body failed: {rejection}"),
         ),
+    }
+}
+
+/// A JSON body that holds secrets.
+///
+/// The app's usual extractor quotes a refused value back to the client; this one
+/// never repeats any of the body.
+pub struct SecretJson<T>(pub T);
+
+impl<T> std::fmt::Debug for SecretJson<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretJson(..)")
+    }
+}
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for SecretJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // A cross-site form cannot send JSON without a preflight.
+        let json = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+        if !json {
+            return Err(ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            ));
+        }
+        let bytes = Bytes::from_request(req, state).await.map_err(|refusal| {
+            ApiError::new(refusal.status(), "The request body cannot be read")
+        })?;
+        serde_json::from_slice(&bytes).map(Self).map_err(|_error| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The request body must be a JSON object with the documented fields",
+            )
+        })
     }
 }
 

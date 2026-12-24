@@ -13,7 +13,7 @@ use flakeradar_db::DbError;
 use flakeradar_db::entities::repos;
 use flakeradar_db::trackers::{
     self, AssignmentError, NewTracker, RepoAssignmentChoice, RepoForge, ResolveAssignmentError,
-    SealedCredential, TrackerError, TrackerPatch,
+    SealedCredential, TrackerError, TrackerHealth, TrackerPatch,
 };
 use flakeradar_test_support::{
     FIXTURE_INSTANT, TestDb, make_project, make_test_case, make_tracker,
@@ -435,6 +435,60 @@ async fn a_success_clears_the_error_and_its_time() {
     assert_eq!(row.last_error, None);
     assert_eq!(row.last_error_at, None);
     assert!(row.last_success_at.is_some());
+}
+
+#[tokio::test]
+async fn tracker_health_reports_enabled_failing_rows_in_name_order() {
+    let db = TestDb::new().await.expect("a test database");
+    let alpha = insert(&db, &github("Alpha", false, None)).await;
+    let beta = insert(&db, &github("Beta", false, None)).await;
+    let gamma = insert(&db, &github("Gamma", false, None)).await;
+    let delta = insert(&db, &github("Delta", false, None)).await;
+    trackers::mark_tracker_error(db.connection(), beta, FIXTURE_INSTANT, "boom")
+        .await
+        .expect("the error stores");
+    trackers::set_tracker_enabled(db.connection(), gamma, false, FIXTURE_INSTANT)
+        .await
+        .expect("the Tracker disables")
+        .expect("the Tracker exists");
+    trackers::mark_tracker_error(db.connection(), gamma, FIXTURE_INSTANT, "quiet")
+        .await
+        .expect("the error stores");
+    trackers::mark_tracker_error(db.connection(), delta, FIXTURE_INSTANT, "fixed")
+        .await
+        .expect("the error stores");
+    trackers::mark_tracker_success(db.connection(), delta, FIXTURE_INSTANT)
+        .await
+        .expect("the success clears the error");
+
+    assert_eq!(
+        trackers::tracker_health(db.connection())
+            .await
+            .expect("the health reads"),
+        vec![
+            TrackerHealth {
+                name: "Alpha".to_owned(),
+                enabled: true,
+                failing: false,
+            },
+            TrackerHealth {
+                name: "Beta".to_owned(),
+                enabled: true,
+                failing: true,
+            },
+            TrackerHealth {
+                name: "Delta".to_owned(),
+                enabled: true,
+                failing: false,
+            },
+            TrackerHealth {
+                name: "Gamma".to_owned(),
+                enabled: false,
+                failing: false,
+            },
+        ]
+    );
+    let _ = alpha;
 }
 
 #[tokio::test]

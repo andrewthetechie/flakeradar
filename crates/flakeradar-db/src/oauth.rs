@@ -19,7 +19,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::audit::{self, AuditRecord};
 use crate::auth::{hash_secret, random_secret};
 use crate::error::DbError;
-use crate::sql::{get, one, optional_timestamp, rows, timestamp};
+use crate::sql::{bigint_array, get, one, optional_timestamp, required_one, rows, timestamp};
 
 /// How long an authorization request waits for the User's decision.
 pub const REQUEST_MINUTES: i64 = 10;
@@ -29,6 +29,9 @@ pub const CODE_SECONDS: i64 = 60;
 
 /// How long an access token is accepted.
 pub const ACCESS_SECONDS: i64 = 60 * 60;
+
+/// The shipped time between provider logins, until settings replace it.
+pub const DEFAULT_PROVIDER_LOGIN_MAX_AGE_HOURS: i64 = 24;
 
 /// How long a refresh token is accepted; each rotation starts it again.
 pub const REFRESH_DAYS: i64 = 30;
@@ -161,6 +164,8 @@ pub enum Refusal {
     Target,
     /// The grant refreshed too often; the seconds to wait.
     Throttled(u64),
+    /// The federated User's last provider login is older than the limit.
+    ProviderLoginStale,
 }
 
 /// What a client presents to exchange a code.
@@ -209,6 +214,10 @@ impl std::fmt::Debug for Refresh<'_> {
 
 /// The User and grant behind a live access token, as they are now.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Access carries independent User and grant flags read from one row"
+)]
 pub struct Access {
     /// The User.
     pub user_id: i64,
@@ -226,6 +235,8 @@ pub struct Access {
     pub client_name: String,
     /// Whether the token may only read.
     pub read_only: bool,
+    /// Whether the federated User must sign in through the provider again.
+    pub provider_login_stale: bool,
 }
 
 /// One connected client of a User.
@@ -893,6 +904,7 @@ pub async fn refresh(
     db: &(impl ConnectionTrait + TransactionTrait),
     refresh: Refresh<'_>,
     now: DateTimeWithTimeZone,
+    provider_login_max_age: Duration,
 ) -> Result<Result<Issued, Refusal>, DbError> {
     let hash = hash_secret(refresh.token);
     let transaction = db.begin().await?;
@@ -932,6 +944,18 @@ pub async fn refresh(
         .await?;
         transaction.commit().await?;
         return Ok(Err(Refusal::Grant));
+    }
+    let row = required_one(
+        &transaction,
+        "SELECT password_hash, last_provider_login_at FROM users WHERE id = $1".to_owned(),
+        vec![Value::from(grant.user_id)],
+        "User provider login age",
+    )
+    .await?;
+    let federated = get::<Option<String>>(&row, "password_hash")?.is_none();
+    let last = optional_timestamp(&row, "last_provider_login_at")?;
+    if federated && last.is_none_or(|at| at <= now.to_utc() - provider_login_max_age) {
+        return Ok(Err(Refusal::ProviderLoginStale));
     }
     if timestamp(&token, "expires_at")? <= now.to_utc() || grant.blocked {
         return Ok(Err(Refusal::Grant));
@@ -1013,11 +1037,13 @@ pub async fn authenticate(
     token: &str,
     resource: &str,
     now: DateTimeWithTimeZone,
+    provider_login_max_age: Duration,
 ) -> Result<Option<Access>, DbError> {
     let Some(row) = one(
         db,
         "SELECT g.id AS grant_id, g.client_name, g.last_used_at, t.read_only, u.id AS user_id, \
-                u.username, u.access_level, u.all_repos, u.disabled_at, u.must_change_password \
+                u.username, u.access_level, u.all_repos, u.disabled_at, u.must_change_password, \
+                u.password_hash, u.last_provider_login_at \
            FROM oauth_tokens t \
            JOIN oauth_grants g ON g.id = t.grant_id \
            JOIN users u ON u.id = g.user_id \
@@ -1033,7 +1059,11 @@ pub async fn authenticate(
     else {
         return Ok(None);
     };
-    let access = access_of(db, &row).await?;
+    let mut access = access_of(db, &row).await?;
+    let federated = get::<Option<String>>(&row, "password_hash")?.is_none();
+    let last = optional_timestamp(&row, "last_provider_login_at")?;
+    access.provider_login_stale =
+        federated && last.is_none_or(|at| at <= now.to_utc() - provider_login_max_age);
     let stale = optional_timestamp(&row, "last_used_at")?
         .is_none_or(|used| used <= now.to_utc() - Duration::minutes(1));
     if stale {
@@ -1084,6 +1114,7 @@ async fn access_of(db: &impl ConnectionTrait, row: &QueryResult) -> Result<Acces
         must_change_password: get(row, "must_change_password")?,
         client_name: get(row, "client_name")?,
         read_only: get(row, "read_only")?,
+        provider_login_stale: false,
     })
 }
 
@@ -1153,6 +1184,41 @@ pub(crate) async fn end_grants(
         db,
         "DELETE FROM oauth_grants WHERE user_id = $1",
         vec![Value::from(user_id)],
+    )
+    .await?;
+    Ok(connected)
+}
+
+/// Ends every grant of each named User, answering how many were connections.
+///
+/// The caller must already hold the User rows, so no approval can add a grant
+/// in between.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn end_grants_for(
+    db: &impl ConnectionTrait,
+    user_ids: &[i64],
+    now: DateTimeWithTimeZone,
+) -> Result<u64, DbError> {
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let connected = exec(
+        db,
+        "DELETE FROM oauth_grants g WHERE g.user_id = ANY($1::bigint[]) \
+         AND (EXISTS (SELECT 1 FROM oauth_tokens t \
+           WHERE t.grant_id = g.id AND t.used_at IS NULL AND t.expires_at > $2) \
+         OR EXISTS (SELECT 1 FROM oauth_codes c \
+           WHERE c.grant_id = g.id AND c.used_at IS NULL AND c.expires_at > $2))",
+        vec![bigint_array(user_ids), Value::from(now)],
+    )
+    .await?;
+    let _ = exec(
+        db,
+        "DELETE FROM oauth_grants WHERE user_id = ANY($1::bigint[])",
+        vec![bigint_array(user_ids)],
     )
     .await?;
     Ok(connected)

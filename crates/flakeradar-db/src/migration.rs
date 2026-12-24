@@ -49,9 +49,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0008_auth", include_str!("../migrations/0008_auth.sql")),
     ("0009_login", include_str!("../migrations/0009_login.sql")),
     ("0010_oauth", include_str!("../migrations/0010_oauth.sql")),
+    ("0011_oidc", include_str!("../migrations/0011_oidc.sql")),
     (
         "0012_trackers",
         include_str!("../migrations/0012_trackers.sql"),
+    ),
+    (
+        "0013_group_mappings",
+        include_str!("../migrations/0013_group_mappings.sql"),
     ),
     (
         "0014_tracker_write_keys",

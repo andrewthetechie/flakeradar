@@ -8,14 +8,22 @@
 // /login with the current path and query as the return target, and login sends
 // them back to exactly that page. The hook lives in auth/api.ts; only the
 // return-target rule lives here.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import App from "../App";
 import { ThemeToggle } from "../components/ThemeToggle";
-import { fetchAuthState, logout, setUnauthorizedHandler, type AuthState, type Me } from "./api";
+import {
+  fetchAuthState,
+  logout,
+  setUnauthorizedHandler,
+  type AuthState,
+  type AuthWarning,
+  type Me,
+} from "./api";
 import { AuthContext, type AuthInfo } from "./AuthContext";
 import { AccountPage } from "./AccountPage";
 import { AuthorizePage } from "./AuthorizePage";
 import { AuditPage } from "./admin/AuditPage";
+import { GroupMappingsPage } from "./admin/GroupMappingsPage";
 import { ReposPage } from "./admin/ReposPage";
 import { TokensPage } from "./admin/TokensPage";
 import { TrackersPage } from "./admin/TrackersPage";
@@ -27,8 +35,10 @@ import { UserMenu } from "./UserMenu";
 import {
   currentReturnTarget,
   isAuthPage,
+  linkTokenFromHash,
   loginUrlFor,
   navigate,
+  removeLinkFromFragment,
   returnTargetFrom,
   useLocation,
 } from "./routes";
@@ -40,10 +50,14 @@ export default function Root() {
   // A 401 mid-session ends the signed-in render at once, even before the next
   // state call: the pages' requests would only 401 again.
   const [lostSession, setLostSession] = useState(false);
+  // The provider session note shows on /login after a federated User logs out.
+  const [logoutNote, setLogoutNote] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
-      setState(await fetchAuthState());
+      const nextState = await fetchAuthState();
+      setState(nextState);
+      if (nextState.user !== null) setLogoutNote(false);
       setLostSession(false);
       setLoadError(null);
     } catch (e) {
@@ -68,16 +82,34 @@ export default function Root() {
     void refresh();
   }, [refresh]);
 
+  // A link pasted into an open tab changes only the fragment, which loads nothing.
+  useEffect(() => {
+    const reloadForLink = () => {
+      if (linkTokenFromHash(window.location.hash) !== null) window.location.reload();
+    };
+    window.addEventListener("hashchange", reloadForLink);
+    return () => window.removeEventListener("hashchange", reloadForLink);
+  }, []);
+
+  // A signed-in visitor who opens a link still loses the secret from the address.
+  useLayoutEffect(() => {
+    if (state !== null && (state.setup_required || state.user !== null)) {
+      removeLinkFromFragment();
+    }
+  }, [state]);
+
   const signOut = useCallback(async () => {
+    const federated = state?.user?.login_method === "federated";
     try {
       await logout();
     } catch {
       // A failed logout (the session already died) must not trap the user:
       // the re-read state below is what decides the next page.
     }
+    setLogoutNote(federated);
     await refresh();
     navigate("/login", true);
-  }, [refresh]);
+  }, [refresh, state?.user?.login_method]);
 
   if (state == null) {
     return (
@@ -115,9 +147,6 @@ export default function Root() {
   // query included (`/?repo=x&test=9` comes back after login); /login and
   // /setup keep the `?next=` they already carry.
   if (!me || lostSession) {
-    // Any path of the app is a return target, dashboard and its query included
-    // (`/?repo=x&test=9` comes back after login); /login and /setup keep the
-    // `?next=` they already carry.
     const target = isAuthPage(location.path)
       ? returnTargetFrom(location.search)
       : `${location.path}${location.search}`;
@@ -125,11 +154,18 @@ export default function Root() {
       await refresh();
       navigate(target);
     };
-    const url = loginUrlFor(target);
+    const providerError = new URLSearchParams(location.search).get("provider_error");
+    const url = loginUrlFor(target, providerError);
     return (
       <>
         <Rewrite to={url} />
-        <LoginPage captchaAvailable={state.captcha_available} onSignedIn={onSignedIn} />
+        <LoginPage
+          captchaAvailable={state.captcha_available}
+          provider={state.provider ?? null}
+          next={target}
+          logoutNote={logoutNote}
+          onSignedIn={onSignedIn}
+        />
       </>
     );
   }
@@ -165,6 +201,8 @@ export default function Root() {
         return <AccountPage />;
       case "/admin/users":
         return <UsersPage />;
+      case "/admin/group-mappings":
+        return <GroupMappingsPage />;
       case "/admin/tokens":
         return <TokensPage />;
       case "/admin/trackers":
@@ -215,6 +253,7 @@ function info(
     me,
     totpAvailable: state.totp_available,
     captchaAvailable: state.captcha_available,
+    provider: state.provider ?? null,
     warnings: state.warnings ?? [],
     refresh,
     signOut,
@@ -259,17 +298,47 @@ function PageFrame({ me, auth, children }: { me: Me; auth: AuthInfo; children: R
   );
 }
 
-/** The one banner the contract asks for: stored 2FA secrets cannot be read,
- *  how many Users are affected, and the repair. Shown to admins on every page,
- *  because the moment it matters is a sign-in. */
+/** The admin banners: stored 2FA secrets cannot be read, enabled Trackers are
+ *  failing, or no active local admin exists while provider login is configured.
+ *  Each banner is its own alert and several can show at the same time. */
 export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) {
-  const unreadable = warnings.find((w) => w.code === "totp_key_unreadable");
-  if (!unreadable) return null;
-  const affected = unreadable.affected;
+  const unreadable = warnings.find(
+    (warning): warning is Extract<AuthWarning, { code: "totp_key_unreadable" }> =>
+      warning.code === "totp_key_unreadable",
+  );
+  const failing = warnings.find(
+    (warning): warning is Extract<AuthWarning, { code: "tracker_failing" }> =>
+      warning.code === "tracker_failing",
+  );
+  const noLocalAdmin = warnings.some((warning) => warning.code === "no_local_admin");
+  if (!unreadable && !failing && !noLocalAdmin) return null;
+  return (
+    <div className="mb-4 flex flex-col gap-2">
+      {unreadable && <TotpWarning affected={unreadable.affected} />}
+      {failing && <TrackerWarning names={failing.trackers} />}
+      {noLocalAdmin && <NoLocalAdminWarning />}
+    </div>
+  );
+}
+
+/** The most Tracker names the banner lists before it counts the rest. */
+const MAX_NAMED_TRACKERS = 5;
+
+/** "A", "B" and 2 more, naming at most five Trackers. */
+function trackerNames(names: string[]): string {
+  const shown = names
+    .slice(0, MAX_NAMED_TRACKERS)
+    .map((name) => `"${name}"`)
+    .join(", ");
+  const more = names.length - Math.min(names.length, MAX_NAMED_TRACKERS);
+  return more > 0 ? `${shown} and ${more} more` : shown;
+}
+
+function TotpWarning({ affected }: { affected: number }) {
   return (
     <div
       role="alert"
-      className="mb-4 rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+      className="rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
     >
       <strong>2FA secrets cannot be decrypted.</strong> {affected}{" "}
       {affected === 1 ? "user has" : "users have"} 2FA enabled whose secret the current encryption
@@ -278,6 +347,38 @@ export function WarningBanner({ warnings }: { warnings: AuthInfo["warnings"] }) 
       replaced, also set the old key as FLAKERADAR_ENCRYPTION_KEY_PREVIOUS, so the next start
       re-encrypts every secret under the new key. Each affected user can then turn 2FA off and on
       again, or an admin resets it.
+    </div>
+  );
+}
+
+function TrackerWarning({ names }: { names: string[] }) {
+  const single = names.length === 1;
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>
+        {single ? "Tracker" : "Trackers"} {trackerNames(names)} {single ? "is" : "are"} failing.
+      </strong>{" "}
+      Open the{" "}
+      <a href="/admin/trackers" className="text-link underline-offset-2 hover:underline">
+        Trackers page
+      </a>{" "}
+      to see the {single ? "error" : "errors"} and test the {single ? "connection" : "connections"}.
+    </div>
+  );
+}
+
+function NoLocalAdminWarning() {
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-critical/60 bg-critical/10 px-3.5 py-2.5 text-[13px]"
+    >
+      <strong>No active local admin exists.</strong> Provider login is configured, so a provider
+      failure can lock out every admin. Set a password for an admin User to make them a Local User,
+      or create an admin User with a password.
     </div>
   );
 }

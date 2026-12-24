@@ -230,7 +230,14 @@ pub async fn resolve_request(
         if raw.is_empty() {
             return Err(authentication_required());
         }
-        let session = match resolve_session(state.pool(), &raw, now).await {
+        let session = match resolve_session(
+            state.pool(),
+            &raw,
+            now,
+            state.settings().provider_login_max_age(),
+        )
+        .await
+        {
             Ok(Some(session)) => session,
             Ok(None) => {
                 return Err(

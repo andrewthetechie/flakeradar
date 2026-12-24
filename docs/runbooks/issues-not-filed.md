@@ -7,6 +7,10 @@ system.
 
 ## Confirm
 
+Open `/admin/trackers` as an admin User. The Tracker row shows its enabled
+state, credential state, last success, last error, and live Issue link count.
+Use `Test connection` to call the Tracker.
+
 ```bash
 docker compose logs --since 24h flakeradar | grep 'Tracker'
 ```
@@ -15,12 +19,12 @@ For a release binary, search its log for `Tracker`.
 
 | Log text | Cause | Fix |
 |---|---|---|
-| No line at all | No Tracker is ready for the Repo, or no test or job passed the [filing gate](../github-issues.md#filing-gate). | Use the list below. |
-| Only `Tracker batch finished` with `linked=0 skipped_repos=0 stopped=None` | No candidate passed the filing gate. | Use the list below. |
-| `Tracker issue creation skipped for this Repo`, `status=401` | The Tracker credential is wrong or expired. | Enter a new credential on `/admin/trackers`. |
-| The same text with `status=403`, `404` or `410` | The credential lacks permission, the address or Destination is wrong, or the Destination has issues turned off. | Fix the Tracker address, Destination or credential. |
-| `Tracker unreachable, skipping issue filing` | FlakeRadar cannot connect to the Tracker address. | Allow the connection, or start the plugin service. |
-| `Tracker rate limit; stopping the filing batch` | The Tracker returned `429`. | Wait. A later report starts filing again. |
+| No line at all | You disabled the Tracker, or it has no credential. | Enable the Tracker and enter its credential on `/admin/trackers`. |
+| Only `Tracker batch finished` with `linked=0 skipped_repos=0 stopped=None` | No test or job passed the [filing gate](../github-issues.md#filing-gate). | Do the checks below. |
+| `Tracker issue creation skipped for this Repo`, `status=401` | The credential is wrong or expired. | Enter a new credential on `/admin/trackers`. |
+| The same text, `status=403`, `404` or `410` | The credential lacks `Issues: write` for the Repo, the Repo or Destination is wrong, or issues are off. | Correct the credential, Tracker address, or Repo assignment. |
+| `Tracker unreachable, skipping issue filing` | The server cannot connect to the Tracker. | Allow outbound HTTPS from the server to that address, or start the plugin service. |
+| `Tracker rate limit; stopping the filing batch` | The Tracker limits the credential. | Wait. A later report starts filing again. |
 | `Tracker issue creation failed` | The Tracker refused the issue. The line has the status and the answer. | Read the answer. For a plugin, also run `flakeradar tracker check`. |
 | `plugin answered an invalid ...` | The plugin broke the contract. | Run `flakeradar tracker check` and fix the named step. |
 | `Tracker issue filing could not store its write key` | The database refused the pending key write. | Inspect the database connection. |
@@ -41,29 +45,39 @@ Repo assignment API answers `422` with
 
 If no line explains the missing issue, check in this order:
 
-1. The Tracker must be enabled and have a usable credential. Without
-   `FLAKERADAR_ENCRYPTION_KEY`, no credential can be saved. If the stored
-   credential cannot be decrypted, enter it again.
-2. The Repo uses a Tracker. A Repo with no choice uses the default Tracker. A
-   plugin Tracker also needs a Destination from the Repo or the Tracker's
-   default.
-3. The score and the other filing minimums are met. With the default minimums a
-   `suspect` test gets no issue. The gate reads the score, not the tier.
+1. You enabled the Tracker, its credential is readable, and it has no failing
+   banner. See [Trackers and Repos](../trackers.md).
+2. The Repo uses that Tracker or a default Tracker exists, and its Destination
+   is correct. A plugin Tracker also needs a Destination from the Repo or the
+   Tracker's default.
+3. The score is at least `FLAKERADAR_ISSUE_MIN_SCORE`, and the other minimums
+   are met. With the default minimums a `suspect` test gets no issue. The gate
+   reads the score, not the tier.
 4. Nobody acknowledged the test or job.
-5. The test or job has no live issue link already.
+5. The test or job has no issue link already.
 6. A new report arrived for it. FlakeRadar files issues only after it processes
    a report.
 
 ## Steps
 
-1. Open `/admin/trackers` and fix the Tracker. Changing the address or kind
-   clears the stored credential and pending keys, so enter the credential
-   again. Replacing only the credential keeps pending keys.
-2. Open `/admin/repos` and assign the Repo to a Tracker. Give a plugin Repo a
-   Destination when the Tracker has no default Destination.
+1. Correct the Tracker, credential, Repo assignment, or setting. See
+   [Trackers and Repos](../trackers.md) and
+   [Turn on issue filing](../github-issues.md#turn-on-issue-filing).
+   Changing the address or kind clears the stored credential and pending keys,
+   so enter the credential again. Replacing only the credential keeps pending
+   keys.
+2. For an environment setting, create the container again. `docker compose
+   restart` does not read `.env`.
+
+   ```bash
+   docker compose up -d flakeradar
+   ```
+
 3. Click `Test connection` for a built-in Tracker, or run
    `flakeradar tracker check` for a plugin.
 4. Run the CI job of the flaky test again, so that a new report arrives.
+
+For a release binary, set the variable and restart the process.
 
 ## Check that it worked
 

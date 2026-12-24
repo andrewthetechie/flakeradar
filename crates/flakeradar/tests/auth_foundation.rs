@@ -298,7 +298,8 @@ async fn admin_users_require_a_session_and_protect_the_last_admin() {
         db_auth::resolve_session(
             db.connection(),
             alice_session.trim_start_matches("flakeradar_session="),
-            instant()
+            instant(),
+            Duration::hours(24)
         )
         .await
         .expect("the lookup runs")
@@ -322,7 +323,8 @@ async fn admin_users_require_a_session_and_protect_the_last_admin() {
         db_auth::resolve_session(
             db.connection(),
             alice_session.trim_start_matches("flakeradar_session="),
-            instant()
+            instant(),
+            Duration::hours(24)
         )
         .await
         .expect("the lookup runs")
@@ -1306,7 +1308,7 @@ async fn cli_admin_creates_and_resets_a_user() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let user = db_auth::find_user_by_username(db.connection(), "cliadmin")
+    let user = db_auth::find_user_by_username(db.connection(), "cliadmin", instant())
         .await
         .expect("the lookup runs")
         .expect("the User exists");
@@ -1355,7 +1357,7 @@ async fn cli_admin_creates_and_resets_a_user() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        db_auth::resolve_session(db.connection(), &secret, instant())
+        db_auth::resolve_session(db.connection(), &secret, instant(), Duration::hours(24))
             .await
             .expect("the lookup runs")
             .is_none(),

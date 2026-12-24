@@ -6,10 +6,10 @@ current.
 
 ## Turn on issue filing
 
-Add a GitHub Tracker on the Trackers page in the web UI and enter a fine-grained
+Add a GitHub Tracker on the [Trackers page](trackers.md) in the web UI and enter a fine-grained
 PAT with Issues:write on your repos. The credential is stored encrypted with
 `FLAKERADAR_ENCRYPTION_KEY` and is never shown again. Set the Tracker's issue
-label there too; a new Tracker uses `flakeradar`.
+label there too. A new Tracker uses `flakeradar`.
 
 When a test or job passes the [filing gate](#filing-gate), FlakeRadar opens an
 issue in the repo of that test or job. For a test, the issue contains:
@@ -28,7 +28,8 @@ It opens issues after it processes a report, never while it accepts an upload.
 When GitHub returns a rate-limit error, FlakeRadar stops that batch.
 
 To turn off this feature, disable the Tracker or remove its credential on the
-Trackers page.
+[Trackers page](trackers.md). A failing enabled Tracker shows admins a banner and
+sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 
 If an issue that you expect is missing, follow
 [Issues are not filed](runbooks/issues-not-filed.md).

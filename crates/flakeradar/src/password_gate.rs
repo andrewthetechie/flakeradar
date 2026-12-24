@@ -45,7 +45,14 @@ pub async fn enforce(State(state): State<AppState>, request: Request, next: Next
         && !headers.contains_key(API_KEY_HEADER)
         && let Some(secret) = session_cookie(&headers, state.settings())
     {
-        match resolve_session(state.pool(), &secret, state.clock().now()).await {
+        match resolve_session(
+            state.pool(),
+            &secret,
+            state.clock().now(),
+            state.settings().provider_login_max_age(),
+        )
+        .await
+        {
             Ok(Some(session)) if session.user.must_change_password => {
                 let ip = client_ip(peer, &headers, state.settings().trusted_proxy_nets());
                 let user = Caller::user(

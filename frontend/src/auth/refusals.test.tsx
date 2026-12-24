@@ -55,6 +55,8 @@ function listThenRefuse(items: unknown[], detail = "Refused.") {
       if ((init?.method ?? "GET") !== "GET") {
         return Promise.resolve(jsonResponse(403, { detail }));
       }
+      if (url === "/api/admin/group-mappings")
+        return Promise.resolve(jsonResponse(200, { rules: [] }));
       return /^\/api\/admin\/(users|tokens)\?/.test(url)
         ? Promise.resolve(jsonResponse(200, { items, total: 120 }))
         : unmatched(url);
@@ -69,6 +71,7 @@ function info(overrides: Partial<AuthInfo> = {}): AuthInfo {
     me: aMe({ access_level: "admin" }),
     totpAvailable: true,
     captchaAvailable: true,
+    provider: null,
     warnings: [],
     refresh: vi.fn(async () => {}),
     signOut: vi.fn(async () => {}),
@@ -400,6 +403,10 @@ const aUser = (overrides: Partial<AdminUser> = {}): AdminUser => ({
   created_at: "2026-07-01T00:00:00Z",
   created_by_name: "",
   last_login_at: null,
+  login_method: "local",
+  last_provider_login_at: null,
+  provider_groups: null,
+  link_expires_at: null,
   ...overrides,
 });
 
@@ -445,6 +452,8 @@ describe("admin pages", () => {
     const user = (fields: object) => createdBy({ ...aUser(), ...fields } as AdminUser);
     expect(user({ created_by_name: undefined, created_by: "cli" })).toBe("cli");
     expect(user({ created_by_name: undefined })).toBe("");
+    expect(user({ created_by_name: null, created_by: null })).toBe("");
+    expect(user({ created_by_name: "", created_by: "cli" })).toBe("cli");
   });
 
   it("say why they could not load", async () => {

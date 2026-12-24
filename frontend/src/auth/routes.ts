@@ -57,6 +57,7 @@ export const UI_PATHS = [
   "/setup",
   "/account",
   "/admin/users",
+  "/admin/group-mappings",
   "/admin/tokens",
   "/admin/trackers",
   "/admin/repos",
@@ -68,6 +69,7 @@ export const UI_PATHS = [
 const SIGNED_IN_PATHS: readonly string[] = [
   "/account",
   "/admin/users",
+  "/admin/group-mappings",
   "/admin/tokens",
   "/admin/trackers",
   "/admin/repos",
@@ -93,6 +95,7 @@ export function isAuthPage(path: string): boolean {
  */
 export function safeReturnTarget(raw: string | null | undefined): string {
   if (!raw) return "/";
+  if (raw.length > 2048) return "/";
   if (raw.includes("\\")) return "/";
   // Control characters disappear inside the URL parser and can turn a path
   // into a protocol-relative URL, so they are refused before it runs. `Cc` is
@@ -101,7 +104,11 @@ export function safeReturnTarget(raw: string | null | undefined): string {
   try {
     const url = new URL(raw, window.location.origin);
     if (url.origin !== window.location.origin) return "/";
-    return `${url.pathname}${url.search}${url.hash}`;
+    const target = `${url.pathname}${url.search}${url.hash}`;
+    // The URL parser collapses `.` and `..` segments, so a same-origin target
+    // such as `/..//evil.example` can become `//evil.example`. Refuse it.
+    if (target.startsWith("//")) return "/";
+    return target;
   } catch {
     return "/";
   }
@@ -113,12 +120,31 @@ export function returnTargetFrom(search: string): string {
 }
 
 /** The /login URL that returns to `target` after signing in. `"/"` needs no
- *  next — it is where login lands anyway. */
-export function loginUrlFor(target: string): string {
+ *  next — it is where login lands anyway. A provider refusal code stays in the
+ *  address so a reload explains the refusal again. */
+export function loginUrlFor(target: string, providerError?: string | null): string {
   const params = new URLSearchParams();
   if (target !== "/") params.set("next", target);
+  if (providerError) params.set("provider_error", providerError);
   const q = params.toString();
   return q ? `/login?${q}` : "/login";
+}
+
+/** The single-use link secret in a URL fragment, or null when there is none. */
+export function linkTokenFromHash(hash: string): string | null {
+  const raw = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash).get("link");
+  return raw === null || raw === "" ? null : raw;
+}
+
+/** Removes `link` from the current fragment, keeping the path, query and rest. */
+export function removeLinkFromFragment(): void {
+  if (window.location.hash === "") return;
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  if (!params.has("link")) return;
+  params.delete("link");
+  const rest = params.toString();
+  const clean = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ""}`;
+  window.history.replaceState(null, "", clean);
 }
 
 /** The current path and query as a return target: what the 401 redirect hands
