@@ -6,6 +6,8 @@
 
 // Rust guideline compliant 2026-07-21
 
+use std::collections::HashSet;
+
 use axum::http::Method;
 use opentelemetry::trace::{SpanId, TraceId};
 use serde_json::Value;
@@ -26,11 +28,20 @@ pub(super) fn check(batch: Batch, known: &Known<'_>) -> Vec<Record> {
     if batch.v != 1 {
         return Vec::new();
     }
+    let mut seen_spans = HashSet::new();
     batch
         .records
         .into_iter()
         .take(MAX_RECORDS)
-        .filter_map(|value| parse_record(&value, known))
+        .filter_map(|value| {
+            let record = parse_record(&value, known)?;
+            if let Record::Api { span_id, .. } = &record
+                && !seen_spans.insert(*span_id)
+            {
+                return None;
+            }
+            Some(record)
+        })
         .collect()
 }
 

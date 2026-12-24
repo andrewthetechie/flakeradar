@@ -17,6 +17,7 @@ use crate::telemetry::allow::{self, Signal};
 
 const TRACE: &str = "0123456789abcdef0123456789abcdef";
 const SPAN: &str = "0123456789abcdef";
+const SPAN_2: &str = "fedcba9876543210";
 const NOW: Duration = Duration::from_secs(1_700_000_000);
 
 fn known_routes() -> Vec<String> {
@@ -111,7 +112,7 @@ fn an_unknown_route_script_or_error_type_becomes_other() {
     };
     let records = vec![
         json!({"type":"api","age_ms":5,"trace_id":TRACE,"span_id":SPAN,"method":"GET","route":"/api/secret","status":200,"duration_ms":2}),
-        json!({"type":"api","age_ms":5,"trace_id":TRACE,"span_id":SPAN,"method":"POST","route":"/api/tests/{test_id}","status":null,"duration_ms":2}),
+        json!({"type":"api","age_ms":5,"trace_id":TRACE,"span_id":SPAN_2,"method":"POST","route":"/api/tests/{test_id}","status":null,"duration_ms":2}),
         json!({"type":"error","age_ms":5,"error_type":"CustomError","script":"/assets/secret.js","line":4,"column":9}),
         json!({"type":"error","age_ms":5,"error_type":"TypeError","script":"/assets/index-abc.js","line":4,"column":9}),
     ];
@@ -131,7 +132,7 @@ fn an_unknown_route_script_or_error_type_becomes_other() {
             Record::Api {
                 age_ms: 5,
                 trace_id: TraceId::from_hex(TRACE).expect("trace"),
-                span_id: SpanId::from_hex(SPAN).expect("span"),
+                span_id: SpanId::from_hex(SPAN_2).expect("span"),
                 method: Method::POST,
                 route: Route("/api/tests/{test_id}".to_owned()),
                 status: None,
@@ -150,6 +151,52 @@ fn an_unknown_route_script_or_error_type_becomes_other() {
                 script: Script("/assets/index-abc.js".to_owned()),
                 line: 4,
                 column: 9,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_record_that_repeats_a_span_id_in_its_batch_is_dropped() {
+    let routes = known_routes();
+    let scripts = known_script;
+    let known = Known {
+        routes: &routes,
+        scripts: &scripts,
+    };
+    let record = |trace_id: &str, span_id: &str| {
+        json!({
+            "type":"api","age_ms":1,"trace_id":trace_id,"span_id":span_id,
+            "method":"GET","route":"/api/tests","status":200,"duration_ms":1
+        })
+    };
+    let records = vec![
+        record(TRACE, SPAN),
+        record(TRACE, SPAN),
+        record("ffffffffffffffffffffffffffffffff", SPAN),
+        record(TRACE, SPAN_2),
+    ];
+    let parsed = check(batch(records), &known);
+    assert_eq!(
+        parsed,
+        [
+            Record::Api {
+                age_ms: 1,
+                trace_id: TraceId::from_hex(TRACE).expect("trace"),
+                span_id: SpanId::from_hex(SPAN).expect("span"),
+                method: Method::GET,
+                route: Route("/api/tests".to_owned()),
+                status: Some(200),
+                duration_ms: 1.0,
+            },
+            Record::Api {
+                age_ms: 1,
+                trace_id: TraceId::from_hex(TRACE).expect("trace"),
+                span_id: SpanId::from_hex(SPAN_2).expect("span"),
+                method: Method::GET,
+                route: Route("/api/tests".to_owned()),
+                status: Some(200),
+                duration_ms: 1.0,
             },
         ]
     );
@@ -213,9 +260,11 @@ fn every_standard_method_parses_and_long_or_missing_values_are_handled() {
     ];
     let records: Vec<Value> = methods
         .iter()
-        .map(|method| {
+        .enumerate()
+        .map(|(index, method)| {
             json!({
-                "type":"api","age_ms":1,"trace_id":TRACE,"span_id":SPAN,
+                "type":"api","age_ms":1,"trace_id":TRACE,
+                "span_id":format!("{:016x}", index + 1),
                 "method":method,"route":"/api/tests","duration_ms":1
             })
         })

@@ -2,14 +2,13 @@
 //!
 //! A hostile browser is the threat model. The route needs a User session (the
 //! default-deny gate already requires a matching `Origin` for a cookie write),
-//! refuses an API token, bounds the body to [`BODY_LIMIT`], limits each session
+//! refuses an API token, bounds the body to [`BODY_LIMIT`], limits each User
 //! and the whole process, and checks every record against the routes and assets
 //! the server serves. It answers `204` in every accepted case, also when
 //! dashboard telemetry is off, and it writes no Audit log entry.
 
 // Rust guideline compliant 2026-07-21
 
-use std::hash::{BuildHasher as _, RandomState};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -22,7 +21,6 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::{DateTime, FixedOffset};
-use flakeradar_db::auth::hash_secret;
 use governor::clock::{Clock as _, FakeRelativeClock};
 use governor::middleware::NoOpMiddleware;
 use governor::state::keyed::HashMapStateStore;
@@ -30,7 +28,7 @@ use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
 
 use crate::app::AppState;
-use crate::caller::{Auth, session_cookie};
+use crate::caller::Auth;
 use crate::error::{ApiError, RouteResult};
 use crate::extract::SecretJson;
 use crate::settings::telemetry::SamplerSetting;
@@ -39,12 +37,12 @@ use crate::telemetry::browser::{self, Batch, INTAKE_PATH, Known};
 /// The largest body the intake accepts.
 pub const BODY_LIMIT: usize = 64 * 1024;
 
-/// Batches one session may send at once, and how long one more takes.
+/// Batches one User may send at once, and how long one more takes.
 ///
 /// The dashboard sends a batch every 10 seconds and when the page hides, so 12
 /// at once covers a burst of hidden pages and one batch per 5 seconds is twice
 /// the steady rate.
-const SESSION_LIMIT: (u32, Duration) = (12, Duration::from_secs(5));
+const USER_LIMIT: (u32, Duration) = (12, Duration::from_secs(5));
 
 /// Batches the whole process may take at once, and how long one more takes.
 ///
@@ -56,10 +54,10 @@ const TOTAL_LIMIT: (u32, Duration) = (600, Duration::from_millis(100));
 type DirectLimiter =
     RateLimiter<NotKeyed, InMemoryState, FakeRelativeClock, NoOpMiddleware<governor::nanos::Nanos>>;
 
-/// A rate limiter with one bucket per session.
-type SessionLimiter = RateLimiter<
-    u64,
-    HashMapStateStore<u64>,
+/// A rate limiter with one bucket per User.
+type UserLimiter = RateLimiter<
+    i64,
+    HashMapStateStore<i64>,
     FakeRelativeClock,
     NoOpMiddleware<governor::nanos::Nanos>,
 >;
@@ -72,12 +70,13 @@ fn limiter_quota((burst, refill): (u32, Duration)) -> Quota {
         .allow_burst(burst)
 }
 
-/// The per-session and process-wide limits.
+/// The per-User and process-wide limits.
 pub struct IntakeLimit {
     clock: FakeRelativeClock,
     epoch: Mutex<Option<DateTime<FixedOffset>>>,
-    hasher: RandomState,
-    sessions: SessionLimiter,
+    /// One bucket per User id. The key is a User, so the map is bounded by the
+    /// User table and never needs an eviction pass.
+    users: UserLimiter,
     total: DirectLimiter,
 }
 
@@ -89,29 +88,28 @@ impl std::fmt::Debug for IntakeLimit {
 
 impl Default for IntakeLimit {
     fn default() -> Self {
-        Self::with_quotas(SESSION_LIMIT, TOTAL_LIMIT)
+        Self::with_quotas(USER_LIMIT, TOTAL_LIMIT)
     }
 }
 
 impl IntakeLimit {
-    /// A limit with the given session and process quotas.
-    fn with_quotas(session: (u32, Duration), total: (u32, Duration)) -> Self {
+    /// A limit with the given User and process quotas.
+    fn with_quotas(user: (u32, Duration), total: (u32, Duration)) -> Self {
         let clock = FakeRelativeClock::default();
         Self {
-            sessions: RateLimiter::hashmap_with_clock(limiter_quota(session), clock.clone()),
+            users: RateLimiter::hashmap_with_clock(limiter_quota(user), clock.clone()),
             total: RateLimiter::direct_with_clock(limiter_quota(total), clock.clone()),
             clock,
             epoch: Mutex::new(None),
-            hasher: RandomState::new(),
         }
     }
 
-    /// Spends one batch for `session` at `now`.
+    /// Spends one batch for `user` at `now`.
     ///
     /// # Errors
     ///
     /// Returns the seconds to wait when either limit is reached.
-    pub(crate) fn check(&self, session: &str, now: DateTime<FixedOffset>) -> Result<(), u64> {
+    pub(crate) fn check(&self, user: i64, now: DateTime<FixedOffset>) -> Result<(), u64> {
         let mut epoch = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
         let target = (now - *epoch.get_or_insert(now))
             .to_std()
@@ -119,7 +117,7 @@ impl IntakeLimit {
         let elapsed = Duration::from_nanos(self.clock.now().as_u64());
         self.clock.advance(target.saturating_sub(elapsed));
         drop(epoch);
-        if let Err(not_until) = self.sessions.check_key(&self.hasher.hash_one(session)) {
+        if let Err(not_until) = self.users.check_key(&user) {
             return Err(retry_after(not_until.wait_time_from(self.clock.now())));
         }
         if let Err(not_until) = self.total.check() {
@@ -163,10 +161,10 @@ pub fn router() -> Router<AppState> {
         .layer(Extension(intake))
 }
 
-/// The hashed session cookie of an intake request, which must be a User session.
-pub(crate) struct IntakeSession(String);
+/// The User id of an intake request, which must come from a User session.
+pub(crate) struct IntakeUser(i64);
 
-impl FromRequestParts<AppState> for IntakeSession {
+impl FromRequestParts<AppState> for IntakeUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -180,9 +178,15 @@ impl FromRequestParts<AppState> for IntakeSession {
                 "A User session is required",
             ));
         }
-        let secret = session_cookie(&parts.headers, state.settings())
-            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Authentication required"))?;
-        Ok(Self(hash_secret(&secret)))
+        #[expect(
+            clippy::expect_used,
+            reason = "a cookie session resolves only to a User with an id"
+        )]
+        let id = auth
+            .caller
+            .id
+            .expect("a cookie session always names its User");
+        Ok(Self(id))
     }
 }
 
@@ -206,10 +210,10 @@ impl FromRequestParts<AppState> for IntakeSession {
 pub(crate) async fn browser_intake(
     State(state): State<AppState>,
     Extension(intake): Extension<Arc<Intake>>,
-    session: IntakeSession,
+    user: IntakeUser,
     SecretJson(batch): SecretJson<Batch>,
 ) -> RouteResult<Response> {
-    if let Err(wait) = intake.limit.check(&session.0, state.clock().now()) {
+    if let Err(wait) = intake.limit.check(user.0, state.clock().now()) {
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             [(RETRY_AFTER, wait.to_string())],
@@ -256,29 +260,29 @@ mod tests {
     }
 
     #[test]
-    fn a_flood_stops_at_its_session_limit_and_another_session_still_works() {
+    fn a_flood_stops_at_its_user_limit_and_another_user_still_works() {
         let limit =
             IntakeLimit::with_quotas((2, Duration::from_secs(10)), (3, Duration::from_secs(10)));
         let now = instant(1_700_000_000);
-        assert_eq!(limit.check("one", now), Ok(()));
-        assert_eq!(limit.check("one", now), Ok(()));
-        assert_eq!(limit.check("one", now), Err(10));
-        assert_eq!(limit.check("two", now), Ok(()));
-        assert_eq!(limit.check("two", now), Err(10));
-        // Once the refill passes, the session is allowed one more.
-        assert_eq!(limit.check("one", instant(1_700_000_010)), Ok(()));
+        assert_eq!(limit.check(1, now), Ok(()));
+        assert_eq!(limit.check(1, now), Ok(()));
+        assert_eq!(limit.check(1, now), Err(10));
+        assert_eq!(limit.check(2, now), Ok(()));
+        assert_eq!(limit.check(2, now), Err(10));
+        // Once the refill passes, the User is allowed one more.
+        assert_eq!(limit.check(1, instant(1_700_000_010)), Ok(()));
     }
 
     #[test]
-    fn the_process_limit_refuses_every_session_and_says_how_long_to_wait() {
+    fn the_process_limit_refuses_every_user_and_says_how_long_to_wait() {
         let limit = IntakeLimit::with_quotas(
             (5, Duration::from_secs(10)),
             (2, Duration::from_millis(1_500)),
         );
         let now = instant(1_700_000_000);
-        assert_eq!(limit.check("one", now), Ok(()));
-        assert_eq!(limit.check("two", now), Ok(()));
-        assert_eq!(limit.check("three", now), Err(2));
-        assert_eq!(limit.check("four", instant(1_700_000_002)), Ok(()));
+        assert_eq!(limit.check(1, now), Ok(()));
+        assert_eq!(limit.check(2, now), Ok(()));
+        assert_eq!(limit.check(3, now), Err(2));
+        assert_eq!(limit.check(4, instant(1_700_000_002)), Ok(()));
     }
 }

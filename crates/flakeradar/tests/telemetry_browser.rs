@@ -91,6 +91,7 @@ fn valid_batch() -> Value {
     json!({"v":1,"records":[
         {"type":"page_load","age_ms":1200,"duration_ms":830,"ttfb_ms":40,"dom_ms":500,"fcp_ms":420},
         {"type":"api","age_ms":90,"trace_id":"0123456789abcdef0123456789abcdef","span_id":"0123456789abcdef","method":"GET","route":"/api/tests","status":200,"duration_ms":31,"url":url},
+        {"type":"api","age_ms":90,"trace_id":"0123456789abcdef0123456789abcdef","span_id":"0123456789abcdef","method":"GET","route":"/api/tests","status":503,"duration_ms":99},
         {"type":"error","age_ms":5,"error_type":"TypeError","script":"/assets/index-abc.js","line":1,"column":20,"message":MARKER}
     ]})
 }
@@ -393,7 +394,7 @@ async fn the_intake_refuses_what_it_must_and_answers_204_when_off() {
 }
 
 #[tokio::test]
-async fn one_session_is_limited_and_the_retry_after_header_names_the_wait() {
+async fn one_user_is_limited_across_sessions_and_the_retry_after_header_names_the_wait() {
     let db = TestDb::new().await.expect("a test database");
     let caller = sign_in(&db, AccessLevel::Read, None);
     let app = quiet_app(&db, flakeradar_test_support::settings(&[]));
@@ -417,7 +418,23 @@ async fn one_session_is_limited_and_the_retry_after_header_names_the_wait() {
     .await;
     assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(reply.header("retry-after").is_some());
-    // Another session has its own bucket.
+
+    // A second session of the same User shares the bucket.
+    let (_session_id, secret) =
+        flakeradar_db::auth::create_session(db.connection(), caller.user_id, instant(), None, None)
+            .await
+            .expect("a second session for the same User");
+    let same_user = format!("flakeradar_session={secret}");
+    let reply = post(
+        &app,
+        "/api/telemetry/browser",
+        &headers(&same_user, &caller.token),
+        json_body(&body),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Another User has its own bucket.
     let other = sign_in(&db, AccessLevel::Read, None);
     let reply = post(
         &app,
