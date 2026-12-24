@@ -220,7 +220,7 @@ fn trusted_web_url(raw: &str, web_base: &str, destination: &str, iid: i32) -> Op
     }
     let parsed = url::Url::parse(&url).ok()?;
     let base = url::Url::parse(web_base).ok()?;
-    if parsed.origin() != base.origin() {
+    if parsed.origin() != base.origin() || parsed.query().is_some() || parsed.fragment().is_some() {
         return None;
     }
     let path = parsed.path().to_lowercase();
@@ -236,8 +236,8 @@ fn trusted_web_url(raw: &str, web_base: &str, destination: &str, iid: i32) -> Op
     }
     let suffix = format!("/{iid}");
     let rest = path.strip_suffix(&suffix)?;
-    (rest.ends_with("/-/issues") || rest.ends_with("/-/work_items") || rest.ends_with("/issues"))
-        .then_some(url)
+    let tail = rest.strip_prefix(&prefix).unwrap_or_default();
+    matches!(tail, "-/issues" | "-/work_items" | "issues").then_some(url)
 }
 
 /// The found-issue fields one issue object names, when it is usable.
@@ -857,5 +857,58 @@ impl GitLabTracker {
                 ..failure(&answer, Success::Fetched)
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GitLabTracker, IssueOutcome};
+    use crate::settings::Secret;
+    use crate::trackers::http::Http;
+    use crate::trackers::{CloseReason, FoundIssue, IssueRef};
+    use flakeradar_core::tracker::{IssueState, TrackerKind};
+    use flakeradar_db::trackers::TrackerRow;
+
+    #[tokio::test]
+    async fn read_one_keeps_a_stored_id_that_is_not_an_iid_without_a_request() {
+        let row = TrackerRow {
+            id: 7,
+            name: "GitLab".to_owned(),
+            kind: TrackerKind::GitLab,
+            address: "not a URL".to_owned(),
+            issue_label: "flakeradar".to_owned(),
+            declined_label: "wontfix".to_owned(),
+            default_destination: None,
+            enabled: true,
+            is_default: false,
+            last_success_at: None,
+            last_error_at: None,
+            last_error: None,
+        };
+        let tracker = GitLabTracker::new(
+            row,
+            Secret::new("glpat_secret_token_value"),
+            Http::new().expect("the HTTP client builds"),
+        )
+        .expect("the GitLab Tracker builds");
+        let issue = IssueRef {
+            tracker_id: 7,
+            destination: "acme/app".to_owned(),
+            issue_id: "not-a-number".to_owned(),
+            key: "#12".to_owned(),
+            url: "https://kept.example/issue/12".to_owned(),
+        };
+        let outcome = tracker.read_one(&issue).await.expect("reads");
+        assert_eq!(
+            outcome,
+            IssueOutcome::Unchanged(FoundIssue {
+                issue_id: "not-a-number".to_owned(),
+                key: "#12".to_owned(),
+                url: "https://kept.example/issue/12".to_owned(),
+                destination: "acme/app".to_owned(),
+                state: IssueState::Open,
+                close_reason: CloseReason::NoReason,
+            })
+        );
     }
 }
