@@ -126,11 +126,9 @@ pub(crate) async fn trace_request(
     let traceparent = request
         .headers()
         .get("traceparent")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    request
-        .extensions_mut()
-        .insert(RequestTrace::new(span.clone(), traceparent));
+        .and_then(|value| value.to_str().ok());
+    let trace = RequestTrace::new(span.clone(), traceparent);
+    request.extensions_mut().insert(trace);
     let response = next.run(request).await;
     spans::finish_server(&span, response.status().as_u16());
     response
