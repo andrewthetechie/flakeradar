@@ -280,3 +280,31 @@ fn a_standard_variable_that_is_not_supported_is_named_in_a_warning() {
     .map(|name| TelemetryWarning::Unsupported(name.to_owned()));
     assert_eq!(settings.warnings, named);
 }
+
+#[test]
+fn a_password_alone_in_an_endpoint_is_refused() {
+    let detail = refusal(&[(
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "http://:secret@collector:4318",
+    )]);
+    assert!(detail.contains("user or password"), "{detail}");
+    assert!(!detail.contains("secret"), "{detail}");
+}
+
+#[test]
+fn the_one_supported_protocol_may_be_named() {
+    let export = export(&[("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")]);
+    assert!(export.traces.is_some() && export.metrics.is_some() && export.logs.is_some());
+}
+
+#[test]
+fn an_endpoint_with_every_signal_turned_off_exports_nothing() {
+    let settings = read(&[
+        BASE,
+        ("OTEL_TRACES_EXPORTER", "none"),
+        ("OTEL_METRICS_EXPORTER", "none"),
+        ("OTEL_LOGS_EXPORTER", "none"),
+    ])
+    .expect("valid settings");
+    assert!(settings.export.is_none());
+}

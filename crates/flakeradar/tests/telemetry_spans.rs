@@ -403,3 +403,63 @@ fn a_dropped_item_is_an_event_on_the_export_target() {
         .collect();
     assert_eq!(queues, ["filing", "webhook"]);
 }
+
+/// Telemetry off is the default, so every call site runs with nothing listening.
+#[test]
+fn with_nothing_listening_no_span_or_link_is_made_and_every_call_is_harmless() {
+    let url = Url::parse("https://git.example.com/").expect("a URL");
+    let upload = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let outbound = spans::outbound(&Method::GET, Peer::Webhook, Some(&url), None);
+    let report = spans::report(1, "junit", Duration::from_secs(1), Some(upload));
+    let background = spans::background(BackgroundTask::Digest, &[]);
+    for span in [&outbound, &report, &background] {
+        assert!(span.is_disabled());
+    }
+    spans::finish_outbound(&outbound, None);
+    background.in_scope(|| {
+        assert!(spans::current_link().is_none());
+        assert!(spans::current_traceparent().is_none());
+    });
+    dropped(DroppedQueue::Filing);
+}
+
+#[test]
+fn a_destination_with_no_host_or_port_records_neither() {
+    let url = Url::parse("unix:/run/collector.sock").expect("a URL");
+    let (seen, _) = traced(Sampler::AlwaysOn, || {
+        drop(spans::outbound(
+            &Method::POST,
+            Peer::Webhook,
+            Some(&url),
+            None,
+        ));
+    });
+    let fields = seen.span(spans::OUTBOUND);
+    assert!(!fields.contains_key("server.address"), "{fields:?}");
+    assert!(!fields.contains_key("server.port"), "{fields:?}");
+    assert!(!fields.contains_key("url.template"), "{fields:?}");
+}
+
+#[test]
+fn an_unsampled_trace_gives_no_link_and_no_context_to_store() {
+    let (_, exported) = traced(Sampler::AlwaysOff, || {
+        spans::server(&Method::GET, None).in_scope(|| {
+            assert!(spans::current_link().is_none());
+            assert!(spans::current_traceparent().is_none());
+        });
+    });
+    assert!(exported.is_empty(), "{exported:?}");
+}
+
+#[test]
+fn a_caller_without_an_id_is_named_by_its_kind_alone() {
+    let mut caller = Caller::user(1, "u", AccessLevel::Read, Scope::All);
+    caller.id = None;
+    let (seen, _) = traced(Sampler::AlwaysOn, || {
+        let trace = RequestTrace::new(spans::server(&Method::GET, None), None);
+        spans::name_caller(trace.span(), &caller);
+    });
+    let fields = seen.span(spans::HTTP_SERVER);
+    assert!(fields.contains_key("caller.kind"), "{fields:?}");
+    assert!(!fields.contains_key("caller.id"), "{fields:?}");
+}

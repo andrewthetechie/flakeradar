@@ -911,7 +911,9 @@ mod tests {
     struct Calls(Mutex<Vec<&'static str>>);
 
     impl BrowserSink for Calls {
-        fn send(&self, _spans: Vec<SpanData>, _errors: Vec<BrowserError>) {}
+        fn send(&self, _spans: Vec<SpanData>, _errors: Vec<BrowserError>) {
+            self.0.lock().expect("the calls").push("send");
+        }
 
         fn flush(&self) -> Result<(), ExportError> {
             self.0
@@ -938,9 +940,15 @@ mod tests {
             ..Telemetry::off()
         };
         assert_stdout_follows_the_filter(&telemetry);
+        // What handlers are given reaches the sink.
+        let sink = telemetry.browser_sink().expect("the sink");
+        sink.send(Vec::new(), Vec::new());
         let refused = telemetry.flush().expect_err("the sink refused");
         assert_eq!(refused.to_string(), "the telemetry export failed: refused");
         telemetry.shutdown(SHUTDOWN_LIMIT).await;
-        assert_eq!(*calls.0.lock().expect("the calls"), ["flush", "shutdown"]);
+        assert_eq!(
+            *calls.0.lock().expect("the calls"),
+            ["send", "flush", "shutdown"]
+        );
     }
 }

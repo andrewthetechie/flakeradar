@@ -1026,3 +1026,18 @@ mod tests {
         assert!(!task.is_running());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::GaugeTask;
+
+    #[tokio::test]
+    async fn dropping_the_value_stops_its_task() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        drop(GaugeTask(Some(task.abort_handle())));
+        let ended = task.await.expect_err("the task was stopped");
+        assert!(ended.is_cancelled());
+        // One that holds no task has nothing to stop.
+        drop(GaugeTask::default());
+    }
+}
