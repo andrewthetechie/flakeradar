@@ -52,6 +52,7 @@ pub mod score_history;
 pub mod sql;
 mod tier;
 pub mod totp;
+pub mod tracker_write_keys;
 pub mod trackers;
 
 /// The `SeaORM` entities, generated from the baseline schema by `sea-orm-cli`.

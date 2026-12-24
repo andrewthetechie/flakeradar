@@ -56,6 +56,8 @@ pub enum Relation {
     TestExecutions,
     #[sea_orm(has_many = "super::test_score_history::Entity")]
     TestScoreHistory,
+    #[sea_orm(has_many = "super::tracker_write_keys::Entity")]
+    TrackerWriteKeys,
 }
 
 impl Related<super::issue_links::Entity> for Entity {
@@ -79,6 +81,12 @@ impl Related<super::test_executions::Entity> for Entity {
 impl Related<super::test_score_history::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::TestScoreHistory.def()
+    }
+}
+
+impl Related<super::tracker_write_keys::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::TrackerWriteKeys.def()
     }
 }
 

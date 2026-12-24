@@ -158,6 +158,10 @@ Only active local admins count for the last admin rule. A federated admin does n
 
 Behind a reverse proxy, list the proxy in `FLAKERADAR_TRUSTED_PROXIES`. Without that entry, every client shares the proxy address for the login and provider limits, and one client can spend the limit for everyone.
 
+FlakeRadar never links a provider identity to a User by username or email. An
+admin sends a single-use link, or a matching Group mapping rule creates the User
+at first login.
+
 To create a federated User, create the User without a password on `/admin/users`, then send a single-use link. The link URL is `/login#link=<secret>` and expires after 7 days. Opening it names the User. FlakeRadar uses up the link only when a provider login succeeds. A new link replaces the old one, and an admin can cancel an unused link.
 
 The page reads the secret from the fragment and clears it from the address bar. A browser does not send the fragment to the server. So the secret does not appear in server or proxy access logs, the `Referer` header or the provider URL. The browser history of the first visit can still hold it.

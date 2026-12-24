@@ -634,10 +634,16 @@ mod tests {
     use crate::error::{ApiResult, Detail};
 
     use super::{
-        INTEGER_TYPES, attach_query_input, body_loc, is_integer_failure, is_json_content_type,
-        issue_for, json_error_position, kind_for, missing_field, off_thread, path_error,
-        path_issue,
+        INTEGER_TYPES, SecretJson, attach_query_input, body_loc, is_integer_failure,
+        is_json_content_type, issue_for, json_error_position, kind_for, missing_field, off_thread,
+        path_error, path_issue,
     };
+
+    #[test]
+    fn the_debug_form_of_a_secret_body_holds_no_secret() {
+        let shown = format!("{:?}", SecretJson("hunter2"));
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
 
     #[test]
     fn a_rejection_that_names_no_deserialization_is_a_not_found() {

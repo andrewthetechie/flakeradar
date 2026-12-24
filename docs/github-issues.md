@@ -41,6 +41,14 @@ sets the `flakeradar_tracker_failing` gauge. No Notification is sent.
 If an issue that you expect is missing, follow
 [Issues are not filed](runbooks/issues-not-filed.md).
 
+## Other issue systems
+
+A plugin Tracker connects FlakeRadar to another issue system and holds that
+system's credential. See [Tracker plugins](tracker-plugins.md) for the contract,
+[Write a Tracker plugin](tracker-plugin-guide.md) for the check command and
+sample, and [Map a plugin to Jira or Linear](tracker-plugin-jira-linear.md) for
+Jira and Linear details.
+
 ## Source links
 
 A Test's issue body and its history carry a link to the file and line at the

@@ -69,6 +69,47 @@ test.describe("ui: mocked API states", () => {
     mocks.assertNoUnmocked();
   });
 
+  test("issue links on a Test row and a Job row show the key, the target and the state", async ({
+    page,
+    apiFailures,
+  }) => {
+    type Rows = { items: Record<string, unknown>[] };
+    const tests = readFixture<Rows>("tests");
+    tests.items[1].issue = {
+      tracker: "GitHub",
+      tracker_kind: "github",
+      key: "34",
+      url: "https://github.com/demo/shop/issues/34",
+      state: "declined",
+    };
+    const jobs = readFixture<Rows>("jobs");
+    jobs.items[0].issue = {
+      tracker: "Triage",
+      tracker_kind: "plugin",
+      key: "OPS-7",
+      url: "https://jira.example/browse/OPS-7",
+      state: "moved",
+    };
+    const mocks = mockApi(page, apiFailures, [
+      { match: /^\/api\/repos$/, method: "GET", body: readFixture("repos") },
+      { match: /^\/api\/summary$/, body: readFixture("summary") },
+      { match: /^\/api\/tests$/, body: tests },
+      { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
+      { match: /^\/api\/jobs\/summary$/, body: readFixture("jobsSummary") },
+      { match: /^\/api\/jobs$/, body: jobs },
+    ]);
+
+    await page.goto("/");
+    const testRow = page.getByRole("row").filter({ hasText: "test_payment_gateway_timeout" });
+    const testLink = testRow.getByRole("link", { name: "#34 (declined)", exact: true });
+    await expect(testLink).toHaveAttribute("href", "https://github.com/demo/shop/issues/34");
+
+    await page.goto("/?view=jobs");
+    const jobLink = page.getByRole("row").getByRole("link", { name: "OPS-7 (moved)", exact: true });
+    await expect(jobLink).toHaveAttribute("href", "https://jira.example/browse/OPS-7");
+    mocks.assertNoUnmocked();
+  });
+
   test("a 500 on every read shows the error banner", async ({ page, apiFailures }) => {
     const mocks = mockApi(page, apiFailures, [
       { match: /^\/api\/repos$/, method: "GET", status: 500 },
@@ -635,6 +676,7 @@ test.describe("ui: Tracker pages", () => {
       "GitHub",
       "GitLab",
       "Forgejo",
+      "plugin",
     ]);
     mocks.assertNoUnmocked();
   });

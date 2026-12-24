@@ -112,14 +112,19 @@ pub fn mask(text: &str, token: &str) -> String {
     scrub_bearer(&cleaned)
 }
 
-/// Replaces credentials in `text` with `***`, then cuts it to [`ERROR_TEXT_MAX`].
+/// Replaces credentials in `text` with `***`, makes controls spaces and cuts to [`ERROR_TEXT_MAX`].
 ///
 /// The exact token is removed first, so a token that crosses the cut cannot
 /// survive in fragments; a `Bearer <value>` header is then masked whatever its
-/// case.
+/// case. Control characters become spaces so a plugin answer cannot forge a
+/// log line or send terminal escape sequences.
 #[must_use]
 pub fn scrub(text: &str, token: &str) -> String {
-    mask(text, token).chars().take(ERROR_TEXT_MAX).collect()
+    mask(text, token)
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(ERROR_TEXT_MAX)
+        .collect()
 }
 
 /// Replaces each case-insensitive `Bearer <value>` with `Bearer ***`.
@@ -471,10 +476,17 @@ mod tests {
     fn scrub_bearer_handles_unicode_around_the_header() {
         assert_eq!(
             super::scrub("é bearer tok-é\n日本語", ""),
-            "é Bearer ***\n日本語"
+            "é Bearer *** 日本語"
         );
         assert_eq!(super::scrub("Bearer\tval", ""), "Bearer ***");
         assert_eq!(super::scrub("bearer", ""), "bearer");
+    }
+
+    #[test]
+    fn scrub_turns_control_characters_into_spaces() {
+        let scrubbed = super::scrub("forged\nlog\u{1b}[31mred\u{7}tail", "");
+        assert_eq!(scrubbed, "forged log [31mred tail");
+        assert!(!scrubbed.chars().any(char::is_control), "{scrubbed:?}");
     }
 
     #[tokio::test]

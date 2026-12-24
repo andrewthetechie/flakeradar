@@ -12,6 +12,7 @@ pub mod hook;
 pub mod http;
 pub mod links;
 pub mod notes;
+pub mod plugin;
 pub mod policy;
 pub mod registry;
 pub mod sync;
@@ -31,6 +32,7 @@ pub use sync::{CLOSE_COMMENT, sync_closed_issues_for_clients, sync_closed_issues
 use std::time::Duration;
 
 use flakeradar_core::tracker::{IssueState, TrackerKind};
+use flakeradar_db::tracker_write_keys::IdempotencyKey;
 
 use crate::BoxFuture;
 
@@ -178,6 +180,47 @@ pub struct TrackerError {
     pub unstamped: bool,
 }
 
+impl TrackerError {
+    /// Whether a pending plugin write key stays for the next try.
+    ///
+    /// A lost answer, throttling, a server error and a credential refusal keep
+    /// the key because the plugin may have accepted the request first. Other
+    /// 4xx refusals clear it because the plugin rejected the request.
+    pub(crate) fn keeps_idempotency_key(&self) -> bool {
+        if matches!(self.verdict, Verdict::Unreachable | Verdict::RateLimited) {
+            return true;
+        }
+        match self.status {
+            Some(status) if (400..500).contains(&status) => {
+                matches!(status, 401 | 403 | 409 | 429)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Clears one pending write key after a permanent refusal.
+pub(crate) async fn clear_refused_key(
+    db: &impl sea_orm::ConnectionTrait,
+    target: flakeradar_db::issue_links::IssueTarget,
+    operation: flakeradar_db::tracker_write_keys::Operation,
+    key: &IdempotencyKey,
+    error: &TrackerError,
+) {
+    if error.keeps_idempotency_key() {
+        return;
+    }
+    if let Err(clear_error) =
+        flakeradar_db::tracker_write_keys::clear_matching(db, target, operation, key).await
+    {
+        tracing::warn!(
+            name: "tracker.write_key.clear_failed",
+            error = %clear_error,
+            "Tracker write key could not be cleared after a permanent refusal"
+        );
+    }
+}
+
 /// One configured Tracker adapter.
 pub trait Tracker: Send + Sync {
     /// The Tracker's display name.
@@ -188,17 +231,38 @@ pub trait Tracker: Send + Sync {
     fn limits(&self) -> TrackerLimits;
     /// Tests credentials and returns a short success sentence.
     fn check_connection(&self) -> BoxFuture<'_, Result<String, TrackerError>>;
+    /// Whether the Tracker requires a persisted idempotency key for writes.
+    fn requires_idempotency_key(&self) -> bool {
+        false
+    }
     /// Creates one issue.
     fn create_issue<'a>(
         &'a self,
         req: CreateIssue<'a>,
     ) -> BoxFuture<'a, Result<CreatedIssue, TrackerError>>;
+    /// Creates one issue with `key` when the Tracker supports idempotency.
+    fn create_issue_with_key<'a>(
+        &'a self,
+        req: CreateIssue<'a>,
+        _key: &'a IdempotencyKey,
+    ) -> BoxFuture<'a, Result<CreatedIssue, TrackerError>> {
+        self.create_issue(req)
+    }
     /// Comments on one issue.
     fn comment<'a>(
         &'a self,
         issue: &'a IssueRef,
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), TrackerError>>;
+    /// Comments on one issue with `key` when the Tracker supports idempotency.
+    fn comment_with_key<'a>(
+        &'a self,
+        issue: &'a IssueRef,
+        body: &'a str,
+        _key: &'a IdempotencyKey,
+    ) -> BoxFuture<'a, Result<(), TrackerError>> {
+        self.comment(issue, body)
+    }
     /// Closes one issue with `reason`.
     fn close<'a>(
         &'a self,

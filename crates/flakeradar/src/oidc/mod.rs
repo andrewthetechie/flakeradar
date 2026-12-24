@@ -904,6 +904,7 @@ mod tests {
         ));
         assert!(provider_url_is_secure("http://127.0.0.1:8080", true));
         assert!(provider_url_is_secure("http://[::1]:8080", true));
+        assert!(provider_url_is_secure("https://10.0.0.5/realms/x", false));
         assert!(!provider_url_is_secure("http://localhost:8080", false));
         assert!(!provider_url_is_secure("http://127.0.0.1:8080", false));
         assert!(!provider_url_is_secure("http://id.example.com", true));

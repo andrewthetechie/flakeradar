@@ -9,6 +9,7 @@ Commands:
   serve        Serve the API, the MCP endpoint and the embedded dashboard
   healthcheck  Check that a running server answers `GET /api/health`
   admin        Manage Users in the database
+  tracker      Check Tracker plugins and their contract
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -71,3 +72,29 @@ Arguments:
 Options:
       --clear-2fa  Also clear the User's second factor
   -h, --help       Print help
+
+flakeradar tracker --help
+
+Check Tracker plugins and their contract
+
+Usage: tracker <COMMAND>
+
+Commands:
+  check  Run the plugin contract check against an address
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+flakeradar tracker check --help
+
+Run the plugin contract check against an address
+
+Usage: check --destination <DESTINATION> <URL>
+
+Arguments:
+  <URL>  The plugin base URL
+
+Options:
+      --destination <DESTINATION>  The Destination the check creates its real issues in
+  -h, --help                       Print help (see more with '--help')

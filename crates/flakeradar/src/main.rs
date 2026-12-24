@@ -10,13 +10,16 @@
 // cargo-llvm-cov sets `coverage_nightly` on nightly; see `lib.rs`.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::Context as _;
 use clap::Parser as _;
 use flakeradar::{
     cli::{
-        AdminCommand, Cli, Command, admin_create, admin_reset_password, healthcheck, read_password,
+        AdminCommand, Cli, Command, TrackerCommand, admin_create, admin_reset_password,
+        healthcheck, read_password, read_plugin_token, tracker_check,
+        validate_tracker_check_inputs,
     },
     init_tracing,
     server::Server,
@@ -39,6 +42,7 @@ fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
     let outcome = match cli.action() {
+        Command::Tracker { command } => return tracker(command),
         Command::Serve => serve(),
         Command::Healthcheck => health_check(),
         Command::Admin { command } => admin(command),
@@ -97,6 +101,72 @@ fn admin(command: AdminCommand) -> anyhow::Result<()> {
             } => admin_reset_password(&settings, &username, &password, clear_2fa).await,
         }
     })
+}
+
+/// Writes one line to standard output.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn print_line(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stdout().lock(), "{message}");
+}
+
+/// Writes one line to standard error.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn print_error(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
+/// Runs one `tracker` command and maps its result to an exit code.
+///
+/// Input errors exit 2, a failed contract check exits 1, and a passing check
+/// exits 0. The warning is printed before the token prompt or any request.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn tracker(command: TrackerCommand) -> ExitCode {
+    let TrackerCommand::Check { url, destination } = command;
+    let url = match validate_tracker_check_inputs(&url, &destination) {
+        Ok(url) => url,
+        Err(error) => {
+            print_error(format!("error: {error}"));
+            return ExitCode::from(2);
+        }
+    };
+    print_line(format!(
+        "This command creates real issues in Destination \"{destination}\" at {url}. \
+         FlakeRadar does not delete them."
+    ));
+    let token = match read_plugin_token() {
+        Ok(token) => token,
+        Err(error) => {
+            print_error(format!("error: {error:#}"));
+            return ExitCode::from(2);
+        }
+    };
+    let outcome = runtime().and_then(|runtime| {
+        runtime
+            .block_on(tracker_check(&url, &destination, &token))
+            .map_err(anyhow::Error::msg)
+    });
+    let report = match outcome {
+        Ok(report) => report,
+        Err(error) => {
+            print_error(format!("error: {error:#}"));
+            return ExitCode::from(2);
+        }
+    };
+    for line in &report.lines {
+        print_line(line);
+    }
+    let name = report.plugin_name.as_deref().unwrap_or(&url);
+    if let Some(failure) = &report.failure {
+        print_line(failure);
+        print_line(format!(
+            "FAILED: {name} did not pass the tracker plugin contract"
+        ));
+        return ExitCode::from(1);
+    }
+    print_line(format!(
+        "PASS: {name} implements FlakeRadar tracker plugin contract v1"
+    ));
+    ExitCode::SUCCESS
 }
 
 /// A multi-threaded runtime with a worker per core, as the server runs.

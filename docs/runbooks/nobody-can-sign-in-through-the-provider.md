@@ -48,6 +48,8 @@ exchange and `UserInfo`. The person's browser must also reach it.
 
 ## If no local admin can sign in
 
+When a provider is configured and no active local admin exists, start-up logs
+`server.no_local_admin` and admins see a banner.
 You do not need the provider or a web session to recover an admin. On the
 server, run the CLI with the database URL, or in Docker Compose run:
 
@@ -88,6 +90,9 @@ on `/admin/group-mappings`.
 ## Explanation
 
 Provider login uses one OIDC provider and one exact issuer. FlakeRadar contacts
-the provider during a login and stores no provider token. See
+the provider during a login and stores no provider token. Disabling a User in
+FlakeRadar ends access at once. Disabling the person at the provider takes
+effect within `FLAKERADAR_OIDC_LOGIN_MAX_AGE_HOURS`. A `no_group_match` login for
+a known identity ends that User's sessions and MCP connections. See
 [Set up an identity provider](../oidc/index.md), [Users, tokens and Scopes](../access.md#identity-provider-login),
 [Group mapping](../access.md#group-mapping) and [ADR 0017](../adr/0017-federated-users-log-in-only-through-the-provider.md).

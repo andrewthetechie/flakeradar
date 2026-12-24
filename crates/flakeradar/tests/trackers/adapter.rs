@@ -107,10 +107,10 @@ async fn registry_states_distinguish_ready_missing_and_unreadable_credentials() 
     assert_eq!(state(off_row.id), Some(TrackerState::Disabled));
     assert_eq!(
         state(plugin_row.id),
-        Some(TrackerState::UnsupportedKind),
-        "a Plugin Tracker has no adapter in this version"
+        Some(TrackerState::Ready),
+        "a credentialled Plugin Tracker has a client"
     );
-    for id in [none_row.id, empty_row.id, off_row.id, plugin_row.id] {
+    for id in [none_row.id, empty_row.id, off_row.id] {
         assert!(
             loaded
                 .iter()
@@ -1872,5 +1872,71 @@ async fn github_read_states_without_a_number_keeps_the_stored_key() {
                 if found.issue_id == "12" && found.key == "12" && found.url == good
         ),
         "{outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn default_keyed_methods_delegate_to_the_plain_write() {
+    let db = TestDb::new().await.expect("a test database");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"number": 7})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let tracker = make_tracker()
+        .address(&server.uri())
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    let loaded = registry::load_one(
+        db.connection(),
+        &keys(),
+        &Http::new().expect("http"),
+        tracker.id,
+    )
+    .await
+    .expect("loads")
+    .expect("exists");
+    let client = loaded.ready().expect("ready");
+    let key = flakeradar_db::tracker_write_keys::IdempotencyKey::generate();
+    let created = client
+        .create_issue_with_key(
+            flakeradar::trackers::CreateIssue {
+                destination: "acme/app",
+                title: "title",
+                body: "body",
+                label: "flakeradar",
+            },
+            &key,
+        )
+        .await
+        .expect("the issue creates through the default keyed method");
+    assert_eq!(created.key, "7");
+    let issue = flakeradar::trackers::IssueRef {
+        tracker_id: tracker.id,
+        destination: "acme/app".to_owned(),
+        issue_id: "7".to_owned(),
+        key: "7".to_owned(),
+        url: format!("{}/acme/app/issues/7", server.uri()),
+    };
+    client
+        .comment_with_key(&issue, "note", &key)
+        .await
+        .expect("the comment posts through the default keyed method");
+    let requests = server.received_requests().await.expect("a record");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url.path(), "/repos/acme/app/issues");
+    assert_eq!(requests[1].url.path(), "/repos/acme/app/issues/7/comments");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.headers.get("idempotency-key").is_none()),
+        "a non-keyed Tracker sends no idempotency key"
     );
 }

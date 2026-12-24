@@ -1,0 +1,953 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FlakeRadar Tracker Plugin API",
+    "version": "1.0.0",
+    "description": "The HTTP contract a FlakeRadar plugin Tracker implements. A plugin is a small HTTP service that owns the connection to an issue system; FlakeRadar sends a Bearer token on every request and never receives the Jira or Linear credential.\n\nVersioning: the major version is the `/v1` path prefix. `contract_version` in Describe is `1.0`; additive fields and operations may appear without a major change, and an incompatible change needs `/v2`.\n\nLimits: FlakeRadar gives each call 15 seconds and reads at most 2 MiB of response body. `max_state_batch` is the largest `issues` array a plugin accepts in one states call (1 to 1000). `max_body_chars` is the largest Markdown body in Unicode code points (1 to 65536); FlakeRadar shortens each issue body and each comment to that limit. `Retry-After` on a 429 or 409 is a non-negative number of seconds. A 429, a 5xx or an idempotency 409 may be retried; any other error is permanent.\n\nIdempotency: Create issue and Comment require `Idempotency-Key`. The operation and the key value scope the key. A repeated key returns the first accepted (2xx) result with the same status and body and performs no second write, even when the Destination, title or body differs now. While the first request with that key is still running, the plugin answers 409 Conflict with `Retry-After`. A plugin must retain that result while the created issue or comment exists and for at least 24 hours after the first accepted answer.\n\nIssue state: `state` is `open` or `closed`; a closed issue has `close_reason` `completed`, `declined` or `none`, and an open issue has `close_reason` `none`. `not_found` in a state result means the issue is gone. A plugin that cannot tell returns an error instead of inventing a state. A moved issue reports its new Destination and the issue there when readable."
+  },
+  "servers": [
+    {
+      "url": "{baseUrl}",
+      "description": "The Tracker address an admin configured.",
+      "variables": {
+        "baseUrl": {
+          "default": "http://127.0.0.1:8081"
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/describe": {
+      "get": {
+        "operationId": "describe",
+        "summary": "Describe the plugin and its limits",
+        "description": "Also serves as the connection check. The name is for display only. FlakeRadar requires contract major version 1, `max_state_batch` from 1 to 1000 and `max_body_chars` from 1 to 65536.",
+        "responses": {
+          "200": {
+            "description": "The plugin description.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Describe"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/issues": {
+      "post": {
+        "operationId": "createIssue",
+        "summary": "Create an issue in a Destination",
+        "description": "Creates one issue with a Markdown body and the Tracker's issue label. `title` is plain text and must not contain control characters; `body` is Markdown and is already shortened by FlakeRadar to `max_body_chars`. The plugin applies or creates the issue label in its system. A repeated `Idempotency-Key` returns the first accepted issue and creates no duplicate, even when the Destination, title or body differs now. While the first request with that key is still running, the plugin returns 409 with `Retry-After`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIssueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created issue. A repeated key returns this same answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/issues/comment": {
+      "post": {
+        "operationId": "commentIssue",
+        "summary": "Add a Markdown comment to an issue",
+        "description": "Adds one comment to an issue in a Destination. A repeated `Idempotency-Key` returns 204 and posts no second comment, even when the Destination or body differs now. While the first request with that key is still running, the plugin returns 409 with `Retry-After`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "The comment exists, including when this key already posted it."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/issues/close": {
+      "post": {
+        "operationId": "closeIssue",
+        "summary": "Close an issue",
+        "description": "Closes an issue with a close reason. Succeeds with 204 when the issue is already closed; an already closed issue keeps its existing close reason. The issue must be in the Destination.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "The issue is closed."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/issues/reopen": {
+      "post": {
+        "operationId": "reopenIssue",
+        "summary": "Reopen a closed issue",
+        "description": "Reopens an issue. Succeeds with 204 when the issue is already open. The issue must be in the Destination.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueTargetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "The issue is open."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/issues/find": {
+      "post": {
+        "operationId": "findIssue",
+        "summary": "Find an issue by key or URL within a Destination",
+        "description": "Looks up one issue in a Destination by its display key or its absolute URL. Provide exactly one of `key` and `url`. An issue outside the Destination is not found. An unknown key or URL returns 404 problem details; an error means the plugin could not answer.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FindIssueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue in the Destination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/issues/states": {
+      "post": {
+        "operationId": "readIssueStates",
+        "summary": "Read the states of many issues in one call",
+        "description": "Reads one result per requested item, in the same order as `issues`. The array length is at most the plugin's `max_state_batch`. A `not_found` result means the issue is gone. A plugin that cannot tell returns an error instead of a guessed state. Only a `not_found` result re-arms a link: an error answer to this request or to Describe keeps every link, also a 404 or a 410.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One result per requested item, in the same order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque",
+        "description": "The Tracker credential the admin stored in FlakeRadar. FlakeRadar sends it as `Authorization: Bearer <token>` on every request."
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "A client-generated key for this operation, scoped by the operation and the key value. FlakeRadar reuses the same key after a lost, retryable or in-progress answer and sends a new key when the Destination changes. A repeated key returns the first accepted result with the same status and body and performs no second write, even when the Destination, title or body differs now. While the first request with this key is still running, the plugin answers 409 Conflict with Retry-After.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9._~-]+$"
+        },
+        "example": "V1St0G3tQ0RleU5vdGVz"
+      }
+    },
+    "headers": {
+      "WWWAuthenticate": {
+        "description": "The Bearer challenge that RFC 6750 requires on a 401 answer.",
+        "schema": {
+          "type": "string"
+        },
+        "example": "Bearer"
+      },
+      "RetryAfter": {
+        "description": "Seconds to wait before retrying; the plugin's rate-limit window.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "example": 60
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request is not valid JSON or breaks a field rule.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "The Bearer token is missing or wrong.",
+        "headers": {
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/WWWAuthenticate"
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The credential cannot perform this operation or read this Destination.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "The issue or Destination does not exist, or the issue is outside the Destination.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Gone": {
+        "description": "The issue is gone.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The first request with this Idempotency-Key is still running. Retry after Retry-After seconds with the same key.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The request body exceeds the contract or the plugin's body limit.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "UnprocessableEntity": {
+        "description": "The JSON is valid but a value is not accepted, such as an unknown close reason.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "The plugin is throttling requests. A retry after Retry-After may succeed.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "InternalServerError": {
+        "description": "The plugin failed. A retry may succeed.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "The issue system is unavailable. A retry may succeed.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Describe": {
+        "type": "object",
+        "required": [
+          "name",
+          "contract_version",
+          "max_state_batch",
+          "max_body_chars"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "The plugin's display name."
+          },
+          "contract_version": {
+            "type": "string",
+            "pattern": "^1(\\.[0-9]+)?$",
+            "description": "The contract version the plugin implements. The major part is 1 for the /v1 paths."
+          },
+          "max_state_batch": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "The largest number of items in one /v1/issues/states request."
+          },
+          "max_body_chars": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65536,
+            "description": "The largest issue or comment body in Unicode code points."
+          }
+        }
+      },
+      "Issue": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "url",
+          "state",
+          "close_reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "Stable issue identity in the plugin's system. It does not change when the display key changes."
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "The display key, such as 12, QA-42 or ENG-123. It may change when an issue moves."
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://",
+            "maxLength": 2048,
+            "description": "The absolute web URL of the issue."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed"
+            ],
+            "description": "Whether the issue is open or closed."
+          },
+          "close_reason": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "declined",
+              "none"
+            ],
+            "description": "Why the issue closed. It is none for an open issue. completed and none close it without declining the flake; declined means the team accepts the flake."
+          },
+          "status_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]*$",
+            "description": "Optional status name for display, such as In Progress or Won't Do."
+          }
+        }
+      },
+      "CreateIssueRequest": {
+        "type": "object",
+        "required": [
+          "destination",
+          "title",
+          "body",
+          "label"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "The issue title as plain text."
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536,
+            "description": "The issue body in Markdown, already shortened to max_body_chars."
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "The Tracker's issue label. The plugin applies it or creates it in its system."
+          }
+        }
+      },
+      "CommentRequest": {
+        "type": "object",
+        "required": [
+          "destination",
+          "id",
+          "body"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "id": {
+            "$ref": "#/components/schemas/IssueId"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536,
+            "description": "The comment in Markdown, already shortened to max_body_chars."
+          }
+        }
+      },
+      "IssueTargetRequest": {
+        "type": "object",
+        "required": [
+          "destination",
+          "id"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "id": {
+            "$ref": "#/components/schemas/IssueId"
+          }
+        }
+      },
+      "CloseRequest": {
+        "type": "object",
+        "required": [
+          "destination",
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "id": {
+            "$ref": "#/components/schemas/IssueId"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "declined",
+              "none"
+            ],
+            "description": "The close reason to record when the issue is open."
+          }
+        }
+      },
+      "FindIssueRequest": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/FindIssueByKey"
+          },
+          {
+            "$ref": "#/components/schemas/FindIssueByUrl"
+          }
+        ],
+        "description": "Find one issue in a Destination by exactly one of key or URL."
+      },
+      "FindIssueByKey": {
+        "type": "object",
+        "required": [
+          "destination",
+          "key"
+        ],
+        "not": {
+          "required": [
+            "url"
+          ]
+        },
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "The display key of the issue."
+          }
+        }
+      },
+      "FindIssueByUrl": {
+        "type": "object",
+        "required": [
+          "destination",
+          "url"
+        ],
+        "not": {
+          "required": [
+            "key"
+          ]
+        },
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://",
+            "maxLength": 2048,
+            "description": "The absolute web URL of the issue."
+          }
+        }
+      },
+      "StateQuery": {
+        "type": "object",
+        "required": [
+          "destination",
+          "id"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "id": {
+            "$ref": "#/components/schemas/IssueId"
+          }
+        }
+      },
+      "StateRequest": {
+        "type": "object",
+        "required": [
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/StateQuery"
+            },
+            "description": "The issues to read. At most max_state_batch items."
+          }
+        }
+      },
+      "StateResult": {
+        "type": "object",
+        "required": [
+          "destination",
+          "id",
+          "outcome"
+        ],
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "id": {
+            "$ref": "#/components/schemas/IssueId"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "found",
+              "not_found",
+              "moved"
+            ],
+            "description": "found: the issue is in the queried Destination and issue is present. not_found: the issue is gone. moved: the issue moved to moved_to; issue is present when the new place is readable and null when it is not."
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Issue"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The issue when outcome is found, or when outcome is moved and the new place can be read."
+          },
+          "moved_to": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+            "description": "The Destination the issue moved to, required when outcome is moved."
+          }
+        }
+      },
+      "StateResponse": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/StateResult"
+            },
+            "description": "One result per requested item, in the same order as the request."
+          }
+        }
+      },
+      "Destination": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+        "description": "An opaque Destination configured by an admin, such as a Jira project key or a Linear team key."
+      },
+      "IssueId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+        "description": "The stable issue id returned by the plugin."
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "default": "about:blank",
+            "description": "A URI that identifies the problem type."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A short human-readable summary."
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599,
+            "description": "The HTTP status code."
+          },
+          "detail": {
+            "type": "string",
+            "description": "A human-readable explanation for this answer. Never includes the credential."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "A URI for this specific problem occurrence."
+          }
+        },
+        "additionalProperties": true,
+        "description": "An RFC 9457 problem details object."
+      }
+    }
+  }
+}

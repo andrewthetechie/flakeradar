@@ -22,7 +22,7 @@ use flakeradar_test_support::{
 use sea_orm::ConnectionTrait as _;
 use sea_orm::{Database, DbBackend, EntityTrait as _, Statement};
 use serde_json::{Value as Json, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn json_id(value: &Json) -> i32 {
@@ -168,8 +168,8 @@ async fn a_tracker_round_trip_scrubs_credentials_and_audits_every_write() {
             "name",
         ),
         (
-            json!({"name": "Bad", "kind": "plugin", "address": "https://github.com"}),
-            "kind",
+            json!({"name": "Bad", "kind": "bogus", "address": "https://github.com"}),
+            "documented fields",
         ),
         (
             json!({"name": "Bad", "kind": "github", "address": "ftp://example.com"}),
@@ -647,6 +647,21 @@ async fn changing_the_address_with_live_links_needs_confirm_and_keeps_the_link()
     )
     .await
     .expect("the link stores");
+
+    let replaced = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/admin/trackers/{id}/credential"),
+        Some(json!({"credential": "ghs_newer_token"})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    let kept = flakeradar_test_support::link_of(&db, EntityKind::Test, test.id).await;
+    assert_eq!(
+        kept.number,
+        Some(12),
+        "replacing the credential keeps the link"
+    );
 
     let unchanged = send_json(
         &app,
@@ -1227,6 +1242,17 @@ async fn repo_assignment_routes_list_and_store_choices() {
         let reply = send_json(&app, Method::PUT, uri, Some(payload)).await;
         assert_eq!(reply.status, status, "{uri}: {}", reply.text());
     }
+    let wrong_type = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fone",
+        Some(json!({"use_default_tracker": "yes"})),
+    )
+    .await;
+    assert_eq!(wrong_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let issue = &wrong_type.json()["detail"][0];
+    assert_eq!(issue["type"], json!("value_error"), "{issue}");
+    assert_eq!(issue["loc"], json!(["body"]), "{issue}");
     for (tracker_id, destination) in [
         (plugin.id, Some(json!("acme/custom"))),
         (plugin_default.id, None),
@@ -1653,6 +1679,130 @@ async fn a_delete_whose_tracker_vanishes_between_statements_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_plugin_tracker_creates_seals_its_token_and_tests_its_contract() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header("authorization", "Bearer plugin-secret-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "Jira bridge",
+            "contract_version": "1.0",
+            "max_state_batch": 10,
+            "max_body_chars": 500
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .and(header(
+            "authorization",
+            "Bearer flakeradar-check-invalid-token",
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_raw(
+            json!({"type": "about:blank", "title": "Unauthorized", "status": 401}).to_string(),
+            "application/problem+json",
+        ))
+        .mount(&server)
+        .await;
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "Jira",
+            "kind": "plugin",
+            "address": server.uri(),
+            "default_destination": "QA",
+            "credential": "plugin-secret-token"
+        }),
+    )
+    .await;
+    assert_eq!(created["kind"], json!("plugin"));
+    assert_eq!(created["credential_state"], json!("ready"));
+    assert_eq!(created["default_destination"], json!("QA"));
+    assert!(!created.to_string().contains("plugin-secret-token"));
+    let id = json_id(&created);
+    let tested = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/admin/trackers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(tested.status, StatusCode::OK, "{}", tested.text());
+    assert_eq!(tested.json()["ok"], json!(true));
+    assert_eq!(
+        tested.json()["detail"],
+        json!("Connected to Jira bridge (contract 1.0)")
+    );
+    assert!(!tested.text().contains("plugin-secret-token"));
+    let actions = audit_actions(&db).await;
+    assert!(actions.iter().any(|action| action == "tracker.create"));
+    assert!(!actions.iter().any(|action| action == "tracker.test"));
+}
+
+#[tokio::test]
+async fn changing_a_trackers_address_clears_its_pending_write_keys() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let tracker = create_tracker(
+        &app,
+        json!({
+            "name": "Jira",
+            "kind": "plugin",
+            "address": "https://old.example",
+            "default_destination": "QA",
+            "credential": "plugin-token"
+        }),
+    )
+    .await;
+    let id = json_id(&tracker);
+    let project = make_project()
+        .repo("acme/app")
+        .project("default")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project).create(&db).await.id;
+    let _ = flakeradar_db::tracker_write_keys::key_for(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        flakeradar_db::tracker_write_keys::Operation::Create,
+        id,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending key");
+    let count = || async {
+        db.connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT count(*)::BIGINT AS value FROM tracker_write_keys WHERE tracker_id = $1",
+                [sea_orm::Value::from(id)],
+            ))
+            .await
+            .expect("the count reads")
+            .expect("one row")
+            .try_get::<i64>("", "value")
+            .expect("a count")
+    };
+    assert_eq!(count().await, 1);
+    let patched = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"address": "https://new.example"})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(count().await, 0);
+}
+
+#[tokio::test]
 async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
@@ -1680,15 +1830,16 @@ async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
     assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
     assert_eq!(changed.json()["kind"], json!("github"));
     assert_eq!(changed.json()["has_credential"], json!(false));
-    let refused = send_json(
+    let plugin = send_json(
         &app,
         Method::PATCH,
         &format!("/api/admin/trackers/{id}"),
         Some(json!({"kind": "plugin"})),
     )
     .await;
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(refused.text().contains("kind"), "{}", refused.text());
+    assert_eq!(plugin.status, StatusCode::OK, "{}", plugin.text());
+    assert_eq!(plugin.json()["kind"], json!("plugin"));
+    assert_eq!(plugin.json()["has_credential"], json!(false));
 }
 
 #[tokio::test]
@@ -1921,14 +2072,9 @@ async fn a_missing_or_plugin_tracker_and_a_failed_insert_answer_their_status() {
         None,
     )
     .await;
-    assert_eq!(
-        reply.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        reply.text()
-    );
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
     assert!(
-        reply.text().contains("not supported yet"),
+        reply.text().contains("the Tracker has no credential"),
         "{}",
         reply.text()
     );

@@ -331,10 +331,10 @@ describe("TrackersPage", () => {
     expect(document.activeElement).toBe(dialog);
     const kind = within(dialog).getByLabelText("Kind");
     expect(kind).toHaveValue("github");
-    expect(within(kind).getAllByRole("option")).toHaveLength(3);
-    expect(within(kind).getByRole("option", { name: "GitHub" })).toBeInTheDocument();
-    expect(within(kind).getByRole("option", { name: "GitLab" })).toBeInTheDocument();
-    expect(within(kind).getByRole("option", { name: "Forgejo" })).toBeInTheDocument();
+    expect(within(kind).getAllByRole("option")).toHaveLength(4);
+    for (const label of ["GitHub", "GitLab", "Forgejo", "plugin"]) {
+      expect(within(kind).getByRole("option", { name: label })).toBeInTheDocument();
+    }
     fireEvent.change(kind, { target: { value: "github" } });
     expect(within(dialog).getByLabelText("Issue label")).toHaveValue("flakeradar");
     expect(within(dialog).getByLabelText("Declined label")).toHaveValue("wontfix");
@@ -365,6 +365,39 @@ describe("TrackersPage", () => {
     });
     expect(await screen.findByText("gitlab.example")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("creates a plugin Tracker with the plugin hint", async () => {
+    const user = userEvent.setup();
+    const server = fakeServer([]);
+    render(<TrackersPage />);
+    await user.click(await screen.findByRole("button", { name: "Create Tracker" }));
+    const dialog = screen.getByRole("dialog", { name: "Create Tracker" });
+    const kind = within(dialog).getByLabelText("Kind");
+    expect(
+      within(dialog).queryByText(/shared Bearer token FlakeRadar sends to the plugin/),
+    ).toBeNull();
+    await user.selectOptions(kind, "plugin");
+    expect(within(dialog).getByLabelText("Address")).toHaveValue("");
+    expect(
+      within(dialog).getByText(/shared Bearer token FlakeRadar sends to the plugin/),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/declined label is unused because the plugin reports declined/),
+    ).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText("Name"), "jira");
+    await user.type(within(dialog).getByLabelText("Address"), "https://jira.example");
+    await user.click(within(dialog).getByRole("button", { name: "Create Tracker" }));
+    await vi.waitFor(() =>
+      expect(server.calls.filter((c) => c.init?.method === "POST")).toHaveLength(1),
+    );
+    const post = server.calls.find((c) => c.init?.method === "POST")!;
+    expect(JSON.parse(String(post.init?.body))).toMatchObject({
+      name: "jira",
+      kind: "plugin",
+      address: "https://jira.example",
+    });
+    expect(await screen.findByText("jira")).toBeInTheDocument();
   });
 
   it("chooses GitLab and fills its default web address", async () => {

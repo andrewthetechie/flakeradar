@@ -17,11 +17,14 @@ use axum::http::{Request, StatusCode};
 use chrono::Utc;
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_test_support::{
-    MCP_PROTOCOL, MCP_PUBLIC_URL, Reply, TestDb, app, make_execution, make_job, make_job_execution,
-    make_job_score, make_pipeline, make_project, make_run, make_test_case, make_test_score,
-    mcp_call, mcp_meta, mcp_post, mcp_sign_in, post, send,
+    MCP_PROTOCOL, MCP_PUBLIC_URL, Reply, TEST_KEY, TestDb, app, make_execution, make_job,
+    make_job_execution, make_job_score, make_pipeline, make_project, make_run, make_test_case,
+    make_test_score, mcp_call, mcp_meta, mcp_post, mcp_sign_in, post, send,
 };
+use sea_orm::EntityTrait as _;
 use serde_json::{Value, json};
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The app together with a client signed in to it.
 struct Client {
@@ -2305,6 +2308,78 @@ async fn a_failing_link_is_an_error_result() {
     )
     .await;
     let _ = assert_raised(&reply, "link_issue");
+}
+
+#[tokio::test]
+async fn a_tracker_that_refuses_the_credential_is_a_tool_error_and_stores_no_link() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let tracker = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"message": "Bad credentials"})),
+        )
+        .mount(&tracker)
+        .await;
+    let app = signed_in_app(&db, &[("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY)]).await;
+    let flaky = seed(&db).await;
+    point_default_tracker_at(&db, &tracker.uri()).await;
+
+    let reply = rpc(
+        &app,
+        "tools/call",
+        Some("link_issue"),
+        json!({"name": "link_issue", "arguments": {"number": 7, "test_id": flaky}}),
+    )
+    .await;
+    assert_answered_ok(&reply);
+    let body = reply.json();
+    assert_eq!(body["result"]["isError"], json!(true), "{body}");
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("the refusal carries its message as text");
+    assert!(
+        text.contains("The Tracker could not check the issue; the link was not stored:"),
+        "{text}"
+    );
+    let links = flakeradar_db::entities::issue_links::Entity::find()
+        .all(db.connection())
+        .await
+        .expect("the links read");
+    assert!(links.is_empty(), "{links:?}");
+}
+
+/// Gives the default Tracker a stub address and a sealed credential.
+async fn point_default_tracker_at(db: &TestDb, address: &str) {
+    let id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    flakeradar_db::trackers::update_tracker(
+        db.connection(),
+        id,
+        &flakeradar_db::trackers::TrackerPatch {
+            address: Some(address.to_owned()),
+            ..flakeradar_db::trackers::TrackerPatch::default()
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the address updates")
+    .expect("the Tracker exists");
+    let key = flakeradar::totp_key::TotpKey::from_base64(TEST_KEY).expect("the fixture key");
+    let sealed = flakeradar::trackers::credential::seal(
+        &key,
+        id,
+        &flakeradar::trackers::credential::TrackerToken::new("refused-token"),
+    )
+    .expect("the fixture token seals");
+    flakeradar_db::trackers::replace_tracker_credential(
+        db.connection(),
+        id,
+        &sealed,
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the credential stores");
 }
 
 #[tokio::test]

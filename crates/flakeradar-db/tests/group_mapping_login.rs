@@ -810,7 +810,7 @@ async fn a_known_identity_gets_the_mapped_access_and_keeps_its_sessions() {
 
     let outcome = federated::sign_in(
         db.connection(),
-        &identity("ada", Some("ada"), known(&["boss"])),
+        &identity("ada", Some("renamed-provider-name"), known(&["boss"])),
         None,
         facts(),
         now,
@@ -821,6 +821,18 @@ async fn a_known_identity_gets_the_mapped_access_and_keeps_its_sessions() {
     let (level, all, repos, groups) = access_and_repos(&db, user).await;
     assert_eq!((level.as_str(), all, repos), ("admin", true, Vec::new()));
     assert_eq!(groups, Some(serde_json::json!(["boss"])));
+    assert_eq!(
+        scalar(
+            &db,
+            &format!(
+                "SELECT count(*)::bigint AS value FROM users WHERE id = {user} \
+                 AND username = 'ada' AND username_key = 'ada'"
+            )
+        )
+        .await,
+        1,
+        "a known identity keeps its FlakeRadar username"
+    );
     assert_eq!(
         count(
             &db,

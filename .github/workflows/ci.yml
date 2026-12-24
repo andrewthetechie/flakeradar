@@ -717,6 +717,33 @@ jobs:
             || { echo "::error::the demo Jobs carry no flaky row: $jobs"; exit 1; }
           echo "::notice::The demo history is visible: 10 Tests and 4 Jobs in demo/shop."
 
+  # The Tracker plugin contract check: the Python sample passes and every
+  # deliberately broken plugin fails at the step it breaks.
+  tracker-plugin:
+    name: Tracker plugin contract
+    needs: binary
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          # The plugin sample and its broken fixtures are standard library only.
+          python-version: "3.15"
+
+      - name: Download the binary
+        uses: actions/download-artifact@v8
+        with:
+          name: flakeradar-linux-x86_64
+          path: ${{ runner.temp }}/bin
+
+      - name: Check the sample plugin and every broken plugin
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/flakeradar"
+          scripts/tracker-plugin-check.sh "$RUNNER_TEMP/bin/flakeradar"
+
   # scripts/bootstrap-auth.sh is the one credential path CI and demos share,
   # so its contract stub test runs on every push: bash, curl, jq and python3
   # are all preinstalled on the runner.
@@ -736,7 +763,7 @@ jobs:
 
       - name: Shellcheck the shell scripts
         run: |
-          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh
+          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh scripts/tracker-plugin-check.sh
           shellcheck actions/report/report.sh actions/summary/summary.sh
           shellcheck samples/quarantine/nextest/quarantine-filter.sh samples/quarantine/go/quarantine-skip.sh
 

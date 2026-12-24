@@ -16,14 +16,20 @@
     reason = "a test fails loudly when the fixture or the generated relation is wrong"
 )]
 
+use flakeradar_core::model::EntityKind;
 use flakeradar_db::entities::{
+    api_token_repos, api_token_secrets, api_tokens, group_mapping_repos, group_mappings,
     issue_links, job_executions, job_score_history, jobs, login_tickets, oauth_codes, oauth_grants,
     oauth_requests, oauth_tokens, oidc_login_requests, pipelines, projects, recovery_codes,
     reports, repos, sessions, test_cases, test_executions, test_runs, test_score_history,
-    totp_failures, trackers, user_identities, user_login_links, user_repos, user_totp, users,
+    totp_failures, tracker_write_keys, trackers, user_identities, user_login_links, user_repos,
+    user_totp, users,
 };
+use flakeradar_db::issue_links::IssueTarget;
+use flakeradar_db::tracker_write_keys::{Operation, key_for};
 use flakeradar_test_support::{
-    TestDb, make_execution, make_job, make_pipeline, make_project, make_run, make_test_case,
+    FIXTURE_INSTANT, TestDb, make_execution, make_job, make_pipeline, make_project, make_run,
+    make_test_case, make_tracker,
 };
 use sea_orm::{EntityTrait, ModelTrait as _, Related};
 
@@ -105,13 +111,27 @@ relations! {
     oauth_grants::Entity => oauth_tokens::Entity,
     oauth_codes::Entity => oauth_grants::Entity,
     oauth_tokens::Entity => oauth_grants::Entity,
+    tracker_write_keys::Entity => jobs::Entity,
+    tracker_write_keys::Entity => test_cases::Entity,
+    tracker_write_keys::Entity => trackers::Entity,
+    jobs::Entity => tracker_write_keys::Entity,
+    test_cases::Entity => tracker_write_keys::Entity,
+    trackers::Entity => tracker_write_keys::Entity,
+    group_mappings::Entity => group_mapping_repos::Entity,
+    group_mapping_repos::Entity => group_mappings::Entity,
+    api_tokens::Entity => api_token_repos::Entity,
+    api_tokens::Entity => api_token_secrets::Entity,
+    api_token_repos::Entity => api_tokens::Entity,
+    api_token_secrets::Entity => api_tokens::Entity,
+    user_repos::Entity => users::Entity,
 }
 
 #[tokio::test]
 async fn every_generated_relation_resolves() {
-    // One per foreign key in the baseline schema, counted so a generation that
-    // drops one is visible here rather than as a query that returns nothing.
-    assert_eq!(resolve_every_relation(), 59);
+    // One per generated `impl Related`, so a foreign key counts once for each
+    // direction the generator emitted. A generation that drops one no longer
+    // compiles; the count shows that this list still has all of them.
+    assert_eq!(resolve_every_relation(), 72);
 }
 
 #[tokio::test]
@@ -143,6 +163,34 @@ async fn a_relation_loads_the_rows_behind_it() {
         .await
         .expect("the relation resolves");
     assert_eq!(executions.len(), 1);
+
+    let tracker = make_tracker().create(&db).await;
+    let target = IssueTarget {
+        entity: EntityKind::Test,
+        entity_id: test_case.id,
+    };
+    key_for(
+        db.connection(),
+        target,
+        Operation::Create,
+        tracker.id,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the write key is stored");
+    let keys = test_cases::Entity::find_by_id(test_case.id)
+        .one(db.connection())
+        .await
+        .expect("the Test is readable")
+        .expect("the Test exists")
+        .find_related(tracker_write_keys::Entity)
+        .all(db.connection())
+        .await
+        .expect("the relation resolves");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].tracker_id, tracker.id);
 
     let pipeline = make_pipeline().create(&db).await;
     make_job(&pipeline).create(&db).await;

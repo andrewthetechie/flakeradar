@@ -278,6 +278,101 @@ async fn link_uncredentialled(
     .await?)
 }
 
+/// Checks a plugin issue against its contract and stores the link.
+async fn link_plugin_with_client(
+    call: &LinkCall<'_>,
+    context: &LinkContext,
+    client: &dyn crate::trackers::Tracker,
+    input: LinkInput<'_>,
+) -> Result<LinkedOut, LinkServiceError> {
+    let url = input
+        .url
+        .map(strip_wire_whitespace)
+        .filter(|url| !url.is_empty());
+    let key = input
+        .key
+        .map(strip_wire_whitespace)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            input
+                .number
+                .filter(|number| *number > 0)
+                .map(|number| number.to_string())
+        });
+    if key.is_none()
+        && url.is_none()
+        && let Some(number) = input.number
+        && !(1..=MAX_ISSUE_NUMBER).contains(&number)
+    {
+        return Err(refused(format!(
+            "number must be between 1 and {MAX_ISSUE_NUMBER}"
+        )));
+    }
+    if key.is_none() && url.is_none() {
+        return Err(refused("a key or a url is required"));
+    }
+    if let Some(raw) = url {
+        let parsed = url::Url::parse(raw).ok().filter(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+        });
+        if parsed.is_none() || raw.chars().any(char::is_control) {
+            return Err(refused("url must be an absolute http:// or https:// URL"));
+        }
+    }
+    let destination = context.destination.clone();
+    let found = match client.find_issue(&destination, key.as_deref(), url).await {
+        Ok(found) => found,
+        Err(error) => return Err(tracker_link_error(call, context, error).await),
+    };
+    Ok(issue_links::link_issue_found(
+        call.db,
+        call.access,
+        call.caller,
+        call.ip,
+        call.target,
+        call.target_id,
+        LinkIssue {
+            destination,
+            issue_id: found.issue_id,
+            key: found.key,
+            url: found.url,
+        },
+        call.replace,
+        call.reads,
+    )
+    .await?)
+}
+
+/// Records one Tracker failure unless the issue itself is missing.
+async fn mark_tracker_failure(
+    call: &LinkCall<'_>,
+    context: &LinkContext,
+    error: &crate::trackers::TrackerError,
+) {
+    if matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
+        return;
+    }
+    let now = call.reads.clock.now().with_timezone(&Utc);
+    let _ = flakeradar_db::trackers::mark_tracker_error(
+        call.db,
+        context.tracker.id,
+        now,
+        &error.detail,
+    )
+    .await;
+}
+
+/// Maps one plugin link failure and records the Tracker's health.
+async fn tracker_link_error(
+    call: &LinkCall<'_>,
+    context: &LinkContext,
+    error: crate::trackers::TrackerError,
+) -> LinkServiceError {
+    mark_tracker_failure(call, context, &error).await;
+    tracker_failure(error)
+}
+
 /// Checks the issue against a ready Tracker client and stores the link.
 async fn link_with_client(
     call: &LinkCall<'_>,
@@ -285,6 +380,9 @@ async fn link_with_client(
     client: &dyn crate::trackers::Tracker,
     input: LinkInput<'_>,
 ) -> Result<LinkedOut, LinkServiceError> {
+    if context.tracker.kind == TrackerKind::Plugin {
+        return link_plugin_with_client(call, context, client, input).await;
+    }
     let url = input
         .url
         .map(strip_wire_whitespace)
@@ -344,16 +442,7 @@ async fn link_with_client(
     let found = match result {
         Ok(found) => found,
         Err(error) => {
-            if !matches!(error.verdict, Verdict::NotFound | Verdict::Gone) {
-                let now = call.reads.clock.now().with_timezone(&Utc);
-                let _ = flakeradar_db::trackers::mark_tracker_error(
-                    call.db,
-                    context.tracker.id,
-                    now,
-                    &error.detail,
-                )
-                .await;
-            }
+            mark_tracker_failure(call, context, &error).await;
             return Err(tracker_failure(error));
         }
     };

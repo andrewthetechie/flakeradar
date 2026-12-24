@@ -4,8 +4,10 @@ A **Tracker** is one connection to a system that holds issues. Each Tracker has
 an address, encrypted credential, labels, health, and optional default
 Destination. Each Repo uses one Tracker and one Destination.
 
-This version supports the GitHub, GitLab and Forgejo Tracker kinds. Plugin
-Trackers come in later releases for issue #435.
+This version supports the GitHub, GitLab, Forgejo and plugin Tracker kinds. A
+plugin Tracker uses the HTTP contract. See [Tracker plugins](tracker-plugins.md).
+You can add more than one Tracker of the same kind. Only the Tracker name is
+unique.
 
 ## Trackers
 
@@ -18,8 +20,9 @@ It also shows the credential state, last success, and last error.
 ### Add a Tracker
 
 1. Click `Create Tracker`.
-2. Enter `Name`, choose `GitHub`, `GitLab` or `Forgejo` as the kind, and enter
-   `Address`. Every User who can read a Repo sees the name in `issue.tracker`.
+2. Enter `Name`, choose `GitHub`, `GitLab`, `Forgejo` or `Plugin` as the kind,
+   and enter `Address`. Every User who can read a Repo sees the name in
+   `issue.tracker`.
    The name is also in `/metrics`. Keep hostnames that you do not share out of
    names. For GitHub, use `https://github.com`, a stub server URL, or a GitHub
    Enterprise Server URL. For GitLab, use `https://gitlab.com` or the server's
@@ -27,6 +30,8 @@ It also shows the credential state, last success, and last error.
    expiry. For Forgejo, use the server's web address, such as
    `https://codeberg.org`, and include a subpath when the server runs under
    one. See [Forgejo issues](forgejo-issues.md) for its token scope and labels.
+   For Plugin, use the plugin's HTTP or HTTPS base URL. See
+   [Write a Tracker plugin](tracker-plugin-guide.md).
 3. Set `Issue label` (`flakeradar`) and `Declined label` (`wontfix`).
 4. Optionally enter `Default Destination`.
 5. Select `Default Tracker` when this Tracker serves Repos that use the default.
@@ -85,7 +90,8 @@ entered is not failing.
 
 Open `/admin/repos` as an admin User. The page lists every Repo with its
 Tracker choice and Destination override. It shows the effective Tracker and
-Destination.
+Destination. Set a Repo's Source forge by hand: open `Edit assignment`, choose
+`Source forge`, or choose `Automatic` to let the Tracker and Pipelines decide.
 
 ![The Repos page with GitHub, GitLab and Forgejo assignments](images/repos.png)
 

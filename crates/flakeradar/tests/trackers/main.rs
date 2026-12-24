@@ -24,6 +24,7 @@ mod gitlab;
 mod gitlab_real;
 mod hook;
 mod notes;
+mod plugin;
 mod policy;
 mod shared;
 mod support;

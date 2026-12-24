@@ -2,7 +2,9 @@
 
 FlakeRadar can use one OpenID Connect (OIDC) **Identity provider** for sign-in.
 The login page then shows a provider button above the password form. Password
-login stays available below it, and no setting turns it off.
+login stays available below it, and no setting turns it off. FlakeRadar still
+starts when the provider is down. After a provider login, FlakeRadar returns
+the person to the page they followed to sign in.
 
 A **Local User** signs in with a FlakeRadar password. A **Federated User** signs
 in only through the Identity provider and has no FlakeRadar password, two-factor

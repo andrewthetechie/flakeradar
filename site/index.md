@@ -62,6 +62,15 @@ docs/upgrading-to-0.6
 ```
 
 ```{toctree}
+:caption: Tracker plugins
+:hidden:
+
+docs/tracker-plugins
+docs/tracker-plugin-guide
+docs/tracker-plugin-jira-linear
+```
+
+```{toctree}
 :caption: Runbooks
 :hidden:
 

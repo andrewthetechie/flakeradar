@@ -131,7 +131,8 @@ async fn a_second_migration_run_migrates_nothing() {
             "0010_oauth",
             "0011_oidc",
             "0012_trackers",
-            "0013_group_mappings"
+            "0013_group_mappings",
+            "0014_tracker_write_keys"
         ]
     );
 }
@@ -400,7 +401,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        13,
+        14,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -456,7 +457,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations
             .get(10)
-            .expect("a set with thirteen entries")
+            .expect("a set with fourteen entries")
             .name(),
         "0011_oidc",
         "the OIDC migration is recorded under its own name"
@@ -464,7 +465,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations
             .get(11)
-            .expect("a set with thirteen entries")
+            .expect("a set with fourteen entries")
             .name(),
         "0012_trackers",
         "the Trackers migration is recorded under its own name"
@@ -472,10 +473,18 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations
             .get(12)
-            .expect("a set with thirteen entries")
+            .expect("a set with fourteen entries")
             .name(),
         "0013_group_mappings",
         "the Group mapping migration is recorded under its own name"
+    );
+    assert_eq!(
+        migrations
+            .get(13)
+            .expect("a set with fourteen entries")
+            .name(),
+        "0014_tracker_write_keys",
+        "the Tracker write keys migration is recorded under its own name"
     );
 }
 
@@ -950,13 +959,18 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
         .expect("0011, 0012 and 0013 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
-    assert_eq!(versions.len(), 13, "{versions:?}");
+    assert_eq!(versions.len(), 14, "{versions:?}");
     assert!(versions.iter().any(|version| version == "0011_oidc"));
     assert!(versions.iter().any(|version| version == "0012_trackers"));
     assert!(
         versions
             .iter()
             .any(|version| version == "0013_group_mappings")
+    );
+    assert!(
+        versions
+            .iter()
+            .any(|version| version == "0014_tracker_write_keys")
     );
     assert!(
         column_exists(db.connection(), "users", "last_provider_login_at").await,
@@ -977,6 +991,10 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
     assert!(
         column_exists(db.connection(), "group_mapping_repos", "repo_name").await,
         "0013 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "tracker_write_keys", "idempotency_key").await,
+        "0014 applied"
     );
 
     let user = db
@@ -1042,8 +1060,10 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
     assert!(link.try_get::<bool>("", "filed").expect("filed"));
 }
 
-/// A migrator with every migration except `0012_trackers`, which is the set an
-/// install of the previous main had: 0011 and 0013 applied, 0012 missing.
+/// A migrator without `0012_trackers` and its dependent `0014_tracker_write_keys`.
+///
+/// This is the set an install of the previous main had: 0011 and 0013 applied,
+/// 0012 and 0014 missing.
 #[derive(Debug)]
 struct WithoutTrackers;
 
@@ -1052,7 +1072,12 @@ impl MigratorTrait for WithoutTrackers {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
         Migrator::migrations()
             .into_iter()
-            .filter(|migration| migration.name() != "0012_trackers")
+            .filter(|migration| {
+                !matches!(
+                    migration.name(),
+                    "0012_trackers" | "0014_tracker_write_keys"
+                )
+            })
             .collect()
     }
 }
@@ -1080,10 +1105,15 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
 
     run_migrations(db.connection())
         .await
-        .expect("the runner applies the missing 0012 after 0013");
+        .expect("the runner applies the missing 0012 and 0014 after 0013");
     let after = applied_versions(db.connection()).await;
-    assert_eq!(after.len(), 13, "{after:?}");
+    assert_eq!(after.len(), 14, "{after:?}");
     assert!(after.iter().any(|version| version == "0012_trackers"));
+    assert!(
+        after
+            .iter()
+            .any(|version| version == "0014_tracker_write_keys")
+    );
     assert!(
         column_exists(db.connection(), "repos", "forge_kind").await,
         "0012 applied"
@@ -1095,6 +1125,10 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
     assert!(
         column_exists(db.connection(), "group_mappings", "group_name").await,
         "0013 stayed applied"
+    );
+    assert!(
+        column_exists(db.connection(), "tracker_write_keys", "idempotency_key").await,
+        "0014 applied"
     );
 }
 

@@ -40,7 +40,9 @@ EXPECTED = [
     # GitHub Pages answers a missing address with this file only.
     "404.html",
     "reference/http-api.html",
+    "reference/tracker-plugin.html",
     "openapi.json",
+    "tracker-plugin-v1.openapi.json",
     "redoc.standalone.js",
     "rustdoc/index.html",
 ]

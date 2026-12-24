@@ -196,11 +196,11 @@ fn check_update_labels(
 fn check_kind(kind: TrackerKind, issues: &mut Vec<ValidationIssue>) {
     if !matches!(
         kind,
-        TrackerKind::GitHub | TrackerKind::GitLab | TrackerKind::Forgejo
+        TrackerKind::GitHub | TrackerKind::GitLab | TrackerKind::Forgejo | TrackerKind::Plugin
     ) {
         issues.push(value_error(
             "kind",
-            "this version supports only the github, gitlab and forgejo Tracker kinds",
+            "this version supports only the github, gitlab, forgejo and plugin Tracker kinds",
         ));
     }
 }

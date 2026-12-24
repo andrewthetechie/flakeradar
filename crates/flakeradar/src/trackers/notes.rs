@@ -8,17 +8,20 @@ use chrono::{DateTime, Utc};
 use flakeradar_core::model::EntityKind;
 use flakeradar_db::clock::SharedClock;
 use flakeradar_db::filing::{self, NoteCandidate};
-use flakeradar_db::issue_links::{self, NoteRowState};
+use flakeradar_db::issue_links::{self, IssueTarget, NoteRowState};
+use flakeradar_db::tracker_write_keys::{self, IdempotencyKey};
 use flakeradar_db::trackers::{mark_tracker_error, mark_tracker_success};
-use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionSession, TransactionTrait};
 use tokio_util::sync::CancellationToken;
 
 use crate::settings::Settings;
 use crate::trackers::bodies::fixed_comment;
 use crate::trackers::filing::Health;
-use crate::trackers::policy::{Action, BatchReport, BatchStop, Operation, action, batch_stop};
+use crate::trackers::policy::{
+    Action, BatchReport, BatchStop, Operation, Verdict, action, batch_stop,
+};
 use crate::trackers::registry::LoadedTracker;
-use crate::trackers::{CloseReason, IssueRef, Tracker};
+use crate::trackers::{CloseReason, IssueRef, Tracker, TrackerError, clear_refused_key};
 
 /// Comments once on the linked issue of each `kind` row whose fix appears to hold.
 ///
@@ -171,10 +174,29 @@ async fn note_row(
         row.default_branch.as_deref(),
         settings.public_url.as_str(),
     );
-    match client.comment(&issue, &body).await {
+    let target = IssueTarget {
+        entity: row.target,
+        entity_id: row.entity_id,
+    };
+    let key = match note_write_key(db, row, target, client, clock, health).await {
+        Ok(key) => key,
+        Err(noted) => return noted,
+    };
+    let call = match &key {
+        Some(key) => client.comment_with_key(&issue, &body, key).await,
+        None => client.comment(&issue, &body).await,
+    };
+    match call {
         Ok(()) => {
             health.ok();
-            if !stamp_note(db, row, settings, clock.now().with_timezone(&Utc)).await
+            if !stamp_note(
+                db,
+                row,
+                settings,
+                clock.now().with_timezone(&Utc),
+                key.as_ref(),
+            )
+            .await
                 || !settings.filing().close_fixed
             {
                 return Noted::Next;
@@ -191,6 +213,16 @@ async fn note_row(
         }
         Err(error) => {
             health.fail(&error);
+            if let Some(key) = &key {
+                clear_refused_key(
+                    db,
+                    target,
+                    tracker_write_keys::Operation::NoteFixed,
+                    key,
+                    &error,
+                )
+                .await;
+            }
             match action(Operation::Note, error.verdict) {
                 Action::Use => Noted::Next,
                 Action::Stop => {
@@ -227,16 +259,78 @@ async fn note_row(
     }
 }
 
+/// The pending key for one plugin fixed-note comment, when one is needed.
+async fn note_write_key(
+    db: &DatabaseConnection,
+    row: &NoteCandidate,
+    target: IssueTarget,
+    client: &dyn Tracker,
+    clock: &SharedClock,
+    health: &mut Health,
+) -> Result<Option<IdempotencyKey>, Noted> {
+    if !client.requires_idempotency_key() {
+        return Ok(None);
+    }
+    match tracker_write_keys::key_for(
+        db,
+        target,
+        tracker_write_keys::Operation::NoteFixed,
+        row.tracker_id,
+        &row.destination,
+        &row.issue_id,
+        clock.now().with_timezone(&Utc),
+    )
+    .await
+    {
+        Ok(key) => Ok(Some(key)),
+        Err(error) => {
+            let detail = crate::trackers::http::scrub(
+                &format!("Tracker fixed-note could not store its write key: {error}"),
+                "",
+            );
+            tracing::warn!(
+                name: "tracker.notes.key_failed",
+                entity = row.target.as_str(),
+                entity_id = row.entity_id,
+                repo = %row.repo,
+                error = %error,
+                "Tracker fixed-note could not store its write key"
+            );
+            health.fail(&TrackerError {
+                verdict: Verdict::Other,
+                retry_after: None,
+                detail,
+                remaining: None,
+                status: None,
+                unstamped: false,
+            });
+            Err(Noted::Next)
+        }
+    }
+}
+
 /// Lands the fixed-note stamp for one row, answering whether it landed.
 async fn stamp_note(
     db: &(impl ConnectionTrait + TransactionTrait),
     row: &NoteCandidate,
     settings: &Settings,
     now: DateTime<Utc>,
+    key: Option<&IdempotencyKey>,
 ) -> bool {
     let threshold = i32::try_from(settings.filing().fixed_streak).unwrap_or(i32::MAX);
+    let transaction = match db.begin().await {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            tracing::warn!(
+                name: "tracker.notes.stamp_failed",
+                error = %error,
+                "Tracker fixed-note could not start its stamp transaction",
+            );
+            return false;
+        }
+    };
     let stamp = match issue_links::stamp_fixed_note(
-        db,
+        &transaction,
         row.target,
         i64::from(row.entity_id),
         &row.issue_id,
@@ -247,6 +341,7 @@ async fn stamp_note(
     {
         Ok(stamp) => stamp,
         Err(error) => {
+            let _ = transaction.rollback().await;
             tracing::warn!(
                 name: "tracker.notes.stamp_failed",
                 error = %error,
@@ -255,6 +350,34 @@ async fn stamp_note(
             return false;
         }
     };
+    if let Some(key) = key
+        && let Err(error) = tracker_write_keys::clear_matching(
+            &transaction,
+            IssueTarget {
+                entity: row.target,
+                entity_id: row.entity_id,
+            },
+            tracker_write_keys::Operation::NoteFixed,
+            key,
+        )
+        .await
+    {
+        let _ = transaction.rollback().await;
+        tracing::warn!(
+            name: "tracker.notes.key_clear_failed",
+            error = %error,
+            "Tracker fixed-note could not clear its write key",
+        );
+        return false;
+    }
+    if let Err(error) = transaction.commit().await {
+        tracing::warn!(
+            name: "tracker.notes.stamp_failed",
+            error = %error,
+            "Tracker fixed-note could not commit its stamp",
+        );
+        return false;
+    }
     if !stamp.stamped {
         log_note_stamp_failure(stamp.state, row);
         return false;

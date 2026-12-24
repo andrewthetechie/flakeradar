@@ -17,6 +17,7 @@ use crate::trackers::forgejo::ForgejoTracker;
 use crate::trackers::github::GithubTracker;
 use crate::trackers::gitlab::GitLabTracker;
 use crate::trackers::http::Http;
+use crate::trackers::plugin::PluginTracker;
 
 /// Why a Tracker has no client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +85,17 @@ pub fn build(
         TrackerKind::GitLab => gitlab_client,
         TrackerKind::Forgejo => forgejo_client,
         TrackerKind::Plugin => {
-            return LoadedTracker {
-                tracker: row,
-                client: None,
-                state: TrackerState::UnsupportedKind,
+            return match opened_token(&row, credential, keys) {
+                Ok(token) => LoadedTracker {
+                    tracker: row.clone(),
+                    client: Some(Arc::new(PluginTracker::new(row, token, http.clone()))),
+                    state: TrackerState::Ready,
+                },
+                Err(state) => LoadedTracker {
+                    tracker: row,
+                    client: None,
+                    state,
+                },
             };
         }
     };
@@ -123,14 +131,12 @@ fn forgejo_client(row: TrackerRow, token: Secret, http: Http) -> anyhow::Result<
     ForgejoTracker::new(row, token, http).map(|client| Arc::new(client) as Arc<dyn Tracker>)
 }
 
-/// Opens one stored credential and builds its client with `make`.
-fn build_client(
+/// Opens one stored credential into its shared secret.
+fn opened_token(
     row: &TrackerRow,
     credential: Option<SealedCredential>,
     keys: &TotpKeys,
-    http: &Http,
-    make: fn(TrackerRow, Secret, Http) -> anyhow::Result<Arc<dyn Tracker>>,
-) -> Result<Arc<dyn Tracker>, TrackerState> {
+) -> Result<Secret, TrackerState> {
     let Some(sealed) = credential else {
         return Err(TrackerState::NoCredential);
     };
@@ -141,6 +147,18 @@ fn build_client(
     if token.expose().is_empty() {
         return Err(TrackerState::NoCredential);
     }
+    Ok(token)
+}
+
+/// Opens one stored credential and builds its client with `make`.
+fn build_client(
+    row: &TrackerRow,
+    credential: Option<SealedCredential>,
+    keys: &TotpKeys,
+    http: &Http,
+    make: fn(TrackerRow, Secret, Http) -> anyhow::Result<Arc<dyn Tracker>>,
+) -> Result<Arc<dyn Tracker>, TrackerState> {
+    let token = opened_token(row, credential, keys)?;
     make(row.clone(), token, http.clone()).map_err(|_error| TrackerState::UnreadableCredential)
 }
 

@@ -37,6 +37,8 @@ pub enum Relation {
     IssueLinks,
     #[sea_orm(has_many = "super::repos::Entity")]
     Repos,
+    #[sea_orm(has_many = "super::tracker_write_keys::Entity")]
+    TrackerWriteKeys,
 }
 
 impl Related<super::issue_links::Entity> for Entity {
@@ -48,6 +50,12 @@ impl Related<super::issue_links::Entity> for Entity {
 impl Related<super::repos::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Repos.def()
+    }
+}
+
+impl Related<super::tracker_write_keys::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::TrackerWriteKeys.def()
     }
 }
 
