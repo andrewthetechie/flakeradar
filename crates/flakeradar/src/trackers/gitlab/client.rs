@@ -254,6 +254,7 @@ pub fn rest_base(address: &str) -> String {
 fn list_issues_query(iids: &[i32]) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair("per_page", &STATE_BATCH.to_string());
+    query.append_pair("state", "all");
     for iid in iids {
         query.append_pair("iids[]", &iid.to_string());
     }
