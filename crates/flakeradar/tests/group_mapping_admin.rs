@@ -198,6 +198,14 @@ async fn admin_routes_require_an_admin_session_and_validate_rules() {
             preview_body(&json!([rule("team", "write", false, &["not-a-repo"])])),
             "bad repo",
         ),
+        (
+            preview_body(&json!([rule("team", "write", false, &["group/./app"])])),
+            "dot part",
+        ),
+        (
+            preview_body(&json!([rule("team", "write", false, &["group/../app"])])),
+            "dot-dot part",
+        ),
     ];
     for (body, label) in invalid_cases {
         let reply = send_json(
@@ -660,6 +668,72 @@ async fn a_federated_admin_can_remove_own_access_but_not_the_last_admin() {
     assert_eq!(
         count(&db2, "audit_events WHERE action = 'group_mapping.update'").await,
         1
+    );
+}
+
+#[tokio::test]
+async fn a_nested_repo_rule_is_normalized_and_survives_the_delete_by_query() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = flakeradar_test_support::app(&db, &[]);
+    let admin = sign_in(&db, AccessLevel::Admin, None);
+    db.connection()
+        .execute_unprepared("INSERT INTO repos (name, created_at) VALUES ('group/sub/app', now())")
+        .await
+        .expect("a nested Repo inserts");
+
+    let nested = rule("team", "write", false, &["Group/Sub/App"]);
+    let reply = send_json(
+        &app,
+        Method::POST,
+        "/api/admin/group-mappings/preview",
+        &headers(&admin.cookie),
+        Some(preview_body(&json!([nested.clone()]))),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let preview = reply.json();
+    let reply = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/group-mappings",
+        &headers(&admin.cookie),
+        Some(json!({
+            "rules": [nested],
+            "expected": preview,
+            "expected_before": []
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(
+        reply.json()["rules"],
+        json!([rule("team", "write", false, &["group/sub/app"])]),
+        "the Repo path is lowercased like every Scope"
+    );
+
+    let reply = send_json(
+        &app,
+        Method::DELETE,
+        "/api/repos?repo=group%2Fsub%2Fapp",
+        &headers(&admin.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["repo"], "group/sub/app");
+    let reply = send_json(
+        &app,
+        Method::GET,
+        "/api/admin/group-mappings",
+        &headers(&admin.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(
+        reply.json()["rules"],
+        json!([rule("team", "write", false, &["group/sub/app"])]),
+        "deleting the Repo keeps the rule that names it"
     );
 }
 

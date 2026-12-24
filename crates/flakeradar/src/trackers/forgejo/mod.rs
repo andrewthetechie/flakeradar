@@ -21,6 +21,9 @@ use url::Url;
 
 pub use client::{API_PATH, Answer, Api, Success, TransportError};
 
+/// The largest issue title Forgejo accepts, in characters.
+const TITLE_MAX_CHARS: usize = 255;
+
 /// The largest issue body FlakeRadar sends to Forgejo, in code points.
 ///
 /// Forgejo 17 accepted a five-megabyte body in testing, so the server itself

@@ -973,6 +973,8 @@ async fn a_moved_issue_is_kept_moved_and_files_nothing_for_every_kind() {
         stub.mount_issue_moved_unreadable("acme/app", "12").await;
 
         sync(&db).await;
+        let after_sync = stub.requests().await.len();
+        assert!(after_sync > 0, "{kind:?}: sync read the issue");
 
         let link = stored_link(&db, EntityKind::Test, test)
             .await

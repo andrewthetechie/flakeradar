@@ -74,7 +74,7 @@ Group mapping rules live in `group_mappings` and `group_mapping_repos`. Each rul
 
 The admin routes are `/api/admin/group-mappings` (`GET` and `PUT`) and `/api/admin/group-mappings/preview` (`POST`). Only an admin User session may call them. An API token gets `403`.
 
-A rule answers `422` when the group name is empty or holds only whitespace. It also answers `422` when the name has leading or trailing whitespace, a control character, or more than 255 characters. A repeated group name answers `422`. `admin` with `all_repos: false` or a non-empty Repo list answers `422`. `all_repos: true` with a non-empty Repo list answers `422`. A preview or save with more than 500 rules answers `422`.
+A rule answers `422` when the group name is empty or holds only whitespace. It also answers `422` when the name has leading or trailing whitespace, a control character, or more than 255 characters. A repeated group name answers `422`. A rule Repo list uses Repo paths of two or more lowercase parts, such as `owner/name` or `group/subgroup/name`. A part that is `.` or `..` answers `422`. `admin` with `all_repos: false` or a non-empty Repo list answers `422`. `all_repos: true` with a non-empty Repo list answers `422`. A preview or save with more than 500 rules answers `422`.
 
 When the provider sends known groups, FlakeRadar keeps only the matching rules at the highest Access level (Read < Write < Admin). FlakeRadar ignores lower levels, even with a broader Scope. An `admin` result covers all Repos. For Read and Write, any matching `all` Scope wins. Otherwise the matching Repo lists combine.
 

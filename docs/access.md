@@ -185,7 +185,7 @@ Open `/admin/group-mappings` to map provider groups to an Access level and a Sco
 
 ![The Group mapping page with two rules and a preview](images/group-mappings.png)
 
-Each rule holds one provider group name, an Access level (`read`, `write`, or `admin`), and a Scope. The group name is exact and case-sensitive. An admin rule always covers all Repos. Leading and trailing whitespace, empty names, control characters, names longer than 255 characters, and duplicate group names answer `422`. A preview or save with more than 500 rules answers `422`. Repo names use the `owner/name` form, and `all_repos: true` with a non-empty Repo list answers `422`.
+Each rule holds one provider group name, an Access level (`read`, `write`, or `admin`), and a Scope. The group name is exact and case-sensitive. An admin rule always covers all Repos. Leading and trailing whitespace, empty names, control characters, names longer than 255 characters, and duplicate group names answer `422`. A preview or save with more than 500 rules answers `422`. Repo names use a path of two or more parts, such as `owner/name` or `group/subgroup/name`. A part that is `.` or `..` answers `422`. `all_repos: true` with a non-empty Repo list answers `422`.
 
 A rule with `read`, `all_repos: false` and an empty Repo list is valid. It lets matching Users sign in with access to no Repo. The page labels it `Sign-in only, no Repos`.
 
