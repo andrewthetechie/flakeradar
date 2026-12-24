@@ -1,6 +1,6 @@
 //! The exporters: how they start, what they subscribe to and how they stop.
 
-// Rust guideline compliant 2026-12-21
+// Rust guideline compliant 2026-07-21
 
 use std::sync::Arc;
 use std::time::Duration;
