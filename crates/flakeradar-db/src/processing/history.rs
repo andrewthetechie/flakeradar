@@ -23,6 +23,7 @@ pub struct DayCounts {
 }
 
 /// Adds this rescore to today's Score history row of every id.
+#[tracing::instrument(target = "flakeradar_otel", name = "write day counts", skip_all, fields(db.operation.name = "write day counts"))]
 pub(super) async fn write_day_counts(
     db: &impl ConnectionTrait,
     kind: EntityKind,

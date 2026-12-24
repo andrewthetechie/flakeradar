@@ -95,6 +95,7 @@ pub struct DeletedProject {
 ///
 /// Returns [`DeleteError::Deadlock`] when PostgreSQL aborted the transaction for
 /// a lock cycle, and [`DeleteError::Database`] when another statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete repo", skip_all, fields(db.operation.name = "delete repo"))]
 pub async fn delete_repo(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -158,6 +159,7 @@ pub async fn delete_repo(
 ///
 /// Returns [`DeleteError::Deadlock`] when PostgreSQL aborted the transaction for
 /// a lock cycle, and [`DeleteError::Database`] when another statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "delete project", skip_all, fields(db.operation.name = "delete project"))]
 pub async fn delete_project(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,

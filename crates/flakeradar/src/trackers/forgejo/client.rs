@@ -16,11 +16,13 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use flakeradar_core::dto::MAX_ISSUE_NUMBER;
+use flakeradar_core::tracker::TrackerKind;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
 use crate::settings::Secret;
+use crate::telemetry::spans::Peer;
 use crate::trackers::http::{Http, HttpError};
 use crate::trackers::policy::Verdict;
 
@@ -424,7 +426,7 @@ impl Api {
         let trimmed = address.trim_end_matches('/');
         let root = trimmed.strip_suffix(API_PATH).unwrap_or(trimmed);
         Self {
-            http,
+            http: http.for_peer(Peer::Tracker(TrackerKind::Forgejo)),
             base: format!("{root}{API_PATH}"),
             token,
         }

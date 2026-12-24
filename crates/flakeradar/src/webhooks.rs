@@ -24,9 +24,11 @@ use flakeradar_core::{notify::TierChange, notify::WebhookFormat, notify::render}
 use flakeradar_db::processing::ProcessOutcome;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::queue::BatchQueue;
+use crate::telemetry::spans::{self, BackgroundTask, TraceLink};
 use crate::webhook_sender::{self, Delivery, WebhookSender};
 use crate::worker::{LeaderRun, LeaderTask, until_stopped};
 
@@ -71,6 +73,15 @@ pub const QUEUE_MAX: usize = 1000;
 /// same on the next attempt, so the queue does not spend retries on it.
 pub const RETRYABLE_STATUSES: [u16; 2] = [408, 429];
 
+/// One queued Notification batch, with the processing trace it links to.
+#[derive(Debug, Clone)]
+pub struct WebhookBatch {
+    /// The Tier changes to deliver.
+    changes: Vec<TierChange>,
+    /// The processing trace's link, when the trace was sampled.
+    link: Option<TraceLink>,
+}
+
 /// Everything the Notification task shares with its loop.
 struct WebhookShared {
     urls: Vec<String>,
@@ -78,7 +89,7 @@ struct WebhookShared {
     public_url: String,
     retry_delays: [f64; 2],
     sender: WebhookSender,
-    queue: BatchQueue<Vec<TierChange>>,
+    queue: BatchQueue<WebhookBatch>,
 }
 
 impl std::fmt::Debug for WebhookShared {
@@ -92,13 +103,10 @@ impl std::fmt::Debug for WebhookShared {
 
 impl WebhookShared {
     /// Queues one batch, dropping the oldest when the queue is full.
-    fn push(&self, batch: Vec<TierChange>) {
+    fn push(&self, changes: Vec<TierChange>, link: Option<TraceLink>) {
+        let batch = WebhookBatch { changes, link };
         if self.queue.push(batch).is_some() {
-            tracing::warn!(
-                name: "webhook.queue.dropped",
-                dropped = self.queue.dropped(),
-                "Webhook queue full; dropped the oldest batch"
-            );
+            tracing::warn!(name: "webhook.queue.dropped", dropped = self.queue.dropped(), "Webhook queue full; dropped the oldest batch");
         }
     }
 
@@ -118,7 +126,7 @@ impl WebhookShared {
     /// delivery which fails unexpectedly is logged and the loop keeps working.
     async fn run_with<F, Fut>(self: &Arc<Self>, cancel: &CancellationToken, deliver: F)
     where
-        F: Fn(Arc<Self>, String, Vec<TierChange>) -> Fut + Send + Sync + 'static,
+        F: Fn(Arc<Self>, String, WebhookBatch) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         while !cancel.is_cancelled() {
@@ -129,19 +137,14 @@ impl WebhookShared {
                     () = notified => continue,
                 }
             };
-            let events = batch.len();
+            let events = batch.changes.len();
             let mut set = tokio::task::JoinSet::new();
             for url in &self.urls {
                 set.spawn(deliver(Arc::clone(self), url.clone(), batch.clone()));
             }
             while let Some(result) = set.join_next().await {
                 if let Err(error) = result {
-                    tracing::error!(
-                        name: "webhook.delivery.failed",
-                        events,
-                        error = %error,
-                        "Webhook delivery failed",
-                    );
+                    tracing::error!(name: "webhook.delivery.failed", events, error = %error, "Webhook delivery failed");
                 }
             }
             self.queue.finish();
@@ -150,9 +153,28 @@ impl WebhookShared {
 
     /// Posts one batch to one endpoint, with the retry policy of ADR 0009.
     ///
+    /// Each post is one background span, linked to the processing trace.
+    async fn post(self: &Arc<Self>, url: &str, batch: &WebhookBatch, stop: &CancellationToken) {
+        let links: Vec<TraceLink> = batch.link.clone().into_iter().collect();
+        let span = spans::background(BackgroundTask::Webhook, &links);
+        if let Some((repo, project)) = common_scope(&batch.changes) {
+            spans::name_span(&span, repo, project);
+        }
+        self.post_attempts(url, &batch.changes, stop)
+            .instrument(span)
+            .await;
+    }
+
+    /// Posts one batch to one endpoint, with the retry policy of ADR 0009.
+    ///
     /// The POST and the wait before a retry both end when `stop` fires: an
     /// endpoint that never answers costs the leader no more than the cancellation.
-    async fn post(self: &Arc<Self>, url: &str, batch: &[TierChange], stop: &CancellationToken) {
+    async fn post_attempts(
+        self: &Arc<Self>,
+        url: &str,
+        batch: &[TierChange],
+        stop: &CancellationToken,
+    ) {
         let body = render(batch, self.format, &self.public_url);
         let label = webhook_sender::endpoint(url);
         for attempt in 0..ATTEMPTS {
@@ -167,12 +189,18 @@ impl WebhookShared {
             };
             let after = match self.attempt(&ctx).await {
                 Attempt::Stopped | Attempt::Finished => return,
-                Attempt::Retry { after } => after.unwrap_or(delay),
+                Attempt::Failed(failure) => {
+                    record_failure(failure);
+                    return;
+                }
+                Attempt::Retry { after, failure } => {
+                    if attempt + 1 == ATTEMPTS {
+                        record_failure(failure);
+                        return;
+                    }
+                    after.unwrap_or(delay)
+                }
             };
-            // The last attempt has nothing left to wait for.
-            if attempt + 1 == ATTEMPTS {
-                return;
-            }
             let wait =
                 tokio::time::sleep(Duration::try_from_secs_f64(after.max(0.0)).unwrap_or_default());
             if until_stopped(stop, wait).await.is_none() {
@@ -200,33 +228,20 @@ impl WebhookShared {
         } = *ctx;
         let answer = until_stopped(stop, self.sender.post(url, body)).await;
         let Some(answer) = answer else {
-            tracing::info!(
-                name: "webhook.task.stopped",
-                endpoint = %label,
-                "the Notification task stopped with a delivery in flight"
-            );
+            tracing::info!(name: "webhook.task.stopped", endpoint = %label, "the Notification task stopped with a delivery in flight");
             return Attempt::Stopped;
         };
         match answer {
             Delivery::Sent { endpoint } => {
-                tracing::info!(
-                    name: "webhook.delivery.sent",
-                    notifications = events,
-                    endpoint = %endpoint,
-                    "sent a batch of Tier changes"
-                );
+                tracing::info!(name: "webhook.delivery.sent", notifications = events, endpoint = %endpoint, "sent a batch of Tier changes");
                 Attempt::Finished
             }
             Delivery::Unreachable { endpoint, error } => {
-                tracing::warn!(
-                    name: "webhook.delivery.unreachable",
-                    endpoint = %endpoint,
-                    attempt = number + 1,
-                    attempts = ATTEMPTS,
-                    error = %error,
-                    "Webhook endpoint unreachable"
-                );
-                Attempt::Retry { after: None }
+                tracing::warn!(name: "webhook.delivery.unreachable", endpoint = %endpoint, attempt = number + 1, attempts = ATTEMPTS, error = %error, "Webhook endpoint unreachable");
+                Attempt::Retry {
+                    after: None,
+                    failure: Failure::Transport,
+                }
             }
             Delivery::Refused {
                 endpoint,
@@ -234,26 +249,48 @@ impl WebhookShared {
                 headers,
             } => {
                 if is_permanent(status) {
-                    tracing::warn!(
-                        name: "webhook.delivery.rejected",
-                        endpoint = %endpoint,
-                        status,
-                        "Webhook endpoint rejected the batch"
-                    );
-                    return Attempt::Finished;
+                    tracing::warn!(name: "webhook.delivery.rejected", endpoint = %endpoint, status, "Webhook endpoint rejected the batch");
+                    return Attempt::Failed(Failure::Status(status));
                 }
-                tracing::warn!(
-                    name: "webhook.delivery.failed",
-                    endpoint = %endpoint,
-                    status,
-                    attempt = number + 1,
-                    attempts = ATTEMPTS,
-                    "Webhook delivery failed"
-                );
+                tracing::warn!(name: "webhook.delivery.failed", endpoint = %endpoint, status, attempt = number + 1, attempts = ATTEMPTS, "Webhook delivery failed");
                 Attempt::Retry {
                     after: retry_after_seconds(&headers),
+                    failure: Failure::Status(status),
                 }
             }
+        }
+    }
+}
+
+/// The Repo and Project shared by every change, when there is exactly one.
+fn common_scope(changes: &[TierChange]) -> Option<(&str, Option<&str>)> {
+    let first = changes.first()?;
+    let same_repo = changes.iter().all(|change| change.repo == first.repo);
+    let project = first.project.as_deref();
+    let same_project = changes
+        .iter()
+        .all(|change| change.project.as_deref() == project);
+    (same_repo && same_project).then_some((first.repo.as_str(), project))
+}
+
+/// What a failed delivery recorded on its outbound span.
+#[derive(Debug, Clone, Copy)]
+enum Failure {
+    /// The endpoint answered with this status.
+    Status(u16),
+    /// No answer arrived.
+    Transport,
+}
+
+/// Records a final delivery failure on the current background span.
+fn record_failure(failure: Failure) {
+    let span = tracing::Span::current();
+    match failure {
+        Failure::Status(status) => {
+            span.record("error.type", tracing::field::display(status));
+        }
+        Failure::Transport => {
+            span.record("error.type", "transport");
         }
     }
 }
@@ -273,11 +310,18 @@ struct AttemptContext<'a> {
 enum Attempt {
     /// The leader stopped while the request was in flight, so it ends here.
     Stopped,
-    /// The endpoint took the batch, or refused it for good.
+    /// The endpoint took the batch.
     Finished,
+    /// The endpoint refused the batch for good.
+    Failed(Failure),
     /// Another attempt may succeed, after the `retry-after` the endpoint named
     /// or the policy's own delay when it named none.
-    Retry { after: Option<f64> },
+    Retry {
+        /// The wait before the next attempt, when the endpoint named one.
+        after: Option<f64>,
+        /// Why this attempt failed.
+        failure: Failure,
+    },
 }
 
 /// Whether `status` is the same on the next attempt, so a retry cannot help.
@@ -381,7 +425,7 @@ impl WebhookWorker {
 
     /// The queue the task drains, and its own record of what it did with it.
     #[must_use]
-    pub fn queue(&self) -> &BatchQueue<Vec<TierChange>> {
+    pub fn queue(&self) -> &BatchQueue<WebhookBatch> {
         &self.shared.queue
     }
 }
@@ -408,7 +452,8 @@ impl LeaderTask for WebhookWorker {
         if outcome.tier_changes.is_empty() {
             return Ok(());
         }
-        self.shared.push(outcome.tier_changes.clone());
+        let link = outcome.trace.as_deref().and_then(spans::link);
+        self.shared.push(outcome.tier_changes.clone(), link);
         Ok(())
     }
 }
@@ -418,7 +463,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{WebhookShared, WebhookWorker, retry_after_seconds};
+    use super::{WebhookShared, WebhookWorker, common_scope, retry_after_seconds};
     use flakeradar_core::{
         model::EntityKind, model::Tier, notify::TierChange, notify::WebhookFormat, types::Score,
     };
@@ -451,6 +496,25 @@ mod tests {
             failure_category: None,
             broken: false,
         }
+    }
+
+    #[test]
+    fn a_batch_in_more_than_one_scope_names_no_repo_or_project() {
+        let first = change(1);
+        let mut other_repo = change(2);
+        other_repo.repo = "other/repo".to_owned();
+        assert_eq!(common_scope(&[first.clone(), other_repo]), None);
+        let mut other_project = change(2);
+        other_project.project = Some("frontend".to_owned());
+        assert_eq!(common_scope(&[first.clone(), other_project]), None);
+        let mut no_project = change(2);
+        no_project.project = None;
+        assert_eq!(common_scope(&[first.clone(), no_project]), None);
+        assert_eq!(
+            common_scope(&[first, change(2)]),
+            Some(("acme/app", Some("backend")))
+        );
+        assert_eq!(common_scope(&[]), None);
     }
 
     #[test]
@@ -533,21 +597,21 @@ mod tests {
                         delivered
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(batch[0].id);
+                            .push(batch.changes[0].id);
                     }
                 })
                 .await;
             })
         };
 
-        shared.push(vec![change(1)]);
+        shared.push(vec![change(1)], None);
         for _ in 0..1000 {
             if attempts.load(Ordering::SeqCst) >= 1 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        shared.push(vec![change(2)]);
+        shared.push(vec![change(2)], None);
         for _ in 0..1000 {
             if !delivered
                 .lock()

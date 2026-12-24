@@ -51,10 +51,5 @@ impl DroppedQueue {
 ///
 /// The event is on [`TARGET`], so stdout does not print it and the layer counts it.
 pub fn dropped(queue: DroppedQueue) {
-    tracing::info!(
-        name: DROPPED_EVENT,
-        target: TARGET,
-        queue = queue.as_str(),
-        "a queue dropped work"
-    );
+    tracing::info!(name: DROPPED_EVENT, target: TARGET, queue = queue.as_str(), "a queue dropped work");
 }

@@ -53,6 +53,7 @@ fn identity() -> NewJunitReport {
         ci_run_attempt: Some(2),
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        trace_context: None,
         upload_forge: None,
     }
 }
@@ -177,6 +178,7 @@ fn the_pipeline_row_has_no_project_and_no_digest() {
         ci_run_attempt: 1,
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        trace_context: None,
     }
     .into_active_model(at());
     assert_eq!(row.kind, sea_orm::Set("pipeline".to_owned()));
@@ -455,6 +457,7 @@ async fn a_pipeline_row_is_never_a_duplicate() {
         ci_run_attempt: 2,
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        trace_context: None,
     }
     .into_active_model(at());
     reports::Entity::insert(pipeline)
@@ -780,6 +783,7 @@ async fn a_pipeline_accept_commits_its_repo_and_report() {
             ci_run_attempt: 1,
             pipeline: Some(".github/workflows/ci.yml".to_owned()),
             default_branch: Some("main".to_owned()),
+            trace_context: None,
         },
         at(),
     )

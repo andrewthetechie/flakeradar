@@ -133,9 +133,44 @@ async fn a_second_migration_run_migrates_nothing() {
             "0012_trackers",
             "0013_group_mappings",
             "0014_tracker_write_keys",
-            "0015_upload_forge"
+            "0015_upload_forge",
+            "0016_report_trace_context"
         ]
     );
+}
+
+/// The `trace_context` column `0016` adds: nullable text, so an upload with no
+/// sampled trace stores NULL.
+#[tokio::test]
+async fn the_added_trace_context_column_is_nullable_text() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    assert_eq!(
+        column_shape(db.connection(), "reports", "trace_context").await,
+        ("text".to_owned(), "YES".to_owned()),
+        "reports.trace_context is text and nullable"
+    );
+}
+
+/// A database at 0014 gets 0015 and then 0016 in one start, in order.
+#[tokio::test]
+async fn a_database_at_0014_gets_0015_then_0016() {
+    let db = TestDb::empty().await.expect("an empty test database");
+    Migrator::up(db.connection(), Some(14))
+        .await
+        .expect("migrations through 0014 apply");
+    run_migrations(db.connection())
+        .await
+        .expect("0015 and 0016 apply in order");
+    let versions = applied_versions(db.connection()).await;
+    let position = |name: &str| {
+        versions
+            .iter()
+            .position(|version| version == name)
+            .unwrap_or_else(|| panic!("{name} is applied"))
+    };
+    assert!(position("0015_upload_forge") < position("0016_report_trace_context"));
+    assert!(column_exists(db.connection(), "repos", "upload_forge_kind").await);
+    assert!(column_exists(db.connection(), "reports", "trace_context").await);
 }
 
 #[tokio::test]
@@ -145,7 +180,7 @@ async fn a_newer_migration_is_named_with_the_backup_path() {
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO seaql_migrations (version, applied_at) VALUES ($1, 0)",
-            ["0015_from_a_newer_flakeradar".into()],
+            ["0017_from_a_newer_flakeradar".into()],
         ))
         .await
         .expect("the newer migration is recorded");
@@ -153,7 +188,7 @@ async fn a_newer_migration_is_named_with_the_backup_path() {
         .await
         .expect_err("a database with a newer migration is refused");
     let message = error.to_string();
-    for expected in ["newer FlakeRadar", "0015_from_a_newer_flakeradar", "backup"] {
+    for expected in ["newer FlakeRadar", "0017_from_a_newer_flakeradar", "backup"] {
         assert!(message.contains(expected), "{expected}: {message}");
     }
 }
@@ -422,7 +457,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        15,
+        16,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -507,14 +542,16 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
         "0014_tracker_write_keys",
         "the Tracker write keys migration is recorded under its own name"
     );
-    assert_eq!(
-        migrations
-            .get(14)
-            .expect("a set with fifteen entries")
-            .name(),
-        "0015_upload_forge",
-        "the upload Forge migration is recorded under its own name"
-    );
+    for (index, name) in [(14, "0015_upload_forge"), (15, "0016_report_trace_context")] {
+        assert_eq!(
+            migrations
+                .get(index)
+                .expect("a set with sixteen entries")
+                .name(),
+            name,
+            "each added migration is recorded under its own name"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1043,7 +1080,7 @@ async fn a_0_5_database_runs_0011_through_0015_in_one_start() {
         .expect("0011 through 0015 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
-    assert_eq!(versions.len(), 15, "{versions:?}");
+    assert_eq!(versions.len(), 16, "{versions:?}");
     assert!(versions.iter().any(|version| version == "0011_oidc"));
     assert!(versions.iter().any(|version| version == "0012_trackers"));
     assert!(
@@ -1060,6 +1097,11 @@ async fn a_0_5_database_runs_0011_through_0015_in_one_start() {
         versions
             .iter()
             .any(|version| version == "0015_upload_forge")
+    );
+    assert!(
+        versions
+            .iter()
+            .any(|version| version == "0016_report_trace_context")
     );
     assert!(
         column_exists(db.connection(), "users", "last_provider_login_at").await,
@@ -1179,7 +1221,7 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
         .await
         .expect("every migration except 0012 applies");
     let before = applied_versions(db.connection()).await;
-    assert_eq!(before.len(), 13, "{before:?}");
+    assert_eq!(before.len(), 14, "{before:?}");
     assert!(before.iter().any(|version| version == "0011_oidc"));
     assert!(
         before
@@ -1196,7 +1238,7 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
         .await
         .expect("the runner applies the missing 0012 and 0014 after 0013");
     let after = applied_versions(db.connection()).await;
-    assert_eq!(after.len(), 15, "{after:?}");
+    assert_eq!(after.len(), 16, "{after:?}");
     assert!(after.iter().any(|version| version == "0012_trackers"));
     assert!(
         after
@@ -1210,6 +1252,10 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
     assert!(
         column_exists(db.connection(), "repos", "upload_forge_kind").await,
         "0015 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "reports", "trace_context").await,
+        "0016 applied"
     );
     assert!(
         column_exists(db.connection(), "trackers", "name").await,

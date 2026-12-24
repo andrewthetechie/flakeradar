@@ -2028,7 +2028,13 @@ async fn a_denied_repos_long_message_is_logged_up_to_three_hundred_characters() 
         .mount(&server)
         .await;
 
-    let logged = CapturedLog::during(file_batch(EntityKind::Test, &db, &[a1], &server)).await;
+    let logged = Box::pin(CapturedLog::during(file_batch(
+        EntityKind::Test,
+        &db,
+        &[a1],
+        &server,
+    )))
+    .await;
 
     let warnings = lines_with(&logged, "skipped for this Repo");
     assert_eq!(warnings.len(), 1, "{logged}");
@@ -2517,7 +2523,7 @@ async fn a_job_history_that_cannot_be_read_is_logged_and_the_issue_still_files()
         .await
         .expect("the Job executions table is dropped");
 
-    let logged = CapturedLog::during(async {
+    let logged = Box::pin(CapturedLog::during(async {
         let filed = file_for(
             db.connection(),
             EntityKind::Job,
@@ -2533,7 +2539,7 @@ async fn a_job_history_that_cannot_be_read_is_logged_and_the_issue_still_files()
             vec![job],
             "a Job it could not read the evidence for is still filed"
         );
-    })
+    }))
     .await;
     // J13's requirement is that the dropped error is not swallowed, and a log line
     // is the only place it can appear: nothing in the answer carries it.

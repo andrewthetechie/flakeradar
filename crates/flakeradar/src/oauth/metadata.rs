@@ -23,9 +23,11 @@ use reqwest::header::{ACCEPT, CACHE_CONTROL};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::oauth::{address, redirect};
+use crate::telemetry::spans::{self, Peer};
 
 /// The largest document read.
 pub const DOCUMENT_MAX: usize = 64 * 1024;
@@ -140,56 +142,75 @@ impl Transport for HttpTransport {
         url: &'a Url,
         address: SocketAddr,
     ) -> BoxFuture<'a, Result<Fetched, MetadataError>> {
-        Box::pin(async move {
-            let failed = |error: reqwest::Error| {
-                tracing::debug!(
-                    name: "oauth.metadata.transport_failed",
-                    error = %error.without_url(),
-                    "fetching a client metadata document failed",
-                );
-                MetadataError::Unreachable
-            };
-            let host = url.host_str().ok_or(MetadataError::Url)?;
-            // A proxy would look the name up again, past the check.
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve(host, address)
-                .timeout(FETCH_TIMEOUT)
-                .user_agent(format!("flakeradar/{}", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(failed)?;
-            let mut response = client
-                .get(url.clone())
-                .header(ACCEPT, "application/json")
-                .send()
-                .await
-                .map_err(failed)?;
-            if response
-                .content_length()
-                .is_some_and(|length| length > DOCUMENT_MAX as u64)
-            {
-                return Err(MetadataError::TooLarge);
-            }
-            let status = response.status().as_u16();
-            let cache_control = response
-                .headers()
-                .get(CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(failed)? {
-                if body.len() + chunk.len() > DOCUMENT_MAX {
+        let span = spans::outbound(&reqwest::Method::GET, Peer::OauthMetadata, Some(url), None);
+        let guard = spans::OutboundGuard::new(&span);
+        Box::pin(
+            async move {
+                let failed = |error: reqwest::Error| {
+                    tracing::debug!(name: "oauth.metadata.transport_failed", error = %error.without_url(), "fetching a client metadata document failed");
+                    MetadataError::Unreachable
+                };
+                let host = url.host_str().ok_or(MetadataError::Url)?;
+                // A proxy would look the name up again, past the check.
+                let client = match reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve(host, address)
+                    .timeout(FETCH_TIMEOUT)
+                    .user_agent(format!("flakeradar/{}", env!("CARGO_PKG_VERSION")))
+                    .build()
+                {
+                    Ok(client) => client,
+                    Err(error) => {
+                        guard.finish(None);
+                        return Err(failed(error));
+                    }
+                };
+                let mut response = match client
+                    .get(url.clone())
+                    .header(ACCEPT, "application/json")
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        guard.finish(None);
+                        return Err(failed(error));
+                    }
+                };
+                let status = response.status().as_u16();
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > DOCUMENT_MAX as u64)
+                {
+                    guard.fail(Some(status), "too_large");
                     return Err(MetadataError::TooLarge);
                 }
-                body.extend_from_slice(&chunk);
+                let cache_control = response
+                    .headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|error| {
+                    guard.fail(Some(status), "transport");
+                    failed(error)
+                })? {
+                    if body.len() + chunk.len() > DOCUMENT_MAX {
+                        guard.fail(Some(status), "too_large");
+                        return Err(MetadataError::TooLarge);
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                guard.finish(Some(status));
+                Ok(Fetched {
+                    status,
+                    cache_control,
+                    body,
+                })
             }
-            Ok(Fetched {
-                status,
-                cache_control,
-                body,
-            })
-        })
+            .instrument(span),
+        )
     }
 }
 

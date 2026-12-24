@@ -24,8 +24,8 @@ use flakeradar_db::entities::{
     test_executions, test_runs, test_score_history,
 };
 use flakeradar_db::{
-    DbError, get_or_create_project, processing::ProcessingSettings, processing::claim_next_report,
-    processing::process_next, processing::rescore,
+    DbError, get_or_create_project, processing::ProcessingSettings, processing::ProcessingTrace,
+    processing::claim_next_report, processing::process_next, processing::rescore,
 };
 use flakeradar_test_support::{
     FixedClock, TestDb, make_job, make_job_execution, make_junit, make_pipeline, make_report,
@@ -34,6 +34,23 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait as _, QueryFilter, QueryOrder,
     TransactionTrait as _,
 };
+
+#[test]
+fn a_processing_trace_debug_names_only_whether_it_was_sampled() {
+    assert_eq!(
+        format!("{:?}", ProcessingTrace::default()),
+        "ProcessingTrace { sampled: false, .. }"
+    );
+    let sampled = ProcessingTrace {
+        span: tracing::Span::none(),
+        traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_owned()),
+    };
+    assert_eq!(
+        format!("{sampled:?}"),
+        "ProcessingTrace { sampled: true, .. }"
+    );
+    assert!(!format!("{sampled:?}").contains("0af7651916cd43dd8448eb211c80319c"));
+}
 
 /// A fixed instant, so every stored timestamp is deterministic.
 fn at() -> DateTime<FixedOffset> {

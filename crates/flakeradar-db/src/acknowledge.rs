@@ -50,6 +50,7 @@ use crate::sql::{get, one, rows};
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "clear expired acknowledgements", skip_all, fields(db.operation.name = "clear expired acknowledgements"))]
 pub(crate) async fn clear_expired_acknowledgements(
     db: &impl ConnectionTrait,
     now: DateTimeWithTimeZone,

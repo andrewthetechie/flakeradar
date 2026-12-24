@@ -27,13 +27,15 @@ use std::time::Duration;
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::{
     DATABASE_APPLICATION_NAME, DbError, WORKER_LOCK_KEY, clock::SharedMonotonic,
-    clock::SystemMonotonic, processing::ProcessOutcome, processing::ProcessingSettings,
-    processing::process_next, processor_lock_holder, retention::PruneResult,
-    retention::RetentionSettings, retention::run_prune,
+    clock::SystemMonotonic, entities::reports, processing::ProcessOutcome,
+    processing::ProcessingSettings, processing::ProcessingTrace, processing::process_next,
+    processor_lock_holder, retention::PruneResult, retention::RetentionSettings,
+    retention::run_prune,
 };
 use sea_orm::DatabaseConnection;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::settings::Settings;
@@ -63,13 +65,31 @@ pub trait ReportProcessor: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DatabaseProcessor;
 
+/// The processing span of one claimed Report, with its trace context.
+fn report_trace(report: &reports::Model, queue_wait: Duration) -> ProcessingTrace {
+    let span = crate::telemetry::spans::report(
+        report.id,
+        &report.kind,
+        queue_wait,
+        report.trace_context.as_deref(),
+    );
+    let traceparent = crate::telemetry::spans::traceparent_of(&span);
+    ProcessingTrace { span, traceparent }
+}
+
 impl ReportProcessor for DatabaseProcessor {
     fn process_next(
         &self,
         pool: DatabaseConnection,
         settings: ProcessingSettings,
     ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>> {
-        Box::pin(async move { process_next(&pool, &settings).await })
+        Box::pin(async move {
+            let settings = ProcessingSettings {
+                report_span: report_trace,
+                ..settings
+            };
+            process_next(&pool, &settings).await
+        })
     }
 }
 
@@ -505,7 +525,16 @@ impl ReportWorker {
             return;
         }
         *self.last_prune() = Some(now);
-        if let Err(error) = pruner.prune(self.pool.clone()).await {
+        let span = crate::telemetry::spans::background(
+            crate::telemetry::spans::BackgroundTask::Prune,
+            &[],
+        );
+        if let Err(error) = pruner
+            .prune(self.pool.clone())
+            .instrument(span.clone())
+            .await
+        {
+            span.record("error.type", "database");
             tracing::error!(
                 name: "worker.prune.failed",
                 error = %error,
