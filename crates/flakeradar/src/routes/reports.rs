@@ -194,6 +194,22 @@ fn upload_forge(
     }
 }
 
+/// The upload Forge pair `Validate` has already accepted.
+///
+/// # Panics
+///
+/// Panics only when `Validate` accepted a pair that [`upload_forge`] refuses,
+/// which is a programming error.
+#[expect(
+    clippy::expect_used,
+    reason = "Validate has already refused a bad upload Forge pair, so the second check cannot fail"
+)]
+fn accepted_upload_forge(query: &IngestQuery) -> Option<RepoForge> {
+    upload_forge(query.forge_kind.as_deref(), query.forge_address.as_deref())
+        .expect("Validate has already refused a bad upload Forge pair")
+        .map(|(kind, address)| RepoForge { kind, address })
+}
+
 /// The `line_base` an upload that names none means: the runner's own default.
 fn default_line_base() -> i64 {
     1
@@ -542,11 +558,7 @@ pub async fn ingest(
     // The number `validate` already accepted, or nothing at all: a value past the
     // column's range is refused there, so this only picks the reading apart.
     let ci_run_attempt = accepted_ci_run_attempt(query.ci_run_attempt.as_ref());
-    // `Validate` has already refused a bad pair, so a refusal here cannot happen.
-    let upload_forge = upload_forge(query.forge_kind.as_deref(), query.forge_address.as_deref())
-        .ok()
-        .flatten()
-        .map(|(kind, address)| RepoForge { kind, address });
+    let upload_forge = accepted_upload_forge(&query);
 
     let now = state.clock().now();
     let candidate = NewJunitReport {

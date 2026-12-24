@@ -142,7 +142,7 @@ Actions syntax. On another system, get the values of `repo`, `commit_sha`,
 | `default_branch` | no | The default branch of the repo. Flips on other branches do not count. |
 | `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so source links point at the test. |
 | `forge_kind` | no | The Forge kind for source links: `github`, `gitlab` or `forgejo`. Send it with `forge_address`. On Forgejo Actions or Gitea Actions, send `forgejo`. |
-| `forge_address` | no | The Forge web base URL, such as `https://github.com`. Send it with `forge_kind`. On Forgejo Actions or Gitea Actions, send `GITHUB_SERVER_URL`. The newest upload that names a Forge wins for the Repo. See [Source links](github-issues.md#source-links). |
+| `forge_address` | no | The Forge web base URL, such as `https://github.com`, at most 2048 characters. Send it with `forge_kind`. A blank value counts as absent. On Forgejo Actions or Gitea Actions, send `GITHUB_SERVER_URL`. The newest upload that names a Forge wins for the Repo. See [Source links](github-issues.md#source-links). |
 
 When the server has stored the report, it answers
 `202 {"report_id": 7, "status": "pending"}`. `GET /api/reports/7` shows when

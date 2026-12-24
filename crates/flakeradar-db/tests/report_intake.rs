@@ -11,8 +11,10 @@
     reason = "a test fails loudly when report intake misbehaves"
 )]
 
+use flakeradar_core::tracker::ForgeKind;
 use flakeradar_core::{dto::PipelineReportIn, dto::pipeline_body, model::ReportStatus};
 use flakeradar_db::entities::{projects, reports, repos};
+use flakeradar_db::trackers::RepoForge;
 use flakeradar_db::{
     DbError, DismissAnswer, NewJunitReport, NewPipelineReport, RetryAnswer, accept_junit_report,
     accept_pipeline_report, complete_report, dismiss_failed_report, fail_report,
@@ -23,7 +25,7 @@ use flakeradar_test_support::{TestDb, make_junit, make_report};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DbBackend, EntityTrait, IntoActiveModel,
-    PaginatorTrait as _, Statement, Value,
+    PaginatorTrait as _, Statement, TransactionTrait as _, Value,
 };
 
 /// A fixed instant, so a stored `created_at` never depends on the clock.
@@ -680,6 +682,56 @@ async fn a_duplicate_accept_commits_nothing() {
     assert!(third.duplicate);
     assert_eq!(third.status, ReportStatus::Failed);
     assert_eq!(row_counts(&db).await, (1, 1, 1));
+}
+
+#[tokio::test]
+async fn an_upload_with_the_same_forge_does_not_lock_the_repo_row() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let forge = RepoForge {
+        kind: ForgeKind::GitLab,
+        address: "https://gitlab.example".to_owned(),
+    };
+    let mut first = with_project(&project, identity());
+    first.upload_forge = Some(forge.clone());
+    accept_junit_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        "acme/app",
+        "default",
+        first,
+        at(),
+    )
+    .await
+    .expect("the first upload is accepted");
+    let blocker = db.connection().begin().await.expect("a transaction");
+    blocker
+        .execute_unprepared("SELECT id FROM repos WHERE name = 'acme/app' FOR NO KEY UPDATE")
+        .await
+        .expect("the Repo row is held for a non-key update");
+    let mut second = with_project(&project, identity());
+    second.commit_sha = "sha2".to_owned();
+    second.upload_forge = Some(forge);
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        accept_junit_report(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            "acme/app",
+            "default",
+            second,
+            at(),
+        ),
+    )
+    .await
+    .expect("the same Forge does not wait for the Repo row lock")
+    .expect("the second upload is accepted");
+    assert!(!accepted.duplicate);
+    blocker.rollback().await.expect("the Repo row unlocks");
 }
 
 #[tokio::test]

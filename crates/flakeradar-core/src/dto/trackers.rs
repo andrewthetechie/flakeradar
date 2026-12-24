@@ -259,7 +259,9 @@ pub struct RepoAssignmentListOut {
 ///
 /// Every PUT replaces `use_default_tracker`, `tracker_id` and `destination`;
 /// send the current choice as well. The Forge pair is kept when both fields
-/// are absent and cleared when both are `null`.
+/// are absent and cleared when both are `null`. `clear_upload_forge` clears
+/// the upload Forge pair; the next JUnit upload that names a Forge sets it
+/// again.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepoAssignmentIn {
@@ -278,4 +280,7 @@ pub struct RepoAssignmentIn {
     /// The manual Forge web address; `null` clears it, absent keeps it. Must be set or cleared with `forge_kind`.
     #[serde(default, deserialize_with = "nullable_string")]
     pub forge_address: Option<Option<String>>,
+    /// Clear the upload Forge pair; the next JUnit upload that names a Forge sets it again.
+    #[serde(default)]
+    pub clear_upload_forge: bool,
 }

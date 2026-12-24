@@ -1124,6 +1124,30 @@ pub async fn set_repo_forge(
     Ok(())
 }
 
+/// Clears one Repo's upload Forge pair.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::NotFound`] for a missing Repo and
+/// [`TrackerError::Database`] when the statement fails.
+pub async fn clear_repo_upload_forge(
+    db: &impl ConnectionTrait,
+    repo: &str,
+) -> Result<(), TrackerError> {
+    let done = db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE repos SET upload_forge_kind = NULL, upload_forge_address = NULL \
+             WHERE name = $1",
+            [Value::from(repo.to_owned())],
+        ))
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(TrackerError::NotFound(format!("Repo {repo} not found")));
+    }
+    Ok(())
+}
+
 /// The Forge each requested Repo's source links use, keyed by Repo name.
 ///
 /// The first known Forge wins: the manual Forge on the Repo, then the Repo's
@@ -1197,30 +1221,34 @@ pub async fn source_forges_for_repos(
                 }
                 None => None,
             };
-            let from_upload = match (upload_kind, upload_address) {
-                (Some(kind), Some(address)) => {
-                    let kind = ForgeKind::from_wire(&kind).ok_or_else(|| {
-                        DbError::UnusableStoredValue {
-                            column: "repos.upload_forge_kind",
-                            what: "a Forge kind",
-                            detail: kind,
-                        }
-                    })?;
-                    Some(RepoSourceForge {
-                        kind,
-                        base: canonical_forge_address(address),
-                        source: ForgeSource::Upload,
+            if from_tracker.is_some() {
+                from_tracker
+            } else {
+                let from_upload = match (upload_kind, upload_address) {
+                    (Some(kind), Some(address)) => {
+                        let kind = ForgeKind::from_wire(&kind).ok_or_else(|| {
+                            DbError::UnusableStoredValue {
+                                column: "repos.upload_forge_kind",
+                                what: "a Forge kind",
+                                detail: kind,
+                            }
+                        })?;
+                        Some(RepoSourceForge {
+                            kind,
+                            base: canonical_forge_address(address),
+                            source: ForgeSource::Upload,
+                        })
+                    }
+                    _ => None,
+                };
+                from_upload.or_else(|| {
+                    has_github_pipeline.then(|| RepoSourceForge {
+                        kind: ForgeKind::GitHub,
+                        base: "https://github.com".to_owned(),
+                        source: ForgeSource::Pipeline,
                     })
-                }
-                _ => None,
-            };
-            from_tracker.or(from_upload).or_else(|| {
-                has_github_pipeline.then(|| RepoSourceForge {
-                    kind: ForgeKind::GitHub,
-                    base: "https://github.com".to_owned(),
-                    source: ForgeSource::Pipeline,
                 })
-            })
+            }
         };
         if let Some(forge) = forge {
             let _ = forges.insert(repo, forge);

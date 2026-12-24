@@ -456,6 +456,7 @@ export interface RepoAssignmentChoice {
   destination: string | null;
   forge_kind: ForgeKind | null;
   forge_address: string | null;
+  clear_upload_forge: boolean;
 }
 
 export const fetchRepoAssignments = () =>

@@ -93,7 +93,8 @@ Tracker choice and Destination override. It shows the effective Tracker and
 Destination, its newest upload Forge and where the effective Forge comes from.
 Set a Repo's Source forge by hand: open `Edit assignment`, choose `Source
 forge`, or choose `Automatic` to let the Tracker, the newest JUnit upload and
-Pipelines decide.
+Pipelines decide. `Edit assignment` also has `Clear upload Forge`; the next
+JUnit upload that names a Forge sets it again.
 
 ![The Repos page with GitHub, GitLab and Forgejo assignments](images/repos.png)
 

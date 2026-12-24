@@ -322,6 +322,7 @@ describe("ReposPage", () => {
       destination: "team/triage",
       forge_kind: null,
       forge_address: null,
+      clear_upload_forge: false,
     });
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
@@ -387,6 +388,7 @@ describe("ReposPage", () => {
       destination: null,
       forge_kind: null,
       forge_address: null,
+      clear_upload_forge: false,
     });
 
     // The default choice when no default exists says so.
@@ -510,6 +512,7 @@ describe("ReposPage", () => {
       destination: "group/triage",
       forge_kind: "gitlab",
       forge_address: "https://gitlab.example",
+      clear_upload_forge: false,
     });
   });
 
@@ -542,6 +545,7 @@ describe("ReposPage", () => {
       destination: null,
       forge_kind: null,
       forge_address: null,
+      clear_upload_forge: false,
     });
   });
 
@@ -565,6 +569,7 @@ describe("ReposPage", () => {
       destination: null,
       forge_kind: "forgejo",
       forge_address: "https://codeberg.org",
+      clear_upload_forge: false,
     });
   });
 
@@ -683,6 +688,7 @@ describe("ReposPage", () => {
       destination: null,
       forge_kind: "github",
       forge_address: "https://git.example",
+      clear_upload_forge: false,
     });
   });
 
@@ -729,6 +735,47 @@ describe("ReposPage", () => {
       destination: "QA",
       forge_kind: null,
       forge_address: null,
+      clear_upload_forge: false,
+    });
+  });
+
+  it("clears the upload Forge and says the next upload sets it again", async () => {
+    const user = userEvent.setup();
+    const { puts } = stubBackend({
+      assignments: [
+        anAssignment({
+          upload_forge_kind: "gitlab",
+          upload_forge_address: "https://gitlab.example",
+          effective_forge_source: "upload",
+          effective_forge_kind: "gitlab",
+          effective_forge_address: "https://gitlab.example",
+        }),
+      ],
+    });
+    render(<ReposPage />);
+    const row = (await screen.findAllByText("acme/app"))[0]!.closest("li")!;
+    expect(row).toHaveTextContent("GitLab at https://gitlab.example");
+    await user.click(within(row).getByRole("button", { name: "Edit assignment for acme/app" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit assignment for acme/app" });
+    expect(within(dialog).getByText("Upload Forge")).toBeInTheDocument();
+    expect(
+      within(dialog).getByText("The next JUnit upload that names a Forge sets it again."),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Clear upload Forge" }));
+    expect(
+      within(dialog).getByText(
+        "The upload Forge is cleared when you save. The next JUnit upload that names a Forge sets it again.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Save assignment" }));
+    await vi.waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.body).toEqual({
+      use_default_tracker: true,
+      tracker_id: null,
+      destination: null,
+      forge_kind: null,
+      forge_address: null,
+      clear_upload_forge: true,
     });
   });
 

@@ -72,7 +72,8 @@ absolute `http://` or `https://` web base without a username, password, query or
 fragment. FlakeRadar never calls that address; it only builds links from it.
 An admin sees the newest upload Forge and where the effective Forge comes from
 on `/admin/repos`, and can override it with the manual Source forge or a Forge
-Tracker.
+Tracker. An admin can also clear the upload Forge on `/admin/repos`; the next
+JUnit upload that names a Forge sets it again.
 
 Set or clear the Source forge on `/admin/repos`: select `Edit assignment` and
 choose `Source forge`. Choose `Automatic` to let the Repo's Tracker and

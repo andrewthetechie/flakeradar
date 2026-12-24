@@ -1330,7 +1330,8 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
             "use_default_tracker": false,
             "tracker_id": null,
             "destination": null,
-            "forge": {"change": "set", "kind": "gitlab", "address": "https://gitlab.example"}
+            "forge": {"change": "set", "kind": "gitlab", "address": "https://gitlab.example"},
+            "upload_forge": {"change": "unchanged"}
         }))
     );
 
@@ -1360,7 +1361,8 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
             "use_default_tracker": false,
             "tracker_id": null,
             "destination": "acme/triage",
-            "forge": {"change": "unchanged"}
+            "forge": {"change": "unchanged"},
+            "upload_forge": {"change": "unchanged"}
         }))
     );
 
@@ -1390,7 +1392,8 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
             "use_default_tracker": false,
             "tracker_id": null,
             "destination": null,
-            "forge": {"change": "cleared"}
+            "forge": {"change": "cleared"},
+            "upload_forge": {"change": "unchanged"}
         }))
     );
 
@@ -1509,6 +1512,78 @@ async fn the_admin_repo_list_shows_the_upload_forge_and_the_effective_forge_sour
     assert_eq!(manual["forge_kind"], json!("github"));
     assert_eq!(manual["effective_forge_kind"], json!("github"));
     assert_eq!(manual["effective_forge_source"], json!("manual"));
+}
+
+#[tokio::test]
+async fn an_admin_clears_the_upload_forge_and_the_next_upload_sets_it_again() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    make_project()
+        .repo("acme/upload")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .create(&db)
+        .await;
+    let uri = "/api/admin/repos/assignment?repo=acme%2Fupload";
+
+    let kept = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null
+        })),
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text());
+    let body = kept.json();
+    assert_eq!(body["upload_forge_kind"], json!("gitlab"));
+    assert_eq!(
+        body["upload_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(body["effective_forge_source"], json!("upload"));
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge": {"change": "unchanged"},
+            "upload_forge": {"change": "unchanged"}
+        }))
+    );
+
+    let cleared = send_json(
+        &app,
+        Method::PUT,
+        uri,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "clear_upload_forge": true
+        })),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    let body = cleared.json();
+    assert_eq!(body["upload_forge_kind"], json!(null));
+    assert_eq!(body["upload_forge_address"], json!(null));
+    assert_eq!(body["effective_forge_kind"], json!(null));
+    assert_eq!(body["effective_forge_address"], json!(null));
+    assert_eq!(body["effective_forge_source"], json!(null));
+    assert_eq!(
+        audit_detail(&db, "repo.assign").await,
+        Some(json!({
+            "use_default_tracker": false,
+            "tracker_id": null,
+            "destination": null,
+            "forge": {"change": "unchanged"},
+            "upload_forge": {"change": "cleared"}
+        }))
+    );
 }
 
 #[tokio::test]

@@ -2507,8 +2507,12 @@
       },
       "RepoAssignmentIn": {
         "additionalProperties": false,
-        "description": "The Repo assignment request body.\n\nEvery PUT replaces `use_default_tracker`, `tracker_id` and `destination`;\nsend the current choice as well. The Forge pair is kept when both fields\nare absent and cleared when both are `null`.",
+        "description": "The Repo assignment request body.\n\nEvery PUT replaces `use_default_tracker`, `tracker_id` and `destination`;\nsend the current choice as well. The Forge pair is kept when both fields\nare absent and cleared when both are `null`. `clear_upload_forge` clears\nthe upload Forge pair; the next JUnit upload that names a Forge sets it\nagain.",
         "properties": {
+          "clear_upload_forge": {
+            "description": "Clear the upload Forge pair; the next JUnit upload that names a Forge sets it again.",
+            "type": "boolean"
+          },
           "destination": {
             "description": "The Repo's own Destination override.",
             "type": [

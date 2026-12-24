@@ -209,7 +209,8 @@ Other API changes:
 - `GET /api/admin/repos` and `PUT /api/admin/repos/assignment` carry
   `forge_kind`, `forge_address`, `upload_forge_kind`, `upload_forge_address`,
   `effective_forge_kind`, `effective_forge_address` and
-  `effective_forge_source`.
+  `effective_forge_source`. `PUT /api/admin/repos/assignment` accepts
+  `clear_upload_forge` to clear the upload Forge pair.
 - `POST /api/ingest` accepts the optional `forge_kind` and `forge_address`
   parameters for source links. The actions and the GitLab sample send them.
 - `PUT /api/tests/{id}/issue` and `PUT /api/jobs/{id}/issue` answer `503` when
