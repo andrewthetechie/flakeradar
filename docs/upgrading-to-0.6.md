@@ -223,6 +223,22 @@ The MCP tools that carry `issue`:
 `search_jobs`, `get_job`, `link_issue` and `unlink_issue` (each for Tests and
 for Jobs), and `ci_run_failures`.
 
+New in 0.6 and described on other pages:
+
+- The MCP refusal `provider_login_required` is in the
+  [Users, tokens and Scopes reference](access-reference.md#refused-credentials-and-requests).
+- The command `flakeradar tracker check` is in
+  [Write a Tracker plugin](tracker-plugin-guide.md#what-the-check-runs).
+- The gauge `flakeradar_tracker_failing{tracker}` is in
+  [Monitoring](monitoring.md#metrics).
+- The Tracker, Repo assignment, Group mapping, link and OIDC routes are in the
+  [API reference](api.md).
+- The bootstrap script re-run and Origin check are in
+  [Users, tokens and Scopes](access.md#scripted-bootstrap).
+- The summary action prints the issue key without `#` for a non-GitHub Tracker
+  kind. See
+  [CI integration](ci-integration.md#the-summary-action-github-actions).
+
 Other API changes:
 
 - `DELETE /api/repos/{owner}/{name}` is now `DELETE /api/repos?repo=`, and
@@ -251,19 +267,3 @@ Other API changes:
 - Repos that existed keep `github.com`. A Repo created after the upgrade whose
   uploads are JUnit only gets no source link until an upload names a Forge, a
   forge Tracker is its default, or its Source forge is set.
-
-Other new surfaces in 0.6:
-
-- The MCP refusal `provider_login_required` is in the
-  [Users, tokens and Scopes reference](access-reference.md#refused-credentials-and-requests).
-- The command `flakeradar tracker check` is in
-  [Write a Tracker plugin](tracker-plugin-guide.md#what-the-check-runs).
-- The gauge `flakeradar_tracker_failing{tracker}` is in
-  [Monitoring](monitoring.md#metrics).
-- The Tracker, Repo assignment, Group mapping, link and OIDC routes are in the
-  [API reference](api.md).
-- The bootstrap script re-run and Origin check are in
-  [Users, tokens and Scopes](access.md#scripted-bootstrap).
-- The summary action prints the issue key without `#` for a non-GitHub Tracker
-  kind. See
-  [CI integration](ci-integration.md#the-summary-action-github-actions).
