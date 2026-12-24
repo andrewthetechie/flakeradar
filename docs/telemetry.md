@@ -169,17 +169,24 @@ only the host of the webhook.
 
 A database operation is one span with a short fixed name, such as `list
 tests`. Each statement that the operation runs sits under it as a `SeaORM`
-span. The allow-list drops the SQL text and the database's error text, so neither
-leaves the process. A statement has a span only inside another span of
-FlakeRadar; a query with no parent span, such as the standby lock check, is not
-traced.
+span. FlakeRadar does not copy the statement text into its spans, and the
+allow-list drops the database's error text, so neither leaves the process. A
+statement has a span only inside another span of FlakeRadar; a query with no
+parent span, such as the standby lock check, is not traced.
+
+Statement spans have their own export queue, with the same size as the span
+queue. When a collector is slow, statement spans can be dropped, but they never
+push out a request, processing, background or outbound span. A Report of 40,000
+Cases makes about 400 to 500 spans, most of them statement spans. For large
+Reports, raise `OTEL_BSP_MAX_QUEUE_SIZE` (at most `65536`) and keep a share of
+the traces with a sampler.
 
 ### Report processing
 
 The processor starts a new trace when it claims a Report. The `report.process`
-span has the Report's id, its kind, the time it waited in the queue and its
-outcome. Its spans follow the steps: parse, store, rescore and finish. Each
-step is a named database operation span, such as `store run`.
+span has the Report's id, its kind, its Repo and Project, the time it waited in
+the queue and its outcome. Its spans follow the steps: parse, store, rescore and
+finish. Each step is a named database operation span, such as `store run`.
 
 The upload's trace context is stored on the Report in the
 `reports.trace_context` column, so a Report links to its upload even when

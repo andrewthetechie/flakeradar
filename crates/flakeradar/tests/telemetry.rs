@@ -20,7 +20,7 @@ use flakeradar::app::{AppState, build_app};
 use flakeradar::server::Server;
 use flakeradar::settings::telemetry::TelemetryWarning;
 use flakeradar::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
-use flakeradar::telemetry::spans::TARGET;
+use flakeradar::telemetry::spans::{self, TARGET};
 use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
 use flakeradar_core::auth::AccessLevel;
 use flakeradar_db::processing::ProcessingSettings;
@@ -32,9 +32,10 @@ use flakeradar_test_support::{
     within,
 };
 use opentelemetry::KeyValue;
-use sea_orm::ConnectionTrait as _;
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use serde_json::json;
 use totp_rs::{Builder, Secret};
+use tracing::Instrument as _;
 use tracing_subscriber::EnvFilter;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1126,6 +1127,80 @@ async fn a_broken_collector_slows_nothing_and_shutdown_keeps_its_limit() {
         )
         .await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn statement_spans_cannot_push_out_the_report_root_when_the_queue_is_tiny() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    collector.set(Behavior::Hang);
+    let test = telemetry(
+        &collector,
+        &[
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "2"),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "1"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "150"),
+        ],
+    );
+    let root = spans::report(1, "junit", Duration::ZERO, None);
+    async {
+        for _ in 0..40 {
+            db.connection()
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT 1".to_owned(),
+                ))
+                .await
+                .expect("the query answers");
+        }
+    }
+    .instrument(root)
+    .await;
+    wait_until("report.process arrives", || async {
+        collector
+            .spans()
+            .iter()
+            .any(|span| span.name == spans::REPORT)
+    })
+    .await;
+    within(
+        "the shutdown",
+        Duration::from_secs(5),
+        test.into_telemetry().shutdown(Duration::from_millis(100)),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn flush_sends_spans_from_both_queues() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("OTEL_BSP_SCHEDULE_DELAY", "3600000")]);
+    let root = spans::report(1, "junit", Duration::ZERO, None);
+    async {
+        db.connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT 1".to_owned(),
+            ))
+            .await
+            .expect("the query answers");
+    }
+    .instrument(root)
+    .await;
+    flushed(&test);
+    let names: Vec<String> = collector
+        .spans()
+        .into_iter()
+        .map(|span| span.name)
+        .collect();
+    assert!(names.iter().any(|name| name == spans::REPORT), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.starts_with("sea_orm.")),
+        "{names:?}"
+    );
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
 }
 
 #[tokio::test]

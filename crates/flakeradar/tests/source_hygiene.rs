@@ -527,19 +527,27 @@ fn line_holding(text: &str, needle: &str) -> usize {
 /// The target every operation span of a database function carries.
 const DB_OPERATION_TARGET: &str = "flakeradar_otel";
 
-/// Every operation attribute in `text` that does not skip all arguments, or
-/// that asks `tracing` to record an error or the return value.
+/// Every operation attribute in `text` that is not the exact safe shape.
 ///
 /// An argument capture would put a Report's body, a credential or a query value
-/// into a span, so every operation span names its operation and nothing else.
+/// into a span, so every operation span names its operation and nothing else:
+/// `target`, a literal `name`, `skip_all`, and only a matching
+/// `fields(db.operation.name = "<the same literal>")`.
 fn instrument_offences(text: &str) -> Vec<String> {
     let mut offences = Vec::new();
-    let mut lines = text.lines().enumerate();
-    while let Some((number, line)) = lines.next() {
-        if !line.contains("tracing::instrument(") {
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((index, line)) = lines.next() {
+        let trimmed = line.trim_start();
+        let body = trimmed
+            .strip_prefix("#[tracing::instrument(")
+            .or_else(|| trimmed.strip_prefix("#[instrument("))
+            .or_else(|| trimmed.strip_prefix("#![tracing::instrument("))
+            .or_else(|| trimmed.strip_prefix("#![instrument("));
+        let Some(body) = body else {
             continue;
-        }
-        let mut attribute = line.to_owned();
+        };
+        let number = index + 1;
+        let mut attribute = body.to_owned();
         // An attribute may span several lines; follow it to its closing `)]`.
         while !attribute.contains(")]") {
             let Some((_, next)) = lines.next() else {
@@ -551,20 +559,31 @@ fn instrument_offences(text: &str) -> Vec<String> {
         if !attribute.contains(DB_OPERATION_TARGET) {
             continue;
         }
-        if !attribute.contains("skip_all") {
-            offences.push(format!("{}: no skip_all: {}", number + 1, line.trim()));
-        }
-        for forbidden in ["err", "retval", "follows_from"] {
-            if attribute
-                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-                .any(|token| token == forbidden)
-            {
-                offences.push(format!(
-                    "{}: records {forbidden}: {}",
-                    number + 1,
-                    line.trim()
-                ));
-            }
+        let normalized = attribute.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(rest) = normalized.strip_suffix(")]") else {
+            offences.push(format!("{number}: incomplete attribute: {}", line.trim()));
+            continue;
+        };
+        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+        let name = parts
+            .get(1)
+            .and_then(|part| part.strip_prefix("name = \""))
+            .and_then(|name| name.strip_suffix('"'));
+        let field = parts
+            .get(3)
+            .and_then(|part| part.strip_prefix("fields(db.operation.name = \""))
+            .and_then(|field| field.strip_suffix("\")"));
+        let exact = parts.len() == 4
+            && parts[0] == format!("target = \"{DB_OPERATION_TARGET}\"")
+            && parts[2] == "skip_all"
+            && name.is_some()
+            && field.is_some()
+            && name == field;
+        if !exact {
+            offences.push(format!(
+                "{number}: not the exact skip_all operation shape: {}",
+                line.trim()
+            ));
         }
     }
     offences
@@ -589,18 +608,29 @@ fn every_database_operation_span_skips_its_arguments() {
     );
 }
 
-/// The attribute check flags the two violations and passes the permitted shape.
+/// The attribute check flags every violation and passes only the exact shape.
 #[test]
 fn an_operation_attribute_that_does_not_skip_all_is_flagged() {
     let good = "    #[tracing::instrument(target = \"flakeradar_otel\", name = \"list tests\", \
                 skip_all, fields(db.operation.name = \"list tests\"))]";
     assert!(instrument_offences(good).is_empty(), "{good}");
-    let captured = "#[tracing::instrument(target = \"flakeradar_otel\", \
-                    name = \"list tests\")]";
-    assert!(!instrument_offences(captured).is_empty(), "{captured}");
-    let with_error = "#[tracing::instrument(target = \"flakeradar_otel\", \
-                      name = \"list tests\", skip_all, err)]";
-    assert!(!instrument_offences(with_error).is_empty(), "{with_error}");
+    let bare = "#[instrument(target = \"flakeradar_otel\", name = \"list tests\", \
+                skip_all, fields(db.operation.name = \"list tests\"))]";
+    assert!(instrument_offences(bare).is_empty(), "{bare}");
+    for bad in [
+        "#[tracing::instrument(target = \"flakeradar_otel\", \
+         name = \"list tests\")]",
+        "#[tracing::instrument(target = \"flakeradar_otel\", \
+         name = \"list tests\", skip_all, err)]",
+        "#[tracing::instrument(target = \"flakeradar_otel\", name = \"list tests\", \
+         skip_all, fields(repo = repo))]",
+        "#[instrument(target = \"flakeradar_otel\", name = \"list tests\", \
+         skip_all, fields(db.operation.name = \"other\"))]",
+        "#[tracing::instrument(target = \"flakeradar_otel\", name = \"list tests\", \
+         skip_all, fields(db.operation.name = \"list tests\"), retval)]",
+    ] {
+        assert!(!instrument_offences(bad).is_empty(), "{bad}");
+    }
     let other_target = "#[tracing::instrument(target = \"flakeradar\", name = \"x\")]";
     assert!(
         instrument_offences(other_target).is_empty(),
