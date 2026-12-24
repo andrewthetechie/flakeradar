@@ -13,7 +13,7 @@ use flakeradar_db::{
     BASELINE_SQL, DbError, MIGRATIONS, Migrator, get_or_create_project, run_migrations,
     split_statements, sql_migrations,
 };
-use flakeradar_test_support::{TestDb, make_execution, make_run, make_test_case};
+use flakeradar_test_support::{TestDb, make_execution, make_project, make_run, make_test_case};
 use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
 use sea_orm_migration::prelude::{MigrationTrait, MigratorTrait};
 
@@ -132,7 +132,8 @@ async fn a_second_migration_run_migrates_nothing() {
             "0011_oidc",
             "0012_trackers",
             "0013_group_mappings",
-            "0014_tracker_write_keys"
+            "0014_tracker_write_keys",
+            "0015_upload_forge"
         ]
     );
 }
@@ -401,7 +402,7 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     let migrations = Migrator::migrations();
     assert_eq!(
         migrations.len(),
-        14,
+        15,
         "the shipped set holds the baseline and every migration after it"
     );
     assert_eq!(
@@ -481,11 +482,74 @@ fn the_migrator_lists_the_baseline_and_the_added_migration_by_name() {
     assert_eq!(
         migrations
             .get(13)
-            .expect("a set with fourteen entries")
+            .expect("a set with fifteen entries")
             .name(),
         "0014_tracker_write_keys",
         "the Tracker write keys migration is recorded under its own name"
     );
+    assert_eq!(
+        migrations
+            .get(14)
+            .expect("a set with fifteen entries")
+            .name(),
+        "0015_upload_forge",
+        "the upload Forge migration is recorded under its own name"
+    );
+}
+
+#[tokio::test]
+async fn migration_0015_adds_nullable_upload_forge_columns_with_the_source_forge_rules() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    assert!(column_exists(db.connection(), "repos", "upload_forge_kind").await);
+    assert!(column_exists(db.connection(), "repos", "upload_forge_address").await);
+    let project = make_project()
+        .repo("acme/upload")
+        .project("default")
+        .create(&db)
+        .await;
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT upload_forge_kind, upload_forge_address FROM repos WHERE id = $1",
+            [project.repo_id.into()],
+        ))
+        .await
+        .expect("repos reads")
+        .expect("one Repo");
+    assert_eq!(
+        row.try_get::<Option<String>>("", "upload_forge_kind")
+            .expect("kind"),
+        None
+    );
+    assert_eq!(
+        row.try_get::<Option<String>>("", "upload_forge_address")
+            .expect("address"),
+        None
+    );
+    for statement in [
+        "UPDATE repos SET upload_forge_kind = 'gitlab'",
+        "UPDATE repos SET upload_forge_address = 'https://gitlab.example'",
+        "UPDATE repos SET upload_forge_kind = 'gitlab', upload_forge_address = NULL",
+        "UPDATE repos SET upload_forge_kind = NULL, upload_forge_address = 'https://gitlab.example'",
+        "UPDATE repos SET upload_forge_kind = 'bitbucket', upload_forge_address = 'https://bitbucket.example'",
+    ] {
+        let result = db.connection().execute_unprepared(statement).await;
+        assert!(result.is_err(), "{statement} must be refused");
+    }
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET upload_forge_kind = 'gitlab', \
+             upload_forge_address = 'https://gitlab.example'",
+        )
+        .await
+        .expect("a valid pair writes");
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET upload_forge_kind = NULL, upload_forge_address = NULL",
+        )
+        .await
+        .expect("clearing both writes");
 }
 
 #[tokio::test]
@@ -959,7 +1023,7 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
         .expect("0011, 0012 and 0013 apply in one start");
 
     let versions = applied_versions(db.connection()).await;
-    assert_eq!(versions.len(), 14, "{versions:?}");
+    assert_eq!(versions.len(), 15, "{versions:?}");
     assert!(versions.iter().any(|version| version == "0011_oidc"));
     assert!(versions.iter().any(|version| version == "0012_trackers"));
     assert!(
@@ -971,6 +1035,11 @@ async fn a_0_5_database_runs_0011_0012_and_0013_in_one_start() {
         versions
             .iter()
             .any(|version| version == "0014_tracker_write_keys")
+    );
+    assert!(
+        versions
+            .iter()
+            .any(|version| version == "0015_upload_forge")
     );
     assert!(
         column_exists(db.connection(), "users", "last_provider_login_at").await,
@@ -1090,7 +1159,7 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
         .await
         .expect("every migration except 0012 applies");
     let before = applied_versions(db.connection()).await;
-    assert_eq!(before.len(), 12, "{before:?}");
+    assert_eq!(before.len(), 13, "{before:?}");
     assert!(before.iter().any(|version| version == "0011_oidc"));
     assert!(
         before
@@ -1107,7 +1176,7 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
         .await
         .expect("the runner applies the missing 0012 and 0014 after 0013");
     let after = applied_versions(db.connection()).await;
-    assert_eq!(after.len(), 14, "{after:?}");
+    assert_eq!(after.len(), 15, "{after:?}");
     assert!(after.iter().any(|version| version == "0012_trackers"));
     assert!(
         after
@@ -1117,6 +1186,10 @@ async fn a_database_with_0011_and_0013_gets_0012_on_the_next_start() {
     assert!(
         column_exists(db.connection(), "repos", "forge_kind").await,
         "0012 applied"
+    );
+    assert!(
+        column_exists(db.connection(), "repos", "upload_forge_kind").await,
+        "0015 applied"
     );
     assert!(
         column_exists(db.connection(), "trackers", "name").await,

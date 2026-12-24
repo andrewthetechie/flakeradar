@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use flakeradar_core::tracker::{ForgeKind, TrackerKind};
+use flakeradar_core::tracker::{ForgeKind, ForgeSource, TrackerKind};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 
 use crate::error::DbError;
@@ -222,13 +222,15 @@ pub struct RepoForge {
     pub address: String,
 }
 
-/// The Forge a Repo's source links use, with its web base.
+/// The Forge a Repo's source links use, with its web base and origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoSourceForge {
     /// The Forge kind.
     pub kind: ForgeKind,
     /// The Forge web base, without a trailing slash.
     pub base: String,
+    /// Where this effective Forge came from.
+    pub source: ForgeSource,
 }
 
 /// A Repo's Tracker, Destination override, default choice and Forge.
@@ -244,6 +246,8 @@ pub struct RepoAssignment {
     pub uses_default: bool,
     /// The Repo's known Forge, when one is set.
     pub forge: Option<RepoForge>,
+    /// The Forge the newest JUnit upload named, when one did.
+    pub upload_forge: Option<RepoForge>,
 }
 
 /// Why a Repo has no usable Tracker and Destination.
@@ -903,6 +907,7 @@ pub async fn assignments_for_repos(
     }
     let sql = "SELECT r.name AS repo_name, r.destination AS repo_destination, \
         r.use_default_tracker AS repo_uses_default, r.forge_kind, r.forge_address, \
+        r.upload_forge_kind, r.upload_forge_address, \
         tr.id AS tracker_id, tr.name AS tracker_name, tr.kind AS tracker_kind, \
         tr.address AS tracker_address, tr.issue_label AS tracker_issue_label, \
         tr.declined_label AS tracker_declined_label, \
@@ -945,12 +950,29 @@ fn assignment_from_row(row: &sea_orm::QueryResult) -> Result<RepoAssignment, DbE
         }
         _ => None,
     };
+    let upload_forge_kind: Option<String> = get(row, "upload_forge_kind")?;
+    let upload_forge_address: Option<String> = get(row, "upload_forge_address")?;
+    let upload_forge = match (upload_forge_kind, upload_forge_address) {
+        (Some(kind), Some(address)) => {
+            let kind = ForgeKind::from_wire(&kind).ok_or_else(|| DbError::UnusableStoredValue {
+                column: "repos.upload_forge_kind",
+                what: "a Forge kind",
+                detail: kind,
+            })?;
+            Some(RepoForge {
+                kind,
+                address: canonical_forge_address(address),
+            })
+        }
+        _ => None,
+    };
     Ok(RepoAssignment {
         repo,
         tracker,
         destination,
         uses_default,
         forge,
+        upload_forge,
     })
 }
 
@@ -1004,6 +1026,7 @@ pub async fn repo_assignments_all(
 ) -> Result<Vec<RepoAssignment>, DbError> {
     let sql = "SELECT r.name AS repo_name, r.destination AS repo_destination, \
         r.use_default_tracker AS repo_uses_default, r.forge_kind, r.forge_address, \
+        r.upload_forge_kind, r.upload_forge_address, \
         tr.id AS tracker_id, tr.name AS tracker_name, tr.kind AS tracker_kind, \
         tr.address AS tracker_address, tr.issue_label AS tracker_issue_label, \
         tr.declined_label AS tracker_declined_label, \
@@ -1101,12 +1124,37 @@ pub async fn set_repo_forge(
     Ok(())
 }
 
+/// Clears one Repo's upload Forge pair.
+///
+/// # Errors
+///
+/// Returns [`TrackerError::NotFound`] for a missing Repo and
+/// [`TrackerError::Database`] when the statement fails.
+pub async fn clear_repo_upload_forge(
+    db: &impl ConnectionTrait,
+    repo: &str,
+) -> Result<(), TrackerError> {
+    let done = db
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE repos SET upload_forge_kind = NULL, upload_forge_address = NULL \
+             WHERE name = $1",
+            [Value::from(repo.to_owned())],
+        ))
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(TrackerError::NotFound(format!("Repo {repo} not found")));
+    }
+    Ok(())
+}
+
 /// The Forge each requested Repo's source links use, keyed by Repo name.
 ///
 /// The first known Forge wins: the manual Forge on the Repo, then the Repo's
-/// effective Tracker when its kind is a Forge (disabled or not), then
-/// `https://github.com` when a Pipeline of the Repo uses the `github` provider.
-/// A plugin Tracker is not a Forge. Repos with no known Forge are omitted.
+/// effective Tracker when its kind is a Forge (disabled or not), then the Forge
+/// the newest JUnit upload named, then `https://github.com` when a Pipeline of
+/// the Repo uses the `github` provider. A plugin Tracker is not a Forge. Repos
+/// with no known Forge are omitted.
 ///
 /// # Errors
 ///
@@ -1122,6 +1170,7 @@ pub async fn source_forges_for_repos(
         return Ok(forges);
     }
     let sql = "SELECT r.name AS repo_name, r.forge_kind, r.forge_address, \
+        r.upload_forge_kind, r.upload_forge_address, \
         tr.kind AS tracker_kind, tr.address AS tracker_address, \
         EXISTS (SELECT 1 FROM pipelines p WHERE p.repo_id = r.id AND p.provider = 'github') \
             AS has_github_pipeline \
@@ -1135,6 +1184,8 @@ pub async fn source_forges_for_repos(
         let repo: String = get(&row, "repo_name")?;
         let manual_kind: Option<String> = get(&row, "forge_kind")?;
         let manual_address: Option<String> = get(&row, "forge_address")?;
+        let upload_kind: Option<String> = get(&row, "upload_forge_kind")?;
+        let upload_address: Option<String> = get(&row, "upload_forge_address")?;
         let tracker_kind: Option<String> = get(&row, "tracker_kind")?;
         let tracker_address: Option<String> = get(&row, "tracker_address")?;
         let has_github_pipeline: bool = get(&row, "has_github_pipeline")?;
@@ -1148,6 +1199,7 @@ pub async fn source_forges_for_repos(
             Some(RepoSourceForge {
                 kind,
                 base: canonical_forge_address(address),
+                source: ForgeSource::Manual,
             })
         } else {
             let from_tracker = match tracker_kind {
@@ -1163,17 +1215,40 @@ pub async fn source_forges_for_repos(
                         tracker_address.map(|address| RepoSourceForge {
                             kind,
                             base: web_base_from_address(&address),
+                            source: ForgeSource::Tracker,
                         })
                     })
                 }
                 None => None,
             };
-            from_tracker.or_else(|| {
-                has_github_pipeline.then(|| RepoSourceForge {
-                    kind: ForgeKind::GitHub,
-                    base: "https://github.com".to_owned(),
+            if from_tracker.is_some() {
+                from_tracker
+            } else {
+                let from_upload = match (upload_kind, upload_address) {
+                    (Some(kind), Some(address)) => {
+                        let kind = ForgeKind::from_wire(&kind).ok_or_else(|| {
+                            DbError::UnusableStoredValue {
+                                column: "repos.upload_forge_kind",
+                                what: "a Forge kind",
+                                detail: kind,
+                            }
+                        })?;
+                        Some(RepoSourceForge {
+                            kind,
+                            base: canonical_forge_address(address),
+                            source: ForgeSource::Upload,
+                        })
+                    }
+                    _ => None,
+                };
+                from_upload.or_else(|| {
+                    has_github_pipeline.then(|| RepoSourceForge {
+                        kind: ForgeKind::GitHub,
+                        base: "https://github.com".to_owned(),
+                        source: ForgeSource::Pipeline,
+                    })
                 })
-            })
+            }
         };
         if let Some(forge) = forge {
             let _ = forges.insert(repo, forge);

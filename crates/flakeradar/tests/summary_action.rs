@@ -90,7 +90,8 @@ async fn upload_as(db: &TestDb, app: &Router, junit: &str, job_id: &str) {
     let query = format!(
         "repo={REPO}&commit_sha=aaa111&branch=main&project=backend&ci_run_id={RUN_ID}&\
          ci_run_attempt={ATTEMPT}&ci_job_id={job_id}&pipeline=.github%2Fworkflows%2Fci.yml&\
-         default_branch=main&root=backend&line_base=0"
+         default_branch=main&root=backend&line_base=0&forge_kind=github&\
+         forge_address=https%3A%2F%2Fgithub.com"
     );
     let reply = post(
         app,

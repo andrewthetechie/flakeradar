@@ -102,7 +102,7 @@ Run the Docker Compose commands on this page in the directory that holds
    ```
 
    The server runs migrations `0011_oidc`, `0012_trackers`,
-   `0013_group_mappings` and `0014_tracker_write_keys` in one transaction. If a migration fails, the database
+   `0013_group_mappings`, `0014_tracker_write_keys` and `0015_upload_forge` in one transaction. If a migration fails, the database
    keeps the 0.5 schema and rows. The migration creates a default GitHub Tracker
    only when a legacy Issue link or remembered close exists. An install with
    neither has no Tracker yet.
@@ -207,13 +207,17 @@ Other API changes:
   longer always `github.com`. See
   [Source links](github-issues.md#source-links).
 - `GET /api/admin/repos` and `PUT /api/admin/repos/assignment` carry
-  `forge_kind`, `forge_address`, `effective_forge_kind` and
-  `effective_forge_address`.
+  `forge_kind`, `forge_address`, `upload_forge_kind`, `upload_forge_address`,
+  `effective_forge_kind`, `effective_forge_address` and
+  `effective_forge_source`. `PUT /api/admin/repos/assignment` accepts
+  `clear_upload_forge` to clear the upload Forge pair.
+- `POST /api/ingest` accepts the optional `forge_kind` and `forge_address`
+  parameters for source links. The actions and the GitLab sample send them.
 - `PUT /api/tests/{id}/issue` and `PUT /api/jobs/{id}/issue` answer `503` when
   the Tracker's credential is refused, and `422` for a key-only link to a
   GitLab issue that moved. A GitLab Tracker refuses a label with a comma.
 - An issue title is shortened to 255 characters on GitLab and Forgejo, to
   256 on GitHub and to 512 on a plugin.
 - Repos that existed keep `github.com`. A Repo created after the upgrade whose
-  uploads are JUnit only gets no source link until a forge Tracker is its
-  default or its Source forge is set.
+  uploads are JUnit only gets no source link until an upload names a Forge, a
+  forge Tracker is its default, or its Source forge is set.
