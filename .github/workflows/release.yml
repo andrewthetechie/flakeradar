@@ -168,7 +168,9 @@ jobs:
           fi
           ls -l "$archive" "$archive.sha256"
 
+      # An attestation is public and permanent, so a rehearsal makes none.
       - name: Attest the archive's provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: flakeradar-${{ needs.validate.outputs.version }}-${{ matrix.target }}.*
