@@ -279,6 +279,19 @@ pub(crate) struct Ticket {
     counted: bool,
 }
 
+/// How a ticket ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The entry was written with its Audit id.
+    Written(i64),
+    /// The entry could not be written; the refusal keeps its count.
+    Failed,
+    /// A path could not take the admitted work; it counts as a failed write.
+    Abandoned,
+    /// A lookup could not run; the window is released without counting.
+    Cancelled,
+}
+
 /// One by-id miss waiting for its Repo lookup and Audit entry.
 #[derive(Debug)]
 struct DenialJob {
@@ -422,49 +435,41 @@ impl RefusalLimit {
         }
     }
 
-    fn written(&self, ticket: &Ticket, entry: i64) {
-        if let Some(window) = self.state().windows.get_mut(&ticket.key)
-            && window.opened == ticket.opened
-        {
-            window.entry = Some(entry);
-            window.in_flight = false;
-            window.running = None;
-            window.pending.clear();
-            if ticket.counted {
-                window.suppressed = window.suppressed.saturating_sub(1);
-            }
+    fn finish(&self, ticket: &Ticket, end: End) {
+        let mut state = self.state();
+        let Some(window) = state.windows.get_mut(&ticket.key) else {
+            return;
+        };
+        if window.opened != ticket.opened {
+            return;
         }
-    }
-
-    /// Releases the key after a failed write and keeps the refusal's count.
-    fn failed(&self, ticket: &Ticket) {
-        if let Some(window) = self.state().windows.get_mut(&ticket.key)
-            && window.opened == ticket.opened
-            && window.entry.is_none()
-        {
-            window.in_flight = false;
-            window.running = None;
-            window.pending.clear();
-            if !ticket.counted {
-                window.suppressed += 1;
+        match end {
+            End::Written(entry) => {
+                window.entry = Some(entry);
+                window.in_flight = false;
+                window.running = None;
+                window.pending.clear();
+                if ticket.counted {
+                    window.suppressed = window.suppressed.saturating_sub(1);
+                }
             }
-        }
-    }
-
-    /// Counts admitted work a path could not take, as a failed write does.
-    fn abandon(&self, ticket: &Ticket) {
-        self.failed(ticket);
-    }
-
-    /// Releases the window after a lookup error and drops queued targets.
-    fn cancel(&self, ticket: &Ticket) {
-        if let Some(window) = self.state().windows.get_mut(&ticket.key)
-            && window.opened == ticket.opened
-            && window.entry.is_none()
-        {
-            window.in_flight = false;
-            window.running = None;
-            window.pending.clear();
+            End::Failed | End::Abandoned => {
+                if window.entry.is_none() {
+                    window.in_flight = false;
+                    window.running = None;
+                    window.pending.clear();
+                    if !ticket.counted {
+                        window.suppressed += 1;
+                    }
+                }
+            }
+            End::Cancelled => {
+                if window.entry.is_none() {
+                    window.in_flight = false;
+                    window.running = None;
+                    window.pending.clear();
+                }
+            }
         }
     }
 
@@ -676,7 +681,7 @@ async fn write_spawned(
     ip: Option<String>,
 ) {
     let Ok(permit) = Arc::clone(&refusals.writes).try_acquire_owned() else {
-        refusals.abandon(&ticket);
+        refusals.finish(&ticket, End::Abandoned);
         return;
     };
     let task = tokio::spawn(async move {
@@ -718,10 +723,10 @@ async fn write_on(
     }
     let entry = entry_of(&ticket, who, repo, target, ip);
     match audit::record_returning_id(pool, entry).await {
-        Ok(id) => refusals.written(&ticket, id),
+        Ok(id) => refusals.finish(&ticket, End::Written(id)),
         Err(error) => {
             warn(&error);
-            refusals.failed(&ticket);
+            refusals.finish(&ticket, End::Failed);
         }
     }
 }
@@ -843,7 +848,7 @@ pub(crate) fn deny_miss(
         .unwrap_or_else(PoisonError::into_inner);
     if background.queue.len() >= BACKGROUND_QUEUE {
         drop(background);
-        refusals.abandon(&ticket);
+        refusals.finish(&ticket, End::Abandoned);
         return;
     }
     background.queue.push_back(DenialJob {
@@ -897,10 +902,10 @@ impl RefusalLimit {
         };
         let entry = entry_of(&ticket, job.caller.clone(), None, None, job.ip.as_deref());
         match audit::record_returning_id(&job.pool, entry).await {
-            Ok(id) => self.written(&ticket, id),
+            Ok(id) => self.finish(&ticket, End::Written(id)),
             Err(error) => {
                 warn(&error);
-                self.cancel(&ticket);
+                self.finish(&ticket, End::Cancelled);
             }
         }
     }
@@ -962,7 +967,7 @@ impl RefusalLimit {
                 },
                 Err(error) => {
                     warn(&error);
-                    self.cancel(&job.ticket);
+                    self.finish(&job.ticket, End::Cancelled);
                 }
             }
         }
@@ -1009,7 +1014,7 @@ mod tests {
     use sea_orm::DatabaseConnection;
 
     use super::{
-        CAPACITY, DenialJob, MAX_LOOKUPS, OTHER_SOURCES, OUTSIDE_SCOPE, PendingDenial,
+        CAPACITY, DenialJob, End, MAX_LOOKUPS, OTHER_SOURCES, OUTSIDE_SCOPE, PendingDenial,
         REPO_SOURCES, RefusalLimit, Ticket, WRITE_TASKS, deny_miss, flush_on, nobody, shutdown,
         write_on, write_spawned,
     };
@@ -1287,9 +1292,9 @@ mod tests {
         let old = admit("192.0.2.1", start()).expect("due");
         let new = admit("192.0.2.1", later).expect("a new window");
         let stale = |ticket: &Ticket| {
-            limit.written(ticket, 1);
-            limit.failed(ticket);
-            limit.cancel(ticket);
+            limit.finish(ticket, End::Written(1));
+            limit.finish(ticket, End::Failed);
+            limit.finish(ticket, End::Cancelled);
             assert!(limit.next_after_miss(ticket).is_none());
             assert!(limit.claim_stand_in(ticket).is_none());
         };
@@ -1299,9 +1304,9 @@ mod tests {
             "its lookup is running"
         );
 
-        limit.written(&new, 2);
-        limit.failed(&new);
-        limit.cancel(&new);
+        limit.finish(&new, End::Written(2));
+        limit.finish(&new, End::Failed);
+        limit.finish(&new, End::Cancelled);
         assert!(limit.next_after_miss(&new).is_none());
         assert!(limit.claim_stand_in(&new).is_none());
         assert!(limit.take_counts(true).is_empty(), "nothing was counted");
@@ -1313,7 +1318,7 @@ mod tests {
         // A counted ticket is not counted again when its write fails.
         let mut counted = admit("192.0.2.3", later).expect("due");
         counted.counted = true;
-        limit.failed(&counted);
+        limit.finish(&counted, End::Failed);
         assert_eq!(limit.state().windows[&counted.key].suppressed, 0);
 
         // A flush leaves a live window without an entry as it is.
@@ -1335,7 +1340,7 @@ mod tests {
         let ticket = admit().expect("due again");
 
         // A failed flush puts the counts back.
-        limit.written(&ticket, 7);
+        limit.finish(&ticket, End::Written(7));
         assert!(admit().is_none());
         flush_on(&down, &limit, true).await;
         let kept = limit.take_counts(true);
@@ -1435,7 +1440,7 @@ mod tests {
         let ticket = limit
             .admit("a", "r", None, None, None, start(), None)
             .expect("due");
-        limit.written(&ticket, 1);
+        limit.finish(&ticket, End::Written(1));
         assert!(
             limit
                 .admit("a", "r", None, None, None, start(), None)
@@ -1460,7 +1465,7 @@ mod tests {
         let mut ticket = admit().expect("due");
         assert!(admit().is_none(), "counted");
         ticket.counted = true;
-        limit.written(&ticket, 1);
+        limit.finish(&ticket, End::Written(1));
         assert_eq!(limit.state().windows[&ticket.key].suppressed, 0);
 
         assert!(admit().is_none(), "counted into the entry");
