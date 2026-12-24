@@ -141,7 +141,7 @@ has the full guide:
 | [Users, tokens and Scopes](docs/access.md) | The first admin, Users, 2FA, identity provider login, Group mapping, API tokens, Scopes, and the Audit log. |
 | [Set up an identity provider](docs/oidc/index.md) | One OIDC provider, the provider guides, Group mapping, and single-use links. |
 | [Monitoring](docs/monitoring.md) | Health checks and Prometheus metrics. |
-| [OpenTelemetry](docs/telemetry.md) | Traces and logs over OTLP, and what leaves the server. |
+| [OpenTelemetry](docs/telemetry.md) | Traces, metrics and logs over OTLP, and what leaves the server. |
 | [CI integration](docs/ci-integration.md) | Sending test and job results, and reading the failures of a CI run. |
 | [How FlakeRadar works](docs/concepts.md) | Repos and projects, scoring, broken tests, trends, failure categories, quarantine. |
 | [GitHub issues](docs/github-issues.md) | Automatic issue filing, the filing gate, and linking issues filed elsewhere. |

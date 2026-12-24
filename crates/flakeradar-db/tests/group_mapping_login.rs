@@ -1203,6 +1203,122 @@ async fn first_logins_number_colliding_usernames_up_to_fifty_attempts() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
+    reason = "one scenario checks the local User and the numbered first-login User across two logins"
+)]
+async fn a_provider_identity_with_a_local_users_username_never_touches_the_local_user() {
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(
+        &db,
+        &[rule("team", AccessLevel::Write, false, &["acme/x"])],
+        now,
+    )
+    .await;
+    let local = insert_user(&db, "ada", true, "admin", true, &[], None).await;
+    insert_session_and_grant(&db, local, now).await;
+    let local_unchanged = format!(
+        "users WHERE id = {local} AND username = 'ada' AND username_key = 'ada' \
+         AND password_hash = '$argon2id$placeholder' AND access_level = 'admin' \
+         AND all_repos = true AND disabled_at IS NULL AND must_change_password = false"
+    );
+    assert_eq!(count(&db, &local_unchanged).await, 1);
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {local}")).await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("oauth_grants WHERE user_id = {local}")).await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("user_identities WHERE user_id = {local}")).await,
+        0
+    );
+    let users_before = count(&db, "users").await;
+
+    let outcome = federated::sign_in(
+        db.connection(),
+        &identity("sub-collide", Some("ada"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    let new_user = match outcome {
+        SignInOutcome::SignedIn { user_id, .. } => user_id,
+        other => panic!("the colliding username must create a new User, got {other:?}"),
+    };
+    assert_ne!(new_user, local);
+    assert_eq!(count(&db, &local_unchanged).await, 1);
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {local}")).await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("oauth_grants WHERE user_id = {local}")).await,
+        1
+    );
+    assert_eq!(
+        count(&db, &format!("user_identities WHERE user_id = {local}")).await,
+        0
+    );
+    assert_eq!(count(&db, "users").await, users_before + 1);
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "users WHERE id = {new_user} AND username = 'ada-2' \
+                 AND username_key = 'ada-2' AND password_hash IS NULL \
+                 AND access_level = 'write' AND all_repos = false"
+            )
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("user_repos WHERE user_id = {new_user} AND repo_name = 'acme/x'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "user_identities WHERE user_id = {new_user} \
+                 AND issuer = 'https://issuer.example' AND subject = 'sub-collide'"
+            )
+        )
+        .await,
+        1
+    );
+
+    let again = federated::sign_in(
+        db.connection(),
+        &identity("sub-collide", Some("ada"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("verdict");
+    assert!(
+        matches!(again, SignInOutcome::SignedIn { user_id, .. } if user_id == new_user),
+        "the known identity signs in again, not the local User"
+    );
+    assert_eq!(count(&db, &local_unchanged).await, 1);
+    assert_eq!(
+        count(&db, &format!("sessions WHERE user_id = {local}")).await,
+        1
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
     reason = "the scenario sets up its rows, runs the race and checks the stored result"
 )]
 async fn a_save_and_many_logins_at_once_leave_no_old_rule_access() {

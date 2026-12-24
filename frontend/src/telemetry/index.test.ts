@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   BATCH_INTERVAL_MS,
+  MAX_BATCH_RECORDS,
   MAX_BODY_BYTES,
   startTelemetry,
   type DocumentLike,
@@ -401,6 +402,20 @@ describe("startTelemetry", () => {
       total += (JSON.parse(body) as { records: unknown[] }).records.length;
     }
     expect(total).toBe(350);
+    telemetry.stop();
+  });
+
+  it("splits 250 small records into 3 batches of at most 100 and loses none", () => {
+    const h = harness();
+    const telemetry = start(h);
+    for (let i = 0; i < 250; i++) telemetry.apiCall("GET", `/api/tests/${i}`).done(200);
+    h.tick();
+    const batches = bodiesOf(h).map((body) => body.records);
+    expect(batches).toHaveLength(3);
+    for (const batch of batches) expect(batch.length).toBeLessThanOrEqual(MAX_BATCH_RECORDS);
+    expect(batches.flat().map((record) => record.route)).toEqual(
+      Array.from({ length: 250 }, (_, i) => `/api/tests/${i}`),
+    );
     telemetry.stop();
   });
 

@@ -11,7 +11,7 @@
 //! ```bash
 //! FLAKERADAR_TEST_GITLAB_URL=http://127.0.0.1:8929 \
 //! FLAKERADAR_TEST_GITLAB_TOKEN=<root-api-token> \
-//! cargo nextest run --all-features -E 'binary(trackers) & test(real_gitlab)'
+//! cargo nextest run --all-features -E 'binary(trackers) & test(a_real_gitlab)'
 //! ```
 
 // Rust guideline compliant 2026-07-21
