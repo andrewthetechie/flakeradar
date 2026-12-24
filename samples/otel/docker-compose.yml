@@ -1,0 +1,21 @@
+# Adds a sample OpenTelemetry Collector to the Compose setup and points
+# FlakeRadar at it. Run from the root of the repository:
+#
+#   docker compose -f docker-compose.yml -f samples/otel/docker-compose.yml up -d
+#
+# The collector prints what it receives:
+#
+#   docker compose -f docker-compose.yml -f samples/otel/docker-compose.yml logs -f collector
+#
+# The address below replaces OTEL_EXPORTER_OTLP_ENDPOINT from `.env`.
+services:
+  collector:
+    image: otel/opentelemetry-collector:0.167.0
+    command: ["--config", "/etc/otelcol/config.yaml"]
+    volumes:
+      # Compose reads this path from the directory of the first `-f` file.
+      - ./samples/otel/collector.yaml:/etc/otelcol/config.yaml:ro
+    restart: unless-stopped
+  flakeradar:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
