@@ -74,6 +74,10 @@ Each state result has one `outcome`:
 
 A plugin that cannot tell answers with an error instead of a guessed state.
 
+Only a `not_found` result re-arms a link. An error answer to `POST
+/v1/issues/states` or to `GET /v1/describe` keeps every link, also a `404` or a
+`410`. The Tracker shows the error.
+
 ## Limits
 
 `Describe` reports:

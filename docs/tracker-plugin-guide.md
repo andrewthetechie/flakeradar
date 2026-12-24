@@ -86,6 +86,7 @@ any request.
    accepted answer. Never log a key.
 7. Use a single stable state for `not_found` only when the issue is gone. If
    the token lost access or the system cannot tell, return an error instead.
+   FlakeRadar keeps the link after an error answer.
    Report `moved` with `moved_to` and the issue when the new place is readable.
 
 The [contract page](tracker-plugins.md) defines every request, response,

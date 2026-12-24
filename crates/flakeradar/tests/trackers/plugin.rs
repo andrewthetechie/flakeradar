@@ -2878,3 +2878,100 @@ async fn plugin_api_issue_validation_errors() {
         assert!(error.detail.contains(needle), "{}", error.detail);
     }
 }
+
+/// Runs one issue-state sync over the stored plugin Trackers.
+async fn sync_plugins(db: &TestDb) {
+    let loaded = loaded_plugins(db).await;
+    let _ = flakeradar::trackers::sync::sync_closed_issues_for_clients(
+        db.connection(),
+        &crate::support::gh_settings(&[]),
+        &loaded,
+        &fixture_clock(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+}
+
+/// A states answer that says the one linked issue is gone.
+async fn mount_item_not_found(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/issues/states"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{"destination": "acme/app", "id": "12", "outcome": "not_found"}]
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_whole_request_404_or_410_keeps_every_link() {
+    for (case, describe, states) in [
+        ("states 404", 200, 404),
+        ("states 410", 200, 410),
+        ("describe 404", 404, 200),
+    ] {
+        let db = TestDb::new().await.expect("a test database");
+        let test = crate::support::flaky_test(&db).await;
+        flakeradar_test_support::stamp_link(
+            &db,
+            EntityKind::Test,
+            test,
+            flakeradar_test_support::stamp().number(12),
+        )
+        .await;
+        let server = MockServer::start().await;
+        if describe == 200 {
+            mount_describe(&server, 10, 100).await;
+            Mock::given(method("POST"))
+                .and(path("/v1/issues/states"))
+                .respond_with(ResponseTemplate::new(states))
+                .mount(&server)
+                .await;
+        } else {
+            Mock::given(method("GET"))
+                .and(path("/v1/describe"))
+                .respond_with(ResponseTemplate::new(describe))
+                .mount(&server)
+                .await;
+        }
+        let tracker_id = plugin_tracker_id(&db, &server.uri(), "Missing").await;
+        let before = stored_link(&db, test).await.expect("the seeded link");
+
+        sync_plugins(&db).await;
+
+        let after = stored_link(&db, test).await.expect(case);
+        assert_eq!(after.key, before.key, "{case}");
+        let row = flakeradar_db::trackers::tracker_row(db.connection(), tracker_id)
+            .await
+            .expect("reads")
+            .expect("exists");
+        assert!(row.last_error.is_some(), "{case}: the Tracker shows it");
+
+        let _ = flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &crate::support::gh_settings(&[]),
+            &loaded_plugins(&db).await,
+            &fixture_clock(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let requests = server.received_requests().await.expect("record");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() != "/v1/issues"),
+            "{case}: no second issue is filed"
+        );
+
+        server.reset().await;
+        mount_describe(&server, 10, 100).await;
+        mount_item_not_found(&server).await;
+        sync_plugins(&db).await;
+        assert!(
+            stored_link(&db, test).await.is_none(),
+            "{case}: a not_found result re-arms the link"
+        );
+    }
+}

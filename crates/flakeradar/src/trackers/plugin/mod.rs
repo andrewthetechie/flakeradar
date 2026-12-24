@@ -22,7 +22,7 @@ use crate::trackers::http::Http;
 use crate::trackers::text::fit_body;
 use crate::trackers::{
     CloseReason, CreateIssue, CreatedIssue, FoundIssue, IssueOutcome, IssueRef, Tracker,
-    TrackerError, TrackerLimits,
+    TrackerError, TrackerLimits, Verdict,
 };
 
 pub use client::{
@@ -64,7 +64,7 @@ impl PluginTracker {
     /// Reads the plugin's description once and caches it.
     async fn describe(&self) -> Result<&PluginDescription, TrackerError> {
         self.description
-            .get_or_try_init(|| self.api.describe())
+            .get_or_try_init(|| async { self.api.describe().await.map_err(whole_request) })
             .await
     }
 
@@ -109,6 +109,22 @@ impl PluginTracker {
         self.api
             .comment(&issue.destination, &issue.issue_id, &body, key)
             .await
+    }
+}
+
+/// Takes "the issue is gone" out of the error of a request that names no issue.
+///
+/// A 404 or 410 for Describe or for a whole state read says that the endpoint
+/// is missing or misrouted. Read as `NotFound`, it would make the sync drop
+/// every link it asked about, and the next failure would file a second issue.
+/// Only a `not_found` result for an item says that an issue is gone.
+fn whole_request(error: TrackerError) -> TrackerError {
+    match error.verdict {
+        Verdict::NotFound | Verdict::Gone => TrackerError {
+            verdict: Verdict::Other,
+            ..error
+        },
+        _ => error,
     }
 }
 
@@ -258,7 +274,11 @@ impl Tracker for PluginTracker {
                         id: issue.issue_id.clone(),
                     })
                     .collect();
-                let results = self.api.read_states(&queries).await?;
+                let results = self
+                    .api
+                    .read_states(&queries)
+                    .await
+                    .map_err(whole_request)?;
                 for result in results {
                     let PluginStateResult {
                         destination,

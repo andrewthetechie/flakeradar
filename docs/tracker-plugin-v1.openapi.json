@@ -338,7 +338,7 @@
       "post": {
         "operationId": "readIssueStates",
         "summary": "Read the states of many issues in one call",
-        "description": "Reads one result per requested item, in the same order as `issues`. The array length is at most the plugin's `max_state_batch`. A `not_found` result means the issue is gone. A plugin that cannot tell returns an error instead of a guessed state.",
+        "description": "Reads one result per requested item, in the same order as `issues`. The array length is at most the plugin's `max_state_batch`. A `not_found` result means the issue is gone. A plugin that cannot tell returns an error instead of a guessed state. Only a `not_found` result re-arms a link: an error answer to this request or to Describe keeps every link, also a 404 or a 410.",
         "requestBody": {
           "required": true,
           "content": {
