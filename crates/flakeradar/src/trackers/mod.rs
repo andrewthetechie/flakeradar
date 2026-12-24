@@ -32,6 +32,7 @@ pub use sync::{CLOSE_COMMENT, sync_closed_issues_for_clients, sync_closed_issues
 use std::time::Duration;
 
 use flakeradar_core::tracker::{IssueState, TrackerKind};
+use flakeradar_db::clock::MonotonicClock;
 use flakeradar_db::tracker_write_keys::IdempotencyKey;
 
 use crate::BoxFuture;
@@ -161,6 +162,45 @@ pub enum IssueOutcome {
     },
     /// A 2xx answer whose state is not usable; keep the link and stamp the check.
     Unchanged(FoundIssue),
+    /// The read did not reach this issue; keep the link due without a stamp.
+    Unavailable,
+    /// One Destination's read failed for this issue; keep the link and judge the error.
+    Failed(TrackerError),
+}
+
+/// How one Tracker wants the sync to group its issue-state reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateReadPlan {
+    /// The largest number of issues one read call carries.
+    pub batch_limit: usize,
+    /// Whether each read call carries issues from one Destination only.
+    pub one_destination: bool,
+}
+
+/// The slice budget one issue-state read shares with its sync.
+#[derive(Debug)]
+pub struct StateReadBudget<'a> {
+    monotonic: &'a dyn MonotonicClock,
+    started: f64,
+    seconds: f64,
+}
+
+impl<'a> StateReadBudget<'a> {
+    /// A budget that started at `started` and lasts `seconds`.
+    #[must_use]
+    pub(crate) fn new(monotonic: &'a dyn MonotonicClock, started: f64, seconds: f64) -> Self {
+        Self {
+            monotonic,
+            started,
+            seconds,
+        }
+    }
+
+    /// Whether the slice has spent its budget.
+    #[must_use]
+    pub(crate) fn spent(&self) -> bool {
+        self.monotonic.now() - self.started >= self.seconds
+    }
 }
 
 /// A normalized failure from one Tracker call.
@@ -271,11 +311,30 @@ pub trait Tracker: Send + Sync {
     ) -> BoxFuture<'a, Result<(), TrackerError>>;
     /// Reopens one issue.
     fn reopen<'a>(&'a self, issue: &'a IssueRef) -> BoxFuture<'a, Result<(), TrackerError>>;
+    /// How the sync groups its due rows into state reads.
+    fn state_read_plan(&self) -> BoxFuture<'_, Result<StateReadPlan, TrackerError>> {
+        let batch_limit = self.limits().state_batch.max(1);
+        Box::pin(async move {
+            Ok(StateReadPlan {
+                batch_limit,
+                one_destination: false,
+            })
+        })
+    }
     /// Reads the state of many issues in one call.
     fn read_states<'a>(
         &'a self,
         issues: &'a [IssueRef],
     ) -> BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>>;
+    /// Reads the state of many issues, leaving rows unreached when `budget` is spent.
+    fn read_states_within<'a>(
+        &'a self,
+        issues: &'a [IssueRef],
+        budget: Option<&'a StateReadBudget<'a>>,
+    ) -> BoxFuture<'a, Result<Vec<IssueOutcome>, TrackerError>> {
+        let _ = budget;
+        self.read_states(issues)
+    }
     /// Finds one issue in `destination` by its key or its URL.
     fn find_issue<'a>(
         &'a self,

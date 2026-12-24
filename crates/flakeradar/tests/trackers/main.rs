@@ -16,6 +16,7 @@
 )]
 
 mod adapter;
+mod batch;
 mod batches;
 mod bodies;
 mod client;

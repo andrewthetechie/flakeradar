@@ -18,7 +18,9 @@ use crate::trackers::policy::{
     Action, BatchReport, BatchStop, Operation, RemovalReport, Verdict, action, batch_stop,
 };
 use crate::trackers::registry::LoadedTracker;
-use crate::trackers::{CloseReason, IssueOutcome, IssueRef, Tracker, TrackerError};
+use crate::trackers::{
+    CloseReason, IssueOutcome, IssueRef, StateReadBudget, Tracker, TrackerError,
+};
 use crate::worker::until_stopped;
 
 /// The comment every issue an admin delete stranded receives.
@@ -31,11 +33,12 @@ Closing it automatically; if the test or job is uploaded again, FlakeRadar files
 struct TrackerPass {
     loaded: LoadedTracker,
     rows: Vec<(EntityKind, issue_links::LinkedIssue)>,
-    next: usize,
     report: BatchReport,
     accepted: bool,
     last_error: Option<String>,
     unreadable_destinations: BTreeSet<String>,
+    deferred_rows: BTreeSet<(EntityKind, i32)>,
+    sent_batches: BTreeSet<Vec<(EntityKind, i32)>>,
     done: bool,
 }
 
@@ -86,11 +89,12 @@ impl SyncPass {
             states.push(TrackerPass {
                 loaded,
                 rows,
-                next: 0,
                 report: BatchReport::default(),
                 accepted: false,
                 last_error: None,
                 unreadable_destinations: BTreeSet::new(),
+                deferred_rows: BTreeSet::new(),
+                sent_batches: BTreeSet::new(),
                 done,
             });
         }
@@ -190,11 +194,12 @@ async fn slice_tracker(
         state.done = true;
         return state;
     };
-    let budget = settings.filing().sync_budget_seconds;
+    let budget_seconds = settings.filing().sync_budget_seconds;
     let started = monotonic.now();
+    let budget = StateReadBudget::new(monotonic, started, budget_seconds);
     let now = clock.now().with_timezone(&Utc);
     let mut checked_in_slice = 0_usize;
-    while state.next < state.rows.len() {
+    while !state.rows.is_empty() {
         if stop.is_cancelled() {
             tracing::info!(
                 name: "tracker.sync.stopped",
@@ -204,8 +209,8 @@ async fn slice_tracker(
             state.done = true;
             break;
         }
-        if checked_in_slice > 0 && monotonic.now() - started >= budget {
-            let left = state.rows.len() - state.next;
+        if checked_in_slice > 0 && budget.spent() {
+            let left = state.rows.len();
             tracing::info!(
                 name: "tracker.sync.budget_spent",
                 tracker = state.loaded.tracker.id,
@@ -215,51 +220,7 @@ async fn slice_tracker(
             );
             break;
         }
-        let Some((target, row)) = state.rows.get(state.next).cloned() else {
-            break;
-        };
-        state.next += 1;
-        checked_in_slice += 1;
-        if state.unreadable_destinations.contains(&row.destination) {
-            state.last_error =
-                Some("the issue is gone but its Destination cannot be read".to_owned());
-            record_check(
-                db,
-                target,
-                &row,
-                issue_links::Check::Kept {
-                    key: row.key.clone(),
-                    url: row.url.clone(),
-                },
-                now,
-            )
-            .await;
-            continue;
-        }
-        if state.report.skipped.contains(&row.destination) {
-            record_check(
-                db,
-                target,
-                &row,
-                issue_links::Check::Kept {
-                    key: row.key.clone(),
-                    url: row.url.clone(),
-                },
-                now,
-            )
-            .await;
-            continue;
-        }
-        let issue = IssueRef {
-            tracker_id: row.tracker_id,
-            destination: row.destination.clone(),
-            issue_id: row.issue_id.clone(),
-            key: row.key.clone(),
-            url: row.url.clone(),
-        };
-        let Some(result) =
-            until_stopped(stop, client.read_states(std::slice::from_ref(&issue))).await
-        else {
+        let Some(plan_result) = until_stopped(stop, client.state_read_plan()).await else {
             tracing::info!(
                 name: "tracker.sync.stopped",
                 "stopping the Tracker issue-state sync: leadership ended",
@@ -268,199 +229,349 @@ async fn slice_tracker(
             state.done = true;
             break;
         };
-        let mut rearm_issue_id: Option<String> = None;
-        let checked = match result {
-            Ok(outcomes) => {
-                if outcomes.first().is_some_and(|outcome| {
-                    matches!(
-                        outcome,
-                        IssueOutcome::Open(_)
-                            | IssueOutcome::Closed { .. }
-                            | IssueOutcome::Moved {
-                                readable: Some(_),
-                                ..
-                            }
-                            | IssueOutcome::Unchanged(_)
-                    )
-                }) {
+        let (limit, one_destination, plan_error) = match plan_result {
+            Ok(plan) => (plan.batch_limit.max(1), plan.one_destination, None),
+            Err(error) => (client.limits().state_batch.max(1), false, Some(error)),
+        };
+        let batch: Vec<(EntityKind, issue_links::LinkedIssue)> = if one_destination {
+            take_destination_batch(&mut state.rows, limit)
+        } else {
+            let count = limit.min(state.rows.len());
+            state.rows.drain(..count).collect()
+        };
+        checked_in_slice += batch.len();
+        let mut pending: Vec<(EntityKind, issue_links::LinkedIssue, IssueRef)> =
+            Vec::with_capacity(batch.len());
+        for (target, row) in batch {
+            if state.unreadable_destinations.contains(&row.destination) {
+                state.last_error =
+                    Some("the issue is gone but its Destination cannot be read".to_owned());
+                record_check(
+                    db,
+                    target,
+                    &row,
+                    issue_links::Check::Kept {
+                        key: row.key.clone(),
+                        url: row.url.clone(),
+                    },
+                    now,
+                )
+                .await;
+                continue;
+            }
+            if state.report.skipped.contains(&row.destination) {
+                record_check(
+                    db,
+                    target,
+                    &row,
+                    issue_links::Check::Kept {
+                        key: row.key.clone(),
+                        url: row.url.clone(),
+                    },
+                    now,
+                )
+                .await;
+                continue;
+            }
+            let issue = IssueRef {
+                tracker_id: row.tracker_id,
+                destination: row.destination.clone(),
+                issue_id: row.issue_id.clone(),
+                key: row.key.clone(),
+                url: row.url.clone(),
+            };
+            pending.push((target, row, issue));
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        let signature: Vec<(EntityKind, i32)> = pending
+            .iter()
+            .map(|(target, row, _)| (*target, row.entity_id))
+            .collect();
+        if state.sent_batches.contains(&signature) {
+            state.rows.clear();
+            state.done = true;
+            break;
+        }
+        state.sent_batches.insert(signature);
+        let result = if let Some(error) = plan_error {
+            Err(error)
+        } else {
+            let issues: Vec<IssueRef> = pending.iter().map(|(_, _, issue)| issue.clone()).collect();
+            let Some(result) =
+                until_stopped(stop, client.read_states_within(&issues, Some(&budget))).await
+            else {
+                tracing::info!(
+                    name: "tracker.sync.stopped",
+                    "stopping the Tracker issue-state sync: leadership ended",
+                );
+                state.report.stopped = Some(BatchStop::Stopped);
+                state.done = true;
+                break;
+            };
+            result
+        };
+        match result {
+            Ok(outcomes) if outcomes.len() == pending.len() || pending.len() == 1 => {
+                let single = pending.len() == 1;
+                if single {
+                    if outcomes.first().is_some_and(is_accepted_outcome) {
+                        state.accepted = true;
+                    }
+                } else if outcomes.iter().any(is_accepted_outcome) {
                     state.accepted = true;
                 }
-                match outcomes.into_iter().next() {
-                    Some(IssueOutcome::Open(found)) => issue_links::Check::Open {
-                        key: found.key,
-                        url: found.url,
-                    },
-                    Some(IssueOutcome::Closed {
-                        issue: found,
-                        reason,
-                    }) => match reason {
-                        CloseReason::Declined => {
+                let answers: Vec<Option<IssueOutcome>> = if single {
+                    vec![outcomes.into_iter().next()]
+                } else {
+                    outcomes.into_iter().map(Some).collect()
+                };
+                let mut retry: Vec<(EntityKind, issue_links::LinkedIssue)> = Vec::new();
+                for ((target, row, _), answer) in pending.into_iter().zip(answers) {
+                    let Some(outcome) = answer else {
+                        record_check(
+                            db,
+                            target,
+                            &row,
+                            issue_links::Check::Kept {
+                                key: row.key.clone(),
+                                url: row.url.clone(),
+                            },
+                            now,
+                        )
+                        .await;
+                        continue;
+                    };
+                    let mut rearm_issue_id: Option<String> = None;
+                    let checked = match outcome {
+                        IssueOutcome::Open(found) => issue_links::Check::Open {
+                            key: found.key,
+                            url: found.url,
+                        },
+                        IssueOutcome::Closed {
+                            issue: found,
+                            reason,
+                        } => match reason {
+                            CloseReason::Declined => {
+                                tracing::info!(
+                                    name: "tracker.sync.issue_declined",
+                                    repo = %row.destination,
+                                    number = %row.key,
+                                    target = target.as_str(),
+                                    entity_id = row.entity_id,
+                                    "issue closed as not planned; keeping the link"
+                                );
+                                issue_links::Check::Declined {
+                                    key: found.key,
+                                    url: found.url,
+                                }
+                            }
+                            other => {
+                                tracing::info!(
+                                    name: "tracker.sync.issue_closed",
+                                    repo = %row.destination,
+                                    number = %row.key,
+                                    target = target.as_str(),
+                                    entity_id = row.entity_id,
+                                    reason = ?other,
+                                    "issue closed; re-arming the link"
+                                );
+                                issue_links::Check::Rearmed
+                            }
+                        },
+                        IssueOutcome::Moved {
+                            readable: Some(found),
+                            ..
+                        } => {
+                            if found.close_reason == CloseReason::Completed {
+                                rearm_issue_id = Some(found.issue_id.clone());
+                            }
+                            issue_links::Check::Moved {
+                                destination: found.destination,
+                                issue_id: found.issue_id,
+                                key: found.key,
+                                url: found.url,
+                                state: found.state,
+                            }
+                        }
+                        IssueOutcome::Moved { readable: None, .. } => {
                             tracing::info!(
-                                name: "tracker.sync.issue_declined",
+                                name: "tracker.sync.issue_moved_unreadable",
                                 repo = %row.destination,
                                 number = %row.key,
                                 target = target.as_str(),
                                 entity_id = row.entity_id,
-                                "issue closed as not planned; keeping the link"
+                                "issue moved where the token cannot read it; keeping the link moved"
                             );
-                            issue_links::Check::Declined {
+                            issue_links::Check::MovedUnreadable
+                        }
+                        IssueOutcome::NotFound {
+                            destination_readable,
+                        } => {
+                            if destination_readable {
+                                tracing::info!(
+                                    name: "tracker.sync.issue_gone",
+                                    repo = %row.destination,
+                                    number = %row.key,
+                                    target = target.as_str(),
+                                    entity_id = row.entity_id,
+                                    "issue gone; re-arming the link"
+                                );
+                                issue_links::Check::Gone
+                            } else {
+                                state
+                                    .unreadable_destinations
+                                    .insert(row.destination.clone());
+                                state.last_error = Some(
+                                    "the issue is gone but its Destination cannot be read"
+                                        .to_owned(),
+                                );
+                                tracing::warn!(
+                                    name: "tracker.sync.destination_unreadable",
+                                    repo = %row.destination,
+                                    target = target.as_str(),
+                                    entity_id = row.entity_id,
+                                    "issue gone but Destination cannot be read; keeping the link"
+                                );
+                                issue_links::Check::Kept {
+                                    key: row.key.clone(),
+                                    url: row.url.clone(),
+                                }
+                            }
+                        }
+                        IssueOutcome::Unchanged(found) => {
+                            tracing::warn!(
+                                name: "tracker.sync.unusable_body",
+                                repo = %row.destination,
+                                number = %row.key,
+                                "Tracker issue-state sync got an unusable 200 body"
+                            );
+                            issue_links::Check::Kept {
                                 key: found.key,
                                 url: found.url,
                             }
                         }
-                        other => {
-                            tracing::info!(
-                                name: "tracker.sync.issue_closed",
-                                repo = %row.destination,
-                                number = %row.key,
-                                target = target.as_str(),
-                                entity_id = row.entity_id,
-                                reason = ?other,
-                                "issue closed; re-arming the link"
-                            );
-                            issue_links::Check::Rearmed
-                        }
-                    },
-                    Some(IssueOutcome::Moved {
-                        readable: Some(found),
-                        ..
-                    }) => {
-                        if found.close_reason == CloseReason::Completed {
-                            rearm_issue_id = Some(found.issue_id.clone());
-                        }
-                        issue_links::Check::Moved {
-                            destination: found.destination,
-                            issue_id: found.issue_id,
-                            key: found.key,
-                            url: found.url,
-                            state: found.state,
-                        }
-                    }
-                    Some(IssueOutcome::Moved { readable: None, .. }) => {
-                        tracing::info!(
-                            name: "tracker.sync.issue_moved_unreadable",
-                            repo = %row.destination,
-                            number = %row.key,
-                            target = target.as_str(),
-                            entity_id = row.entity_id,
-                            "issue moved where the token cannot read it; keeping the link moved"
-                        );
-                        issue_links::Check::MovedUnreadable
-                    }
-                    None => issue_links::Check::Kept {
-                        key: row.key.clone(),
-                        url: row.url.clone(),
-                    },
-                    Some(IssueOutcome::NotFound {
-                        destination_readable,
-                    }) => {
-                        if destination_readable {
-                            tracing::info!(
-                                name: "tracker.sync.issue_gone",
-                                repo = %row.destination,
-                                number = %row.key,
-                                target = target.as_str(),
-                                entity_id = row.entity_id,
-                                "issue gone; re-arming the link"
-                            );
-                            issue_links::Check::Gone
-                        } else {
-                            state
-                                .unreadable_destinations
-                                .insert(row.destination.clone());
-                            state.last_error = Some(
-                                "the issue is gone but its Destination cannot be read".to_owned(),
-                            );
-                            tracing::warn!(
-                                name: "tracker.sync.destination_unreadable",
-                                repo = %row.destination,
-                                target = target.as_str(),
-                                entity_id = row.entity_id,
-                                "issue gone but Destination cannot be read; keeping the link"
-                            );
-                            issue_links::Check::Kept {
-                                key: row.key.clone(),
-                                url: row.url.clone(),
-                            }
-                        }
-                    }
-                    Some(IssueOutcome::Unchanged(found)) => {
-                        tracing::warn!(
-                            name: "tracker.sync.unusable_body",
-                            repo = %row.destination,
-                            number = %row.key,
-                            "Tracker issue-state sync got an unusable 200 body"
-                        );
-                        issue_links::Check::Kept {
-                            key: found.key,
-                            url: found.url,
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                state.last_error = Some(error.detail.clone());
-                match action(Operation::Sync, error.verdict) {
-                    Action::Rearm => {
-                        tracing::info!(
-                            name: "tracker.sync.issue_gone",
-                            repo = %row.destination,
-                            number = row.key,
-                            target = target.as_str(),
-                            entity_id = row.entity_id,
-                            "issue gone; re-arming the link"
-                        );
-                        issue_links::Check::Gone
-                    }
-                    Action::SkipRepo => {
-                        tracing::warn!(
-                            name: "tracker.sync.repo_skipped",
-                            repo = %row.destination,
-                            body = %error.detail,
-                            "Tracker issue-state sync skipped for this Destination"
-                        );
-                        state.report.skipped.insert(row.destination.clone());
-                        issue_links::Check::Kept {
-                            key: row.key.clone(),
-                            url: row.url.clone(),
-                        }
-                    }
-                    Action::Use | Action::SkipRow => {
-                        if error.unstamped {
+                        IssueOutcome::Unavailable => {
+                            retry.push((target, row));
                             continue;
                         }
-                        issue_links::Check::Kept {
-                            key: row.key.clone(),
-                            url: row.url.clone(),
+                        IssueOutcome::Failed(error) => {
+                            state.last_error = Some(error.detail.clone());
+                            if error.unstamped {
+                                tracing::warn!(
+                                    name: "tracker.sync.issue_unavailable",
+                                    repo = %row.destination,
+                                    number = %row.key,
+                                    target = target.as_str(),
+                                    entity_id = row.entity_id,
+                                    body = %error.detail,
+                                    "Tracker issue-state sync could not learn the issue state"
+                                );
+                                continue;
+                            }
+                            let verdict = match error.verdict {
+                                Verdict::NotFound | Verdict::Gone => Verdict::Other,
+                                other => other,
+                            };
+                            match action(Operation::Sync, verdict) {
+                                Action::SkipRepo => {
+                                    tracing::warn!(
+                                        name: "tracker.sync.repo_skipped",
+                                        repo = %row.destination,
+                                        body = %error.detail,
+                                        "Tracker issue-state sync skipped for this Destination"
+                                    );
+                                    state.report.skipped.insert(row.destination.clone());
+                                    issue_links::Check::Kept {
+                                        key: row.key.clone(),
+                                        url: row.url.clone(),
+                                    }
+                                }
+                                Action::Use | Action::SkipRow | Action::Rearm => {
+                                    issue_links::Check::Kept {
+                                        key: row.key.clone(),
+                                        url: row.url.clone(),
+                                    }
+                                }
+                                Action::Stop => {
+                                    tracing::warn!(
+                                        name: "tracker.sync.rate_limited",
+                                        "Tracker rate limit in sync; stopping the batch",
+                                    );
+                                    state.report.stopped = Some(batch_stop(error.verdict));
+                                    state.done = true;
+                                    break;
+                                }
+                            }
                         }
+                    };
+                    record_check(db, target, &row, checked, now).await;
+                    if let Some(issue_id) = rearm_issue_id {
+                        record_check_for(
+                            db,
+                            target,
+                            row.entity_id,
+                            row.tracker_id,
+                            &issue_id,
+                            issue_links::Check::Rearmed,
+                            now,
+                        )
+                        .await;
                     }
-                    Action::Stop => {
-                        tracing::warn!(
-                            name: "tracker.sync.rate_limited",
-                            "Tracker rate limit in sync; stopping the batch",
-                        );
-                        state.report.stopped = Some(batch_stop(error.verdict));
+                }
+                if state.done {
+                    break;
+                }
+                if !retry.is_empty() {
+                    let already_deferred = retry.iter().any(|(target, row)| {
+                        state.deferred_rows.contains(&(*target, row.entity_id))
+                    });
+                    if already_deferred {
+                        state.rows.clear();
                         state.done = true;
                         break;
                     }
+                    for (target, row) in &retry {
+                        state.deferred_rows.insert((*target, row.entity_id));
+                    }
+                    retry.extend(std::mem::take(&mut state.rows));
+                    state.rows = retry;
+                    break;
                 }
             }
-        };
-        record_check(db, target, &row, checked, now).await;
-        if let Some(issue_id) = rearm_issue_id {
-            record_check_for(
-                db,
-                target,
-                row.entity_id,
-                row.tracker_id,
-                &issue_id,
-                issue_links::Check::Rearmed,
-                now,
-            )
-            .await;
+            Ok(outcomes) => {
+                tracing::warn!(
+                    name: "tracker.sync.invalid_batch_answer",
+                    tracker = state.loaded.tracker.id,
+                    expected = pending.len(),
+                    got = outcomes.len(),
+                    "Tracker issue-state sync got a different number of answers than asked",
+                );
+                state.last_error =
+                    Some("the Tracker answered a different number of issue states".to_owned());
+                for (target, row, _) in &pending {
+                    record_check(
+                        db,
+                        *target,
+                        row,
+                        issue_links::Check::Kept {
+                            key: row.key.clone(),
+                            url: row.url.clone(),
+                        },
+                        now,
+                    )
+                    .await;
+                }
+            }
+            Err(error) => {
+                if record_batch_error(&mut state, db, &pending, &error, now).await {
+                    break;
+                }
+            }
         }
     }
-    if state.next >= state.rows.len() {
+    if state.rows.is_empty() {
         state.done = true;
     }
     if state.done {
@@ -473,6 +584,125 @@ async fn slice_tracker(
         }
     }
     state
+}
+
+/// Takes the next rows of one Destination out of `rows`, up to `limit`.
+fn take_destination_batch(
+    rows: &mut Vec<(EntityKind, issue_links::LinkedIssue)>,
+    limit: usize,
+) -> Vec<(EntityKind, issue_links::LinkedIssue)> {
+    let Some((_, first)) = rows.first() else {
+        return Vec::new();
+    };
+    let destination = first.destination.clone();
+    let mut batch = Vec::new();
+    let mut rest = Vec::with_capacity(rows.len());
+    for item in rows.drain(..) {
+        if batch.len() < limit && item.1.destination == destination {
+            batch.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    *rows = rest;
+    batch
+}
+
+/// Records one whole-batch error on every pending row, returning whether it stopped the Tracker.
+async fn record_batch_error(
+    state: &mut TrackerPass,
+    db: &DatabaseConnection,
+    pending: &[(EntityKind, issue_links::LinkedIssue, IssueRef)],
+    error: &TrackerError,
+    now: DateTime<Utc>,
+) -> bool {
+    state.last_error = Some(error.detail.clone());
+    let verdict = if pending.len() > 1 && matches!(error.verdict, Verdict::NotFound | Verdict::Gone)
+    {
+        Verdict::Other
+    } else {
+        error.verdict
+    };
+    match action(Operation::Sync, verdict) {
+        Action::Rearm => {
+            for (target, row, _) in pending {
+                tracing::info!(
+                    name: "tracker.sync.issue_gone",
+                    repo = %row.destination,
+                    number = row.key,
+                    target = target.as_str(),
+                    entity_id = row.entity_id,
+                    "issue gone; re-arming the link"
+                );
+                record_check(db, *target, row, issue_links::Check::Gone, now).await;
+            }
+            false
+        }
+        Action::SkipRepo => {
+            for (target, row, _) in pending {
+                tracing::warn!(
+                    name: "tracker.sync.repo_skipped",
+                    repo = %row.destination,
+                    body = %error.detail,
+                    "Tracker issue-state sync skipped for this Destination"
+                );
+                state.report.skipped.insert(row.destination.clone());
+                record_check(
+                    db,
+                    *target,
+                    row,
+                    issue_links::Check::Kept {
+                        key: row.key.clone(),
+                        url: row.url.clone(),
+                    },
+                    now,
+                )
+                .await;
+            }
+            false
+        }
+        Action::Use | Action::SkipRow => {
+            if !error.unstamped {
+                for (target, row, _) in pending {
+                    record_check(
+                        db,
+                        *target,
+                        row,
+                        issue_links::Check::Kept {
+                            key: row.key.clone(),
+                            url: row.url.clone(),
+                        },
+                        now,
+                    )
+                    .await;
+                }
+            }
+            false
+        }
+        Action::Stop => {
+            tracing::warn!(
+                name: "tracker.sync.rate_limited",
+                "Tracker rate limit in sync; stopping the batch",
+            );
+            state.report.stopped = Some(batch_stop(error.verdict));
+            state.done = true;
+            true
+        }
+    }
+}
+
+/// Whether one issue outcome says the Tracker answered for the issue.
+fn is_accepted_outcome(outcome: &IssueOutcome) -> bool {
+    matches!(
+        outcome,
+        IssueOutcome::Open(_)
+            | IssueOutcome::Closed { .. }
+            | IssueOutcome::Moved {
+                readable: Some(_),
+                ..
+            }
+            | IssueOutcome::Unchanged(_)
+    )
 }
 
 /// Writes one row's check, warning when the write cannot land.
@@ -680,5 +910,14 @@ mod tests {
                 .await
         );
         assert_eq!(pass.report().stopped, None);
+    }
+
+    #[test]
+    fn taking_a_destination_batch_from_no_rows_answers_empty() {
+        let mut rows: Vec<(
+            flakeradar_core::model::EntityKind,
+            flakeradar_db::issue_links::LinkedIssue,
+        )> = Vec::new();
+        assert_eq!(super::take_destination_batch(&mut rows, 10).len(), 0);
     }
 }

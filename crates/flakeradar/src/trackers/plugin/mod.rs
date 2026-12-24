@@ -21,8 +21,8 @@ use crate::settings::Secret;
 use crate::trackers::http::Http;
 use crate::trackers::text::fit_body;
 use crate::trackers::{
-    CloseReason, CreateIssue, CreatedIssue, FoundIssue, IssueOutcome, IssueRef, Tracker,
-    TrackerError, TrackerLimits, Verdict,
+    CloseReason, CreateIssue, CreatedIssue, FoundIssue, IssueOutcome, IssueRef, StateReadPlan,
+    Tracker, TrackerError, TrackerLimits, Verdict,
 };
 
 pub use client::{
@@ -189,6 +189,16 @@ impl Tracker for PluginTracker {
 
     fn requires_idempotency_key(&self) -> bool {
         true
+    }
+
+    fn state_read_plan(&self) -> BoxFuture<'_, Result<StateReadPlan, TrackerError>> {
+        Box::pin(async move {
+            let description = self.describe().await?;
+            Ok(StateReadPlan {
+                batch_limit: description.max_state_batch.max(1),
+                one_destination: false,
+            })
+        })
     }
 
     fn check_connection(&self) -> BoxFuture<'_, Result<String, TrackerError>> {
