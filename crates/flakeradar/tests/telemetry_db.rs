@@ -106,10 +106,7 @@ async fn a_statement_span_is_traced_under_our_span_and_never_printed() {
 struct Exported(Arc<Mutex<Vec<SpanData>>>);
 
 impl SpanExporter for Exported {
-    fn export(
-        &self,
-        batch: Vec<SpanData>,
-    ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+    fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
