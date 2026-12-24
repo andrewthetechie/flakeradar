@@ -481,11 +481,12 @@ fn static_response(
 
 /// The browser paths the built frontend owns, served `index.html` on a full
 /// page load.
-const UI_PATHS: [&str; 9] = [
+const UI_PATHS: [&str; 10] = [
     "login",
     "setup",
     "account",
     "admin/users",
+    "admin/group-mappings",
     "admin/tokens",
     "admin/audit",
     "admin/trackers",
