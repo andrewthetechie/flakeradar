@@ -368,6 +368,9 @@ impl Tracker for GithubTracker {
                 .create_issue(req.destination, req.title, req.body, req.label)
                 .await
                 .map_err(unreachable)?;
+            if answer.cross_origin_redirect() {
+                return Err(redirected_away(&answer));
+            }
             let verdict = answer.classify(Success::Created);
             if verdict != Verdict::Accepted {
                 return Err(failure(&answer, Success::Created));
@@ -514,12 +517,7 @@ impl Tracker for GithubTracker {
                     return Err(redirected_away(&answer));
                 }
                 let verdict = answer.classify(Success::Fetched);
-                if answer.redirected()
-                    && matches!(
-                        verdict,
-                        Verdict::Unauthorized | Verdict::RepoDenied | Verdict::NotFound
-                    )
-                {
+                if answer.redirected() && verdict == Verdict::NotFound {
                     outcomes.push(IssueOutcome::Moved {
                         to: redirect_destination(&answer, issue),
                         readable: None,

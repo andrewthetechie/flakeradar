@@ -1692,6 +1692,44 @@ async fn a_forgejo_tracker_can_be_created_and_its_kind_changed() {
 }
 
 #[tokio::test]
+async fn changing_a_github_tracker_to_gitlab_refuses_stored_labels_with_a_comma() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    let created = create_tracker(
+        &app,
+        json!({
+            "name": "GitHub comma",
+            "kind": "github",
+            "address": "https://github.com",
+            "issue_label": "won't fix, ever"
+        }),
+    )
+    .await;
+    let id = json_id(&created);
+    let reply = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/trackers/{id}"),
+        Some(json!({"kind": "gitlab"})),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.text()
+    );
+    assert!(reply.text().contains("commas"), "{}", reply.text());
+    let stored = trackers::list_trackers(db.connection())
+        .await
+        .expect("trackers read")
+        .into_iter()
+        .find(|tracker| tracker.id == id)
+        .expect("the Tracker exists");
+    assert_eq!(stored.kind, flakeradar_core::tracker::TrackerKind::GitHub);
+}
+
+#[tokio::test]
 async fn an_admin_creates_a_gitlab_tracker_with_its_web_address() {
     let db = TestDb::new().await.expect("a test database");
     let app = app(&db);
