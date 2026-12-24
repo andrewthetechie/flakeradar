@@ -2477,7 +2477,7 @@
             "type": "integer"
           },
           "processor_leader": {
-            "description": "Whether this process holds the processor lock.",
+            "description": "Whether any database session holds the processor lock.\n\n`true` does not prove a FlakeRadar process holds it: another session can\ntake the advisory lock and leave Reports pending.",
             "type": "boolean"
           }
         },

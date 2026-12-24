@@ -8,7 +8,9 @@
     reason = "a test fails loudly when the connection it just opened misbehaves"
 )]
 
-use flakeradar_db::{DbError, DbSettings, connect, connect_session, is_postgres_url};
+use flakeradar_db::{
+    DATABASE_APPLICATION_NAME, DbError, DbSettings, connect, connect_session, is_postgres_url,
+};
 use flakeradar_test_support::{CapturedLog, TestDb};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
@@ -28,6 +30,20 @@ async fn statement_timeout(db: &impl ConnectionTrait) -> String {
         .expect("SHOW runs")
         .expect("SHOW returns a row");
     row.try_get("", "statement_timeout")
+        .expect("the setting is text")
+}
+
+/// The `application_name` the server reports for the connection running this.
+async fn application_name(db: &impl ConnectionTrait) -> String {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SHOW application_name".to_owned(),
+        ))
+        .await
+        .expect("SHOW runs")
+        .expect("SHOW returns a row");
+    row.try_get("", "application_name")
         .expect("the setting is text")
 }
 
@@ -151,4 +167,18 @@ async fn a_read_writes_no_statement_line_at_info() {
         !lines.contains("sqlx::query"),
         "the default log carries a statement line: {lines}"
     );
+}
+
+#[tokio::test]
+async fn connect_names_every_connection_flakeradar_over_the_url() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let url = format!("{}?application_name=from-the-url", db.url());
+    let pool = connect(&url, DbSettings::default())
+        .await
+        .expect("the pool opens with an application name in its URL");
+    assert_eq!(application_name(&pool).await, DATABASE_APPLICATION_NAME);
+    let session = connect_session(&url, DbSettings::default())
+        .await
+        .expect("the lock session opens with an application name in its URL");
+    assert_eq!(application_name(&session).await, DATABASE_APPLICATION_NAME);
 }

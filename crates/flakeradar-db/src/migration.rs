@@ -152,8 +152,9 @@ impl MigrationTrait for SqlMigration {
 ///
 /// # Errors
 ///
-/// Returns [`DbError::ForeignDatabase`] when the database holds such tables, and
-/// [`DbError::Database`] when the server rejects the migration.
+/// Returns [`DbError::ForeignDatabase`] when the database holds such tables,
+/// [`DbError::NewerDatabase`] when it holds a migration this version does not
+/// know, and [`DbError::Database`] when the server rejects the migration.
 pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbError> {
     let transaction = db.begin().await?;
     transaction
@@ -166,6 +167,9 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<(), DbError> {
     );
     transaction.execute_raw(lock).await?;
     ensure_created_by_us(&transaction).await?;
+    if let Some(migration) = first_unknown_migration(&transaction).await? {
+        return Err(DbError::NewerDatabase { migration });
+    }
     Migrator::up(&transaction, None).await?;
     transaction.commit().await?;
     Ok(())
@@ -185,6 +189,28 @@ async fn ensure_created_by_us(db: &impl ConnectionTrait) -> Result<(), DbError> 
         });
     }
     Ok(())
+}
+
+/// The first applied migration this version does not know, in version order.
+///
+/// `sea-orm-migration` would stop later with its raw missing-file error. Reading
+/// the applied versions first names the migration and tells an operator to start
+/// a newer FlakeRadar or restore a backup.
+async fn first_unknown_migration(db: &impl ConnectionTrait) -> Result<Option<String>, DbErr> {
+    if !table_exists(db, "seaql_migrations").await? {
+        return Ok(None);
+    }
+    let statement = Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT version FROM seaql_migrations ORDER BY version".to_owned(),
+    );
+    for row in db.query_all_raw(statement).await? {
+        let version: String = row.try_get("", "version")?;
+        if !MIGRATIONS.iter().any(|(name, _)| *name == version) {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
 }
 
 /// Reports whether `public.<table>` exists, as a table or a view.
