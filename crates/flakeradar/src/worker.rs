@@ -26,13 +26,16 @@ use std::time::Duration;
 
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::{
-    DbError, clock::SharedMonotonic, clock::SystemMonotonic, processing::ProcessOutcome,
-    processing::ProcessingSettings, processing::process_next, retention::PruneResult,
-    retention::RetentionSettings, retention::run_prune,
+    DATABASE_APPLICATION_NAME, DbError, WORKER_LOCK_KEY, clock::SharedMonotonic,
+    clock::SystemMonotonic, entities::reports, processing::ProcessOutcome,
+    processing::ProcessingSettings, processing::ProcessingTrace, processing::process_next,
+    processor_lock_holder, retention::PruneResult, retention::RetentionSettings,
+    retention::run_prune,
 };
 use sea_orm::DatabaseConnection;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::settings::Settings;
@@ -62,13 +65,31 @@ pub trait ReportProcessor: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DatabaseProcessor;
 
+/// The processing span of one claimed Report, with its trace context.
+fn report_trace(report: &reports::Model, queue_wait: Duration) -> ProcessingTrace {
+    let span = crate::telemetry::spans::report(
+        report.id,
+        &report.kind,
+        queue_wait,
+        report.trace_context.as_deref(),
+    );
+    let traceparent = crate::telemetry::spans::traceparent_of(&span);
+    ProcessingTrace { span, traceparent }
+}
+
 impl ReportProcessor for DatabaseProcessor {
     fn process_next(
         &self,
         pool: DatabaseConnection,
         settings: ProcessingSettings,
     ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>> {
-        Box::pin(async move { process_next(&pool, &settings).await })
+        Box::pin(async move {
+            let settings = ProcessingSettings {
+                report_span: report_trace,
+                ..settings
+            };
+            process_next(&pool, &settings).await
+        })
     }
 }
 
@@ -133,6 +154,46 @@ impl Waiter for TokioWaiter {
 /// standby several times a second.
 const STANDBY_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a foreign session may hold the processor lock before the worker warns.
+///
+/// The lock holder is read from `pg_stat_activity` only after this time, so a
+/// brief overlap during a redeploy or a session teardown does not warn. Raising
+/// it delays the warning for a lock that a non-FlakeRadar session holds and
+/// Reports stay pending; lowering it warns about a holder that may already be
+/// releasing the lock.
+pub const FOREIGN_LOCK_WARNING_AFTER: Duration = Duration::from_secs(60);
+
+/// What the worker has seen of a processor lock held by another session.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct LockWatch {
+    /// The monotonic second this worker first saw the lock held by another session.
+    held_since: Option<f64>,
+    /// Whether the foreign-holder warning for this outage was logged.
+    warned: bool,
+}
+
+/// What a holder lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockProbe {
+    /// The query failed.
+    Failed,
+    /// No session holds the lock, or a FlakeRadar replica holds it.
+    NotForeign,
+    /// A session whose application name is not FlakeRadar holds the lock.
+    Foreign(String),
+}
+
+/// What one lookup does to the lock watch and the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchAction {
+    /// Nothing changes and nothing is logged.
+    Nothing,
+    /// Log the one warning for this foreign outage.
+    Warn(String),
+    /// Log the one end of a warned outage.
+    Ended,
+}
+
 /// The longest wait between the retries of one Report.
 ///
 /// A Report requeued for a retry waits `poll * 2^retry_count`, so the wait grows
@@ -185,6 +246,7 @@ pub struct ReportWorker {
     monotonic: SharedMonotonic,
     leader_tasks: Vec<Arc<dyn LeaderTask>>,
     leader: AtomicBool,
+    lock_watch: Mutex<LockWatch>,
     last_prune: Mutex<Option<f64>>,
     cancel: CancellationToken,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -222,6 +284,7 @@ impl ReportWorker {
             monotonic: Arc::new(SystemMonotonic::new()),
             leader_tasks: Vec::new(),
             leader: AtomicBool::new(false),
+            lock_watch: Mutex::new(LockWatch::default()),
             last_prune: Mutex::new(None),
             cancel: CancellationToken::new(),
             task: tokio::sync::Mutex::new(None),
@@ -350,6 +413,7 @@ impl ReportWorker {
                 match self.lock.try_lock().await {
                     Ok(true) => self.take_leadership().await,
                     Ok(false) => {
+                        self.watch_held_lock().await;
                         self.sleep(self.settings.standby).await;
                         continue;
                     }
@@ -393,6 +457,7 @@ impl ReportWorker {
 
     /// Marks this process as the leader and starts every leader task.
     async fn take_leadership(&self) {
+        self.end_lock_watch();
         self.leader.store(true, Ordering::SeqCst);
         for task in &self.leader_tasks {
             task.start().await;
@@ -460,12 +525,82 @@ impl ReportWorker {
             return;
         }
         *self.last_prune() = Some(now);
-        if let Err(error) = pruner.prune(self.pool.clone()).await {
+        let span = crate::telemetry::spans::background(
+            crate::telemetry::spans::BackgroundTask::Prune,
+            &[],
+        );
+        if let Err(error) = pruner
+            .prune(self.pool.clone())
+            .instrument(span.clone())
+            .await
+        {
+            span.record("error.type", "database");
             tracing::error!(
                 name: "worker.prune.failed",
                 error = %error,
                 "Retention prune failed; will retry next interval",
             );
+        }
+    }
+
+    /// Watches a lock held by another session and warns once per foreign outage.
+    ///
+    /// The first time the lock is seen taken, the wait starts. Once the threshold
+    /// passes the holder is read from `pg_stat_activity`: another FlakeRadar
+    /// replica is a working leader and resets the wait, while any other session
+    /// is named in one warning. A failed holder lookup before the warning resets
+    /// the wait; after the warning it keeps the warning, so a lookup error never
+    /// repeats the warning or hides the end of the outage.
+    async fn watch_held_lock(&self) {
+        let now = self.monotonic.now();
+        {
+            let mut watch = self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match watch.held_since {
+                None => {
+                    watch.held_since = Some(now);
+                    return;
+                }
+                Some(since)
+                    if !watch.warned && now - since < FOREIGN_LOCK_WARNING_AFTER.as_secs_f64() =>
+                {
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        let probe = classify_holder(processor_lock_holder(&self.pool, WORKER_LOCK_KEY).await);
+        let action = {
+            let mut watch = self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            apply_lock_probe(&mut watch, probe)
+        };
+        match action {
+            WatchAction::Nothing => {}
+            WatchAction::Warn(application_name) => {
+                tracing::warn!(name: "worker.processor.foreign_lock", application_name = ?application_name, seconds = FOREIGN_LOCK_WARNING_AFTER.as_secs(), "a database session that is not FlakeRadar holds the Report processor lock");
+            }
+            WatchAction::Ended => {
+                tracing::info!(name: "worker.processor.foreign_lock_ended", "the Report processor lock outage ended");
+            }
+        }
+    }
+
+    /// Clears the foreign-lock watch and logs the end of the outage once.
+    fn end_lock_watch(&self) {
+        let warned = {
+            let mut watch = self
+                .lock_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            reset_lock_watch(&mut watch)
+        };
+        if warned {
+            tracing::info!(name: "worker.processor.foreign_lock_ended", "the Report processor lock outage ended");
         }
     }
 
@@ -511,5 +646,132 @@ impl ReportWorker {
         self.last_prune
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Classifies what the holder lookup answered.
+fn classify_holder(result: Result<Option<String>, DbError>) -> LockProbe {
+    match result {
+        Ok(Some(name)) if name != DATABASE_APPLICATION_NAME => LockProbe::Foreign(name),
+        Ok(_) => LockProbe::NotForeign,
+        Err(_) => LockProbe::Failed,
+    }
+}
+
+/// Applies one holder probe to the watch and says what to log.
+fn apply_lock_probe(watch: &mut LockWatch, probe: LockProbe) -> WatchAction {
+    match probe {
+        LockProbe::Failed => {
+            if !watch.warned {
+                *watch = LockWatch::default();
+            }
+            WatchAction::Nothing
+        }
+        LockProbe::NotForeign => {
+            if reset_lock_watch(watch) {
+                WatchAction::Ended
+            } else {
+                WatchAction::Nothing
+            }
+        }
+        LockProbe::Foreign(name) => {
+            if watch.warned {
+                WatchAction::Nothing
+            } else {
+                watch.warned = true;
+                WatchAction::Warn(name)
+            }
+        }
+    }
+}
+
+/// Clears the watch, answering whether it had warned about a foreign holder.
+fn reset_lock_watch(watch: &mut LockWatch) -> bool {
+    let warned = watch.warned;
+    *watch = LockWatch::default();
+    warned
+}
+
+#[cfg(test)]
+mod tests {
+    //! The lock watch's transitions need no database.
+
+    use flakeradar_db::DbError;
+
+    use super::{LockProbe, LockWatch, WatchAction, apply_lock_probe, classify_holder};
+
+    #[test]
+    fn a_foreign_holder_warns_once_and_a_free_or_flakeradar_lock_ends_the_watch() {
+        let mut watch = LockWatch::default();
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Warn("dba".to_owned())
+        );
+        assert!(watch.warned);
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Nothing
+        );
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::NotForeign),
+            WatchAction::Ended
+        );
+        assert_eq!(watch, LockWatch::default());
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::NotForeign),
+            WatchAction::Nothing
+        );
+    }
+
+    #[test]
+    fn a_failed_lookup_resets_only_before_the_warning() {
+        let mut watch = LockWatch {
+            held_since: Some(0.0),
+            warned: false,
+        };
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Failed),
+            WatchAction::Nothing
+        );
+        assert_eq!(watch, LockWatch::default());
+
+        watch.held_since = Some(61.0);
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Warn("dba".to_owned())
+        );
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Failed),
+            WatchAction::Nothing
+        );
+        assert!(watch.warned, "a failed lookup keeps the warning");
+        assert_eq!(watch.held_since, Some(61.0));
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::Foreign("dba".to_owned())),
+            WatchAction::Nothing
+        );
+        assert_eq!(
+            apply_lock_probe(&mut watch, LockProbe::NotForeign),
+            WatchAction::Ended
+        );
+    }
+
+    #[test]
+    fn a_holder_answer_is_classified_for_every_shape() {
+        assert_eq!(classify_holder(Ok(None)), LockProbe::NotForeign);
+        assert_eq!(
+            classify_holder(Ok(Some("flakeradar".to_owned()))),
+            LockProbe::NotForeign
+        );
+        assert_eq!(
+            classify_holder(Ok(Some("dba-console".to_owned()))),
+            LockProbe::Foreign("dba-console".to_owned())
+        );
+        assert_eq!(
+            classify_holder(Err(DbError::Database(sea_orm::DbErr::Custom(
+                "the lookup failed".to_owned()
+            )))),
+            LockProbe::Failed
+        );
     }
 }

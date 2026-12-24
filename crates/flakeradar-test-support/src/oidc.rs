@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -166,6 +167,7 @@ struct Runtime {
     token_requests: usize,
     userinfo_requests: usize,
     other_requests: usize,
+    traceparent_seen: bool,
 }
 
 type Shared = Arc<Mutex<Runtime>>;
@@ -524,6 +526,13 @@ async fn userinfo(State(state): State<Shared>) -> Response {
     Json(document).into_response()
 }
 
+async fn note_traceparent(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    if request.headers().contains_key("traceparent") {
+        lock(&state).traceparent_seen = true;
+    }
+    next.run(request).await
+}
+
 async fn fallback(State(state): State<Shared>) -> Response {
     lock(&state).other_requests += 1;
     (StatusCode::NOT_FOUND, "not found").into_response()
@@ -604,6 +613,7 @@ impl MockProvider {
             token_requests: 0,
             userinfo_requests: 0,
             other_requests: 0,
+            traceparent_seen: false,
         }));
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -612,6 +622,10 @@ impl MockProvider {
             .route("/token", post(token))
             .route("/userinfo", get(userinfo))
             .fallback(fallback)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&runtime),
+                note_traceparent,
+            ))
             .with_state(Arc::clone(&runtime));
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -694,6 +708,12 @@ impl MockProvider {
     #[must_use]
     pub fn other_requests(&self) -> usize {
         lock(&self.runtime).other_requests
+    }
+
+    /// Whether any provider request carried a `traceparent` header.
+    #[must_use]
+    pub fn saw_traceparent(&self) -> bool {
+        lock(&self.runtime).traceparent_seen
     }
 }
 

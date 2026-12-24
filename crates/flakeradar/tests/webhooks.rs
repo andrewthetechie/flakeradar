@@ -83,6 +83,9 @@ fn outcome(changes: Vec<TierChange>) -> ProcessOutcome {
         touched_job_ids: Vec::new(),
         tier_changes: changes,
         retry_count: 0,
+        trace: None,
+        repo: None,
+        project: None,
     }
 }
 

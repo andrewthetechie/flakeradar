@@ -3,7 +3,7 @@
 // Rust guideline compliant 2026-07-21
 
 use flakeradar::trackers as github;
-use flakeradar_core::tracker::ForgeKind;
+use flakeradar_core::tracker::{ForgeKind, ForgeSource};
 use flakeradar_core::{
     model::EntityKind, model::ExecutionStatus, parsing::fingerprint, types::CiRunId,
     types::Fingerprint, types::Score,
@@ -18,11 +18,12 @@ use sea_orm::ConnectionTrait as _;
 use sea_orm::EntityTrait as _;
 use sea_orm::{DbBackend, Statement, Value};
 use serde_json::{Value as Json, json};
-use wiremock::{MockServer, ResponseTemplate};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
-    RECORDED_BODY, api, explain_job_execution, file_for, flaky_job_in, flaky_test_in, gh_settings,
-    link_of, mount_create, unstopped,
+    RECORDED_BODY, TOKEN, api, explain_job_execution, file_for, flaky_job_in, flaky_test_in,
+    gh_settings, link_of, mount_create, unstopped,
 };
 
 const BODY_MAX: usize = 65_536;
@@ -31,6 +32,7 @@ fn github_forge() -> RepoSourceForge {
     RepoSourceForge {
         kind: ForgeKind::GitHub,
         base: "https://github.com".to_owned(),
+        source: ForgeSource::Manual,
     }
 }
 
@@ -240,6 +242,7 @@ fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
     let gitlab_forge = RepoSourceForge {
         kind: ForgeKind::GitLab,
         base: "https://gitlab.example".to_owned(),
+        source: ForgeSource::Tracker,
     };
     let gitlab = body_for("group/sub/app", Some(&gitlab_forge));
     assert!(
@@ -251,6 +254,7 @@ fn the_permalink_follows_the_source_forge_and_is_omitted_without_one() {
     let forgejo_forge = RepoSourceForge {
         kind: ForgeKind::Forgejo,
         base: "https://codeberg.org".to_owned(),
+        source: ForgeSource::Upload,
     };
     let forgejo = body_for("acme/app", Some(&forgejo_forge));
     assert!(
@@ -301,6 +305,7 @@ fn a_permalink_with_a_port_keeps_the_host_and_port_together() {
                 Some(&RepoSourceForge {
                     kind: ForgeKind::GitHub,
                     base: "http://github.example.com:8443".to_owned(),
+                    source: ForgeSource::Manual,
                 }),
             ),
             "acme/app",
@@ -313,6 +318,7 @@ fn a_permalink_with_a_port_keeps_the_host_and_port_together() {
                 Some(&RepoSourceForge {
                     kind: ForgeKind::GitLab,
                     base: "http://gitlab.example.com:8929".to_owned(),
+                    source: ForgeSource::Manual,
                 }),
             ),
             "group/sub/app",
@@ -325,6 +331,7 @@ fn a_permalink_with_a_port_keeps_the_host_and_port_together() {
                 Some(&RepoSourceForge {
                     kind: ForgeKind::Forgejo,
                     base: "http://forgejo.example.com:3000".to_owned(),
+                    source: ForgeSource::Manual,
                 }),
             ),
             "acme/app",
@@ -652,6 +659,88 @@ async fn a_filed_body_uses_the_tracker_forge_when_the_repo_has_no_manual_forge()
         server.uri()
     );
     assert!(text.contains(&expected), "{text}");
+}
+
+#[tokio::test]
+async fn a_filed_body_uses_the_upload_forge_when_the_repo_tracker_is_a_plugin() {
+    let db = TestDb::new().await.expect("a test database");
+    let row_id = flaky_test_in(&db, "acme/app", "backend", "t_upload").await;
+    db.connection()
+        .execute_unprepared(
+            "UPDATE repos SET forge_kind = NULL, forge_address = NULL, \
+             upload_forge_kind = 'gitlab', upload_forge_address = 'https://gitlab.example' \
+             WHERE name = 'acme/app'",
+        )
+        .await
+        .expect("the upload Forge writes");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/describe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "Triage",
+            "contract_version": "1.4",
+            "max_state_batch": 4,
+            "max_body_chars": 65_536,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "100",
+            "key": "QA-100",
+            "url": "https://jira.example/browse/QA-100",
+            "state": "open",
+            "close_reason": "none",
+        })))
+        .mount(&server)
+        .await;
+    let plugin = flakeradar_test_support::make_tracker()
+        .name("Triage")
+        .kind("plugin")
+        .address(&server.uri())
+        .default_destination("QA")
+        .is_default(false)
+        .credential(TOKEN)
+        .create(&db)
+        .await;
+    flakeradar_db::trackers::assign_repo(
+        db.connection(),
+        "acme/app",
+        &flakeradar_db::trackers::RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(plugin.id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the plugin assignment stores");
+
+    file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[row_id],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    let requests = server.received_requests().await.expect("a record");
+    let created = requests
+        .iter()
+        .find(|request| request.url.path() == "/v1/issues")
+        .expect("one create request");
+    let body: Json = serde_json::from_slice(&created.body).expect("the body is JSON");
+    let text = body["body"].as_str().expect("a body");
+    assert!(
+        text.contains(
+            "- **Permalink (last failing commit):** \
+             <https://gitlab.example/acme/app/-/blob/abcdef1234567890/tests/test_cart.py#L12>"
+        ),
+        "{text}"
+    );
 }
 
 #[tokio::test]

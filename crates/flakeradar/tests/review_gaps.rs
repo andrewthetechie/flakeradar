@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
 use flakeradar::settings::PublicUrl;
 use flakeradar_core::auth::AccessLevel;
-use flakeradar_test_support::{TestDb, app, send, sign_in};
+use flakeradar_test_support::{TestDb, app, send, sign_in, unavailable_pool};
 
 #[tokio::test]
 async fn an_unreadable_credential_is_refused_and_never_falls_back_to_the_cookie() {
@@ -39,7 +39,7 @@ fn a_public_url_is_shown_as_the_operator_wrote_it() {
 
 #[tokio::test]
 async fn a_failed_or_odd_audit_call_leaves_the_request_and_the_log_alone() {
-    let down = sea_orm::DatabaseConnection::default();
+    let down = unavailable_pool().await;
     let caller = flakeradar_core::auth::Caller::cli();
     let now =
         chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("an instant");

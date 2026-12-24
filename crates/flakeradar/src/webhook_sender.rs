@@ -25,8 +25,10 @@ use std::time::Duration;
 
 use flakeradar_core::notify::WebhookFormat;
 use serde_json::Value;
+use tracing::Instrument as _;
 
 use crate::settings::Settings;
+use crate::telemetry::spans::{self, Peer};
 
 /// How long one `POST` through the sender may take.
 ///
@@ -136,18 +138,35 @@ impl WebhookSender {
     #[must_use]
     pub async fn post(&self, url: &str, body: &Value) -> Delivery {
         let label = endpoint(url);
-        match self.client.post(url).json(body).send().await {
-            Ok(response) if response.status().is_success() => Delivery::Sent { endpoint: label },
-            Ok(response) => Delivery::Refused {
-                endpoint: label,
-                status: response.status().as_u16(),
-                headers: response.headers().clone(),
-            },
-            Err(error) => Delivery::Unreachable {
-                endpoint: label,
-                error: error.without_url().to_string(),
-            },
+        let parsed = url::Url::parse(url).ok();
+        let span = spans::outbound(&reqwest::Method::POST, Peer::Webhook, parsed.as_ref(), None);
+        let guard = spans::OutboundGuard::new(&span);
+        async {
+            match self.client.post(url).json(body).send().await {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    guard.finish(Some(status));
+                    if response.status().is_success() {
+                        Delivery::Sent { endpoint: label }
+                    } else {
+                        Delivery::Refused {
+                            endpoint: label,
+                            status,
+                            headers: response.headers().clone(),
+                        }
+                    }
+                }
+                Err(error) => {
+                    guard.finish(None);
+                    Delivery::Unreachable {
+                        endpoint: label,
+                        error: error.without_url().to_string(),
+                    }
+                }
+            }
         }
+        .instrument(span)
+        .await
     }
 }
 

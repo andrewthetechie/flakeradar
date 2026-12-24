@@ -19,12 +19,12 @@ use opentelemetry_otlp::{
     WithExportConfig, WithHttpConfig,
 };
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::{self, BatchLogProcessor, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{Instrument, PeriodicReader, SdkMeterProvider, Stream};
 use opentelemetry_sdk::trace::{
     self, BatchSpanProcessor, IdGenerator as _, RandomIdGenerator, Sampler, SamplingResult,
-    SdkTracerProvider, ShouldSample, SpanData,
+    SdkTracerProvider, ShouldSample, SpanData, SpanProcessor,
 };
 use tracing::{Dispatch, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
@@ -421,6 +421,72 @@ impl trace::SpanExporter for Listed {
     }
 }
 
+/// The two span queues: SeaORM statements in their own, so they cannot push out
+/// a request, Report or background span when a collector is slow.
+#[derive(Debug)]
+struct SplitSpans {
+    main: BatchSpanProcessor,
+    statements: BatchSpanProcessor,
+}
+
+/// Joins the two results of a processor call into one answer.
+fn combine(first: OTelSdkResult, second: OTelSdkResult) -> OTelSdkResult {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (first, second) => Err(OTelSdkError::InternalFailure(format!(
+            "a span processor failed: {first:?}, {second:?}"
+        ))),
+    }
+}
+
+/// Turns a joined worker result into its answer without panicking.
+fn joined(result: Result<OTelSdkResult, Box<dyn std::any::Any + Send>>) -> OTelSdkResult {
+    match result {
+        Ok(answer) => answer,
+        Err(_) => Err(OTelSdkError::InternalFailure(
+            "a span processor panicked".to_owned(),
+        )),
+    }
+}
+
+impl SpanProcessor for SplitSpans {
+    fn on_start(&self, span: &mut trace::Span, cx: &Context) {
+        self.main.on_start(span, cx);
+        self.statements.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        if span.name.starts_with("sea_orm.") {
+            self.statements.on_end(span);
+        } else {
+            self.main.on_end(span);
+        }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.main.force_flush());
+            let second = scope.spawn(|| self.statements.force_flush());
+            (joined(first.join()), joined(second.join()))
+        });
+        combine(first, second)
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.main.shutdown_with_timeout(timeout));
+            let second = scope.spawn(|| self.statements.shutdown_with_timeout(timeout));
+            (joined(first.join()), joined(second.join()))
+        });
+        combine(first, second)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.main.set_resource(resource);
+        self.statements.set_resource(resource);
+    }
+}
+
 /// The operator's sampler, which decides without a client's sampled flag.
 ///
 /// A remote parent keeps its trace id and counts as no parent for the decision.
@@ -457,20 +523,33 @@ impl ShouldSample for OwnDecision {
     }
 }
 
-fn tracer_provider(
+/// One batch processor of `export`, with its own exporter and queue.
+fn span_processor(
     export: &ExportSettings,
     signal: &SignalSettings,
-    resource: Resource,
-) -> anyhow::Result<SdkTracerProvider> {
+) -> anyhow::Result<BatchSpanProcessor> {
     let limits = export.span_batch;
     let batch = trace::BatchConfigBuilder::default()
         .with_max_queue_size(limits.max_queue)
         .with_max_export_batch_size(limits.max_batch)
         .with_scheduled_delay(limits.delay)
         .build();
-    let processor = BatchSpanProcessor::builder(Listed(span_exporter(export, signal)?))
-        .with_batch_config(batch)
-        .build();
+    Ok(
+        BatchSpanProcessor::builder(Listed(span_exporter(export, signal)?))
+            .with_batch_config(batch)
+            .build(),
+    )
+}
+
+fn tracer_provider(
+    export: &ExportSettings,
+    signal: &SignalSettings,
+    resource: Resource,
+) -> anyhow::Result<SdkTracerProvider> {
+    let processor = SplitSpans {
+        main: span_processor(export, signal)?,
+        statements: span_processor(export, signal)?,
+    };
     Ok(SdkTracerProvider::builder()
         .with_resource(resource)
         .with_sampler(OwnDecision::from(export.sampler))

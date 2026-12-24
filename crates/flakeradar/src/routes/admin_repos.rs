@@ -166,10 +166,15 @@ fn assignment_out(
         Some(forge) => (Some(forge.kind), Some(forge.address)),
         None => (None, None),
     };
-    let (effective_forge_kind, effective_forge_address) = match effective_forge {
-        Some(forge) => (Some(forge.kind), Some(forge.base)),
+    let (upload_forge_kind, upload_forge_address) = match assignment.upload_forge {
+        Some(forge) => (Some(forge.kind), Some(forge.address)),
         None => (None, None),
     };
+    let (effective_forge_kind, effective_forge_address, effective_forge_source) =
+        match effective_forge {
+            Some(forge) => (Some(forge.kind), Some(forge.base), Some(forge.source)),
+            None => (None, None, None),
+        };
     RepoAssignmentOut {
         repo: assignment.repo,
         use_default_tracker: assignment.uses_default,
@@ -182,6 +187,9 @@ fn assignment_out(
         effective_destination,
         forge_kind,
         forge_address,
+        upload_forge_kind,
+        upload_forge_address,
+        effective_forge_source,
         effective_forge_kind,
         effective_forge_address,
     }
@@ -287,11 +295,20 @@ pub async fn assign_repo(
             "address": forge.address,
         }),
     };
+    let upload_forge_audit = if body.clear_upload_forge {
+        json!({"change": "cleared"})
+    } else {
+        json!({"change": "unchanged"})
+    };
     let tx = state.pool().begin().await?;
     let mut assignment = trackers::assign_repo(&tx, &repo, &choice, now).await?;
     if let Some(forge_change) = forge_choice {
         trackers::set_repo_forge(&tx, &repo, forge_change.as_ref()).await?;
         assignment.forge = forge_change;
+    }
+    if body.clear_upload_forge {
+        trackers::clear_repo_upload_forge(&tx, &repo).await?;
+        assignment.upload_forge = None;
     }
     let mut forges = trackers::source_forges_for_repos(&tx, std::slice::from_ref(&repo)).await?;
     let effective_forge = forges.remove(&repo);
@@ -310,6 +327,7 @@ pub async fn assign_repo(
                 "tracker_id": choice.tracker_id,
                 "destination": choice.destination,
                 "forge": forge_audit,
+                "upload_forge": upload_forge_audit,
             })),
             at: state.clock().now(),
         },

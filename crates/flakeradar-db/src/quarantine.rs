@@ -33,6 +33,7 @@ use crate::sql::{Binds, fingerprint, get, id, optional_timestamp, rows};
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "list quarantine", skip_all, fields(db.operation.name = "list quarantine"))]
 pub async fn quarantine_list(
     db: &impl ConnectionTrait,
     scope: &Scope,

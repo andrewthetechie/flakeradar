@@ -25,10 +25,11 @@ use flakeradar_core::{
     dto::ReportOut, dto::ReportSummaryOut, dto::ValidationIssue, dto::ci_run_attempt_too_large,
     dto::pipeline_body, dto::read_ci_run_attempt, identity::normalize_project,
     identity::normalize_repo, identity::normalize_root, lax, model::ReportStatus,
-    parsing::ParseError, parsing::classify_report, text::strip_wire_whitespace,
+    parsing::ParseError, parsing::classify_report, text::strip_wire_whitespace, tracker::ForgeKind,
 };
 use flakeradar_db::audit;
 use flakeradar_db::list_reports as report_queue;
+use flakeradar_db::trackers::RepoForge;
 use flakeradar_db::{
     DismissAnswer, NewJunitReport, NewPipelineReport, RetryAnswer, accept_junit_report,
     accept_pipeline_report, dismiss_failed_report, report_summary, retry_failed_report,
@@ -43,6 +44,7 @@ use crate::error::{ApiError, ApiResult, RouteError, RouteResult, identity_error}
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate, off_thread, query_loc};
 use crate::multipart::{MalformedHeaders, REPORT_FIELD, file_field};
 use crate::telemetry::spans;
+use crate::trackers::http::validate_address;
 
 /// The largest Report body accepted, in bytes.
 ///
@@ -143,6 +145,70 @@ pub struct IngestQuery {
     /// The Pipeline the Job belongs to.
     #[serde(default)]
     pipeline: Option<String>,
+    /// The Forge kind the upload names: `github`, `gitlab` or `forgejo`.
+    #[serde(default)]
+    forge_kind: Option<String>,
+    /// The Forge web base the upload names.
+    #[serde(default)]
+    forge_address: Option<String>,
+}
+
+/// Reads the optional upload Forge pair, refusing half a pair or a bad value.
+fn upload_forge(
+    kind: Option<&str>,
+    address: Option<&str>,
+) -> Result<Option<(ForgeKind, String)>, Box<ValidationIssue>> {
+    let kind = kind
+        .map(strip_wire_whitespace)
+        .filter(|value| !value.is_empty());
+    let address = address
+        .map(strip_wire_whitespace)
+        .filter(|value| !value.is_empty());
+    match (kind, address) {
+        (None, None) => Ok(None),
+        (Some(kind), Some(address)) => {
+            let Some(kind) = ForgeKind::from_wire(kind) else {
+                return Err(Box::new(ValidationIssue::literal_error(
+                    query_loc("forge_kind"),
+                    JsonValue::from(kind),
+                    "'github', 'gitlab' or 'forgejo'",
+                )));
+            };
+            match validate_address(address) {
+                Ok(address) => Ok(Some((kind, address))),
+                Err(error) => Err(Box::new(ValidationIssue {
+                    r#type: "value_error".to_owned(),
+                    loc: query_loc("forge_address"),
+                    msg: error.to_string(),
+                    input: Some(JsonValue::from(address)),
+                    ctx: None,
+                })),
+            }
+        }
+        _ => Err(Box::new(ValidationIssue {
+            r#type: "value_error".to_owned(),
+            loc: query_loc("forge_kind"),
+            msg: "forge_kind and forge_address must be set together".to_owned(),
+            input: None,
+            ctx: None,
+        })),
+    }
+}
+
+/// The upload Forge pair `Validate` has already accepted.
+///
+/// # Panics
+///
+/// Panics only when `Validate` accepted a pair that [`upload_forge`] refuses,
+/// which is a programming error.
+#[expect(
+    clippy::expect_used,
+    reason = "Validate has already refused a bad upload Forge pair, so the second check cannot fail"
+)]
+fn accepted_upload_forge(query: &IngestQuery) -> Option<RepoForge> {
+    upload_forge(query.forge_kind.as_deref(), query.forge_address.as_deref())
+        .expect("Validate has already refused a bad upload Forge pair")
+        .map(|(kind, address)| RepoForge { kind, address })
 }
 
 /// The `line_base` an upload that names none means: the runner's own default.
@@ -268,6 +334,10 @@ impl Validate for IngestQuery {
                 "pipeline",
                 value,
             );
+        }
+        if let Err(issue) = upload_forge(self.forge_kind.as_deref(), self.forge_address.as_deref())
+        {
+            issues.push(*issue);
         }
         issues.finish().map_err(ApiError::unprocessable)?;
         // An attempt past the column's range is not a body this server can store,
@@ -450,13 +520,15 @@ impl Validate for ListQuery {
         ("default_branch" = Option<String>, Query, description = "The Repo's Default branch"),
         ("ci_job_id" = Option<String>, Query, description = "The CI provider's Job id"),
         ("ci_run_attempt" = Option<i64>, Query, description = "Which attempt of the CI run this is, from 1 to 2147483647"),
-        ("pipeline" = Option<String>, Query, description = "The Pipeline the Job belongs to")
+        ("pipeline" = Option<String>, Query, description = "The Pipeline the Job belongs to"),
+        ("forge_kind" = Option<String>, Query, description = "The Forge kind the upload names: github, gitlab or forgejo"),
+        ("forge_address" = Option<String>, Query, description = "The Forge web base the upload names")
     ),
     responses(
         (status = 202, body = IngestAccepted),
         (status = 400, description = "Empty body, a testcase time that is not a number, or a ci_run_attempt past the column's range"),
         (status = 413, description = "The upload exceeds 20 MB"),
-        (status = 422, description = "An unusable name, or a body that is not JUnit XML")
+        (status = 422, description = "An unusable name, a bad Forge pair, or a body that is not JUnit XML")
     )
 ,
     security(("session" = []), ("api_token" = []), ("bearer" = []))
@@ -488,6 +560,7 @@ pub async fn ingest(
     // The number `validate` already accepted, or nothing at all: a value past the
     // column's range is refused there, so this only picks the reading apart.
     let ci_run_attempt = accepted_ci_run_attempt(query.ci_run_attempt.as_ref());
+    let upload_forge = accepted_upload_forge(&query);
 
     let now = state.clock().now();
     let candidate = NewJunitReport {
@@ -506,6 +579,8 @@ pub async fn ingest(
         ci_run_attempt,
         pipeline: blank_to_none(query.pipeline),
         default_branch: blank_to_none(query.default_branch),
+        trace_context: spans::current_traceparent(),
+        upload_forge,
     };
     let answer = accept_junit_report(
         state.pool(),
@@ -697,6 +772,7 @@ pub(crate) async fn ingest_pipeline(
         ci_run_attempt: stored_ci_run_attempt(payload.ci_run_attempt),
         pipeline: Some(payload.pipeline.clone()),
         default_branch: payload.default_branch.clone(),
+        trace_context: spans::current_traceparent(),
     };
     let answer = accept_pipeline_report(
         state.pool(),

@@ -28,8 +28,8 @@ use flakeradar_core::model::ReportStatus;
 use flakeradar_core::notify::WebhookFormat;
 use flakeradar_db::entities::{projects, reports};
 use flakeradar_db::{
-    DbError, DbSettings, clock::MonotonicClock, processing::ProcessOutcome,
-    processing::ProcessingSettings,
+    DATABASE_APPLICATION_NAME, DbError, DbSettings, WORKER_LOCK_KEY, clock::MonotonicClock,
+    processing::ProcessOutcome, processing::ProcessingSettings,
 };
 use flakeradar_test_support::{
     CapturedLog, CountingLock, CountingPruner, FailingLock, FailingOnceProcessor,
@@ -38,8 +38,11 @@ use flakeradar_test_support::{
     make_junit, make_project, make_report, set_connections_allowed, terminate_lock_session,
     wait_until,
 };
-use sea_orm::{DatabaseConnection, EntityTrait, QueryOrder as _};
+use sea_orm::{
+    ConnectionTrait as _, DatabaseConnection, DbBackend, EntityTrait, QueryOrder as _, Statement,
+};
 use serde_json::Value as Json;
+use tokio::sync::{Notify, Semaphore};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -902,6 +905,458 @@ async fn a_tier_change_reaches_the_webhook_task() {
     );
 }
 
+/// Holds the processor lock on a dedicated session named `application_name`.
+async fn hold_processor_lock(db: &TestDb, application_name: &str) -> DatabaseConnection {
+    let session = flakeradar_db::connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder's session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [application_name.into()],
+        ))
+        .await
+        .expect("the session takes an application name")
+        .expect("set_config answers a row");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock($1)",
+            [WORKER_LOCK_KEY.into()],
+        ))
+        .await
+        .expect("the holder takes the processor lock");
+    session
+}
+
+/// Holds the processor key as a two-integer advisory lock, a different lock.
+async fn hold_two_integer_processor_lock(
+    db: &TestDb,
+    application_name: &str,
+) -> DatabaseConnection {
+    let session = flakeradar_db::connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder's session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [application_name.into()],
+        ))
+        .await
+        .expect("the session takes an application name")
+        .expect("set_config answers a row");
+    let key: i32 = WORKER_LOCK_KEY
+        .try_into()
+        .expect("the processor key fits an i32");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock(0, $1)",
+            [key.into()],
+        ))
+        .await
+        .expect("the holder takes the two-integer lock");
+    session
+}
+
+/// Releases the processor lock and closes the session that held it.
+async fn release_processor_lock(session: DatabaseConnection) {
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_unlock($1)",
+            [WORKER_LOCK_KEY.into()],
+        ))
+        .await
+        .expect("the holder releases the processor lock");
+    session.close().await.expect("the holder's session closes");
+}
+
+/// A waiter that parks each standby sleep until the test lets it go once more.
+#[derive(Debug)]
+struct StepWaiter {
+    arrived: Notify,
+    permits: Semaphore,
+}
+
+impl StepWaiter {
+    /// A waiter with no permit, so the first sleep parks.
+    fn new() -> Self {
+        Self {
+            arrived: Notify::new(),
+            permits: Semaphore::new(0),
+        }
+    }
+
+    /// Lets one parked wait return.
+    fn allow_one(&self) {
+        self.permits.add_permits(1);
+    }
+
+    /// Resolves once the worker reaches a wait.
+    async fn next_wait(&self) {
+        self.arrived.notified().await;
+    }
+}
+
+impl Waiter for StepWaiter {
+    fn wait(&self, _delay: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.arrived.notify_one();
+            let permit = self
+                .permits
+                .acquire()
+                .await
+                .expect("the waiter's semaphore is never closed");
+            permit.forget();
+        })
+    }
+}
+
+/// Whether a session is queued for the processor lock in this database.
+async fn processor_lock_is_requested(db: &TestDb) -> bool {
+    db.connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM pg_locks \
+             WHERE locktype = 'advisory' AND classid = 0 AND objid::bigint = $1 \
+               AND objsubid = 1 AND NOT granted \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) AS waiting",
+            [WORKER_LOCK_KEY.into()],
+        ))
+        .await
+        .expect("the lock request query runs")
+        .expect("the lock request query returns a row")
+        .try_get("", "waiting")
+        .expect("the answer is a boolean")
+}
+
+/// A worker that cannot lead because `holder` took the lock, with a manual clock.
+fn standby_under(
+    db: &TestDb,
+    counted: &Arc<CountingLock>,
+    monotonic: &Arc<ManualMonotonic>,
+) -> Arc<ReportWorker> {
+    let processor = Arc::new(ScriptedProcessor::empty());
+    Arc::new(
+        worker(db, shared_lock(counted), fast())
+            .with_processor(shared_processor(&processor))
+            .with_monotonic(shared_monotonic(monotonic)),
+    )
+}
+
+#[tokio::test]
+async fn the_processor_lock_holder_query_reads_the_application_name() {
+    let db = TestDb::new().await.expect("a test database");
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        None,
+        "a free lock has no holder"
+    );
+    let holder = hold_processor_lock(&db, "reporting-tool").await;
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        Some("reporting-tool".to_owned())
+    );
+    release_processor_lock(holder).await;
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_two_integer_lock_on_the_processor_key_is_not_the_processor_lock() {
+    let db = TestDb::new().await.expect("a test database");
+    let two = hold_two_integer_processor_lock(&db, "two-int-holder").await;
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        None,
+        "a two-integer lock on the same key is not the processor lock"
+    );
+    assert!(
+        !flakeradar_db::queue_facts(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the queue read runs")
+            .leader,
+        "the readiness query ignores the two-integer lock too"
+    );
+    let real = hold_processor_lock(&db, "reporting-tool").await;
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        Some("reporting-tool".to_owned()),
+        "the one-key holder is the processor lock"
+    );
+    release_processor_lock(real).await;
+    two.close()
+        .await
+        .expect("the two-integer lock session closes");
+}
+
+#[tokio::test]
+async fn a_foreign_lock_holder_warns_once_after_the_threshold_and_when_it_ends() {
+    let db = TestDb::new().await.expect("a test database");
+    let holder = hold_processor_lock(&db, "foreign-holder").await;
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let worker = standby_under(&db, &counted, &monotonic);
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+
+    wait_until("the worker tried the taken lock", || async {
+        counted.try_locks() >= 2
+    })
+    .await;
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .is_empty(),
+        "no warning before the threshold: {}",
+        log.lines()
+    );
+
+    let before = counted.try_locks();
+    monotonic.set(61.0);
+    wait_until("the worker retried the taken lock", || async {
+        counted.try_locks() >= before + 3
+    })
+    .await;
+    assert_eq!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .len(),
+        1,
+        "the foreign holder is warned once: {}",
+        log.lines()
+    );
+
+    // More standby attempts while the clock is past the threshold do not warn
+    // again.
+    let before = counted.try_locks();
+    wait_until("the worker tried a few more times", || async {
+        counted.try_locks() >= before + 3
+    })
+    .await;
+    assert_eq!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .len(),
+        1,
+        "the warning stays once per outage: {}",
+        log.lines()
+    );
+
+    release_processor_lock(holder).await;
+    wait_until("the worker leads after the lock is free", || async {
+        worker.is_leader()
+    })
+    .await;
+    assert_eq!(
+        log.lines_holding("the Report processor lock outage ended")
+            .len(),
+        1,
+        "the end of the outage is logged once: {}",
+        log.lines()
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn a_flakeradar_replica_taking_the_lock_ends_a_foreign_outage_once() {
+    let db = TestDb::new().await.expect("a test database");
+    let foreign = hold_processor_lock(&db, "foreign-holder").await;
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let step = Arc::new(StepWaiter::new());
+    let processor = Arc::new(ScriptedProcessor::empty());
+    let worker = Arc::new(
+        worker(&db, shared_lock(&counted), fast())
+            .with_processor(shared_processor(&processor))
+            .with_monotonic(shared_monotonic(&monotonic))
+            .with_waiter(shared_waiter(&step)),
+    );
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+
+    // The first standby attempt records when it saw the lock taken and parks.
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 1);
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .is_empty(),
+        "no warning before the threshold: {}",
+        log.lines()
+    );
+
+    // Past the threshold, the foreign holder is named once.
+    monotonic.set(61.0);
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 2);
+    let warning = log.lines_holding("not FlakeRadar holds the Report processor lock");
+    assert_eq!(
+        warning.len(),
+        1,
+        "the foreign holder is warned once: {}",
+        log.lines()
+    );
+    assert!(
+        warning[0].contains("foreign-holder"),
+        "the warning names the holder: {}",
+        warning[0]
+    );
+
+    // Another FlakeRadar replica queues behind the foreign holder and takes the
+    // lock the moment the foreign session releases it.
+    let url = db.url().to_owned();
+    let newcomer = tokio::spawn(async move {
+        let session = flakeradar_db::connect_session(&url, DbSettings::default())
+            .await
+            .expect("the replica's session opens");
+        session
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT pg_advisory_lock($1)",
+                [WORKER_LOCK_KEY.into()],
+            ))
+            .await
+            .expect("the replica waits for and takes the processor lock");
+        session
+    });
+    wait_until("the replica queued for the processor lock", || async {
+        processor_lock_is_requested(&db).await
+    })
+    .await;
+    release_processor_lock(foreign).await;
+    let replica = newcomer.await.expect("the replica's task finished");
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        Some(DATABASE_APPLICATION_NAME.to_owned()),
+        "the replica holds the processor lock"
+    );
+
+    // The standby sees a FlakeRadar holder and logs the end of the outage once.
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 3);
+    assert_eq!(
+        log.lines_holding("the Report processor lock outage ended")
+            .len(),
+        1,
+        "the end of the outage is logged once: {}",
+        log.lines()
+    );
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .len()
+            == 1,
+        "the warning is not repeated after the outage: {}",
+        log.lines()
+    );
+    assert!(!worker.is_leader(), "the FlakeRadar replica keeps the lock");
+
+    // Later standby attempts under the replica neither warn nor end the outage
+    // again.
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(counted.try_locks(), 4);
+    assert_eq!(
+        log.lines_holding("the Report processor lock outage ended")
+            .len(),
+        1,
+        "the end stays once per outage: {}",
+        log.lines()
+    );
+    worker.stop().await;
+    release_processor_lock(replica).await;
+}
+
+#[tokio::test]
+async fn another_flakeradar_holding_the_lock_never_warns() {
+    let db = TestDb::new().await.expect("a test database");
+    let holder = hold_processor_lock(&db, "flakeradar").await;
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let worker = standby_under(&db, &counted, &monotonic);
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+
+    wait_until("the worker tried the taken lock", || async {
+        counted.try_locks() >= 2
+    })
+    .await;
+    let before = counted.try_locks();
+    monotonic.set(61.0);
+    wait_until(
+        "the worker retried the taken lock past the threshold",
+        || async { counted.try_locks() >= before + 3 },
+    )
+    .await;
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .is_empty(),
+        "another FlakeRadar replica is a working leader: {}",
+        log.lines()
+    );
+    assert!(!worker.is_leader(), "only one replica leads");
+    worker.stop().await;
+    release_processor_lock(holder).await;
+}
+
+#[tokio::test]
+async fn a_failed_lock_holder_lookup_neither_warns_nor_stops_standby() {
+    let db = TestDb::new().await.expect("a test database");
+    let holder = hold_processor_lock(&db, "foreign-holder").await;
+    // A worker pool of its own, closed so the holder lookup fails while the
+    // dedicated lock session still sees the lock taken.
+    let pool = flakeradar_db::connect(db.url(), DbSettings::default())
+        .await
+        .expect("the worker's own pool opens");
+    pool.clone()
+        .close()
+        .await
+        .expect("the worker's pool closes");
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let worker = Arc::new(
+        ReportWorker::new(pool, shared_lock(&counted), processing(), fast())
+            .with_processor(shared_processor(&Arc::new(ScriptedProcessor::empty())))
+            .with_monotonic(shared_monotonic(&monotonic)),
+    );
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+    wait_until("the worker tried the taken lock", || async {
+        counted.try_locks() >= 2
+    })
+    .await;
+    let before = counted.try_locks();
+    monotonic.set(61.0);
+    wait_until("the worker retried the taken lock", || async {
+        counted.try_locks() >= before + 3
+    })
+    .await;
+    assert!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .is_empty(),
+        "an unreadable lock holder is not named foreign: {}",
+        log.lines()
+    );
+    assert!(!worker.is_leader(), "the worker stays on standby");
+    worker.stop().await;
+    release_processor_lock(holder).await;
+}
+
 /// A processor that answers one claimed Report after another, an endless backlog.
 #[derive(Debug)]
 struct AlwaysSomeProcessor {
@@ -943,6 +1398,9 @@ impl ReportProcessor for AlwaysSomeProcessor {
                 touched_job_ids: Vec::new(),
                 tier_changes: Vec::new(),
                 retry_count: 0,
+                trace: None,
+                repo: None,
+                project: None,
             }))
         })
     }

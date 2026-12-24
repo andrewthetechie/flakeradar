@@ -11,8 +11,10 @@
     reason = "a test fails loudly when report intake misbehaves"
 )]
 
+use flakeradar_core::tracker::ForgeKind;
 use flakeradar_core::{dto::PipelineReportIn, dto::pipeline_body, model::ReportStatus};
 use flakeradar_db::entities::{projects, reports, repos};
+use flakeradar_db::trackers::RepoForge;
 use flakeradar_db::{
     DbError, DismissAnswer, NewJunitReport, NewPipelineReport, RetryAnswer, accept_junit_report,
     accept_pipeline_report, complete_report, dismiss_failed_report, fail_report,
@@ -23,7 +25,7 @@ use flakeradar_test_support::{TestDb, make_junit, make_report};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DbBackend, EntityTrait, IntoActiveModel,
-    PaginatorTrait as _, Statement, Value,
+    PaginatorTrait as _, Statement, TransactionTrait as _, Value,
 };
 
 /// A fixed instant, so a stored `created_at` never depends on the clock.
@@ -51,6 +53,8 @@ fn identity() -> NewJunitReport {
         ci_run_attempt: Some(2),
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        trace_context: None,
+        upload_forge: None,
     }
 }
 
@@ -174,6 +178,7 @@ fn the_pipeline_row_has_no_project_and_no_digest() {
         ci_run_attempt: 1,
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        trace_context: None,
     }
     .into_active_model(at());
     assert_eq!(row.kind, sea_orm::Set("pipeline".to_owned()));
@@ -452,6 +457,7 @@ async fn a_pipeline_row_is_never_a_duplicate() {
         ci_run_attempt: 2,
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        trace_context: None,
     }
     .into_active_model(at());
     reports::Entity::insert(pipeline)
@@ -682,6 +688,56 @@ async fn a_duplicate_accept_commits_nothing() {
 }
 
 #[tokio::test]
+async fn an_upload_with_the_same_forge_does_not_lock_the_repo_row() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let forge = RepoForge {
+        kind: ForgeKind::GitLab,
+        address: "https://gitlab.example".to_owned(),
+    };
+    let mut first = with_project(&project, identity());
+    first.upload_forge = Some(forge.clone());
+    accept_junit_report(
+        db.connection(),
+        &flakeradar_core::auth::Scope::all(),
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        "acme/app",
+        "default",
+        first,
+        at(),
+    )
+    .await
+    .expect("the first upload is accepted");
+    let blocker = db.connection().begin().await.expect("a transaction");
+    blocker
+        .execute_unprepared("SELECT id FROM repos WHERE name = 'acme/app' FOR NO KEY UPDATE")
+        .await
+        .expect("the Repo row is held for a non-key update");
+    let mut second = with_project(&project, identity());
+    second.commit_sha = "sha2".to_owned();
+    second.upload_forge = Some(forge);
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        accept_junit_report(
+            db.connection(),
+            &flakeradar_core::auth::Scope::all(),
+            &flakeradar_core::auth::Caller::cli(),
+            None,
+            "acme/app",
+            "default",
+            second,
+            at(),
+        ),
+    )
+    .await
+    .expect("the same Forge does not wait for the Repo row lock")
+    .expect("the second upload is accepted");
+    assert!(!accepted.duplicate);
+    blocker.rollback().await.expect("the Repo row unlocks");
+}
+
+#[tokio::test]
 async fn a_failed_accept_leaves_no_repo_or_project() {
     // Here the insert is what fails, after the get-or-create: a CHECK the row
     // cannot satisfy refuses it, so the transaction is dropped uncommitted and
@@ -727,6 +783,7 @@ async fn a_pipeline_accept_commits_its_repo_and_report() {
             ci_run_attempt: 1,
             pipeline: Some(".github/workflows/ci.yml".to_owned()),
             default_branch: Some("main".to_owned()),
+            trace_context: None,
         },
         at(),
     )

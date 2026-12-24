@@ -154,6 +154,9 @@ fn outcome() -> ProcessOutcome {
         touched_job_ids: Vec::new(),
         tier_changes: vec![test_change()],
         retry_count: 0,
+        trace: None,
+        repo: None,
+        project: None,
     }
 }
 

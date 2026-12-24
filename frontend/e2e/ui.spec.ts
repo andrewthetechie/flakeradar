@@ -298,6 +298,9 @@ function assignmentFixture(repo: string, overrides: Record<string, unknown> = {}
     effective_destination: repo,
     forge_kind: null,
     forge_address: null,
+    upload_forge_kind: null,
+    upload_forge_address: null,
+    effective_forge_source: null,
     effective_forge_kind: null,
     effective_forge_address: null,
     ...overrides,
@@ -770,6 +773,13 @@ test.describe("ui: Tracker pages", () => {
         effective_tracker_kind: null,
         effective_destination: null,
       }),
+      assignmentFixture("acme/upload", {
+        upload_forge_kind: "gitlab",
+        upload_forge_address: "https://gitlab.example",
+        effective_forge_source: "upload",
+        effective_forge_kind: "gitlab",
+        effective_forge_address: "https://gitlab.example",
+      }),
     ];
     let lastPut: unknown = null;
     const mocks = mockApi(page, apiFailures, [
@@ -780,6 +790,7 @@ test.describe("ui: Tracker pages", () => {
           { name: "acme/app", projects: [{ name: "web", root: "web" }] },
           { name: "acme/plugin", projects: [{ name: "default", root: "." }] },
           { name: "demo/shop", projects: [{ name: "default", root: "." }] },
+          { name: "acme/upload", projects: [{ name: "default", root: "." }] },
         ],
       },
       {
@@ -801,6 +812,7 @@ test.describe("ui: Tracker pages", () => {
             destination: string | null;
             forge_kind: "github" | "gitlab" | "forgejo" | null;
             forge_address: string | null;
+            clear_upload_forge: boolean;
           };
           lastPut = body;
           const repo = new URL(req.url()).searchParams.get("repo")!;
@@ -826,10 +838,23 @@ test.describe("ui: Tracker pages", () => {
                 (tracker.kind === "plugin" ? null : repo));
           assignment.forge_kind = body.forge_kind;
           assignment.forge_address = body.forge_address;
-          assignment.effective_forge_kind =
-            body.forge_kind ?? (tracker && tracker.kind !== "plugin" ? tracker.kind : null);
+          if (body.clear_upload_forge) {
+            assignment.upload_forge_kind = null;
+            assignment.upload_forge_address = null;
+          }
+          const trackerForge = tracker && tracker.kind !== "plugin";
+          assignment.effective_forge_kind = body.forge_kind ?? (trackerForge ? tracker.kind : null);
           assignment.effective_forge_address =
-            body.forge_address ?? (tracker && tracker.kind !== "plugin" ? tracker.address : null);
+            body.forge_address ??
+            (trackerForge ? tracker.address : assignment.upload_forge_address);
+          assignment.effective_forge_source =
+            body.forge_kind != null
+              ? "manual"
+              : trackerForge
+                ? "tracker"
+                : assignment.upload_forge_address != null
+                  ? "upload"
+                  : null;
         },
         bodyFn: (url) =>
           assignments.find((a) => a.repo === url.searchParams.get("repo")) ?? assignments[0],
@@ -862,6 +887,7 @@ test.describe("ui: Tracker pages", () => {
       destination: "QA",
       forge_kind: null,
       forge_address: null,
+      clear_upload_forge: false,
     });
     await expect(appRow).toContainText("Jira plugin (plugin)");
     await expect(appRow).toContainText("QA");
@@ -880,6 +906,7 @@ test.describe("ui: Tracker pages", () => {
       destination: "QA",
       forge_kind: "gitlab",
       forge_address: "https://gitlab.example",
+      clear_upload_forge: false,
     });
     await expect(appRow).toContainText("Open on GitLab at https://gitlab.example");
     await appRow.getByRole("button", { name: "Edit assignment for acme/app" }).click();
@@ -894,7 +921,30 @@ test.describe("ui: Tracker pages", () => {
       destination: "QA",
       forge_kind: null,
       forge_address: null,
+      clear_upload_forge: false,
     });
+
+    // The upload Forge can be cleared, and the next upload sets it again.
+    const uploadRow = page.getByRole("listitem").filter({ hasText: "acme/upload" }).first();
+    await expect(uploadRow).toContainText("GitLab at https://gitlab.example");
+    await uploadRow.getByRole("button", { name: "Edit assignment for acme/upload" }).click();
+    const uploadDialog = page.getByRole("dialog", { name: "Edit assignment for acme/upload" });
+    await expect(
+      uploadDialog.getByText("The next JUnit upload that names a Forge sets it again."),
+    ).toBeVisible();
+    await uploadDialog.getByRole("button", { name: "Clear upload Forge" }).click();
+    await uploadDialog.getByRole("button", { name: "Save assignment" }).click();
+    await expect(uploadDialog).toHaveCount(0);
+    expect(lastPut).toEqual({
+      use_default_tracker: true,
+      tracker_id: null,
+      destination: null,
+      forge_kind: null,
+      forge_address: null,
+      clear_upload_forge: true,
+    });
+    await expect(uploadRow).toContainText("Upload Forge");
+    await expect(uploadRow).not.toContainText("GitLab at https://gitlab.example");
 
     // Phone width: the Repo list and the assignment dialog fit.
     await page.setViewportSize({ width: 360, height: 780 });

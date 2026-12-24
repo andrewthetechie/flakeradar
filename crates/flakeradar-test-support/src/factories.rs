@@ -80,6 +80,7 @@ pub struct ProjectBuilder {
     project: String,
     root: String,
     forge: Option<(String, String)>,
+    upload_forge: Option<(String, String)>,
 }
 
 /// Builds a Project named `default` in the Repo `acme/app`.
@@ -90,6 +91,7 @@ pub fn make_project() -> ProjectBuilder {
         project: "default".to_owned(),
         root: String::new(),
         forge: None,
+        upload_forge: None,
     }
 }
 
@@ -122,6 +124,13 @@ impl ProjectBuilder {
         self
     }
 
+    /// Sets the Repo's upload Forge kind and web address.
+    #[must_use]
+    pub fn upload_forge(mut self, kind: &str, address: &str) -> Self {
+        self.upload_forge = Some((kind.to_owned(), address.to_owned()));
+        self
+    }
+
     /// Inserts the Project into `db`, or panics naming this builder.
     ///
     /// # Panics
@@ -140,10 +149,16 @@ impl ProjectBuilder {
     /// Returns [`TestError::Database`] when the insert violates a constraint.
     pub async fn build(self, db: &impl ConnectionTrait) -> Result<projects::Model, TestError> {
         let mut repo = get_or_create_repo(db, &self.repo).await?;
-        if let Some((kind, address)) = self.forge {
+        if self.forge.is_some() || self.upload_forge.is_some() {
             let mut update = repo.into_active_model();
-            update.forge_kind = Set(Some(kind));
-            update.forge_address = Set(Some(address));
+            if let Some((kind, address)) = self.forge {
+                update.forge_kind = Set(Some(kind));
+                update.forge_address = Set(Some(address));
+            }
+            if let Some((kind, address)) = self.upload_forge {
+                update.upload_forge_kind = Set(Some(kind));
+                update.upload_forge_address = Set(Some(address));
+            }
             repo = update.update(db).await?;
         }
         insert(
@@ -1636,6 +1651,7 @@ impl ReportBuilder {
                 processed_at: Set(self.processed_at.map(|at| at.fixed_offset())),
                 retry_count: Set(self.retry_count),
                 kind: Set(self.kind),
+                trace_context: Set(None),
             },
         )
         .await

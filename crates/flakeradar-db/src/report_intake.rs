@@ -38,6 +38,7 @@ use crate::error::DbError;
 use crate::identity::{get_or_create_project, get_or_create_repo};
 use crate::reads::apply_access;
 use crate::sql::{Binds, ci_run_id, get, one, required_one, rows};
+use crate::trackers::RepoForge;
 
 /// The JUnit duplicate identity: a CI retry whose response was lost uploads the
 /// same bytes under the same attribution, so it must not queue a second Run.
@@ -87,6 +88,10 @@ pub struct NewJunitReport {
     pub pipeline: Option<String>,
     /// The Repo's Default branch, when the upload named one.
     pub default_branch: Option<String>,
+    /// The upload trace's `traceparent`, when that trace was sampled.
+    pub trace_context: Option<String>,
+    /// The Forge the upload named, when it named one.
+    pub upload_forge: Option<RepoForge>,
 }
 
 impl NewJunitReport {
@@ -118,6 +123,7 @@ impl NewJunitReport {
             ci_run_attempt: Set(self.ci_run_attempt),
             pipeline: Set(self.pipeline),
             default_branch: Set(self.default_branch),
+            trace_context: Set(self.trace_context),
             status: Set(ReportStatus::Pending.as_str().to_owned()),
             created_at: Set(now),
             retry_count: Set(0),
@@ -146,6 +152,8 @@ pub struct NewPipelineReport {
     pub pipeline: Option<String>,
     /// The Repo's Default branch, when the reporter knew it.
     pub default_branch: Option<String>,
+    /// The upload trace's `traceparent`, when that trace was sampled.
+    pub trace_context: Option<String>,
 }
 
 impl NewPipelineReport {
@@ -164,6 +172,7 @@ impl NewPipelineReport {
             ci_run_attempt: Set(Some(self.ci_run_attempt)),
             pipeline: Set(self.pipeline),
             default_branch: Set(self.default_branch),
+            trace_context: Set(self.trace_context),
             status: Set(ReportStatus::Pending.as_str().to_owned()),
             created_at: Set(now),
             retry_count: Set(0),
@@ -188,6 +197,7 @@ pub fn stored_ci_run_attempt(ci_run_attempt: i64) -> i32 {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the lookup fails or a row cannot be read.
+#[tracing::instrument(target = "flakeradar_otel", name = "find junit duplicate", skip_all, fields(db.operation.name = "find junit duplicate"))]
 pub async fn find_junit_duplicate(
     db: &impl ConnectionTrait,
     candidate: &NewJunitReport,
@@ -216,6 +226,36 @@ pub async fn find_junit_duplicate(
     }
 }
 
+/// Writes the upload Forge on the Repo when it differs, and answers whether it changed.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+async fn store_upload_forge(
+    transaction: &impl ConnectionTrait,
+    repo_id: i32,
+    upload_forge: Option<&RepoForge>,
+) -> Result<bool, DbError> {
+    let Some(forge) = upload_forge else {
+        return Ok(false);
+    };
+    let done = transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE repos SET upload_forge_kind = $2, upload_forge_address = $3 \
+             WHERE id = $1 \
+               AND (upload_forge_kind IS DISTINCT FROM $2 \
+                    OR upload_forge_address IS DISTINCT FROM $3)",
+            [
+                Value::from(repo_id),
+                Value::from(forge.kind.as_str()),
+                Value::from(forge.address.clone()),
+            ],
+        ))
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Stores a pending JUnit Report, or answers the one already stored, as one
 /// unit of work.
 ///
@@ -235,6 +275,7 @@ pub async fn find_junit_duplicate(
     clippy::too_many_arguments,
     reason = "the accept names the Access Scope, Caller, IP, repo, project and clock"
 )]
+#[tracing::instrument(target = "flakeradar_otel", name = "accept junit report", skip_all, fields(db.operation.name = "accept junit report"))]
 pub async fn accept_junit_report(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -296,10 +337,19 @@ pub async fn accept_junit_report(
             duplicate: true,
         });
     }
+    let upload_forge = candidate.upload_forge.clone();
     let inserted = reports::Entity::insert(candidate.into_active_model(now))
         .exec_with_returning(&transaction)
         .await?;
     let report_id = i64::from(inserted.id);
+    let upload_forge_changed =
+        store_upload_forge(&transaction, inserted.repo_id, upload_forge.as_ref()).await?;
+    let detail = match (&upload_forge, upload_forge_changed) {
+        (Some(forge), true) => Some(serde_json::json!({
+            "upload_forge": {"kind": forge.kind, "address": forge.address}
+        })),
+        _ => None,
+    };
     audit::record(
         &transaction,
         AuditRecord {
@@ -309,7 +359,7 @@ pub async fn accept_junit_report(
             repo: Some(repo),
             target: Some(&report_id.to_string()),
             outcome: AuditOutcome::Ok,
-            detail: None,
+            detail,
             at: now,
         },
     )
@@ -333,6 +383,7 @@ pub async fn accept_junit_report(
 ///
 /// Returns [`DbError::Database`] when the transaction, a statement or the commit
 /// fails, which leaves neither the Repo nor the Report stored.
+#[tracing::instrument(target = "flakeradar_otel", name = "accept pipeline report", skip_all, fields(db.operation.name = "accept pipeline report"))]
 pub async fn accept_pipeline_report(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -473,6 +524,7 @@ pub fn reset_for_retry(report: &mut reports::Model) {
 /// SeaORM 2 turns a `Model` into an `ActiveModel` of `Unchanged` values, so an
 /// `UPDATE` built from a mutated model sends no column at all and silently
 /// leaves the row alone. `reset_all` promotes the read values back to `Set`.
+#[tracing::instrument(target = "flakeradar_otel", name = "write report", skip_all, fields(db.operation.name = "write report"))]
 pub(crate) async fn write_report(
     report: &reports::Model,
     db: &impl ConnectionTrait,
@@ -565,6 +617,7 @@ async fn stored_report_unscoped(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails or a row cannot be read.
+#[tracing::instrument(target = "flakeradar_otel", name = "read report", skip_all, fields(db.operation.name = "read report"))]
 pub async fn stored_report(
     db: &impl ConnectionTrait,
     access: &AccessScope,
@@ -641,6 +694,7 @@ pub enum DismissAnswer {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the load or the write fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "retry failed report", skip_all, fields(db.operation.name = "retry failed report"))]
 pub async fn retry_failed_report(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -687,6 +741,7 @@ pub async fn retry_failed_report(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the load or the delete fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "dismiss failed report", skip_all, fields(db.operation.name = "dismiss failed report"))]
 pub async fn dismiss_failed_report(
     db: &(impl ConnectionTrait + TransactionTrait),
     access: &AccessScope,
@@ -734,6 +789,7 @@ pub async fn dismiss_failed_report(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "report summary", skip_all, fields(db.operation.name = "report summary"))]
 pub async fn report_summary(
     db: &impl ConnectionTrait,
     access: &AccessScope,
@@ -762,6 +818,7 @@ pub async fn report_summary(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when the statement fails or a row cannot be read.
+#[tracing::instrument(target = "flakeradar_otel", name = "list reports", skip_all, fields(db.operation.name = "list reports"))]
 pub async fn list_reports(
     db: &impl ConnectionTrait,
     access: &AccessScope,

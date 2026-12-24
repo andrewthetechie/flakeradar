@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use crate::dto::optional_timestamp;
-use crate::tracker::{ForgeKind, TrackerKind};
+use crate::tracker::{ForgeKind, ForgeSource, TrackerKind};
 
 fn default_issue_label() -> String {
     "flakeradar".to_owned()
@@ -234,6 +234,12 @@ pub struct RepoAssignmentOut {
     pub forge_kind: Option<ForgeKind>,
     /// The Repo's Forge address, when one is set.
     pub forge_address: Option<String>,
+    /// The Forge kind the newest JUnit upload of the Repo named, when one did.
+    pub upload_forge_kind: Option<ForgeKind>,
+    /// The Forge web address the newest JUnit upload of the Repo named, when one did.
+    pub upload_forge_address: Option<String>,
+    /// Where the effective source Forge came from, when one resolves.
+    pub effective_forge_source: Option<ForgeSource>,
     /// The Forge kind source links use, when one resolves.
     pub effective_forge_kind: Option<ForgeKind>,
     /// The Forge web base source links use, when one resolves.
@@ -253,7 +259,9 @@ pub struct RepoAssignmentListOut {
 ///
 /// Every PUT replaces `use_default_tracker`, `tracker_id` and `destination`;
 /// send the current choice as well. The Forge pair is kept when both fields
-/// are absent and cleared when both are `null`.
+/// are absent and cleared when both are `null`. `clear_upload_forge` clears
+/// the upload Forge pair; the next JUnit upload that names a Forge sets it
+/// again.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepoAssignmentIn {
@@ -272,4 +280,7 @@ pub struct RepoAssignmentIn {
     /// The manual Forge web address; `null` clears it, absent keeps it. Must be set or cleared with `forge_kind`.
     #[serde(default, deserialize_with = "nullable_string")]
     pub forge_address: Option<Option<String>>,
+    /// Clear the upload Forge pair; the next JUnit upload that names a Forge sets it again.
+    #[serde(default)]
+    pub clear_upload_forge: bool,
 }

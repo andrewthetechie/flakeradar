@@ -106,6 +106,52 @@ impl fmt::Display for ForgeKind {
     }
 }
 
+/// Where a Repo's effective source Forge came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+#[schema(rename_all = "lowercase")]
+pub enum ForgeSource {
+    /// The manual Source forge set on the Repo.
+    Manual,
+    /// The Repo's effective Tracker, when its kind is a Forge.
+    Tracker,
+    /// The Forge named by the newest JUnit upload of the Repo.
+    Upload,
+    /// `https://github.com` from a Pipeline that uses the `github` provider.
+    Pipeline,
+}
+
+impl ForgeSource {
+    /// The wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Tracker => "tracker",
+            Self::Upload => "upload",
+            Self::Pipeline => "pipeline",
+        }
+    }
+
+    /// Parses a stored or wire spelling.
+    #[must_use]
+    pub fn from_wire(text: &str) -> Option<Self> {
+        match text {
+            "manual" => Some(Self::Manual),
+            "tracker" => Some(Self::Tracker),
+            "upload" => Some(Self::Upload),
+            "pipeline" => Some(Self::Pipeline),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ForgeSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The state an active Issue link reports; a remembered close is not a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]

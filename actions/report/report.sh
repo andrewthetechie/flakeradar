@@ -22,6 +22,23 @@ FR_ATTEMPT="${FR_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}"
 # ci_job_id and default_branch are never user inputs: the composite step passes
 # them from the job/event contexts (see action.yml).
 FR_JOB_ID="${FR_JOB_ID:-}"
+# The runner names its own Forge address, so a GitHub Enterprise Server, Forgejo
+# or Gitea upload can produce source links without a new action input. Forgejo
+# Runner 7 and later sets FORGEJO_ACTIONS, Forgejo Runner 6 and Gitea set
+# GITEA_ACTIONS, and GitHub sets GITHUB_ACTIONS. A runner that names no Forge
+# kind sends no Forge metadata.
+FR_FORGE_ADDRESS="${GITHUB_SERVER_URL:-}"
+FR_FORGE_KIND=""
+if [ -n "$FR_FORGE_ADDRESS" ]; then
+  if [ "${FORGEJO_ACTIONS:-}" = "true" ] || [ "${GITEA_ACTIONS:-}" = "true" ]; then
+    FR_FORGE_KIND="forgejo"
+  elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    FR_FORGE_KIND="github"
+  fi
+fi
+if [ -z "$FR_FORGE_KIND" ]; then
+  FR_FORGE_ADDRESS=""
+fi
 : "${FR_REPO:?FR_REPO (owner/name or group/subgroup/name) is required}"
 : "${FR_SHA:?FR_SHA (the commit SHA) is required}"
 
@@ -122,12 +139,14 @@ upload_file() {                      # $1: the file to POST
     --arg project "$FR_PROJECT" --arg run "$FR_RUN_ID" --arg attempt "$FR_ATTEMPT" \
     --arg job "$FR_JOB_ID" --arg pipeline "$PIPELINE" \
     --arg default_branch "$FR_DEFAULT_BRANCH" --arg root "$FR_ROOT" \
-    --arg line_base "$FR_LINE_BASE" \
+    --arg line_base "$FR_LINE_BASE" --arg forge_address "$FR_FORGE_ADDRESS" \
+    --arg forge_kind "$FR_FORGE_KIND" \
     '[ {k: "repo", v: $repo}, {k: "commit_sha", v: $sha}, {k: "branch", v: $branch},
        {k: "project", v: $project}, {k: "ci_run_id", v: $run},
        {k: "ci_run_attempt", v: $attempt}, {k: "ci_job_id", v: $job},
        {k: "pipeline", v: $pipeline}, {k: "default_branch", v: $default_branch},
-       {k: "root", v: $root}, {k: "line_base", v: $line_base} ]
+       {k: "root", v: $root}, {k: "line_base", v: $line_base},
+       {k: "forge_kind", v: $forge_kind}, {k: "forge_address", v: $forge_address} ]
      | map(select(.v != ""))
      | map(.k + "=" + (.v | @uri))
      | join("&")')

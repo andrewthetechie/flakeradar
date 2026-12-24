@@ -78,7 +78,9 @@ pub use attribution::{
 #[doc(inline)]
 pub use batching::{CHUNK, chunks, owned_chunks};
 #[doc(inline)]
-pub use connect::{DbSettings, connect, connect_session, is_postgres_url};
+pub use connect::{
+    DATABASE_APPLICATION_NAME, DbSettings, connect, connect_session, is_postgres_url,
+};
 #[doc(inline)]
 pub use deletes::{
     DeleteError, DeletedProject, DeletedRepo, FiledIssue, ProjectDelete, delete_project,
@@ -90,8 +92,8 @@ pub use error::DbError;
 pub use identity::{get_or_create_project, get_or_create_repo};
 #[doc(inline)]
 pub use metrics::{
-    QueueFacts, job_tier_counts, last_processed_at, queue_facts, reachable, report_status_counts,
-    test_tier_counts,
+    QueueFacts, job_tier_counts, last_processed_at, processor_lock_holder, queue_facts, reachable,
+    report_status_counts, test_tier_counts,
 };
 #[doc(inline)]
 pub use migration::{

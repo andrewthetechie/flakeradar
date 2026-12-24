@@ -184,6 +184,58 @@ async fn ready_reports_the_processor_leader_lock() {
 }
 
 #[tokio::test]
+async fn ready_ignores_a_two_integer_lock_on_the_processor_key() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = app_for(&db);
+    let key: i32 = WORKER_LOCK_KEY
+        .try_into()
+        .expect("the processor key fits an i32");
+    let lock = db.connection().begin().await.expect("a transaction");
+    let taken: bool = lock
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_try_advisory_lock(0, $1) AS locked",
+            [key.into()],
+        ))
+        .await
+        .expect("the lock query runs")
+        .expect("the lock query returns a row")
+        .try_get("", "locked")
+        .expect("the answer is a boolean");
+    assert!(taken);
+
+    let reply = get(&app, "/api/health/ready").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.json()["processor_leader"],
+        serde_json::json!(false),
+        "a two-integer lock on the same key is not the processor lock"
+    );
+    assert_eq!(
+        flakeradar_db::processor_lock_holder(db.connection(), WORKER_LOCK_KEY)
+            .await
+            .expect("the holder read runs"),
+        None
+    );
+    let reply = metrics_as(&app, &db).await;
+    assert_eq!(
+        samples(&reply.text())
+            .get("flakeradar_processor_leader")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    lock.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_unlock(0, $1)",
+        [key.into()],
+    ))
+    .await
+    .expect("the two-integer lock is released");
+    lock.rollback().await.expect("the transaction ends");
+}
+
+#[tokio::test]
 async fn ready_ignores_a_leader_lock_held_in_another_database() {
     // pg_locks is cluster-wide, so an unscoped probe would report a leader this
     // environment does not have.

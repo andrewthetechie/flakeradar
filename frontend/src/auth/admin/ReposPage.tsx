@@ -18,6 +18,7 @@ import {
   fetchRepoAssignments,
   fetchTrackers,
   type ForgeKind,
+  type ForgeSource,
   type RepoAssignment,
   type RepoAssignmentChoice,
   type TrackerInfo,
@@ -50,6 +51,21 @@ const forgePlaceholder = (kind: ForgeKind): string =>
 
 const isForgePlaceholder = (address: string): boolean =>
   FORGE_KINDS.some((kind) => forgePlaceholder(kind) === address);
+
+const forgeSourceLabel = (source: ForgeSource | null): string | null => {
+  switch (source) {
+    case "manual":
+      return "set on this Repo";
+    case "tracker":
+      return "from the Repo's Tracker";
+    case "upload":
+      return "from the latest JUnit upload";
+    case "pipeline":
+      return "from a GitHub Actions Pipeline";
+    case null:
+      return null;
+  }
+};
 
 const isUsableForgeAddress = (address: string): boolean => {
   try {
@@ -249,6 +265,7 @@ function AssignmentSummary({
     : assignment.tracker_id != null
       ? `Named Tracker: ${assignment.tracker_name ?? assignment.effective_tracker_name ?? `#${assignment.tracker_id}`}`
       : "No Tracker";
+  const sourceLabel = forgeSourceLabel(assignment.effective_forge_source);
   return (
     <div className="mt-1">
       <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs text-text-2">
@@ -281,6 +298,19 @@ function AssignmentSummary({
             </dd>
           </>
         )}
+        <dt>Upload Forge</dt>
+        <dd>
+          {assignment.upload_forge_address == null ? (
+            "none"
+          ) : (
+            <>
+              {trackerKindLabel(assignment.upload_forge_kind)} at{" "}
+              <span className="font-mono [overflow-wrap:anywhere]">
+                {breakable(assignment.upload_forge_address)}
+              </span>
+            </>
+          )}
+        </dd>
         <dt>Source links</dt>
         <dd>
           {assignment.effective_forge_address == null ? (
@@ -295,6 +325,7 @@ function AssignmentSummary({
               <span className="font-mono [overflow-wrap:anywhere]">
                 {breakable(assignment.effective_forge_address)}
               </span>
+              {sourceLabel == null ? null : ` (${sourceLabel})`}
             </>
           )}
         </dd>
@@ -338,6 +369,7 @@ function AssignmentDialog({
     assignment.forge_kind ?? "automatic",
   );
   const [forgeAddress, setForgeAddress] = useState(assignment.forge_address ?? "");
+  const [clearUploadForge, setClearUploadForge] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
 
@@ -369,6 +401,7 @@ function AssignmentDialog({
         destination: trimmedDestination || null,
         forge_kind: forgeKind === "automatic" ? null : forgeKind,
         forge_address: forgeKind === "automatic" ? null : forgeAddress.trim(),
+        clear_upload_forge: clearUploadForge,
       };
       await assignRepo(assignment.repo, body);
       await onSaved();
@@ -493,6 +526,39 @@ function AssignmentDialog({
             <span className="mt-1 block text-[11px] text-muted">
               The web address of the Forge, such as https://github.com.
             </span>
+          </div>
+        )}
+        {assignment.upload_forge_address != null && (
+          <div>
+            <span className="block text-xs text-text-2">Upload Forge</span>
+            <p className="mt-1 text-[11px] text-muted">
+              {trackerKindLabel(assignment.upload_forge_kind)} at{" "}
+              <span className="font-mono [overflow-wrap:anywhere]">
+                {breakable(assignment.upload_forge_address)}
+              </span>
+            </p>
+            {clearUploadForge ? (
+              <p className="mt-1 text-[11px] text-muted">
+                The upload Forge is cleared when you save. The next JUnit upload that names a Forge
+                sets it again.
+              </p>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn mt-1 px-1.5 py-0.5 text-[11px]"
+                  onClick={() => {
+                    setClearUploadForge(true);
+                    setError(null);
+                  }}
+                >
+                  Clear upload Forge
+                </button>
+                <p className="mt-1 text-[11px] text-muted">
+                  The next JUnit upload that names a Forge sets it again.
+                </p>
+              </>
+            )}
           </div>
         )}
         <div className="mt-1 flex justify-end gap-2">

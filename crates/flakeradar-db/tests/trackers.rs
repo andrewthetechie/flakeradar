@@ -8,7 +8,7 @@
 )]
 
 use chrono::TimeDelta;
-use flakeradar_core::tracker::{ForgeKind, TrackerKind};
+use flakeradar_core::tracker::{ForgeKind, ForgeSource, TrackerKind};
 use flakeradar_db::DbError;
 use flakeradar_db::entities::repos;
 use flakeradar_db::trackers::{
@@ -486,8 +486,12 @@ async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
     let db = TestDb::new().await.expect("a test database");
     for repo in [
         "acme/manual",
+        "acme/manual-upload",
         "acme/disabled",
+        "acme/upload",
+        "acme/upload-pipeline",
         "acme/plugin",
+        "acme/plugin-upload",
         "acme/plugin-github",
         "acme/pipeline",
         "acme/other-pipeline",
@@ -550,8 +554,64 @@ async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
     )
     .await
     .expect("the manual Forge stores");
+    for statement in [
+        "UPDATE repos SET upload_forge_kind = 'gitlab', \
+         upload_forge_address = 'https://gitlab.example' WHERE name = 'acme/manual-upload'",
+        "UPDATE repos SET upload_forge_kind = 'forgejo', \
+         upload_forge_address = 'https://codeberg.org' WHERE name = 'acme/disabled'",
+        "UPDATE repos SET upload_forge_kind = 'gitlab', \
+         upload_forge_address = 'https://gitlab.example' WHERE name = 'acme/upload'",
+        "UPDATE repos SET upload_forge_kind = 'gitlab', \
+         upload_forge_address = 'https://gitlab.example' WHERE name = 'acme/upload-pipeline'",
+        "UPDATE repos SET upload_forge_kind = 'forgejo', \
+         upload_forge_address = 'https://codeberg.org' WHERE name = 'acme/plugin-upload'",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the upload Forge writes");
+    }
+    trackers::assign_repo(
+        db.connection(),
+        "acme/manual-upload",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: None,
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the assignment stores");
+    trackers::set_repo_forge(
+        db.connection(),
+        "acme/manual-upload",
+        Some(&RepoForge {
+            kind: ForgeKind::GitHub,
+            address: "https://github.com".to_owned(),
+        }),
+    )
+    .await
+    .expect("the manual Forge stores");
+    trackers::assign_repo(
+        db.connection(),
+        "acme/plugin-upload",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(plugin.id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the plugin assignment stores");
     make_pipeline()
         .repo("acme/plugin-github")
+        .provider("github")
+        .create(&db)
+        .await;
+    make_pipeline()
+        .repo("acme/upload-pipeline")
         .provider("github")
         .create(&db)
         .await;
@@ -568,8 +628,12 @@ async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
 
     let names: Vec<String> = [
         "acme/manual",
+        "acme/manual-upload",
         "acme/disabled",
+        "acme/upload",
+        "acme/upload-pipeline",
         "acme/plugin",
+        "acme/plugin-upload",
         "acme/plugin-github",
         "acme/pipeline",
         "acme/other-pipeline",
@@ -586,6 +650,7 @@ async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
         Some(&trackers::RepoSourceForge {
             kind: ForgeKind::Forgejo,
             base: "https://codeberg.org".to_owned(),
+            source: ForgeSource::Manual,
         })
     );
     assert_eq!(
@@ -593,15 +658,53 @@ async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
         Some(&trackers::RepoSourceForge {
             kind: ForgeKind::GitLab,
             base: "https://gitlab.example".to_owned(),
+            source: ForgeSource::Tracker,
         }),
-        "a disabled Forge Tracker still names the Repo's Forge, without its /api/v4 suffix"
+        "a disabled Forge Tracker still names the Repo's Forge, without its /api/v4 suffix and over the upload Forge"
+    );
+    assert_eq!(
+        forges.get("acme/manual-upload"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitHub,
+            base: "https://github.com".to_owned(),
+            source: ForgeSource::Manual,
+        }),
+        "the manual Source forge wins over the newest upload Forge"
+    );
+    assert_eq!(
+        forges.get("acme/upload"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitLab,
+            base: "https://gitlab.example".to_owned(),
+            source: ForgeSource::Upload,
+        }),
+        "the upload Forge names the Repo's Forge when no manual forge or forge Tracker exists"
+    );
+    assert_eq!(
+        forges.get("acme/upload-pipeline"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitLab,
+            base: "https://gitlab.example".to_owned(),
+            source: ForgeSource::Upload,
+        }),
+        "the upload Forge wins over a github Pipeline"
     );
     assert_eq!(forges.get("acme/plugin"), None);
+    assert_eq!(
+        forges.get("acme/plugin-upload"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::Forgejo,
+            base: "https://codeberg.org".to_owned(),
+            source: ForgeSource::Upload,
+        }),
+        "a plugin Tracker is not a Forge, so the upload Forge applies"
+    );
     assert_eq!(
         forges.get("acme/plugin-github"),
         Some(&trackers::RepoSourceForge {
             kind: ForgeKind::GitHub,
             base: "https://github.com".to_owned(),
+            source: ForgeSource::Pipeline,
         }),
         "a plugin Tracker is not a Forge, so a GitHub Actions Pipeline still applies"
     );
@@ -610,6 +713,7 @@ async fn source_forges_prefer_manual_then_tracker_then_a_github_pipeline() {
         Some(&trackers::RepoSourceForge {
             kind: ForgeKind::GitHub,
             base: "https://github.com".to_owned(),
+            source: ForgeSource::Pipeline,
         })
     );
     assert_eq!(forges.get("acme/other-pipeline"), None);
@@ -1132,6 +1236,168 @@ async fn a_stored_forge_kind_this_version_does_not_know_is_reported() {
         ),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_stored_upload_forge_kind_this_version_does_not_know_is_reported() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().repo("acme/drift").create(&db).await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE repos DROP CONSTRAINT ck_repos_upload_forge_kind")
+        .await
+        .expect("the constraint is dropped to store a drifted value");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE repos SET upload_forge_kind = 'bitbucket', \
+             upload_forge_address = 'https://bitbucket.example' WHERE id = {}",
+            project.repo_id
+        ))
+        .await
+        .expect("the drifted upload Forge writes");
+    let error = trackers::assignments_for_repos(db.connection(), &["acme/drift".to_owned()])
+        .await
+        .expect_err("the assignment reports it");
+    assert!(
+        matches!(
+            &error,
+            DbError::UnusableStoredValue { column, what, detail }
+                if *column == "repos.upload_forge_kind"
+                    && *what == "a Forge kind"
+                    && detail == "bitbucket"
+        ),
+        "{error}"
+    );
+    let error = trackers::source_forges_for_repos(db.connection(), &["acme/drift".to_owned()])
+        .await
+        .expect_err("the source Forge read reports it");
+    assert!(
+        matches!(
+            &error,
+            DbError::UnusableStoredValue { column, what, detail }
+                if *column == "repos.upload_forge_kind"
+                    && *what == "a Forge kind"
+                    && detail == "bitbucket"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_drifted_upload_forge_kind_does_not_break_a_forge_tracker() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = make_tracker()
+        .name("GitHub")
+        .kind("github")
+        .address("https://github.com")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let project = make_project().repo("acme/drift").create(&db).await;
+    trackers::assign_repo(
+        db.connection(),
+        "acme/drift",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(tracker.id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the assignment stores");
+    db.connection()
+        .execute_unprepared("ALTER TABLE repos DROP CONSTRAINT ck_repos_upload_forge_kind")
+        .await
+        .expect("the constraint is dropped to store a drifted value");
+    db.connection()
+        .execute_unprepared(&format!(
+            "UPDATE repos SET upload_forge_kind = 'bitbucket', \
+             upload_forge_address = 'https://bitbucket.example' WHERE id = {}",
+            project.repo_id
+        ))
+        .await
+        .expect("the drifted upload Forge writes");
+    let forges = trackers::source_forges_for_repos(db.connection(), &["acme/drift".to_owned()])
+        .await
+        .expect("the forge Tracker wins without parsing the upload Forge");
+    assert_eq!(
+        forges.get("acme/drift"),
+        Some(&trackers::RepoSourceForge {
+            kind: ForgeKind::GitHub,
+            base: "https://github.com".to_owned(),
+            source: ForgeSource::Tracker,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_named_tracker_falls_through_to_the_upload_forge() {
+    let db = TestDb::new().await.expect("a test database");
+    let tracker = make_tracker()
+        .name("GitHub")
+        .kind("github")
+        .address("https://github.com")
+        .is_default(false)
+        .create(&db)
+        .await;
+    make_project()
+        .repo("acme/deleted")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .create(&db)
+        .await;
+    trackers::assign_repo(
+        db.connection(),
+        "acme/deleted",
+        &RepoAssignmentChoice {
+            use_default_tracker: false,
+            tracker_id: Some(tracker.id),
+            destination: None,
+        },
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the assignment stores");
+    let before = trackers::source_forge_for_repo(db.connection(), "acme/deleted")
+        .await
+        .expect("the source Forge reads")
+        .expect("a Forge");
+    assert_eq!(before.source, ForgeSource::Tracker);
+    trackers::delete_tracker(db.connection(), tracker.id)
+        .await
+        .expect("the delete answers")
+        .expect("the Tracker existed");
+    let after = trackers::source_forge_for_repo(db.connection(), "acme/deleted")
+        .await
+        .expect("the source Forge reads")
+        .expect("a Forge");
+    assert_eq!(
+        after,
+        trackers::RepoSourceForge {
+            kind: ForgeKind::GitLab,
+            base: "https://gitlab.example".to_owned(),
+            source: ForgeSource::Upload,
+        }
+    );
+}
+
+#[tokio::test]
+async fn clearing_the_upload_forge_clears_the_pair_and_refuses_a_missing_repo() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/upload")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .create(&db)
+        .await;
+    trackers::clear_repo_upload_forge(db.connection(), "acme/upload")
+        .await
+        .expect("the upload Forge clears");
+    let repo = repo_row(&db, project.repo_id).await;
+    assert_eq!(repo.upload_forge_kind, None);
+    assert_eq!(repo.upload_forge_address, None);
+    let missing = trackers::clear_repo_upload_forge(db.connection(), "acme/missing")
+        .await
+        .expect_err("an unknown Repo is refused");
+    assert!(matches!(missing, TrackerError::NotFound(_)));
 }
 
 #[tokio::test]

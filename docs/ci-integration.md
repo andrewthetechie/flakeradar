@@ -46,8 +46,13 @@ date when the ingest API gets a new parameter.
 
 The action calculates `repo`, `commit_sha`, `branch`, `ci_run_id`,
 `ci_run_attempt`, `ci_job_id` (`job.check_run_id`), `pipeline` and
-`default_branch` from the runner environment. It uploads each matched file with
-the same retry flags as the [raw call](#other-ci-systems). It writes the ids of
+`default_branch` from the runner environment. It also sends `forge_address`
+from `GITHUB_SERVER_URL` and names the Forge from the runner. On GitHub Actions,
+including GitHub Enterprise Server, it sends `forge_kind=github`. On Forgejo
+Actions or Gitea Actions, where `FORGEJO_ACTIONS` or `GITEA_ACTIONS` is `true`,
+it sends `forge_kind=forgejo`. A runner that names no Forge kind gets neither
+parameter. The action uploads each matched file with the same retry flags as
+the [raw call](#other-ci-systems). It writes the ids of
 the accepted reports to its `report_ids` output, in upload order. It needs only
 bash, `curl` and `jq`, which are on GitHub-hosted runners.
 [`samples/github-actions-snippet.yml`](../samples/github-actions-snippet.yml)
@@ -114,7 +119,8 @@ Actions syntax. On another system, get the values of `repo`, `commit_sha`,
       --arg run "${{ github.run_id }}" --arg attempt "${{ github.run_attempt }}" \
       --arg job "${{ job.check_run_id }}" --arg pipeline "$PIPELINE" \
       --arg default_branch "${{ github.event.repository.default_branch }}" \
-      '"repo="+($repo|@uri)+"&project="+($project|@uri)+"&root="+($root|@uri)+"&commit_sha="+($sha|@uri)+"&branch="+($branch|@uri)+"&ci_run_id="+($run|@uri)+"&ci_run_attempt="+($attempt|@uri)+"&ci_job_id="+($job|@uri)+"&pipeline="+($pipeline|@uri)+"&default_branch="+($default_branch|@uri)')
+      --arg forge_kind "github" --arg forge_address "${{ github.server_url }}" \
+      '"repo="+($repo|@uri)+"&project="+($project|@uri)+"&root="+($root|@uri)+"&commit_sha="+($sha|@uri)+"&branch="+($branch|@uri)+"&ci_run_id="+($run|@uri)+"&ci_run_attempt="+($attempt|@uri)+"&ci_job_id="+($job|@uri)+"&pipeline="+($pipeline|@uri)+"&default_branch="+($default_branch|@uri)+"&forge_kind="+($forge_kind|@uri)+"&forge_address="+($forge_address|@uri)')
     curl --fail-with-body -sS --retry 5 --retry-all-errors --retry-delay 2 \
       -X POST "${{ secrets.FLAKERADAR_URL }}/api/ingest?${QUERY}" \
       -H "X-API-Key: ${{ secrets.FLAKERADAR_TOKEN }}" \
@@ -135,6 +141,8 @@ Actions syntax. On another system, get the values of `repo`, `commit_sha`,
 | `pipeline` | no | The workflow file path, for example `.github/workflows/ci.yml`. The snippet gets it from `GITHUB_WORKFLOW_REF`. |
 | `default_branch` | no | The default branch of the repo. Flips on other branches do not count. |
 | `line_base` | no (`1`) | `0` when the runner writes 0-based line numbers (pytest's `junit_family=xunit1`). FlakeRadar stores 1-based lines, so source links point at the test. |
+| `forge_kind` | no | The Forge kind for source links: `github`, `gitlab` or `forgejo`. Send it with `forge_address`. On Forgejo Actions or Gitea Actions, send `forgejo`. |
+| `forge_address` | no | The Forge web base URL, such as `https://github.com`, at most 2048 characters. Send it with `forge_kind`. A blank value counts as absent. On Forgejo Actions or Gitea Actions, send `GITHUB_SERVER_URL`. The newest upload that names a Forge wins for the Repo. See [Source links](github-issues.md#source-links). |
 
 When the server has stored the report, it answers
 `202 {"report_id": 7, "status": "pending"}`. `GET /api/reports/7` shows when
@@ -164,8 +172,8 @@ The duplicate check is best effort:
 ### Test locations
 
 When a JUnit report gives the file and line of a test, FlakeRadar stores them.
-It links to the code on GitHub at the last failing commit. Most runners need a
-setting to write the file and line:
+It links to the code on the Repo's effective Forge at the last failing commit.
+Most runners need a setting to write the file and line:
 
 | Runner | Setting |
 |---|---|
@@ -335,7 +343,8 @@ FlakeRadar does not interpret provider-specific job results.
 a reporter for GitLab. It is a standard-library script that lists the jobs of
 `CI_PIPELINE_ID` and sends them as one pipeline report.
 [`samples/gitlab/gitlab-ci.yml`](../samples/gitlab/gitlab-ci.yml) shows the
-`.post` job that runs it, and the JUnit upload step.
+`.post` job that runs it, and the JUnit upload step, which names the GitLab
+Forge with `forge_kind=gitlab` and `forge_address=$CI_SERVER_URL`.
 
 [`samples/gitlab/test_report_pipeline.py`](../samples/gitlab/test_report_pipeline.py)
 tests the status mapping. It builds the payload of the reporter and sends it to

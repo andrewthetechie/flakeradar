@@ -40,6 +40,7 @@ use super::{
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "get job", skip_all, fields(db.operation.name = "get job"))]
 pub async fn get_job(
     db: &impl ConnectionTrait,
     query_scope: &Scope,
@@ -296,6 +297,7 @@ impl RunnerStat {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "runner stats", skip_all, fields(db.operation.name = "runner stats"))]
 pub async fn runner_stats(
     db: &impl ConnectionTrait,
     scope: &Scope,
@@ -426,6 +428,7 @@ fn runner_stat_out(stat: RunnerStat) -> RunnerStatOut {
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "job summary", skip_all, fields(db.operation.name = "job summary"))]
 pub async fn job_summary(
     db: &impl ConnectionTrait,
     scope: &Scope,
@@ -475,6 +478,7 @@ pub async fn job_summary(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "search jobs", skip_all, fields(db.operation.name = "search jobs"))]
 pub async fn search_jobs(
     db: &impl ConnectionTrait,
     scope: &Scope,
@@ -497,6 +501,7 @@ pub async fn search_jobs(
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when a statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "find job ids", skip_all, fields(db.operation.name = "find job ids"))]
 pub async fn find_job_ids(
     db: &impl ConnectionTrait,
     scope: &Scope,

@@ -33,7 +33,7 @@ values.
 |---|---|
 | `flakeradar_reports{status}` | The number of reports for each status: `pending`, `processed` or `failed`. |
 | `flakeradar_oldest_pending_report_age_seconds` | The age in seconds of the oldest pending report. It is 0 when the queue is empty. |
-| `flakeradar_processor_leader` | 1 when a process holds the advisory lock of the report processor. |
+| `flakeradar_processor_leader` | 1 when any database session holds the advisory lock of the report processor, including a session that is not FlakeRadar. |
 | `flakeradar_tests{tier}` | The number of tests in each tier: `flaky`, `suspect` or `stable`. |
 | `flakeradar_jobs{tier}` | The number of jobs in each tier. |
 | `flakeradar_tracker_failing` | 1 for each enabled failing Tracker, 0 for each enabled healthy Tracker, labeled by Tracker name. FlakeRadar omits disabled Trackers. |
@@ -46,7 +46,24 @@ reports. `FLAKERADAR_REPORT_RETENTION_DAYS` sets that retention, and the
 default is 7 days.
 
 `flakeradar_processor_leader 0` during a redeploy is normal. The lock moves
-between processes, so this value alone is not a reason for an alert.
+between processes, so this value alone is not a reason for an alert. Every
+FlakeRadar connection carries the PostgreSQL `application_name` `flakeradar`.
+This value overrides an `application_name` in `FLAKERADAR_DATABASE_URL` or in
+`PGAPPNAME`.
+
+The server logs a warning after 60 seconds when a session whose application
+name is not `flakeradar` holds the lock. It logs once when the outage ends. It
+does not log a warning when a `flakeradar` session holds the lock and processes
+nothing. The database records when a Report finishes (`processed_at`). It does
+not record when a worker claimed a Report. A stalled leader and a leader that
+processes a long Report therefore look alike. Use the `FlakeRadarQueueStuck`
+alert on `flakeradar_oldest_pending_report_age_seconds` to detect a queue that
+does not drain.
+
+A 0.5 server sets no application name. During an upgrade from 0.5, a 0.6
+standby can therefore name a 0.5 leader as a session that is not FlakeRadar
+after 60 seconds. Stop every 0.5 server before you start 0.6, as
+[Upgrading to 0.6](upgrading-to-0.6.md) says.
 
 These settings change the `/metrics` output:
 

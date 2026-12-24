@@ -73,7 +73,7 @@ pub async fn lock_holder_pid(db: &TestDb, database: &str) -> Option<i32> {
     let statement = Statement::from_sql_and_values(
         sea_orm::DbBackend::Postgres,
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted \
-           AND classid = 0 AND objid::bigint = $1 \
+           AND classid = 0 AND objid::bigint = $1 AND objsubid = 1 \
            AND database = (SELECT oid FROM pg_database WHERE datname = $2)",
         [WORKER_LOCK_KEY.into(), database.into()],
     );
@@ -465,6 +465,9 @@ impl ScriptedProcessor {
                 touched_job_ids: Vec::new(),
                 tier_changes: Vec::<TierChange>::new(),
                 retry_count,
+                trace: None,
+                repo: None,
+                project: None,
             })
             .collect();
         Self {
