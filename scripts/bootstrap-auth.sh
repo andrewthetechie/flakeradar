@@ -262,7 +262,10 @@ origin_detail="$(jq -r '.detail // empty' "$response" 2>/dev/null || true)"
 case "$origin_code:$origin_detail" in
   "422:Send either code or recovery_code") ;;
   "403:The Origin does not match this instance")
-    fail "the install refused the Origin '$origin' (HTTP 403: $origin_detail). Set --base-url to match FLAKERADAR_PUBLIC_URL, or unset FLAKERADAR_PUBLIC_URL, then run the script again. Nothing was created."
+    fail "the install refused the Origin '$origin' (HTTP 403: $origin_detail). Set --base-url to match FLAKERADAR_PUBLIC_URL, then run the script again. An https install needs FLAKERADAR_PUBLIC_URL set; without it the server accepts only http://HOST. Nothing was created."
+    ;;
+  429:*)
+    fail "the Origin probe at $base_url/api/auth/login/totp is throttled (HTTP 429: $origin_detail). Wait, then run the script again. Nothing was created."
     ;;
   *)
     fail "the Origin probe at $base_url/api/auth/login/totp answered HTTP $origin_code (detail: '$origin_detail'). Could not confirm the Origin. Check --base-url and the proxy in front of the install. Nothing was created."

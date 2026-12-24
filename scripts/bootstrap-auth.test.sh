@@ -9,6 +9,7 @@
 #   - the script creates the admin password file with mode 0600 or reuses it
 #   - no password or token secret appears in stderr, argv or a request URL
 #   - login carries a matching Origin and a mismatched Origin gets 403
+#   - a throttled probe and a throttled sign-in get clear messages
 #   - a forced password change updates the password file and re-logs in
 #   - a normal CLI response with must_change_password false signs in once
 #   - container mode uses a command prefix that ends in /flakeradar
@@ -156,6 +157,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/auth/login/totp":
             if self.refuse_foreign_origin():
                 return
+            if self.mode() == "probe-429":
+                write_json(self, 429, {"detail": "Too many attempts; try again later."})
+                return
             if self.mode() == "proxy-403":
                 self.send_response(403)
                 self.send_header("Content-Type", "text/html")
@@ -176,6 +180,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/auth/login":
             if self.refuse_foreign_origin():
+                return
+            if self.mode() == "sign-in-429":
+                write_json(self, 429, {"detail": "Too many attempts; try again later."})
                 return
             if self.mode() == "proxy-401":
                 write_json(self, 401, {"detail": "Authentication required"})
@@ -530,10 +537,20 @@ if grep -qF "The Origin does not match this instance" "$work/err-origin.log"; th
 else
   fail "a mismatched Origin is not refused clearly"
 fi
-if grep -qF "FLAKERADAR_PUBLIC_URL" "$work/err-origin.log"; then
-  pass "the Origin refusal names FLAKERADAR_PUBLIC_URL"
+if grep -qF "Set --base-url to match FLAKERADAR_PUBLIC_URL" "$work/err-origin.log"; then
+  pass "the Origin refusal tells the user to match FLAKERADAR_PUBLIC_URL"
 else
-  fail "the Origin refusal does not name FLAKERADAR_PUBLIC_URL"
+  fail "the Origin refusal does not tell the user to match FLAKERADAR_PUBLIC_URL"
+fi
+if grep -qF "unset FLAKERADAR_PUBLIC_URL" "$work/err-origin.log"; then
+  fail "the Origin refusal suggests unsetting FLAKERADAR_PUBLIC_URL"
+else
+  pass "the Origin refusal does not suggest unsetting FLAKERADAR_PUBLIC_URL"
+fi
+if grep -qF "without it the server accepts only http://HOST" "$work/err-origin.log"; then
+  pass "the Origin refusal explains why an https install needs FLAKERADAR_PUBLIC_URL"
+else
+  fail "the Origin refusal does not explain why an https install needs FLAKERADAR_PUBLIC_URL"
 fi
 if [ ! -e "$origin_file" ]; then
   pass "a mismatched Origin creates no password file"
@@ -786,6 +803,62 @@ if grep -qF "captcha_required" "$work/err-captcha2.log" &&
 else
   fail "a captcha_required login does not get a clear message"
 fi
+
+# --- 3f. A throttled probe and sign-in are named clearly ---------------------
+reset_stub
+printf '%s\n' "probe-429" > "$work/stub-mode"
+probe_429_file="$work/probe-429-password.txt"
+probe_429_out="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "probe-429-admin" --token-name "probe-429" --access read --all-repos \
+  --admin-password-file "$probe_429_file" 2>"$work/err-probe-429.log")"
+probe_429_code=$?
+if [ "$probe_429_code" -ne 0 ] && [ -z "$probe_429_out" ]; then
+  pass "a throttled probe stops the script without a token"
+else
+  fail "a throttled probe did not stop the script without a token"
+fi
+if grep -qF "Origin probe at $base_url/api/auth/login/totp is throttled (HTTP 429:" "$work/err-probe-429.log" &&
+  grep -qF "Wait, then run the script again" "$work/err-probe-429.log" &&
+  grep -qF "Nothing was created" "$work/err-probe-429.log"; then
+  pass "a throttled probe gets a clear message"
+else
+  fail "a throttled probe does not get a clear message"
+fi
+if [ ! -e "$probe_429_file" ]; then
+  pass "a throttled probe creates no password file"
+else
+  fail "a throttled probe created a password file"
+fi
+check "a throttled probe creates no admin" "0" \
+  "$(grep -c 'admin create probe-429-admin' "$work/argv.log" || true)"
+rm -f "$work/stub-mode"
+
+token_requests_before="$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+printf '%s\n' "sign-in-429" > "$work/stub-mode"
+sign_in_429_file="$work/sign-in-429-password.txt"
+sign_in_429_out="$("$script" --base-url "$base_url" --binary "$fakebin" \
+  --database-url "postgresql://localhost/fr-test" \
+  --admin-user "sign-in-429-admin" --token-name "sign-in-429" --access read --all-repos \
+  --admin-password-file "$sign_in_429_file" 2>"$work/err-sign-in-429.log")"
+sign_in_429_code=$?
+if [ "$sign_in_429_code" -ne 0 ] && [ -z "$sign_in_429_out" ]; then
+  pass "a throttled sign-in stops the script without a token"
+else
+  fail "a throttled sign-in did not stop the script without a token"
+fi
+if grep -qF "the sign-in is throttled (HTTP 429:" "$work/err-sign-in-429.log" &&
+  grep -qF "Wait, then run the script again" "$work/err-sign-in-429.log" &&
+  grep -qF "No token was created" "$work/err-sign-in-429.log"; then
+  pass "a throttled sign-in gets a clear message"
+else
+  fail "a throttled sign-in does not get a clear message"
+fi
+check "a throttled sign-in mints no token" "$token_requests_before" \
+  "$(grep -c 'POST /api/admin/tokens' "$work/requests.log" || true)"
+check "a throttled sign-in still created the admin once" "1" \
+  "$(grep -c 'admin create sign-in-429-admin' "$work/argv.log" || true)"
+rm -f "$work/stub-mode"
 
 # Options without a default fail before the server is touched.
 for case_args in \
