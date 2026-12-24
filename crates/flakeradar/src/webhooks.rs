@@ -166,6 +166,9 @@ impl WebhookShared {
     async fn post(self: &Arc<Self>, url: &str, batch: &WebhookBatch, stop: &CancellationToken) {
         let links: Vec<TraceLink> = batch.link.clone().into_iter().collect();
         let span = spans::background(BackgroundTask::Webhook, &links);
+        if let Some((repo, project)) = common_scope(&batch.changes) {
+            spans::name_span(&span, repo, project);
+        }
         self.post_attempts(url, &batch.changes, stop)
             .instrument(span)
             .await;
@@ -284,6 +287,17 @@ impl WebhookShared {
             }
         }
     }
+}
+
+/// The Repo and Project shared by every change, when there is exactly one.
+fn common_scope(changes: &[TierChange]) -> Option<(&str, Option<&str>)> {
+    let first = changes.first()?;
+    let same_repo = changes.iter().all(|change| change.repo == first.repo);
+    let project = first.project.as_deref();
+    let same_project = changes
+        .iter()
+        .all(|change| change.project.as_deref() == project);
+    (same_repo && same_project).then_some((first.repo.as_str(), project))
 }
 
 /// One try at one endpoint: everything the attempt names but does not own.

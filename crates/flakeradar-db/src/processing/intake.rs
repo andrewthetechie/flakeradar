@@ -134,6 +134,28 @@ fn no_report_span(_report: &reports::Model, _queue_wait: Duration) -> Processing
     ProcessingTrace::default()
 }
 
+/// The Repo and Project names of a claimed Report, read only for a live span.
+async fn report_scope(
+    db: &impl ConnectionTrait,
+    report: &reports::Model,
+) -> Result<Option<(String, Option<String>)>, DbError> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT r.name AS repo, p.name AS project FROM repos r \
+             LEFT JOIN projects p ON p.id = $2 WHERE r.id = $1",
+            [
+                Value::from(report.repo_id),
+                report.project_id.map_or(Value::Int(None), Value::from),
+            ],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some((get(&row, "repo")?, get(&row, "project")?)))
+}
+
 impl fmt::Debug for ProcessingSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProcessingSettings")
@@ -172,6 +194,10 @@ pub struct ProcessOutcome {
     pub retry_count: i32,
     /// The processing trace's `traceparent`, when its trace is sampled.
     pub trace: Option<String>,
+    /// The Repo's name, read only when the processing span is enabled.
+    pub repo: Option<String>,
+    /// The Project's name, read only when the processing trace is enabled.
+    pub project: Option<String>,
 }
 
 /// A processing failure: whether a retry could succeed, and the text to store.
@@ -358,6 +384,18 @@ pub async fn process_next(
         .to_std()
         .unwrap_or(Duration::ZERO);
     let trace = (settings.report_span)(report, queue_wait);
+    let scope = if trace.span.is_disabled() {
+        None
+    } else {
+        let found = report_scope(&transaction, report).await?;
+        if let Some((repo, project)) = &found {
+            trace.span.record("repo", repo.as_str());
+            if let Some(project) = project {
+                trace.span.record("project", project.as_str());
+            }
+        }
+        found
+    };
     let processing_span = trace.span.clone();
     let answer: Result<ProcessOutcome, DbError> = async {
         let savepoint = transaction.begin().await?;
@@ -388,6 +426,8 @@ pub async fn process_next(
                         tier_changes: Vec::new(),
                         retry_count,
                         trace: None,
+                        repo: None,
+                        project: None,
                     });
                 }
                 let now = settings.clock.now();
@@ -405,6 +445,8 @@ pub async fn process_next(
                     tier_changes: Vec::new(),
                     retry_count: report.retry_count,
                     trace: None,
+                    repo: None,
+                    project: None,
                 })
             }
         }
@@ -417,8 +459,14 @@ pub async fn process_next(
     };
     processing_span.record("report.outcome", outcome_word);
     let outcome = answer?;
+    let (repo, project) = match scope {
+        Some((repo, project)) => (Some(repo), project),
+        None => (None, None),
+    };
     Ok(Some(ProcessOutcome {
         trace: trace.traceparent,
+        repo,
+        project,
         ..outcome
     }))
 }
@@ -552,6 +600,8 @@ async fn finish_report(
         },
         retry_count: report.retry_count,
         trace: None,
+        repo: None,
+        project: None,
     })
 }
 

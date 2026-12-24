@@ -8,13 +8,17 @@
 )]
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use flakeradar::telemetry::export::Telemetry;
 use flakeradar::telemetry::layers::{stdout_filter, trace_filter};
 use flakeradar::telemetry::spans::{self, TARGET};
-use flakeradar::worker::ReportProcessor as _;
+use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::processing::{ProcessOutcome, ProcessingSettings};
-use flakeradar_test_support::{TestDb, make_junit, make_project, make_report};
+use flakeradar_test_support::{
+    Collector, TestDb, flushed, make_junit, make_project, make_report, telemetry,
+};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData, SpanExporter};
@@ -162,7 +166,7 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
     assert_eq!(updated.rows_affected(), 1);
 
     let (spans, outcome) = exported_spans_with::<ProcessOutcome>(async {
-        flakeradar::worker::DatabaseProcessor
+        DatabaseProcessor
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
             .expect("the claim answers")
@@ -220,7 +224,7 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
     );
 
     let (spans, idle) = exported_spans_with(async {
-        flakeradar::worker::DatabaseProcessor
+        DatabaseProcessor
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
             .expect("the claim answers")
@@ -253,7 +257,7 @@ async fn a_commit_failure_records_the_error_outcome_and_nothing_is_lost() {
         .await
         .expect("the deferred trigger is added");
     let (spans, answer) = exported_spans_with::<Result<Option<ProcessOutcome>, _>>(async {
-        flakeradar::worker::DatabaseProcessor
+        DatabaseProcessor
             .process_next(db.connection().clone(), ProcessingSettings::default())
             .await
     })
@@ -273,4 +277,96 @@ async fn a_commit_failure_records_the_error_outcome_and_nothing_is_lost() {
         "{:?}",
         outcome.value
     );
+}
+
+/// A migrated database with one pending Report and a probe view over `repos`.
+async fn scope_probe_db() -> TestDb {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t", "passed")]))
+        .create(&db)
+        .await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE TABLE scope_reads (n integer);
+             INSERT INTO scope_reads VALUES (0);
+             CREATE FUNCTION mark_scope_read() RETURNS boolean LANGUAGE plpgsql AS
+               $$ BEGIN UPDATE scope_reads SET n = n + 1; RETURN true; END $$;
+             ALTER TABLE repos RENAME TO repos_real;
+             CREATE VIEW repos AS SELECT * FROM repos_real WHERE mark_scope_read();",
+        )
+        .await
+        .expect("the scope probe installs");
+    db
+}
+
+/// How many times `scope_probe_db`'s view has been scanned.
+async fn scope_reads(db: &TestDb) -> i32 {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT n FROM scope_reads".to_owned(),
+        ))
+        .await
+        .expect("the counter reads")
+        .expect("one row");
+    row.try_get::<i32>("", "n").expect("a count")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn report_names_are_read_only_when_the_processing_span_is_enabled() {
+    let db = scope_probe_db().await;
+    let off = Telemetry::off().dispatch(EnvFilter::new("info"), std::io::sink);
+    let guard = tracing::dispatcher::set_default(&off);
+    let outcome = DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("one Report is pending");
+    drop(guard);
+    assert_eq!(
+        outcome.status,
+        ReportStatus::Processed,
+        "processing works with export off"
+    );
+    assert!(outcome.repo.is_none(), "no names are kept with export off");
+    let off_reads = scope_reads(&db).await;
+
+    let db = scope_probe_db().await;
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let outcome = DatabaseProcessor
+        .process_next(db.connection().clone(), ProcessingSettings::default())
+        .await
+        .expect("the claim answers")
+        .expect("one Report is pending");
+    flushed(&test);
+    assert_eq!(outcome.status, ReportStatus::Processed);
+    assert_eq!(
+        scope_reads(&db).await,
+        off_reads + 1,
+        "only the enabled processing span reads the Repo and Project names"
+    );
+    let report = collector
+        .spans()
+        .into_iter()
+        .find(|span| span.name == spans::REPORT)
+        .expect("the processing span was exported");
+    assert_eq!(
+        report.attributes.get("repo").map(String::as_str),
+        Some("acme/app")
+    );
+    assert_eq!(
+        report.attributes.get("project").map(String::as_str),
+        Some("backend")
+    );
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
 }

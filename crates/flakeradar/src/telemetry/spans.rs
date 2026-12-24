@@ -247,6 +247,8 @@ pub fn report(id: i32, kind: &str, queue_wait: Duration, upload: Option<&str>) -
         report.kind = kind,
         report.queue_wait_seconds = queue_wait.as_secs_f64(),
         report.outcome = field::Empty,
+        repo = field::Empty,
+        project = field::Empty,
     );
     if let Some(link) = upload.and_then(link_of) {
         span.add_link(link.0);
@@ -263,6 +265,8 @@ pub fn background(task: BackgroundTask, linked: &[TraceLink]) -> Span {
         BACKGROUND,
         otel.name = task.as_str(),
         task = task.as_str(),
+        repo = field::Empty,
+        project = field::Empty,
     );
     for link in linked {
         span.add_link(link.0.clone());
@@ -270,15 +274,19 @@ pub fn background(task: BackgroundTask, linked: &[TraceLink]) -> Span {
     span
 }
 
-/// Names the Repo on the current span. Call it only after the access check.
-///
-/// The current span must be the request's, not a database operation's.
-pub fn name_repo(repo: &str, project: Option<&str>) {
-    let span = Span::current();
+/// Names `repo` and `project` on `span`. Call it only after the access check.
+pub fn name_span(span: &Span, repo: &str, project: Option<&str>) {
     span.record("repo", repo);
     if let Some(project) = project {
         span.record("project", project);
     }
+}
+
+/// Names the Repo on the current span. Call it only after the access check.
+///
+/// The current span must be the request's, not a database operation's.
+pub fn name_repo(repo: &str, project: Option<&str>) {
+    name_span(&Span::current(), repo, project);
 }
 
 /// Names the Caller's kind and id on `span`, never its name.

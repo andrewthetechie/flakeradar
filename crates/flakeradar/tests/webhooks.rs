@@ -84,6 +84,8 @@ fn outcome(changes: Vec<TierChange>) -> ProcessOutcome {
         tier_changes: changes,
         retry_count: 0,
         trace: None,
+        repo: None,
+        project: None,
     }
 }
 

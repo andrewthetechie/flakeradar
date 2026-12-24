@@ -944,6 +944,8 @@ impl ReportProcessor for AlwaysSomeProcessor {
                 tier_changes: Vec::new(),
                 retry_count: 0,
                 trace: None,
+                repo: None,
+                project: None,
             }))
         })
     }

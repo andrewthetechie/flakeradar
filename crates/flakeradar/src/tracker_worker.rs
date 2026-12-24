@@ -124,6 +124,20 @@ impl Shared {
         if outcome.status != ReportStatus::Processed {
             return true;
         }
+        let Some(loaded) = self.load().await else {
+            tracing::warn!(
+                name: "tracker.registry_requeued",
+                "Tracker filing requeued the outcome after its registry could not be read"
+            );
+            self.push(outcome);
+            return false;
+        };
+        if !loaded
+            .iter()
+            .any(|tracker| tracker.tracker.enabled && tracker.ready().is_some())
+        {
+            return true;
+        }
         let links: Vec<TraceLink> = outcome
             .trace
             .as_deref()
@@ -131,19 +145,14 @@ impl Shared {
             .into_iter()
             .collect();
         let span = spans::background(BackgroundTask::Filing, &links);
-        let work = async {
+        if let Some(repo) = outcome.repo.as_deref() {
+            spans::name_span(&span, repo, outcome.project.as_deref());
+        }
+        async {
             if stop.is_cancelled() {
                 self.push(outcome);
                 return false;
             }
-            let Some(loaded) = self.load().await else {
-                tracing::warn!(
-                    name: "tracker.registry_requeued",
-                    "Tracker filing requeued the outcome after its registry could not be read"
-                );
-                self.push(outcome);
-                return false;
-            };
             on_report_processed_with(
                 &self.pool,
                 &outcome,
@@ -154,8 +163,9 @@ impl Shared {
             )
             .await;
             true
-        };
-        work.instrument(span).await
+        }
+        .instrument(span)
+        .await
     }
 
     /// Starts a sync pass, or stamps the interval when the registry cannot be read.
@@ -377,6 +387,8 @@ mod tests {
             tier_changes: Vec::new(),
             retry_count: 0,
             trace: None,
+            repo: None,
+            project: None,
         }
     }
 

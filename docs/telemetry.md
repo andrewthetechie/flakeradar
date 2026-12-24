@@ -199,7 +199,9 @@ adopt the retry request. A poll that claims no Report starts no trace.
 Each run of the retention prune, the issue sync and the weekly digest is one
 trace. Issue filing and webhook delivery run later from queues in memory, so
 each of them starts its own trace and links it to the processing trace that
-queued the work.
+queued the work. A processed Report with no ready Tracker opens no filing trace.
+A filing or webhook span names the Repo and Project when every piece of its work
+belongs to one.
 
 ### Outbound calls
 

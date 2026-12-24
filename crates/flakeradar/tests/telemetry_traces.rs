@@ -389,6 +389,8 @@ fn outcome(trace: Option<&str>) -> ProcessOutcome {
         tier_changes: vec![change()],
         retry_count: 0,
         trace: trace.map(str::to_owned),
+        repo: None,
+        project: None,
     }
 }
 
@@ -676,6 +678,8 @@ async fn a_filing_trace_links_to_processing_and_hides_private_values() {
         tier_changes: Vec::new(),
         retry_count: 0,
         trace: Some(format!("00-{upload_trace}-b7ad6b7169203331-01")),
+        repo: Some("acme/app".to_owned()),
+        project: Some("backend".to_owned()),
     };
     LeaderTask::start(&worker).await;
     LeaderTask::enqueue(&worker, &outcome).expect("the outcome is queued");
@@ -689,6 +693,8 @@ async fn a_filing_trace_links_to_processing_and_hides_private_values() {
         .find(|span| span.name == "filing")
         .expect("the filing trace was exported");
     assert_eq!(received(filing, "task"), Some("filing"));
+    assert_eq!(received(filing, "repo"), Some("acme/app"));
+    assert_eq!(received(filing, "project"), Some("backend"));
     assert_eq!(
         filing.links.first().map(|link| link.0.as_str()),
         Some(upload_trace),
@@ -710,5 +716,54 @@ async fn a_filing_trace_links_to_processing_and_hides_private_values() {
     assert!(
         !collector.contains("m4rk-filing-test"),
         "the Test name left"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_tracker_ready_opens_no_filing_trace() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().create(&db).await;
+    let test = make_test_case(&project)
+        .name("m4rk-no-tracker")
+        .flakiness_score(0.5)
+        .confirmed_flake_count(1)
+        .create(&db)
+        .await;
+    let collector = Collector::start();
+    let telemetry = telemetry(
+        &collector,
+        &[
+            ("FLAKERADAR_ENCRYPTION_KEY", TEST_KEY),
+            ("FLAKERADAR_ISSUE_MIN_SCORE", "0.3"),
+        ],
+    );
+    let worker = TrackerWorker::new(
+        db.connection().clone(),
+        Arc::new(telemetry.settings().clone()),
+        Http::new().expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    );
+    let outcome = ProcessOutcome {
+        report_id: 1,
+        status: ReportStatus::Processed,
+        run_id: Some(1),
+        counts: None,
+        touched_test_ids: vec![test.id],
+        error: None,
+        touched_job_ids: Vec::new(),
+        tier_changes: Vec::new(),
+        retry_count: 0,
+        trace: None,
+        repo: Some("acme/app".to_owned()),
+        project: Some("default".to_owned()),
+    };
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &outcome).expect("the outcome is queued");
+    until_finished(worker.queue(), 1).await;
+    LeaderTask::stop(&worker).await.expect("the task stops");
+    flushed(&telemetry);
+    assert!(
+        !collector.spans().iter().any(|span| span.name == "filing"),
+        "a processed Report without a ready Tracker opens no filing trace"
     );
 }

@@ -155,6 +155,8 @@ fn outcome() -> ProcessOutcome {
         tier_changes: vec![test_change()],
         retry_count: 0,
         trace: None,
+        repo: None,
+        project: None,
     }
 }
 
