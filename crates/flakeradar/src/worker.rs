@@ -34,6 +34,7 @@ use flakeradar_db::{
 use sea_orm::DatabaseConnection;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::settings::Settings;
@@ -479,7 +480,11 @@ impl ReportWorker {
             return;
         }
         *self.last_prune() = Some(now);
-        if let Err(error) = pruner.prune(self.pool.clone()).await {
+        let span = crate::telemetry::spans::background(
+            crate::telemetry::spans::BackgroundTask::Prune,
+            &[],
+        );
+        if let Err(error) = pruner.prune(self.pool.clone()).instrument(span).await {
             tracing::error!(
                 name: "worker.prune.failed",
                 error = %error,

@@ -24,9 +24,11 @@ use flakeradar_core::{notify::TierChange, notify::WebhookFormat, notify::render}
 use flakeradar_db::processing::ProcessOutcome;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::queue::BatchQueue;
+use crate::telemetry::spans::{self, BackgroundTask, TraceLink};
 use crate::webhook_sender::{self, Delivery, WebhookSender};
 use crate::worker::{LeaderRun, LeaderTask, until_stopped};
 
@@ -71,6 +73,15 @@ pub const QUEUE_MAX: usize = 1000;
 /// same on the next attempt, so the queue does not spend retries on it.
 pub const RETRYABLE_STATUSES: [u16; 2] = [408, 429];
 
+/// One queued Notification batch, with the processing trace it links to.
+#[derive(Debug, Clone)]
+pub struct WebhookBatch {
+    /// The Tier changes to deliver.
+    changes: Vec<TierChange>,
+    /// The processing trace's link, when the trace was sampled.
+    link: Option<TraceLink>,
+}
+
 /// Everything the Notification task shares with its loop.
 struct WebhookShared {
     urls: Vec<String>,
@@ -78,7 +89,7 @@ struct WebhookShared {
     public_url: String,
     retry_delays: [f64; 2],
     sender: WebhookSender,
-    queue: BatchQueue<Vec<TierChange>>,
+    queue: BatchQueue<WebhookBatch>,
 }
 
 impl std::fmt::Debug for WebhookShared {
@@ -92,7 +103,8 @@ impl std::fmt::Debug for WebhookShared {
 
 impl WebhookShared {
     /// Queues one batch, dropping the oldest when the queue is full.
-    fn push(&self, batch: Vec<TierChange>) {
+    fn push(&self, changes: Vec<TierChange>, link: Option<TraceLink>) {
+        let batch = WebhookBatch { changes, link };
         if self.queue.push(batch).is_some() {
             tracing::warn!(
                 name: "webhook.queue.dropped",
@@ -118,7 +130,7 @@ impl WebhookShared {
     /// delivery which fails unexpectedly is logged and the loop keeps working.
     async fn run_with<F, Fut>(self: &Arc<Self>, cancel: &CancellationToken, deliver: F)
     where
-        F: Fn(Arc<Self>, String, Vec<TierChange>) -> Fut + Send + Sync + 'static,
+        F: Fn(Arc<Self>, String, WebhookBatch) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         while !cancel.is_cancelled() {
@@ -129,7 +141,7 @@ impl WebhookShared {
                     () = notified => continue,
                 }
             };
-            let events = batch.len();
+            let events = batch.changes.len();
             let mut set = tokio::task::JoinSet::new();
             for url in &self.urls {
                 set.spawn(deliver(Arc::clone(self), url.clone(), batch.clone()));
@@ -150,9 +162,25 @@ impl WebhookShared {
 
     /// Posts one batch to one endpoint, with the retry policy of ADR 0009.
     ///
+    /// Each post is one background span, linked to the processing trace.
+    async fn post(self: &Arc<Self>, url: &str, batch: &WebhookBatch, stop: &CancellationToken) {
+        let links: Vec<TraceLink> = batch.link.clone().into_iter().collect();
+        let span = spans::background(BackgroundTask::Webhook, &links);
+        self.post_attempts(url, &batch.changes, stop)
+            .instrument(span)
+            .await;
+    }
+
+    /// Posts one batch to one endpoint, with the retry policy of ADR 0009.
+    ///
     /// The POST and the wait before a retry both end when `stop` fires: an
     /// endpoint that never answers costs the leader no more than the cancellation.
-    async fn post(self: &Arc<Self>, url: &str, batch: &[TierChange], stop: &CancellationToken) {
+    async fn post_attempts(
+        self: &Arc<Self>,
+        url: &str,
+        batch: &[TierChange],
+        stop: &CancellationToken,
+    ) {
         let body = render(batch, self.format, &self.public_url);
         let label = webhook_sender::endpoint(url);
         for attempt in 0..ATTEMPTS {
@@ -381,7 +409,7 @@ impl WebhookWorker {
 
     /// The queue the task drains, and its own record of what it did with it.
     #[must_use]
-    pub fn queue(&self) -> &BatchQueue<Vec<TierChange>> {
+    pub fn queue(&self) -> &BatchQueue<WebhookBatch> {
         &self.shared.queue
     }
 }
@@ -408,7 +436,8 @@ impl LeaderTask for WebhookWorker {
         if outcome.tier_changes.is_empty() {
             return Ok(());
         }
-        self.shared.push(outcome.tier_changes.clone());
+        let link = outcome.trace.as_deref().and_then(spans::link);
+        self.shared.push(outcome.tier_changes.clone(), link);
         Ok(())
     }
 }
@@ -533,21 +562,21 @@ mod tests {
                         delivered
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(batch[0].id);
+                            .push(batch.changes[0].id);
                     }
                 })
                 .await;
             })
         };
 
-        shared.push(vec![change(1)]);
+        shared.push(vec![change(1)], None);
         for _ in 0..1000 {
             if attempts.load(Ordering::SeqCst) >= 1 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        shared.push(vec![change(2)]);
+        shared.push(vec![change(2)], None);
         for _ in 0..1000 {
             if !delivered
                 .lock()

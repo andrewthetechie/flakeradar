@@ -26,14 +26,17 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use flakeradar_core::model::ReportStatus;
 use flakeradar_db::clock::{SharedClock, SharedMonotonic, SystemClock, SystemMonotonic};
 use flakeradar_db::processing::ProcessOutcome;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::BoxFuture;
 use crate::queue::BatchQueue;
 use crate::settings::Settings;
+use crate::telemetry::spans::{self, BackgroundTask, TraceLink};
 use crate::trackers::hook::on_report_processed_with;
 use crate::trackers::http::Http;
 use crate::trackers::registry;
@@ -118,28 +121,43 @@ impl Shared {
     /// Files one outcome, answering `false` when the registry could not be read
     /// and the outcome went back on the queue.
     async fn file(&self, outcome: ProcessOutcome, stop: &CancellationToken) -> bool {
-        if stop.is_cancelled() {
-            self.push(outcome);
-            return false;
-        }
-        let Some(loaded) = self.load().await else {
-            tracing::warn!(
-                name: "tracker.registry_requeued",
-                "Tracker filing requeued the outcome after its registry could not be read"
-            );
-            self.push(outcome);
-            return false;
+        let filing = (outcome.status == ReportStatus::Processed).then(|| {
+            let links: Vec<TraceLink> = outcome
+                .trace
+                .as_deref()
+                .and_then(spans::link)
+                .into_iter()
+                .collect();
+            spans::background(BackgroundTask::Filing, &links)
+        });
+        let work = async {
+            if stop.is_cancelled() {
+                self.push(outcome);
+                return false;
+            }
+            let Some(loaded) = self.load().await else {
+                tracing::warn!(
+                    name: "tracker.registry_requeued",
+                    "Tracker filing requeued the outcome after its registry could not be read"
+                );
+                self.push(outcome);
+                return false;
+            };
+            on_report_processed_with(
+                &self.pool,
+                &outcome,
+                &self.settings,
+                &loaded,
+                &self.clock,
+                stop,
+            )
+            .await;
+            true
         };
-        on_report_processed_with(
-            &self.pool,
-            &outcome,
-            &self.settings,
-            &loaded,
-            &self.clock,
-            stop,
-        )
-        .await;
-        true
+        match filing {
+            Some(span) => work.instrument(span).await,
+            None => work.await,
+        }
     }
 
     /// Starts a sync pass, or stamps the interval when the registry cannot be read.
@@ -204,12 +222,16 @@ impl Shared {
     }
 
     async fn run(&self, cancel: &CancellationToken) {
-        let mut pass: Option<SyncPass> = None;
+        let mut pass: Option<(SyncPass, tracing::Span)> = None;
         while !cancel.is_cancelled() {
             if pass.is_none() {
                 match self.seconds_until_sync() {
                     None => {
-                        pass = self.begin_sync().await;
+                        let span = spans::background(BackgroundTask::IssueSync, &[]);
+                        let started = async { self.begin_sync().await }
+                            .instrument(span.clone())
+                            .await;
+                        pass = started.map(|current| (current, span));
                         if pass.is_none() {
                             continue;
                         }
@@ -229,8 +251,10 @@ impl Shared {
                     }
                 }
             }
-            if let Some(current) = pass.as_mut() {
-                let pending = self.advance_sync(current, cancel).await;
+            if let Some((current, span)) = pass.as_mut() {
+                let pending = async { self.advance_sync(current, cancel).await }
+                    .instrument(span.clone())
+                    .await;
                 if !pending {
                     pass = None;
                 }
