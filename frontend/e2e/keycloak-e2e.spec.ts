@@ -10,6 +10,7 @@
 // answering 503. No spec that sorts before this file may click the provider
 // button.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { ADMIN, ORIGIN, signInAsAdmin } from "./install";
 import { test } from "./sharedFixture";
@@ -304,6 +305,50 @@ test("a first login with a matching group creates the User and returns to the li
     login_method: "federated",
   });
   await patiently(page.getByRole("button", { name: "alice", exact: true })).toBeVisible();
+  await context.close();
+});
+
+test("a provider login started at an MCP authorization URL lands back on it", async ({
+  browser,
+}) => {
+  // What an MCP client does before it opens the browser: register, then build
+  // the authorization URL with a loopback redirect. Nothing is approved here,
+  // so nothing listens on that port.
+  const redirectUri = "http://127.0.0.1:53682/callback";
+  const registered = await fetch(`${ORIGIN}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "Provider agent", redirect_uris: [redirectUri] }),
+  });
+  expect(registered.status).toBe(201);
+  const { client_id: clientId } = (await registered.json()) as { client_id: string };
+  const metadata = await fetch(`${ORIGIN}/.well-known/oauth-protected-resource/mcp`);
+  const { resource } = (await metadata.json()) as { resource: string };
+  const authorize = new URL(`${ORIGIN}/oauth/authorize`);
+  authorize.search = new URLSearchParams({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    code_challenge: createHash("sha256").update("v".repeat(43)).digest("base64url"),
+    code_challenge_method: "S256",
+    state: "state-from-the-client",
+    resource,
+  }).toString();
+
+  const page = await visitor(browser);
+  const context = page.context();
+  await page.goto(authorize.href);
+  await providerLogin(page, "alice");
+  const landed = new URL(page.url());
+  expect(landed.pathname).toBe("/oauth/authorize");
+  expect(Object.fromEntries(landed.searchParams)).toEqual(
+    Object.fromEntries(authorize.searchParams),
+  );
+  await patiently(page.getByRole("heading", { name: "Provider agent" })).toBeVisible();
+  expect((await stateOf(context)).user).toMatchObject({
+    username: "alice",
+    login_method: "federated",
+  });
   await context.close();
 });
 
