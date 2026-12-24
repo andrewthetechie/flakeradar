@@ -56,6 +56,10 @@ done
 code=200 body='{}'
 case "$url" in
   */api/health/ready) body='{"database":true}' ;;
+  */api/auth/login/totp)
+    code=422
+    body='{"detail":"Send either code or recovery_code"}'
+    ;;
   */api/auth/login) body='{"status":"ok","user":{"must_change_password":false}}' ;;
   */api/admin/tokens) body="{\"secret\":\"$STUB_TOKEN\"}" ;;
   */api/ingest*) code=202 body='{"report_id":7,"status":"pending"}' ;;
