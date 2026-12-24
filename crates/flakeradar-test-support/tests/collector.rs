@@ -328,7 +328,7 @@ async fn a_tls_collector_is_reached_only_by_a_client_that_trusts_its_ca() {
 }
 
 #[test]
-fn telemetry_for_a_test_takes_the_log_level_and_flushes_without_a_collector_call() {
+fn telemetry_for_a_test_takes_the_log_level_and_exports_without_retries() {
     let collector = Collector::start();
     let test = telemetry(&collector, &[("RUST_LOG", "warn")]);
     tracing::warn!(name: "test.shown", "shown line");
@@ -337,7 +337,18 @@ fn telemetry_for_a_test_takes_the_log_level_and_flushes_without_a_collector_call
     let stdout = test.stdout();
     assert!(stdout.contains("shown line"), "{stdout}");
     assert!(!stdout.contains("hidden line"), "{stdout}");
+    let export = test.settings().telemetry.export.as_ref();
+    assert!(!export.expect("the export is on").retry);
+    assert!(test.telemetry().meter().is_some());
+    assert!(test.into_telemetry().browser_sink().is_none());
+}
+
+#[test]
+fn telemetry_for_a_test_can_be_off() {
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[("OTEL_SDK_DISABLED", "true")]);
+    flushed(&test);
     assert!(test.settings().telemetry.export.is_none());
     assert!(test.telemetry().meter().is_none());
-    assert!(test.into_telemetry().browser_sink().is_none());
+    assert_eq!(collector.connections(), 0);
 }

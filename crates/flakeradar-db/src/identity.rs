@@ -2,8 +2,9 @@
 //!
 //! Both helpers select first, so the hot path (the row already exists) is a pure
 //! read that never takes a write lock or waits on a concurrent writer. The
-//! insert fallback is still race-safe: a losing `ON CONFLICT DO NOTHING` no-ops
-//! and both callers then read the winning row.
+//! insert fallback is still race-safe: a losing `ON CONFLICT DO NOTHING` inserts
+//! no row, which `exec_without_returning` reports as zero rows affected rather
+//! than an error, and both callers then read the winning row.
 
 // Rust guideline compliant 2026-07-21
 
@@ -43,7 +44,7 @@ pub async fn get_or_create_repo(
             .do_nothing()
             .to_owned(),
     )
-    .exec(db)
+    .exec_without_returning(db)
     .await?;
     repos::Entity::find()
         .filter(repos::Column::Name.eq(repo))
@@ -91,7 +92,7 @@ pub async fn get_or_create_project(
             .do_nothing()
             .to_owned(),
     )
-    .exec(db)
+    .exec_without_returning(db)
     .await?;
     projects::Entity::find()
         .filter(projects::Column::RepoId.eq(repo_row.id))

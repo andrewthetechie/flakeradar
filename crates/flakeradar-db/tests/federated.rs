@@ -1066,12 +1066,13 @@ async fn federated_creation_checks_duplicates_scope_and_corrupt_groups() {
         ))
         .await
         .expect("groups cleared");
+    let credentials = flakeradar_db::login::by_username_key(db.connection(), "fed")
+        .await
+        .expect("lookup")
+        .expect("the federated User");
     assert!(
-        db_auth::verify_login(db.connection(), "fed", "a-password-1!", now)
-            .await
-            .expect("verify")
-            .is_none(),
-        "a federated User never matches a password"
+        credentials.password_hash.is_none(),
+        "a federated User has no password"
     );
 }
 
