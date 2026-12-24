@@ -1242,6 +1242,17 @@ async fn repo_assignment_routes_list_and_store_choices() {
         let reply = send_json(&app, Method::PUT, uri, Some(payload)).await;
         assert_eq!(reply.status, status, "{uri}: {}", reply.text());
     }
+    let wrong_type = send_json(
+        &app,
+        Method::PUT,
+        "/api/admin/repos/assignment?repo=acme%2Fone",
+        Some(json!({"use_default_tracker": "yes"})),
+    )
+    .await;
+    assert_eq!(wrong_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let issue = &wrong_type.json()["detail"][0];
+    assert_eq!(issue["type"], json!("value_error"), "{issue}");
+    assert_eq!(issue["loc"], json!(["body"]), "{issue}");
     for (tracker_id, destination) in [
         (plugin.id, Some(json!("acme/custom"))),
         (plugin_default.id, None),
