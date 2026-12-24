@@ -482,7 +482,7 @@ async fn metrics_body_matches_its_snapshot() {
     let mut normalized = normalized.join("\n");
     normalized.push('\n');
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/metrics-body.json");
+        .join("tests/fixtures/metrics/body.json");
     assert_snapshot(&path, &serde_json::json!(normalized));
 }
 
