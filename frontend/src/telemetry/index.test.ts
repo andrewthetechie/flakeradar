@@ -70,9 +70,7 @@ function harness(
     addEventListener: (type, listener) => add(listeners, type, listener),
     removeEventListener: (type, listener) => listeners.get(type)?.delete(listener),
   };
-  const fetch = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) =>
-    Promise.resolve(new Response(null, { status: 204 })),
-  );
+  const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
   const timers: Timers = {
     setInterval: (handler, ms) => {
       state.interval = handler;
@@ -105,6 +103,10 @@ function harness(
   };
 }
 
+function callOf(h: Harness, index = 0): [string, RequestInit] {
+  return h.fetch.mock.calls[index] as unknown as [string, RequestInit];
+}
+
 function start(h: Harness) {
   const telemetry = startTelemetry({
     fetch: h.fetch as unknown as typeof fetch,
@@ -134,7 +136,7 @@ describe("startTelemetry", () => {
     h.advance(1_200);
     h.tick();
     expect(h.fetch).toHaveBeenCalledTimes(1);
-    const [url, init] = h.fetch.mock.calls[0] as [string, RequestInit];
+    const [url, init] = callOf(h);
     expect(url).toBe("/api/telemetry/browser");
     expect(init.method).toBe("POST");
     expect(initialHeaders(init)).toMatchObject({ "Content-Type": "application/json" });
@@ -190,7 +192,7 @@ describe("startTelemetry", () => {
     const network = telemetry.apiCall("GET", "/api/repos");
     network.done(null);
     h.tick();
-    const body = JSON.parse(String(h.fetch.mock.calls[0][1]?.body)) as {
+    const body = JSON.parse(String(callOf(h)[1].body)) as {
       records: Array<Record<string, unknown>>;
     };
     expect(body.records[0]).toEqual({
@@ -231,7 +233,7 @@ describe("startTelemetry", () => {
       colno: 0,
     });
     h.tick();
-    const body = JSON.parse(String(h.fetch.mock.calls[0][1]?.body)) as {
+    const body = JSON.parse(String(callOf(h)[1].body)) as {
       records: Array<Record<string, unknown>>;
     };
     expect(body.records).toEqual([
@@ -260,15 +262,13 @@ describe("startTelemetry", () => {
         column: 0,
       },
     ]);
-    expect(String(h.fetch.mock.calls[0][1]?.body)).not.toContain("SECRET");
+    expect(String(callOf(h)[1].body)).not.toContain("SECRET");
     telemetry.stop();
   });
 
   it("never retries and never surfaces a telemetry failure", async () => {
     const h = harness();
-    const rejecting = vi.fn((_url: string, _init?: RequestInit) =>
-      Promise.reject(new Error("collector down")),
-    );
+    const rejecting = vi.fn(() => Promise.reject(new Error("collector down")));
     const telemetry = startTelemetry({
       fetch: rejecting as unknown as typeof fetch,
       now: h.now,
@@ -285,7 +285,7 @@ describe("startTelemetry", () => {
     expect(rejecting).toHaveBeenCalledTimes(1);
     telemetry.stop();
 
-    const throwing = vi.fn((_url: string, _init?: RequestInit) => {
+    const throwing = vi.fn(() => {
       throw new Error("broken");
     });
     const second = startTelemetry({
@@ -335,7 +335,7 @@ describe("startTelemetry", () => {
     const telemetry = start(h);
     for (const callback of callbacks) callback(420);
     h.tick();
-    const body = JSON.parse(String(h.fetch.mock.calls[0][1]?.body)) as {
+    const body = JSON.parse(String(callOf(h)[1].body)) as {
       records: Array<Record<string, unknown>>;
     };
     expect(body.records[0]).toMatchObject({ type: "page_load", fcp_ms: 420 });
@@ -348,7 +348,7 @@ describe("startTelemetry", () => {
     for (let i = 0; i < 510; i++) telemetry.apiCall("GET", "/api/tests").done(200);
     h.advance(5_000_000);
     h.tick();
-    const body = JSON.parse(String(h.fetch.mock.calls[0][1]?.body)) as {
+    const body = JSON.parse(String(callOf(h)[1].body)) as {
       records: Array<Record<string, unknown>>;
     };
     expect(body.records.length).toBe(500);

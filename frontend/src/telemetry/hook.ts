@@ -109,7 +109,7 @@ export async function tracedFetch(
     const method = (init?.method ?? "GET").toUpperCase();
     call = current?.apiCall(method, route) ?? null;
   } catch {
-    call = null;
+    // Telemetry never changes the request.
   }
   let nextInit = init;
   if (call) {

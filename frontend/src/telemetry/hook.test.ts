@@ -27,9 +27,7 @@ describe("routeTemplate", () => {
 
 describe("tracedFetch", () => {
   it("makes the same request with no traceparent while telemetry is off", async () => {
-    const fetch = vi.fn((_url: string, _init?: RequestInit) =>
-      Promise.resolve(new Response(null, { status: 200 })),
-    );
+    const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 200 })));
     vi.stubGlobal("fetch", fetch);
     const response = await tracedFetch("/api/tests", "/api/tests", {
       method: "GET",
@@ -53,9 +51,7 @@ describe("tracedFetch", () => {
       stop: () => {},
     };
     setTelemetry(telemetry);
-    const fetch = vi.fn((_url: string, _init?: RequestInit) =>
-      Promise.resolve(new Response(null, { status: 201 })),
-    );
+    const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 201 })));
     vi.stubGlobal("fetch", fetch);
     await tracedFetch("/api/tests", "/api/tests?repo=a", {
       method: "post",
@@ -63,7 +59,7 @@ describe("tracedFetch", () => {
       body: "{}",
     });
     expect(calls).toEqual([{ method: "POST", route: "/api/tests" }]);
-    const init = fetch.mock.calls[0]?.[1] as RequestInit;
+    const init = (fetch.mock.calls[0] as unknown as [string, RequestInit])[1];
     const headers = init.headers as Headers;
     expect(headers.get("traceparent")).toBe(
       "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
@@ -73,9 +69,7 @@ describe("tracedFetch", () => {
     expect(done).toHaveBeenCalledWith(201);
     expect(init.credentials).toBeUndefined();
 
-    fetch.mockImplementationOnce((_url: string, _init?: RequestInit) =>
-      Promise.reject(new TypeError("offline")),
-    );
+    fetch.mockImplementationOnce(() => Promise.reject(new TypeError("offline")));
     await expect(tracedFetch("/api/repos", "/api/repos")).rejects.toThrow("offline");
     expect(done).toHaveBeenLastCalledWith(null);
   });
@@ -87,13 +81,11 @@ describe("tracedFetch", () => {
       },
       stop: () => {},
     });
-    const fetch = vi.fn((_url: string, _init?: RequestInit) =>
-      Promise.resolve(new Response(null, { status: 200 })),
-    );
+    const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 200 })));
     vi.stubGlobal("fetch", fetch);
     const response = await tracedFetch("/api/repos", "/api/repos");
     expect(response.status).toBe(200);
-    const init = fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+    const init = (fetch.mock.calls[0] as unknown as [string, RequestInit?])[1];
     expect(init?.headers).toBeUndefined();
   });
 
@@ -105,9 +97,7 @@ describe("tracedFetch", () => {
       }),
       stop: () => {},
     });
-    const fetch = vi.fn((_url: string, _init?: RequestInit) =>
-      Promise.resolve(new Response(null, { status: 200 })),
-    );
+    const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 200 })));
     vi.stubGlobal("fetch", fetch);
     const broken = "not a header list" as unknown as HeadersInit;
     await tracedFetch("/api/repos", "/api/repos", { headers: broken });

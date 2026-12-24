@@ -203,8 +203,8 @@ instance, never to the collector. The body has a version and a list of records:
 
 The browser sends the records every 10 seconds when it has any, and when the
 page is hidden. It never retries and it shows no error about telemetry. Each
-`age_ms` is how long before the send the record happened. The server uses its
-own clock, so a wrong browser clock changes nothing.
+`age_ms` is how long before the send the record happened. The server reads the
+time from its clock, so a wrong browser clock changes nothing.
 
 The dashboard creates a trace id and span id for each API call and sends the
 standard `traceparent` header. The server joins its request span to that trace
@@ -243,8 +243,7 @@ and `error.type` when it failed. An error is a log record with event name
 `code.column.number`.
 
 The browser format has no field for a URL, a query string, a search text or an
-error message, so none of them leaves the process. The server's own traces still
-carry Repo and Project names, as the [configuration
-reference](configuration.md) and the other telemetry sections describe. Repo and
-Project names are not in metric labels, and they reach the monitoring system
-where Scopes do not apply.
+error message. No such value leaves the process. The server traces still carry
+Repo and Project names, as the [configuration reference](configuration.md) and
+the other telemetry sections describe. Repo and Project names are not in metric
+labels, and they reach the monitoring system where Scopes do not apply.

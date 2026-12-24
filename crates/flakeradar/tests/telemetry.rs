@@ -581,6 +581,7 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         &collector,
         &[
             ("RUST_LOG", "trace"),
+            ("FLAKERADAR_OTEL_DASHBOARD", "true"),
             (
                 "OTEL_EXPORTER_OTLP_HEADERS",
                 "authorization=m4rk-otlp-header",
@@ -588,6 +589,7 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         ],
     );
     let webhook = format!("{}/hooks/m4rk-webhook-path", hook.uri());
+    let collector_url = collector.url();
     let pairs = [
         ("FLAKERADAR_DATABASE_URL", db.url()),
         ("FLAKERADAR_ENCRYPTION_KEY", ENCRYPTION_KEY),
@@ -599,6 +601,8 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         ("FLAKERADAR_OIDC_ISSUER", provider.issuer()),
         ("FLAKERADAR_OIDC_CLIENT_ID", MOCK_CLIENT_ID),
         ("FLAKERADAR_OIDC_CLIENT_SECRET", MOCK_CLIENT_SECRET),
+        ("FLAKERADAR_OTEL_DASHBOARD", "true"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", collector_url.as_str()),
     ];
     let server = Server::start_with_telemetry(settings(&pairs), Telemetry::off())
         .await
@@ -743,6 +747,26 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
     .await;
     // 2FA: enrolment, a login with a code and one with a recovery code.
     let second_factor = use_second_factor(&app, &signed_in.cookie).await;
+    // Browser telemetry: the markers sit in unknown fields, an unknown route,
+    // script and error type, and none may leave the process.
+    let browser = json!({"v":1,"records":[
+        {"type":"page_load","age_ms":1,"duration_ms":1,"ttfb_ms":1,"dom_ms":1,"marker":"m4rk-browser-load"},
+        {"type":"api","age_ms":1,"trace_id":"0123456789abcdef0123456789abcdef","span_id":"0123456789abcdef","method":"GET","route":"/api/m4rk-browser-route","status":200,"duration_ms":1,"url":"m4rk-browser-url"},
+        {"type":"error","age_ms":1,"error_type":"m4rk-browser-type","script":"/assets/m4rk-browser-script.js","line":1,"column":2,"message":"m4rk-browser-message"}
+    ]});
+    let browser_headers = [
+        ("content-type", "application/json"),
+        ("origin", MCP_PUBLIC_URL),
+        ("cookie", signed_in.cookie.as_str()),
+    ];
+    let browser_reply = post(
+        &app,
+        "/api/telemetry/browser",
+        &browser_headers,
+        browser.to_string(),
+    )
+    .await;
+    assert_eq!(browser_reply.status, StatusCode::NO_CONTENT);
     // A forwarded header from a peer that is not the proxy logs a warning.
     let mut forged = Request::get("/api/tests")
         .header("x-forwarded-for", CLIENT_IP)
@@ -769,6 +793,14 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
         "the logs were exported"
     );
     assert!(collector.contains("acme/allowedrepo"), "the Repo is named");
+    assert!(!collector.contains("m4rk-browser"), "a browser marker left");
+    assert!(
+        collector
+            .spans()
+            .iter()
+            .any(|span| span.name == "page.load"),
+        "the browser flow exported its page load"
+    );
     let session = signed_in.cookie.split_once('=').expect("a cookie").1;
     let verifier_and_password = [MCP_VERIFIER, MCP_PASSWORD, MOCK_CLIENT_SECRET];
     let oauth = [
@@ -801,10 +833,12 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
     {
         assert!(!collector.contains(private), "{private} left the process");
     }
-    // Only this server's own spans: no request log span and no library's.
+    // Only this server's own spans and the dashboard's: no request log span
+    // and no library's.
     for span in collector.spans() {
         assert!(
-            span.attributes.contains_key("http.request.method"),
+            span.attributes.contains_key("http.request.method")
+                || span.resource["service.name"] == "flakeradar-dashboard",
             "an unexpected span: {}",
             span.name
         );
