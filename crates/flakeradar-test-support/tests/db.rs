@@ -225,3 +225,95 @@ fn a_database_dropped_outside_a_runtime_is_removed() {
     );
     drop(runtime);
 }
+
+/// Set in the child process of the test below to the role it logs in as.
+const REFUSED_ROLE: &str = "FLAKERADAR_DB_TEST_ROLE";
+
+/// What the child prints before the name of the database it dropped.
+const DROPPED: &str = "dropped: ";
+
+/// Runs `sql` on the database `url` names.
+fn run_sql(url: &str, sql: String) {
+    block_on_db(url, |connection| async move {
+        connection.execute_unprepared(&sql).await?;
+        Ok(())
+    })
+    .expect("the statement runs");
+}
+
+/// The child's side: drops a `TestDb` whose role may no longer log in.
+fn drop_with_a_refused_login(role: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime builds");
+    let db = runtime.block_on(async { TestDb::new().await.expect("a test database") });
+    let database = database_name(db.url());
+    run_sql(db.maintenance_url(), format!("ALTER ROLE {role} NOLOGIN"));
+    drop(db);
+    // Waits for the cleanup, which runs on this runtime's blocking pool.
+    drop(runtime);
+    std::io::Write::write_fmt(
+        &mut std::io::stdout(),
+        format_args!("{DROPPED}{database}\n"),
+    )
+    .expect("stdout takes the name");
+}
+
+/// A cleanup the server refuses is given up: the drop returns without a panic
+/// and the database stays for someone to remove.
+#[test]
+fn a_cleanup_the_server_refuses_leaves_the_database_and_does_not_panic() {
+    if let Ok(role) = std::env::var(REFUSED_ROLE) {
+        drop_with_a_refused_login(&role);
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime builds");
+    let db = runtime.block_on(async { TestDb::new().await.expect("a test database") });
+    let maintenance_url = db.maintenance_url().to_owned();
+    let role = format!("refused_cleanup_{}", std::process::id());
+    run_sql(
+        &maintenance_url,
+        format!("CREATE ROLE {role} SUPERUSER LOGIN PASSWORD '{role}'"),
+    );
+    let (_, address) = url_parts(db.url());
+    let server_url = format!(
+        "postgresql://{role}:{role}@{address}/{}",
+        database_name(db.url())
+    );
+
+    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "a_cleanup_the_server_refuses_leaves_the_database_and_does_not_panic",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(REFUSED_ROLE, &role)
+        .env("FLAKERADAR_TEST_DATABASE_URL", server_url)
+        .output()
+        .expect("the child runs");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let left = text
+        .lines()
+        .find_map(|line| line.split_once(DROPPED).map(|(_, name)| name.to_owned()));
+    let stayed = left
+        .as_deref()
+        .is_some_and(|name| database_exists(&maintenance_url, name));
+
+    // The role and what it made go before anything is asserted.
+    if let Some(name) = &left {
+        run_sql(
+            &maintenance_url,
+            format!("DROP DATABASE IF EXISTS \"{name}\""),
+        );
+    }
+    run_sql(&maintenance_url, format!("DROP ROLE {role}"));
+    assert!(output.status.success(), "{text}");
+    assert!(
+        stayed,
+        "the refused cleanup removed or never named it: {text}"
+    );
+}
