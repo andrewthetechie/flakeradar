@@ -42,6 +42,18 @@ pub enum DbError {
         /// The table that was found with no `seaql_migrations` table beside it.
         detail: String,
     },
+    /// A newer FlakeRadar applied a migration this version does not know.
+    ///
+    /// The database schema is ahead of the server, so the server refuses to
+    /// touch it. Starting the newer server is one way out; restoring a backup
+    /// from before that upgrade is the way back to this version.
+    #[error(
+        "this database was migrated by a newer FlakeRadar: migration '{migration}' is unknown to this version. Start a newer FlakeRadar, or restore a backup made before the upgrade to go back to this version"
+    )]
+    NewerDatabase {
+        /// The migration version found in `seaql_migrations`.
+        migration: String,
+    },
     /// A leaderboard page whose `OFFSET` would not fit an `i64`.
     ///
     /// Request validation bounds `page` so the product fits, so a caller that

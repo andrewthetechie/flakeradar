@@ -45,7 +45,7 @@ Find your message. Each variable is in `.env`.
 | `must be a PostgreSQL URL` or `is not a URL` | `FLAKERADAR_DATABASE_URL` is wrong. | Use `postgresql://user:pass@host:5432/db`. |
 | `connecting to the database` | PostgreSQL is down, or the address or password is wrong. | See [The database is not reachable](#the-database-is-not-reachable). |
 | `this database was not created by FlakeRadar` | The database holds another application's tables. | Point `FLAKERADAR_DATABASE_URL` at an empty database. |
-| `Migration file of version '...' is missing` | A newer version of FlakeRadar migrated this database. | Run that version or a newer one. To go back to the older version, [restore a backup](backup-restore.md) that you made before the upgrade. |
+| `this database was migrated by a newer FlakeRadar` | A newer version of FlakeRadar migrated this database. The message names the unknown migration. The same refusal applies to the `admin` commands. | Run that version or a newer one. To go back to the older version, [restore a backup](backup-restore.md) that you made before the upgrade. |
 | `binding` | Another process uses the port. A release binary only. With Docker Compose a taken host port stops the container before this log line. | Stop that process, or set `FLAKERADAR_PORT`. With Docker Compose, change the host side of `ports` in `docker-compose.yml` instead, for example `127.0.0.1:8001:8000`. Use the new address in the commands of these runbooks. |
 
 After you change `.env`, create the container again. `docker compose restart`
