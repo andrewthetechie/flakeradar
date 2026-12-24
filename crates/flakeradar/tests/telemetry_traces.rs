@@ -7,7 +7,7 @@
     reason = "a test fails loudly when a double or a tracker does not behave"
 )]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::DateTime;
@@ -15,9 +15,8 @@ use flakeradar::digest::DigestWorker;
 use flakeradar::oauth::metadata::{HttpTransport, Transport as _};
 use flakeradar::oidc::{CallbackInput, ExpectedLogin, OidcClient};
 use flakeradar::settings::Secret;
-use flakeradar::telemetry::allow;
-use flakeradar::telemetry::spans::TARGET;
 use flakeradar::tracker_worker::TrackerWorker;
+use flakeradar::trackers::Tracker as _;
 use flakeradar::trackers::forgejo::ForgejoTracker;
 use flakeradar::trackers::github::GithubTracker;
 use flakeradar::trackers::gitlab::GitLabTracker;
@@ -38,13 +37,6 @@ use flakeradar_test_support::{
     ScriptedMonotonic, TEST_KEY, TestDb, flushed, make_project, make_test_case, make_tracker,
     settings, stamp, stamp_link, telemetry, until_finished, wait_until,
 };
-use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData, SpanExporter};
-use tracing::Metadata;
-use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::{Layer as _, Registry};
 use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -53,45 +45,17 @@ const TOKEN: &str = "secret-token-marker-123";
 const SYNC_TOKEN: &str = "m4rk-sync-token";
 const FILING_TOKEN: &str = "m4rk-filing-token";
 
-/// Keeps what the export layer hands to the wire.
-#[derive(Debug, Clone, Default)]
-struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-impl SpanExporter for Exported {
-    fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(batch);
-        std::future::ready(Ok(()))
-    }
-}
-
-/// Runs `work` under an always-on export layer and answers its allowed spans.
-async fn spans_of<T>(work: impl Future<Output = T>) -> (Vec<SpanData>, T) {
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_sampler(Sampler::AlwaysOn)
-        .with_simple_exporter(exported.clone())
-        .build();
-    let layer = tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("test"))
-        .with_filter(filter_fn(|metadata: &Metadata<'_>| {
-            metadata.target() == TARGET
-        }));
-    let guard = tracing::subscriber::set_default(Registry::default().with(layer));
+/// Runs `work` under the production telemetry stack and answers its spans.
+async fn spans_of<T>(work: impl Future<Output = T>) -> (Vec<ReceivedSpan>, T) {
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
     let value = work.await;
-    drop(guard);
-    let spans = exported
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let kept = spans
-        .into_iter()
-        .filter_map(allow::filter_span)
-        .collect::<Vec<_>>();
-    (kept, value)
+    flushed(&test);
+    let spans = collector.spans();
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
+    (spans, value)
 }
 
 fn row(kind: TrackerKind, address: &str) -> TrackerRow {
@@ -112,7 +76,7 @@ fn row(kind: TrackerKind, address: &str) -> TrackerRow {
 }
 
 /// One outbound span of `spans` whose peer is `kind`.
-fn outbound<'a>(spans: &'a [SpanData], kind: &str) -> &'a SpanData {
+fn outbound<'a>(spans: &'a [ReceivedSpan], kind: &str) -> &'a ReceivedSpan {
     spans
         .iter()
         .find(|span| {
@@ -122,21 +86,14 @@ fn outbound<'a>(spans: &'a [SpanData], kind: &str) -> &'a SpanData {
         .expect("the outbound span was exported")
 }
 
-fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
-    match &span
-        .attributes
-        .iter()
-        .find(|pair| pair.key.as_str() == key)?
-        .value
-    {
-        opentelemetry::Value::String(value) => Some(value.as_str()),
-        _ => None,
-    }
+/// Reads a text attribute from a span the fake collector received.
+fn attribute<'a>(span: &'a ReceivedSpan, key: &str) -> Option<&'a str> {
+    span.attributes.get(key).map(String::as_str)
 }
 
 /// Reads a text attribute from a span the fake collector received.
 fn received<'a>(span: &'a ReceivedSpan, key: &str) -> Option<&'a str> {
-    span.attributes.get(key).map(String::as_str)
+    attribute(span, key)
 }
 
 fn assert_no_traceparent(requests: &[wiremock::Request]) {
@@ -327,13 +284,14 @@ async fn oidc_calls_record_their_peer_kind_and_host_but_no_path() {
         assert_eq!(attribute(span, "server.address"), host.as_deref(), "{kind}");
         assert_eq!(attribute(span, "url.template"), None, "{kind}");
         assert!(
-            !span
-                .attributes
-                .iter()
-                .any(|pair| pair.key.as_str() == "url.path"),
+            !span.attributes.contains_key("url.path"),
             "{kind} carries no path"
         );
     }
+    assert!(
+        !provider.saw_traceparent(),
+        "FlakeRadar never sends traceparent to the identity provider"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -423,19 +381,15 @@ async fn a_webhook_delivery_links_to_the_processing_trace() {
         .find(|span| span.name == "webhook")
         .expect("the delivery span was exported");
     assert_eq!(
-        background.links.links[0]
-            .span_context
-            .trace_id()
-            .to_string(),
-        "0af7651916cd43dd8448eb211c80319c"
+        background.links.first().map(|link| link.0.as_str()),
+        Some("0af7651916cd43dd8448eb211c80319c")
     );
+    assert_eq!(received(background, "repo"), Some("acme/app"));
+    assert_eq!(received(background, "project"), Some("backend"));
     let outbound = outbound(&spans, "webhook");
     assert_eq!(attribute(outbound, "server.address"), Some("127.0.0.1"));
     assert_eq!(attribute(outbound, "url.template"), None);
-    assert_eq!(
-        outbound.span_context.trace_id(),
-        background.span_context.trace_id()
-    );
+    assert_eq!(outbound.trace_id, background.trace_id);
     let text = format!("{spans:?}");
     assert!(!text.contains("secret-path"), "the hook path left: {text}");
     let requests = server.received_requests().await.expect("a record");
@@ -766,4 +720,107 @@ async fn no_tracker_ready_opens_no_filing_trace() {
         !collector.spans().iter().any(|span| span.name == "filing"),
         "a processed Report without a ready Tracker opens no filing trace"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_webhook_retry_records_one_span_per_attempt_and_the_error_code() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook/m4rk-hook-secret"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/hook/m4rk-hook-secret"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let worker = Arc::new(
+        WebhookWorker::with_retry_delays(
+            vec![format!("{}/hook/m4rk-hook-secret", server.uri())],
+            WebhookFormat::Json,
+            "",
+            [0.0, 0.0],
+        )
+        .expect("the client builds"),
+    );
+    let link = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let (spans, ()) = spans_of(async {
+        LeaderTask::start(worker.as_ref()).await;
+        LeaderTask::enqueue(worker.as_ref(), &outcome(Some(link))).expect("enqueue");
+        until_finished(worker.queue(), 1).await;
+        LeaderTask::stop(worker.as_ref()).await.expect("stops");
+    })
+    .await;
+    let background = spans
+        .iter()
+        .find(|span| span.name == "webhook")
+        .expect("the delivery span was exported");
+    assert_eq!(attribute(background, "task"), Some("webhook"));
+    let attempts: Vec<&ReceivedSpan> = spans
+        .iter()
+        .filter(|span| {
+            attribute(span, "peer.kind") == Some("webhook")
+                && attribute(span, "http.request.method") == Some("POST")
+        })
+        .collect();
+    assert_eq!(attempts.len(), 2, "one span per attempt");
+    let failed = attempts
+        .iter()
+        .find(|span| attribute(span, "http.response.status_code") == Some("503"))
+        .expect("the failed attempt");
+    assert_eq!(attribute(failed, "error.type"), Some("503"));
+    let sent = attempts
+        .iter()
+        .find(|span| attribute(span, "http.response.status_code") == Some("200"))
+        .expect("the successful attempt");
+    assert_eq!(attribute(sent, "error.type"), None);
+    for attempt in &attempts {
+        assert_eq!(attempt.trace_id, background.trace_id);
+        assert_eq!(attribute(attempt, "server.address"), Some("127.0.0.1"));
+    }
+    let text = format!("{spans:?}");
+    assert!(!text.contains("m4rk-hook-secret"), "{text}");
+    let requests = server.received_requests().await.expect("a record");
+    assert_no_traceparent(&requests);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_tracker_call_records_its_status_or_transport_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "message": "m4rk-tracker-body"
+        })))
+        .mount(&server)
+        .await;
+    let github = GithubTracker::new(
+        row(TrackerKind::GitHub, &server.uri()),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("GitHub builds");
+    let (spans, answer) = spans_of(github.check_connection()).await;
+    assert!(answer.is_err(), "the 500 fails the check");
+    let failed = outbound(&spans, "github");
+    assert_eq!(attribute(failed, "http.response.status_code"), Some("500"));
+    assert_eq!(attribute(failed, "error.type"), Some("500"));
+    assert!(!format!("{spans:?}").contains("m4rk-tracker-body"));
+    let requests = server.received_requests().await.expect("a record");
+    assert_no_traceparent(&requests);
+
+    let unreachable = GithubTracker::new(
+        row(TrackerKind::GitHub, "http://127.0.0.1:1"),
+        Secret::new(TOKEN),
+        Http::new().expect("http"),
+    )
+    .expect("GitHub builds");
+    let (spans, answer) = spans_of(unreachable.check_connection()).await;
+    assert!(answer.is_err(), "the refused connection fails the check");
+    let failed = outbound(&spans, "github");
+    assert_eq!(attribute(failed, "http.response.status_code"), None);
+    assert_eq!(attribute(failed, "error.type"), Some("transport"));
+    assert!(!format!("{spans:?}").contains(TOKEN));
 }

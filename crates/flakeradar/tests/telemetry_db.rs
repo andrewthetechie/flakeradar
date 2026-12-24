@@ -12,21 +12,17 @@ use std::time::Duration;
 
 use flakeradar::telemetry::export::Telemetry;
 use flakeradar::telemetry::layers::{stdout_filter, trace_filter};
-use flakeradar::telemetry::spans::{self, TARGET};
+use flakeradar::telemetry::spans;
 use flakeradar::worker::{DatabaseProcessor, ReportProcessor as _};
 use flakeradar_core::model::ReportStatus;
 use flakeradar_db::processing::{ProcessOutcome, ProcessingSettings};
 use flakeradar_test_support::{
-    Collector, TestDb, flushed, make_junit, make_project, make_report, telemetry,
+    Collector, ReceivedSpan, TestDb, flushed, make_junit, make_project, make_report, telemetry,
 };
-use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData, SpanExporter};
 use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
 use tracing::Instrument as _;
+use tracing::Subscriber;
 use tracing::span::{Attributes, Id};
-use tracing::{Metadata, Subscriber};
-use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::{EnvFilter, Layer, Registry};
 
@@ -108,41 +104,16 @@ async fn a_statement_span_is_traced_under_our_span_and_never_printed() {
     );
 }
 
-/// Keeps what the export layer hands to the wire.
-#[derive(Debug, Clone, Default)]
-struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-impl SpanExporter for Exported {
-    fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(batch);
-        std::future::ready(Ok(()))
-    }
-}
-
-/// Runs `work` under an always-on export layer and answers its spans.
-async fn exported_spans_with<T>(work: impl Future<Output = T>) -> (Vec<SpanData>, T) {
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_sampler(Sampler::AlwaysOn)
-        .with_simple_exporter(exported.clone())
-        .build();
-    let layer = tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("test"))
-        .with_filter(filter_fn(|metadata: &Metadata<'_>| {
-            metadata.target() == TARGET
-        }));
-    let subscriber = Registry::default().with(layer);
-    let guard = tracing::subscriber::set_default(subscriber);
+/// Runs `work` under the production telemetry stack and answers its spans.
+async fn exported_spans_with<T>(work: impl Future<Output = T>) -> (Vec<ReceivedSpan>, T) {
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
     let outcome = work.await;
-    drop(guard);
-    let spans = exported
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    flushed(&test);
+    let spans = collector.spans();
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
     (spans, outcome)
 }
 
@@ -180,13 +151,10 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
         .find(|span| span.name == spans::REPORT)
         .expect("the processing span was exported");
     assert_eq!(
-        report_span.links.links[0]
-            .span_context
-            .trace_id()
-            .to_string(),
-        "0af7651916cd43dd8448eb211c80319c"
+        report_span.links.first().map(|link| link.0.as_str()),
+        Some("0af7651916cd43dd8448eb211c80319c")
     );
-    let trace = report_span.span_context.trace_id().to_string();
+    let trace = report_span.trace_id.clone();
     for name in [
         "parse report",
         "store run",
@@ -197,7 +165,7 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
         assert!(
             spans
                 .iter()
-                .any(|span| span.name == name && span.span_context.trace_id().to_string() == trace),
+                .any(|span| span.name == name && span.trace_id == trace),
             "the {name} operation sits in the processing trace: {:?}",
             spans
                 .iter()
@@ -205,22 +173,16 @@ async fn a_claimed_report_opens_a_linked_trace_and_an_idle_poll_opens_none() {
                 .collect::<Vec<_>>()
         );
     }
-    let outcome_field = report_span
-        .attributes
-        .iter()
-        .find(|pair| pair.key.as_str() == "report.outcome")
-        .expect("the outcome is recorded");
-    assert!(
-        matches!(&outcome_field.value, opentelemetry::Value::String(value) if value.as_str() == "processed"),
-        "{:?}",
-        outcome_field.value
+    assert_eq!(
+        report_span
+            .attributes
+            .get("report.outcome")
+            .map(String::as_str),
+        Some("processed")
     );
     assert_eq!(
         outcome.trace,
-        Some(format!(
-            "00-{trace}-{}-01",
-            report_span.span_context.span_id()
-        ))
+        Some(format!("00-{trace}-{}-01", report_span.span_id))
     );
 
     let (spans, idle) = exported_spans_with(async {
@@ -267,15 +229,9 @@ async fn a_commit_failure_records_the_error_outcome_and_nothing_is_lost() {
         .iter()
         .find(|span| span.name == spans::REPORT)
         .expect("the processing span was exported");
-    let outcome = report
-        .attributes
-        .iter()
-        .find(|pair| pair.key.as_str() == "report.outcome")
-        .expect("the outcome is recorded");
-    assert!(
-        matches!(&outcome.value, opentelemetry::Value::String(value) if value.as_str() == "error"),
-        "{:?}",
-        outcome.value
+    assert_eq!(
+        report.attributes.get("report.outcome").map(String::as_str),
+        Some("error")
     );
 }
 

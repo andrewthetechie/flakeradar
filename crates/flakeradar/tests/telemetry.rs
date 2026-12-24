@@ -32,7 +32,7 @@ use flakeradar_test_support::{
     within,
 };
 use opentelemetry::KeyValue;
-use sea_orm::{ConnectionTrait as _, DbBackend, Statement};
+use sea_orm::{ConnectionTrait as _, DbBackend, Statement, Value};
 use serde_json::json;
 use totp_rs::{Builder, Secret};
 use tracing::Instrument as _;
@@ -845,15 +845,20 @@ async fn no_secret_or_private_value_leaves_in_any_signal() {
 }
 
 /// Uploads one passing Report through `app` and answers the Report's id.
-async fn upload_through_app(app: &Router, token: &str) -> i64 {
+async fn upload_through_app(app: &Router, token: &str, run: &str) -> i64 {
     let reply = post(
         app,
-        "/api/ingest?repo=acme/app&commit_sha=c0ffee&branch=main&ci_run_id=1",
+        &format!("/api/ingest?repo=acme/app&commit_sha=c0ffee&branch=main&ci_run_id={run}"),
         &[("x-api-key", token)],
         PASSED,
     )
     .await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    assert_eq!(
+        reply.json().get("duplicate"),
+        Some(&json!(false)),
+        "the upload is a new Report, not a duplicate"
+    );
     reply
         .json()
         .get("report_id")
@@ -868,7 +873,7 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
     let collector = Collector::start();
     let first = telemetry(&collector, &[]);
     let app = traced_app(&db, &first, &[]);
-    upload_through_app(&app, &caller.token).await;
+    let first_report = upload_through_app(&app, &caller.token, "1").await;
     flushed(&first);
     let upload = collector
         .spans()
@@ -904,7 +909,16 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
     );
 
     // A manual retry must keep the upload's link and not adopt the retry request.
-    let report_id2 = upload_through_app(&app, &caller.token).await;
+    let report_id2 = upload_through_app(&app, &caller.token, "2").await;
+    assert_ne!(report_id2, first_report, "the retry is a new Report");
+    flushed(&second);
+    let second_upload_trace = collector
+        .spans()
+        .into_iter()
+        .rev()
+        .find(|span| span.name == "POST /api/ingest")
+        .map(|span| span.trace_id)
+        .expect("the second upload span");
     db.connection()
         .execute_unprepared(&format!(
             "UPDATE reports SET status = 'failed', error = 'retry me' WHERE id = {report_id2}"
@@ -943,7 +957,7 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
         .rfind(|span| span.name == "report.process")
         .expect("the retried processing span");
     assert_eq!(
-        retried_span.links[0].0, upload_trace,
+        retried_span.links[0].0, second_upload_trace,
         "the retry keeps the upload link"
     );
     assert_ne!(
@@ -1017,6 +1031,56 @@ async fn a_statement_span_leaves_without_its_sql_or_its_error_text() {
     assert_eq!(attribute(&spans[0], "db.system"), Some("postgresql"));
     assert_eq!(spans[0].status_message, "");
     assert!(!collector.contains("m4rk"));
+}
+
+/// A real failing statement has its parent and leaks neither SQL nor DB error text.
+#[tokio::test(flavor = "current_thread")]
+async fn a_real_statement_span_keeps_its_parent_and_hides_sql_and_error_text() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let parent = tracing::info_span!(target: TARGET, "list tests");
+    let answer: Result<_, sea_orm::DbErr> = async {
+        db.connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT CAST($1 AS integer)",
+                [Value::from("m4rk-db-error-value")],
+            ))
+            .await
+    }
+    .instrument(parent)
+    .await;
+    assert!(answer.is_err(), "the value is not an integer");
+    flushed(&test);
+
+    let spans = collector.spans();
+    let parent = spans
+        .iter()
+        .find(|span| span.name == "list tests")
+        .expect("the operation span");
+    let statement = spans
+        .iter()
+        .find(|span| span.name.starts_with("sea_orm."))
+        .expect("the real statement span");
+    assert_eq!(
+        statement.parent_span_id, parent.span_id,
+        "the statement sits under its operation"
+    );
+    assert_eq!(
+        statement.status_message, "",
+        "the error description is cleared"
+    );
+    assert_eq!(
+        statement.attributes.get("db.statement"),
+        None,
+        "SQL text is not exported"
+    );
+    assert!(!collector.contains("m4rk-db-error-value"));
+    assert!(!collector.contains("CAST"));
+    test.into_telemetry()
+        .shutdown(Duration::from_millis(100))
+        .await;
 }
 
 /// A request, an upload and its processing, as stdout shows them.
