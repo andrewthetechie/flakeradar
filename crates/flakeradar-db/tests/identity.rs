@@ -12,9 +12,12 @@
 
 use flakeradar_db::entities::{projects, repos};
 use flakeradar_db::{DbError, DbSettings, connect, get_or_create_project, get_or_create_repo};
-use flakeradar_test_support::TestDb;
+use flakeradar_test_support::{TestDb, wait_until};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
-use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait as _, Statement};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait as _, Statement,
+    TransactionTrait as _,
+};
 
 /// A fixed instant, so a stored `created_at` never depends on the clock.
 fn at() -> DateTimeWithTimeZone {
@@ -199,4 +202,103 @@ async fn get_or_create_repo_selects_first_when_it_exists() {
         .await
         .expect("the existing Repo is read, not inserted");
     assert_eq!(again.id, first.id);
+}
+
+/// Waits until a statement on another connection is blocked on a row lock.
+async fn wait_for_lock_wait(db: &TestDb, sql_fragment: &str) {
+    let connection = db.connection().clone();
+    wait_until("a statement waits on a row lock", || {
+        let connection = connection.clone();
+        let fragment = sql_fragment.to_owned();
+        async move {
+            let row = connection
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+                          WHERE datname = current_database() \
+                            AND wait_event_type = 'Lock' \
+                            AND query ILIKE '%{fragment}%'"
+                    ),
+                ))
+                .await
+                .expect("the lock probe runs")
+                .expect("one row");
+            row.try_get::<i64>("", "n").expect("count") > 0
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn get_or_create_repo_returns_the_row_a_concurrent_insert_commits() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let holder = db
+        .connection()
+        .begin()
+        .await
+        .expect("a holding transaction");
+    holder
+        .execute_unprepared("INSERT INTO repos (name, created_at) VALUES ('acme/race', now())")
+        .await
+        .expect("the holder inserts the Repo");
+    let connection = db.connection().clone();
+    let loser =
+        tokio::spawn(async move { get_or_create_repo(&connection, "acme/race", at()).await });
+    wait_for_lock_wait(&db, r#"INSERT INTO "repos""#).await;
+    holder.commit().await.expect("the holder commits");
+
+    let repo = loser
+        .await
+        .expect("the task finishes")
+        .expect("the losing insert reads the committed Repo");
+    assert_eq!(repo.name, "acme/race");
+    assert_eq!(
+        repos::Entity::find()
+            .count(db.connection())
+            .await
+            .expect("a count"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn get_or_create_project_returns_the_row_a_concurrent_insert_commits() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let repo = get_or_create_repo(db.connection(), "acme/race", at())
+        .await
+        .expect("a Repo");
+    let holder = db
+        .connection()
+        .begin()
+        .await
+        .expect("a holding transaction");
+    holder
+        .execute_unprepared(&format!(
+            "INSERT INTO projects (repo_id, name, root, created_at) \
+             VALUES ({}, 'backend', '', now())",
+            repo.id
+        ))
+        .await
+        .expect("the holder inserts the Project");
+    let connection = db.connection().clone();
+    let loser = tokio::spawn(async move {
+        get_or_create_project(&connection, "acme/race", "backend", at()).await
+    });
+    wait_for_lock_wait(&db, r#"INSERT INTO "projects""#).await;
+    holder.commit().await.expect("the holder commits");
+
+    let project = loser
+        .await
+        .expect("the task finishes")
+        .expect("the losing insert reads the committed Project");
+    assert_eq!(project.name, "backend");
+    assert_eq!(project.repo_id, repo.id);
+    assert_eq!(
+        projects::Entity::find()
+            .count(db.connection())
+            .await
+            .expect("a count"),
+        1
+    );
 }

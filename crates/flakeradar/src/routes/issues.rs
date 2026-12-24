@@ -24,6 +24,7 @@ use crate::caller::Auth;
 use crate::error::{ApiResult, RouteResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Validate};
 use crate::routes::{JobPath, TestPath};
+use crate::telemetry::spans;
 
 /// The two Issue link routes of a Test or a Job.
 pub fn router() -> Router<AppState> {
@@ -149,6 +150,7 @@ async fn write_link(
             );
         }
     };
+    name_linked(&out);
     Ok(Json(out))
 }
 
@@ -178,6 +180,14 @@ pub async fn unlink_test(
     ApiPath(path): ApiPath<TestPath>,
 ) -> RouteResult<Json<LinkedOut>> {
     clear_link(&state, &auth, EntityKind::Test, path.test_id).await
+}
+
+/// Names the Repo of the row a link was written on.
+fn name_linked(row: &LinkedOut) {
+    match row {
+        LinkedOut::Test(test) => spans::name_repo(&test.repo, Some(&test.project)),
+        LinkedOut::Job(job) => spans::name_repo(&job.repo, None),
+    }
 }
 
 /// The two unlink routes' one write, for the same reason [`write_link`] is one.
@@ -215,6 +225,7 @@ async fn clear_link(
         }
         Err(error) => return Err(error.into()),
     };
+    name_linked(&out);
     Ok(Json(out))
 }
 

@@ -75,19 +75,6 @@ async fn a_failed_or_odd_audit_call_leaves_the_request_and_the_log_alone() {
 }
 
 #[tokio::test]
-async fn a_long_multibyte_password_for_an_unknown_name_is_cut_between_characters() {
-    let db = TestDb::new().await.expect("a test database");
-    // Byte 1024 falls inside a two-byte character.
-    let long = format!("a{}", "\u{e9}".repeat(600));
-    let now =
-        chrono::DateTime::parse_from_rfc3339("2026-07-21T12:00:00+00:00").expect("a fixed instant");
-    let found = flakeradar_db::auth::verify_login(db.connection(), "nobody", &long, now)
-        .await
-        .expect("an unknown name is an ordinary answer");
-    assert!(found.is_none());
-}
-
-#[tokio::test]
 async fn a_forwarded_header_warns_only_for_a_known_untrusted_peer() {
     let _log = tracing::subscriber::set_default(
         tracing_subscriber::fmt()

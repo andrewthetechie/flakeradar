@@ -298,16 +298,21 @@ fn a_report_with_no_usable_upload_context_has_no_link() {
 
 /// The request span of one call that sent `traceparent`, run for `caller`.
 async fn request(caller: Option<&Caller>) -> SpanData {
+    request_sending(
+        caller,
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    )
+    .await
+}
+
+async fn request_sending(caller: Option<&Caller>, traceparent: &str) -> SpanData {
     let exported = Exported::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exported.clone())
         .build();
     let export = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
     let _guard = tracing::subscriber::set_default(Registry::default().with(export));
-    let trace = RequestTrace::new(
-        spans::server(&Method::GET, None),
-        Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_owned()),
-    );
+    let trace = RequestTrace::new(spans::server(&Method::GET, None), Some(traceparent));
     trace.run(caller, async {}).await;
     drop(trace);
     let span = exported.0.lock().expect("the batch").first().cloned();
@@ -322,6 +327,18 @@ async fn only_a_known_caller_joins_the_clients_trace() {
     assert_eq!(joined.span_context.trace_id().to_string(), sent);
     assert!(joined.parent_span_is_remote);
     let fresh = request(None).await;
+    assert_ne!(fresh.span_context.trace_id().to_string(), sent);
+}
+
+#[tokio::test]
+async fn a_later_version_joins_and_a_value_too_long_to_be_one_is_not_read() {
+    let caller = Caller::user(1, "u", AccessLevel::Read, Scope::All);
+    let sent = "0af7651916cd43dd8448eb211c80319c";
+    let later = format!("01-{sent}-b7ad6b7169203331-01-more");
+    let joined = request_sending(Some(&caller), &later).await;
+    assert_eq!(joined.span_context.trace_id().to_string(), sent);
+    let long = format!("{later}{}", "x".repeat(100));
+    let fresh = request_sending(Some(&caller), &long).await;
     assert_ne!(fresh.span_context.trace_id().to_string(), sent);
 }
 

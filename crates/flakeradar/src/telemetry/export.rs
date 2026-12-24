@@ -12,7 +12,7 @@ use bytes::Bytes;
 use opentelemetry::logs::LoggerProvider as _;
 use opentelemetry::metrics::{Meter, MeterProvider as _};
 use opentelemetry::trace::{Link, SpanKind, TraceContextExt as _, TraceId, TracerProvider as _};
-use opentelemetry::{Context, KeyValue};
+use opentelemetry::{Context, Key, KeyValue};
 use opentelemetry_http::{HttpClient, HttpError};
 use opentelemetry_otlp::{
     Compression, LogExporter, MetricExporter, Protocol, RetryPolicy, SpanExporter,
@@ -21,7 +21,7 @@ use opentelemetry_otlp::{
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{self, BatchLogProcessor, SdkLoggerProvider};
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::metrics::{Instrument, PeriodicReader, SdkMeterProvider, Stream};
 use opentelemetry_sdk::trace::{
     self, BatchSpanProcessor, IdGenerator as _, RandomIdGenerator, Sampler, SamplingResult,
     SdkTracerProvider, ShouldSample, SpanData,
@@ -152,6 +152,11 @@ impl Telemetry {
         L: Layer<Registry> + Send + Sync + 'static,
     {
         let subscriber = Registry::default().with(stdout);
+        // A signal that is off adds its layer as `None`, which takes every
+        // span. With all of them off, spans that stdout hides must not exist.
+        if self.traces.is_none() && self.logs.is_none() && self.meter().is_none() {
+            return Dispatch::new(subscriber);
+        }
         let subscriber = subscriber.with(self.traces.as_ref().map(traced));
         let subscriber = subscriber.with(self.logs.as_ref().map(|provider| {
             LogRecords::new(provider.logger(SCOPE)).with_filter(layers::log_filter(log_filter))
@@ -477,7 +482,17 @@ fn meter_provider(
     Ok(SdkMeterProvider::builder()
         .with_resource(resource)
         .with_reader(reader)
+        .with_view(listed_labels)
         .build())
+}
+
+/// The metric side of the allow-list: an instrument keeps only its own labels.
+fn listed_labels(instrument: &Instrument) -> Option<Stream> {
+    let labels = allow::metric_labels(instrument.name());
+    Stream::builder()
+        .with_allowed_attribute_keys(labels.iter().copied().map(Key::from_static_str))
+        .build()
+        .ok()
 }
 
 fn logger_provider(
@@ -505,14 +520,23 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
+    use axum::http::Request;
+    use bytes::Bytes;
+    use opentelemetry::Context;
     use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry::trace::{
+        SpanContext, SpanId, SpanKind, TraceContextExt as _, TraceFlags, TraceId, TraceState,
+    };
+    use opentelemetry_http::HttpClient as _;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use opentelemetry_sdk::trace::SpanData;
+    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample as _};
     use tracing_subscriber::EnvFilter;
 
-    use super::{ExportError, SHUTDOWN_LIMIT, Telemetry};
+    use super::{ExportError, OwnDecision, SHUTDOWN_LIMIT, Telemetry, sender};
+    use crate::settings::Secret;
     use crate::settings::telemetry::{
-        BatchSettings, ExportSettings, SamplerSetting, TelemetrySettings,
+        BatchSettings, ExportSettings, SamplerSetting, SignalSettings, TelemetrySettings,
     };
     use crate::telemetry::TelemetryHandle;
     use crate::telemetry::browser::{BrowserError, BrowserSink};
@@ -575,6 +599,97 @@ mod tests {
             })),
             ..TelemetrySettings::default()
         }
+    }
+
+    /// The decision of `setting` for a span under a parent with `flags`.
+    fn decision(setting: SamplerSetting, remote: bool, sampled: bool) -> SamplingDecision {
+        let flags = if sampled {
+            TraceFlags::SAMPLED
+        } else {
+            TraceFlags::default()
+        };
+        let parent = Context::new().with_remote_span_context(SpanContext::new(
+            TraceId::from(7_u128),
+            SpanId::from(9_u64),
+            flags,
+            remote,
+            TraceState::default(),
+        ));
+        OwnDecision::from(setting)
+            .should_sample(
+                Some(&parent),
+                TraceId::from(7_u128),
+                "span",
+                &SpanKind::Internal,
+                &[],
+                &[],
+            )
+            .decision
+    }
+
+    #[test]
+    fn a_remote_parent_never_decides_and_a_local_one_does() {
+        use SamplingDecision::{Drop, RecordAndSample};
+        let never = SamplerSetting::ParentRatio(0.0);
+        assert_eq!(decision(never, true, true), Drop);
+        assert_eq!(
+            decision(SamplerSetting::ParentAlwaysOn, true, false),
+            RecordAndSample
+        );
+        assert_eq!(decision(never, false, true), RecordAndSample);
+        assert_eq!(decision(SamplerSetting::ParentAlwaysOn, false, false), Drop);
+        assert_eq!(decision(SamplerSetting::AlwaysOff, false, true), Drop);
+        assert_eq!(
+            decision(SamplerSetting::AlwaysOn, false, false),
+            RecordAndSample
+        );
+        assert_eq!(
+            decision(SamplerSetting::Ratio(1.0), true, false),
+            RecordAndSample
+        );
+        assert_eq!(decision(SamplerSetting::ParentAlwaysOff, true, true), Drop);
+    }
+
+    /// The exporter reads header variables itself and hands them over with the
+    /// request; only the checked headers may leave.
+    #[tokio::test]
+    async fn the_client_sends_only_the_checked_headers() {
+        let collector = flakeradar_test_support::Collector::start();
+        let url = format!("{}/v1/traces", collector.url());
+        let signal = SignalSettings {
+            endpoint: url.parse().expect("a URL"),
+            headers: vec![("x-own".to_owned(), Secret::new("checked"))],
+            timeout: Duration::from_secs(10),
+            gzip: false,
+            ca_pem: None,
+        };
+        let request = Request::post(&url)
+            .header("content-type", "application/x-protobuf")
+            .header("x-from-the-environment", "unchecked")
+            .body(Bytes::new())
+            .expect("a request");
+        // The blocking client is built and used off the runtime.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let sender = sender(&signal).expect("a client");
+                    assert_eq!(format!("{sender:?}"), "Sender { .. }");
+                    futures_util::FutureExt::now_or_never(sender.send_bytes(request))
+                        .expect("a blocking client finishes at once")
+                        .expect("the collector answers");
+                })
+                .join()
+                .expect("the request is sent");
+        });
+        let requests = collector.requests();
+        let names: Vec<&str> = requests[0]
+            .headers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(names.contains(&"x-own"), "{names:?}");
+        assert!(names.contains(&"content-type"), "{names:?}");
+        assert!(!names.contains(&"x-from-the-environment"), "{names:?}");
     }
 
     #[tokio::test]

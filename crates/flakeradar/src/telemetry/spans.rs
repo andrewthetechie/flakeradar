@@ -123,20 +123,41 @@ impl BackgroundTask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceLink(SpanContext);
 
+/// The methods a span names. Any other is a client's own text.
+const METHODS: [Method; 9] = [
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PUT,
+    Method::DELETE,
+    Method::CONNECT,
+    Method::OPTIONS,
+    Method::TRACE,
+    Method::PATCH,
+];
+
 /// The span of one request. `route` is `None` for a path no route matched.
+///
+/// A method outside the standard ones is recorded as `_OTHER` and named `HTTP`,
+/// so a client cannot put text of its own into an export.
 ///
 /// The fields a handler fills later are declared here: the status, the MCP tool,
 /// the Repo, the Project and the Caller.
 #[must_use]
 pub fn server(method: &Method, route: Option<&str>) -> Span {
-    let name = route.map_or_else(|| method.to_string(), |route| format!("{method} {route}"));
+    let (method, short) = if METHODS.contains(method) {
+        (method.as_str(), method.as_str())
+    } else {
+        ("_OTHER", "HTTP")
+    };
+    let name = route.map_or_else(|| short.to_owned(), |route| format!("{short} {route}"));
     let span = tracing::info_span!(
         target: TARGET,
         HTTP_SERVER,
         otel.name = %name,
         otel.kind = "server",
         otel.status_code = field::Empty,
-        http.request.method = %method,
+        http.request.method = method,
         http.route = field::Empty,
         http.response.status_code = field::Empty,
         error.type = field::Empty,
@@ -187,6 +208,15 @@ pub fn outbound(method: &Method, peer: Peer, url: Option<&Url>, template: Option
         span.record("url.template", template);
     }
     span
+}
+
+/// Records the status a request was answered with. A server error marks the span.
+pub fn finish_server(span: &Span, status: u16) {
+    span.record("http.response.status_code", status);
+    if status >= 500 {
+        span.record("error.type", field::display(status));
+        span.record("otel.status_code", "ERROR");
+    }
 }
 
 /// Records how an outbound try ended. `None` is a transport failure.
@@ -282,6 +312,10 @@ fn sampled(context: &Context) -> Option<SpanContext> {
     (span.is_valid() && span.is_sampled()).then_some(span)
 }
 
+/// The lengths a `traceparent` can have: 55 bytes in version 00, and a little
+/// more for a later version, which may append fields.
+const TRACEPARENT_LENGTH: std::ops::RangeInclusive<usize> = 55..=64;
+
 /// One `traceparent` value as the carrier the propagator reads.
 struct Traceparent<'a>(&'a str);
 
@@ -310,14 +344,20 @@ fn link_of(traceparent: &str) -> Option<TraceLink> {
 #[derive(Debug, Clone)]
 pub struct RequestTrace {
     span: Span,
-    traceparent: Option<String>,
+    parent: Option<TraceLink>,
 }
 
 impl RequestTrace {
-    /// Holds `span` and the `traceparent` the request sent.
+    /// Holds `span` and what the request's `traceparent` names.
+    ///
+    /// The header is untrusted and kept for the whole request, so only the
+    /// parsed context is held, and a value of an impossible length is not read.
     #[must_use]
-    pub fn new(span: Span, traceparent: Option<String>) -> Self {
-        Self { span, traceparent }
+    pub fn new(span: Span, traceparent: Option<&str>) -> Self {
+        let parent = traceparent
+            .filter(|value| TRACEPARENT_LENGTH.contains(&value.len()))
+            .and_then(link_of);
+        Self { span, parent }
     }
 
     /// The request's span.
@@ -331,7 +371,7 @@ impl RequestTrace {
     pub fn run<F: Future>(&self, caller: Option<&Caller>, next: F) -> Instrumented<F> {
         if let Some(caller) = caller {
             name_caller(&self.span, caller);
-            if let Some(TraceLink(parent)) = self.traceparent.as_deref().and_then(link_of) {
+            if let Some(TraceLink(parent)) = self.parent.clone() {
                 // It fails only when no exporter layer holds the span, and then
                 // there is no trace to join.
                 let _ = self

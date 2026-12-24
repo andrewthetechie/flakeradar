@@ -94,7 +94,9 @@ describe("provider button", () => {
       render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
       await user.click(screen.getByRole("button", { name: "Sign in with Keycloak" }));
       await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected));
-      expect(screen.getByRole("alert")).toHaveFocus();
+      // The alert takes focus in an effect that lands after the refusal
+      // renders; waitFor is what proves the move, not the timing.
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveFocus());
       expect(screen.getByLabelText("Username")).not.toHaveFocus();
       expect(assign).not.toHaveBeenCalled();
       cleanup();
@@ -173,7 +175,8 @@ describe("single-use link page", () => {
     );
     expect(named.closest("p")).not.toHaveTextContent("Group mapping");
     expect(button).toBeEnabled();
-    expect(button).toHaveFocus();
+    // The button takes focus in an effect that lands after carol renders.
+    await waitFor(() => expect(button).toHaveFocus());
     // The password form is not the main way while a valid link is open.
     expect(screen.queryByLabelText("Username")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Sign in with a password instead" }));
@@ -202,7 +205,7 @@ describe("single-use link page", () => {
       stubCalls(({ url }) => (url === "/api/auth/link" ? reply() : unmatched(url)));
       render(<LoginPage captchaAvailable provider={provider} onSignedIn={async () => {}} />);
       await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected));
-      expect(screen.getByRole("alert")).toHaveFocus();
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveFocus());
       expect(screen.getByRole("button", { name: "Sign in with Keycloak" })).toBeDisabled();
       expect(window.location.search).toBe("");
       cleanup();
