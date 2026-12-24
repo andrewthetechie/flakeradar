@@ -18,6 +18,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use flakeradar::app::{AppState, build_app};
 use flakeradar::server::Server;
+use flakeradar::settings::telemetry::TelemetryWarning;
 use flakeradar::telemetry::export::{SHUTDOWN_LIMIT, Telemetry};
 use flakeradar::telemetry::spans::TARGET;
 use flakeradar_core::auth::AccessLevel;
@@ -50,6 +51,35 @@ async fn a_server_given_telemetry_serves_and_stops() {
         .serve(async {})
         .await
         .expect("it stops at the shutdown signal");
+}
+
+#[tokio::test]
+async fn a_start_names_each_telemetry_setting_that_does_less_than_it_says() {
+    let db = TestDb::new().await.expect("a test database");
+    let collector = Collector::start();
+    let test = telemetry(&collector, &[]);
+    let mut settings = settings(&[
+        ("FLAKERADAR_DATABASE_URL", db.url()),
+        ("FLAKERADAR_PORT", "0"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url()),
+        ("OTEL_PROPAGATORS", "b3"),
+    ]);
+    // No variable turns the dashboard on yet.
+    settings
+        .telemetry
+        .warnings
+        .push(TelemetryWarning::DashboardWithoutTraces);
+    let server = Server::start_with_telemetry(settings, Telemetry::off())
+        .await
+        .expect("the server starts");
+    server.serve(async {}).await.expect("it stops");
+
+    let stdout = test.stdout();
+    assert!(stdout.contains("OTEL_PROPAGATORS"), "{stdout}");
+    assert!(
+        stdout.contains("dashboard telemetry needs trace export"),
+        "{stdout}"
+    );
 }
 
 /// One exported span, one log record and one measurement.
