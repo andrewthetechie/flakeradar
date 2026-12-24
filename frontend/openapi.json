@@ -1095,6 +1095,16 @@
         ],
         "type": "string"
       },
+      "ForgeSource": {
+        "description": "Where a Repo's effective source Forge came from.",
+        "enum": [
+          "manual",
+          "tracker",
+          "upload",
+          "pipeline"
+        ],
+        "type": "string"
+      },
       "GroupMappingListOut": {
         "description": "The Group mapping rules.",
         "properties": {
@@ -2497,8 +2507,12 @@
       },
       "RepoAssignmentIn": {
         "additionalProperties": false,
-        "description": "The Repo assignment request body.\n\nEvery PUT replaces `use_default_tracker`, `tracker_id` and `destination`;\nsend the current choice as well. The Forge pair is kept when both fields\nare absent and cleared when both are `null`.",
+        "description": "The Repo assignment request body.\n\nEvery PUT replaces `use_default_tracker`, `tracker_id` and `destination`;\nsend the current choice as well. The Forge pair is kept when both fields\nare absent and cleared when both are `null`. `clear_upload_forge` clears\nthe upload Forge pair; the next JUnit upload that names a Forge sets it\nagain.",
         "properties": {
+          "clear_upload_forge": {
+            "description": "Clear the upload Forge pair; the next JUnit upload that names a Forge sets it again.",
+            "type": "boolean"
+          },
           "destination": {
             "description": "The Repo's own Destination override.",
             "type": [
@@ -2596,6 +2610,17 @@
               }
             ]
           },
+          "effective_forge_source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ForgeSource",
+                "description": "Where the effective source Forge came from, when one resolves."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "effective_tracker_id": {
             "description": "The effective Tracker, when one resolves.",
             "format": "int32",
@@ -2657,6 +2682,24 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "upload_forge_address": {
+            "description": "The Forge web address the newest JUnit upload of the Repo named, when one did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upload_forge_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ForgeKind",
+                "description": "The Forge kind the newest JUnit upload of the Repo named, when one did."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "use_default_tracker": {
@@ -6032,6 +6075,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The Forge kind the upload names: github, gitlab or forgejo",
+            "in": "query",
+            "name": "forge_kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The Forge web base the upload names",
+            "in": "query",
+            "name": "forge_address",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -6051,7 +6112,7 @@
             "description": "The upload exceeds 20 MB"
           },
           "422": {
-            "description": "An unusable name, or a body that is not JUnit XML"
+            "description": "An unusable name, a bad Forge pair, or a body that is not JUnit XML"
           }
         },
         "security": [

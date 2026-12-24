@@ -63,6 +63,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0014_tracker_write_keys.sql"),
     ),
     (
+        "0015_upload_forge",
+        include_str!("../migrations/0015_upload_forge.sql"),
+    ),
+    (
         "0016_report_trace_context",
         include_str!("../migrations/0016_report_trace_context.sql"),
     ),

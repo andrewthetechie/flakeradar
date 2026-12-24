@@ -2,8 +2,8 @@ name: "FlakeRadar: report JUnit results"
 description: >-
   Upload one or more JUnit XML files to FlakeRadar, each matched file as its own
   Report, with the run's own metadata (repo, commit SHA, branch, CI run id, CI run
-  attempt, ci_job_id, pipeline, default branch) computed from the runner
-  environment. Writes the accepted Report ids as the report_ids output. Reporting
+  attempt, ci_job_id, pipeline, default branch, Forge kind and Forge address)
+  computed from the runner environment. Writes the accepted Report ids as the report_ids output. Reporting
   does not fail the build unless fail-on-error is true.
 inputs:
   url:

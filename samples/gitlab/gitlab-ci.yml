@@ -74,6 +74,8 @@ flakeradar:report:
 #         --data-urlencode "ci_job_id=$CI_JOB_ID" \
 #         --data-urlencode "pipeline=$CI_CONFIG_PATH" \
 #         --data-urlencode "default_branch=$CI_DEFAULT_BRANCH" \
+#         --data-urlencode "forge_kind=gitlab" \
+#         --data-urlencode "forge_address=$CI_SERVER_URL" \
 #         "http://query.invalid/" 2>/dev/null || true)
 #       QUERY=${QUERY#'http://query.invalid/?'}
 #       HEADER=$(mktemp)

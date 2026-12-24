@@ -25,7 +25,8 @@ use flakeradar_test_support::{
 };
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait as _, EntityTrait, PaginatorTrait as _, QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait as _, DbBackend, EntityTrait, PaginatorTrait as _, QueryFilter,
+    QueryOrder, Statement,
 };
 use serde_json::{Value, json};
 
@@ -109,6 +110,23 @@ fn passing_report() -> Vec<u8> {
     make_junit(&[("t1", "passed")])
 }
 
+/// One refused upload Forge pair, with the `loc` field and message it must answer.
+struct ForgeCase {
+    params: &'static [(&'static str, &'static str)],
+    field: &'static str,
+    message: &'static str,
+}
+
+/// The Repo row named `name`.
+async fn stored_repo(db: &TestDb, name: &str) -> repos::Model {
+    repos::Entity::find()
+        .filter(repos::Column::Name.eq(name))
+        .one(db.connection())
+        .await
+        .expect("the Repo row reads")
+        .expect("the Repo exists")
+}
+
 /// Every Report the database holds, oldest first.
 async fn stored_reports(db: &TestDb) -> Vec<reports::Model> {
     reports::Entity::find()
@@ -117,6 +135,24 @@ async fn stored_reports(db: &TestDb) -> Vec<reports::Model> {
         .all(db.connection())
         .await
         .expect("the Report rows")
+}
+
+/// The detail of the newest accepted `report.upload` Audit row.
+async fn latest_upload_audit_detail(db: &TestDb) -> Option<Value> {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT detail::text AS detail FROM audit_events \
+             WHERE action = 'report.upload' AND outcome = 'ok' \
+             ORDER BY id DESC LIMIT 1"
+                .to_owned(),
+        ))
+        .await
+        .expect("the audit row reads")
+        .expect("an audit row exists");
+    let detail: Option<String> = row.try_get("", "detail").expect("a detail");
+    detail.map(|text| serde_json::from_str(&text).expect("JSON detail"))
 }
 
 #[tokio::test]
@@ -599,7 +635,10 @@ async fn ingest_multipart_upload() {
 
     let request = axum::http::Request::builder()
         .method(Method::POST)
-        .uri(ingest_uri(&[]))
+        .uri(ingest_uri(&[
+            ("forge_kind", "gitlab"),
+            ("forge_address", "https://gitlab.example/"),
+        ]))
         .header("x-api-key", write_token(&db))
         .header(
             "content-type",
@@ -612,6 +651,276 @@ async fn ingest_multipart_upload() {
     assert_eq!(
         stored_reports(&db).await.first().expect("one Report").body,
         passing_report()
+    );
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(repo.upload_forge_kind.as_deref(), Some("gitlab"));
+    assert_eq!(
+        repo.upload_forge_address.as_deref(),
+        Some("https://gitlab.example")
+    );
+}
+
+#[tokio::test]
+async fn ingest_refuses_a_bad_upload_forge_pair_or_address() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let cases = [
+        ForgeCase {
+            params: &[("forge_kind", "gitlab")],
+            field: "forge_kind",
+            message: "forge_kind and forge_address must be set together",
+        },
+        ForgeCase {
+            params: &[("forge_address", "https://gitlab.example")],
+            field: "forge_kind",
+            message: "forge_kind and forge_address must be set together",
+        },
+        ForgeCase {
+            params: &[
+                ("forge_kind", "bitbucket"),
+                ("forge_address", "https://bitbucket.example"),
+            ],
+            field: "forge_kind",
+            message: "Input should be 'github', 'gitlab' or 'forgejo'",
+        },
+        ForgeCase {
+            params: &[
+                ("forge_kind", "gitlab"),
+                ("forge_address", "gitlab.example"),
+            ],
+            field: "forge_address",
+            message: "address must be an absolute",
+        },
+        ForgeCase {
+            params: &[
+                ("forge_kind", "gitlab"),
+                ("forge_address", "https://user:pass@gitlab.example"),
+            ],
+            field: "forge_address",
+            message: "address must not contain a username or password",
+        },
+        ForgeCase {
+            params: &[
+                ("forge_kind", "gitlab"),
+                ("forge_address", "https://gitlab.example?x=1"),
+            ],
+            field: "forge_address",
+            message: "address must not contain a query or fragment",
+        },
+    ];
+    for case in cases {
+        let reply = ingest(&app, case.params, passing_report()).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            case.params
+        );
+        let body = reply.json();
+        assert_eq!(body["detail"][0]["loc"], json!(["query", case.field]));
+        let msg = body["detail"][0]["msg"].as_str().unwrap_or_default();
+        assert!(msg.contains(case.message), "{:?}: {msg}", case.params);
+    }
+    assert!(
+        stored_reports(&db).await.is_empty(),
+        "a refused upload stores no Report"
+    );
+    let blank = ingest(
+        &app,
+        &[("forge_kind", " "), ("forge_address", "")],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(blank.status, StatusCode::ACCEPTED, "{}", blank.text());
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(repo.upload_forge_kind, None);
+    assert_eq!(repo.upload_forge_address, None);
+    assert_eq!(stored_reports(&db).await.len(), 1);
+}
+
+#[tokio::test]
+async fn ingest_refuses_unsafe_upload_forge_addresses() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let prefix = "https://gitlab.example/";
+    let too_long = format!("{prefix}{}", "a".repeat(2049 - prefix.len()));
+    assert_eq!(too_long.chars().count(), 2049);
+    let cases = [
+        (
+            "https://gitlab.example/#top",
+            "address must not contain a query or fragment",
+        ),
+        (
+            "javascript:alert(1)",
+            "address must start with http:// or https://",
+        ),
+        (
+            "https://gitlab.example/a\u{0007}b",
+            "address must not contain whitespace or control characters",
+        ),
+        (too_long.as_str(), "address must be at most 2048 characters"),
+    ];
+    for (address, message) in cases {
+        let reply = ingest(
+            &app,
+            &[("forge_kind", "gitlab"), ("forge_address", address)],
+            passing_report(),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{address}");
+        let body = reply.json();
+        assert_eq!(body["detail"][0]["loc"], json!(["query", "forge_address"]));
+        let msg = body["detail"][0]["msg"].as_str().unwrap_or_default();
+        assert!(msg.contains(message), "{address}: {msg}");
+    }
+    assert!(
+        stored_reports(&db).await.is_empty(),
+        "a refused upload stores no Report"
+    );
+}
+
+#[tokio::test]
+async fn an_upload_audit_names_the_upload_forge_only_when_it_changed() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let first = ingest(
+        &app,
+        &[
+            ("commit_sha", "sha-one"),
+            ("forge_kind", "gitlab"),
+            ("forge_address", "https://gitlab.example"),
+        ],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.text());
+    assert_eq!(
+        latest_upload_audit_detail(&db).await,
+        Some(json!({
+            "upload_forge": {"kind": "gitlab", "address": "https://gitlab.example"}
+        }))
+    );
+
+    let same = ingest(
+        &app,
+        &[
+            ("commit_sha", "sha-two"),
+            ("forge_kind", "gitlab"),
+            ("forge_address", "https://gitlab.example"),
+        ],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(same.status, StatusCode::ACCEPTED, "{}", same.text());
+    assert_eq!(
+        latest_upload_audit_detail(&db).await,
+        None,
+        "an upload that keeps the same Forge does not name it"
+    );
+
+    let changed = ingest(
+        &app,
+        &[
+            ("commit_sha", "sha-three"),
+            ("forge_kind", "forgejo"),
+            ("forge_address", "https://codeberg.org"),
+        ],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::ACCEPTED, "{}", changed.text());
+    assert_eq!(
+        latest_upload_audit_detail(&db).await,
+        Some(json!({
+            "upload_forge": {"kind": "forgejo", "address": "https://codeberg.org"}
+        }))
+    );
+
+    let no_forge = ingest(&app, &[("commit_sha", "sha-four")], passing_report()).await;
+    assert_eq!(no_forge.status, StatusCode::ACCEPTED, "{}", no_forge.text());
+    assert_eq!(latest_upload_audit_detail(&db).await, None);
+}
+
+#[tokio::test]
+async fn the_newest_upload_forge_wins_and_forge_less_or_duplicate_uploads_leave_it() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let app = test_app(&db);
+    let first = ingest(
+        &app,
+        &[
+            ("commit_sha", "sha-one"),
+            ("forge_kind", "gitlab"),
+            ("forge_address", "https://gitlab.example/"),
+        ],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.text());
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(repo.upload_forge_kind.as_deref(), Some("gitlab"));
+    assert_eq!(
+        repo.upload_forge_address.as_deref(),
+        Some("https://gitlab.example")
+    );
+
+    let second = ingest(
+        &app,
+        &[
+            ("commit_sha", "sha-two"),
+            ("forge_kind", "forgejo"),
+            ("forge_address", "https://codeberg.org"),
+        ],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::ACCEPTED, "{}", second.text());
+    assert_eq!(second.json()["duplicate"], json!(false));
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(repo.upload_forge_kind.as_deref(), Some("forgejo"));
+    assert_eq!(
+        repo.upload_forge_address.as_deref(),
+        Some("https://codeberg.org")
+    );
+
+    let no_forge = ingest(&app, &[("commit_sha", "sha-three")], passing_report()).await;
+    assert_eq!(no_forge.status, StatusCode::ACCEPTED, "{}", no_forge.text());
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(
+        repo.upload_forge_kind.as_deref(),
+        Some("forgejo"),
+        "an upload without a Forge leaves the stored upload Forge"
+    );
+
+    let duplicate = ingest(
+        &app,
+        &[
+            ("commit_sha", "sha-one"),
+            ("forge_kind", "github"),
+            ("forge_address", "https://github.example"),
+        ],
+        passing_report(),
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        duplicate.text()
+    );
+    assert_eq!(duplicate.json()["duplicate"], json!(true));
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(
+        repo.upload_forge_kind.as_deref(),
+        Some("forgejo"),
+        "a duplicate retry does not overwrite the newest upload Forge"
+    );
+
+    process_all(&db).await;
+    let repo = stored_repo(&db, "acme/app").await;
+    assert_eq!(
+        repo.upload_forge_kind.as_deref(),
+        Some("forgejo"),
+        "processing an older Report cannot overwrite the newest upload Forge"
     );
 }
 
@@ -982,8 +1291,8 @@ async fn ingest_answers_a_database_failure_as_a_server_error() {
     let db = TestDb::new().await.expect("a test database is available");
     let app = test_app(&db);
     db.connection()
-        .execute_raw(sea_orm::Statement::from_string(
-            sea_orm::DbBackend::Postgres,
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
             "DROP TABLE reports",
         ))
         .await
@@ -1486,6 +1795,7 @@ async fn a_reports_list_counts_only_the_rows_it_holds() {
             pipeline: None,
             default_branch: None,
             trace_context: None,
+            upload_forge: None,
         }
         .into_active_model(FIXTURE_INSTANT.fixed_offset()),
     )

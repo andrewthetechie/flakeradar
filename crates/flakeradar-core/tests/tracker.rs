@@ -6,7 +6,7 @@
 
 // Rust guideline compliant 2026-07-21
 
-use flakeradar_core::tracker::{ForgeKind, IssueState, TrackerKind};
+use flakeradar_core::tracker::{ForgeKind, ForgeSource, IssueState, TrackerKind};
 
 #[test]
 fn every_tracker_kind_round_trips_its_wire_spelling_and_forge_flag() {
@@ -41,6 +41,28 @@ fn every_forge_kind_round_trips_its_wire_spelling() {
     }
     for unknown in ["", "GitHub", "bitbucket", "plugin"] {
         assert_eq!(ForgeKind::from_wire(unknown), None, "{unknown:?}");
+    }
+}
+
+#[test]
+fn every_forge_source_round_trips_its_wire_spelling() {
+    let sources = [
+        (ForgeSource::Manual, "manual"),
+        (ForgeSource::Tracker, "tracker"),
+        (ForgeSource::Upload, "upload"),
+        (ForgeSource::Pipeline, "pipeline"),
+    ];
+    for (source, spelling) in sources {
+        assert_eq!(source.as_str(), spelling);
+        assert_eq!(source.to_string(), spelling);
+        assert_eq!(ForgeSource::from_wire(spelling), Some(source));
+        assert_eq!(
+            serde_json::to_value(source).ok(),
+            Some(serde_json::json!(spelling))
+        );
+    }
+    for unknown in ["", "Manual", "repo", "manual "] {
+        assert_eq!(ForgeSource::from_wire(unknown), None, "{unknown:?}");
     }
 }
 

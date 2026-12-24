@@ -213,6 +213,8 @@ A `user.*` or `token.*` entry names its target in `detail.name`. An update recor
 
 A `group_mapping.update` entry records `before`, `after`, `gain`, `lose`, `change`, and `unknown_groups`. A preview or list writes no Audit entry. A save that does not change the rules writes no `group_mapping.update` entry.
 
+A `repo.assign` entry records `use_default_tracker`, `tracker_id`, `destination`, `forge` and `upload_forge`. Each Forge object has `change` as `set`, `cleared` or `unchanged`. A `report.upload` entry records `upload_forge` with `kind` and `address` only when that upload changed the Repo's upload Forge.
+
 A `login` entry records `detail.method` as `password` or `provider`. A refused provider login records the reason in `detail.reason`. The reasons are `disabled`, `link_unknown`, `link_expired`, `link_used`, `identity_in_use`, `unknown_identity`, `last_local_admin`, `unknown_groups`, `no_group_match`, `username_missing`, `login_expired`, `invalid_request`, `provider_refused`, `provider_failed`, and `provider_unavailable`. A `provider_busy` or `provider_disabled` refusal redirects to the login page and writes no Audit entry.
 
 FlakeRadar cancels an unused sign-in link when an account change makes it stale. It records `link.cancel` with `detail.reason` for these changes:
