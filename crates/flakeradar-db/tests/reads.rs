@@ -2207,3 +2207,43 @@ async fn a_test_without_a_file_or_failing_commit_does_not_read_the_source_forge(
         }
     }
 }
+
+#[tokio::test]
+async fn a_failing_pair_whose_executions_vanish_before_their_read_is_left_out() {
+    let db = TestDb::new().await.expect("a test database");
+    let project = make_project().repo("acme/app").create(&db).await;
+    let run = make_run(&project).ci_run_id("100").create(&db).await;
+    let test = make_test_case(&project).create(&db).await;
+    make_execution(&test, &run)
+        .status("failed")
+        .create(&db)
+        .await;
+    for statement in [
+        "CREATE SCHEMA shadow",
+        "CREATE VIEW shadow.test_executions AS SELECT * FROM public.test_executions \
+         WHERE current_query() NOT LIKE '%ORDER BY e.attempt, e.id'",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let shadow = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let listing = ci_run_failures(
+        &shadow,
+        &repo_scope("acme/app"),
+        &run_id("100"),
+        None,
+        &settings(),
+        10,
+    )
+    .await
+    .expect("the listing");
+    assert_eq!(listing.total_failures, 1);
+    assert!(listing.failures.is_empty(), "{:?}", listing.failures);
+}

@@ -2453,3 +2453,64 @@ async fn link_issue_takes_a_key_or_a_url() {
     .await;
     assert_eq!(again["issue"]["key"], "31");
 }
+
+#[tokio::test]
+async fn a_row_deleted_between_the_name_lookup_and_the_read_is_reported_by_its_id() {
+    use sea_orm::ConnectionTrait as _;
+
+    let db = TestDb::new().await.expect("a test database is available");
+    let signed_in = mcp_app(&db).await;
+    let project = make_project()
+        .repo("acme/app")
+        .project("backend")
+        .create(&db)
+        .await;
+    let test = make_test_case(&project).name("gone").create(&db).await;
+    let pipeline = make_pipeline().repo("acme/app").create(&db).await;
+    let job = make_job(&pipeline).name("unit").create(&db).await;
+    // Each view shows its one row to the first statement only: the name lookup.
+    for statement in [
+        "CREATE SCHEMA shadow",
+        "CREATE SEQUENCE shadow.test_reads",
+        "CREATE SEQUENCE shadow.job_reads",
+        "CREATE VIEW shadow.test_cases AS SELECT * FROM public.test_cases \
+         WHERE nextval('shadow.test_reads') < 2",
+        "CREATE VIEW shadow.jobs AS SELECT * FROM public.jobs \
+         WHERE nextval('shadow.job_reads') < 2",
+    ] {
+        db.connection()
+            .execute_unprepared(statement)
+            .await
+            .expect("the shadow view installs");
+    }
+    let pool = sea_orm::Database::connect(format!(
+        "{}?options=-c%20search_path%3Dshadow%2Cpublic",
+        db.url()
+    ))
+    .await
+    .expect("the shadow connection opens");
+    let config = std::sync::Arc::new(flakeradar_test_support::settings(&[(
+        "FLAKERADAR_PUBLIC_URL",
+        MCP_PUBLIC_URL,
+    )]));
+    let shadow = Client {
+        app: flakeradar::app::build_app(
+            flakeradar::app::AppState::new(pool, config).expect("app state"),
+        ),
+        token: signed_in.token.clone(),
+    };
+    for (tool, arguments, message) in [
+        (
+            "get_test",
+            json!({"repo": "acme/app", "project": "backend", "name": "gone"}),
+            format!("No test with id {}.", test.id),
+        ),
+        (
+            "get_job",
+            json!({"repo": "acme/app", "name": "unit"}),
+            format!("No job with id {}.", job.id),
+        ),
+    ] {
+        refused(&shadow, tool, arguments, &message).await;
+    }
+}
