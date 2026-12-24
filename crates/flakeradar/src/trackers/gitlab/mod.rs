@@ -220,7 +220,7 @@ fn trusted_web_url(raw: &str, web_base: &str, destination: &str, iid: i32) -> Op
     }
     let parsed = url::Url::parse(&url).ok()?;
     let base = url::Url::parse(web_base).ok()?;
-    if parsed.origin() != base.origin() {
+    if parsed.origin() != base.origin() || parsed.query().is_some() || parsed.fragment().is_some() {
         return None;
     }
     let path = parsed.path().to_lowercase();
@@ -236,8 +236,8 @@ fn trusted_web_url(raw: &str, web_base: &str, destination: &str, iid: i32) -> Op
     }
     let suffix = format!("/{iid}");
     let rest = path.strip_suffix(&suffix)?;
-    (rest.ends_with("/-/issues") || rest.ends_with("/-/work_items") || rest.ends_with("/issues"))
-        .then_some(url)
+    let tail = rest.strip_prefix(&prefix).unwrap_or_default();
+    matches!(tail, "-/issues" | "-/work_items" | "issues").then_some(url)
 }
 
 /// The found-issue fields one issue object names, when it is usable.
