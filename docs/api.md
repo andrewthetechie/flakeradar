@@ -50,7 +50,7 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 | `GET /api/auth/oidc/callback` | open | Complete a provider login and set the session cookie. Refusals redirect to `/login?provider_error=<code>`. Answers `429` over the limit |
 | `GET /api/auth/captcha` | open | An ALTCHA challenge after repeated failures on HTTPS |
 | `POST /api/auth/logout` | User session | End the current session |
-| `POST /api/telemetry/browser` | User session and matching `Origin` | Send one batch of dashboard telemetry. The body is limited to 64 KiB and each session and the process have a rate limit. Answers `204`, also when dashboard telemetry is off, `403` for an API token or another `Origin`, `413` over the size limit and `429` over a limit. See [Dashboard telemetry](telemetry.md#dashboard-telemetry) |
+| `POST /api/telemetry/browser` | User session and matching `Origin` | Send one batch of dashboard telemetry. The body is limited to 64 KiB and each User and the process have a rate limit. Answers `204`, also when dashboard telemetry is off, `403` for an API token or another `Origin`, `413` over the size limit and `429` over a limit. See [Dashboard telemetry](telemetry.md#dashboard-telemetry) |
 | `POST /api/account/password` | User session | Change the User's password and end other sessions. A federated User answers `409` |
 | `POST /api/account/totp/start`, `/confirm`, `/disable` | User session | Start, confirm, or turn off 2FA for the User. A federated User answers `409` |
 | `GET /api/account/sessions`, `DELETE /api/account/sessions/{id}` | User session | List or end the User's sessions |

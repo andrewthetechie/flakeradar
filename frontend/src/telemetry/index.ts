@@ -71,16 +71,32 @@ export interface Deps {
   now: () => number;
   timers: Timers;
   window: TelemetryWindow;
+  /** Called when the module stops itself, for example after an intake 401. */
+  onStopped?: () => void;
 }
 
 /** How often a non-empty queue is sent. */
 export const BATCH_INTERVAL_MS = 10_000;
+
+/** The most encoded bytes one batch body may hold, below the intake's 64 KiB. */
+export const MAX_BODY_BYTES = 60 * 1024;
+
+/** The longest script path sent to the server. */
+const MAX_SCRIPT_CHARS = 512;
 
 /** The oldest age the server accepts, in milliseconds. */
 const MAX_AGE_MS = 3_600_000;
 
 /** The most recent records kept before an old one is dropped. */
 const MAX_PENDING = 500;
+
+/** The pages that already queued their page load in this navigation. */
+const pageLoadSeen = new WeakSet<TelemetryWindow>();
+
+/** The UTF-8 byte length of `text`. */
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
 
 /** A page load waiting to be sent. */
 interface PendingPageLoad {
@@ -137,13 +153,14 @@ function errorTypeOf(value: unknown): string {
   return "Error";
 }
 
-/** The pathname of `filename` when it is this origin, else empty. */
+/** The bounded pathname of `filename` when it is this origin, else empty. */
 function scriptPath(filename: string, href: string): string {
   if (filename === "") return "";
   try {
     const url = new URL(filename, href);
     const page = new URL(href);
-    return url.origin === page.origin ? url.pathname : "";
+    if (url.origin !== page.origin) return "";
+    return url.pathname.length <= MAX_SCRIPT_CHARS ? url.pathname : "";
   } catch {
     return "";
   }
@@ -306,29 +323,63 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
     };
   };
 
-  /** Sends what is queued once, never retrying and never surfacing an error. */
-  const flush = () => {
-    if (pending.length === 0) return;
-    const sentAt = deps.now();
-    const records = pending.splice(0, pending.length).map((record) => wire(record, sentAt));
-    const body = JSON.stringify({ v: 1, records });
+  let stopped = false;
+  let stopNow = () => {
+    stopped = true;
+    pending.length = 0;
+  };
+
+  /** Sends one encoded batch, stopping the module when the intake refuses it. */
+  const sendBatch = (lines: string[], keepalive: boolean) => {
+    const body = `{"v":1,"records":[${lines.join(",")}]}`;
     try {
-      const result = deps.fetch("/api/telemetry/browser", {
+      const init: RequestInit = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body,
         credentials: "same-origin",
-        keepalive: true,
-      });
-      void Promise.resolve(result).catch(() => {});
+      };
+      if (keepalive) init.keepalive = true;
+      const result = deps.fetch("/api/telemetry/browser", init);
+      void Promise.resolve(result).then(
+        (response) => {
+          if (response.status === 401) stopNow();
+        },
+        () => {},
+      );
     } catch {
       // Telemetry never changes what the dashboard does.
     }
   };
 
+  /** Sends what is queued once, never retrying and never surfacing an error. */
+  const flush = (keepalive: boolean) => {
+    if (pending.length === 0) return;
+    const sentAt = deps.now();
+    const lines = pending
+      .splice(0, pending.length)
+      .map((record) => JSON.stringify(wire(record, sentAt)));
+    const baseBytes = byteLength('{"v":1,"records":[]}');
+    let batch: string[] = [];
+    let bytes = baseBytes;
+    for (const line of lines) {
+      const lineBytes = byteLength(line);
+      const added = lineBytes + (batch.length > 0 ? 1 : 0);
+      if (batch.length > 0 && bytes + added > MAX_BODY_BYTES) {
+        sendBatch(batch, keepalive);
+        batch = [];
+        bytes = baseBytes;
+      }
+      bytes += lineBytes + (batch.length > 0 ? 1 : 0);
+      batch.push(line);
+    }
+    if (batch.length > 0) sendBatch(batch, keepalive);
+  };
+
   // The page load, from the navigation timing and the first contentful paint.
-  const nav = win.performance.getEntriesByType("navigation")[0];
+  const nav = pageLoadSeen.has(win) ? undefined : win.performance.getEntriesByType("navigation")[0];
   if (nav) {
+    pageLoadSeen.add(win);
     const start = timing(nav.startTime);
     const end = timing(nav.loadEventEnd);
     const durationMs = timing(nav.duration) || Math.max(0, end - start);
@@ -392,17 +443,34 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
     }
   };
   const onVisibility = () => {
-    if (win.document.visibilityState === "hidden") flush();
+    if (win.document.visibilityState === "hidden") flush(true);
   };
-  const onPageHide = () => flush();
+  const onPageHide = () => flush(true);
 
   win.addEventListener("error", onError);
   win.addEventListener("unhandledrejection", onRejection);
   win.addEventListener("pagehide", onPageHide);
   win.document.addEventListener("visibilitychange", onVisibility);
-  const interval = deps.timers.setInterval(flush, BATCH_INTERVAL_MS);
+  const interval = deps.timers.setInterval(() => flush(false), BATCH_INTERVAL_MS);
 
-  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    deps.timers.clearInterval(interval);
+    stopPaint?.();
+    win.removeEventListener("error", onError);
+    win.removeEventListener("unhandledrejection", onRejection);
+    win.removeEventListener("pagehide", onPageHide);
+    win.document.removeEventListener("visibilitychange", onVisibility);
+    pending.length = 0;
+    try {
+      deps.onStopped?.();
+    } catch {
+      // Telemetry never changes what the dashboard does.
+    }
+  };
+  stopNow = stop;
+
   return {
     apiCall(method: string, route: string) {
       const traceId = randomHex(win, 16);
@@ -432,16 +500,6 @@ export function startTelemetry(overrides: Partial<Deps> = {}): Telemetry {
         },
       };
     },
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      deps.timers.clearInterval(interval);
-      stopPaint?.();
-      win.removeEventListener("error", onError);
-      win.removeEventListener("unhandledrejection", onRejection);
-      win.removeEventListener("pagehide", onPageHide);
-      win.document.removeEventListener("visibilitychange", onVisibility);
-      pending.length = 0;
-    },
+    stop,
   };
 }

@@ -183,7 +183,9 @@ start-up and names the variable.
 The dashboard asks `GET /api/auth/state` first. The answer has a `telemetry`
 field. It is `true` only when a User is signed in and dashboard telemetry is on.
 The dashboard loads its telemetry module only when the field is `true`, so the
-login page sends nothing. A failed telemetry request never changes the page.
+login page sends nothing. A sign-out, an expired session or a 401 from the
+endpoint stops the module and drops its queued records. A failed telemetry
+request never changes the page.
 
 ### What the browser sends
 
@@ -214,9 +216,10 @@ for a known Caller. Calls before the login state is known are not joined.
 
 The endpoint needs a User session and a matching `Origin`. An API token answers
 `403`. The body is limited to 64 KiB, a batch to 100 records, and an age to one
-hour. Each session has a limit of 12 batches at once and one more every 5
-seconds. The process has a limit of 600 batches at once and one more every 100
-milliseconds. A request over a limit answers `429` with `Retry-After`. Every
+hour. Each User has a limit of 12 batches at once and one more every 5
+seconds, across all of that User's sessions. The process has a limit of 600
+batches at once and one more every 100 milliseconds. A request over a limit
+answers `429` with `Retry-After`. Every
 accepted request answers `204`. When dashboard telemetry is off, the answer is
 also `204` and the data is dropped, so an old tab gets no errors. The Audit log
 does not record these requests.
@@ -230,6 +233,7 @@ Every value is checked on the server:
 - A non-zero trace id, span id, standard method, status from 100 to 599, finite
   duration, and line and column within range are required. A record with a bad
   value is dropped and the other records stay.
+- A record whose span id already appears earlier in the same batch is dropped.
 
 ### What reaches the collector
 
@@ -240,7 +244,12 @@ and `browser.fcp_ms`. An API call is a client span named by the method and route
 template, with `http.request.method`, `http.route`, `http.response.status_code`
 and `error.type` when it failed. An error is a log record with event name
 `browser.error`, `error.type`, `code.file.path`, `code.line.number` and
-`code.column.number`.
+`code.column.number`. Error records are not sampled: every checked error is
+exported, bounded only by the intake limits.
+
+The route, status and duration of a dashboard span are the browser's own
+report, not verified against the server's records, so any signed-in User can
+set off an alert built on them.
 
 The browser format has no field for a URL, a query string, a search text or an
 error message. No such value leaves the process. The server traces still carry

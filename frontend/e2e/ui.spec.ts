@@ -1040,4 +1040,153 @@ test.describe("ui: Tracker pages", () => {
     expect(error).not.toHaveProperty("message");
     mocks.assertNoUnmocked();
   });
+
+  test("telemetry off sends no batch and no traceparent", async ({ page, apiFailures }) => {
+    const bodies: string[] = [];
+    const traced: string[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: { ...defaultAuthState, telemetry: false },
+      },
+      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/summary$/, body: readFixture("summary") },
+      {
+        match: /^\/api\/tests$/,
+        body: readFixture("tests"),
+        onCall: (request) => {
+          const parent = request.headers()["traceparent"];
+          if (parent) traced.push(parent);
+        },
+      },
+      { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
+      {
+        match: /^\/api\/telemetry\/browser$/,
+        method: "POST",
+        onCall: (request) => {
+          bodies.push(request.postData() ?? "");
+        },
+      },
+    ]);
+    await page.goto("/");
+    await expect(
+      page.getByRole("row").filter({ hasText: "test_payment_gateway_timeout" }),
+    ).toBeVisible();
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      window.dispatchEvent(new ErrorEvent("error", { message: "SECRET-OFF-433" }));
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForTimeout(300);
+    await page.getByLabel("Search").fill("checkout");
+    expect(traced).toEqual([]);
+    expect(bodies).toEqual([]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("log out drops the queued records and sends nothing for 11 seconds", async ({
+    page,
+    apiFailures,
+  }) => {
+    let signedOut = false;
+    const bodies: string[] = [];
+    const traced: string[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        bodyFn: () => ({
+          ...defaultAuthState,
+          user: signedOut ? null : defaultAuthState.user,
+          telemetry: true,
+        }),
+      },
+      {
+        match: /^\/api\/auth\/logout$/,
+        method: "POST",
+        status: 204,
+        onCall: () => {
+          signedOut = true;
+        },
+      },
+      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/summary$/, body: readFixture("summary") },
+      {
+        match: /^\/api\/tests$/,
+        body: readFixture("tests"),
+        onCall: (request) => {
+          const parent = request.headers()["traceparent"];
+          if (parent) traced.push(parent);
+        },
+      },
+      { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
+      {
+        match: /^\/api\/telemetry\/browser$/,
+        method: "POST",
+        onCall: (request) => {
+          bodies.push(request.postData() ?? "");
+        },
+      },
+    ]);
+    await page.goto("/");
+    await expect(
+      page.getByRole("row").filter({ hasText: "test_payment_gateway_timeout" }),
+    ).toBeVisible();
+    await page.getByLabel("Search").fill("checkout");
+    await expect.poll(() => traced.length).toBeGreaterThan(0);
+    await page.getByRole("button", { name: /ada/ }).click();
+    await page.getByRole("menuitem", { name: "Log out" }).click();
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await page.waitForTimeout(11_000);
+    expect(bodies).toEqual([]);
+    mocks.assertNoUnmocked();
+  });
+
+  test("an expired session stops telemetry on the login page", async ({ page, apiFailures }) => {
+    let expired = false;
+    const bodies: string[] = [];
+    const traced: string[] = [];
+    const mocks = mockApi(page, apiFailures, [
+      {
+        match: /^\/api\/auth\/state$/,
+        body: { ...defaultAuthState, telemetry: true },
+      },
+      { match: /^\/api\/repos$/, body: readFixture("repos") },
+      { match: /^\/api\/summary$/, body: readFixture("summary") },
+      {
+        match: /^\/api\/tests$/,
+        statusFn: () => (expired ? 401 : 200),
+        body: readFixture("tests"),
+        onCall: (request) => {
+          const parent = request.headers()["traceparent"];
+          if (parent) traced.push(parent);
+        },
+      },
+      { match: /^\/api\/reports\/summary$/, body: readFixture("reportsSummary") },
+      {
+        match: /^\/api\/telemetry\/browser$/,
+        method: "POST",
+        statusFn: () => (expired ? 401 : 204),
+        onCall: (request) => {
+          bodies.push(request.postData() ?? "");
+        },
+      },
+    ]);
+    await page.goto("/");
+    await expect(
+      page.getByRole("row").filter({ hasText: "test_payment_gateway_timeout" }),
+    ).toBeVisible();
+    await page.getByLabel("Search").fill("checkout");
+    await expect.poll(() => traced.length).toBeGreaterThan(0);
+    expired = true;
+    await page.getByLabel("Search").fill("payment");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await expect(page).toHaveURL(/\/login/);
+    await page.waitForTimeout(11_000);
+    expect(bodies).toEqual([]);
+    mocks.assertNoUnmocked();
+  });
 });

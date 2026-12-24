@@ -12,7 +12,7 @@ export function setTelemetry(telemetry: Telemetry | null): void {
 }
 
 /** The server's route templates, used as the record's route. */
-const ROUTES: ReadonlyArray<string> = [
+export const ROUTES: ReadonlyArray<string> = [
   "/api/account/activity",
   "/api/account/mcp-clients",
   "/api/account/mcp-clients/{id}",

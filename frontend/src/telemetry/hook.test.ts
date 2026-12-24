@@ -1,12 +1,39 @@
 // The fetch wrapper: route templates, the traceparent header, and doing nothing
 // while telemetry is off.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { routeTemplate, setTelemetry, tracedFetch } from "./hook";
+import openapiRaw from "../../openapi.json?raw";
+import { ROUTES, routeTemplate, setTelemetry, tracedFetch } from "./hook";
 import type { Telemetry } from "./index";
 
 afterEach(() => {
   setTelemetry(null);
   vi.unstubAllGlobals();
+});
+
+/** Paths in the OpenAPI document that the dashboard does not call. */
+const NOT_CALLED_BY_DASHBOARD = [
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/oauth-protected-resource",
+  "/api/health",
+  "/api/health/ready",
+  "/api/ingest",
+  "/api/ingest/pipeline",
+  "/api/telemetry/browser",
+  "/metrics",
+  "/oauth/register",
+  "/oauth/revoke",
+  "/oauth/token",
+];
+
+describe("ROUTES", () => {
+  it("names every OpenAPI path except the written list the dashboard does not call", () => {
+    const openapi = JSON.parse(openapiRaw) as { paths: Record<string, unknown> };
+    const all = Object.keys(openapi.paths).sort();
+    const notCalled = new Set(NOT_CALLED_BY_DASHBOARD);
+    expect([...notCalled].filter((path) => !all.includes(path))).toEqual([]);
+    expect([...ROUTES].filter((route) => notCalled.has(route))).toEqual([]);
+    expect([...ROUTES].sort()).toEqual(all.filter((path) => !notCalled.has(path)));
+  });
 });
 
 describe("routeTemplate", () => {

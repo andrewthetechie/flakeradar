@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   BATCH_INTERVAL_MS,
+  MAX_BODY_BYTES,
   startTelemetry,
   type DocumentLike,
   type TelemetryWindow,
@@ -140,7 +141,7 @@ describe("startTelemetry", () => {
     expect(url).toBe("/api/telemetry/browser");
     expect(init.method).toBe("POST");
     expect(initialHeaders(init)).toMatchObject({ "Content-Type": "application/json" });
-    expect(init.keepalive).toBe(true);
+    expect(init.keepalive).toBeUndefined();
     const body = JSON.parse(String(init.body)) as {
       v: number;
       records: Array<Record<string, unknown>>;
@@ -172,10 +173,12 @@ describe("startTelemetry", () => {
     expect(h.fetch).not.toHaveBeenCalled();
     h.setVisibility("hidden");
     expect(h.fetch).toHaveBeenCalledTimes(1);
+    expect(callOf(h, 0)[1].keepalive).toBe(true);
     const second = telemetry.apiCall("POST", "/api/tests/1/quarantine");
     second.done(204);
     h.fire("pagehide", {});
     expect(h.fetch).toHaveBeenCalledTimes(2);
+    expect(callOf(h, 1)[1].keepalive).toBe(true);
     telemetry.stop();
   });
 
@@ -348,14 +351,120 @@ describe("startTelemetry", () => {
     for (let i = 0; i < 510; i++) telemetry.apiCall("GET", "/api/tests").done(200);
     h.advance(5_000_000);
     h.tick();
-    const body = JSON.parse(String(callOf(h)[1].body)) as {
-      records: Array<Record<string, unknown>>;
-    };
-    expect(body.records.length).toBe(500);
-    expect(body.records[0].age_ms).toBe(3_600_000);
+    const records = bodiesOf(h).flatMap((body) => body.records);
+    expect(records.length).toBe(500);
+    expect(records[0].age_ms).toBe(3_600_000);
     telemetry.stop();
   });
+
+  it("splits batches at 60 KiB of encoded bytes and bounds a script path", () => {
+    const h = harness();
+    const telemetry = start(h);
+    const longScript = `http://localhost:8000/${"a".repeat(600)}`;
+    for (let i = 0; i < 500; i++) {
+      h.fire("error", {
+        error: new TypeError("boom"),
+        filename: i === 0 ? longScript : `http://localhost:8000/assets/${"s".repeat(400)}-${i}.js`,
+        lineno: 1,
+        colno: 1,
+      });
+    }
+    h.tick();
+    expect(h.fetch.mock.calls.length).toBeGreaterThan(1);
+    const encoder = new TextEncoder();
+    let total = 0;
+    for (let index = 0; index < h.fetch.mock.calls.length; index++) {
+      const init = callOf(h, index)[1];
+      expect(init.keepalive).toBeUndefined();
+      const body = String(init.body);
+      expect(encoder.encode(body).length).toBeLessThanOrEqual(MAX_BODY_BYTES);
+      const parsed = JSON.parse(body) as { records: Array<Record<string, unknown>> };
+      total += parsed.records.length;
+      if (index === 0) expect(parsed.records[0].script).toBe("");
+    }
+    expect(total).toBe(500);
+    telemetry.stop();
+  });
+
+  it("sends 350 API calls in a normal 10 second window without loss", () => {
+    const h = harness();
+    const telemetry = start(h);
+    for (let i = 0; i < 350; i++) telemetry.apiCall("GET", "/api/tests").done(200);
+    h.tick();
+    let total = 0;
+    for (let index = 0; index < h.fetch.mock.calls.length; index++) {
+      const init = callOf(h, index)[1];
+      expect(init.keepalive).toBeUndefined();
+      const body = String(init.body);
+      expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(MAX_BODY_BYTES);
+      total += (JSON.parse(body) as { records: unknown[] }).records.length;
+    }
+    expect(total).toBe(350);
+    telemetry.stop();
+  });
+
+  it("queues the page load only once per navigation", () => {
+    const h = harness({
+      navigation: [
+        {
+          startTime: 0,
+          duration: 830,
+          requestStart: 10,
+          responseStart: 50,
+          domContentLoadedEventEnd: 500,
+        },
+      ],
+    });
+    const first = start(h);
+    h.tick();
+    first.stop();
+    const second = start(h);
+    second.apiCall("GET", "/api/tests").done(200);
+    h.tick();
+    expect(h.fetch).toHaveBeenCalledTimes(2);
+    const secondBody = JSON.parse(String(callOf(h, 1)[1].body)) as {
+      records: Array<Record<string, unknown>>;
+    };
+    expect(secondBody.records.map((record) => record.type)).toEqual(["api"]);
+    second.stop();
+  });
+
+  it("stops and drops its queue after an intake 401", async () => {
+    const h = harness();
+    const onStopped = vi.fn();
+    h.fetch.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 401 })));
+    const telemetry = startTelemetry({
+      fetch: h.fetch as unknown as typeof fetch,
+      now: h.now,
+      timers: h.timers,
+      window: h.win,
+      onStopped,
+    });
+    telemetry.apiCall("GET", "/api/tests").done(200);
+    h.tick();
+    // A record queued while the refused batch is in flight is dropped too.
+    telemetry.apiCall("GET", "/api/summary").done(200);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onStopped).toHaveBeenCalledTimes(1);
+    expect(h.cleared()).toBe(true);
+    h.tick();
+    h.setVisibility("hidden");
+    h.fire("pagehide", {});
+    telemetry.apiCall("GET", "/api/tests").done(404);
+    h.tick();
+    expect(h.fetch).toHaveBeenCalledTimes(1);
+    telemetry.stop();
+    expect(onStopped).toHaveBeenCalledTimes(1);
+  });
 });
+
+function bodiesOf(h: Harness): Array<{ records: Array<Record<string, unknown>> }> {
+  return h.fetch.mock.calls.map((call) => {
+    const init = (call as unknown as [string, RequestInit])[1];
+    return JSON.parse(String(init.body)) as { records: Array<Record<string, unknown>> };
+  });
+}
 
 function initialHeaders(init: RequestInit): Record<string, string> {
   return init.headers as Record<string, string>;
