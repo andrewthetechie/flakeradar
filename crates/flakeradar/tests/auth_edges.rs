@@ -589,6 +589,7 @@ async fn denied_admin_issue_unlink_scoped_writes_and_tracing_paths() {
         ci_run_attempt: None,
         pipeline: None,
         default_branch: None,
+        upload_forge: None,
     };
     assert!(matches!(
         accept_junit_report(

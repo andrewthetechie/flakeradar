@@ -166,10 +166,15 @@ fn assignment_out(
         Some(forge) => (Some(forge.kind), Some(forge.address)),
         None => (None, None),
     };
-    let (effective_forge_kind, effective_forge_address) = match effective_forge {
-        Some(forge) => (Some(forge.kind), Some(forge.base)),
+    let (upload_forge_kind, upload_forge_address) = match assignment.upload_forge {
+        Some(forge) => (Some(forge.kind), Some(forge.address)),
         None => (None, None),
     };
+    let (effective_forge_kind, effective_forge_address, effective_forge_source) =
+        match effective_forge {
+            Some(forge) => (Some(forge.kind), Some(forge.base), Some(forge.source)),
+            None => (None, None, None),
+        };
     RepoAssignmentOut {
         repo: assignment.repo,
         use_default_tracker: assignment.uses_default,
@@ -182,6 +187,9 @@ fn assignment_out(
         effective_destination,
         forge_kind,
         forge_address,
+        upload_forge_kind,
+        upload_forge_address,
+        effective_forge_source,
         effective_forge_kind,
         effective_forge_address,
     }

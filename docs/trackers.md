@@ -90,8 +90,10 @@ entered is not failing.
 
 Open `/admin/repos` as an admin User. The page lists every Repo with its
 Tracker choice and Destination override. It shows the effective Tracker and
-Destination. Set a Repo's Source forge by hand: open `Edit assignment`, choose
-`Source forge`, or choose `Automatic` to let the Tracker and Pipelines decide.
+Destination, its newest upload Forge and where the effective Forge comes from.
+Set a Repo's Source forge by hand: open `Edit assignment`, choose `Source
+forge`, or choose `Automatic` to let the Tracker, the newest JUnit upload and
+Pipelines decide.
 
 ![The Repos page with GitHub, GitLab and Forgejo assignments](images/repos.png)
 

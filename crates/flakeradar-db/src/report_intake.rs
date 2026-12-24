@@ -38,6 +38,7 @@ use crate::error::DbError;
 use crate::identity::{get_or_create_project, get_or_create_repo};
 use crate::reads::apply_access;
 use crate::sql::{Binds, ci_run_id, get, one, required_one, rows};
+use crate::trackers::RepoForge;
 
 /// The JUnit duplicate identity: a CI retry whose response was lost uploads the
 /// same bytes under the same attribution, so it must not queue a second Run.
@@ -87,6 +88,8 @@ pub struct NewJunitReport {
     pub pipeline: Option<String>,
     /// The Repo's Default branch, when the upload named one.
     pub default_branch: Option<String>,
+    /// The Forge the upload named, when it named one.
+    pub upload_forge: Option<RepoForge>,
 }
 
 impl NewJunitReport {
@@ -295,6 +298,19 @@ pub async fn accept_junit_report(
             status: report_status(&existing.status)?,
             duplicate: true,
         });
+    }
+    if let Some(forge) = &candidate.upload_forge {
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE repos SET upload_forge_kind = $2, upload_forge_address = $3 WHERE id = $1",
+                [
+                    Value::from(candidate.repo_id),
+                    Value::from(forge.kind.as_str()),
+                    Value::from(forge.address.clone()),
+                ],
+            ))
+            .await?;
     }
     let inserted = reports::Entity::insert(candidate.into_active_model(now))
         .exec_with_returning(&transaction)

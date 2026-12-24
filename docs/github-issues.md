@@ -57,9 +57,22 @@ last failing commit. The link uses the first known Forge:
 1. The Source forge set on the Repo.
 2. The Repo's Tracker, when its kind is GitHub, GitLab or Forgejo. A disabled
    Tracker still counts.
-3. `https://github.com`, when a Pipeline report of the Repo names the `github`
-   provider. A JUnit upload alone names no Forge.
-4. Otherwise there is no link.
+3. The Forge named by the newest JUnit upload of the Repo that named one. An
+   upload without a Forge leaves the stored upload Forge unchanged, and a
+   duplicate upload does not replace it.
+4. `https://github.com`, when a Pipeline report of the Repo names the `github`
+   provider.
+5. Otherwise there is no link.
+
+A JUnit upload names its Forge with the optional `forge_kind` and
+`forge_address` parameters. FlakeRadar stores the newest accepted upload Forge
+on the Repo, so processing an older Report later cannot replace it. A write
+token can name the Forge for a Repo in its Scope. The address must be an
+absolute `http://` or `https://` web base without a username, password, query or
+fragment. FlakeRadar never calls that address; it only builds links from it.
+An admin sees the newest upload Forge and where the effective Forge comes from
+on `/admin/repos`, and can override it with the manual Source forge or a Forge
+Tracker.
 
 Set or clear the Source forge on `/admin/repos`: select `Edit assignment` and
 choose `Source forge`. Choose `Automatic` to let the Repo's Tracker and
@@ -69,9 +82,9 @@ so choose `Automatic` to let the Tracker decide. Repo names and their paths in
 links are lowercase. A GitHub or Forgejo Repo with more than two path parts
 gets no link. File names are URL-encoded in the link.
 
-A Repo with only JUnit uploads and no forge Tracker has no source link until
-you set its Source forge. `/admin/repos` shows `No known Forge, so no source
-links.` for it.
+A Repo with only JUnit uploads that name no Forge and no forge Tracker has no
+source link until you set its Source forge or an upload names a Forge.
+`/admin/repos` shows `No known Forge, so no source links.` for it.
 
 ## Filing gate
 

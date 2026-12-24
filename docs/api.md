@@ -79,7 +79,7 @@ outside the Scope returns no rows or zero counts. The failures endpoint answers
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /api/ingest?repo=&project=&root=&line_base=&commit_sha=&branch=&ci_run_id=&ci_run_attempt=&ci_job_id=&pipeline=&default_branch=` | `write` | Put a JUnit XML report in the queue. The body is the raw XML or a multipart `report` field, 20 MB maximum. The server checks the credential, the Access level, and the Scope before it reads the body. Returns `202` with `{report_id, status, duplicate}`. `duplicate` is `true` when an identical upload with the same identity was already stored. The response then gives that report, and FlakeRadar stores no new one. See [Retried uploads](ci-integration.md#retried-uploads). |
+| `POST /api/ingest?repo=&project=&root=&line_base=&commit_sha=&branch=&ci_run_id=&ci_run_attempt=&ci_job_id=&pipeline=&default_branch=&forge_kind=&forge_address=` | `write` | Put a JUnit XML report in the queue. The body is the raw XML or a multipart `report` field, 20 MB maximum. The optional Forge pair names the Forge for source links: `forge_kind` is `github`, `gitlab` or `forgejo`, and `forge_address` is an absolute `http://` or `https://` web address without a username, password, query or fragment. Send both or neither. The newest upload that names a Forge wins for the Repo. An upload without one leaves the stored upload Forge. The server checks the credential, the Access level, and the Scope before it reads the body. Returns `202` with `{report_id, status, duplicate}`. `duplicate` is `true` when an identical upload with the same identity was already stored. The response then gives that report, and FlakeRadar stores no new one. See [Retried uploads](ci-integration.md#retried-uploads). |
 | `POST /api/ingest/pipeline` | `write` | Put a pipeline report (JSON) with `jobs` in the queue. The server checks the credential and Access level before it reads the body. Returns `202`. See [Other CI providers](ci-integration.md#other-ci-providers). |
 
 [CI integration](ci-integration.md#other-ci-systems) describes each ingest
@@ -179,9 +179,14 @@ the three, because such a run is not the test's cost. `sort=impact` ranks by
 ### Repo assignment
 
 `GET /api/admin/repos` lists each Repo's choice, effective Tracker and
-Destination, and manual and effective Source forge. `PUT
-/api/admin/repos/assignment?repo=` takes a body with `use_default_tracker`,
-`tracker_id`, `destination`, `forge_kind` and `forge_address`.
+Destination, manual Source forge and newest upload Forge. It also gives the
+effective Source forge and its `effective_forge_source` (`manual`, `tracker`,
+`upload` or `pipeline`). The answer carries `forge_kind`, `forge_address`,
+`upload_forge_kind`, `upload_forge_address`, `effective_forge_kind`,
+`effective_forge_address` and `effective_forge_source`.
+`PUT /api/admin/repos/assignment?repo=` takes a body with
+`use_default_tracker`, `tracker_id`, `destination`, `forge_kind` and
+`forge_address`.
 
 Every PUT replaces `use_default_tracker`, `tracker_id` and `destination`; send
 the current choice as well as any change. `destination` may not contain a `.`,
@@ -191,9 +196,10 @@ absolute `http://` or `https://` web address, without a username, password,
 query or fragment. Send both Forge fields to set them, both as `null` to clear
 them, or omit both to keep them. Any other combination answers `422` with
 `forge_kind and forge_address must be set or cleared together`. The response
-carries the stored `forge_kind` and `forge_address`, and the
-`effective_forge_kind` and `effective_forge_address` that
-[Source links](github-issues.md#source-links) use.
+carries the stored `forge_kind` and `forge_address`, the newest upload Forge,
+and the `effective_forge_kind`, `effective_forge_address` and
+`effective_forge_source` that [Source links](github-issues.md#source-links)
+use.
 
 ### Delete a repo or a project
 

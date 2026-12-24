@@ -298,6 +298,9 @@ function assignmentFixture(repo: string, overrides: Record<string, unknown> = {}
     effective_destination: repo,
     forge_kind: null,
     forge_address: null,
+    upload_forge_kind: null,
+    upload_forge_address: null,
+    effective_forge_source: null,
     effective_forge_kind: null,
     effective_forge_address: null,
     ...overrides,
@@ -826,10 +829,19 @@ test.describe("ui: Tracker pages", () => {
                 (tracker.kind === "plugin" ? null : repo));
           assignment.forge_kind = body.forge_kind;
           assignment.forge_address = body.forge_address;
-          assignment.effective_forge_kind =
-            body.forge_kind ?? (tracker && tracker.kind !== "plugin" ? tracker.kind : null);
+          const trackerForge = tracker && tracker.kind !== "plugin";
+          assignment.effective_forge_kind = body.forge_kind ?? (trackerForge ? tracker.kind : null);
           assignment.effective_forge_address =
-            body.forge_address ?? (tracker && tracker.kind !== "plugin" ? tracker.address : null);
+            body.forge_address ??
+            (trackerForge ? tracker.address : assignment.upload_forge_address);
+          assignment.effective_forge_source =
+            body.forge_kind != null
+              ? "manual"
+              : trackerForge
+                ? "tracker"
+                : assignment.upload_forge_address != null
+                  ? "upload"
+                  : null;
         },
         bodyFn: (url) =>
           assignments.find((a) => a.repo === url.searchParams.get("repo")) ?? assignments[0],

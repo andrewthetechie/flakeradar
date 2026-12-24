@@ -1316,11 +1316,14 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
     assert_eq!(body["effective_tracker_id"], json!(null));
     assert_eq!(body["forge_kind"], json!("gitlab"));
     assert_eq!(body["forge_address"], json!("https://gitlab.example"));
+    assert_eq!(body["upload_forge_kind"], json!(null));
+    assert_eq!(body["upload_forge_address"], json!(null));
     assert_eq!(body["effective_forge_kind"], json!("gitlab"));
     assert_eq!(
         body["effective_forge_address"],
         json!("https://gitlab.example")
     );
+    assert_eq!(body["effective_forge_source"], json!("manual"));
     assert_eq!(
         audit_detail(&db, "repo.assign").await,
         Some(json!({
@@ -1380,6 +1383,7 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
     assert_eq!(body["forge_address"], json!(null));
     assert_eq!(body["effective_forge_kind"], json!(null));
     assert_eq!(body["effective_forge_address"], json!(null));
+    assert_eq!(body["effective_forge_source"], json!(null));
     assert_eq!(
         audit_detail(&db, "repo.assign").await,
         Some(json!({
@@ -1460,6 +1464,51 @@ async fn a_manual_forge_is_set_kept_cleared_audited_and_canonicalized() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_admin_repo_list_shows_the_upload_forge_and_the_effective_forge_source() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app(&db);
+    make_project()
+        .repo("acme/upload")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .create(&db)
+        .await;
+    make_project()
+        .repo("acme/manual")
+        .forge("github", "https://github.com")
+        .upload_forge("gitlab", "https://gitlab.example")
+        .create(&db)
+        .await;
+    let listed = send_json(&app, Method::GET, "/api/admin/repos", None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let body = listed.json();
+    let items = body["items"].as_array().expect("the items array");
+    let upload = items
+        .iter()
+        .find(|item| item["repo"] == json!("acme/upload"))
+        .expect("the upload Repo");
+    assert_eq!(upload["upload_forge_kind"], json!("gitlab"));
+    assert_eq!(
+        upload["upload_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(upload["effective_forge_kind"], json!("gitlab"));
+    assert_eq!(
+        upload["effective_forge_address"],
+        json!("https://gitlab.example")
+    );
+    assert_eq!(upload["effective_forge_source"], json!("upload"));
+    assert_eq!(upload["forge_kind"], json!(null));
+    let manual = items
+        .iter()
+        .find(|item| item["repo"] == json!("acme/manual"))
+        .expect("the manual Repo");
+    assert_eq!(manual["upload_forge_kind"], json!("gitlab"));
+    assert_eq!(manual["forge_kind"], json!("github"));
+    assert_eq!(manual["effective_forge_kind"], json!("github"));
+    assert_eq!(manual["effective_forge_source"], json!("manual"));
 }
 
 #[tokio::test]

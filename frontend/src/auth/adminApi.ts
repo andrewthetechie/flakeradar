@@ -424,6 +424,8 @@ export const deleteTracker = (id: number, confirm = false) =>
 
 export type ForgeKind = "github" | "gitlab" | "forgejo";
 
+export type ForgeSource = "manual" | "tracker" | "upload" | "pipeline";
+
 export interface RepoAssignment {
   repo: string;
   use_default_tracker: boolean;
@@ -436,6 +438,9 @@ export interface RepoAssignment {
   effective_destination: string | null;
   forge_kind: ForgeKind | null;
   forge_address: string | null;
+  upload_forge_kind: ForgeKind | null;
+  upload_forge_address: string | null;
+  effective_forge_source: ForgeSource | null;
   effective_forge_kind: ForgeKind | null;
   effective_forge_address: string | null;
 }

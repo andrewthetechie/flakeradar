@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use crate::dto::optional_timestamp;
-use crate::tracker::{ForgeKind, TrackerKind};
+use crate::tracker::{ForgeKind, ForgeSource, TrackerKind};
 
 fn default_issue_label() -> String {
     "flakeradar".to_owned()
@@ -234,6 +234,12 @@ pub struct RepoAssignmentOut {
     pub forge_kind: Option<ForgeKind>,
     /// The Repo's Forge address, when one is set.
     pub forge_address: Option<String>,
+    /// The Forge kind the newest JUnit upload of the Repo named, when one did.
+    pub upload_forge_kind: Option<ForgeKind>,
+    /// The Forge web address the newest JUnit upload of the Repo named, when one did.
+    pub upload_forge_address: Option<String>,
+    /// Where the effective source Forge came from, when one resolves.
+    pub effective_forge_source: Option<ForgeSource>,
     /// The Forge kind source links use, when one resolves.
     pub effective_forge_kind: Option<ForgeKind>,
     /// The Forge web base source links use, when one resolves.

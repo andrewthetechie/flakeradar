@@ -18,6 +18,7 @@ import {
   fetchRepoAssignments,
   fetchTrackers,
   type ForgeKind,
+  type ForgeSource,
   type RepoAssignment,
   type RepoAssignmentChoice,
   type TrackerInfo,
@@ -50,6 +51,21 @@ const forgePlaceholder = (kind: ForgeKind): string =>
 
 const isForgePlaceholder = (address: string): boolean =>
   FORGE_KINDS.some((kind) => forgePlaceholder(kind) === address);
+
+const forgeSourceLabel = (source: ForgeSource | null): string | null => {
+  switch (source) {
+    case "manual":
+      return "set on this Repo";
+    case "tracker":
+      return "from the Repo's Tracker";
+    case "upload":
+      return "from the latest JUnit upload";
+    case "pipeline":
+      return "from a GitHub Actions Pipeline";
+    case null:
+      return null;
+  }
+};
 
 const isUsableForgeAddress = (address: string): boolean => {
   try {
@@ -249,6 +265,7 @@ function AssignmentSummary({
     : assignment.tracker_id != null
       ? `Named Tracker: ${assignment.tracker_name ?? assignment.effective_tracker_name ?? `#${assignment.tracker_id}`}`
       : "No Tracker";
+  const sourceLabel = forgeSourceLabel(assignment.effective_forge_source);
   return (
     <div className="mt-1">
       <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs text-text-2">
@@ -281,6 +298,19 @@ function AssignmentSummary({
             </dd>
           </>
         )}
+        <dt>Upload Forge</dt>
+        <dd>
+          {assignment.upload_forge_address == null ? (
+            "none"
+          ) : (
+            <>
+              {trackerKindLabel(assignment.upload_forge_kind)} at{" "}
+              <span className="font-mono [overflow-wrap:anywhere]">
+                {breakable(assignment.upload_forge_address)}
+              </span>
+            </>
+          )}
+        </dd>
         <dt>Source links</dt>
         <dd>
           {assignment.effective_forge_address == null ? (
@@ -295,6 +325,7 @@ function AssignmentSummary({
               <span className="font-mono [overflow-wrap:anywhere]">
                 {breakable(assignment.effective_forge_address)}
               </span>
+              {sourceLabel == null ? null : ` (${sourceLabel})`}
             </>
           )}
         </dd>

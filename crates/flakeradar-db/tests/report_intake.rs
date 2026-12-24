@@ -51,6 +51,7 @@ fn identity() -> NewJunitReport {
         ci_run_attempt: Some(2),
         pipeline: Some(".github/workflows/ci.yml".to_owned()),
         default_branch: Some("main".to_owned()),
+        upload_forge: None,
     }
 }
 
