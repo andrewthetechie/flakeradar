@@ -23,8 +23,9 @@ use flakeradar_core::types::Score;
 use flakeradar_db::WORKER_LOCK_KEY;
 use flakeradar_db::entities::projects;
 use flakeradar_test_support::{
-    CapturedLog, FIXTURE_INSTANT, Reply, TestDb, app, get, make_job, make_pipeline, make_project,
-    make_report, make_test_case, request_with_headers, settings, sign_in,
+    CapturedLog, FIXTURE_INSTANT, Reply, TestDb, app, assert_snapshot, get, make_job,
+    make_pipeline, make_project, make_report, make_test_case, make_tracker, request_with_headers,
+    settings, sign_in,
 };
 
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait as _};
@@ -341,6 +342,93 @@ async fn metrics_names_every_series_with_its_labels() {
             "{metric}"
         );
     }
+}
+
+/// The whole `/metrics` body for one busy instance, compared with its snapshot.
+///
+/// The queue age is read from the database's own clock, so its one sample value
+/// is replaced with a placeholder before the comparison; every other byte,
+/// including comments, line order and the trailing newline, is pinned.
+#[tokio::test]
+async fn metrics_body_matches_its_snapshot() {
+    let db = TestDb::new().await.expect("a test database is available");
+    let project = seed_pending_reports(db.connection(), 1).await;
+    make_report(&project, project.repo_id)
+        .commit_sha("failed")
+        .status("failed")
+        .create(&db)
+        .await;
+    make_report(&project, project.repo_id)
+        .commit_sha("processed")
+        .status("processed")
+        .processed_at(FIXTURE_INSTANT.fixed_offset())
+        .create(&db)
+        .await;
+    for (name, score) in [("t_flaky", 0.5), ("t_suspect", 0.1), ("t_stable", 0.0)] {
+        make_test_case(&project)
+            .name(name)
+            .flakiness_score(score)
+            .create(&db)
+            .await;
+    }
+    let pipeline = make_pipeline().create(&db).await;
+    for (name, score) in [("j_flaky", 0.4), ("j_suspect", 0.1), ("j_stable", 0.0)] {
+        make_job(&pipeline)
+            .name(name)
+            .flakiness_score(score)
+            .create(&db)
+            .await;
+    }
+    make_tracker()
+        .name("alpha \"one\"")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let failing = make_tracker()
+        .name("beta\\two")
+        .is_default(false)
+        .create(&db)
+        .await;
+    let disabled = make_tracker()
+        .name("Zed disabled")
+        .is_default(false)
+        .create(&db)
+        .await;
+    for (id, error) in [(failing.id, Some("boom")), (disabled.id, Some("boom"))] {
+        db.connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE trackers SET last_error = $1, enabled = (id <> $2) WHERE id = $3",
+                [error.into(), disabled.id.into(), id.into()],
+            ))
+            .await
+            .expect("the Tracker health is seeded");
+    }
+
+    let reply = metrics_as(&app_for(&db), &db).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+    let age_prefix = format!("{OLDEST} ");
+    let normalized: Vec<String> = body
+        .lines()
+        .map(|line| {
+            if line.starts_with(&age_prefix) {
+                format!("{OLDEST} <age>")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    assert_eq!(
+        normalized.iter().filter(|line| line.as_str() == format!("{OLDEST} <age>")).count(),
+        1,
+        "one oldest-pending sample is normalized"
+    );
+    let mut normalized = normalized.join("\n");
+    normalized.push('\n');
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/metrics-body.json");
+    assert_snapshot(&path, &serde_json::json!(normalized));
 }
 
 #[tokio::test]
