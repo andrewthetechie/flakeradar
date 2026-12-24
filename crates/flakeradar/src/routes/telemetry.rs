@@ -251,7 +251,7 @@ mod tests {
 
     use chrono::{DateTime, FixedOffset};
 
-    use super::IntakeLimit;
+    use super::{Intake, IntakeLimit};
 
     fn instant(seconds: i64) -> DateTime<FixedOffset> {
         DateTime::from_timestamp(seconds, 0)
@@ -284,5 +284,15 @@ mod tests {
         assert_eq!(limit.check(2, now), Ok(()));
         assert_eq!(limit.check(3, now), Err(2));
         assert_eq!(limit.check(4, instant(1_700_000_002)), Ok(()));
+    }
+
+    #[test]
+    fn debug_output_names_the_limiter_and_only_counts_the_routes() {
+        let intake = Intake {
+            limit: IntakeLimit::default(),
+            routes: vec!["/api/tests".to_owned()],
+        };
+        assert_eq!(format!("{:?}", intake.limit), "IntakeLimit");
+        assert_eq!(format!("{intake:?}"), "Intake { routes: 1, .. }");
     }
 }

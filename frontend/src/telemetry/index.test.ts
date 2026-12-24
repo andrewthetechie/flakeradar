@@ -571,6 +571,50 @@ describe("startTelemetry with hostile or odd values", () => {
   });
 });
 
+describe("startTelemetry in a browser that lacks an API", () => {
+  it("still joins calls to a trace without a cryptographic source", () => {
+    const h = harness();
+    delete h.win.crypto;
+    const telemetry = start(h);
+    const call = telemetry.apiCall("GET", "/api/tests");
+    expect(call.traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+    call.done(200);
+    expect(sentRecords(h)).toHaveLength(1);
+    telemetry.stop();
+  });
+
+  it("starts and stops an injected window with no paint observer", () => {
+    const h = harness();
+    delete h.win.performance.observePaint;
+    const telemetry = start(h);
+    telemetry.apiCall("GET", "/api/tests").done(200);
+    expect(sentRecords(h)).toHaveLength(1);
+    telemetry.stop();
+    expect(h.cleared()).toBe(true);
+  });
+
+  it("sends API calls with no crypto, paint observer or timing list", () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("PerformanceObserver", undefined);
+    vi.stubGlobal("crypto", undefined);
+    vi.stubGlobal("performance", {});
+    try {
+      const telemetry = startTelemetry();
+      telemetry.apiCall("GET", "/api/tests").done(200);
+      vi.advanceTimersByTime(BATCH_INTERVAL_MS);
+      const init = (fetch.mock.calls[0] as unknown as [string, RequestInit])[1];
+      const body = JSON.parse(String(init.body)) as { records: Array<Record<string, unknown>> };
+      expect(body.records.map((record) => record.type)).toEqual(["api"]);
+      telemetry.stop();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("startTelemetry in the browser", () => {
   it("reads the page, sends on the timer and on hiding, and lets go at stop", () => {
     vi.useFakeTimers();

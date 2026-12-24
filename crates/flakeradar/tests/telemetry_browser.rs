@@ -534,6 +534,8 @@ async fn a_broken_collector_makes_the_dashboard_sink_flush_fail_for_spans_and_lo
         .telemetry()
         .browser_sink()
         .expect("dashboard telemetry is on");
+    // The sink holds the exporters and their headers; its debug output shows none.
+    assert_eq!(format!("{sink:?}"), "DashboardSink { .. }");
     sink.send(spans, errors);
     assert!(flush(&spans_test).is_err());
     spans_test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
@@ -567,4 +569,63 @@ async fn a_broken_collector_makes_the_dashboard_sink_flush_fail_for_spans_and_lo
     sink.send(spans, errors);
     assert!(flush(&logs_test).is_err());
     logs_test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
+}
+
+#[tokio::test]
+async fn a_flush_fails_when_the_collector_refuses_both_spans_and_logs() {
+    let collector = Collector::start();
+    collector.set(Behavior::Refuse);
+    let test = telemetry(
+        &collector,
+        &[
+            ("FLAKERADAR_OTEL_DASHBOARD", "true"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "3600000"),
+            ("OTEL_BLRP_SCHEDULE_DELAY", "3600000"),
+        ],
+    );
+    let routes = vec!["/api/tests".to_owned()];
+    let scripts = |_: &str| true;
+    let records = browser::check(
+        Batch {
+            v: 1,
+            records: vec![
+                json!({
+                    "type":"api","age_ms":1,"trace_id":"0123456789abcdef0123456789abcdef",
+                    "span_id":"0123456789abcdef","method":"GET","route":"/api/tests",
+                    "status":200,"duration_ms":1
+                }),
+                json!({
+                    "type":"error","age_ms":1,"error_type":"Error",
+                    "script":"/assets/index-abc.js","line":1,"column":1
+                }),
+            ],
+        },
+        &Known {
+            routes: &routes,
+            scripts: &scripts,
+        },
+    );
+    let sampler = test
+        .settings()
+        .telemetry
+        .export
+        .as_ref()
+        .expect("an export")
+        .sampler;
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let (spans, errors) = browser::translate(records, now, &sampler);
+    assert_eq!((spans.len(), errors.len()), (1, 1));
+    let sink = test
+        .telemetry()
+        .browser_sink()
+        .expect("dashboard telemetry is on");
+    sink.send(spans, errors);
+    let flushed = std::thread::scope(|scope| {
+        scope
+            .spawn(|| test.telemetry().flush())
+            .join()
+            .expect("the flush does not panic")
+    });
+    assert!(flushed.is_err());
+    test.into_telemetry().shutdown(SHUTDOWN_LIMIT).await;
 }

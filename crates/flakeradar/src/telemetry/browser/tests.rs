@@ -556,3 +556,16 @@ fn the_browser_fields_are_named_by_the_allow_list_and_private_fields_are_not() {
         assert!(!allow::attribute(Signal::Log, key), "{key}");
     }
 }
+
+#[test]
+fn debug_output_of_the_known_values_shows_the_routes_and_no_more() {
+    let routes = ["/api/tests".to_owned()];
+    let known = Known {
+        routes: &routes,
+        scripts: &known_script,
+    };
+    assert_eq!(
+        format!("{known:?}"),
+        r#"Known { routes: ["/api/tests"], .. }"#
+    );
+}
