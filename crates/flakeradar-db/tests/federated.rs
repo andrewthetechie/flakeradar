@@ -225,6 +225,68 @@ async fn a_claimed_link_that_cannot_be_spent_rolls_the_login_back() {
 }
 
 #[tokio::test]
+async fn an_identity_store_failure_fails_the_login_without_consuming_the_link() {
+    let db = TestDb::new().await.expect("a test database");
+    let user_id = local_user(&db, "ada", false).await;
+    let now = FIXTURE_INSTANT.fixed_offset();
+    let link_id = make_link(&db, user_id, "link-secret", now).await;
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_identity_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'the identity store is broken' USING ERRCODE = 'check_violation'; \
+             END; $$; \
+             CREATE TRIGGER refuse_identity_insert BEFORE INSERT ON user_identities \
+             FOR EACH ROW EXECUTE FUNCTION refuse_identity_insert();",
+        )
+        .await
+        .expect("the identity write blocker installs");
+
+    let result = federated::sign_in(
+        db.connection(),
+        &identity("sub-broken"),
+        Some(link_id),
+        facts(),
+        now,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(AuthError::Database(_))),
+        "a non-conflict identity write failure fails the login: {result:?}"
+    );
+    let identities = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT count(*) AS total FROM user_identities".to_owned(),
+        ))
+        .await
+        .expect("identity count")
+        .expect("one row")
+        .try_get::<i64>("", "total")
+        .expect("total");
+    assert_eq!(identities, 0, "the failed login writes no identity");
+    let local = db
+        .connection()
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT password_hash IS NOT NULL AS local FROM users WHERE id = {user_id}"),
+        ))
+        .await
+        .expect("user read")
+        .expect("one row")
+        .try_get::<bool>("", "local")
+        .expect("local");
+    assert!(local, "the failed conversion keeps the password");
+    assert!(
+        link::preview(db.connection(), "link-secret", now)
+            .await
+            .expect("preview")
+            .is_some(),
+        "the failed login leaves the link live"
+    );
+}
+
+#[tokio::test]
 async fn an_unknown_identity_is_refused_and_told_to_ask_an_admin() {
     let db = TestDb::new().await.expect("a test database");
     let now = FIXTURE_INSTANT.fixed_offset();

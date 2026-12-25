@@ -1948,6 +1948,74 @@ async fn a_stop_between_candidates_requeues_the_outcome_without_finishing_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stop_after_a_skipped_repo_does_not_hand_that_repo_back() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test(&db).await;
+    let second = flaky_test_in(&db, "second").await;
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(GatedAnswer::answering(
+            arrived,
+            release_rx,
+            403,
+            json!({"message": "Resource not accessible"}),
+        ))
+        .mount(&server)
+        .await;
+    let worker = legacy_worker(
+        &db,
+        Arc::new(settings()),
+        Api::new(Secret::new(TOKEN), &server.uri()).expect("the HTTP client builds"),
+        Duration::from_secs(3600),
+    )
+    .await;
+    LeaderTask::start(&worker).await;
+    LeaderTask::enqueue(&worker, &processed(&[first, second]))
+        .expect("the queue takes the outcome");
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, arrived_rx)
+        .await
+        .expect("the first create arrives")
+        .expect("the create signals arrival");
+
+    let mut stopping = Box::pin(LeaderTask::stop(&worker));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stopping.as_mut().poll(cx))).await;
+    assert!(
+        first_poll.is_pending(),
+        "stop waits for the in-flight create"
+    );
+    release_tx.send(()).expect("the held create releases");
+    stopping.await.expect("the worker stops");
+
+    assert_eq!(
+        stored_number(&db, first).await,
+        None,
+        "the denied create stored no link"
+    );
+    assert_eq!(
+        stored_number(&db, second).await,
+        None,
+        "the second Test of the skipped Repo was not filed"
+    );
+    assert_eq!(
+        worker.queue().finished(),
+        0,
+        "the interrupted outcome did not count as finished"
+    );
+    assert_eq!(queued(worker.queue()), 1);
+    let pending = flakeradar_db::tracker_write_keys::pending_creates(db.connection(), Utc::now())
+        .await
+        .expect("pending creates read");
+    assert!(
+        pending.is_empty(),
+        "a skipped Repo is not handed back as pending"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn the_rest_of_a_stopped_filing_batch_is_filed_after_a_restart() {
     let db = TestDb::new().await.expect("a test database");
     let first = flaky_test(&db).await;

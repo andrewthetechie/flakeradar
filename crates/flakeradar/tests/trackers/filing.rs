@@ -3155,6 +3155,54 @@ async fn a_permanent_create_refusal_clears_the_pending_create_row() {
 }
 
 #[tokio::test]
+async fn a_permanent_refusal_whose_pending_create_clear_fails_logs_and_skips_the_row() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("refused"))
+        .mount(&server)
+        .await;
+    let settings = gh_settings(&[]);
+    let loaded = crate::support::trackers_for_with_token(
+        db.connection(),
+        &settings,
+        &api(&server),
+        Some(TOKEN),
+    )
+    .await;
+    db.connection()
+        .execute_unprepared("ALTER TABLE tracker_write_keys RENAME TO tracker_write_keys_hidden")
+        .await
+        .expect("the table is hidden");
+
+    let (filed, logged) = CapturedLog::during_call(async {
+        flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &settings,
+            &loaded,
+            &system_clock(),
+            &unstopped(),
+        )
+        .await
+    })
+    .await;
+    assert!(filed.linked.is_empty());
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the permanent refusal costs only its row"
+    );
+    assert!(
+        logged.contains("Tracker write key could not be cleared after a permanent refusal"),
+        "{logged}"
+    );
+}
+
+#[tokio::test]
 async fn a_person_link_during_a_batch_stops_the_next_create() {
     let db = TestDb::new().await.expect("a test database");
     let first = flaky_test_in(&db, "acme/app", "first", "first").await;

@@ -413,6 +413,49 @@ async fn pending_creates_answers_unlinked_targets_and_clear_for_target_answers()
 }
 
 #[tokio::test]
+async fn pending_creates_skips_a_corrupt_row_with_no_target() {
+    let db = TestDb::new().await.expect("a test database");
+    let fixture = fixture(&db).await;
+    db.connection()
+        .execute_unprepared(
+            "ALTER TABLE tracker_write_keys DROP CONSTRAINT ck_tracker_write_keys_target",
+        )
+        .await
+        .expect("the target constraint drops");
+    let _ = key_for(
+        db.connection(),
+        fixture.job,
+        Operation::Create,
+        fixture.tracker,
+        "QA",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a valid Job pending create row");
+    db.connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO tracker_write_keys \
+             (test_case_id, job_id, tracker_id, destination, operation, issue_id, \
+              idempotency_key, created_at) \
+             VALUES (NULL, NULL, {}, 'QA', 'create', '', 'corrupt-key', '{}')",
+            fixture.tracker,
+            FIXTURE_INSTANT.to_rfc3339(),
+        ))
+        .await
+        .expect("the corrupt row inserts");
+
+    let answer = pending_creates(db.connection(), FIXTURE_INSTANT)
+        .await
+        .expect("pending creates read");
+    assert_eq!(
+        answer,
+        vec![fixture.job],
+        "the row with neither target is skipped and the valid Job still answers"
+    );
+}
+
+#[tokio::test]
 async fn pending_creates_reads_only_rows_younger_than_the_age_bound() {
     let db = TestDb::new().await.expect("a test database");
     let fixture = fixture(&db).await;

@@ -5,13 +5,15 @@
 use flakeradar_core::{model::EntityKind, model::ReportStatus};
 use flakeradar_test_support::{TestDb, system_clock};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use crate::support::{
-    api, clean_streak_of, fail_link_stores, fixed_settings, flaky_job, flaky_test, gh_settings,
-    link_of, link_table, mount_comment, mount_create, mount_patch, note_row, noted, number_of,
-    on_report_processed, processed, processed_for, requested_calls, stage_mid_request, unstopped,
+    TOKEN, api, clean_streak_of, fail_link_stores, fixed_settings, flaky_job, flaky_test,
+    gh_settings, link_of, link_table, mount_comment, mount_create, mount_patch, note_row, noted,
+    number_of, on_report_processed, processed, processed_for, requested_calls, stage_mid_request,
+    trackers_for_with_token, unstopped,
 };
 
 #[tokio::test]
@@ -296,6 +298,68 @@ async fn a_job_store_failure_also_ends_the_outcome() {
         link_of(&db, EntityKind::Job, job).await.number,
         None,
         "the Job's issue stays open and unlinked"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_during_the_note_batch_hands_the_outcome_back() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = note_row(&db, EntityKind::Test, "acme/app", "first-note", Some(11), 3).await;
+    let second = note_row(
+        &db,
+        EntityKind::Test,
+        "acme/app",
+        "second-note",
+        Some(12),
+        3,
+    )
+    .await;
+    let server = MockServer::start().await;
+    let stop = CancellationToken::new();
+    let stop_in_request = stop.clone();
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues/11/comments"))
+        .respond_with(move |_request: &Request| {
+            stop_in_request.cancel();
+            ResponseTemplate::new(201).set_body_json(json!({}))
+        })
+        .mount(&server)
+        .await;
+    mount_comment(
+        &server,
+        "acme/app",
+        12,
+        ResponseTemplate::new(201).set_body_json(json!({})),
+    )
+    .await;
+    let settings = fixed_settings(&[]);
+    let loaded =
+        trackers_for_with_token(db.connection(), &settings, &api(&server), Some(TOKEN)).await;
+    let outcome = processed_for(EntityKind::Test, &[first, second]);
+
+    let completed = flakeradar::trackers::hook::on_report_processed_with(
+        db.connection(),
+        &outcome,
+        &settings,
+        &loaded,
+        &system_clock(),
+        &stop,
+    )
+    .await;
+    assert!(!completed, "a stopped note batch hands the outcome back");
+    assert_eq!(
+        requested_calls(&server).await,
+        vec![(
+            "POST".to_owned(),
+            "/repos/acme/app/issues/11/comments".to_owned()
+        )],
+        "the second note is deferred to the next pass"
+    );
+    let table = link_table(EntityKind::Test);
+    assert!(noted(&db, table, first).await, "the first note landed");
+    assert!(
+        !noted(&db, table, second).await,
+        "the stopped second note did not land"
     );
 }
 

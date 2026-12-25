@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{HeaderValue, Method, Request, StatusCode};
 use chrono::{DateTime, FixedOffset};
 use flakeradar::app::{AppState, build_app};
 use flakeradar_core::auth::{AccessLevel, Caller};
@@ -1430,6 +1430,49 @@ async fn a_dropped_request_still_leaves_its_refusal_entry() {
         || async move { count(db_ref, entry).await == 1 },
     )
     .await;
+}
+
+#[tokio::test]
+async fn an_unreadable_forwarded_header_leaves_the_peer_as_the_client_ip() {
+    let db = TestDb::new().await.expect("a test database");
+    let app = app_with(&db, &[("FLAKERADAR_TRUSTED_PROXIES", "127.0.0.1")]);
+    let mut request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/repos")
+        .body(Body::empty())
+        .expect("the request builds");
+    request
+        .headers_mut()
+        .insert("x-api-key", HeaderValue::from_static("flkr_unknown"));
+    request.headers_mut().insert(
+        "x-forwarded-for",
+        HeaderValue::from_bytes(b"192.0.2.85, \xff").expect("an opaque header value"),
+    );
+    let _ = request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000))));
+    let reply = send(&app, request).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let db_ref = &db;
+    wait_until("the refusal names the peer ip", || async move {
+        count(
+            db_ref,
+            "audit_events WHERE action = 'auth.refused' AND outcome = 'denied' \
+             AND detail->>'reason' = 'invalid_token' AND ip = '127.0.0.1'",
+        )
+        .await
+            == 1
+    })
+    .await;
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'auth.refused' AND ip <> '127.0.0.1'"
+        )
+        .await,
+        0,
+        "nothing left of the unreadable header is used as the client ip"
+    );
 }
 
 async fn revoked_token(db: &TestDb, name: &str) -> (i64, String) {

@@ -1344,6 +1344,46 @@ async fn a_retry_and_a_dismiss_refuse_a_report_that_has_not_failed() {
 }
 
 #[tokio::test]
+async fn an_out_of_scope_report_that_has_not_failed_is_not_found() {
+    let db = TestDb::new().await.expect("a migrated test database");
+    let project = project(&db).await;
+    let stored = seed(&db, with_project(&project, identity())).await;
+    let scope =
+        flakeradar_core::auth::Scope::from_repos(["other/repo".to_owned()]).expect("a valid Scope");
+
+    let retried = retry_failed_report(
+        db.connection(),
+        &scope,
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the retry query runs");
+    assert!(
+        matches!(retried, RetryAnswer::NotFound),
+        "an out-of-scope Report is not found even when it has not failed: {retried:?}"
+    );
+    let dismissed = dismiss_failed_report(
+        db.connection(),
+        &scope,
+        &flakeradar_core::auth::Caller::cli(),
+        None,
+        i64::from(stored.id),
+        at(),
+    )
+    .await
+    .expect("the dismiss query runs");
+    assert_eq!(dismissed, DismissAnswer::NotFound);
+    assert_eq!(
+        report_ids(&db).await,
+        vec![stored.id],
+        "the controls leave the Report in place"
+    );
+}
+
+#[tokio::test]
 async fn a_dismiss_removes_a_failed_report() {
     let db = TestDb::new().await.expect("a migrated test database");
     let project = project(&db).await;

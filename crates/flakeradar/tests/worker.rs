@@ -21,8 +21,8 @@ use chrono::{DateTime, FixedOffset};
 use flakeradar::BoxFuture;
 use flakeradar::webhooks::WebhookWorker;
 use flakeradar::worker::{
-    AdvisoryLock, LeaderRun, LockSession, Pruner, ReportProcessor, ReportWorker, Waiter,
-    WorkerSettings,
+    AdvisoryLock, DatabaseProcessor, LeaderRun, LockSession, Pruner, ReportProcessor, ReportWorker,
+    Waiter, WorkerSettings,
 };
 use flakeradar_core::model::ReportStatus;
 use flakeradar_core::notify::WebhookFormat;
@@ -245,6 +245,28 @@ async fn a_worker_that_never_started_never_resolves_its_end() {
 }
 
 #[tokio::test]
+async fn a_loop_that_panics_resolves_the_ended_signal() {
+    let db = TestDb::new().await.expect("a test database");
+    let worker = Arc::new(
+        worker(&db, shared_lock(&lock(&db)), fast()).with_processor(Arc::new(PanickingProcessor)),
+    );
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+    tokio::time::timeout(flakeradar_test_support::WAIT_DEADLINE, worker.ended())
+        .await
+        .expect("a panicked loop resolves the end signal");
+    assert!(
+        log.lines_holding("the Report worker loop ended with a panic")
+            .len()
+            == 1,
+        "the panic is logged: {}",
+        log.lines()
+    );
+    drop(log);
+    worker.stop().await;
+}
+
+#[tokio::test]
 async fn the_leader_processes_queued_reports_and_hands_them_over() {
     let db = TestDb::new().await.expect("a test database");
     let project = project(&db).await;
@@ -463,6 +485,29 @@ async fn a_killed_lock_session_hands_leadership_to_the_standby() {
         lock_is_free(db.url()).await
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_deferred_processing_poll_answers_no_outcome_without_a_capture() {
+    let db = TestDb::new().await.expect("a test database");
+    let holder = hold_test_advisory(&db, PROCESSING_LOCK_KEY).await;
+    let processor = DatabaseProcessor::default();
+
+    let first = processor
+        .process_next(db.connection().clone(), processing())
+        .await
+        .expect("the deferred poll runs");
+    assert!(
+        first.is_none(),
+        "another holder defers the poll without an error"
+    );
+    let second = processor
+        .process_next(db.connection().clone(), processing())
+        .await
+        .expect("the repeated deferred poll runs");
+    assert!(second.is_none(), "a repeated deferral is still no outcome");
+
+    release_test_advisory(holder, PROCESSING_LOCK_KEY).await;
 }
 
 #[tokio::test]
@@ -1586,6 +1631,54 @@ async fn a_failed_lock_holder_lookup_neither_warns_nor_stops_standby() {
     release_processor_lock(holder).await;
 }
 
+#[tokio::test]
+async fn a_failed_holder_lookup_after_the_warning_keeps_the_warning() {
+    let db = TestDb::new().await.expect("a test database");
+    let holder = hold_processor_lock(&db, "foreign-holder").await;
+    let pool = flakeradar_db::connect(db.url(), DbSettings::default())
+        .await
+        .expect("the worker's own pool opens");
+    let counted = Arc::new(CountingLock::new(&db));
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let worker = Arc::new(
+        ReportWorker::new(pool.clone(), shared_lock(&counted), processing(), fast())
+            .with_processor(shared_processor(&Arc::new(ScriptedProcessor::empty())))
+            .with_monotonic(shared_monotonic(&monotonic)),
+    );
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+    wait_until("the worker tried the taken lock", || async {
+        counted.try_locks() >= 2
+    })
+    .await;
+    let before = counted.try_locks();
+    monotonic.set(61.0);
+    wait_until("the foreign holder is warned", || async {
+        counted.try_locks() >= before + 2
+            && log
+                .lines_holding("not FlakeRadar holds the Report processor lock")
+                .len()
+                == 1
+    })
+    .await;
+    pool.close().await.expect("the worker's pool closes");
+    let before = counted.try_locks();
+    wait_until("the worker retried after its pool closed", || async {
+        counted.try_locks() >= before + 2
+    })
+    .await;
+    assert_eq!(
+        log.lines_holding("not FlakeRadar holds the Report processor lock")
+            .len(),
+        1,
+        "a failed lookup keeps the warning: {}",
+        log.lines()
+    );
+    assert!(!worker.is_leader(), "the worker stays on standby");
+    worker.stop().await;
+    release_processor_lock(holder).await;
+}
+
 /// A processor that answers one claimed Report after another, an endless backlog.
 #[derive(Debug)]
 struct AlwaysSomeProcessor {
@@ -1632,6 +1725,20 @@ impl ReportProcessor for AlwaysSomeProcessor {
                 project: None,
             }))
         })
+    }
+}
+
+/// A processor whose first claim panics, a bug that ends the worker loop.
+#[derive(Debug)]
+struct PanickingProcessor;
+
+impl ReportProcessor for PanickingProcessor {
+    fn process_next(
+        &self,
+        _pool: DatabaseConnection,
+        _settings: ProcessingSettings,
+    ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>> {
+        Box::pin(async { panic!("the test processor panicked on purpose") })
     }
 }
 

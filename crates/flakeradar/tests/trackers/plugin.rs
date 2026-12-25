@@ -2578,6 +2578,82 @@ async fn a_key_clear_failure_while_storing_a_reopen_stops_the_batch() {
 }
 
 #[tokio::test]
+async fn a_create_key_clear_failure_while_storing_a_reopen_stops_the_batch() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = crate::support::flaky_test(&db).await;
+    let plugin = RawPlugin::start().await;
+    let tracker_id = plugin_tracker_id(&db, &plugin.base, "ReopenCreateClearFailure").await;
+    flakeradar_db::issue_links::store_filed_link(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        flakeradar_db::issue_links::NewFiledLink {
+            tracker_id: Some(tracker_id),
+            destination: Some("QA".to_owned()),
+            issue_id: "12".to_owned(),
+            key: "QA-12".to_owned(),
+            url: "https://jira.example/browse/QA-12".to_owned(),
+        },
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("the link stores");
+    db.connection()
+        .execute_unprepared(
+            "UPDATE issue_links SET state = 'closed', closed_at = now(), \
+             checked_at = now() WHERE test_case_id IS NOT NULL",
+        )
+        .await
+        .expect("the close is remembered");
+    let _ = flakeradar_db::tracker_write_keys::key_for(
+        db.connection(),
+        flakeradar_db::issue_links::IssueTarget {
+            entity: EntityKind::Test,
+            entity_id: test,
+        },
+        flakeradar_db::tracker_write_keys::Operation::Create,
+        tracker_id,
+        "QA",
+        "",
+        flakeradar_test_support::FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending create row");
+    fail_write_key_deletes(&db).await;
+    let settings = crate::support::gh_settings(&[]);
+    let clock = fixture_clock();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let loaded = loaded_plugins(&db).await;
+    let (report, logged) = flakeradar_test_support::CapturedLog::during_call(async {
+        flakeradar::trackers::filing::file_for_clients(
+            db.connection(),
+            EntityKind::Test,
+            &[test],
+            &settings,
+            &loaded,
+            &clock,
+            &stop,
+        )
+        .await
+    })
+    .await;
+    assert_eq!(
+        report.stopped,
+        Some(flakeradar::trackers::BatchStop::StoreFailed)
+    );
+    assert!(report.linked.is_empty());
+    assert_eq!(plugin.requests_to("/v1/issues/reopen").len(), 1);
+    assert_eq!(
+        write_key_rows(&db, tracker_id).await.len(),
+        2,
+        "the create row and the reopen comment key stay"
+    );
+    assert!(logged.contains("could not store its link"), "{logged}");
+}
+
+#[tokio::test]
 async fn a_note_whose_transaction_cannot_start_stays_unnoted() {
     let db = TestDb::new().await.expect("a test database");
     let test = crate::support::flaky_test(&db).await;

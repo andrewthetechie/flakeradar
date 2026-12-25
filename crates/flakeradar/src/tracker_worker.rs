@@ -525,6 +525,11 @@ mod tests {
             logged.contains("could not read its pending creates"),
             "{logged}"
         );
+        worker.shared.recover_pending_creates().await;
+        assert!(
+            worker.queue().is_empty(),
+            "a repeated unreadable read still queues nothing"
+        );
     }
 
     #[tokio::test]
