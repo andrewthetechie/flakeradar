@@ -21,10 +21,6 @@ use flakeradar::trackers::{IssueRef, RemovalReport};
 use flakeradar_core::{model::EntityKind, model::ReportStatus};
 use flakeradar_db::clock::{SharedClock, SharedMonotonic};
 use flakeradar_db::processing::ProcessOutcome;
-#[expect(
-    unused_imports,
-    reason = "the module's own users name these helpers through it"
-)]
 pub(crate) use flakeradar_test_support::{
     CapturedLog, IssueLink as Link, clear_note, link_of, link_table, stamp, stamp_link, stamp_note,
 };
@@ -933,6 +929,25 @@ pub(crate) async fn file_batch_logged(
     server: &MockServer,
 ) -> (BatchReport, String) {
     CapturedLog::during_call(file_batch(kind, db, ids, server)).await
+}
+
+/// Runs one filing scenario under a captured log and again without a capture.
+///
+/// A tracing macro's field and message lines are evaluated on the quiet global
+/// log sink only when the thread-local capture is not installed, so the second
+/// run puts them there. Each call to `scenario` builds fresh fixtures; `check`
+/// asserts the rows, the batch report and the Tracker calls of both runs.
+pub(crate) async fn captured_and_plain<T, Fut, F, C>(scenario: F, check: C) -> (T, String)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = T>,
+    C: Fn(&T),
+{
+    let (captured, logged) = CapturedLog::during_call(scenario()).await;
+    check(&captured);
+    let plain = scenario().await;
+    check(&plain);
+    (captured, logged)
 }
 
 /// One fixed-note batch for `kind`, over `ids`, through `api`.
