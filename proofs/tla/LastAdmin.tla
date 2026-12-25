@@ -27,7 +27,7 @@ CONSTANTS Users,      \* numbers, the lock order
           Txns,
           LockAdmins, \* FOR UPDATE in lock_active_admins
           Ops,        \* the changes a transaction may make
-          LockTarget  \* NOT in the code: lock the target before load_user
+          LockTarget  \* lock the target before load_user (the code)
 
 Nobody == 0
 

@@ -18,7 +18,7 @@
 EXTENDS Naturals
 
 CONSTANTS Logins, Repos,
-          FreshRead   \* NOT in the code: read user_repos after the lock is held
+          FreshRead   \* read user_repos after the lock is held (the code)
 
 Nobody == "nobody"
 
