@@ -42,7 +42,7 @@ jobs:
   # job when a crate gains or loses its harnesses and the matrix is not updated.
   kani:
     name: Kani (${{ matrix.crate }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -92,7 +92,7 @@ jobs:
 
   verus:
     name: Verus proofs
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -116,7 +116,7 @@ jobs:
 
   tla:
     name: TLA+ models
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - name: Checkout
