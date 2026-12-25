@@ -12,7 +12,7 @@ That is not a proof for more servers, Reports or requests.
 | `SignIn`, `LoginLink` | Second login step and the single-use login link |
 | `Filing` | Issue filing, idempotency keys, link sync |
 | `BatchQueue` | The in-memory queue of the Tracker task |
-| `ProviderLogin` | Concurrent provider logins |
+| `ProviderLogin`, `MappedAccess` | Concurrent provider logins, and the access a login writes |
 | `Sessions` | Session creation against disable, password and 2FA changes |
 | `LastAdmin` | The "one active local admin remains" guard |
 | `Digest` | The weekly digest claim |

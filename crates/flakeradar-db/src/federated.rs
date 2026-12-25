@@ -26,7 +26,7 @@ use crate::error::DbError;
 use crate::group_mapping::{self, MAPPING_LOCK_KEY};
 use crate::link::{self, LinkClaim};
 use crate::oauth;
-use crate::sql::{get, one, optional_timestamp, repos_from_json};
+use crate::sql::{get, one, optional_timestamp, repos_from_json, required_one};
 
 /// How many username candidates a first login tries before refusing.
 const USERNAME_ATTEMPTS: u32 = 50;
@@ -172,9 +172,7 @@ async fn lock_user(
     let Some(row) = one(
         transaction,
         "SELECT u.id, u.username, u.password_hash, u.disabled_at, u.access_level, \
-                u.all_repos, \
-                COALESCE((SELECT jsonb_agg(r.repo_name ORDER BY r.repo_name) \
-                            FROM user_repos r WHERE r.user_id = u.id), '[]'::jsonb) AS repos \
+                u.all_repos \
            FROM users u WHERE u.id = $1 FOR UPDATE OF u"
             .to_owned(),
         vec![Value::from(user_id)],
@@ -191,7 +189,16 @@ async fn lock_user(
             detail: format!("got '{access_text}'"),
         })?;
     let all_repos: bool = get(&row, "all_repos")?;
-    let repos_json: JsonValue = get(&row, "repos")?;
+    let repos_row = required_one(
+        transaction,
+        "SELECT COALESCE(jsonb_agg(r.repo_name ORDER BY r.repo_name), '[]'::jsonb) AS repos \
+           FROM user_repos r WHERE r.user_id = $1"
+            .to_owned(),
+        vec![Value::from(user_id)],
+        "the User Repo list",
+    )
+    .await?;
+    let repos_json: JsonValue = get(&repos_row, "repos")?;
     let repos = repos_from_json(&repos_json)?;
     Ok(Some(LockedUser {
         id: get(&row, "id")?,

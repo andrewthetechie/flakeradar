@@ -131,6 +131,8 @@ The TLA+ models check:
   and the number of attempts has a limit.
 - A login link signs in once, and a withdrawn link does not sign in.
 - A provider login state is used once, and one person never owns two Users.
+- Two overlapping provider logins leave the User with the Repo Scope of the
+  latest logged-in groups.
 
 Kani proves that the TOTP check refuses every time before 1970, for one fixed
 secret and one code that is valid at time zero. Kani does not prove the accepted
