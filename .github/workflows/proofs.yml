@@ -24,7 +24,8 @@ env:
     5f3712845e548e7e96a58eb1d66ae375adc14d1c1c9ef7dcc12b4513e5f81ac3  bin/kani-driver
   VERUS_VERSION: 0.2026.12.20.7c69201
   VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
-  # The toolchain rust-toolchain.toml names, which the Verus release was built with.
+  # The Verus release needs its own Rust 1.100.1 toolchain, separate from
+  # the workspace rust-toolchain.toml.
   VERUS_TOOLCHAIN: 1.100.1
   # v1.8.0 replaced its jar on release day, so its pin would break; the
   # v1.7.4 asset has not changed since 2024-08-08.

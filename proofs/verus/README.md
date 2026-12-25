@@ -6,8 +6,8 @@ These proofs are outside the Cargo workspace. Nothing in `crates/` or the root
 ## Run
 
 Install the official Verus release `0.2026.12.20.7c69201` (x86 Linux zip) and
-the Rust toolchain it asks for, `1.100.1-x86_64-unknown-linux-gnu` (the same
-version as `rust-toolchain.toml`). Then:
+its own Rust toolchain, `1.100.1-x86_64-unknown-linux-gnu` (separate from the
+workspace `rust-toolchain.toml`). Then:
 
 ```sh
 VERUS=/path/to/verus proofs/verus/check.sh

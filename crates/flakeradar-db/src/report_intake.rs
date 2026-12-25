@@ -732,8 +732,8 @@ pub enum DismissAnswer {
 ///
 /// The write is the whole row as it was just loaded with the transition applied,
 /// through the same helper the processor uses, so the transition's field set is
-/// stated once. The load and the one `UPDATE` need no transaction of their own:
-/// a single statement is atomic, and nothing else the call does is persisted.
+/// stated once. The transaction holds the row lock from the load to the write
+/// and the Audit insert.
 ///
 /// # Errors
 ///

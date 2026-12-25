@@ -57,8 +57,8 @@ The TLA+ models check, for two or three concurrent requests:
 - No live session rests on an old password, a replaced two-factor secret or a
   removed identity, and a disabled User has no session. Turning two-factor
   authentication off keeps the sessions.
-- Two or three admin changes at the same time cannot remove the last active
-  local admin.
+- Two admin changes that disable, demote, delete or convert, and three that
+  disable, demote or delete, cannot remove the last active local admin.
 
 No model states that a revoked API token or a revoked access token is refused.
 In a model that property cannot fail, because it repeats the condition of the
