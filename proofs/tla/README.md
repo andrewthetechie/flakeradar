@@ -44,8 +44,8 @@ when the answer differs.
 - `*.finding-*` and `*.window-*`: the code as written, or an accepted gap, breaks
   the property. A fixed finding has a plain-name `pass` configuration and keeps
   its old case as a `*.broken-*` file.
-  `ReportQueue.manual-guarded`, `Filing.recheck-closes-batch-window` and
-  `LastAdmin.locked-target` model a possible fix that the code does not have.
+  `ReportQueue.manual-guarded` and `Filing.recheck-closes-batch-window` model a
+  possible fix that the code does not have.
 
 When you change one of the modeled functions, change its action too. Nothing
 checks that the models still match the code.

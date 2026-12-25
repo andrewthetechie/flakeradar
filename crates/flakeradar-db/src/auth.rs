@@ -919,10 +919,6 @@ pub async fn update_user(
         .await?;
     let rules = group_mapping::list_rules(&transaction).await?;
     let active_admins = lock_active_admins(&transaction).await?;
-    let Some(current) = load_user(&transaction, user_id, now).await? else {
-        transaction.rollback().await?;
-        return Err(AuthError::NotFound("User not found".to_owned()));
-    };
     let Some(locked_local) = one(
         &transaction,
         "SELECT password_hash IS NOT NULL AS local FROM users WHERE id = $1 FOR UPDATE".to_owned(),
@@ -934,6 +930,10 @@ pub async fn update_user(
         return Err(AuthError::NotFound("User not found".to_owned()));
     };
     let local: bool = get(&locked_local, "local")?;
+    let Some(current) = load_user(&transaction, user_id, now).await? else {
+        transaction.rollback().await?;
+        return Err(AuthError::NotFound("User not found".to_owned()));
+    };
     if !rules.is_empty() && !local {
         transaction.rollback().await?;
         return Err(AuthError::Conflict(
@@ -1038,6 +1038,12 @@ pub async fn disable_user(
 ) -> Result<UserOut, AuthError> {
     let transaction = db.begin().await?;
     let active_admins = lock_active_admins(&transaction).await?;
+    let _ = one(
+        &transaction,
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?;
     let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));
@@ -1148,6 +1154,12 @@ pub async fn delete_user(
 ) -> Result<(), AuthError> {
     let transaction = db.begin().await?;
     let active_admins = lock_active_admins(&transaction).await?;
+    let _ = one(
+        &transaction,
+        "SELECT id FROM users WHERE id = $1 FOR UPDATE".to_owned(),
+        vec![Value::from(user_id)],
+    )
+    .await?;
     let Some(current) = load_user(&transaction, user_id, now).await? else {
         transaction.rollback().await?;
         return Err(AuthError::NotFound("User not found".to_owned()));

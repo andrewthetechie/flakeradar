@@ -57,8 +57,8 @@ The TLA+ models check, for two or three concurrent requests:
 - No live session rests on an old password, a replaced two-factor secret or a
   removed identity, and a disabled User has no session. Turning two-factor
   authentication off keeps the sessions.
-- Two admin changes at the same time cannot remove the last active local
-  admin. Three can. See [known limits](#known-limits).
+- Two or three admin changes at the same time cannot remove the last active
+  local admin.
 
 No model states that a revoked API token or a revoked access token is refused.
 In a model that property cannot fail, because it repeats the condition of the
@@ -197,7 +197,6 @@ accepts. Nothing here changes the product code.
 | `BatchQueue.finding-stop-mid-batch` | A server stop during filing leaves the rest of the batch unfiled |
 | `BatchQueue.finding-standby-never-leads` | Batches that a standby server holds wait until it takes the processor lock |
 | `BatchQueue.finding-registry-unreadable` | While the Tracker list cannot be read, batches wait |
-| `LastAdmin.finding-stale-target`, `finding-three-transactions` | An unlikely overlap of three admin changes can leave no active local admin. `flakeradar admin create` on the server makes a new one |
 | `Filing.window-crash` | A crash or a lost response after the forge creates an Issue gives a duplicate on a Tracker without idempotency keys |
 | `Filing.window-human-link` | A link that a person adds during one create call leaves both Issues open |
 | `Digest.finding-empty-digest` | A slot with an empty digest stays claimed and sends nothing. The code intends this |
