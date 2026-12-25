@@ -21,6 +21,7 @@ CONSTANTS Servers, Reports, Requests,
           MaxFaults,     \* crashes, lost lock sessions and process_next errors
           MaxManual,     \* manual retry and dismiss requests
           UseAdvisoryLock, UseRowLock, AtomicCommit,  \* guards of the code
+          UseLoadLock,   \* load_failed locks the Report row FOR UPDATE
           GuardedWrite,  \* NOT in the code: manual writes re-check "failed"
           SpendRetry,    \* requeue_report adds one to retry_count
           ReleaseOnError, \* release() unlocks the lock session after an error
@@ -51,7 +52,9 @@ Init ==
   /\ req = [q \in Requests |-> <<Nobody, None>>]
   /\ faults = 0 /\ manual = 0 /\ dismissedUnfailed = FALSE
 
-RowLocked(r) == \E s \in Servers : claim[s] = r
+ClaimLocked(r) == \E s \in Servers : claim[s] = r
+RequestLocked(r) == \E q \in Requests : req[q][2] = r
+RowLocked(r) == ClaimLocked(r) \/ (UseLoadLock /\ RequestLocked(r))
 
 \* accept_junit_report / accept_pipeline_report (db/report_intake.rs): one commit.
 \* Ids are taken in order.
@@ -153,10 +156,13 @@ LoseLockSession(s) ==
   /\ faults' = faults + 1
   /\ UNCHANGED <<status, retries, runs, pc, claim, req, manual, dismissedUnfailed>>
 
-\* load_failed (db/report_intake.rs): a plain SELECT, no row lock
+\* load_failed (db/report_intake.rs): SELECT ... WHERE status = 'failed' FOR
+\* UPDATE OF reports, then an unlocked read separates NotFound, OutOfScope and
+\* NotFailed when no Failed row is locked
 ManualLoad(q, r, op) ==
   /\ req[q] = <<Nobody, None>> /\ manual < MaxManual
   /\ (FailedGuard => status[r] = "failed") /\ status[r] # "gone"
+  /\ (UseLoadLock => ~RowLocked(r))
   /\ req' = [req EXCEPT ![q] = <<op, r>>]
   /\ manual' = manual + 1
   /\ UNCHANGED <<status, retries, runs, lock, pc, claim, faults, dismissedUnfailed>>
@@ -167,7 +173,7 @@ ManualLoad(q, r, op) ==
 ManualWrite(q) ==
   LET op == req[q][1]
       r == req[q][2]
-  IN /\ op # Nobody /\ ~RowLocked(r)
+  IN /\ op # Nobody /\ ~ClaimLocked(r)
      /\ IF status[r] = "gone" \/ (GuardedWrite /\ status[r] # "failed")
         THEN UNCHANGED <<status, retries, dismissedUnfailed>>
         ELSE IF op = "retry"

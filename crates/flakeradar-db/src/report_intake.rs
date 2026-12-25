@@ -612,6 +612,41 @@ async fn stored_report_unscoped(
     }))
 }
 
+/// Reads the stored Failed Report `report_id` names and locks its row.
+///
+/// The status filter runs before PostgreSQL locks a row, so a pending or
+/// processed Report is not locked. A waiter that loses a race rechecks the
+/// committed row and gets no row when the winner changed its status.
+async fn locked_failed_report_unscoped(
+    db: &impl ConnectionTrait,
+    report_id: i64,
+) -> Result<Option<StoredReport>, DbError> {
+    let sql = "SELECT reports.*, repos.name AS repo_name, projects.name AS project_name \
+           FROM reports \
+           JOIN repos ON reports.repo_id = repos.id \
+           LEFT JOIN projects ON reports.project_id = projects.id \
+          WHERE reports.id = $1 AND reports.status = $2 \
+            FOR UPDATE OF reports";
+    let Some(row) = one(
+        db,
+        sql,
+        vec![
+            Value::from(report_id),
+            Value::from(ReportStatus::Failed.as_str()),
+        ],
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let repo: String = get(&row, "repo_name")?;
+    Ok(Some(StoredReport {
+        report: reports::Model::from_query_result(&row, "")?,
+        repo,
+        project: get(&row, "project_name")?,
+    }))
+}
+
 /// The stored Report `report_id` names, with its Repo and Project names.
 ///
 /// # Errors
@@ -646,17 +681,26 @@ enum FailedGuard {
 /// Loads the Report `report_id` names and refuses what no manual write accepts:
 /// every status but Failed. This is the whole Failed guard; a caller who answers
 /// a refusal maps it to its own enum.
+///
+/// Only a Failed row is locked `FOR UPDATE`, so two manual writes on one Report
+/// cannot overlap and the second sees the first's commit, while a write on a
+/// Report under processing returns at once. When the locking read returns no
+/// row, an unlocked read separates `NotFound` and `OutOfScope` from `NotFailed`.
 async fn load_failed(
     db: &impl ConnectionTrait,
     access: &AccessScope,
     report_id: i64,
 ) -> Result<FailedGuard, DbError> {
+    if let Some(stored) = locked_failed_report_unscoped(db, report_id).await? {
+        return Ok(if access.contains(&stored.repo) {
+            FailedGuard::Failed(Box::new(stored))
+        } else {
+            FailedGuard::OutOfScope
+        });
+    }
     Ok(match stored_report_unscoped(db, report_id).await? {
         None => FailedGuard::NotFound,
         Some(stored) if !access.contains(&stored.repo) => FailedGuard::OutOfScope,
-        Some(stored) if stored.report.status == ReportStatus::Failed.as_str() => {
-            FailedGuard::Failed(Box::new(stored))
-        }
         Some(_) => FailedGuard::NotFailed,
     })
 }
