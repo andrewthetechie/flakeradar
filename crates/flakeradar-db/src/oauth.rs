@@ -19,7 +19,9 @@ use serde_json::{Value as JsonValue, json};
 use crate::audit::{self, AuditRecord};
 use crate::auth::{hash_secret, random_secret};
 use crate::error::DbError;
-use crate::sql::{bigint_array, get, one, optional_timestamp, required_one, rows, timestamp};
+use crate::sql::{
+    bigint_array, get, one, optional_timestamp, repos_from_json, required_one, rows, timestamp,
+};
 
 /// How long an authorization request waits for the User's decision.
 pub const REQUEST_MINUTES: i64 = 10;
@@ -1043,7 +1045,9 @@ pub async fn authenticate(
         db,
         "SELECT g.id AS grant_id, g.client_name, g.last_used_at, t.read_only, u.id AS user_id, \
                 u.username, u.access_level, u.all_repos, u.disabled_at, u.must_change_password, \
-                u.password_hash, u.last_provider_login_at \
+                u.password_hash, u.last_provider_login_at, \
+                COALESCE((SELECT json_agg(repo_name ORDER BY repo_name) FROM user_repos \
+                           WHERE user_id = u.id), '[]'::json) AS repos \
            FROM oauth_tokens t \
            JOIN oauth_grants g ON g.id = t.grant_id \
            JOIN users u ON u.id = g.user_id \
@@ -1059,7 +1063,7 @@ pub async fn authenticate(
     else {
         return Ok(None);
     };
-    let mut access = access_of(db, &row).await?;
+    let mut access = access_of(&row)?;
     let federated = get::<Option<String>>(&row, "password_hash")?.is_none();
     let last = optional_timestamp(&row, "last_provider_login_at")?;
     access.provider_login_stale =
@@ -1078,7 +1082,7 @@ pub async fn authenticate(
 }
 
 /// The [`Access`] one joined row describes, with the User's Repos.
-async fn access_of(db: &impl ConnectionTrait, row: &QueryResult) -> Result<Access, DbError> {
+fn access_of(row: &QueryResult) -> Result<Access, DbError> {
     let user_id: i64 = get(row, "user_id")?;
     let level_text: String = get(row, "access_level")?;
     let level =
@@ -1087,16 +1091,8 @@ async fn access_of(db: &impl ConnectionTrait, row: &QueryResult) -> Result<Acces
             what: "one of read, write or admin",
             detail: format!("got '{level_text}'"),
         })?;
-    let mut repos = Vec::new();
-    for repo in rows(
-        db,
-        "SELECT repo_name FROM user_repos WHERE user_id = $1",
-        vec![Value::from(user_id)],
-    )
-    .await?
-    {
-        repos.push(get::<String>(&repo, "repo_name")?);
-    }
+    let stored_repos: serde_json::Value = get(row, "repos")?;
+    let repos = repos_from_json(&stored_repos)?;
     let all_repos: bool = get(row, "all_repos")?;
     let scope = Scope::from_parts(all_repos || level.is_admin(), repos).map_err(|error| {
         DbError::UnusableStoredValue {
