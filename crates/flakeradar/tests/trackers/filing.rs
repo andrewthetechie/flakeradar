@@ -3155,6 +3155,53 @@ async fn a_permanent_create_refusal_clears_the_pending_create_row() {
 }
 
 #[tokio::test]
+async fn a_person_link_during_a_batch_stops_the_next_create() {
+    let db = TestDb::new().await.expect("a test database");
+    let first = flaky_test_in(&db, "acme/app", "first", "first").await;
+    let second = flaky_test_in(&db, "acme/app", "second", "second").await;
+    let server = MockServer::start().await;
+    let url = db.url().to_owned();
+    let sql = format!(
+        "INSERT INTO issue_links (test_case_id, tracker_id, destination, issue_id, key, url, \
+         state, filed) SELECT {second}, id, 'acme/app', '99', '99', \
+         'https://github.com/acme/app/issues/99', 'open', false FROM trackers WHERE is_default"
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(move |_request: &Request| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                stage_mid_request(&url, sql.clone());
+            }
+            ResponseTemplate::new(201).set_body_json(json!({"number": 7}))
+        })
+        .mount(&server)
+        .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[first, second],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert_eq!(
+        requested_paths(&server).await,
+        vec!["/repos/acme/app/issues"],
+        "the filer sent a create for the second Test after a person linked it"
+    );
+    assert_eq!(filed.linked.into_iter().collect::<Vec<_>>(), vec![first]);
+    assert_eq!(link_of(&db, EntityKind::Test, first).await.number, Some(7));
+    let kept = link_of(&db, EntityKind::Test, second).await;
+    assert_eq!(kept.number, Some(99), "the person's link was kept");
+    assert_eq!(kept.filed, Some(false), "the link is the person's");
+}
+
+#[tokio::test]
 async fn a_live_link_that_appears_while_reopening_leaves_the_reopened_issue_open() {
     let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
     let server = MockServer::start().await;

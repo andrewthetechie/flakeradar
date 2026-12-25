@@ -204,6 +204,9 @@ as an issue that it filed itself:
 
 - The dashboard and the API show the link.
 - FlakeRadar files no duplicate.
+- A link added while a filing batch runs stops the create for that test or job.
+  A link added during the one Tracker call leaves the new issue open, and
+  FlakeRadar keeps the link you added.
 - The maintenance sync clears the link when the issue is closed.
 
 There is one difference. An [admin delete](api.md#delete-a-repo-or-a-project)

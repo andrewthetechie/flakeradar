@@ -177,6 +177,8 @@ The TLA+ model checks:
   closes, and the key stored first.
 - A state sync clears only a closed Issue, and filing does not overwrite a live
   link.
+- A link that a person adds during a batch stops the next create. A link added
+  during one create call leaves both Issues open, as accepted below.
 - Each Test gets a link if the forge answers. This needs one filer that keeps
   running, no closes, and later Reports that include each unlinked Test again.
 
@@ -194,7 +196,6 @@ accepts. Nothing here changes the product code.
 
 | Configuration | Effect |
 |---|---|
-| `Filing.finding-batch-window` | A link that a person adds while a batch files can leave an extra open Issue ([ADR 0008](adr/0008-issue-links-from-other-filers.md)) |
 | `Filing.finding-two-leaders`, `-keyed`, `-without-loss` | Two processors can file the same Test twice, with or without an idempotency key |
 | `Filing.finding-filer-stalls` | A Test that the filer did not reach stays without an Issue until a later Report includes it |
 | `BatchQueue.finding-standby-never-leads` | Batches that a standby server holds wait until it takes the processor lock |

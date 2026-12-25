@@ -30,7 +30,7 @@ CONSTANTS Tests, Filers,
           KeyFirst,     \* the key is stored before the forge call
           KeepLive,     \* store_filed_link's ON CONFLICT ... WHERE state='closed'
           GuardSync,    \* record_check's guard on Tracker and issue id
-          Recheck,      \* NOT in the code: re-read the gate before each create
+          Recheck,      \* re-read the live link before each create
           Replace,      \* link_issue with replace = true
           FilerKeepsRunning \* the filer takes the next candidate (WF Pick)
 

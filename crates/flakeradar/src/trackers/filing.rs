@@ -569,6 +569,33 @@ async fn file_one(
     clock: &SharedClock,
     health: &mut Health,
 ) -> Filed {
+    // Re-read the link state right before this candidate's call: a link a
+    // person added after the batch read stops the create. Only a link added
+    // during the call itself remains an open window.
+    match issue_links::has_live_link(db, issue_target(request)).await {
+        Ok(true) => {
+            tracing::warn!(
+                name: "tracker.filing.already_linked",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                destination = %request.destination,
+                "a live Issue link appeared before the create; skipped it"
+            );
+            return Filed::Next;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                name: "tracker.filing.link_check_unreadable",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                repo = %request.repo,
+                error = %error,
+                "Tracker issue filing could not check for a live Issue link; skipped the row"
+            );
+            return Filed::Next;
+        }
+    }
     if let Some(close) = &request.reopen {
         match reopen_one(db, request, close, client, clock, health).await {
             Reopened::Decided(filed) => return filed,
@@ -1268,6 +1295,7 @@ mod tests {
     use flakeradar_core::model::EntityKind;
     use flakeradar_core::tracker::TrackerKind;
     use flakeradar_test_support::{TestDb, system_clock};
+    use sea_orm::ConnectionTrait as _;
 
     use super::{FileRequest, Filed, Health, file_one};
     use crate::trackers::policy::{BatchStop, Verdict};
@@ -1395,6 +1423,39 @@ mod tests {
             health.error.as_deref(),
             Some("a rate-limited answer with status 201")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_link_check_skips_the_row_without_a_create() {
+        let db = TestDb::new().await.expect("a test database");
+        db.connection()
+            .execute_unprepared("ALTER TABLE issue_links RENAME TO issue_links_hidden")
+            .await
+            .expect("the table is hidden");
+        let request = FileRequest::new(
+            EntityKind::Test,
+            1,
+            "acme/app".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+        );
+        let clock = system_clock();
+        let mut health = Health::default();
+        let filed = file_one(
+            db.connection(),
+            &request,
+            &CreatedRefusal(Verdict::Unreachable),
+            "flakeradar",
+            &clock,
+            &mut health,
+        )
+        .await;
+        assert!(
+            matches!(filed, Filed::Next),
+            "a failed link check skips the row instead of creating an issue"
+        );
+        assert!(health.error.is_none(), "the Tracker was not called");
+        assert!(!health.accepted);
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ use crate::audit::{self, AuditRecord};
 use crate::entity::{EntityOut, entity_out, locked_entity_row};
 use crate::error::DbError;
 use crate::reads::ReadSettings;
-use crate::sql::{get, one, rows};
+use crate::sql::{get, one, required_one, rows};
 use crate::trackers;
 
 /// What a link or unlink answered: the target's own response shape.
@@ -960,6 +960,24 @@ fn fk_violation(error: &DbErr) -> Option<String> {
     .into_iter()
     .find(|name| text.contains(name))
     .map(str::to_owned)
+}
+
+/// Whether this Test or Job has a live Issue link, open, declined or moved.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the statement fails.
+#[tracing::instrument(target = "flakeradar_otel", name = "has live link", skip_all, fields(db.operation.name = "has live link"))]
+pub async fn has_live_link(
+    db: &impl ConnectionTrait,
+    target: IssueTarget,
+) -> Result<bool, DbError> {
+    let column = target_column(target.entity);
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM issue_links WHERE {column} = $1 AND state <> 'closed') AS linked"
+    );
+    let row = required_one(db, sql, vec![target_value(target)], "live link").await?;
+    get(&row, "linked")
 }
 
 /// Stores the issue FlakeRadar just filed: one upsert that replaces a closed row

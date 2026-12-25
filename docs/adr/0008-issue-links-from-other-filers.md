@@ -19,7 +19,7 @@ An Issue link stores only the issue number, and the issue must be in the Test's 
 
 - When FlakeRadar's GitHub token is set, it must be able to read issues in every Repo where issues are linked. The sync treats a `404` as "issue gone" and clears the link.
 - Without a GitHub token, the sync never runs, so a link stays until someone deletes it. The filer does not run either, so no duplicate is filed.
-- The filer reads candidates, files on GitHub, then stores the number. A link written between those steps can be overwritten, and a duplicate filed. The window is the length of one GitHub call, so we accept it.
+- The filer reads candidates for a batch, then re-checks each Test's or Job's live link right before its create. A link written during the batch stops that row's create, so only a link written during the one Tracker call can race the filing. The filer keeps that live link and leaves the new issue open. The window is the length of one Tracker call, so we accept it.
 - An agent with the token can now change data through MCP, but only the Issue link. It cannot change scores, quarantine or Reports.
 
 ## Amendment (2026-11-03, issue #32)
