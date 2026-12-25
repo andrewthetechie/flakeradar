@@ -31,6 +31,9 @@ fn allowed(path: &str) -> bool {
         || path == "/api/health/ready"
 }
 
+#[cfg(kani)]
+mod proofs;
+
 /// Answers 403 `password_change_required` to such a User's session.
 ///
 /// A request that carries a token is that token's, not the cookie's.

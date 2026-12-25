@@ -132,7 +132,7 @@ unused_lifetimes = "warn"
 # cargo-llvm-cov sets `--cfg coverage_nightly` on nightly; the crates key
 # `#[coverage(off)]` on it. Declaring it keeps the stable build's check-cfg from
 # rejecting it.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage_nightly)', 'cfg(kani)'] }
 
 # Allow-by-default rustc lints that catch real defects or keep paths honest.
 # Left off on purpose: `unused_crate_dependencies` (false positives in every

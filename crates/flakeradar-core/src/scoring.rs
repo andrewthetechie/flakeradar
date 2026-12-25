@@ -326,3 +326,6 @@ fn default_branch_statuses(
         .map(|execution| execution.status)
         .collect()
 }
+
+#[cfg(kani)]
+mod proofs;

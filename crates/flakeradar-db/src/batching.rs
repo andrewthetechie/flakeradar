@@ -40,3 +40,6 @@ pub fn owned_chunks<T>(items: Vec<T>) -> impl Iterator<Item = Vec<T>> {
         (!chunk.is_empty()).then_some(chunk)
     })
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -75,3 +75,6 @@ pub fn is_public(address: IpAddr) -> bool {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs;

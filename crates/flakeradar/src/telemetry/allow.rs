@@ -304,6 +304,9 @@ pub fn filter_span(mut span: SpanData) -> Option<SpanData> {
     Some(span)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;

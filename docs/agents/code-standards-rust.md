@@ -49,6 +49,8 @@ that promise; clippy covers only part of the checklist.
   --workspace` and `cargo audit` are the gates CI runs. Run them before every commit.
 - rustfmt runs with default settings. If we ever deviate, commit a `rustfmt.toml` so editors and
   CI agree.
+- A change to code under a Kani harness, a Verus proof or a TLA+ model updates the proof in the
+  same PR. See [formal verification](../formal-verification.md#change-code-that-has-a-proof).
 - `#[expect]` with a reason for every override (M-LINT-OVERRIDE-EXPECT): a lint suppressed with
   `#[allow]` is never checked for staleness, and the set does not warn when the suppression
   stops being needed. Known lint debt is tracked, not hidden: a function that still violates a

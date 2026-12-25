@@ -339,3 +339,6 @@ pub fn body_digest(content: &[u8]) -> String {
     }
     hex
 }
+
+#[cfg(kani)]
+mod proofs;

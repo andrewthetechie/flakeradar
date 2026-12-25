@@ -203,3 +203,6 @@ pub(crate) fn batch_stop(verdict: Verdict) -> BatchStop {
         BatchStop::RateLimited
     }
 }
+
+#[cfg(kani)]
+mod proofs;

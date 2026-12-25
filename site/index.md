@@ -89,6 +89,14 @@ docs/runbooks/webhooks-not-delivered
 ```
 
 ```{toctree}
+:caption: Contributor docs
+:hidden:
+
+docs/formal-verification
+docs/formal-verification-results
+```
+
+```{toctree}
 :caption: Reference
 :hidden:
 

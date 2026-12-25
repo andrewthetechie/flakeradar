@@ -679,6 +679,9 @@ fn leaves_origin(path: &str) -> bool {
     path.starts_with("//") || path.starts_with("/\\")
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};

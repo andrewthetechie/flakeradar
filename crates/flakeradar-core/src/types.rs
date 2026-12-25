@@ -265,3 +265,6 @@ pub struct CiRunIdError {
     /// How many characters the refused id had.
     pub length: usize,
 }
+
+#[cfg(kani)]
+mod proofs;

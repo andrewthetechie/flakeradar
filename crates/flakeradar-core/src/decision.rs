@@ -302,3 +302,6 @@ fn broken_change(old: &Stored, values: &Values, rules: Rules, settings: &Setting
         && !is_broken(before, settings.broken_streak)
         && is_broken(i64::from(values.fail_streak), settings.broken_streak)
 }
+
+#[cfg(kani)]
+mod proofs;

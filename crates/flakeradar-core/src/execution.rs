@@ -251,3 +251,6 @@ pub fn build_executions(
         day_counts,
     })
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -599,3 +599,6 @@ pub(super) async fn rescore_repo(
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs;

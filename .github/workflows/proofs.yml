@@ -1,0 +1,138 @@
+# Formal proofs: the Kani harnesses, the Verus proofs and the TLA+ models.
+# Manual or weekly only: these runs are slower than the pull-request gates and
+# must not block merges. scripts/proofs.sh runs the same commands locally.
+name: Proofs
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Mondays at 03:17 UTC.
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  # Every tool is pinned. Bump a pin deliberately, then rerun every proof.
+  KANI_VERSION: 0.69.0
+  # SHA-256 of the three binaries of the Kani 0.69.0 release bundle
+  # (kani-0.69.0-x86_64-unknown-linux-gnu.tar.gz, SHA-256
+  # 1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35).
+  KANI_SHA256: |
+    01ae2ae74a9dc5673631e42256f780393081650f4a22d6f4220566c0deb1643a  bin/cbmc
+    5e26317abe30aa6f77965bf2e0295212c295d924a60d8483848c0dd27d0d8592  bin/kani-compiler
+    5f3712845e548e7e96a58eb1d66ae375adc14d1c1c9ef7dcc12b4513e5f81ac3  bin/kani-driver
+  VERUS_VERSION: 0.2026.12.20.7c69201
+  VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+  # The toolchain rust-toolchain.toml names, which the Verus release was built with.
+  VERUS_TOOLCHAIN: 1.100.1
+  # v1.8.0 replaced its jar on release day, so its pin would break; the
+  # v1.7.4 asset has not changed since 2024-08-08.
+  TLA2TOOLS_VERSION: v1.7.4
+  TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+  JRE_RELEASE: jdk-21.0.13.1+2
+  JRE_SHA256: 18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0
+  # One TLC worker per lane on the runner's four vCPUs.
+  LANES: "4"
+  TLC_WORKERS: "1"
+
+jobs:
+  # One job per crate with a #[cfg(kani)] harness, so the crates verify side by
+  # side. scripts/proofs.sh kani --list-crates names them; the guard fails the
+  # job when a crate gains or loses its harnesses and the matrix is not updated.
+  kani:
+    name: Kani (${{ matrix.crate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Tier, access and score rules.
+          - crate: flakeradar-core
+          # Retention, chunking, window arithmetic.
+          - crate: flakeradar-db
+          # Argument ranges, password gate, public addresses, Tracker policy.
+          # Two string harnesses side by side exceed 4 GB: one at a time.
+          - crate: flakeradar
+            jobs: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Separate key: nothing here is built by the stable toolchain.
+          prefix-key: "cargo-kani"
+
+      - name: Every crate with a harness is in the matrix
+        # The matrix above is the one list. This reads its crates back from
+        # the workflow file and fails when they differ from the crates that
+        # hold a harness.
+        run: |
+          in_matrix=$(sed -n 's/^          - crate: //p' .github/workflows/proofs.yml)
+          in_crates=$(scripts/proofs.sh kani --list-crates)
+          diff <(printf '%s\n' "$in_crates") <(printf '%s\n' "$in_matrix")
+
+      - name: Install Kani
+        # The proxy from crates.io (its checksums come from the index), then
+        # the pinned release bundle and its own Rust beta toolchain through
+        # rustup, which verifies the components it downloads.
+        run: |
+          cargo install --locked --version "$KANI_VERSION" kani-verifier
+          cargo kani setup
+
+      - name: Check the Kani bundle against its pinned checksums
+        run: |
+          printf '%s\n' "$KANI_SHA256" | sed "s#  bin/#  $HOME/.kani/kani-$KANI_VERSION/bin/#" | sha256sum -c -
+
+      - name: Run the harnesses of ${{ matrix.crate }}
+        run: scripts/proofs.sh kani --crate "${{ matrix.crate }}" ${{ matrix.jobs && format('--jobs {0}', matrix.jobs) || '' }}
+
+  verus:
+    name: Verus proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install the toolchain the Verus release was built with
+        run: rustup toolchain install "$VERUS_TOOLCHAIN" --profile minimal
+
+      - name: Install Verus
+        run: |
+          zip="verus-$VERUS_VERSION-x86-linux.zip"
+          curl -fsSLo "$RUNNER_TEMP/$zip" \
+            "https://github.com/verus-lang/verus/releases/download/release%2F$VERUS_VERSION/$zip"
+          printf '%s  %s\n' "$VERUS_SHA256" "$RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/verus"
+
+      - name: Verify the proofs and the copies they rest on
+        run: scripts/proofs.sh verus
+        env:
+          VERUS: ${{ runner.temp }}/verus/verus-x86-linux/verus
+
+  tla:
+    name: TLA+ models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install the TLA+ tools and a Java runtime
+        run: |
+          cd "$RUNNER_TEMP"
+          jre="OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz"
+          curl -fsSLO "https://github.com/tlaplus/tlaplus/releases/download/$TLA2TOOLS_VERSION/tla2tools.jar"
+          curl -fsSLO "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/$jre"
+          printf '%s  %s\n' "$TLA2TOOLS_SHA256" tla2tools.jar "$JRE_SHA256" "$jre" | sha256sum -c -
+          tar -xzf "$jre"
+
+      - name: Check every configuration with TLC
+        run: scripts/proofs.sh tla
+        env:
+          TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
+          JAVA: ${{ runner.temp }}/${{ env.JRE_RELEASE }}-jre/bin/java

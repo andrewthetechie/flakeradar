@@ -789,7 +789,7 @@ jobs:
 
       - name: Shellcheck the shell scripts
         run: |
-          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh scripts/tracker-plugin-check.sh scripts/otel-collector-test.sh
+          shellcheck scripts/bootstrap-auth.sh scripts/bootstrap-auth.test.sh scripts/smoke.sh scripts/docs-site.sh scripts/tracker-plugin-check.sh scripts/otel-collector-test.sh scripts/proofs.sh
           shellcheck actions/report/report.sh actions/summary/summary.sh
           shellcheck samples/quarantine/nextest/quarantine-filter.sh samples/quarantine/go/quarantine-skip.sh
 

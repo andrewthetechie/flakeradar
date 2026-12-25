@@ -15,3 +15,6 @@ A change that a user, an administrator or an API or MCP client can see MUST upda
 ## Code standards
 
 Rust code follows `docs/agents/code-standards-rust.md`, which records the lint set, the error type for each crate, and the testing rules. Before writing, reviewing or refactoring any Rust, load the `ms-rust` skill: its `SKILL.md` names the guideline files to read for the task at hand.
+
+Some code has a formal proof or model. Before you change the Report queue, access, sign-in,
+scoring, uploads or Issue filing, read `docs/formal-verification.md`.

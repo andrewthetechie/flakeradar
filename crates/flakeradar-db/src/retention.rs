@@ -613,3 +613,6 @@ pub async fn run_prune(
     );
     Ok(totals)
 }
+
+#[cfg(kani)]
+mod proofs;
