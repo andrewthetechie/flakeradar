@@ -425,20 +425,19 @@ pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, proxies: &[IpNet]) -
     if !proxies.iter().any(|net| net.contains(&peer)) {
         return Some(peer.to_string());
     }
-    let forwarded: Vec<&str> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|text| text.split(','))
-        .collect();
-    for entry in forwarded.iter().rev() {
-        // What is left of an unreadable entry came through it, so none of it is
-        // believed.
-        let Some(address) = forwarded_address(entry) else {
-            break;
+    // Read the header lines and entries from right to left. What is left of an
+    // unreadable line or entry came through it, so none of it is believed.
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let Some(text) = value.to_str().ok() else {
+            return Some(peer.to_string());
         };
-        if !proxies.iter().any(|net| net.contains(&address)) {
-            return Some(address.to_string());
+        for entry in text.split(',').rev() {
+            let Some(address) = forwarded_address(entry) else {
+                return Some(peer.to_string());
+            };
+            if !proxies.iter().any(|net| net.contains(&address)) {
+                return Some(address.to_string());
+            }
         }
     }
     Some(peer.to_string())

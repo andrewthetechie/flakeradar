@@ -111,7 +111,7 @@ library functions are public and do not check the value.
 | Percent decoding gives the exact bytes and refuses text that is not UTF-8 | Verus | `String::from_utf8` is assumed to follow its documentation |
 | A static file path with a backslash, a NUL byte or a `..` segment is refused | Verus | The byte form of the check, not the string operations |
 | For a request target that starts with `/`: if the check allows the decoded target, a browser stays on this site | Verus | Targets without tab or line break bytes, which HTTP parsing rejects. The browser behavior is a model |
-| The client address ignores the forwarded header from an untrusted peer | Verus | A model of the scan. The parsing of the header is not proven |
+| The client address ignores the forwarded header from an untrusted peer | Verus | A model of the parsed entry scan. Header parsing, UTF-8 checks and `forwarded_address` are not proven |
 | Truncated text is exactly as specified, and fits a limit that can hold the marker | Verus | A list of characters stands for `String` |
 | Page and limit arguments accept exactly their documented ranges, and the page offset cannot overflow | Kani | Every `i64` |
 | A hexadecimal digit converts exactly for `0` to `9`, `a` to `f` and `A` to `F` | Kani | Every byte |

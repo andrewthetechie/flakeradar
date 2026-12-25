@@ -51,7 +51,7 @@ source expression. The list of rewrites is the part a reviewer must read.
 - `multipart.rs`: `is_token`, `split_once_byte`, `starts_or_closes`,
   `opening`, and `next_end`/`next_part` with the rule that a part ends at
   the first boundary after it and never runs past it.
-- `caller.rs`: the `client_ip` scan over `(address, is_trusted)` pairs.
+- `caller.rs`: the `client_ip` scan over parsed `(address, is_trusted)` pairs. Header parsing, UTF-8 checks and `forwarded_address` are not proven.
 
 The trusted parts and the limits of each proof are listed in
 `docs/formal-verification.md`. `blocked/` holds the f64 refusal records and is
