@@ -42,7 +42,8 @@ when the answer differs.
 - `*.safety`, `*.liveness` and other `pass` files: the properties hold.
 - `*.broken-*`: one guard is removed, and TLC must find the violation.
 - `*.finding-*` and `*.window-*`: the code as written, or an accepted gap, breaks
-  the property. When you fix one, change its file to `pass`.
+  the property. A fixed finding has a plain-name `pass` configuration and keeps
+  its old case as a `*.broken-*` file.
   `ReportQueue.manual-guarded`, `Filing.recheck-closes-batch-window` and
   `LastAdmin.locked-target` model a possible fix that the code does not have.
 

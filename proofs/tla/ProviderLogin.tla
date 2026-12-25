@@ -15,7 +15,8 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS Callbacks, States, Names,
           AtomicClaim,      \* oidc_login::claim is one UPDATE ... used_at IS NULL
-          UniqueIdentity    \* uq_user_identities_issuer_subject
+          UniqueIdentity,   \* uq_user_identities_issuer_subject
+          LinkRollsBack     \* link path rolls back on a unique violation
 
 Local == "local"            \* a User with a password and a live link
 Nobody == "nobody"
@@ -105,13 +106,22 @@ LinkReadOwner(c) ==
   /\ Goto(c, IF owners \ {Local} # {} THEN "done" ELSE "linkInsert")
   /\ UNCHANGED <<linkState, used, claims, users, owners, identPending, namePending, taken, st, name, serverError>>
 
-\* The INSERT of the link path has no unique-violation arm: it answers an error
+\* The INSERT of the link path rolls back to a savepoint and refuses
+\* IdentityInUse on a unique violation; LinkRollsBack = FALSE is the old error.
 LinkInsert(c) ==
   /\ pc[c] = "linkInsert" /\ ~IdentityBlocked
   /\ IF IdentityTaken(Local)
-     THEN serverError' = TRUE /\ Goto(c, "done") /\ UNCHANGED identPending
-     ELSE identPending' = identPending \cup {c} /\ Goto(c, "linkCommit") /\ UNCHANGED serverError
-  /\ UNCHANGED <<linkState, used, claims, users, owners, namePending, taken, st, name>>
+     THEN
+       /\ Goto(c, "done")
+       /\ IF LinkRollsBack
+          THEN UNCHANGED serverError
+          ELSE serverError' = TRUE
+       /\ UNCHANGED <<identPending, owners>>
+     ELSE
+       /\ identPending' = identPending \cup {c}
+       /\ Goto(c, "linkCommit")
+       /\ UNCHANGED <<owners, serverError>>
+  /\ UNCHANGED <<linkState, used, claims, users, namePending, taken, st, name>>
 
 LinkCommit(c) ==
   /\ pc[c] = "linkCommit"

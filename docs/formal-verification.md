@@ -112,7 +112,7 @@ and they still replace the other two.
 |---|---|---|
 | Kani | 62 harnesses in 3 crates, about 1,600 lines | About 7 minutes on an idle computer and more than 15 on a busy one, measured with 58 harnesses. The last four add about 35 seconds |
 | Verus | About 1,800 lines of proof and 800 lines of copy check, for about 240 lines of product code. 81 verified declarations | About 15 seconds |
-| TLA+ | 12 models and 80 configurations | About 70 seconds, four configurations side by side |
+| TLA+ | 12 models and 81 configurations | About 70 seconds, four configurations side by side |
 
 The tools found these problems in pure functions. Current callers cannot reach
 the first two:

@@ -2292,3 +2292,121 @@ async fn removing_the_provider_group_clears_the_previous_mapped_repo() {
     assert!(repos.is_empty(), "the previous Repo is cleared");
     assert_eq!(groups, Some(serde_json::json!([])));
 }
+
+/// A link login that races a first login of the same identity refuses
+/// `identity_in_use` and leaves the link, target and first login unchanged.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the scenario stages the race and checks the rolled-back link, target and identity"
+)]
+async fn a_link_login_that_races_a_first_login_refuses_identity_in_use() {
+    const KEY: i64 = 726_320_012;
+
+    let db = TestDb::new().await.expect("a test database");
+    let now = FIXTURE_INSTANT.fixed_offset();
+    seed_rules(&db, &[rule("team", AccessLevel::Read, true, &[])], now).await;
+    let target = insert_user(&db, "linked-user", true, "read", true, &[], None).await;
+    let link_id = make_link(&db, target, "c-link-secret", now).await;
+
+    db.connection()
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION pause_link_identity() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'link-login' THEN \
+                 PERFORM pg_advisory_xact_lock({KEY}); \
+               END IF; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER pause_link_identity BEFORE INSERT ON user_identities \
+             FOR EACH ROW EXECUTE FUNCTION pause_link_identity()"
+        ))
+        .await
+        .expect("the identity pause trigger installs");
+    let holder = hold_advisory(&db, KEY).await;
+
+    let link_db = session_named(&db, "link-login").await;
+    let link_login = tokio::spawn(async move {
+        federated::sign_in(
+            &link_db,
+            &identity("shared-sub", Some("linked-claim"), known(&["team"])),
+            Some(link_id),
+            facts(),
+            now,
+        )
+        .await
+    });
+    wait_named_advisory(&db, "link-login", KEY).await;
+
+    let first_login = federated::sign_in(
+        db.connection(),
+        &identity("shared-sub", Some("newcomer"), known(&["team"])),
+        None,
+        facts(),
+        now,
+    )
+    .await
+    .expect("the first login runs");
+    let first_user = match first_login {
+        SignInOutcome::SignedIn { user_id, .. } => user_id,
+        other => panic!("the first login must succeed, got {other:?}"),
+    };
+
+    release_advisory(holder, KEY).await;
+    let answer = link_login.await.expect("the link login task finishes");
+    match answer {
+        Ok(SignInOutcome::Refused(SignInRefusal::IdentityInUse)) => {}
+        other => panic!("the link login refuses identity_in_use, got {other:?}"),
+    }
+
+    assert_eq!(
+        count(
+            &db,
+            &format!("users WHERE id = {target} AND password_hash IS NOT NULL")
+        )
+        .await,
+        1,
+        "the failed link login left the target local"
+    );
+    assert_eq!(
+        access_and_repos(&db, target).await.3,
+        None,
+        "the failed link login left no identity on the target"
+    );
+    assert!(
+        link::preview(db.connection(), "c-link-secret", now)
+            .await
+            .expect("the link previews")
+            .is_some(),
+        "the failed link login left the link usable"
+    );
+    let owner = scalar(
+        &db,
+        "SELECT user_id AS value FROM user_identities \
+          WHERE issuer = 'https://issuer.example' AND subject = 'shared-sub'",
+    )
+    .await;
+    assert_eq!(owner, first_user, "the identity belongs to the first login");
+    assert_eq!(
+        count(
+            &db,
+            "audit_events WHERE action = 'login' AND outcome = 'denied' \
+             AND detail->>'reason' = 'identity_in_use'"
+        )
+        .await,
+        1,
+        "the refusal is audited as identity_in_use"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "audit_events WHERE action IN ('link.use', 'user.convert') \
+                 AND target = '{target}'"
+            )
+        )
+        .await,
+        0,
+        "the rolled-back link login wrote no success audit entry"
+    );
+}
