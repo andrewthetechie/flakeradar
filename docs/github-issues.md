@@ -30,9 +30,15 @@ issue in the repo of that test or job. For a test, the issue contains:
 
 FlakeRadar opens one issue for each test or job, with the Tracker's issue label.
 It opens issues after it processes a report, never while it accepts an upload.
-When GitHub returns a rate-limit error, FlakeRadar stops that batch. GitHub
-accepts issue titles up to 256 characters, and FlakeRadar shortens a longer
-title to 256.
+When GitHub returns a rate-limit error, FlakeRadar stops that batch. A stop or
+loss of leadership ends the batch after the call that is in flight. FlakeRadar
+keeps a pending create row for each test or job the batch did not reach,
+including the Job candidates of a report whose Test filing stopped, so the next
+leader files them, also after a restart. Fixed notes of a report whose filing
+stopped are not saved; the next report that touches that test or job posts
+them. Outcomes still waiting in the queue when the process exits are lost; the
+next report that touches the test or job files it. GitHub accepts issue titles
+up to 256 characters, and FlakeRadar shortens a longer title to 256.
 
 To turn off this feature, disable the Tracker or remove its credential on the
 [Trackers page](trackers.md). A failing enabled Tracker shows admins a banner and

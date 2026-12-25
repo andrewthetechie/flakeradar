@@ -1,15 +1,17 @@
-//! Pending Tracker plugin write keys and their cleanup.
+//! Pending Tracker write keys and their cleanup.
 //!
-//! A key is written before an idempotent plugin request and kept until the
-//! write settles. The unique index on each target and operation makes one
-//! pending key per write, and the plugin returns the first result when the
-//! same key arrives again after a lost answer or a restart.
+//! A key is written before a plugin request that needs idempotency and kept
+//! until the write settles. A stopped filing batch also leaves a pending create
+//! row for every candidate it did not reach, for every Tracker kind, so the next
+//! leader files those candidates. The unique index on each target and operation
+//! makes one pending row per write, and a plugin returns the first result when
+//! the same key arrives again after a lost answer or a restart.
 
 // Rust guideline compliant 2026-07-21
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use flakeradar_core::model::EntityKind;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 
@@ -18,6 +20,14 @@ use crate::issue_links::IssueTarget;
 use crate::sql::{get, required_one};
 
 const KEY_MAX_CHARS: usize = 200;
+
+/// How long a pending create row stays recoverable for a later leader term.
+///
+/// After this bound the next Report that touches the Test or Job files it, as
+/// before the hand-back. Lowering it drops an eligible hand-back sooner;
+/// raising it makes every leader term retry older targets. Older rows stay in
+/// the table because a plugin row is the idempotency key of an uncertain write.
+pub const PENDING_CREATE_MAX_AGE_DAYS: i64 = 7;
 
 /// One idempotency key sent to a plugin Tracker.
 #[derive(Clone, PartialEq, Eq)]
@@ -175,6 +185,82 @@ pub async fn clear_matching(
         ))
         .await?;
     Ok(done.rows_affected() > 0)
+}
+
+/// Removes the pending row for one target and operation, answering whether one matched.
+///
+/// A filing batch hand-back writes a create row for a forge Tracker that sends
+/// no key; this clears it when the create settles.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the delete fails.
+pub async fn clear_for_target(
+    db: &impl ConnectionTrait,
+    target: IssueTarget,
+    operation: Operation,
+) -> Result<bool, DbError> {
+    let (column, _) = target_columns(target.entity);
+    let sql = format!("DELETE FROM tracker_write_keys WHERE {column} = $1 AND operation = $2");
+    let done = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [
+                Value::from(target.entity_id),
+                Value::from(operation.as_str().to_owned()),
+            ],
+        ))
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The Tests and Jobs with a pending create row younger than
+/// [`PENDING_CREATE_MAX_AGE_DAYS`], after removing young rows whose target
+/// already has a live Issue link.
+///
+/// A row at or older than the bound is left in the table and not answered, so a
+/// plugin key for an uncertain write is never deleted.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when a statement fails.
+pub async fn pending_creates(
+    db: &impl ConnectionTrait,
+    now: DateTime<Utc>,
+) -> Result<Vec<IssueTarget>, DbError> {
+    let cutoff = now - TimeDelta::days(PENDING_CREATE_MAX_AGE_DAYS);
+    let cleanup = "DELETE FROM tracker_write_keys tw WHERE tw.operation = 'create' \
+         AND tw.created_at > $1 \
+         AND (EXISTS (SELECT 1 FROM issue_links il WHERE il.test_case_id = tw.test_case_id \
+                      AND il.state <> 'closed') \
+              OR EXISTS (SELECT 1 FROM issue_links il WHERE il.job_id = tw.job_id \
+                         AND il.state <> 'closed'))";
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        cleanup,
+        [Value::from(cutoff)],
+    ))
+    .await?;
+    let mut targets = Vec::new();
+    let sql = "SELECT test_case_id, job_id FROM tracker_write_keys \
+               WHERE operation = 'create' AND created_at > $1 ORDER BY id";
+    for row in crate::sql::rows(db, sql, vec![Value::from(cutoff)]).await? {
+        let test_id: Option<i32> = get(&row, "test_case_id")?;
+        let job_id: Option<i32> = get(&row, "job_id")?;
+        if let Some(entity_id) = test_id {
+            targets.push(IssueTarget {
+                entity: EntityKind::Test,
+                entity_id,
+            });
+        } else if let Some(entity_id) = job_id {
+            targets.push(IssueTarget {
+                entity: EntityKind::Job,
+                entity_id,
+            });
+        }
+    }
+    Ok(targets)
 }
 
 /// Removes every pending key of one Tracker, answering how many rows were removed.

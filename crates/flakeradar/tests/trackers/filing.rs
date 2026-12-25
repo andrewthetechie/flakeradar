@@ -3099,6 +3099,62 @@ async fn a_tracker_deleted_while_filing_closes_the_new_issue() {
 }
 
 #[tokio::test]
+async fn a_permanent_create_refusal_clears_the_pending_create_row() {
+    let db = TestDb::new().await.expect("a test database");
+    let test = flaky_test(&db).await;
+    let tracker_id = flakeradar_test_support::ensure_test_default_tracker(db.connection())
+        .await
+        .expect("the default Tracker exists");
+    let target = flakeradar_db::issue_links::IssueTarget {
+        entity: EntityKind::Test,
+        entity_id: test,
+    };
+    let _ = flakeradar_db::tracker_write_keys::key_for(
+        db.connection(),
+        target,
+        flakeradar_db::tracker_write_keys::Operation::Create,
+        tracker_id,
+        "acme/app",
+        "",
+        FIXTURE_INSTANT,
+    )
+    .await
+    .expect("a pending create row");
+    assert_eq!(
+        flakeradar_db::tracker_write_keys::pending_creates(db.connection(), FIXTURE_INSTANT)
+            .await
+            .expect("pending creates read")
+            .len(),
+        1
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("refused"))
+        .mount(&server)
+        .await;
+
+    let filed = file_for(
+        db.connection(),
+        EntityKind::Test,
+        &[test],
+        &gh_settings(&[]),
+        &api(&server),
+        &system_clock(),
+        &unstopped(),
+    )
+    .await;
+    assert!(filed.linked.is_empty());
+    assert!(
+        flakeradar_db::tracker_write_keys::pending_creates(db.connection(), FIXTURE_INSTANT)
+            .await
+            .expect("pending creates read")
+            .is_empty(),
+        "a permanent refusal clears the pending create row"
+    );
+}
+
+#[tokio::test]
 async fn a_live_link_that_appears_while_reopening_leaves_the_reopened_issue_open() {
     let (db, id) = flaky_with_last_closed(EntityKind::Test, 10).await;
     let server = MockServer::start().await;

@@ -153,6 +153,7 @@ const MESSAGE_EVENTS: &[&str] = &[
     "tracker.filing.job_executions_unreadable",
     "tracker.filing.key_failed",
     "tracker.filing.last_closed_unreadable",
+    "tracker.filing.pending_creates_unreadable",
     "tracker.filing.rate_limited",
     "tracker.filing.reopen_already_linked",
     "tracker.filing.reopen_comment_failed",

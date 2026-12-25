@@ -452,20 +452,22 @@ async fn file_batch(
     health: &mut Health,
 ) -> BatchReport {
     let mut report = BatchReport::default();
-    for request in batch {
+    for (index, request) in batch.iter().enumerate() {
         if stop.is_cancelled() {
             tracing::info!(
                 name: "tracker.filing.stopped",
                 entity = request.target.as_str(),
                 "stopping the issue-filing batch: leadership ended"
             );
+            let remaining = batch.get(index..).unwrap_or_default();
+            mark_pending_creates(db, remaining, &report.skipped, clock).await;
             report.stopped = Some(BatchStop::Stopped);
             break;
         }
         if report.skipped.contains(&request.repo) {
             continue;
         }
-        match file_one(db, &request, client, issue_label, clock, health).await {
+        match file_one(db, request, client, issue_label, clock, health).await {
             Filed::Linked(entity_id) => {
                 report.linked.insert(entity_id);
             }
@@ -480,6 +482,45 @@ async fn file_batch(
         }
     }
     report
+}
+
+/// Leaves a pending create row for every candidate a stopped batch did not reach.
+///
+/// The row is the durable hand-back: a new leader reads it and files the row,
+/// even when the stopped process ends before another leadership term starts.
+async fn mark_pending_creates(
+    db: &DatabaseConnection,
+    remaining: &[FileRequest],
+    skipped_repos: &std::collections::BTreeSet<String>,
+    clock: &SharedClock,
+) {
+    let now = clock.now().with_timezone(&Utc);
+    for request in remaining {
+        if skipped_repos.contains(&request.repo) {
+            continue;
+        }
+        if let Err(error) = tracker_write_keys::key_for(
+            db,
+            issue_target(request),
+            tracker_write_keys::Operation::Create,
+            request.tracker_id,
+            &request.destination,
+            "",
+            now,
+        )
+        .await
+        {
+            tracing::warn!(
+                name: "tracker.filing.key_failed",
+                entity = request.target.as_str(),
+                entity_id = request.entity_id,
+                repo = %request.repo,
+                error = %error,
+                "Tracker issue filing could not store its pending write before stopping"
+            );
+            break;
+        }
+    }
 }
 
 /// Records a batch's success or error on its Tracker, once per pass.
@@ -555,6 +596,19 @@ async fn file_one(
                     &error,
                 )
                 .await;
+            } else if !error.keeps_idempotency_key()
+                && let Err(clear_error) = tracker_write_keys::clear_for_target(
+                    db,
+                    issue_target(request),
+                    tracker_write_keys::Operation::Create,
+                )
+                .await
+            {
+                tracing::warn!(
+                    name: "tracker.write_key.clear_failed",
+                    error = %clear_error,
+                    "Tracker write key could not be cleared after a permanent refusal"
+                );
             }
             create_failure(request, &error)
         }
@@ -1148,11 +1202,53 @@ async fn commit_filed_link(
             return FiledLink::StoreFailed(error);
         }
     };
-    if let Some((key, operation)) = key
-        && let Err(error) =
+    // A vanished row or Tracker can end in a foreign-key violation that leaves the
+    // transaction aborted; the read path's early answer rolls back a clean one.
+    if matches!(
+        outcome,
+        issue_links::StoreFiled::EntityGone | issue_links::StoreFiled::TrackerGone
+    ) {
+        let _ = transaction.rollback().await;
+        return if matches!(outcome, issue_links::StoreFiled::EntityGone) {
+            FiledLink::RowGone
+        } else {
+            FiledLink::TrackerGone
+        };
+    }
+    let cleared = match key {
+        Some((key, tracker_write_keys::Operation::Create)) => {
+            tracker_write_keys::clear_matching(
+                &transaction,
+                issue_target(request),
+                tracker_write_keys::Operation::Create,
+                key,
+            )
+            .await
+        }
+        Some((key, operation)) => {
+            if let Err(error) = tracker_write_keys::clear_for_target(
+                &transaction,
+                issue_target(request),
+                tracker_write_keys::Operation::Create,
+            )
+            .await
+            {
+                let _ = transaction.rollback().await;
+                return FiledLink::StoreFailed(error);
+            }
             tracker_write_keys::clear_matching(&transaction, issue_target(request), operation, key)
                 .await
-    {
+        }
+        None => {
+            tracker_write_keys::clear_for_target(
+                &transaction,
+                issue_target(request),
+                tracker_write_keys::Operation::Create,
+            )
+            .await
+        }
+    };
+    if let Err(error) = cleared {
         let _ = transaction.rollback().await;
         return FiledLink::StoreFailed(error);
     }

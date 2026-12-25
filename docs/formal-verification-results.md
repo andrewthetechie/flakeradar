@@ -160,7 +160,8 @@ The TLA+ model checks, for two servers and a few Reports:
 A second model checks the in-memory queue of the Tracker task. Every batch is
 queued, held, finished or recorded as dropped. A full queue drops its oldest
 batch. No wake-up is lost, and a stopped task holds nothing that it has not
-started to file. Each batch ends as finished or dropped only if the server
+started to file. A stop during a batch hands the outcome back instead of
+counting it finished. Each batch ends as finished or dropped only if the server
 takes the processor lock again and the Tracker list becomes readable.
 
 ## Issue filing
@@ -196,7 +197,6 @@ accepts. Nothing here changes the product code.
 | `Filing.finding-batch-window` | A link that a person adds while a batch files can leave an extra open Issue ([ADR 0008](adr/0008-issue-links-from-other-filers.md)) |
 | `Filing.finding-two-leaders`, `-keyed`, `-without-loss` | Two processors can file the same Test twice, with or without an idempotency key |
 | `Filing.finding-filer-stalls` | A Test that the filer did not reach stays without an Issue until a later Report includes it |
-| `BatchQueue.finding-stop-mid-batch` | A server stop during filing leaves the rest of the batch unfiled |
 | `BatchQueue.finding-standby-never-leads` | Batches that a standby server holds wait until it takes the processor lock |
 | `BatchQueue.finding-registry-unreadable` | While the Tracker list cannot be read, batches wait |
 | `Filing.window-crash` | A crash or a lost response after the forge creates an Issue gives a duplicate on a Tracker without idempotency keys |

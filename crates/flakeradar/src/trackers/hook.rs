@@ -17,6 +17,9 @@ use crate::trackers::policy::{BatchReport, BatchStop};
 use crate::trackers::registry::LoadedTracker;
 
 /// Files issues and then notes fixes for the Tests and Jobs a Report touched.
+///
+/// Answers `false` when the stop signal ended a batch before its end, so the
+/// caller hands the outcome back instead of counting it finished.
 pub async fn on_report_processed_with(
     db: &DatabaseConnection,
     outcome: &ProcessOutcome,
@@ -24,19 +27,20 @@ pub async fn on_report_processed_with(
     trackers: &[LoadedTracker],
     clock: &SharedClock,
     stop: &CancellationToken,
-) {
+) -> bool {
     if outcome.status != ReportStatus::Processed {
-        return;
+        return true;
     }
     let ready = trackers
         .iter()
         .any(|tracker| tracker.ready().is_some() && tracker.tracker.enabled);
     if !ready {
-        return;
+        return true;
     }
     // `EntityKind::ALL` lists Tests first, so the four batches run in the order
     // this hook has always used: Test filing, Job filing, Test notes, Job notes.
     let mut filed: BTreeMap<EntityKind, BatchReport> = BTreeMap::new();
+    let mut completed = true;
     for kind in EntityKind::ALL {
         let ids = match kind {
             EntityKind::Test => &outcome.touched_test_ids,
@@ -44,9 +48,15 @@ pub async fn on_report_processed_with(
         };
         let report = file_for_clients(db, kind, ids, settings, trackers, clock, stop).await;
         if report.stopped == Some(BatchStop::StoreFailed) {
-            return;
+            return true;
+        }
+        if report.stopped == Some(BatchStop::Stopped) {
+            completed = false;
         }
         let _ = filed.insert(kind, report);
+    }
+    if !completed {
+        return false;
     }
     // A filing that stopped the store returned above, so this map holds one report
     // per entity, and it walks its keys in `EntityKind`'s declared order — the
@@ -61,6 +71,10 @@ pub async fn on_report_processed_with(
         .copied()
         .filter(|id| !report.linked.contains(id))
         .collect();
-        note_fixed_for_clients(db, kind, &ids, settings, trackers, clock, stop).await;
+        let notes = note_fixed_for_clients(db, kind, &ids, settings, trackers, clock, stop).await;
+        if notes.stopped == Some(BatchStop::Stopped) {
+            completed = false;
+        }
     }
+    completed
 }

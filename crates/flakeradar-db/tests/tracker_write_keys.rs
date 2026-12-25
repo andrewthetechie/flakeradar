@@ -7,10 +7,12 @@
     reason = "a test fails loudly when a fixture or database refusal misbehaves"
 )]
 
+use chrono::TimeDelta;
 use flakeradar_core::model::EntityKind;
-use flakeradar_db::issue_links::IssueTarget;
+use flakeradar_db::issue_links::{IssueTarget, NewFiledLink, store_filed_link};
 use flakeradar_db::tracker_write_keys::{
-    IdempotencyKey, Operation, clear_all_for_tracker, clear_matching, key_for,
+    IdempotencyKey, Operation, PENDING_CREATE_MAX_AGE_DAYS, clear_all_for_tracker,
+    clear_for_target, clear_matching, key_for, pending_creates,
 };
 use flakeradar_db::trackers::{
     SealedCredential, TrackerPatch, replace_tracker_credential, update_tracker,
@@ -331,6 +333,127 @@ async fn tracker_clear_removes_only_that_trackers_keys_and_cascades_remove_their
         keys_for(&db, fixture.tracker).await,
         0,
         "Tracker delete cascades"
+    );
+}
+
+#[tokio::test]
+async fn pending_creates_answers_unlinked_targets_and_clear_for_target_answers() {
+    let db = TestDb::new().await.expect("a test database");
+    let fixture = fixture(&db).await;
+    let project = make_project()
+        .repo("acme/plugin")
+        .project("other")
+        .create(&db)
+        .await;
+    let unlinked_test = IssueTarget {
+        entity: EntityKind::Test,
+        entity_id: make_test_case(&project).create(&db).await.id,
+    };
+    let pipeline = make_pipeline()
+        .repo("acme/plugin")
+        .provider("gitlab")
+        .name("other")
+        .create(&db)
+        .await;
+    let unlinked_job = IssueTarget {
+        entity: EntityKind::Job,
+        entity_id: make_job(&pipeline).create(&db).await.id,
+    };
+    for target in [fixture.test, fixture.job, unlinked_test, unlinked_job] {
+        let _ = key_for(
+            db.connection(),
+            target,
+            Operation::Create,
+            fixture.tracker,
+            "QA",
+            "",
+            FIXTURE_INSTANT,
+        )
+        .await
+        .expect("a pending create row");
+    }
+    for (target, issue) in [(fixture.test, "QA-1"), (fixture.job, "QA-2")] {
+        store_filed_link(
+            db.connection(),
+            target,
+            NewFiledLink {
+                tracker_id: Some(fixture.tracker),
+                destination: Some("QA".to_owned()),
+                issue_id: issue.to_owned(),
+                key: issue.to_owned(),
+                url: format!("https://jira.example/browse/{issue}"),
+            },
+            FIXTURE_INSTANT,
+        )
+        .await
+        .expect("the live link stores");
+    }
+
+    let answer = pending_creates(db.connection(), FIXTURE_INSTANT)
+        .await
+        .expect("pending creates read");
+    assert_eq!(answer.len(), 2, "only the two unlinked targets answer");
+    assert!(answer.contains(&unlinked_test));
+    assert!(answer.contains(&unlinked_job));
+    assert_eq!(
+        keys_for(&db, fixture.tracker).await,
+        2,
+        "the linked targets' young rows were removed"
+    );
+    assert!(
+        clear_for_target(db.connection(), unlinked_test, Operation::Create)
+            .await
+            .expect("the unlinked row clears")
+    );
+    assert!(
+        !clear_for_target(db.connection(), unlinked_test, Operation::Create)
+            .await
+            .expect("a second clear matches nothing")
+    );
+}
+
+#[tokio::test]
+async fn pending_creates_reads_only_rows_younger_than_the_age_bound() {
+    let db = TestDb::new().await.expect("a test database");
+    let fixture = fixture(&db).await;
+    let project = make_project()
+        .repo("acme/plugin")
+        .project("boundary")
+        .create(&db)
+        .await;
+    let boundary = IssueTarget {
+        entity: EntityKind::Test,
+        entity_id: make_test_case(&project).create(&db).await.id,
+    };
+    let current = FIXTURE_INSTANT;
+    let young = current - TimeDelta::days(PENDING_CREATE_MAX_AGE_DAYS - 1);
+    let boundary_time = current - TimeDelta::days(PENDING_CREATE_MAX_AGE_DAYS);
+    let old = current - TimeDelta::days(PENDING_CREATE_MAX_AGE_DAYS + 1);
+    for (target, created_at) in [
+        (fixture.test, young),
+        (boundary, boundary_time),
+        (fixture.job, old),
+    ] {
+        let _ = key_for(
+            db.connection(),
+            target,
+            Operation::Create,
+            fixture.tracker,
+            "QA",
+            "",
+            created_at,
+        )
+        .await
+        .expect("a pending create row");
+    }
+    let answer = pending_creates(db.connection(), current)
+        .await
+        .expect("pending creates read");
+    assert_eq!(answer, vec![fixture.test], "only the young row answers");
+    assert_eq!(
+        keys_for(&db, fixture.tracker).await,
+        3,
+        "old and boundary rows stay in the table"
     );
 }
 

@@ -60,15 +60,21 @@ If the log has no line that explains it, check in this order:
 3. Nobody acknowledged the test or job.
 4. The test or job has no issue link already. A link in the `declined` state
    blocks filing until someone reopens the issue or removes the link.
-5. A new report arrived for it. FlakeRadar files issues only after it processes
-   a report.
+5. A new report arrived for it. FlakeRadar files issues after it processes a
+   report. A stopped filing batch leaves pending create rows that the next
+   leader or restart files without a new report, including Job candidates of a
+   report whose Test filing stopped. Fixed notes of that report wait for the
+   next report, and outcomes still waiting in the queue at exit are lost until
+   the next report that touches the test or job.
 
 ## Steps
 
 1. Correct the Tracker's address, credential, Destination or label on the
    Trackers page. Changes apply without a restart. Changing the address or kind
-   clears the stored credential and pending keys, so enter the credential
-   again. Replacing only the credential keeps pending keys. See
+   clears the stored credential and pending keys, including the hand-back rows
+   a stopped filing batch left, so enter the credential again. A stopped batch
+   then waits for the next report that touches its tests or jobs. Replacing
+   only the credential keeps pending keys. See
    [Trackers and Repos](../trackers.md) and
    [Turn on issue filing](../github-issues.md#turn-on-issue-filing).
 2. For a repository that uses the wrong Tracker, assign it on the Repos page.

@@ -4,7 +4,9 @@
 
    Left out: the sync pass (it only drains the same queue between slices), the
    sync timer (a lost wake-up would only delay until it fires, so the model has
-   none), the process exit, which loses the queue by design. Notify is assumed
+   none), the process exit, which loses the queue by design, and the durable
+   hand-back of an interrupted filing batch through tracker_write_keys rows,
+   which the model does not carry. Notify is assumed
    to do what tokio documents for notify_one: wake the waiter, or else store one
    permit that the next wait consumes. (The order of notified() and pop() in
    next_outcome does not matter for that: a stored permit is consumed by the
@@ -28,6 +30,7 @@ CONSTANTS Batches,        \* number of outcomes the processor hands over
           MaxLoadErrors,  \* the Tracker registry cannot be read
           StorePermit,    \* notify_one stores a permit when nobody waits
           HandBack,       \* file() pushes back what it did not file
+          MidBatchHandBack, \* file() hands back an outcome whose batch a stop interrupted
           RegainLeadership, \* LeaderRun::start runs the loop again after a stop
           BoundLoadErrors \* MaxLoadErrors bounds the unreadable registry
 
@@ -97,13 +100,15 @@ File ==
           \/ pc' = "filing" /\ UNCHANGED <<queue, permit, held, errors, finished, dropped, abandoned>>
   /\ UNCHANGED <<pushed, cancel, stops>>
 
-\* on_report_processed_with: file_batch stops at a cancel between candidates,
-\* and file() still answers true, so the outcome counts as finished
+\* on_report_processed_with: a stop between candidates returns false, so file()
+\* hands the outcome back instead of counting it finished
 Filed ==
   /\ pc = "filing" /\ Same /\ UNCHANGED cancel
-  /\ Finish
-  /\ \/ UNCHANGED abandoned
-     \/ cancel /\ abandoned' = abandoned \cup {held}
+  /\ IF ~cancel
+     THEN /\ Finish /\ UNCHANGED abandoned
+     ELSE IF MidBatchHandBack
+          THEN Back
+          ELSE /\ Finish /\ abandoned' = abandoned \cup {held}
 
 \* LeaderRun::stop, and LeaderRun::start when this process leads again
 Stop ==
