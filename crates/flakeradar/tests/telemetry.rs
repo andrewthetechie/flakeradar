@@ -1162,6 +1162,13 @@ async fn stdout_of_a_run(export: bool) -> Vec<String> {
         summary.get("pending") == Some(&json!(0))
     })
     .await;
+    // The first Tracker sync runs in the leader's Tracker task, not in the
+    // Report's path, so wait for its line before stopping the server.
+    wait_until("the first Tracker sync completes", || async {
+        test.stdout()
+            .contains("Tracker batch finished operation=Sync")
+    })
+    .await;
     stop.send(()).expect("the server is running");
     serving
         .await
