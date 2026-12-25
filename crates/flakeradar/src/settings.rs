@@ -1528,5 +1528,8 @@ impl<R: std::io::BufRead> std::io::Read for LineCounted<R> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests;

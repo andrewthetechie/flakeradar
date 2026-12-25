@@ -246,3 +246,6 @@ pub async fn prepare(db: &impl ConnectionTrait, keys: &TotpKeys) -> Result<(), D
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs;

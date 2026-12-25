@@ -9,3 +9,5 @@ frontend/dist
 .git
 .env
 target
+# The formal proofs run in their own jobs and are never built into the image.
+proofs

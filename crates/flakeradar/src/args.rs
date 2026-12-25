@@ -207,6 +207,9 @@ fn refused_scope(field: &'static str, error: &impl fmt::Display) -> ScopeRefusal
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     //! The rules answer about a number, a name or a pair of names, so no test

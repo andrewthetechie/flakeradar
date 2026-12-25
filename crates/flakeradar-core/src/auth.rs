@@ -821,3 +821,6 @@ mod tests {
         assert_eq!(TokenStatus::Active.to_string(), "active");
     }
 }
+
+#[cfg(kani)]
+mod proofs;
