@@ -43,7 +43,9 @@ use crate::report_intake::{
     complete_report, fail_report, requeue_report, stored_junit_body, stored_pipeline_report,
     write_report,
 };
-use crate::sql::{execution_status, fingerprint, get, placeholder_list, rows, value_row};
+use crate::sql::{
+    execution_status, fingerprint, get, placeholder_list, required_one, rows, value_row,
+};
 
 /// The longest error text a failed Report keeps, in code points.
 ///
@@ -388,11 +390,49 @@ impl Drop for OutcomeGuard<'_> {
     }
 }
 
-/// Claim and process the oldest pending Report; `None` when the queue is empty.
+/// What the processing lock attempt and claim found.
+enum ClaimNext {
+    /// The oldest pending Report, held FOR UPDATE.
+    Report(Box<reports::Model>),
+    /// The queue held no pending Report.
+    Empty,
+    /// Another processing transaction held the lock.
+    Deferred,
+}
+
+/// Takes the transaction's processing lock and claims the oldest pending Report.
+async fn claim_next_with_lock(db: &impl ConnectionTrait) -> Result<ClaimNext, DbError> {
+    let locked = required_one(
+        db,
+        "SELECT pg_try_advisory_xact_lock($1) AS locked",
+        vec![Value::from(crate::PROCESSING_LOCK_KEY)],
+        "processing lock",
+    )
+    .await?;
+    if !get::<bool>(&locked, "locked")? {
+        return Ok(ClaimNext::Deferred);
+    }
+    Ok(match claim_next_report(db).await? {
+        Some(report) => ClaimNext::Report(Box::new(report)),
+        None => ClaimNext::Empty,
+    })
+}
+
+/// What one processing transaction attempted.
+#[derive(Debug)]
+pub enum ProcessAttempt {
+    /// One Report was claimed and its processing outcome recorded.
+    Outcome(Box<ProcessOutcome>),
+    /// The queue held no pending Report.
+    Empty,
+    /// Another transaction held [`crate::PROCESSING_LOCK_KEY`].
+    Deferred,
+}
+
+/// Claims and processes the oldest pending Report, or answers `None`.
 ///
-/// The work runs in a SAVEPOINT: on any error it is rolled back and, in the same
-/// outer transaction, the Report is either requeued for a retry or permanently
-/// marked failed, so one bad Report can never block the queue.
+/// `None` means the queue is empty or another processing transaction holds
+/// the processing lock; [`process_next_attempt`] tells them apart.
 ///
 /// # Errors
 ///
@@ -402,12 +442,54 @@ pub async fn process_next(
     db: &(impl ConnectionTrait + TransactionTrait),
     settings: &ProcessingSettings,
 ) -> Result<Option<ProcessOutcome>, DbError> {
+    Ok(match process_next_attempt(db, settings).await? {
+        ProcessAttempt::Outcome(outcome) => Some(*outcome),
+        ProcessAttempt::Empty | ProcessAttempt::Deferred => None,
+    })
+}
+
+/// Claims and processes the oldest pending Report, keeping a busy lock apart.
+///
+/// The work runs in a SAVEPOINT: on any error it is rolled back and, in the same
+/// outer transaction, the Report is either requeued for a retry or permanently
+/// marked failed, so one bad Report can never block the queue.
+///
+/// The transaction first takes [`crate::PROCESSING_LOCK_KEY`] with
+/// `pg_try_advisory_xact_lock`. If another transaction holds it, no Report is
+/// claimed, no retry is spent, and the caller sees [`ProcessAttempt::Deferred`].
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the claim, the commit or the terminal
+/// Report write fails. A processing error is reported in [`ProcessAttempt`].
+pub async fn process_next_attempt(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    settings: &ProcessingSettings,
+) -> Result<ProcessAttempt, DbError> {
     let transaction = db.begin().await?;
-    let mut report = claim_next_report(&transaction).await?;
-    let Some(report) = report.as_mut() else {
-        transaction.rollback().await?;
-        return Ok(None);
+    let mut report = match claim_next_with_lock(&transaction).await? {
+        ClaimNext::Report(report) => *report,
+        ClaimNext::Empty => {
+            transaction.rollback().await?;
+            return Ok(ProcessAttempt::Empty);
+        }
+        ClaimNext::Deferred => {
+            transaction.rollback().await?;
+            return Ok(ProcessAttempt::Deferred);
+        }
     };
+    process_claimed_report(transaction, &mut report, settings).await
+}
+
+/// Processes one claimed Report inside `transaction` and answers the outcome.
+async fn process_claimed_report<T>(
+    transaction: T,
+    report: &mut reports::Model,
+    settings: &ProcessingSettings,
+) -> Result<ProcessAttempt, DbError>
+where
+    T: ConnectionTrait + TransactionTrait<Transaction = T> + TransactionSession + Send + Sync,
+{
     let queue_wait = (settings.clock.now() - report.created_at)
         .to_std()
         .unwrap_or(Duration::ZERO);
@@ -494,12 +576,12 @@ pub async fn process_next(
         Some((repo, project)) => (Some(repo), project),
         None => (None, None),
     };
-    Ok(Some(ProcessOutcome {
+    Ok(ProcessAttempt::Outcome(Box::new(ProcessOutcome {
         trace: trace.traceparent,
         repo,
         project,
         ..outcome
-    }))
+    })))
 }
 
 /// The `report.outcome` word of one processing outcome.

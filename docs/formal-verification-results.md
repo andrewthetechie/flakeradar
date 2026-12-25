@@ -145,7 +145,9 @@ password hashing or the identity provider exchange.
 
 The TLA+ model checks, for two servers and a few Reports:
 
-- With no faults, at most one server holds a claimed Report.
+- With no faults, at most one server holds a claimed Report. When only the
+  processor's lock connection dies, a second leader does not claim or process a
+  Report until the first processing transaction commits.
 - No Report is counted twice, and no accepted Report is lost, without manual
   retry or dismiss.
 - A manual retry or dismiss that overlaps another manual write leaves one
@@ -153,7 +155,7 @@ The TLA+ model checks, for two servers and a few Reports:
   and a requeued Report is not deleted.
 - Each pending Report ends as processed or failed. This assumes that faults
   stop, that server calls return and that no other database session holds the
-  processor lock.
+  processor session lock or the processing transaction lock.
 
 A second model checks the in-memory queue of the Tracker task. Every batch is
 queued, held, finished or recorded as dropped. A full queue drops its oldest
@@ -191,7 +193,6 @@ accepts. Nothing here changes the product code.
 
 | Configuration | Effect |
 |---|---|
-| `ReportQueue.finding-two-processors` | If only the lock connection of the processor drops, two servers can hold Report claims at the same time |
 | `Filing.finding-batch-window` | A link that a person adds while a batch files can leave an extra open Issue ([ADR 0008](adr/0008-issue-links-from-other-filers.md)) |
 | `Filing.finding-two-leaders`, `-keyed`, `-without-loss` | Two processors can file the same Test twice, with or without an idempotency key |
 | `Filing.finding-filer-stalls` | A Test that the filer did not reach stays without an Issue until a later Report includes it |

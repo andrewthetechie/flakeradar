@@ -918,7 +918,7 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
 
     // A second process reads the stored trace context from the database.
     let second = telemetry(&collector, &[]);
-    let outcome = DatabaseProcessor
+    let outcome = DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")
@@ -979,7 +979,7 @@ async fn report_processing_links_the_upload_across_instances_and_after_a_retry()
         .find(|span| span.name == "POST /api/reports/{report_id}/retry")
         .map(|span| span.trace_id)
         .expect("the retry request span");
-    let outcome = DatabaseProcessor
+    let outcome = DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")
@@ -1023,7 +1023,7 @@ async fn report_processing_succeeds_with_a_broken_collector() {
             .create(&db)
             .await;
         within("the processing", Duration::from_secs(10), async {
-            let outcome = DatabaseProcessor
+            let outcome = DatabaseProcessor::default()
                 .process_next(db.connection().clone(), ProcessingSettings::default())
                 .await
                 .expect("the claim answers")

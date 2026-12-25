@@ -24,15 +24,17 @@ use flakeradar_db::entities::{
     test_executions, test_runs, test_score_history,
 };
 use flakeradar_db::{
-    DbError, get_or_create_project, processing::ProcessingSettings, processing::ProcessingTrace,
-    processing::claim_next_report, processing::process_next, processing::rescore,
+    DbError, DbSettings, connect_session, get_or_create_project, processing::ProcessingSettings,
+    processing::ProcessingTrace, processing::claim_next_report, processing::process_next,
+    processing::rescore,
 };
 use flakeradar_test_support::{
     FixedClock, TestDb, make_job, make_job_execution, make_junit, make_pipeline, make_report,
+    wait_until,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait as _, QueryFilter, QueryOrder,
-    TransactionTrait as _,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+    PaginatorTrait as _, QueryFilter, QueryOrder, Statement, TransactionTrait as _,
 };
 
 #[test]
@@ -187,6 +189,74 @@ async fn apply_manual_retry(db: &TestDb, id: i32) -> reports::Model {
         .await
         .expect("the Report")
         .expect("the Report exists")
+}
+
+/// A one-connection session with `application_name` set.
+async fn session_named(db: &TestDb, name: &str) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [name.into()],
+        ))
+        .await
+        .expect("the application name sets")
+        .expect("set_config answers a row");
+    session
+}
+
+/// Takes session advisory lock `key` on a session of its own.
+async fn hold_advisory(db: &TestDb, key: i64) -> DatabaseConnection {
+    let session = connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder session opens");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock($1)",
+            [key.into()],
+        ))
+        .await
+        .expect("the holder takes the advisory lock");
+    session
+}
+
+/// Releases advisory lock `key` and closes the session that held it.
+async fn release_advisory(session: DatabaseConnection, key: i64) {
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_unlock($1) AS released",
+            [key.into()],
+        ))
+        .await
+        .expect("the holder releases the advisory lock")
+        .expect("pg_advisory_unlock answers a row");
+    session.close().await.expect("the holder session closes");
+}
+
+/// Whether the named session waits on advisory lock `key`.
+async fn waits_on_advisory(db: &TestDb, app: &str, key: i64) -> bool {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*)::bigint AS n \
+               FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid \
+              WHERE a.datname = current_database() \
+                AND a.application_name = $1 \
+                AND a.wait_event_type = 'Lock' \
+                AND l.locktype = 'advisory' AND NOT l.granted \
+                AND l.classid = 0 AND l.objid::bigint = $2 AND l.objsubid = 1",
+            [app.into(), key.into()],
+        ))
+        .await
+        .expect("the advisory wait query runs")
+        .expect("the advisory wait query answers");
+    row.try_get::<i64>("", "n").expect("a count") > 0
 }
 
 /// Every Test, ordered by name.
@@ -2490,6 +2560,173 @@ async fn a_nextest_flaky_fail_is_a_proven_flake_from_one_report() {
             ("passed".to_owned(), 1, false)
         ]
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test stages both processors and the branch-change rescore overlap"
+)]
+async fn processing_transactions_do_not_overlap_on_a_test_score() {
+    const KEY: i64 = 726_310_006;
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db, "acme/app", "backend").await;
+    db.connection()
+        .execute_unprepared("UPDATE repos SET default_branch = NULL")
+        .await
+        .expect("the Default branch is unknown");
+
+    // The blocker has the smallest Test id, so the branch rescore's single
+    // UPDATE statement pauses there before it reaches `tracked`.
+    let _blocker = flakeradar_test_support::make_test_case(&project)
+        .name("blocker")
+        .create(&db)
+        .await;
+    let tracked = flakeradar_test_support::make_test_case(&project)
+        .name("t_b")
+        .flakiness_score(0.0)
+        .confirmed_flake_count(0)
+        .create(&db)
+        .await;
+    let failed_run = flakeradar_test_support::make_run(&project)
+        .commit_sha("same")
+        .branch("main")
+        .create(&db)
+        .await;
+    flakeradar_test_support::make_execution(&tracked, &failed_run)
+        .status("failed")
+        .create(&db)
+        .await;
+
+    let payload = PipelineReportIn {
+        repo: "acme/app".to_owned(),
+        provider: "github".to_owned(),
+        pipeline: ".github/workflows/ci.yml".to_owned(),
+        commit_sha: "branch-change".to_owned(),
+        branch: "main".to_owned(),
+        default_branch: Some("main".to_owned()),
+        ci_run_id: CiRunId::new("1").expect("a run id"),
+        ci_run_attempt: 1,
+        jobs: Vec::new(),
+    };
+    let pipeline_report = make_report(&project, project.repo_id)
+        .kind("pipeline")
+        .body(&pipeline_body(&payload))
+        .commit_sha("branch-change")
+        .branch("main")
+        .ci_run_id("1")
+        .create(&db)
+        .await;
+    let pass_report = make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t_b", "passed")]))
+        .commit_sha("same")
+        .branch("main")
+        .create(&db)
+        .await;
+
+    // Processor A's first write to test_cases is the branch-change rescore,
+    // after it has read every Test's scoring window.
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION test_pause_proc_a() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'proc-a' THEN \
+                 PERFORM pg_advisory_xact_lock(726310006); \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER test_pause_proc_a BEFORE UPDATE ON test_cases \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_pause_proc_a()",
+        )
+        .await
+        .expect("the pause trigger creates");
+    let holder = hold_advisory(&db, KEY).await;
+
+    let session_a = session_named(&db, "proc-a").await;
+    let proc_a = tokio::spawn(async move { process_next(&session_a, &settings()).await });
+    wait_until("processor A pauses in its branch rescore", || async {
+        waits_on_advisory(&db, "proc-a", KEY).await
+    })
+    .await;
+
+    // Processor B attempts a transaction while A holds the processing lock.
+    let attempted = tokio::time::timeout(
+        flakeradar_test_support::WAIT_DEADLINE,
+        process_next(db.connection(), &settings()),
+    )
+    .await
+    .expect("processor B does not wait for the processing lock")
+    .expect("processor B runs");
+    assert!(
+        attempted.is_none(),
+        "processor B must not claim a Report while A holds the processing lock"
+    );
+    let stored = reports::Entity::find_by_id(pass_report.id)
+        .one(db.connection())
+        .await
+        .expect("the Report reads")
+        .expect("the Report exists");
+    assert_eq!(
+        (stored.status.as_str(), stored.retry_count, stored.error),
+        ("pending", 0, None),
+        "processor B left the pending Report unchanged"
+    );
+    let before_a = test_cases::Entity::find_by_id(tracked.id)
+        .one(db.connection())
+        .await
+        .expect("the Test reads")
+        .expect("the Test exists");
+    assert_eq!(
+        (before_a.confirmed_flake_count, before_a.flakiness_score),
+        (0, 0.0),
+        "processor B committed nothing while A held the lock"
+    );
+
+    // Processor A resumes and commits its branch rescore, then B processes the
+    // passing Report and commits the proven flake.
+    release_advisory(holder, KEY).await;
+    let proc_a_outcome = proc_a
+        .await
+        .expect("processor A finishes")
+        .expect("processor A runs")
+        .expect("processor A claimed a Report");
+    assert_eq!(proc_a_outcome.status, ReportStatus::Processed);
+    let proc_b = process_next(db.connection(), &settings())
+        .await
+        .expect("processor B runs")
+        .expect("processor B claims the second Report");
+    assert_eq!(proc_b.status, ReportStatus::Processed);
+
+    let final_row = test_cases::Entity::find_by_id(tracked.id)
+        .one(db.connection())
+        .await
+        .expect("the Test reads")
+        .expect("the Test exists");
+    assert_eq!(
+        final_row.confirmed_flake_count, 1,
+        "the passing Report committed the proven flake"
+    );
+    assert!(
+        final_row.flakiness_score >= 0.6,
+        "the passing Report committed the score: {}",
+        final_row.flakiness_score
+    );
+    assert_eq!(
+        test_executions::Entity::find()
+            .filter(test_executions::Column::TestCaseId.eq(tracked.id))
+            .all(db.connection())
+            .await
+            .expect("the Executions read")
+            .len(),
+        2,
+        "the Test has a failure and a pass on the same commit"
+    );
+    let pipeline_stored = reports::Entity::find_by_id(pipeline_report.id)
+        .one(db.connection())
+        .await
+        .expect("the Report reads")
+        .expect("the Report exists");
+    assert_eq!(pipeline_stored.status, ReportStatus::Processed.as_str());
 }
 
 #[tokio::test]

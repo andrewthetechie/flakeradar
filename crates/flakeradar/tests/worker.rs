@@ -28,8 +28,8 @@ use flakeradar_core::model::ReportStatus;
 use flakeradar_core::notify::WebhookFormat;
 use flakeradar_db::entities::{projects, reports};
 use flakeradar_db::{
-    DATABASE_APPLICATION_NAME, DbError, DbSettings, WORKER_LOCK_KEY, clock::MonotonicClock,
-    processing::ProcessOutcome, processing::ProcessingSettings,
+    DATABASE_APPLICATION_NAME, DbError, DbSettings, PROCESSING_LOCK_KEY, WORKER_LOCK_KEY,
+    clock::MonotonicClock, processing::ProcessOutcome, processing::ProcessingSettings,
 };
 use flakeradar_test_support::{
     CapturedLog, CountingLock, CountingPruner, FailingLock, FailingOnceProcessor,
@@ -107,6 +107,100 @@ fn shared_monotonic<T: MonotonicClock + 'static>(monotonic: &Arc<T>) -> Arc<dyn 
 fn shared_waiter<T: Waiter + 'static>(waiter: &Arc<T>) -> Arc<dyn Waiter> {
     let shared: Arc<T> = Arc::clone(waiter);
     shared
+}
+
+/// A real `process_next` wrapped to record that a worker attempted one transaction.
+#[derive(Debug)]
+struct CountingRealProcessor {
+    attempts: Arc<AtomicUsize>,
+    processed: Arc<AtomicUsize>,
+}
+
+impl ReportProcessor for CountingRealProcessor {
+    fn process_next(
+        &self,
+        pool: DatabaseConnection,
+        settings: ProcessingSettings,
+    ) -> BoxFuture<'static, Result<Option<ProcessOutcome>, DbError>> {
+        let attempts = Arc::clone(&self.attempts);
+        let processed = Arc::clone(&self.processed);
+        Box::pin(async move {
+            let answer = flakeradar_db::processing::process_next(&pool, &settings).await;
+            attempts.fetch_add(1, Ordering::SeqCst);
+            if matches!(&answer, Ok(Some(outcome)) if outcome.status == ReportStatus::Processed) {
+                processed.fetch_add(1, Ordering::SeqCst);
+            }
+            answer
+        })
+    }
+}
+
+/// A one-connection session with `application_name` set.
+async fn session_named(db: &TestDb, name: &str) -> DatabaseConnection {
+    let session = flakeradar_db::connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("a session opens");
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT set_config('application_name', $1, false) AS name",
+            [name.into()],
+        ))
+        .await
+        .expect("the application name sets")
+        .expect("set_config answers a row");
+    session
+}
+
+/// Takes session advisory lock `key` on a session of its own.
+async fn hold_test_advisory(db: &TestDb, key: i64) -> DatabaseConnection {
+    let session = flakeradar_db::connect_session(db.url(), DbSettings::default())
+        .await
+        .expect("the holder session opens");
+    session
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_lock($1)",
+            [key.into()],
+        ))
+        .await
+        .expect("the holder takes the advisory lock");
+    session
+}
+
+/// Releases advisory lock `key` and closes the session that held it.
+async fn release_test_advisory(session: DatabaseConnection, key: i64) {
+    session
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pg_advisory_unlock($1) AS released",
+            [key.into()],
+        ))
+        .await
+        .expect("the holder releases the advisory lock")
+        .expect("pg_advisory_unlock answers a row");
+    session.close().await.expect("the holder session closes");
+}
+
+/// Whether the named session waits on advisory lock `key`.
+async fn waits_on_advisory(db: &TestDb, app: &str, key: i64) -> bool {
+    let row = db
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*)::bigint AS n \
+               FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid \
+              WHERE a.datname = current_database() \
+                AND a.application_name = $1 \
+                AND a.wait_event_type = 'Lock' \
+                AND l.locktype = 'advisory' AND NOT l.granted \
+                AND l.classid = 0 AND l.objid::bigint = $2 AND l.objsubid = 1",
+            [app.into(), key.into()],
+        ))
+        .await
+        .expect("the advisory wait query runs")
+        .expect("the advisory wait query answers");
+    row.try_get::<i64>("", "n").expect("a count") > 0
 }
 
 /// The statuses of every Report, ordered by id.
@@ -369,6 +463,141 @@ async fn a_killed_lock_session_hands_leadership_to_the_standby() {
         lock_is_free(db.url()).await
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_deferred_processing_poll_logs_once_per_outage() {
+    let db = TestDb::new().await.expect("a test database");
+    let holder = hold_test_advisory(&db, PROCESSING_LOCK_KEY).await;
+    let step = Arc::new(StepWaiter::new());
+    let worker = Arc::new(worker(&db, lock(&db), fast()).with_waiter(shared_waiter(&step)));
+    let log = CapturedLog::install();
+    Arc::clone(&worker).start().await;
+    wait_until("the worker leads", || async { worker.is_leader() }).await;
+    step.next_wait().await;
+    assert_eq!(
+        log.lines_holding("holds the processing lock").len(),
+        1,
+        "the deferred poll logs once: {}",
+        log.lines()
+    );
+
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(
+        log.lines_holding("holds the processing lock").len(),
+        1,
+        "the same outage logs once: {}",
+        log.lines()
+    );
+
+    release_test_advisory(holder, PROCESSING_LOCK_KEY).await;
+    step.allow_one();
+    step.next_wait().await;
+    let holder = hold_test_advisory(&db, PROCESSING_LOCK_KEY).await;
+    step.allow_one();
+    step.next_wait().await;
+    assert_eq!(
+        log.lines_holding("holds the processing lock").len(),
+        2,
+        "the next outage logs again: {}",
+        log.lines()
+    );
+    release_test_advisory(holder, PROCESSING_LOCK_KEY).await;
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn a_killed_lock_session_does_not_let_a_second_leader_process_at_once() {
+    const KEY: i64 = 726_310_005;
+    let db = TestDb::new().await.expect("a test database");
+    let project = project(&db).await;
+    let _first = make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t_first", "passed")]))
+        .commit_sha("first")
+        .branch("main")
+        .create(&db)
+        .await;
+    let _second = make_report(&project, project.repo_id)
+        .body(&make_junit(&[("t_second", "passed")]))
+        .commit_sha("second")
+        .branch("main")
+        .create(&db)
+        .await;
+
+    // Worker one's processing transaction pauses when it inserts its Run.
+    db.connection()
+        .execute_unprepared(
+            "CREATE FUNCTION test_pause_worker_one() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('application_name', true) = 'worker-one' THEN \
+                 PERFORM pg_advisory_xact_lock(726310005); \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER test_pause_worker_one BEFORE INSERT ON test_runs \
+             FOR EACH STATEMENT EXECUTE FUNCTION test_pause_worker_one()",
+        )
+        .await
+        .expect("the pause trigger creates");
+    let holder = hold_test_advisory(&db, KEY).await;
+
+    let pool_one = session_named(&db, "worker-one").await;
+    let worker_one = Arc::new(ReportWorker::new(pool_one, lock(&db), processing(), fast()));
+    Arc::clone(&worker_one).start().await;
+    wait_until("worker one leads", || async { worker_one.is_leader() }).await;
+    wait_until("worker one's processing pauses", || async {
+        waits_on_advisory(&db, "worker-one", KEY).await
+    })
+    .await;
+
+    // Kill only the lock connection. Worker one's processing transaction on
+    // the pool connection stays open.
+    terminate_lock_session(&db, &database_name(&db).await).await;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let processed = Arc::new(AtomicUsize::new(0));
+    let worker_two = Arc::new(
+        ReportWorker::new(db.connection().clone(), lock(&db), processing(), fast()).with_processor(
+            Arc::new(CountingRealProcessor {
+                attempts: Arc::clone(&attempts),
+                processed: Arc::clone(&processed),
+            }),
+        ),
+    );
+    Arc::clone(&worker_two).start().await;
+    wait_until("worker two takes the freed lock", || async {
+        worker_two.is_leader()
+    })
+    .await;
+    wait_until("worker two tries a processing transaction", || {
+        let attempts = Arc::clone(&attempts);
+        async move { attempts.load(Ordering::SeqCst) >= 1 }
+    })
+    .await;
+
+    assert_eq!(
+        report_statuses(&db).await,
+        ["pending", "pending"],
+        "the second Report waits while the first processing transaction is open"
+    );
+    assert_eq!(
+        processed.load(Ordering::SeqCst),
+        0,
+        "worker two processed no Report while worker one's transaction held the lock"
+    );
+
+    release_test_advisory(holder, KEY).await;
+    wait_until("both Reports are processed", || async {
+        report_statuses(&db).await == ["processed", "processed"]
+    })
+    .await;
+    wait_until("worker one notices the lost lock", || async {
+        !worker_one.is_leader()
+    })
+    .await;
+    worker_one.stop().await;
+    worker_two.stop().await;
 }
 
 #[tokio::test]

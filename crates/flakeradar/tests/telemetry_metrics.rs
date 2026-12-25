@@ -602,7 +602,7 @@ async fn the_four_pr2_metrics_arrive_from_real_producers() {
         ],
     );
 
-    DatabaseProcessor
+    DatabaseProcessor::default()
         .process_next(db.connection().clone(), ProcessingSettings::default())
         .await
         .expect("the claim answers")

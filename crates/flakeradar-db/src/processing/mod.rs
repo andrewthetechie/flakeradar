@@ -16,7 +16,8 @@ mod rescore;
 pub use history::DayCounts;
 #[doc(inline)]
 pub use intake::{
-    ERROR_MAX, ProcessOutcome, ProcessingSettings, ProcessingTrace, claim_next_report, process_next,
+    ERROR_MAX, ProcessAttempt, ProcessOutcome, ProcessingSettings, ProcessingTrace,
+    claim_next_report, process_next, process_next_attempt,
 };
 #[doc(inline)]
 pub use rescore::{JobHistory, job_history, rescore};

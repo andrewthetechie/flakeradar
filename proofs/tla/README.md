@@ -47,6 +47,15 @@ when the answer differs.
   `ReportQueue.manual-guarded` and `Filing.recheck-closes-batch-window` model a
   possible fix that the code does not have.
 
+The `ReportQueue` session advisory lock alone no longer carries
+`OneProcessor`: a processing transaction holds the transaction processing lock
+from the claim through commit. The session lock stays because it elects the
+leader that starts and stops the leader tasks. `ReportQueue.broken-no-advisory-lock`
+and `ReportQueue.broken-no-row-lock` were removed because neither removal makes
+a modeled property fail while the processing lock is on;
+`ReportQueue.broken-no-processing-lock` fails `OneProcessor`, and the
+`broken-no-load-lock-*` pair fail the manual-write properties.
+
 When you change one of the modeled functions, change its action too. Nothing
 checks that the models still match the code.
 

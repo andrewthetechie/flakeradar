@@ -121,3 +121,11 @@ pub const MIGRATION_LOCK_KEY: i64 = 726_300_001;
 /// Exactly one processor runs however many FlakeRadar replicas are started, and
 /// the key is fixed so every version of this binary agrees on which one.
 pub const WORKER_LOCK_KEY: i64 = 726_300_002;
+
+/// Advisory-lock key that serializes Report processing and retention writes.
+///
+/// The session lock can die while its processing transaction on the pool still
+/// runs. Each `process_next` transaction and each `run_prune` round takes this
+/// transaction-scoped key with `pg_try_advisory_xact_lock` before it changes
+/// rows, so two scoring writers never commit Report work at the same time.
+pub const PROCESSING_LOCK_KEY: i64 = 726_300_005;
